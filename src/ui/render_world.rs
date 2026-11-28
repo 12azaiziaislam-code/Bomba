@@ -5,6 +5,7 @@ use crate::sim::hazards::HazardsSystem;
 use crate::sim::language::{CommContext, SYLLABLES};
 use crate::sim::planet::{Biome, Planet, GRID_H, GRID_W};
 use crate::sim::space::{OffworldBldKind, SpaceProgram};
+use crate::sim::weather::WeatherSystem;
 use crate::ui::pixel_sprites::SpriteAtlas;
 use eframe::egui::{self, Color32, Pos2, Rect, Stroke, Vec2};
 
@@ -707,5 +708,82 @@ pub fn draw_caravans(
                 Color32::from_rgb(255, 224, 130),
             );
         }
+    }
+}
+
+/// Pixel-art climate overlay sampled on a bounded grid so it stays cheap even
+/// on the full 1280x640 map. Draws rain streaks, flood glints, embers and a
+/// dry haze. It reads the simulation state; it never invents weather.
+pub fn draw_weather_overlay(
+    painter: &egui::Painter,
+    weather: &WeatherSystem,
+    planet: &Planet,
+    map_rect: Rect,
+    view_rect: Rect,
+    zoom: f32,
+    anim_time: f32,
+) {
+    let cols = 34;
+    let rows = 20;
+    for gy in 0..rows {
+        for gx in 0..cols {
+            let sx = view_rect.left() + (gx as f32 + 0.5) / cols as f32 * view_rect.width();
+            let sy = view_rect.top() + (gy as f32 + 0.5) / rows as f32 * view_rect.height();
+            let wx = ((sx - map_rect.left()) / zoom).rem_euclid(GRID_W as f32);
+            let wy = ((sy - map_rect.top()) / zoom).clamp(0.0, (GRID_H - 1) as f32);
+            let idx = planet.idx_at(wx, wy);
+
+            let rain = planet.rainfall[idx];
+            if rain > 0.52 {
+                let a = ((rain - 0.52) * 220.0).clamp(0.0, 150.0) as u8;
+                let jitter = (gx as f32 * 1.7 + gy as f32 * 0.9).sin() * 2.0;
+                painter.line_segment(
+                    [
+                        Pos2::new(sx + jitter, sy),
+                        Pos2::new(sx - 2.0 + jitter, sy + 6.0),
+                    ],
+                    Stroke::new(1.0, Color32::from_rgba_unmultiplied(160, 200, 255, a)),
+                );
+            }
+
+            let water = planet.standing_water[idx];
+            if water > 0.18 {
+                let a = ((water - 0.18) * 150.0).clamp(0.0, 95.0) as u8;
+                painter.rect_filled(
+                    Rect::from_center_size(Pos2::new(sx, sy), Vec2::splat(4.0)),
+                    0.0,
+                    Color32::from_rgba_unmultiplied(70, 145, 225, a),
+                );
+            }
+        }
+    }
+
+    for &idx in weather.burning.iter().take(220) {
+        let wx = (idx as usize % GRID_W) as f32;
+        let wy = (idx as usize / GRID_W) as f32;
+        let p = Pos2::new(map_rect.left() + wx * zoom, map_rect.top() + wy * zoom);
+        if !view_rect.expand(8.0).contains(p) {
+            continue;
+        }
+        let flicker = (anim_time * 8.0 + idx as f32 * 0.37).sin() * 0.5 + 0.5;
+        painter.circle_filled(
+            p,
+            1.5 + flicker * 2.5,
+            Color32::from_rgba_unmultiplied(255, 120 + (flicker * 70.0) as u8, 40, 150),
+        );
+        painter.circle_filled(
+            p + Vec2::new(0.0, -3.0 - flicker * 2.0),
+            1.0 + flicker,
+            Color32::from_rgba_unmultiplied(90, 80, 70, 90),
+        );
+    }
+
+    if weather.mean_soil_moisture < 0.30 {
+        let dry = ((0.30 - weather.mean_soil_moisture) / 0.30).clamp(0.0, 1.0);
+        painter.rect_filled(
+            view_rect,
+            0.0,
+            Color32::from_rgba_unmultiplied(200, 150, 70, (dry * 26.0) as u8),
+        );
     }
 }

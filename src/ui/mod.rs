@@ -24,7 +24,8 @@ use pixel_sprites::SpriteAtlas;
 use rand::Rng;
 use render_world::{
     context_color, draw_caravans, draw_disasters, draw_earth_liftoffs, draw_humanoids,
-    draw_offworld_surface, draw_trees, draw_villages_and_buildings, draw_wildlife,
+    draw_offworld_surface, draw_trees, draw_villages_and_buildings, draw_weather_overlay,
+    draw_wildlife,
 };
 
 const UV_NORMAL: Rect = Rect::from_min_max(Pos2::new(0.0, 0.0), Pos2::new(1.0, 1.0));
@@ -2362,6 +2363,15 @@ impl GenesisApp {
                 at,
                 &self.sim.space,
                 map_rect,
+                self.earth_zoom,
+                self.anim_time,
+            );
+            draw_weather_overlay(
+                &painter,
+                &self.sim.weather,
+                &self.sim.planet,
+                map_rect,
+                rect,
                 self.earth_zoom,
                 self.anim_time,
             );
