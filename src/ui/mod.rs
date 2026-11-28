@@ -8,7 +8,6 @@ use crate::sim::brain::{
 };
 use crate::sim::fauna::{SpatialGrid, Species};
 use crate::sim::hazards::DisasterKind;
-use crate::sim::language::{CommContext, SYLLABLES};
 use crate::sim::planet::{
     MapOverlay, GRID_H, GRID_W, OFFWORLD_H, OFFWORLD_TEX_H, OFFWORLD_TEX_W, OFFWORLD_W, TEX_H,
     TEX_W,
@@ -1985,21 +1984,31 @@ impl GenesisApp {
                 ));
                 ui.end_row();
 
-                ui.label("Speech / Heard:");
-                let sp_txt = if snap.speaking {
-                    format!(
-                        "{} ({})",
-                        SYLLABLES[snap.spoken_word as usize],
-                        snap.spoken_ctx.name()
-                    )
-                } else {
-                    "Silent".to_string()
+                ui.label("Invented speech / Last heard:");
+                let sp_txt = match (snap.speaking, snap.last_sound) {
+                    (true, Some(sound)) => {
+                        format!("{} ({})", sound.text(), snap.spoken_ctx.name())
+                    }
+                    (false, Some(sound)) => format!("silent (last: {})", sound.text()),
+                    _ => "Silent".to_string(),
                 };
-                let hr_txt = match snap.heard_word {
-                    Some(w) => format!("{} ({:+.2})", SYLLABLES[w as usize], snap.heard_meaning),
+                let hr_txt = match snap.heard_sound {
+                    Some(sound) => format!("{} ({:+.2})", sound.text(), snap.heard_sound_reward),
                     None => "-".to_string(),
                 };
                 ui.monospace(format!("{} | {}", sp_txt, hr_txt));
+                ui.end_row();
+
+                ui.label("Sound context:");
+                let sp_ctx = snap
+                    .last_sound_context
+                    .map(|c| c.summary())
+                    .unwrap_or_else(|| "-".to_string());
+                let hr_ctx = snap
+                    .heard_sound_context
+                    .map(|c| c.summary())
+                    .unwrap_or_else(|| "-".to_string());
+                ui.monospace(format!("said {} | heard {}", sp_ctx, hr_ctx));
                 ui.end_row();
 
                 ui.label("Social need / Trust:");
@@ -2011,9 +2020,39 @@ impl GenesisApp {
                 ui.end_row();
             });
 
+        if let Some(heard) = snap.heard_sound {
+            match snap.proto_lexicon.nearest(heard) {
+                Some(ctx) => ui.small(format!(
+                    "Listener translation: \"{}\" ≈ {}",
+                    heard.text(),
+                    ctx.summary()
+                )),
+                None => ui.small(format!(
+                    "Listener translation: \"{}\" (unknown sound)",
+                    heard.text()
+                )),
+            };
+        }
+        if snap.speaking {
+            let (dom, conf) = snap.lexicon.dominant_meaning(snap.spoken_word as usize);
+            ui.small(format!(
+                "Legacy diplomacy classifier: {} ({:.0}%)",
+                dom.name(),
+                conf * 100.0
+            ));
+        }
+        if let Some(w) = snap.heard_word {
+            let (dom, conf) = snap.lexicon.dominant_meaning(w as usize);
+            ui.small(format!(
+                "Legacy diplomacy heard: {} ({:.0}%, {:+.2})",
+                dom.name(),
+                conf * 100.0,
+                snap.heard_meaning
+            ));
+        }
         if let Some(u) = snap.last_spoken {
             ui.small(format!(
-                "Said: \"{}\" → {} [{}%]",
+                "Diplomacy said: \"{}\" → {} [{}%]",
                 u.surface_text(),
                 u.meaning_text(),
                 (u.comprehension * 100.0).round() as u32
@@ -2021,7 +2060,7 @@ impl GenesisApp {
         }
         if let Some(u) = snap.heard_utterance {
             ui.small(format!(
-                "Heard: \"{}\" → {} [{}%]",
+                "Diplomacy heard: \"{}\" → {} [{}%]",
                 u.surface_text(),
                 u.meaning_text(),
                 (u.comprehension * 100.0).round() as u32
@@ -2049,25 +2088,27 @@ impl GenesisApp {
             }
         ));
 
-        let mut top_words: Vec<(usize, CommContext, f32)> = (0..16)
-            .map(|w| {
-                let (c, v) = snap.lexicon.dominant_meaning(w);
-                (w, c, v)
-            })
-            .collect();
-        top_words.sort_by(|a, b| b.2.total_cmp(&a.2));
         ui.small(format!(
-            "Lexicon: {}→{}({:.0}%), {}→{}({:.0}%), {}→{}({:.0}%)",
-            SYLLABLES[top_words[0].0],
-            top_words[0].1.name(),
-            top_words[0].2 * 100.0,
-            SYLLABLES[top_words[1].0],
-            top_words[1].1.name(),
-            top_words[1].2 * 100.0,
-            SYLLABLES[top_words[2].0],
-            top_words[2].1.name(),
-            top_words[2].2 * 100.0,
+            "Invented lexicon: {} sounds ({} invented, {} learned)",
+            snap.proto_lexicon.len(),
+            snap.proto_lexicon.invented,
+            snap.proto_lexicon.learned
         ));
+        let mut top_sounds: Vec<&crate::sim::proto_language::LexEntry> =
+            snap.proto_lexicon.entries.iter().collect();
+        top_sounds.sort_by(|a, b| {
+            b.uses
+                .cmp(&a.uses)
+                .then_with(|| b.strength.total_cmp(&a.strength))
+        });
+        for entry in top_sounds.into_iter().take(3) {
+            ui.small(format!(
+                "  \"{}\" · {} · {} uses",
+                entry.sound.text(),
+                entry.context.summary(),
+                entry.uses
+            ));
+        }
 
         ui.add_space(3.0);
         ui.strong("Personal Life Chronicle:");
@@ -2099,7 +2140,30 @@ impl GenesisApp {
     }
 
     fn draw_language_tab(&self, ui: &mut egui::Ui) {
-        ui.heading("Emergent Lexicon (16 Syllables)");
+        let beings = &self.sim.beings;
+        let speakers_with_sound = beings.last_sound.iter().flatten().count();
+        let invented_total: u64 = beings.proto_lexicons.iter().map(|lex| lex.invented).sum();
+        let learned_total: u64 = beings.proto_lexicons.iter().map(|lex| lex.learned).sum();
+        let held_total: usize = beings.proto_lexicons.iter().map(|lex| lex.len()).sum();
+        let silent_lexicons = beings
+            .proto_lexicons
+            .iter()
+            .filter(|lex| lex.is_empty())
+            .count();
+        ui.heading("Invented Proto-Language (open sounds)");
+        ui.label(format!(
+            "Citizens: {} | Carrying a last spoken sound: {} | Silent lexicons: {}",
+            beings.len(),
+            speakers_with_sound,
+            silent_lexicons
+        ));
+        ui.label(format!(
+            "Sound associations held: {} ({} invented, {} learned by hearing)",
+            held_total, invented_total, learned_total
+        ));
+        ui.small("Each citizen invents sound sequences from its own energy, food, predator, social, hazard, kin, tech and sickness state. Nearby listeners ground heard sounds against their own situation.");
+        ui.separator();
+        ui.heading("Legacy Diplomacy Tracker (16 Syllables)");
         ui.label(format!(
             "Total Utterances: {}",
             self.sim.beings.language_tracker.total_utterances

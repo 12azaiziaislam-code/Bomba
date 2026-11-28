@@ -4,6 +4,7 @@ use crate::sim::fauna::{FaunaWorld, SpatialGrid};
 use crate::sim::hazards::HazardsSystem;
 use crate::sim::language::{quantize_word, CommContext, LanguageTracker, Lexicon, WordEntryStats};
 use crate::sim::planet::{Biome, Planet, GRID_H, GRID_W};
+use crate::sim::proto_language::{ContextVec, ProtoLexicon, SoundSeq};
 use crate::sim::social::{act_term, concept_term, SocialPolicy, Utterance, NUM_TERMS};
 use crate::ui::pixel_sprites::ReactionEmote;
 use rand::rngs::StdRng;
@@ -161,6 +162,15 @@ pub struct BeingSnapshot {
     pub bio: Vec<String>,
     pub brain: NeuralBrain,
     pub lexicon: Lexicon,
+    /// This individual's open-ended invented vocabulary.
+    pub proto_lexicon: ProtoLexicon,
+    /// Most recent invented sound and the situation that produced it.
+    pub last_sound: Option<SoundSeq>,
+    pub last_sound_context: Option<ContextVec>,
+    /// Most recent sound this individual heard from a nearby speaker.
+    pub heard_sound: Option<SoundSeq>,
+    pub heard_sound_context: Option<ContextVec>,
+    pub heard_sound_reward: f32,
     pub last_outputs: [f32; NUM_OUTPUTS],
 }
 
@@ -173,9 +183,12 @@ struct BeingDecision {
     speaking: bool,
     spoken_word: u8,
     spoken_ctx: CommContext,
+    /// Situation vector used to invent/reuse this tick's open sound.
+    proto_context: ContextVec,
     heard_word: Option<u8>,
     heard_meaning: f32,
     heard_pos: Option<(f32, f32, CommContext, f32)>,
+    heard_speaker_idx: Option<usize>,
     nearest_kin_idx: Option<(usize, f32)>,
     prey_target: Option<usize>,
     pred_near_d2: f32,
@@ -317,6 +330,14 @@ pub struct BeingsWorld {
     pub genome: Vec<BeingGenome>,
     pub brains: Vec<NeuralBrain>,
     pub lexicons: Vec<Lexicon>,
+    /// Per-individual open-ended proto-language. The old `Lexicon` above is
+    /// kept for the fixed Concept/SpeechAct diplomacy layer.
+    pub proto_lexicons: Vec<ProtoLexicon>,
+    pub last_sound: Vec<Option<SoundSeq>>,
+    pub last_sound_context: Vec<Option<ContextVec>>,
+    pub heard_sound: Vec<Option<SoundSeq>>,
+    pub heard_sound_context: Vec<Option<ContextVec>>,
+    pub heard_sound_reward: Vec<f32>,
 
     // Communication & Cognitive Memory
     pub speaking: Vec<bool>,
@@ -429,6 +450,12 @@ impl BeingsWorld {
             genome: Vec::with_capacity(2048),
             brains: Vec::with_capacity(2048),
             lexicons: Vec::with_capacity(2048),
+            proto_lexicons: Vec::with_capacity(2048),
+            last_sound: Vec::with_capacity(2048),
+            last_sound_context: Vec::with_capacity(2048),
+            heard_sound: Vec::with_capacity(2048),
+            heard_sound_context: Vec::with_capacity(2048),
+            heard_sound_reward: Vec::with_capacity(2048),
             speaking: Vec::with_capacity(2048),
             spoken_word: Vec::with_capacity(2048),
             spoken_ctx: Vec::with_capacity(2048),
@@ -563,6 +590,7 @@ impl BeingsWorld {
                     g,
                     b,
                     lex,
+                    ProtoLexicon::new(),
                     0.0,
                     0,
                     None,
@@ -591,6 +619,7 @@ impl BeingsWorld {
         genome: BeingGenome,
         brain: NeuralBrain,
         lexicon: Lexicon,
+        proto_lexicon: ProtoLexicon,
         recovered_imm: f32,
         discoveries: u16,
         tribe_id: Option<u32>,
@@ -618,6 +647,12 @@ impl BeingsWorld {
         self.genome.push(genome);
         self.brains.push(brain);
         self.lexicons.push(lexicon);
+        self.proto_lexicons.push(proto_lexicon);
+        self.last_sound.push(None);
+        self.last_sound_context.push(None);
+        self.heard_sound.push(None);
+        self.heard_sound_context.push(None);
+        self.heard_sound_reward.push(0.0);
         self.speaking.push(false);
         self.spoken_word.push(0);
         self.spoken_ctx.push(CommContext::Gather);
@@ -805,9 +840,11 @@ impl BeingsWorld {
                         speaking: false,
                         spoken_word: 0,
                         spoken_ctx: CommContext::Gather,
+                        proto_context: ContextVec::ZERO,
                         heard_word: None,
                         heard_meaning: 0.0,
                         heard_pos: None,
+                        heard_speaker_idx: None,
                         nearest_kin_idx: None,
                         prey_target: None,
                         pred_near_d2: 999.0,
@@ -909,7 +946,9 @@ impl BeingsWorld {
                 let mut heard_word = None;
                 let mut heard_meaning = 0.0_f32;
                 let mut heard_pos = None;
+                let mut heard_speaker_idx = None;
                 if let Some((sp_idx, w)) = speaker_res {
+                    heard_speaker_idx = Some(sp_idx);
                     heard_word = Some(w);
                     let (dom_ctx, conf) = lexicons[i].dominant_meaning(w as usize);
                     heard_meaning = match dom_ctx {
@@ -936,6 +975,17 @@ impl BeingsWorld {
                 };
                 let hazard_here = hazards_ref.hazard_at(qx, qy);
                 let tech_norm = (discoveries[i].count_ones() as f32) / 14.0;
+                let proto_context = proto_context_from_state(
+                    (energies[i] / max_energies[i]).clamp(0.0, 1.0),
+                    local_food,
+                    mem_fstr[i],
+                    pred_dist_norm,
+                    social_needs[i],
+                    hazard_here,
+                    nearby_kin,
+                    tech_norm,
+                    sickness,
+                );
 
                 let (home_dist, home_dir) = if home_ids[i].is_some() {
                     let hdx = SpatialGrid::wrapped_dx(qx, hxs[i]);
@@ -1075,9 +1125,11 @@ impl BeingsWorld {
                     speaking: is_speaking,
                     spoken_word: word,
                     spoken_ctx: ctx,
+                    proto_context,
                     heard_word,
                     heard_meaning,
                     heard_pos,
+                    heard_speaker_idx,
                     nearest_kin_idx,
                     prey_target,
                     pred_near_d2,
@@ -1099,6 +1151,22 @@ impl BeingsWorld {
             })
             .collect_into_vec(&mut decisions);
 
+        // Open-ended speech is generated sequentially after the parallel brain
+        // pass because inventing/strengthening a word mutates the speaker's
+        // private lexicon and the world RNG. Every speaking being gets exactly
+        // one sound this tick; listeners can then ground it against their own
+        // situation vector.
+        let mut tick_sounds: Vec<Option<SoundSeq>> = vec![None; n];
+        let mut tick_sound_contexts: Vec<Option<ContextVec>> = vec![None; n];
+        for i in 0..n {
+            if decisions[i].speaking {
+                let ctx = decisions[i].proto_context;
+                let sound = self.proto_lexicons[i].say(ctx, &mut self.rng);
+                tick_sounds[i] = Some(sound);
+                tick_sound_contexts[i] = Some(ctx);
+            }
+        }
+
         let mut dead = vec![false; n];
         let mut prey_killed = Vec::new();
         let mut newborns: Vec<(
@@ -1115,6 +1183,7 @@ impl BeingsWorld {
             BeingGenome,
             NeuralBrain,
             Lexicon,
+            ProtoLexicon,
             f32,
             u16,
             Option<u32>,
@@ -1139,9 +1208,48 @@ impl BeingsWorld {
                 self.skipped_think_count += 1;
             }
 
+            if let Some(sound) = tick_sounds[i] {
+                self.last_sound[i] = Some(sound);
+                self.last_sound_context[i] = tick_sound_contexts[i];
+            }
+
+            // Ground the heard sound against this listener's own situation.
+            // Agreement between speaker and listener contexts is the reward
+            // signal that lets dialects converge instead of staying noise.
+            let mut heard_sound = None;
+            let mut heard_sound_context = None;
+            let mut heard_sound_reward = 0.0;
+            if let Some(spk) = dec.heard_speaker_idx {
+                if spk < n && spk != i {
+                    if let Some(sound) = tick_sounds[spk].or(self.last_sound[spk]) {
+                        let speaker_ctx = tick_sound_contexts[spk]
+                            .or(self.last_sound_context[spk])
+                            .unwrap_or(dec.proto_context);
+                        let my_ctx = dec.proto_context;
+                        let dx = SpatialGrid::wrapped_dx(self.x[i], self.x[spk]);
+                        let dy = self.y[spk] - self.y[i];
+                        let dist = (dx * dx + dy * dy).sqrt();
+                        let range = self.genome[i].sensor_range.max(1.0);
+                        let proximity = (1.0 - dist / range).clamp(0.0, 1.0);
+                        let agreement = (1.0 - speaker_ctx.distance(my_ctx) * 0.7).clamp(-0.5, 1.0);
+                        let reward = (agreement * 0.75 + proximity * 0.25).clamp(-0.5, 1.0);
+                        self.proto_lexicons[i].hear(sound, my_ctx, reward);
+                        heard_sound = Some(sound);
+                        heard_sound_context = Some(speaker_ctx);
+                        heard_sound_reward = reward;
+                    }
+                }
+            }
+            if let Some(sound) = heard_sound {
+                self.heard_sound[i] = Some(sound);
+                self.heard_sound_context[i] = heard_sound_context;
+                self.heard_sound_reward[i] = heard_sound_reward;
+            }
+
             // A slow social hunger: isolation raises it, conversation and
             // companionship lower it. It feeds directly into the brain.
-            let social_delta = if dec.speaking || dec.heard_word.is_some() {
+            let social_delta = if dec.speaking || dec.heard_word.is_some() || heard_sound.is_some()
+            {
                 -0.30 * sim_dt
             } else if dec.nearest_kin_idx.is_some() {
                 0.002 * sim_dt
@@ -1543,6 +1651,7 @@ impl BeingsWorld {
                 let child_genome = self.genome[i].mutate(&mut self.rng);
                 let child_brain = self.brains[i].offspring_mutated(&mut self.rng);
                 let child_lex = self.lexicons[i].inherit(&mut self.rng);
+                let child_proto_lex = self.proto_lexicons[i].inherit(&mut self.rng);
                 let child_rec_imm = (self.recovered_immunity[i] * 0.45).clamp(0.0, 0.5);
                 // Children only retain simple domestic skills from parents (must learn advanced tech!)
                 let child_disc = self.discoveries[i]
@@ -1581,6 +1690,7 @@ impl BeingsWorld {
                     child_genome,
                     child_brain,
                     child_lex,
+                    child_proto_lex,
                     child_rec_imm,
                     child_disc,
                     self.tribe_id[i],
@@ -1624,6 +1734,12 @@ impl BeingsWorld {
                 self.genome.swap_remove(i);
                 self.brains.swap_remove(i);
                 self.lexicons.swap_remove(i);
+                self.proto_lexicons.swap_remove(i);
+                self.last_sound.swap_remove(i);
+                self.last_sound_context.swap_remove(i);
+                self.heard_sound.swap_remove(i);
+                self.heard_sound_context.swap_remove(i);
+                self.heard_sound_reward.swap_remove(i);
                 self.speaking.swap_remove(i);
                 self.spoken_word.swap_remove(i);
                 self.spoken_ctx.swap_remove(i);
@@ -1689,6 +1805,7 @@ impl BeingsWorld {
             g,
             b,
             lex,
+            proto_lex,
             rec_imm,
             disc,
             tid,
@@ -1698,8 +1815,8 @@ impl BeingsWorld {
         ) in newborns
         {
             self.push_being(
-                nm, pers, cult, er, px, py, ang, e, max_e, gen, g, b, lex, rec_imm, disc, tid, hid,
-                bmsg,
+                nm, pers, cult, er, px, py, ang, e, max_e, gen, g, b, lex, proto_lex, rec_imm,
+                disc, tid, hid, bmsg,
             );
             let last = self.ids.len() - 1;
             self.social_policies[last] = policy;
@@ -1942,9 +2059,44 @@ impl BeingsWorld {
             bio: self.bios[idx].iter().cloned().collect(),
             brain: self.brains[idx].clone(),
             lexicon: self.lexicons[idx].clone(),
+            proto_lexicon: self.proto_lexicons[idx].clone(),
+            last_sound: self.last_sound[idx],
+            last_sound_context: self.last_sound_context[idx],
+            heard_sound: self.heard_sound[idx],
+            heard_sound_context: self.heard_sound_context[idx],
+            heard_sound_reward: self.heard_sound_reward[idx],
             last_outputs: self.last_outputs[idx],
         })
     }
+}
+
+/// Map a creature's real situation to the fixed eight-axis context vector
+/// consumed by `ProtoLexicon::say` / `hear`.
+#[allow(clippy::too_many_arguments)]
+fn proto_context_from_state(
+    energy_frac: f32,
+    local_food: f32,
+    remembered_food: f32,
+    predator_signal: f32,
+    social_need: f32,
+    hazard: f32,
+    nearby_kin: usize,
+    tech_norm: f32,
+    sickness: f32,
+) -> ContextVec {
+    let signed = |x: f32| (x.clamp(-1.0, 1.0) * 1000.0) as i16;
+    let food = (local_food * 0.70 + remembered_food * 0.30).clamp(0.0, 1.0);
+    let kin = (nearby_kin as f32 / 8.0).clamp(0.0, 1.0);
+    ContextVec::new([
+        signed(energy_frac * 2.0 - 1.0),
+        signed(food * 2.0 - 1.0),
+        signed(predator_signal * 2.0 - 1.0),
+        signed(social_need * 2.0 - 1.0),
+        signed(hazard * 2.0 - 1.0),
+        signed(kin * 2.0 - 1.0),
+        signed(tech_norm * 2.0 - 1.0),
+        signed(sickness * 2.0 - 1.0),
+    ])
 }
 
 #[inline]

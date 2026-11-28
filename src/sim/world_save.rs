@@ -25,6 +25,9 @@ use crate::sim::hazards::{
 };
 use crate::sim::language::{CommContext, LanguageTracker, Lexicon, WordEntryStats, SYLLABLES};
 use crate::sim::planet::{GRID_H, GRID_W};
+use crate::sim::proto_language::{
+    ContextVec, LexEntry, ProtoLexicon, SoundSeq, CONTEXT_DIM, MAX_ENTRIES, MAX_SEQ, PHONEMES,
+};
 use crate::sim::social::{
     Concept, SocialPolicy, SocialStats, SpeechAct, TribeLanguage, TribeRelation, Utterance,
     NUM_ACTS, NUM_POLICY_FEATURES, NUM_TERMS,
@@ -44,7 +47,10 @@ use std::io::{BufReader, BufWriter, ErrorKind, Read, Write};
 use std::path::Path;
 
 pub const WORLD_MAGIC: &[u8; 8] = b"GENWRLD1";
-pub const WORLD_VERSION: u16 = 1;
+/// v2 adds per-being proto-language lexicons and last heard/spoken sounds.
+/// v1 files remain readable: their beings simply start with empty lexicons.
+pub const WORLD_VERSION: u16 = 2;
+const MIN_WORLD_VERSION: u16 = 1;
 const END_MAGIC: &[u8; 4] = b"ENDW";
 
 const MAX_BEINGS: usize = 200_000;
@@ -245,7 +251,7 @@ pub fn read_world_seed(path: impl AsRef<Path>) -> std::io::Result<u64> {
         return Err(invalid("not a Genesis world file"));
     }
     let version = d.u16()?;
-    if version != WORLD_VERSION {
+    if !(MIN_WORLD_VERSION..=WORLD_VERSION).contains(&version) {
         return Err(invalid("unsupported world file version"));
     }
     d.u64()
@@ -299,7 +305,7 @@ pub fn load_world(path: impl AsRef<Path>, sim: &mut Simulation) -> std::io::Resu
         return Err(invalid("not a Genesis world file"));
     }
     let version = d.u16()?;
-    if version != WORLD_VERSION {
+    if !(MIN_WORLD_VERSION..=WORLD_VERSION).contains(&version) {
         return Err(invalid("unsupported world file version"));
     }
 
@@ -314,7 +320,7 @@ pub fn load_world(path: impl AsRef<Path>, sim: &mut Simulation) -> std::io::Resu
     read_solar(&mut d, sim)?;
     read_planet(&mut d, sim)?;
     read_fauna(&mut d, sim)?;
-    let beings = read_beings(&mut d, sim)?;
+    let beings = read_beings(&mut d, sim, version)?;
     read_civ(&mut d, sim)?;
     read_space(&mut d, sim)?;
     read_hazards(&mut d, sim)?;
@@ -626,6 +632,12 @@ fn write_beings<W: Write>(e: &mut Enc<W>, b: &BeingsWorld) -> std::io::Result<()
         write_opt_utterance(e, b.last_spoken[i])?;
         write_opt_utterance(e, b.heard_utterance[i])?;
         write_policy(e, &b.social_policies[i])?;
+        write_proto_lexicon(e, &b.proto_lexicons[i])?;
+        write_opt_sound(e, b.last_sound[i])?;
+        write_opt_context(e, b.last_sound_context[i])?;
+        write_opt_sound(e, b.heard_sound[i])?;
+        write_opt_context(e, b.heard_sound_context[i])?;
+        e.f32(b.heard_sound_reward[i])?;
         e.f32(b.mem_food_x[i])?;
         e.f32(b.mem_food_y[i])?;
         e.f32(b.mem_food_str[i])?;
@@ -681,7 +693,11 @@ fn write_beings<W: Write>(e: &mut Enc<W>, b: &BeingsWorld) -> std::io::Result<()
     Ok(())
 }
 
-fn read_beings<R: Read>(d: &mut Dec<R>, sim: &mut Simulation) -> std::io::Result<usize> {
+fn read_beings<R: Read>(
+    d: &mut Dec<R>,
+    sim: &mut Simulation,
+    version: u16,
+) -> std::io::Result<usize> {
     let n = d.count(MAX_BEINGS)?;
     let b = &mut sim.beings;
     b.ids.clear();
@@ -700,6 +716,12 @@ fn read_beings<R: Read>(d: &mut Dec<R>, sim: &mut Simulation) -> std::io::Result
     b.genome.clear();
     b.brains.clear();
     b.lexicons.clear();
+    b.proto_lexicons.clear();
+    b.last_sound.clear();
+    b.last_sound_context.clear();
+    b.heard_sound.clear();
+    b.heard_sound_context.clear();
+    b.heard_sound_reward.clear();
     b.speaking.clear();
     b.spoken_word.clear();
     b.spoken_ctx.clear();
@@ -795,6 +817,21 @@ fn read_beings<R: Read>(d: &mut Dec<R>, sim: &mut Simulation) -> std::io::Result
         b.last_spoken.push(read_opt_utterance(d)?);
         b.heard_utterance.push(read_opt_utterance(d)?);
         b.social_policies.push(read_policy(d)?);
+        if version >= 2 {
+            b.proto_lexicons.push(read_proto_lexicon(d)?);
+            b.last_sound.push(read_opt_sound(d)?);
+            b.last_sound_context.push(read_opt_context(d)?);
+            b.heard_sound.push(read_opt_sound(d)?);
+            b.heard_sound_context.push(read_opt_context(d)?);
+            b.heard_sound_reward.push(d.f32()?);
+        } else {
+            b.proto_lexicons.push(ProtoLexicon::new());
+            b.last_sound.push(None);
+            b.last_sound_context.push(None);
+            b.heard_sound.push(None);
+            b.heard_sound_context.push(None);
+            b.heard_sound_reward.push(0.0);
+        }
         b.mem_food_x.push(d.f32()?);
         b.mem_food_y.push(d.f32()?);
         b.mem_food_str.push(d.f32()?);
@@ -993,6 +1030,119 @@ fn read_policy<R: Read>(d: &mut Dec<R>) -> std::io::Result<SocialPolicy> {
     Ok(SocialPolicy {
         weights,
         learning_rate: d.f32()?,
+    })
+}
+
+fn write_sound<W: Write>(e: &mut Enc<W>, s: SoundSeq) -> std::io::Result<()> {
+    e.u8(s.len)?;
+    for &p in s.phones.iter().take(s.len as usize) {
+        e.u8(p)?;
+    }
+    Ok(())
+}
+
+fn read_sound<R: Read>(d: &mut Dec<R>) -> std::io::Result<SoundSeq> {
+    let len = d.u8()?;
+    if len == 0 || len as usize > MAX_SEQ {
+        return Err(invalid("invalid sound length in world file"));
+    }
+    let mut phones = [0u8; MAX_SEQ];
+    for p in phones.iter_mut().take(len as usize) {
+        let v = d.u8()?;
+        if v as usize >= PHONEMES.len() {
+            return Err(invalid("invalid phoneme index in world file"));
+        }
+        *p = v;
+    }
+    SoundSeq::from_parts(len, phones).ok_or_else(|| invalid("invalid sound in world file"))
+}
+
+fn write_opt_sound<W: Write>(e: &mut Enc<W>, s: Option<SoundSeq>) -> std::io::Result<()> {
+    match s {
+        Some(sound) => {
+            e.bool(true)?;
+            write_sound(e, sound)
+        }
+        None => e.bool(false),
+    }
+}
+
+fn read_opt_sound<R: Read>(d: &mut Dec<R>) -> std::io::Result<Option<SoundSeq>> {
+    if d.bool()? {
+        Ok(Some(read_sound(d)?))
+    } else {
+        Ok(None)
+    }
+}
+
+fn write_context<W: Write>(e: &mut Enc<W>, c: ContextVec) -> std::io::Result<()> {
+    for v in c.v {
+        e.i16(v)?;
+    }
+    Ok(())
+}
+
+fn read_context<R: Read>(d: &mut Dec<R>) -> std::io::Result<ContextVec> {
+    let mut v = [0i16; CONTEXT_DIM];
+    for x in &mut v {
+        *x = d.i16()?;
+    }
+    Ok(ContextVec::new(v))
+}
+
+fn write_opt_context<W: Write>(e: &mut Enc<W>, c: Option<ContextVec>) -> std::io::Result<()> {
+    match c {
+        Some(ctx) => {
+            e.bool(true)?;
+            write_context(e, ctx)
+        }
+        None => e.bool(false),
+    }
+}
+
+fn read_opt_context<R: Read>(d: &mut Dec<R>) -> std::io::Result<Option<ContextVec>> {
+    if d.bool()? {
+        Ok(Some(read_context(d)?))
+    } else {
+        Ok(None)
+    }
+}
+
+fn write_proto_lexicon<W: Write>(e: &mut Enc<W>, lex: &ProtoLexicon) -> std::io::Result<()> {
+    let n = lex.entries.len().min(MAX_ENTRIES);
+    e.u32(n as u32)?;
+    for entry in lex.entries.iter().take(n) {
+        write_sound(e, entry.sound)?;
+        write_context(e, entry.context)?;
+        e.f32(entry.strength.clamp(0.0, 1.0))?;
+        e.u32(entry.uses)?;
+    }
+    e.u64(lex.invented)?;
+    e.u64(lex.learned)?;
+    Ok(())
+}
+
+fn read_proto_lexicon<R: Read>(d: &mut Dec<R>) -> std::io::Result<ProtoLexicon> {
+    let n = d.count(MAX_ENTRIES)?;
+    let mut entries = Vec::with_capacity(n);
+    for _ in 0..n {
+        let sound = read_sound(d)?;
+        let context = read_context(d)?;
+        let strength = d.f32()?.clamp(0.0, 1.0);
+        let uses = d.u32()?;
+        entries.push(LexEntry {
+            sound,
+            context,
+            strength,
+            uses,
+        });
+    }
+    let invented = d.u64()?;
+    let learned = d.u64()?;
+    Ok(ProtoLexicon {
+        entries,
+        invented,
+        learned,
     })
 }
 
@@ -2212,6 +2362,14 @@ mod tests {
         sim.beings.x[0] = 123.5;
         sim.beings.energy[0] = 42.25;
         sim.beings.bios[0].push_back("round trip".to_string());
+        let proto_ctx = ContextVec::new([420, 700, -600, 200, -800, 300, -150, -900]);
+        let mut proto_rng = StdRng::seed_from_u64(0xA11CE);
+        let sound = sim.beings.proto_lexicons[0].say(proto_ctx, &mut proto_rng);
+        sim.beings.last_sound[0] = Some(sound);
+        sim.beings.last_sound_context[0] = Some(proto_ctx);
+        sim.beings.heard_sound[1] = Some(sound);
+        sim.beings.heard_sound_context[1] = Some(proto_ctx);
+        sim.beings.heard_sound_reward[1] = 0.65;
         sim
     }
 
@@ -2299,6 +2457,19 @@ mod tests {
         assert_eq!(loaded.beings.x[0], 123.5);
         assert_eq!(loaded.beings.energy[0], 42.25);
         assert_eq!(loaded.beings.bios[0].back().unwrap(), "round trip");
+        assert_eq!(
+            loaded.beings.proto_lexicons[0].len(),
+            sim.beings.proto_lexicons[0].len()
+        );
+        assert_eq!(
+            loaded.beings.last_sound[0].map(|s| s.text()),
+            sim.beings.last_sound[0].map(|s| s.text())
+        );
+        assert_eq!(
+            loaded.beings.heard_sound[1].map(|s| s.text()),
+            sim.beings.heard_sound[1].map(|s| s.text())
+        );
+        assert!((loaded.beings.heard_sound_reward[1] - 0.65).abs() < 1e-6);
         assert_eq!(loaded.planet.temp[42], 12.25);
         assert_eq!(loaded.planet.road[45], 3);
         assert_eq!(loaded.space.total_launches, 4);
