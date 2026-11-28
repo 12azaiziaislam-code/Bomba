@@ -97,6 +97,17 @@ pub struct SocietyInputs {
     pub leader_ambition: f32,
 }
 
+/// Material and security pressures that a war economy imposes on a polity.
+/// Kept separate from `SocietyInputs` so conflict can report every step while
+/// the slower institutional census still runs on its own cadence.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ConflictStress {
+    pub war_pressure: f32,
+    pub resource_scarcity: f32,
+    pub refugee_ratio: f32,
+    pub battle_deaths: f32,
+}
+
 impl SocietyInputs {
     pub fn hunger_ratio(&self) -> f32 {
         if self.population == 0 {
@@ -405,6 +416,30 @@ impl Institutions {
             .get(&tribe_id)
             .map(|p| p.inequality)
             .unwrap_or(0.0)
+    }
+
+    /// War and scarcity erode consent and harden the state. Effects are small
+    /// per step and clamped: a war can make a government unpopular and more
+    /// repressive, but it cannot directly rewrite the regime. Coups and
+    /// revolutions still have to pass the normal pressure tests.
+    pub fn apply_conflict_stress(&mut self, tribe_id: u32, stress: ConflictStress, dt_days: f32) {
+        let dt = dt_days.clamp(0.0, 4.0);
+        if dt <= 0.0 {
+            return;
+        }
+        let polity = self.ensure_polity(tribe_id, None);
+        let war = stress.war_pressure.clamp(0.0, 1.0);
+        let scarcity = stress.resource_scarcity.clamp(0.0, 1.0);
+        let refugees = stress.refugee_ratio.clamp(0.0, 1.0);
+        let deaths = (stress.battle_deaths / 500.0).clamp(0.0, 1.0);
+        let drag = war * 0.55 + scarcity * 0.25 + refugees * 0.15 + deaths * 0.05;
+        polity.legitimacy = (polity.legitimacy - drag * 0.010 * dt).clamp(0.0, 1.0);
+        polity.repression = (polity.repression + (war * 0.007 + refugees * 0.004) * dt)
+            .clamp(0.0, 1.0);
+        polity.crime =
+            (polity.crime + (scarcity * 0.010 + refugees * 0.006) * dt).clamp(0.0, 1.0);
+        polity.leader_ambition =
+            (polity.leader_ambition + war * 0.004 * dt).clamp(0.0, 1.0);
     }
 
     fn update_beliefs(&mut self, inputs: &SocietyInputs) {
