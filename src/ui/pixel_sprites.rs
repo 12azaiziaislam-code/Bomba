@@ -1,4 +1,4 @@
-use crate::sim::civilization::{BuildingKind, CultureStyle, TechEra};
+use crate::sim::civilization::{BuildingKind, CitizenRole, CultureStyle, TechEra};
 use crate::sim::fauna::Species;
 use eframe::egui::{self, ColorImage, TextureHandle, TextureOptions};
 
@@ -35,6 +35,39 @@ impl PixelCanvas {
                 self.set(px, py, c);
             }
         }
+    }
+
+    /// Source-over alpha blend. Used for translucent greenhouse glass, snow
+    /// and soot that must reveal the pixels already painted beneath them.
+    pub fn blend(&mut self, x: i32, y: i32, c: [u8; 4]) {
+        if x < 0 || y < 0 || (x as usize) >= self.w || (y as usize) >= self.h {
+            return;
+        }
+        let sa = c[3] as u32;
+        if sa == 0 {
+            return;
+        }
+        if sa >= 255 {
+            self.set(x, y, c);
+            return;
+        }
+        let i = ((y as usize) * self.w + (x as usize)) * 4;
+        let da = self.data[i + 3] as u32;
+        let out_a = sa + da * (255 - sa) / 255;
+        if out_a == 0 {
+            return;
+        }
+        for k in 0..3 {
+            let s = c[k] as u32;
+            let d = self.data[i + k] as u32;
+            self.data[i + k] = ((s * sa + d * da * (255 - sa) / 255) / out_a) as u8;
+        }
+        self.data[i + 3] = out_a as u8;
+    }
+
+    #[allow(dead_code)]
+    pub fn opaque_count(&self) -> usize {
+        self.data.chunks_exact(4).filter(|p| p[3] > 0).count()
     }
 
     pub fn fill_circle(&mut self, cx: i32, cy: i32, r: i32, c: [u8; 4]) {
@@ -95,6 +128,516 @@ pub enum ReactionEmote {
     Study,     // 📖 Studying at Academy
 }
 
+/// Coarse prosperity band used to pick richer trims, extra windows, awnings,
+/// gardens and machinery without adding per-building economy state.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum WealthTier {
+    Humble = 0,
+    Comfortable = 1,
+    Wealthy = 2,
+}
+
+impl WealthTier {
+    pub const ALL: [WealthTier; 3] = [
+        WealthTier::Humble,
+        WealthTier::Comfortable,
+        WealthTier::Wealthy,
+    ];
+
+    #[inline]
+    pub fn index(self) -> usize {
+        self as usize
+    }
+
+    #[allow(dead_code)]
+    pub fn name(self) -> &'static str {
+        match self {
+            WealthTier::Humble => "Humble",
+            WealthTier::Comfortable => "Comfortable",
+            WealthTier::Wealthy => "Wealthy",
+        }
+    }
+
+    /// Tribal stock per citizen. Thresholds are deliberately forgiving: the
+    /// visual tier is a flavour layer, not an economic rule.
+    pub fn from_tribe_score(score: f32) -> Self {
+        if score >= 26.0 {
+            WealthTier::Wealthy
+        } else if score >= 8.0 {
+            WealthTier::Comfortable
+        } else {
+            WealthTier::Humble
+        }
+    }
+
+    /// Personal wealth accumulates in much smaller increments (trade, gifts,
+    /// inheritance), so it gets its own thresholds.
+    pub fn from_personal_wealth(wealth: f32) -> Self {
+        if wealth >= 20.0 {
+            WealthTier::Wealthy
+        } else if wealth >= 5.0 {
+            WealthTier::Comfortable
+        } else {
+            WealthTier::Humble
+        }
+    }
+}
+
+/// Construction material family. Era selects a sensible default and wealth
+/// can upgrade it by one step. Explicit materials are also supported so the
+/// sprite sheet can be previewed and tested across the whole matrix.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BuildingMaterial {
+    Thatch = 0,
+    Timber = 1,
+    Brick = 2,
+    Stone = 3,
+    Concrete = 4,
+    SteelGlass = 5,
+}
+
+impl BuildingMaterial {
+    pub const ALL: [BuildingMaterial; 6] = [
+        BuildingMaterial::Thatch,
+        BuildingMaterial::Timber,
+        BuildingMaterial::Brick,
+        BuildingMaterial::Stone,
+        BuildingMaterial::Concrete,
+        BuildingMaterial::SteelGlass,
+    ];
+
+    #[inline]
+    pub fn index(self) -> usize {
+        self as usize
+    }
+
+    #[allow(dead_code)]
+    pub fn name(self) -> &'static str {
+        match self {
+            BuildingMaterial::Thatch => "Thatch",
+            BuildingMaterial::Timber => "Timber",
+            BuildingMaterial::Brick => "Brick",
+            BuildingMaterial::Stone => "Stone",
+            BuildingMaterial::Concrete => "Concrete",
+            BuildingMaterial::SteelGlass => "Steel & Glass",
+        }
+    }
+
+    fn from_index(index: usize) -> Self {
+        match index {
+            0 => BuildingMaterial::Thatch,
+            1 => BuildingMaterial::Timber,
+            2 => BuildingMaterial::Brick,
+            3 => BuildingMaterial::Stone,
+            4 => BuildingMaterial::Concrete,
+            _ => BuildingMaterial::SteelGlass,
+        }
+    }
+
+    /// Wealth upgrades the material family, but never beyond what the era can
+    /// plausibly manufacture. Era is therefore visible even when two eras
+    /// share the same wealth tier.
+    pub fn for_era(era: TechEra, wealth: WealthTier) -> Self {
+        let w = wealth.index();
+        let idx = match era {
+            TechEra::StoneAndFire => {
+                if w >= 2 {
+                    1
+                } else {
+                    0
+                }
+            }
+            TechEra::Agriculture => {
+                if w >= 1 {
+                    1
+                } else {
+                    0
+                }
+            }
+            TechEra::Medicine => {
+                if w >= 2 {
+                    2
+                } else {
+                    1
+                }
+            }
+            TechEra::Metallurgy => (1 + w).min(3),
+            TechEra::WritingAndSchools => (2 + w).min(4),
+            TechEra::Engineering => (3 + w).min(5),
+            TechEra::Computing => (4 + w).min(5),
+            TechEra::Aerospace => {
+                if w >= 1 {
+                    5
+                } else {
+                    4
+                }
+            }
+        };
+        Self::from_index(idx)
+    }
+
+    /// Building-specific correction on top of the era/wealth base material.
+    pub fn for_building(kind: BuildingKind, era: TechEra, wealth: WealthTier) -> Self {
+        let base = Self::for_era(era, wealth).index();
+        let idx = match kind {
+            // A hearth is always a stone ring; huts stay low-tech longer.
+            BuildingKind::Hearth => 3,
+            BuildingKind::Hut => base.min(1),
+            // Fields are fenced in timber; late wealthy farms become greenhouses.
+            BuildingKind::FarmPlot => {
+                if base >= 5 {
+                    5
+                } else {
+                    1
+                }
+            }
+            BuildingKind::Market => base.min(3),
+            BuildingKind::Clinic => base.clamp(2, 4),
+            BuildingKind::Academy => base.clamp(2, 4),
+            BuildingKind::Workshop => base.max(2),
+            BuildingKind::Lab => base.max(4),
+            BuildingKind::Launchpad => {
+                if base >= 5 {
+                    5
+                } else {
+                    4
+                }
+            }
+            BuildingKind::Estate => (base + 1).min(5),
+            BuildingKind::House => base,
+        };
+        Self::from_index(idx)
+    }
+}
+
+/// Small transparent sprites drawn above a completed building. They provide
+/// construction stages, war damage and cheap climate/season flavour without
+/// baking those states into every composite frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BuildingOverlay {
+    ScaffoldLow = 0,
+    ScaffoldMid,
+    ScaffoldHigh,
+    Crane,
+    DamageCracks,
+    DamageRoof,
+    DamageSoot,
+    Rubble,
+    SnowCap,
+    DustFilm,
+    Moss,
+    Flowers,
+}
+
+impl BuildingOverlay {
+    pub const ALL: [BuildingOverlay; 12] = [
+        BuildingOverlay::ScaffoldLow,
+        BuildingOverlay::ScaffoldMid,
+        BuildingOverlay::ScaffoldHigh,
+        BuildingOverlay::Crane,
+        BuildingOverlay::DamageCracks,
+        BuildingOverlay::DamageRoof,
+        BuildingOverlay::DamageSoot,
+        BuildingOverlay::Rubble,
+        BuildingOverlay::SnowCap,
+        BuildingOverlay::DustFilm,
+        BuildingOverlay::Moss,
+        BuildingOverlay::Flowers,
+    ];
+
+    #[inline]
+    pub fn index(self) -> usize {
+        self as usize
+    }
+
+    #[allow(dead_code)]
+    pub fn is_construction(self) -> bool {
+        matches!(
+            self,
+            BuildingOverlay::ScaffoldLow
+                | BuildingOverlay::ScaffoldMid
+                | BuildingOverlay::ScaffoldHigh
+                | BuildingOverlay::Crane
+        )
+    }
+}
+
+/// Cheap 16x20 ground/vegetation details. Tree snow frames line up exactly
+/// with the existing 16x20 tree sprites.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GroundDetail {
+    TreeSnowOak = 0,
+    TreeSnowPine,
+    TreeSnowPalm,
+    FlowersRed,
+    FlowersBlue,
+    FlowersYellow,
+    FlowersWhite,
+    GrassTuftA,
+    GrassTuftB,
+    GrassDry,
+    GrassLush,
+    RockSmall,
+    RockMossy,
+    Reeds,
+    LilyPad,
+    Cactus,
+    DesertShrub,
+    MushroomRed,
+    MushroomBrown,
+    Wheat,
+    Corn,
+    Pumpkin,
+    BerryBush,
+}
+
+impl GroundDetail {
+    pub const ALL: [GroundDetail; 23] = [
+        GroundDetail::TreeSnowOak,
+        GroundDetail::TreeSnowPine,
+        GroundDetail::TreeSnowPalm,
+        GroundDetail::FlowersRed,
+        GroundDetail::FlowersBlue,
+        GroundDetail::FlowersYellow,
+        GroundDetail::FlowersWhite,
+        GroundDetail::GrassTuftA,
+        GroundDetail::GrassTuftB,
+        GroundDetail::GrassDry,
+        GroundDetail::GrassLush,
+        GroundDetail::RockSmall,
+        GroundDetail::RockMossy,
+        GroundDetail::Reeds,
+        GroundDetail::LilyPad,
+        GroundDetail::Cactus,
+        GroundDetail::DesertShrub,
+        GroundDetail::MushroomRed,
+        GroundDetail::MushroomBrown,
+        GroundDetail::Wheat,
+        GroundDetail::Corn,
+        GroundDetail::Pumpkin,
+        GroundDetail::BerryBush,
+    ];
+
+    #[inline]
+    pub fn index(self) -> usize {
+        self as usize
+    }
+}
+
+/// Borrowed view into a packed sprite sheet. Keeping UVs in the atlas lets
+/// hundreds of procedural variants share a handful of GPU textures.
+#[derive(Clone, Copy)]
+pub struct SpriteFrame<'a> {
+    pub texture: &'a TextureHandle,
+    pub uv: egui::Rect,
+}
+
+/// A single GPU texture containing a regular grid of equally sized frames.
+/// Every frame has transparent margins, so NEAREST sampling cannot bleed
+/// neighbouring sprites when the camera zooms.
+pub struct SpriteSheet {
+    pub texture: TextureHandle,
+    pub cell_w: usize,
+    pub cell_h: usize,
+    pub cols: usize,
+    pub rows: usize,
+}
+
+impl SpriteSheet {
+    pub fn new(
+        texture: TextureHandle,
+        cell_w: usize,
+        cell_h: usize,
+        cols: usize,
+        rows: usize,
+    ) -> Self {
+        Self {
+            texture,
+            cell_w,
+            cell_h,
+            cols,
+            rows,
+        }
+    }
+
+    #[inline]
+    pub fn capacity(&self) -> usize {
+        self.cols * self.rows
+    }
+
+    pub fn frame(&self, index: usize) -> SpriteFrame<'_> {
+        let index = index.min(self.capacity().saturating_sub(1));
+        let col = index % self.cols;
+        let row = index / self.cols;
+        let width = (self.cols * self.cell_w) as f32;
+        let height = (self.rows * self.cell_h) as f32;
+        // Half-a-texel inset protects against linear/nearest edge sampling.
+        let inset = 0.02;
+        let x0 = (col * self.cell_w) as f32;
+        let y0 = (row * self.cell_h) as f32;
+        let uv = egui::Rect::from_min_max(
+            egui::pos2((x0 + inset) / width, (y0 + inset) / height),
+            egui::pos2(
+                (x0 + self.cell_w as f32 - inset) / width,
+                (y0 + self.cell_h as f32 - inset) / height,
+            ),
+        );
+        SpriteFrame {
+            texture: &self.texture,
+            uv,
+        }
+    }
+}
+
+// --- Packed sheet budget ----------------------------------------------------
+// Building composites: 11 kinds x 6 materials x 4 cultures x 3 wealth = 792
+// frames, plus 12 overlay/state frames in the unused tail of the same sheet.
+// Humanoids: 384 body/outfit frames + 8 heads + 8 hairs + 64 tools + 8 hats.
+// Details: 23 ground/vegetation frames. Three new textures in total.
+pub const BUILDING_VARIANT_FRAMES: usize = 11 * 6 * 4 * 3;
+pub const BUILDING_OVERLAY_FRAMES: usize = 12;
+pub const BUILDING_OVERLAY_BASE: usize = BUILDING_VARIANT_FRAMES;
+pub const BUILDING_SHEET_COLS: usize = 32;
+pub const BUILDING_SHEET_ROWS: usize = 32;
+pub const BUILDING_SHEET_FRAMES: usize = BUILDING_SHEET_COLS * BUILDING_SHEET_ROWS;
+pub const BUILDING_CELL: usize = 32;
+
+pub const HUMAN_BODY_FRAMES: usize = 4 * 4 * 4 * 3 * 2;
+pub const HUMAN_HEAD_BASE: usize = HUMAN_BODY_FRAMES;
+pub const HUMAN_HEAD_FRAMES: usize = 8;
+pub const HUMAN_HAIR_BASE: usize = HUMAN_HEAD_BASE + HUMAN_HEAD_FRAMES;
+pub const HUMAN_HAIR_FRAMES: usize = 8;
+pub const HUMAN_TOOL_BASE: usize = HUMAN_HAIR_BASE + HUMAN_HAIR_FRAMES;
+pub const HUMAN_TOOL_FRAMES: usize = 4 * 4 * 2 * 2;
+pub const HUMAN_HAT_BASE: usize = HUMAN_TOOL_BASE + HUMAN_TOOL_FRAMES;
+pub const HUMAN_HAT_FRAMES: usize = 8;
+pub const HUMAN_SHEET_FRAMES: usize = HUMAN_HAT_BASE + HUMAN_HAT_FRAMES;
+pub const HUMAN_CELL_W: usize = 20;
+pub const HUMAN_CELL_H: usize = 24;
+pub const HUMAN_SHEET_COLS: usize = 51;
+pub const HUMAN_SHEET_ROWS: usize = 16;
+
+pub const DETAIL_CELL_W: usize = 16;
+pub const DETAIL_CELL_H: usize = 20;
+pub const DETAIL_SHEET_COLS: usize = 16;
+pub const DETAIL_SHEET_ROWS: usize = 4;
+pub const DETAIL_SHEET_FRAMES: usize = DETAIL_SHEET_COLS * DETAIL_SHEET_ROWS;
+
+#[inline]
+fn culture_index(cult: CultureStyle) -> usize {
+    cult as usize
+}
+
+#[inline]
+fn building_kind_index(kind: BuildingKind) -> usize {
+    match kind {
+        BuildingKind::Hearth => 0,
+        BuildingKind::Hut => 1,
+        BuildingKind::House => 2,
+        BuildingKind::Estate => 3,
+        BuildingKind::FarmPlot => 4,
+        BuildingKind::Clinic => 5,
+        BuildingKind::Academy => 6,
+        BuildingKind::Workshop => 7,
+        BuildingKind::Lab => 8,
+        BuildingKind::Launchpad => 9,
+        BuildingKind::Market => 10,
+    }
+}
+
+#[inline]
+fn building_frame_index(
+    kind: BuildingKind,
+    material: BuildingMaterial,
+    cult: CultureStyle,
+    wealth: WealthTier,
+) -> usize {
+    ((building_kind_index(kind) * BuildingMaterial::ALL.len() + material.index()) * 4
+        + culture_index(cult))
+        * 3
+        + wealth.index()
+}
+
+#[inline]
+fn era_visual_tier(era: TechEra) -> usize {
+    match era {
+        TechEra::StoneAndFire => 0,
+        TechEra::Agriculture | TechEra::Medicine => 1,
+        TechEra::Metallurgy | TechEra::WritingAndSchools => 2,
+        TechEra::Engineering | TechEra::Computing | TechEra::Aerospace => 3,
+    }
+}
+
+#[inline]
+fn role_index(role: CitizenRole) -> usize {
+    role as usize
+}
+
+#[inline]
+fn humanoid_body_index(
+    tier: usize,
+    cult: CultureStyle,
+    role: CitizenRole,
+    wealth: WealthTier,
+    frame: usize,
+) -> usize {
+    ((((tier.min(3) * 4 + culture_index(cult)) * 4 + role_index(role)) * 3 + wealth.index()) * 2)
+        + (frame & 1)
+}
+
+#[inline]
+fn humanoid_tool_index(tier: usize, role: CitizenRole, has_tool: bool, frame: usize) -> usize {
+    (((tier.min(3) * 4 + role_index(role)) * 2 + usize::from(has_tool)) * 2) + (frame & 1)
+}
+
+fn humanoid_hat_index(era: TechEra, role: CitizenRole, wealth: WealthTier) -> Option<usize> {
+    let tier = era_visual_tier(era);
+    match role {
+        CitizenRole::Builder => {
+            if tier >= 3 {
+                Some(0)
+            } else if tier >= 1 {
+                Some(1)
+            } else {
+                None
+            }
+        }
+        CitizenRole::Forager => {
+            if tier >= 1 {
+                Some(if wealth == WealthTier::Wealthy { 7 } else { 2 })
+            } else {
+                None
+            }
+        }
+        CitizenRole::Scholar => {
+            if tier >= 2 {
+                Some(3)
+            } else if tier >= 1 {
+                Some(4)
+            } else {
+                None
+            }
+        }
+        CitizenRole::Healer => {
+            if tier >= 3 {
+                Some(5)
+            } else {
+                Some(4)
+            }
+        }
+    }
+}
+
+/// Stable small hash for per-building/per-citizen visual choices.
+pub fn variant_hash(seed: u64) -> u32 {
+    let mut x = seed.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    x ^= x >> 30;
+    x = x.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    x ^= x >> 27;
+    x = x.wrapping_mul(0x94D0_49BB_1331_11EB);
+    (x ^ (x >> 31)) as u32
+}
+
 pub struct SpriteAtlas {
     // Wildlife 2-frame sprites [species_idx][frame]
     pub wildlife: Vec<[TextureHandle; 2]>,
@@ -113,10 +656,21 @@ pub struct SpriteAtlas {
     // Planet pixel-art sprites [body_idx 0..8]
     pub planets: Vec<TextureHandle>,
     pub mars_terra_overlay: TextureHandle,
+
+    // Packed procedural variants. These three sheets replace what would
+    // otherwise be over a thousand individual GPU textures.
+    pub building_variants: SpriteSheet,
+    pub humanoid_parts: SpriteSheet,
+    pub ground_details: SpriteSheet,
 }
 
 impl SpriteAtlas {
     pub fn build(ctx: &egui::Context) -> Self {
+        debug_assert_eq!(BUILDING_VARIANT_FRAMES, 792);
+        debug_assert!(BUILDING_VARIANT_FRAMES + BUILDING_OVERLAY_FRAMES <= BUILDING_SHEET_FRAMES);
+        debug_assert!(HUMAN_SHEET_FRAMES <= HUMAN_SHEET_COLS * HUMAN_SHEET_ROWS);
+        debug_assert!(GroundDetail::ALL.len() <= DETAIL_SHEET_FRAMES);
+
         let outline = [18, 16, 22, 255];
 
         // 1. Wildlife 16x16 sprites (2 animation frames each)
@@ -219,6 +773,12 @@ impl SpriteAtlas {
         }
         let mars_terra_overlay = make_mars_terra_sprite().to_texture(ctx, "mars_terra_px");
 
+        // 9. Packed procedural variant sheets: all new era/culture/wealth/
+        // material art lives in three textures instead of hundreds.
+        let building_variants = build_building_variant_sheet(ctx, outline);
+        let humanoid_parts = build_humanoid_part_sheet(ctx, outline);
+        let ground_details = build_ground_detail_sheet(ctx, outline);
+
         Self {
             wildlife,
             humanoids,
@@ -229,6 +789,9 @@ impl SpriteAtlas {
             rockets,
             planets,
             mars_terra_overlay,
+            building_variants,
+            humanoid_parts,
+            ground_details,
         }
     }
 
@@ -246,13 +809,8 @@ impl SpriteAtlas {
     }
 
     pub fn humanoid_tex(&self, era: TechEra, cult: CultureStyle, frame: usize) -> &TextureHandle {
-        let tier = match era {
-            TechEra::StoneAndFire => 0,
-            TechEra::Agriculture | TechEra::Medicine => 1,
-            TechEra::Metallurgy | TechEra::WritingAndSchools => 2,
-            TechEra::Engineering | TechEra::Computing | TechEra::Aerospace => 3,
-        };
-        let ci = cult as usize;
+        let tier = era_visual_tier(era);
+        let ci = culture_index(cult);
         &self.humanoids[tier][ci][frame % 2]
     }
 
@@ -260,21 +818,265 @@ impl SpriteAtlas {
         &self.humanoids[4][3][frame % 2]
     }
 
+    /// Legacy single-texture API. Kept so menu dioramas and external callers
+    /// continue to work unchanged.
     pub fn building_tex(&self, kind: BuildingKind, cult: CultureStyle) -> &TextureHandle {
-        let bi = match kind {
-            BuildingKind::Hearth => 0,
-            BuildingKind::Hut => 1,
-            BuildingKind::House => 2,
-            BuildingKind::Estate => 3,
-            BuildingKind::FarmPlot => 4,
-            BuildingKind::Clinic => 5,
-            BuildingKind::Academy => 6,
-            BuildingKind::Workshop => 7,
-            BuildingKind::Lab => 8,
-            BuildingKind::Launchpad => 9,
-            BuildingKind::Market => 10,
+        &self.buildings[building_kind_index(kind)][culture_index(cult)]
+    }
+
+    /// Era/culture/wealth-aware building frame. Material is derived from the
+    /// era and wealth, then corrected per building kind (hearths are stone,
+    /// farms are timber/greenhouses, labs are concrete/steel-glass, ...).
+    pub fn building_variant(
+        &self,
+        kind: BuildingKind,
+        era: TechEra,
+        cult: CultureStyle,
+        wealth: WealthTier,
+    ) -> SpriteFrame<'_> {
+        let material = BuildingMaterial::for_building(kind, era, wealth);
+        self.building_variant_explicit(kind, material, cult, wealth)
+    }
+
+    /// Explicit material override for previews/tests and future biomes where
+    /// a settlement imports stone or glass regardless of its own era.
+    pub fn building_variant_explicit(
+        &self,
+        kind: BuildingKind,
+        material: BuildingMaterial,
+        cult: CultureStyle,
+        wealth: WealthTier,
+    ) -> SpriteFrame<'_> {
+        self.building_variants
+            .frame(building_frame_index(kind, material, cult, wealth))
+    }
+
+    #[allow(dead_code)]
+    pub fn building_material(
+        &self,
+        kind: BuildingKind,
+        era: TechEra,
+        wealth: WealthTier,
+    ) -> BuildingMaterial {
+        BuildingMaterial::for_building(kind, era, wealth)
+    }
+
+    pub fn building_overlay(&self, overlay: BuildingOverlay) -> SpriteFrame<'_> {
+        self.building_variants
+            .frame(BUILDING_OVERLAY_BASE + overlay.index())
+    }
+
+    /// Low/mid/high scaffold + crane selection from real construction progress.
+    pub fn construction_overlay(&self, progress: f32) -> SpriteFrame<'_> {
+        let overlay = if progress < 0.25 {
+            BuildingOverlay::Crane
+        } else if progress < 0.50 {
+            BuildingOverlay::ScaffoldLow
+        } else if progress < 0.80 {
+            BuildingOverlay::ScaffoldMid
+        } else {
+            BuildingOverlay::ScaffoldHigh
         };
-        &self.buildings[bi][cult as usize]
+        self.building_overlay(overlay)
+    }
+
+    /// Headless outfit layer: era tier x culture x role x wealth x walk frame.
+    pub fn humanoid_body(
+        &self,
+        era: TechEra,
+        cult: CultureStyle,
+        role: CitizenRole,
+        wealth: WealthTier,
+        frame: usize,
+    ) -> SpriteFrame<'_> {
+        self.humanoid_parts.frame(humanoid_body_index(
+            era_visual_tier(era),
+            cult,
+            role,
+            wealth,
+            frame,
+        ))
+    }
+
+    /// Grayscale head with baked eyes/brows/mouth. Tint with the citizen's
+    /// genome skin tone: dark facial pixels stay dark under multiply tint.
+    pub fn humanoid_head(&self, style: usize) -> SpriteFrame<'_> {
+        self.humanoid_parts
+            .frame(HUMAN_HEAD_BASE + style % HUMAN_HEAD_FRAMES)
+    }
+
+    /// Grayscale hair. Tint with the citizen's genome hair colour (blended
+    /// toward grey with age).
+    pub fn humanoid_hair(&self, style: usize) -> SpriteFrame<'_> {
+        self.humanoid_parts
+            .frame(HUMAN_HAIR_BASE + style % HUMAN_HAIR_FRAMES)
+    }
+
+    pub fn humanoid_tool(
+        &self,
+        era: TechEra,
+        role: CitizenRole,
+        has_tool: bool,
+        frame: usize,
+    ) -> SpriteFrame<'_> {
+        self.humanoid_parts.frame(
+            HUMAN_TOOL_BASE + humanoid_tool_index(era_visual_tier(era), role, has_tool, frame),
+        )
+    }
+
+    /// Role/era headwear. Returns None for stone-age or uncovered roles.
+    pub fn humanoid_hat(
+        &self,
+        era: TechEra,
+        role: CitizenRole,
+        wealth: WealthTier,
+    ) -> Option<SpriteFrame<'_>> {
+        let hat = humanoid_hat_index(era, role, wealth)?;
+        Some(
+            self.humanoid_parts
+                .frame(HUMAN_HAT_BASE + hat % HUMAN_HAT_FRAMES),
+        )
+    }
+
+    pub fn ground_detail(&self, detail: GroundDetail) -> SpriteFrame<'_> {
+        self.ground_details.frame(detail.index())
+    }
+
+    /// Snow overlay aligned with the legacy 16x20 tree sprites.
+    pub fn tree_snow(&self, tree_kind: usize) -> SpriteFrame<'_> {
+        let detail = match tree_kind {
+            1 => GroundDetail::TreeSnowPine,
+            2 => GroundDetail::TreeSnowPalm,
+            _ => GroundDetail::TreeSnowOak,
+        };
+        self.ground_detail(detail)
+    }
+
+    /// Debug contact sheet. It is intentionally not wired into normal play;
+    /// any future Art/Preview window can call this directly.
+    #[allow(dead_code)]
+    pub fn preview_gallery(&self, ui: &mut egui::Ui) {
+        let (rect, _) = ui.allocate_exact_size(egui::Vec2::new(880.0, 560.0), egui::Sense::hover());
+        let painter = ui.painter_at(rect);
+        painter.rect_filled(rect, 4.0, egui::Color32::from_rgb(14, 18, 24));
+        painter.text(
+            rect.left_top() + egui::Vec2::new(10.0, 8.0),
+            egui::Align2::LEFT_TOP,
+            "PROCEDURAL SPRITE GALLERY  -  buildings by kind x material (wealthy, Timberland), humanoid layers, ground details",
+            egui::FontId::proportional(10.0),
+            egui::Color32::from_rgb(168, 196, 224),
+        );
+
+        let kinds = ALL_BUILDING_KINDS;
+        let cell = 38.0;
+        let x0 = rect.left() + 78.0;
+        let y0 = rect.top() + 30.0;
+        for (mi, &mat) in BuildingMaterial::ALL.iter().enumerate() {
+            painter.text(
+                egui::Pos2::new(x0 + mi as f32 * cell + cell * 0.5, y0 - 3.0),
+                egui::Align2::CENTER_BOTTOM,
+                mat.name(),
+                egui::FontId::proportional(8.0),
+                egui::Color32::from_gray(190),
+            );
+        }
+        for (ki, &kind) in kinds.iter().enumerate() {
+            painter.text(
+                egui::Pos2::new(x0 - 6.0, y0 + ki as f32 * cell + cell * 0.5),
+                egui::Align2::RIGHT_CENTER,
+                building_label(kind),
+                egui::FontId::proportional(8.5),
+                egui::Color32::from_gray(205),
+            );
+            for (mi, &mat) in BuildingMaterial::ALL.iter().enumerate() {
+                let frame = self.building_variant_explicit(
+                    kind,
+                    mat,
+                    CultureStyle::Timberland,
+                    WealthTier::Wealthy,
+                );
+                painter.image(
+                    frame.texture.id(),
+                    egui::Rect::from_center_size(
+                        egui::Pos2::new(
+                            x0 + mi as f32 * cell + cell * 0.5,
+                            y0 + ki as f32 * cell + cell * 0.5,
+                        ),
+                        egui::Vec2::splat(34.0),
+                    ),
+                    frame.uv,
+                    egui::Color32::WHITE,
+                );
+            }
+        }
+
+        // Humanoids: four era tiers x four roles x three wealth bands.
+        let hx = rect.left() + 340.0;
+        let hy = rect.top() + 42.0;
+        let mut n = 0;
+        for era in [
+            TechEra::StoneAndFire,
+            TechEra::Agriculture,
+            TechEra::Metallurgy,
+            TechEra::Engineering,
+        ] {
+            for role in [
+                CitizenRole::Forager,
+                CitizenRole::Builder,
+                CitizenRole::Scholar,
+                CitizenRole::Healer,
+            ] {
+                for wealth in WealthTier::ALL {
+                    let col = n % 12;
+                    let row = n / 12;
+                    n += 1;
+                    let p = egui::Pos2::new(
+                        hx + col as f32 * 44.0 + 18.0,
+                        hy + row as f32 * 78.0 + 30.0,
+                    );
+                    let size = egui::Vec2::new(20.0, 28.0);
+                    let r = egui::Rect::from_center_size(p, size);
+                    let body = self.humanoid_body(era, CultureStyle::Timberland, role, wealth, 0);
+                    painter.image(body.texture.id(), r, body.uv, egui::Color32::WHITE);
+                    let head = self.humanoid_head(0);
+                    painter.image(
+                        head.texture.id(),
+                        r,
+                        head.uv,
+                        egui::Color32::from_rgb(222, 178, 144),
+                    );
+                    if let Some(hat) = self.humanoid_hat(era, role, wealth) {
+                        painter.image(hat.texture.id(), r, hat.uv, egui::Color32::WHITE);
+                    } else {
+                        let hair = self.humanoid_hair((n % 8) as usize);
+                        painter.image(
+                            hair.texture.id(),
+                            r,
+                            hair.uv,
+                            egui::Color32::from_rgb(78, 48, 30),
+                        );
+                    }
+                    let tool = self.humanoid_tool(era, role, wealth != WealthTier::Humble, 0);
+                    painter.image(tool.texture.id(), r, tool.uv, egui::Color32::WHITE);
+                }
+            }
+        }
+
+        // Ground detail strip.
+        let dx = rect.left() + 12.0;
+        let dy = rect.bottom() - 38.0;
+        for (i, &detail) in GroundDetail::ALL.iter().enumerate() {
+            let frame = self.ground_detail(detail);
+            painter.image(
+                frame.texture.id(),
+                egui::Rect::from_center_size(
+                    egui::Pos2::new(dx + i as f32 * 22.0 + 8.0, dy),
+                    egui::Vec2::new(16.0, 20.0),
+                ),
+                frame.uv,
+                egui::Color32::WHITE,
+            );
+        }
     }
 
     pub fn emote_tex(&self, em: ReactionEmote) -> Option<&TextureHandle> {
@@ -289,6 +1091,23 @@ impl SpriteAtlas {
             ReactionEmote::Trade => Some(&self.emotes[6]),
             ReactionEmote::Study => Some(&self.emotes[7]),
         }
+    }
+}
+
+#[allow(dead_code)]
+fn building_label(kind: BuildingKind) -> &'static str {
+    match kind {
+        BuildingKind::Hearth => "Hearth",
+        BuildingKind::Hut => "Hut",
+        BuildingKind::House => "House",
+        BuildingKind::Estate => "Estate",
+        BuildingKind::FarmPlot => "Farm",
+        BuildingKind::Clinic => "Clinic",
+        BuildingKind::Academy => "Academy",
+        BuildingKind::Workshop => "Workshop",
+        BuildingKind::Lab => "Lab",
+        BuildingKind::Launchpad => "Launchpad",
+        BuildingKind::Market => "Market",
     }
 }
 
@@ -964,4 +1783,2489 @@ fn make_mars_terra_sprite() -> PixelCanvas {
         }
     }
     c
+}
+
+// ===========================================================================
+// Packed procedural variant art
+// ===========================================================================
+
+const ALL_BUILDING_KINDS: [BuildingKind; 11] = [
+    BuildingKind::Hearth,
+    BuildingKind::Hut,
+    BuildingKind::House,
+    BuildingKind::Estate,
+    BuildingKind::FarmPlot,
+    BuildingKind::Clinic,
+    BuildingKind::Academy,
+    BuildingKind::Workshop,
+    BuildingKind::Lab,
+    BuildingKind::Launchpad,
+    BuildingKind::Market,
+];
+
+const ALL_CULTURES: [CultureStyle; 4] = [
+    CultureStyle::Timberland,
+    CultureStyle::Sunstone,
+    CultureStyle::Verdant,
+    CultureStyle::Highland,
+];
+
+#[inline]
+fn rgba(r: u8, g: u8, b: u8) -> [u8; 4] {
+    [r, g, b, 255]
+}
+
+#[inline]
+fn shade(c: [u8; 4], f: f32) -> [u8; 4] {
+    [
+        (c[0] as f32 * f).clamp(0.0, 255.0) as u8,
+        (c[1] as f32 * f).clamp(0.0, 255.0) as u8,
+        (c[2] as f32 * f).clamp(0.0, 255.0) as u8,
+        c[3],
+    ]
+}
+
+#[inline]
+fn mix(a: [u8; 4], b: [u8; 4], t: f32) -> [u8; 4] {
+    let t = t.clamp(0.0, 1.0);
+    [
+        (a[0] as f32 + (b[0] as f32 - a[0] as f32) * t) as u8,
+        (a[1] as f32 + (b[1] as f32 - a[1] as f32) * t) as u8,
+        (a[2] as f32 + (b[2] as f32 - a[2] as f32) * t) as u8,
+        (a[3] as f32 + (b[3] as f32 - a[3] as f32) * t) as u8,
+    ]
+}
+
+fn blit_cell(
+    dst: &mut [u8],
+    sheet_w: usize,
+    sheet_h: usize,
+    index: usize,
+    cell_w: usize,
+    cell_h: usize,
+    src: &PixelCanvas,
+) {
+    let cols = sheet_w / cell_w;
+    let rows = sheet_h / cell_h;
+    if index >= cols * rows {
+        return;
+    }
+    let cx = (index % cols) * cell_w;
+    let cy = (index / cols) * cell_h;
+    let ox = cx + (cell_w.saturating_sub(src.w)) / 2;
+    let oy = cy + (cell_h.saturating_sub(src.h)) / 2;
+    for y in 0..src.h {
+        for x in 0..src.w {
+            let si = (y * src.w + x) * 4;
+            if src.data[si + 3] == 0 {
+                continue;
+            }
+            let dx = ox + x;
+            let dy = oy + y;
+            if dx >= sheet_w || dy >= sheet_h {
+                continue;
+            }
+            let di = (dy * sheet_w + dx) * 4;
+            dst[di..di + 4].copy_from_slice(&src.data[si..si + 4]);
+        }
+    }
+}
+
+fn build_building_variant_sheet(ctx: &egui::Context, outline: [u8; 4]) -> SpriteSheet {
+    let width = BUILDING_SHEET_COLS * BUILDING_CELL;
+    let height = BUILDING_SHEET_ROWS * BUILDING_CELL;
+    let mut data = vec![0_u8; width * height * 4];
+
+    for &kind in &ALL_BUILDING_KINDS {
+        for &material in &BuildingMaterial::ALL {
+            for &cult in &ALL_CULTURES {
+                for &wealth in &WealthTier::ALL {
+                    let idx = building_frame_index(kind, material, cult, wealth);
+                    let canvas = make_building_variant(kind, material, cult, wealth, outline);
+                    blit_cell(
+                        &mut data,
+                        width,
+                        height,
+                        idx,
+                        BUILDING_CELL,
+                        BUILDING_CELL,
+                        &canvas,
+                    );
+                }
+            }
+        }
+    }
+    for &overlay in &BuildingOverlay::ALL {
+        let canvas = make_building_overlay_sprite(overlay);
+        blit_cell(
+            &mut data,
+            width,
+            height,
+            BUILDING_OVERLAY_BASE + overlay.index(),
+            BUILDING_CELL,
+            BUILDING_CELL,
+            &canvas,
+        );
+    }
+
+    let texture = ctx.load_texture(
+        "packed_building_variants",
+        ColorImage::from_rgba_unmultiplied([width, height], &data),
+        TextureOptions::NEAREST,
+    );
+    SpriteSheet::new(
+        texture,
+        BUILDING_CELL,
+        BUILDING_CELL,
+        BUILDING_SHEET_COLS,
+        BUILDING_SHEET_ROWS,
+    )
+}
+
+fn build_humanoid_part_sheet(ctx: &egui::Context, outline: [u8; 4]) -> SpriteSheet {
+    let width = HUMAN_SHEET_COLS * HUMAN_CELL_W;
+    let height = HUMAN_SHEET_ROWS * HUMAN_CELL_H;
+    let mut data = vec![0_u8; width * height * 4];
+
+    for tier in 0..4 {
+        for &cult in &ALL_CULTURES {
+            for role in [
+                CitizenRole::Forager,
+                CitizenRole::Builder,
+                CitizenRole::Scholar,
+                CitizenRole::Healer,
+            ] {
+                for &wealth in &WealthTier::ALL {
+                    for frame in 0..2 {
+                        let idx = humanoid_body_index(tier, cult, role, wealth, frame);
+                        let canvas =
+                            make_humanoid_body_layer(tier, cult, role, wealth, frame, outline);
+                        blit_cell(
+                            &mut data,
+                            width,
+                            height,
+                            idx,
+                            HUMAN_CELL_W,
+                            HUMAN_CELL_H,
+                            &canvas,
+                        );
+                    }
+                }
+            }
+        }
+    }
+    for style in 0..HUMAN_HEAD_FRAMES {
+        let canvas = make_humanoid_head_layer(style, outline);
+        blit_cell(
+            &mut data,
+            width,
+            height,
+            HUMAN_HEAD_BASE + style,
+            HUMAN_CELL_W,
+            HUMAN_CELL_H,
+            &canvas,
+        );
+    }
+    for style in 0..HUMAN_HAIR_FRAMES {
+        let canvas = make_humanoid_hair_layer(style);
+        blit_cell(
+            &mut data,
+            width,
+            height,
+            HUMAN_HAIR_BASE + style,
+            HUMAN_CELL_W,
+            HUMAN_CELL_H,
+            &canvas,
+        );
+    }
+    for tier in 0..4 {
+        for role in [
+            CitizenRole::Forager,
+            CitizenRole::Builder,
+            CitizenRole::Scholar,
+            CitizenRole::Healer,
+        ] {
+            for has_tool in [false, true] {
+                for frame in 0..2 {
+                    let idx = HUMAN_TOOL_BASE + humanoid_tool_index(tier, role, has_tool, frame);
+                    let canvas = make_humanoid_tool_layer(tier, role, has_tool, frame, outline);
+                    blit_cell(
+                        &mut data,
+                        width,
+                        height,
+                        idx,
+                        HUMAN_CELL_W,
+                        HUMAN_CELL_H,
+                        &canvas,
+                    );
+                }
+            }
+        }
+    }
+    for hat in 0..HUMAN_HAT_FRAMES {
+        let canvas = make_humanoid_hat_layer(hat, outline);
+        blit_cell(
+            &mut data,
+            width,
+            height,
+            HUMAN_HAT_BASE + hat,
+            HUMAN_CELL_W,
+            HUMAN_CELL_H,
+            &canvas,
+        );
+    }
+
+    let texture = ctx.load_texture(
+        "packed_humanoid_parts",
+        ColorImage::from_rgba_unmultiplied([width, height], &data),
+        TextureOptions::NEAREST,
+    );
+    SpriteSheet::new(
+        texture,
+        HUMAN_CELL_W,
+        HUMAN_CELL_H,
+        HUMAN_SHEET_COLS,
+        HUMAN_SHEET_ROWS,
+    )
+}
+
+fn build_ground_detail_sheet(ctx: &egui::Context, outline: [u8; 4]) -> SpriteSheet {
+    let width = DETAIL_SHEET_COLS * DETAIL_CELL_W;
+    let height = DETAIL_SHEET_ROWS * DETAIL_CELL_H;
+    let mut data = vec![0_u8; width * height * 4];
+    for &detail in &GroundDetail::ALL {
+        let canvas = make_ground_detail_sprite(detail, outline);
+        blit_cell(
+            &mut data,
+            width,
+            height,
+            detail.index(),
+            DETAIL_CELL_W,
+            DETAIL_CELL_H,
+            &canvas,
+        );
+    }
+    let texture = ctx.load_texture(
+        "packed_ground_details",
+        ColorImage::from_rgba_unmultiplied([width, height], &data),
+        TextureOptions::NEAREST,
+    );
+    SpriteSheet::new(
+        texture,
+        DETAIL_CELL_W,
+        DETAIL_CELL_H,
+        DETAIL_SHEET_COLS,
+        DETAIL_SHEET_ROWS,
+    )
+}
+
+// --- Palettes and shared cladding ------------------------------------------
+
+struct BuildingPalette {
+    wall: [u8; 4],
+    wall_dark: [u8; 4],
+    wall_light: [u8; 4],
+    roof: [u8; 4],
+    roof_dark: [u8; 4],
+    roof_hi: [u8; 4],
+    wood: [u8; 4],
+    wood_dark: [u8; 4],
+    stone: [u8; 4],
+    metal: [u8; 4],
+    glass: [u8; 4],
+    glass_hi: [u8; 4],
+    trim: [u8; 4],
+    accent: [u8; 4],
+    lit: [u8; 4],
+    soil: [u8; 4],
+    crop_a: [u8; 4],
+    crop_b: [u8; 4],
+    leaf: [u8; 4],
+}
+
+fn building_palette(
+    material: BuildingMaterial,
+    cult: CultureStyle,
+    wealth: WealthTier,
+) -> BuildingPalette {
+    let culture_wall = match cult {
+        CultureStyle::Timberland => rgba(150, 106, 64),
+        CultureStyle::Sunstone => rgba(222, 190, 136),
+        CultureStyle::Verdant => rgba(172, 142, 94),
+        CultureStyle::Highland => rgba(146, 148, 152),
+    };
+    let culture_roof = match cult {
+        CultureStyle::Timberland => rgba(92, 64, 42),
+        CultureStyle::Sunstone => rgba(196, 136, 76),
+        CultureStyle::Verdant => rgba(128, 138, 62),
+        CultureStyle::Highland => rgba(80, 96, 118),
+    };
+    let accent = match cult {
+        CultureStyle::Timberland => rgba(76, 150, 92),
+        CultureStyle::Sunstone => rgba(224, 92, 64),
+        CultureStyle::Verdant => rgba(220, 190, 70),
+        CultureStyle::Highland => rgba(84, 132, 200),
+    };
+
+    let (wall, wall_dark, wall_light) = match material {
+        BuildingMaterial::Thatch => (
+            mix(culture_wall, rgba(168, 122, 68), 0.25),
+            shade(culture_wall, 0.62),
+            mix(culture_wall, rgba(240, 220, 172), 0.42),
+        ),
+        BuildingMaterial::Timber => (rgba(224, 208, 176), rgba(96, 62, 38), rgba(246, 236, 210)),
+        BuildingMaterial::Brick => (
+            mix(rgba(158, 84, 60), culture_wall, 0.12),
+            rgba(108, 52, 42),
+            rgba(192, 116, 84),
+        ),
+        BuildingMaterial::Stone => (
+            mix(rgba(136, 138, 142), culture_wall, 0.13),
+            rgba(90, 92, 98),
+            rgba(176, 178, 182),
+        ),
+        BuildingMaterial::Concrete => (
+            mix(rgba(176, 178, 180), culture_wall, 0.10),
+            rgba(128, 130, 134),
+            rgba(208, 210, 212),
+        ),
+        BuildingMaterial::SteelGlass => (rgba(92, 106, 120), rgba(54, 64, 78), rgba(128, 180, 198)),
+    };
+    let roof = match material {
+        BuildingMaterial::Thatch => rgba(178, 146, 84),
+        BuildingMaterial::Timber => culture_roof,
+        BuildingMaterial::Brick => mix(culture_roof, rgba(164, 84, 60), 0.48),
+        BuildingMaterial::Stone => mix(culture_roof, rgba(102, 106, 114), 0.38),
+        BuildingMaterial::Concrete => rgba(150, 152, 156),
+        BuildingMaterial::SteelGlass => rgba(74, 90, 108),
+    };
+
+    BuildingPalette {
+        wall,
+        wall_dark,
+        wall_light,
+        roof,
+        roof_dark: shade(roof, 0.62),
+        roof_hi: mix(
+            roof,
+            rgba(246, 240, 224),
+            0.22 + wealth.index() as f32 * 0.05,
+        ),
+        wood: rgba(104, 68, 42),
+        wood_dark: rgba(68, 44, 28),
+        stone: rgba(118, 118, 120),
+        metal: rgba(118, 130, 144),
+        glass: rgba(102, 188, 216),
+        glass_hi: rgba(190, 244, 255),
+        trim: match wealth {
+            WealthTier::Humble => shade(wall_dark, 0.92),
+            WealthTier::Comfortable => rgba(214, 180, 92),
+            WealthTier::Wealthy => rgba(248, 214, 108),
+        },
+        accent,
+        lit: rgba(255, 220, 120),
+        soil: rgba(104, 76, 46),
+        crop_a: rgba(88, 170, 64),
+        crop_b: rgba(226, 196, 76),
+        leaf: rgba(68, 148, 72),
+    }
+}
+
+/// Recolour only pixels matching the wall mask. This lets every silhouette
+/// share one cladding pass while staying neatly clipped to its own geometry.
+fn clad_walls(
+    c: &mut PixelCanvas,
+    wall: [u8; 4],
+    pal: &BuildingPalette,
+    material: BuildingMaterial,
+    seed: u32,
+) {
+    let mut changes: Vec<(usize, [u8; 4])> = Vec::new();
+    for y in 0..c.h {
+        for x in 0..c.w {
+            let i = (y * c.w + x) * 4;
+            if c.data[i..i + 4] != wall {
+                continue;
+            }
+            let (xi, yi) = (x as i32, y as i32);
+            let h = (x as u32)
+                .wrapping_mul(7)
+                .wrapping_add((y as u32).wrapping_mul(13))
+                .wrapping_add(seed);
+            let col = match material {
+                BuildingMaterial::Thatch => {
+                    if yi % 3 == 0 {
+                        pal.wall_dark
+                    } else if (xi + yi / 2) % 7 == 0 {
+                        pal.wall_light
+                    } else {
+                        wall
+                    }
+                }
+                BuildingMaterial::Timber => {
+                    if xi % 6 == 0 || yi == 12 || yi == 23 || (xi + yi) % 13 == 0 {
+                        pal.wood_dark
+                    } else if yi == 13 || xi % 6 == 1 {
+                        pal.wall_light
+                    } else {
+                        wall
+                    }
+                }
+                BuildingMaterial::Brick => {
+                    if yi % 3 == 0 {
+                        pal.wall_dark
+                    } else if (xi + ((yi / 3) % 2) * 2) % 4 == 0 {
+                        pal.wall_light
+                    } else {
+                        wall
+                    }
+                }
+                BuildingMaterial::Stone => {
+                    if yi % 5 == 0 || (xi + ((yi / 5) % 2) * 3) % 6 == 0 {
+                        pal.wall_dark
+                    } else if h % 23 == 0 {
+                        pal.wall_light
+                    } else {
+                        wall
+                    }
+                }
+                BuildingMaterial::Concrete => {
+                    if yi % 7 == 0 {
+                        pal.wall_dark
+                    } else if h % 31 == 0 {
+                        pal.wall_light
+                    } else {
+                        wall
+                    }
+                }
+                BuildingMaterial::SteelGlass => {
+                    if xi % 5 == 0 || yi % 5 == 0 {
+                        pal.metal
+                    } else if xi % 5 == 2 && yi % 5 == 2 {
+                        pal.glass_hi
+                    } else {
+                        pal.glass
+                    }
+                }
+            };
+            if col != wall {
+                changes.push((i, col));
+            }
+        }
+    }
+    for (i, col) in changes {
+        c.data[i..i + 4].copy_from_slice(&col);
+    }
+}
+
+fn clad_roof(
+    c: &mut PixelCanvas,
+    roof: [u8; 4],
+    pal: &BuildingPalette,
+    material: BuildingMaterial,
+) {
+    let mut changes: Vec<(usize, [u8; 4])> = Vec::new();
+    for y in 0..c.h {
+        for x in 0..c.w {
+            let i = (y * c.w + x) * 4;
+            if c.data[i..i + 4] != roof {
+                continue;
+            }
+            let (xi, yi) = (x as i32, y as i32);
+            let col = match material {
+                BuildingMaterial::Thatch => {
+                    if yi % 2 == 0 {
+                        pal.roof_dark
+                    } else if xi % 4 == 0 {
+                        pal.roof_hi
+                    } else {
+                        roof
+                    }
+                }
+                BuildingMaterial::Timber | BuildingMaterial::Brick | BuildingMaterial::Stone => {
+                    if yi % 3 == 2 {
+                        pal.roof_dark
+                    } else if (xi + ((yi / 3) % 2) * 2) % 4 == 0 {
+                        pal.roof_hi
+                    } else {
+                        roof
+                    }
+                }
+                BuildingMaterial::Concrete => {
+                    if yi % 4 == 0 {
+                        pal.roof_dark
+                    } else if xi % 9 == 0 {
+                        pal.roof_hi
+                    } else {
+                        roof
+                    }
+                }
+                BuildingMaterial::SteelGlass => {
+                    if xi % 5 == 0 || yi % 4 == 0 {
+                        pal.metal
+                    } else if xi % 5 == 2 && yi % 4 == 1 {
+                        pal.glass_hi
+                    } else {
+                        pal.glass
+                    }
+                }
+            };
+            if col != roof {
+                changes.push((i, col));
+            }
+        }
+    }
+    for (i, col) in changes {
+        c.data[i..i + 4].copy_from_slice(&col);
+    }
+}
+
+fn draw_window(
+    c: &mut PixelCanvas,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    pal: &BuildingPalette,
+    wealth: WealthTier,
+    seed: u32,
+) {
+    let frame = shade(pal.wood_dark, 0.86);
+    c.fill_rect(x - 1, y - 1, w + 2, h + 2, frame);
+    let lit = (seed.wrapping_add((x * 7 + y * 13) as u32) & 3) != 0;
+    let glass = if lit { pal.lit } else { pal.glass };
+    c.fill_rect(x, y, w, h, glass);
+    if w >= 3 && h >= 3 {
+        c.set(
+            x + 1,
+            y + 1,
+            if lit {
+                rgba(255, 248, 196)
+            } else {
+                pal.glass_hi
+            },
+        );
+    }
+    c.fill_rect(x, y + h, w, 1, shade(pal.stone, 0.9));
+    if wealth >= WealthTier::Comfortable && w >= 3 {
+        c.fill_rect(x, y + h + 1, w, 1, pal.wood_dark);
+        for fx in 0..w {
+            if (fx + x as i32) % 2 == 0 {
+                c.set(x + fx, y + h + 1, pal.leaf);
+            }
+        }
+        c.set(x + w / 2, y + h, pal.accent);
+    }
+}
+
+fn draw_door(c: &mut PixelCanvas, x: i32, y: i32, w: i32, h: i32, pal: &BuildingPalette) {
+    c.fill_rect(x - 1, y - 1, w + 2, h + 1, pal.wood_dark);
+    c.fill_rect(x, y, w, h, shade(pal.wood, 0.9));
+    c.fill_rect(x + w / 2, y, 1, h, pal.wood_dark);
+    c.set(x + w - 2, y + h / 2, pal.trim);
+    c.fill_rect(x - 1, y + h, w + 2, 1, shade(pal.stone, 0.82));
+}
+
+fn draw_banner(c: &mut PixelCanvas, x: i32, y: i32, pal: &BuildingPalette) {
+    c.fill_rect(x, y, 1, 8, pal.wood_dark);
+    c.fill_rect(x + 1, y, 4, 3, pal.accent);
+    c.set(x + 1, y + 3, pal.accent);
+    c.set(x + 3, y + 3, pal.accent);
+    c.set(x + 2, y + 1, pal.trim);
+}
+
+// --- Building composites ----------------------------------------------------
+
+fn make_building_variant(
+    kind: BuildingKind,
+    material: BuildingMaterial,
+    cult: CultureStyle,
+    wealth: WealthTier,
+    outline: [u8; 4],
+) -> PixelCanvas {
+    let mut c = PixelCanvas::new(28, 28);
+    let pal = building_palette(material, cult, wealth);
+    let seed = (building_kind_index(kind) as u32)
+        .wrapping_mul(131)
+        .wrapping_add(material.index() as u32 * 37)
+        .wrapping_add(culture_index(cult) as u32 * 17)
+        .wrapping_add(wealth.index() as u32 * 7);
+
+    match kind {
+        BuildingKind::Hearth => draw_hearth_building(&mut c, &pal, material, wealth, seed),
+        BuildingKind::Hut => draw_hut_building(&mut c, &pal, material, wealth, seed),
+        BuildingKind::House => draw_house_building(&mut c, &pal, material, wealth, seed),
+        BuildingKind::Estate => draw_estate_building(&mut c, &pal, material, wealth, seed),
+        BuildingKind::FarmPlot => draw_farm_building(&mut c, &pal, material, wealth, seed),
+        BuildingKind::Clinic => draw_clinic_building(&mut c, &pal, material, wealth, seed),
+        BuildingKind::Academy => draw_academy_building(&mut c, &pal, material, wealth, seed),
+        BuildingKind::Workshop => draw_workshop_building(&mut c, &pal, material, wealth, seed),
+        BuildingKind::Lab => draw_lab_building(&mut c, &pal, material, wealth, seed),
+        BuildingKind::Launchpad => draw_launchpad_building(&mut c, &pal, material, wealth, seed),
+        BuildingKind::Market => draw_market_building(&mut c, &pal, material, wealth, seed),
+    }
+    c.apply_outline(outline);
+    c
+}
+
+fn draw_hearth_building(
+    c: &mut PixelCanvas,
+    pal: &BuildingPalette,
+    material: BuildingMaterial,
+    wealth: WealthTier,
+    _seed: u32,
+) {
+    let dirt = rgba(86, 70, 50);
+    let ring = match material {
+        BuildingMaterial::Thatch | BuildingMaterial::Timber => pal.stone,
+        BuildingMaterial::SteelGlass => pal.metal,
+        _ => pal.wall,
+    };
+    c.fill_circle(14, 20, 9, shade(dirt, 0.82));
+    c.fill_circle(14, 20, 8, dirt);
+    for i in 0..12 {
+        let a = i as f32 / 12.0 * std::f32::consts::TAU;
+        let x = 14 + (a.cos() * 6.6) as i32;
+        let y = 20 + (a.sin() * 6.6) as i32;
+        c.fill_rect(
+            x - 1,
+            y - 1,
+            2,
+            2,
+            if i % 3 == 0 { ring } else { shade(ring, 0.82) },
+        );
+    }
+    c.fill_circle(14, 20, 4, rgba(52, 42, 36));
+    c.fill_circle(14, 20, 3, rgba(82, 46, 28));
+    c.fill_rect(10, 20, 9, 1, pal.wood);
+    c.fill_rect(12, 17, 1, 5, pal.wood_dark);
+    c.fill_circle(14, 19, 3, rgba(238, 104, 34));
+    c.fill_circle(14, 18, 2, rgba(255, 206, 78));
+    c.set(14, 17, rgba(255, 246, 172));
+    c.set(13, 16, rgba(255, 186, 52));
+    c.set(15, 15, rgba(238, 112, 34));
+    if wealth >= WealthTier::Comfortable {
+        c.fill_rect(9, 15, 1, 5, pal.metal);
+        c.fill_rect(19, 15, 1, 5, pal.metal);
+        c.fill_rect(9, 14, 11, 1, shade(pal.metal, 0.82));
+        c.fill_rect(12, 16, 5, 3, rgba(56, 52, 50));
+        c.fill_rect(13, 16, 3, 1, rgba(96, 90, 84));
+        c.set(16, 17, pal.trim);
+    }
+    if wealth == WealthTier::Wealthy {
+        c.fill_rect(4, 20, 3, 2, pal.wood);
+        c.fill_rect(22, 18, 2, 4, pal.wood_dark);
+        c.set(3, 19, pal.trim);
+    }
+}
+
+fn draw_hut_building(
+    c: &mut PixelCanvas,
+    pal: &BuildingPalette,
+    material: BuildingMaterial,
+    wealth: WealthTier,
+    seed: u32,
+) {
+    c.fill_rect(8, 13, 12, 11, pal.wall);
+    clad_walls(c, pal.wall, pal, material, seed);
+    c.fill_rect(7, 24, 14, 2, shade(pal.stone, 0.78));
+    if wealth >= WealthTier::Comfortable {
+        draw_window(c, 9, 15, 3, 3, pal, wealth, seed);
+    }
+    draw_door(c, 12, 18, 4, 6, pal);
+
+    for i in 0..9 {
+        let hw = 2 + i;
+        c.fill_rect(14 - hw, 5 + i, hw * 2, 1, pal.roof);
+    }
+    clad_roof(c, pal.roof, pal, material);
+    c.fill_rect(11, 5, 6, 1, pal.roof_hi);
+    if wealth >= WealthTier::Comfortable {
+        c.fill_rect(18, 7, 3, 5, pal.stone);
+        c.fill_rect(17, 6, 5, 1, shade(pal.stone, 0.72));
+        c.set(18, 5, rgba(236, 120, 54));
+    }
+    if wealth >= WealthTier::Wealthy {
+        c.fill_rect(8, 22, 12, 1, pal.wood_dark);
+        c.fill_rect(9, 21, 1, 3, pal.wood);
+        c.fill_rect(18, 21, 1, 3, pal.wood);
+        draw_banner(c, 23, 8, pal);
+    }
+    if wealth >= WealthTier::Comfortable {
+        c.fill_rect(19, 21, 3, 2, pal.wood);
+        c.set(20, 20, pal.leaf);
+        c.set(21, 20, pal.accent);
+    }
+}
+
+fn draw_house_building(
+    c: &mut PixelCanvas,
+    pal: &BuildingPalette,
+    material: BuildingMaterial,
+    wealth: WealthTier,
+    seed: u32,
+) {
+    let modern = material.index() >= BuildingMaterial::Concrete.index();
+    c.fill_rect(5, 12, 18, 12, pal.wall);
+    clad_walls(c, pal.wall, pal, material, seed);
+    c.fill_rect(4, 25, 20, 2, shade(pal.stone, 0.82));
+    c.fill_rect(5, 26, 18, 1, shade(pal.stone, 0.66));
+
+    if modern {
+        c.fill_rect(4, 10, 20, 2, pal.roof);
+        clad_roof(c, pal.roof, pal, material);
+        c.fill_rect(4, 9, 20, 1, pal.metal);
+        for x in (6..23).step_by(3) {
+            c.set(x, 8, pal.metal);
+        }
+        c.fill_rect(6, 8, 5, 1, pal.glass);
+        c.fill_rect(18, 8, 4, 1, pal.glass_hi);
+        c.fill_rect(19, 3, 3, 5, pal.metal);
+        c.fill_rect(18, 2, 5, 1, shade(pal.metal, 0.72));
+        draw_window(c, 6, 14, 5, 4, pal, wealth, seed);
+        draw_window(c, 17, 14, 5, 4, pal, wealth, seed);
+        c.fill_rect(12, 19, 4, 5, shade(pal.glass, 0.72));
+        c.fill_rect(12, 19, 4, 1, pal.metal);
+    } else {
+        for i in 0..7 {
+            let hw = 4 + i;
+            c.fill_rect(14 - hw, 5 + i, hw * 2, 1, pal.roof);
+        }
+        clad_roof(c, pal.roof, pal, material);
+        c.fill_rect(6, 11, 16, 1, pal.roof_hi);
+        c.fill_rect(18, 3, 3, 7, pal.stone);
+        c.fill_rect(17, 2, 5, 1, shade(pal.stone, 0.72));
+        c.set(18, 1, rgba(228, 122, 60));
+        draw_window(c, 7, 15, 3, 3, pal, wealth, seed);
+        draw_window(c, 18, 15, 3, 3, pal, wealth, seed);
+        draw_door(c, 12, 18, 4, 6, pal);
+        if wealth >= WealthTier::Comfortable {
+            c.fill_rect(12, 17, 4, 1, pal.accent);
+            c.fill_rect(6, 18, 2, 1, pal.wood_dark);
+            c.fill_rect(20, 18, 2, 1, pal.wood_dark);
+            c.set(7, 18, pal.leaf);
+            c.set(21, 18, pal.leaf);
+        }
+        if wealth >= WealthTier::Wealthy {
+            c.fill_rect(8, 7, 4, 3, pal.wall_light);
+            c.fill_rect(7, 6, 6, 1, pal.roof);
+            c.fill_rect(9, 8, 2, 1, pal.lit);
+            draw_banner(c, 4, 7, pal);
+        }
+    }
+}
+
+fn draw_estate_building(
+    c: &mut PixelCanvas,
+    pal: &BuildingPalette,
+    material: BuildingMaterial,
+    wealth: WealthTier,
+    seed: u32,
+) {
+    let modern = material.index() >= BuildingMaterial::Concrete.index();
+    if modern {
+        c.fill_rect(3, 10, 22, 14, pal.wall);
+        clad_walls(c, pal.wall, pal, material, seed);
+        c.fill_rect(2, 9, 24, 2, pal.roof);
+        clad_roof(c, pal.roof, pal, material);
+        c.fill_rect(2, 8, 24, 1, pal.metal);
+        c.fill_rect(10, 4, 8, 7, pal.glass);
+        c.fill_rect(10, 4, 8, 1, pal.metal);
+        c.fill_rect(13, 4, 1, 7, pal.metal);
+        c.fill_rect(10, 7, 8, 1, pal.metal);
+        for x in (5..22).step_by(4) {
+            c.set(x, 7, pal.metal);
+        }
+        c.fill_rect(5, 8, 5, 1, pal.glass_hi);
+        c.fill_rect(17, 8, 4, 1, pal.glass_hi);
+        draw_window(c, 5, 15, 4, 4, pal, wealth, seed);
+        draw_window(c, 19, 15, 4, 4, pal, wealth, seed);
+        c.fill_rect(12, 18, 4, 6, shade(pal.glass, 0.64));
+        c.fill_rect(12, 18, 4, 1, pal.metal);
+    } else {
+        c.fill_rect(3, 12, 22, 12, pal.wall);
+        c.fill_rect(9, 7, 10, 6, pal.wall);
+        clad_walls(c, pal.wall, pal, material, seed);
+        for i in 0..5 {
+            let hw = 5 + i;
+            c.fill_rect(14 - hw, 3 + i, hw * 2, 1, pal.roof);
+        }
+        c.fill_rect(3, 10, 22, 2, pal.roof);
+        clad_roof(c, pal.roof, pal, material);
+        c.fill_rect(2, 9, 24, 1, pal.roof_hi);
+        c.fill_rect(3, 11, 5, 2, pal.roof);
+        c.fill_rect(20, 11, 5, 2, pal.roof);
+        for x in [5, 8, 19, 22] {
+            c.fill_rect(x, 16, 1, 8, pal.wall_light);
+            c.fill_rect(x - 1, 15, 3, 1, pal.stone);
+        }
+        draw_window(c, 5, 14, 3, 3, pal, wealth, seed);
+        draw_window(c, 20, 14, 3, 3, pal, wealth, seed);
+        draw_window(c, 11, 13, 2, 2, pal, wealth, seed);
+        draw_window(c, 16, 13, 2, 2, pal, wealth, seed);
+        draw_door(c, 12, 18, 4, 6, pal);
+    }
+    c.fill_rect(2, 25, 24, 1, shade(pal.stone, 0.82));
+    c.fill_rect(2, 26, 24, 1, shade(pal.stone, 0.66));
+    if wealth >= WealthTier::Comfortable {
+        c.fill_rect(4, 23, 2, 2, pal.leaf);
+        c.fill_rect(22, 23, 2, 2, pal.leaf);
+        c.set(4, 22, pal.accent);
+        c.set(23, 22, pal.accent);
+    }
+    if wealth == WealthTier::Wealthy {
+        draw_banner(c, 25, 5, pal);
+        c.fill_rect(12, 2, 1, 2, pal.metal);
+        c.fill_rect(13, 2, 3, 2, pal.accent);
+        c.set(12, 1, pal.trim);
+    }
+}
+
+fn draw_farm_building(
+    c: &mut PixelCanvas,
+    pal: &BuildingPalette,
+    material: BuildingMaterial,
+    wealth: WealthTier,
+    seed: u32,
+) {
+    c.fill_rect(3, 4, 22, 21, shade(pal.soil, 0.78));
+    c.fill_rect(4, 5, 20, 19, pal.soil);
+    for row in 0..6 {
+        let y = 6 + row * 3;
+        c.fill_rect(5, y + 1, 18, 1, shade(pal.soil, 0.62));
+        let crop = match wealth {
+            WealthTier::Humble => pal.crop_b,
+            WealthTier::Comfortable => {
+                if row % 2 == 0 {
+                    pal.crop_a
+                } else {
+                    pal.crop_b
+                }
+            }
+            WealthTier::Wealthy => {
+                if row % 2 == 0 {
+                    pal.leaf
+                } else {
+                    pal.crop_b
+                }
+            }
+        };
+        c.fill_rect(5, y, 18, 2, crop);
+        for gx in (5..22).step_by(3) {
+            c.set(gx, y, shade(crop, 1.18));
+            if wealth >= WealthTier::Comfortable && (gx + row) % 5 == 0 {
+                c.set(gx + 1, y + 1, pal.trim);
+            }
+        }
+    }
+    if wealth >= WealthTier::Comfortable {
+        c.fill_rect(3, 23, 22, 1, rgba(72, 144, 208));
+        c.set(4, 22, rgba(142, 206, 240));
+    }
+
+    match material {
+        BuildingMaterial::Thatch | BuildingMaterial::Timber => {
+            for x in (3..26).step_by(4) {
+                c.fill_rect(x, 3, 1, 4, pal.wood_dark);
+                c.fill_rect(x, 23, 1, 3, pal.wood_dark);
+            }
+            c.fill_rect(3, 4, 22, 1, pal.wood);
+            c.fill_rect(3, 24, 22, 1, pal.wood);
+        }
+        BuildingMaterial::Brick | BuildingMaterial::Stone => {
+            c.fill_rect(2, 24, 24, 2, pal.stone);
+            c.fill_rect(2, 5, 1, 20, shade(pal.stone, 0.8));
+            c.fill_rect(25, 5, 1, 20, shade(pal.stone, 0.8));
+        }
+        BuildingMaterial::Concrete | BuildingMaterial::SteelGlass => {
+            for x in (3..26).step_by(5) {
+                c.fill_rect(x, 3, 1, 3, pal.metal);
+                c.fill_rect(x, 23, 1, 3, pal.metal);
+            }
+            c.fill_rect(3, 4, 22, 1, pal.metal);
+            // Translucent greenhouse glazing over the crop rows.
+            for y in 5..17 {
+                for x in 4..24 {
+                    if x % 6 == 0 || y % 5 == 0 {
+                        c.blend(x, y, [86, 130, 148, 225]);
+                    } else {
+                        c.blend(x, y, [126, 216, 238, 74]);
+                    }
+                }
+            }
+        }
+    }
+
+    if wealth == WealthTier::Humble {
+        // Scarecrow
+        c.fill_rect(7, 7, 1, 7, pal.wood_dark);
+        c.fill_rect(5, 9, 5, 1, pal.wood);
+        c.fill_rect(6, 6, 3, 2, pal.crop_b);
+        c.set(6, 7, rgba(30, 26, 24));
+        c.set(8, 7, rgba(30, 26, 24));
+    } else {
+        // Windmill / irrigation wheel
+        let wx = 20;
+        let wy = 8;
+        c.fill_rect(wx, wy, 3, 8, pal.wood);
+        c.fill_rect(wx - 2, wy - 2, 7, 1, pal.wood_dark);
+        c.fill_rect(wx, wy - 3, 1, 7, pal.wood_dark);
+        c.set(wx - 1, wy - 1, pal.trim);
+        c.set(wx + 3, wy + 2, pal.trim);
+    }
+    if wealth == WealthTier::Wealthy {
+        if material.index() >= BuildingMaterial::Concrete.index() {
+            // Tractor
+            c.fill_rect(16, 18, 6, 3, rgba(70, 142, 74));
+            c.fill_rect(18, 16, 3, 3, rgba(88, 166, 88));
+            c.fill_rect(17, 19, 1, 3, rgba(34, 32, 30));
+            c.fill_rect(21, 19, 1, 3, rgba(34, 32, 30));
+            c.set(22, 18, rgba(240, 220, 120));
+        } else {
+            draw_small_tree(c, 6, 8, pal, seed);
+            draw_small_tree(c, 10, 7, pal, seed ^ 7);
+        }
+    }
+}
+
+fn draw_clinic_building(
+    c: &mut PixelCanvas,
+    pal: &BuildingPalette,
+    material: BuildingMaterial,
+    wealth: WealthTier,
+    seed: u32,
+) {
+    c.fill_rect(5, 11, 18, 13, pal.wall);
+    clad_walls(c, pal.wall, pal, material, seed);
+    c.fill_rect(4, 24, 20, 2, shade(pal.stone, 0.82));
+    c.fill_rect(4, 9, 20, 2, pal.roof);
+    clad_roof(c, pal.roof, pal, material);
+    c.fill_rect(3, 8, 22, 1, pal.roof_hi);
+    // Clean clinical band across the facade.
+    c.fill_rect(5, 12, 18, 2, rgba(238, 242, 246));
+    c.fill_rect(5, 12, 18, 1, rgba(255, 255, 255));
+
+    c.fill_rect(8, 16, 12, 1, rgba(224, 70, 70));
+    c.fill_rect(10, 15, 2, 1, rgba(224, 70, 70));
+    c.fill_rect(16, 15, 2, 1, rgba(224, 70, 70));
+    // Red cross over the entrance.
+    c.fill_rect(12, 14, 4, 6, rgba(226, 52, 62));
+    c.fill_rect(11, 15, 6, 4, rgba(226, 52, 62));
+    c.fill_rect(12, 14, 4, 1, rgba(255, 130, 132));
+
+    draw_window(c, 6, 16, 3, 3, pal, wealth, seed);
+    draw_window(c, 19, 16, 3, 3, pal, wealth, seed);
+    draw_door(c, 13, 19, 3, 5, pal);
+    if wealth >= WealthTier::Comfortable {
+        c.fill_rect(5, 22, 3, 2, pal.leaf);
+        c.fill_rect(20, 22, 3, 2, pal.leaf);
+        c.set(6, 21, rgba(220, 92, 112));
+        c.set(21, 21, rgba(240, 220, 120));
+    }
+    if wealth == WealthTier::Wealthy {
+        // Small ambulance parked by the clinic.
+        c.fill_rect(20, 18, 5, 3, rgba(242, 246, 248));
+        c.fill_rect(21, 17, 3, 2, rgba(242, 246, 248));
+        c.fill_rect(22, 19, 1, 1, rgba(224, 52, 62));
+        c.set(21, 21, rgba(34, 32, 30));
+        c.set(24, 21, rgba(34, 32, 30));
+    }
+    // Rooftop sign post.
+    c.fill_rect(3, 6, 1, 3, pal.metal);
+    c.fill_rect(2, 5, 4, 2, rgba(238, 244, 248));
+    c.fill_rect(3, 5, 2, 1, rgba(224, 52, 62));
+}
+
+fn draw_academy_building(
+    c: &mut PixelCanvas,
+    pal: &BuildingPalette,
+    material: BuildingMaterial,
+    wealth: WealthTier,
+    seed: u32,
+) {
+    let modern = material.index() >= BuildingMaterial::Concrete.index();
+    c.fill_rect(1, 15, 7, 9, pal.wall);
+    c.fill_rect(4, 12, 20, 12, pal.wall);
+    clad_walls(c, pal.wall, pal, material, seed);
+    c.fill_rect(1, 24, 26, 2, shade(pal.stone, 0.82));
+
+    if modern {
+        c.fill_rect(2, 10, 24, 2, pal.roof);
+        clad_roof(c, pal.roof, pal, material);
+        c.fill_rect(2, 9, 24, 1, pal.metal);
+        c.fill_rect(10, 4, 8, 7, pal.glass);
+        c.fill_rect(10, 4, 8, 1, pal.metal);
+        c.fill_rect(13, 4, 1, 7, pal.metal);
+        c.fill_rect(16, 5, 1, 6, pal.metal);
+    } else {
+        c.fill_rect(2, 10, 24, 2, pal.roof_hi);
+        for i in 0..5 {
+            let hw = 5 + i;
+            c.fill_rect(14 - hw, 5 + i, hw * 2, 1, pal.roof);
+        }
+        clad_roof(c, pal.roof, pal, material);
+        c.fill_rect(3, 9, 22, 1, pal.roof_hi);
+        // Classical pillars.
+        for x in [5, 8, 19, 22] {
+            c.fill_rect(x, 16, 1, 8, pal.wall_light);
+            c.fill_rect(x - 1, 15, 3, 1, pal.stone);
+        }
+    }
+
+    // Bell / library tower.
+    c.fill_rect(17, 3, 5, 10, pal.wall);
+    clad_walls(c, pal.wall, pal, material, seed + 9);
+    c.fill_rect(16, 2, 7, 1, pal.roof_hi);
+    c.fill_rect(17, 1, 5, 1, pal.roof);
+    c.fill_rect(18, 6, 3, 3, rgba(48, 42, 36));
+    c.fill_rect(19, 6, 1, 3, pal.trim);
+    c.set(19, 8, rgba(255, 224, 120));
+    if modern {
+        c.fill_rect(18, 5, 3, 3, pal.glass_hi);
+        c.fill_rect(19, 6, 1, 1, rgba(240, 252, 255));
+    }
+
+    draw_window(c, 3, 17, 3, 3, pal, wealth, seed);
+    draw_window(c, 10, 15, 2, 3, pal, wealth, seed);
+    c.fill_rect(12, 18, 4, 6, shade(pal.glass, 0.66));
+    c.fill_rect(12, 18, 4, 1, pal.metal);
+    // Open book sign above the entrance.
+    c.fill_rect(10, 17, 8, 3, rgba(244, 240, 226));
+    c.fill_rect(11, 17, 2, 2, rgba(72, 138, 220));
+    c.fill_rect(15, 17, 2, 2, rgba(104, 166, 236));
+    c.fill_rect(14, 17, 1, 3, rgba(230, 220, 196));
+
+    if wealth >= WealthTier::Comfortable {
+        draw_window(c, 2, 18, 2, 2, pal, wealth, seed);
+        c.fill_rect(20, 21, 3, 3, pal.wood);
+        c.fill_rect(20, 21, 3, 1, pal.trim);
+    }
+    if wealth == WealthTier::Wealthy {
+        // Observatory dome on the library wing.
+        c.fill_circle(4, 12, 3, pal.metal);
+        c.fill_circle(3, 11, 1, pal.glass_hi);
+        c.fill_rect(4, 8, 1, 4, pal.metal);
+        draw_banner(c, 24, 5, pal);
+    }
+}
+
+fn draw_workshop_building(
+    c: &mut PixelCanvas,
+    pal: &BuildingPalette,
+    material: BuildingMaterial,
+    wealth: WealthTier,
+    seed: u32,
+) {
+    let modern = material.index() >= BuildingMaterial::Concrete.index();
+    c.fill_rect(4, 12, 20, 12, pal.wall);
+    clad_walls(c, pal.wall, pal, material, seed);
+    c.fill_rect(3, 25, 22, 1, shade(pal.stone, 0.82));
+
+    if modern {
+        c.fill_rect(3, 9, 22, 3, pal.roof);
+        clad_roof(c, pal.roof, pal, material);
+        c.fill_rect(3, 8, 22, 1, pal.metal);
+        c.fill_rect(6, 8, 5, 1, pal.glass);
+        c.fill_rect(15, 8, 4, 1, pal.glass_hi);
+        c.fill_rect(23, 5, 2, 4, pal.metal);
+    } else {
+        for i in 0..3 {
+            let x = 4 + i * 7;
+            c.fill_rect(x, 10, 7, 2, pal.roof);
+            c.fill_rect(x + 1, 8, 5, 2, pal.roof);
+            c.fill_rect(x + 2, 7, 3, 1, pal.roof);
+        }
+        clad_roof(c, pal.roof, pal, material);
+    }
+
+    // Smokestack with banding and a hot cap.
+    c.fill_rect(5, 3, 4, 10, if modern { pal.wall } else { pal.wall_dark });
+    c.fill_rect(4, 2, 6, 1, shade(pal.stone, 0.72));
+    c.fill_rect(5, 4, 4, 1, pal.trim);
+    c.fill_rect(5, 7, 4, 1, shade(pal.wall_dark, 0.86));
+    c.set(6, 1, rgba(212, 116, 62));
+    if modern {
+        c.fill_rect(5, 9, 4, 1, pal.metal);
+    }
+
+    draw_door(c, 12, 19, 4, 5, pal);
+    draw_window(c, 7, 16, 3, 3, pal, wealth, seed);
+    // Forge glow
+    c.fill_rect(18, 17, 3, 3, rgba(252, 146, 42));
+    c.fill_rect(19, 18, 1, 1, rgba(255, 232, 116));
+    // Machinery gear
+    c.fill_circle(10, 21, 2, pal.metal);
+    c.fill_circle(10, 21, 1, pal.wood_dark);
+    c.set(10, 18, pal.metal);
+    c.set(10, 24, pal.metal);
+    c.set(7, 21, pal.metal);
+    c.set(13, 21, pal.metal);
+    c.fill_rect(19, 23, 4, 2, pal.wood);
+    c.fill_rect(19, 23, 4, 1, shade(pal.wood, 1.18));
+
+    if wealth >= WealthTier::Comfortable && !modern {
+        // Waterwheel fed by a little millrace.
+        c.fill_circle(2, 20, 3, pal.wood_dark);
+        c.fill_circle(2, 20, 2, pal.wood);
+        c.set(2, 18, pal.metal);
+        c.set(2, 22, pal.metal);
+        c.set(0, 20, pal.metal);
+        c.set(4, 20, pal.metal);
+        c.fill_rect(1, 23, 4, 1, rgba(72, 144, 208));
+    }
+    if wealth == WealthTier::Wealthy {
+        draw_banner(c, 25, 4, pal);
+        if modern {
+            // Small gantry crane.
+            c.fill_rect(23, 10, 1, 9, pal.metal);
+            c.fill_rect(18, 10, 6, 1, pal.metal);
+            c.fill_rect(18, 11, 1, 3, pal.metal);
+            c.set(18, 14, pal.trim);
+        }
+    }
+}
+
+fn draw_lab_building(
+    c: &mut PixelCanvas,
+    pal: &BuildingPalette,
+    material: BuildingMaterial,
+    wealth: WealthTier,
+    seed: u32,
+) {
+    c.fill_rect(4, 13, 20, 11, pal.wall);
+    clad_walls(c, pal.wall, pal, material, seed);
+    c.fill_rect(3, 24, 22, 2, shade(pal.stone, 0.82));
+    c.fill_circle(14, 12, 7, pal.metal);
+    c.fill_rect(6, 11, 16, 2, pal.metal);
+    c.fill_circle(12, 10, 2, pal.glass_hi);
+    c.set(11, 9, rgba(240, 252, 255));
+    c.fill_rect(7, 12, 14, 1, shade(pal.metal, 0.7));
+
+    draw_window(c, 6, 16, 5, 3, pal, wealth, seed);
+    draw_window(c, 17, 16, 5, 3, pal, wealth, seed);
+    c.fill_rect(12, 18, 4, 6, shade(pal.glass, 0.64));
+    c.fill_rect(12, 18, 4, 1, pal.metal);
+    c.fill_rect(13, 19, 2, 1, pal.glass_hi);
+
+    // Antenna and status light.
+    c.fill_rect(21, 4, 1, 8, pal.metal);
+    c.set(21, 3, rgba(240, 82, 74));
+    c.fill_rect(20, 10, 3, 1, pal.metal);
+    // Solar panel / dish.
+    c.fill_rect(18, 8, 5, 1, pal.glass_hi);
+    c.fill_rect(18, 9, 1, 2, pal.metal);
+    c.fill_rect(22, 9, 1, 2, pal.metal);
+    c.fill_circle(3, 8, 3, shade(pal.metal, 0.82));
+    c.fill_circle(3, 8, 2, pal.glass);
+    c.fill_rect(3, 8, 1, 5, pal.metal);
+    // Flask sign.
+    c.fill_rect(8, 19, 2, 2, rgba(226, 244, 250));
+    c.fill_rect(8, 21, 2, 2, rgba(84, 196, 224));
+    c.set(7, 18, rgba(226, 244, 250));
+    c.set(10, 18, rgba(226, 244, 250));
+
+    if wealth >= WealthTier::Comfortable {
+        c.fill_rect(5, 10, 3, 1, pal.glass_hi);
+        c.fill_rect(5, 9, 3, 1, pal.metal);
+        c.fill_rect(19, 4, 2, 1, pal.metal);
+        c.set(20, 3, pal.trim);
+    }
+    if wealth == WealthTier::Wealthy {
+        c.fill_circle(21, 12, 2, pal.metal);
+        c.fill_circle(20, 11, 1, pal.glass_hi);
+        draw_banner(c, 3, 14, pal);
+    }
+}
+
+fn draw_launchpad_building(
+    c: &mut PixelCanvas,
+    pal: &BuildingPalette,
+    material: BuildingMaterial,
+    wealth: WealthTier,
+    _seed: u32,
+) {
+    let modern = material.index() >= BuildingMaterial::Concrete.index();
+    let pad = match material {
+        BuildingMaterial::Thatch | BuildingMaterial::Timber => mix(pal.wall, pal.stone, 0.55),
+        BuildingMaterial::Brick => pal.wall,
+        BuildingMaterial::Stone => pal.stone,
+        BuildingMaterial::Concrete | BuildingMaterial::SteelGlass => pal.wall,
+    };
+    let gantry = if material.index() <= BuildingMaterial::Timber.index() {
+        pal.wood
+    } else {
+        pal.metal
+    };
+    // Launch pad and hazard markings inherit the material family.
+    c.fill_rect(2, 21, 24, 5, pad);
+    c.fill_rect(2, 21, 24, 1, shade(pad, 1.2));
+    c.fill_rect(2, 25, 24, 1, shade(pad, 0.68));
+    for x in (3..25).step_by(4) {
+        c.fill_rect(x, 24, 2, 1, pal.trim);
+    }
+    c.fill_circle(14, 23, 4, shade(pad, 0.8));
+    c.fill_circle(14, 23, 3, shade(pad, 0.62));
+
+    // Gantry tower and service arm.
+    c.fill_rect(4, 4, 4, 17, gantry);
+    c.fill_rect(5, 5, 2, 15, shade(gantry, 0.66));
+    for y in (7..20).step_by(4) {
+        c.fill_rect(4, y, 4, 1, pal.trim);
+    }
+    c.fill_rect(8, 8, 6, 1, gantry);
+    c.fill_rect(8, 7, 1, 3, gantry);
+    c.set(12, 9, pal.trim);
+    if modern {
+        c.fill_rect(4, 10, 1, 8, pal.glass);
+        c.set(5, 11, pal.glass_hi);
+    }
+
+    // Rocket.
+    c.fill_rect(14, 5, 5, 15, rgba(238, 244, 250));
+    c.fill_rect(14, 2, 5, 3, rgba(230, 68, 58));
+    c.set(16, 1, rgba(230, 68, 58));
+    c.fill_rect(15, 7, 3, 3, rgba(66, 190, 236));
+    c.fill_rect(15, 7, 2, 1, rgba(190, 246, 255));
+    c.fill_rect(14, 11, 5, 1, pal.accent);
+    c.fill_rect(12, 17, 2, 4, rgba(230, 68, 58));
+    c.fill_rect(19, 17, 2, 4, rgba(230, 68, 58));
+    c.fill_rect(14, 19, 5, 2, rgba(58, 60, 68));
+    c.fill_rect(15, 19, 3, 1, rgba(126, 130, 140));
+    if wealth >= WealthTier::Comfortable {
+        c.fill_rect(14, 14, 5, 1, rgba(238, 244, 250));
+        c.fill_rect(14, 15, 5, 1, rgba(230, 68, 58));
+    }
+
+    // Fuel tanks.
+    draw_tank(c, 22, 17, 3, 4, pal);
+    if wealth >= WealthTier::Comfortable {
+        draw_tank(c, 22, 12, 3, 3, pal);
+    }
+    // Console.
+    c.fill_rect(9, 19, 3, 2, pal.metal);
+    c.fill_rect(9, 18, 3, 1, pal.glass_hi);
+    c.set(10, 18, rgba(255, 220, 100));
+    // Satellite dish.
+    c.fill_rect(24, 7, 1, 4, pal.metal);
+    c.fill_circle(24, 6, 2, shade(pal.metal, 0.84));
+    c.fill_circle(24, 6, 1, pal.glass);
+    if wealth == WealthTier::Wealthy {
+        c.fill_rect(20, 4, 4, 1, pal.metal);
+        c.fill_rect(21, 3, 2, 1, pal.glass_hi);
+        draw_banner(c, 2, 5, pal);
+    }
+}
+
+fn draw_market_building(
+    c: &mut PixelCanvas,
+    pal: &BuildingPalette,
+    material: BuildingMaterial,
+    wealth: WealthTier,
+    seed: u32,
+) {
+    c.fill_rect(5, 14, 18, 10, pal.wall);
+    clad_walls(c, pal.wall, pal, material, seed);
+    c.fill_rect(4, 25, 20, 1, shade(pal.stone, 0.82));
+    let modern = material.index() >= BuildingMaterial::Concrete.index();
+    let post = if modern {
+        pal.metal
+    } else if matches!(material, BuildingMaterial::Brick | BuildingMaterial::Stone) {
+        pal.stone
+    } else {
+        pal.wood
+    };
+    let cream = if material == BuildingMaterial::SteelGlass {
+        pal.glass_hi
+    } else {
+        rgba(244, 232, 185)
+    };
+    for stripe in 0..5 {
+        let x = 4 + stripe * 4;
+        let col = if stripe % 2 == 0 { pal.accent } else { cream };
+        c.fill_rect(x, 7, 4, 6, col);
+        c.fill_rect(x + 1, 13, 2, 1, shade(col, 0.86));
+    }
+    c.fill_rect(4, 6, 20, 1, pal.roof_hi);
+    c.fill_rect(5, 13, 18, 1, pal.wood_dark);
+    c.fill_rect(5, 12, 1, 13, post);
+    c.fill_rect(22, 12, 1, 13, post);
+    if modern {
+        c.fill_rect(6, 14, 2, 9, pal.glass);
+        c.fill_rect(6, 14, 2, 1, pal.glass_hi);
+        c.fill_rect(20, 14, 2, 9, pal.glass);
+        c.fill_rect(20, 14, 2, 1, pal.glass_hi);
+    }
+
+    // Counter and crates.
+    c.fill_rect(6, 20, 16, 1, post);
+    draw_crate(c, 7, 16, 4, 4, pal, pal.crop_b);
+    draw_crate(c, 16, 16, 4, 4, pal, pal.crop_a);
+    if wealth >= WealthTier::Comfortable {
+        draw_crate(c, 19, 19, 3, 3, pal, rgba(214, 102, 74));
+        c.set(8, 15, rgba(228, 92, 62));
+        c.set(9, 15, rgba(236, 194, 74));
+        c.set(18, 15, rgba(226, 92, 70));
+        c.set(19, 15, rgba(98, 180, 78));
+    }
+    // Brass scale.
+    c.fill_rect(13, 15, 1, 5, pal.trim);
+    c.fill_rect(11, 15, 5, 1, pal.trim);
+    c.set(10, 15, shade(pal.trim, 0.72));
+    c.set(16, 15, shade(pal.trim, 0.72));
+    c.set(10, 16, pal.metal);
+    c.set(16, 16, pal.metal);
+    // Lanterns.
+    c.fill_rect(7, 13, 1, 2, pal.wood_dark);
+    c.set(7, 15, rgba(255, 220, 100));
+    c.fill_rect(20, 13, 1, 2, pal.wood_dark);
+    c.set(20, 15, rgba(255, 220, 100));
+
+    if wealth >= WealthTier::Comfortable {
+        draw_banner(c, 24, 7, pal);
+        c.fill_rect(6, 22, 3, 1, pal.trim);
+    }
+    if wealth == WealthTier::Wealthy {
+        c.fill_rect(14, 5, 4, 1, pal.trim);
+        c.fill_rect(15, 4, 2, 1, pal.lit);
+        c.set(13, 4, pal.accent);
+    }
+}
+
+// --- Small prop helpers -----------------------------------------------------
+
+fn draw_crate(
+    c: &mut PixelCanvas,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    pal: &BuildingPalette,
+    produce: [u8; 4],
+) {
+    c.fill_rect(x, y, w, h, pal.wood);
+    c.fill_rect(x, y, w, 1, shade(pal.wood, 1.24));
+    c.fill_rect(x, y + h - 1, w, 1, pal.wood_dark);
+    c.fill_rect(x, y, 1, h, pal.wood_dark);
+    c.fill_rect(x + w - 1, y, 1, h, pal.wood_dark);
+    c.set(x + 1, y + 1, produce);
+    c.set(x + w - 2, y + 1, produce);
+    c.set(x + 1, y + h - 2, shade(produce, 0.82));
+}
+
+fn draw_tank(c: &mut PixelCanvas, x: i32, y: i32, w: i32, h: i32, pal: &BuildingPalette) {
+    c.fill_rect(x, y, w, h, rgba(238, 242, 246));
+    c.fill_rect(x, y, w, 1, rgba(255, 255, 255));
+    c.fill_rect(x, y + h - 1, w, 1, shade(pal.metal, 0.74));
+    c.fill_rect(x, y + h / 2, w, 1, rgba(224, 68, 58));
+    c.fill_rect(x + w / 2, y, 1, h, shade(rgba(238, 242, 246), 0.86));
+}
+
+fn draw_small_tree(c: &mut PixelCanvas, x: i32, y: i32, pal: &BuildingPalette, seed: u32) {
+    c.fill_rect(x, y + 4, 1, 4, pal.wood_dark);
+    let leaf = if seed & 1 == 0 {
+        pal.leaf
+    } else {
+        shade(pal.leaf, 1.16)
+    };
+    c.fill_circle(x, y + 2, 2, leaf);
+    c.set(x - 1, y + 1, shade(leaf, 1.24));
+    c.set(x + 1, y + 2, shade(leaf, 0.86));
+}
+
+// --- Construction / damage / climate overlays -------------------------------
+
+fn make_building_overlay_sprite(overlay: BuildingOverlay) -> PixelCanvas {
+    let mut c = PixelCanvas::new(28, 28);
+    let wood = rgba(146, 102, 58);
+    let wood_dark = rgba(92, 62, 36);
+    let wood_hi = rgba(188, 142, 86);
+    let steel = rgba(150, 158, 168);
+    match overlay {
+        BuildingOverlay::ScaffoldLow => {
+            for x in [4, 22] {
+                c.fill_rect(x, 10, 2, 16, wood_dark);
+                c.fill_rect(x, 10, 1, 16, wood);
+            }
+            for y in [15, 21] {
+                c.fill_rect(3, y, 22, 1, wood);
+                c.fill_rect(3, y + 1, 22, 1, wood_dark);
+            }
+            c.fill_rect(3, 13, 1, 9, wood_hi);
+            c.fill_rect(24, 13, 1, 9, wood_hi);
+        }
+        BuildingOverlay::ScaffoldMid => {
+            for x in [3, 23] {
+                c.fill_rect(x, 5, 2, 21, wood_dark);
+                c.fill_rect(x, 5, 1, 21, wood);
+            }
+            for y in [8, 14, 20] {
+                c.fill_rect(2, y, 24, 1, wood);
+                c.fill_rect(2, y + 1, 24, 1, wood_dark);
+            }
+            for i in 0..5 {
+                c.set(4 + i, 16 + i, wood_hi);
+                c.set(23 - i, 16 + i, wood_hi);
+            }
+            c.fill_rect(8, 4, 12, 1, wood);
+            c.fill_rect(13, 2, 2, 3, wood_dark);
+        }
+        BuildingOverlay::ScaffoldHigh => {
+            for x in [2, 24] {
+                c.fill_rect(x, 2, 2, 24, wood_dark);
+                c.fill_rect(x, 2, 1, 24, wood);
+            }
+            for y in [5, 11, 17, 23] {
+                c.fill_rect(1, y, 26, 1, wood);
+                c.fill_rect(1, y + 1, 26, 1, wood_dark);
+            }
+            for i in 0..7 {
+                c.set(3 + i, 6 + i, wood_hi);
+                c.set(24 - i, 12 + i, wood_hi);
+            }
+            c.fill_rect(8, 3, 12, 1, wood);
+            c.fill_rect(13, 1, 2, 3, wood_dark);
+            c.fill_rect(19, 1, 6, 1, wood);
+            c.fill_rect(24, 2, 1, 2, steel);
+        }
+        BuildingOverlay::Crane => {
+            c.fill_rect(22, 2, 2, 22, wood_dark);
+            c.fill_rect(22, 2, 1, 22, wood);
+            for y in (5..22).step_by(4) {
+                c.fill_rect(22, y, 2, 1, wood_hi);
+            }
+            c.fill_rect(12, 2, 12, 1, wood);
+            c.fill_rect(12, 3, 1, 6, wood_dark);
+            c.fill_rect(15, 3, 1, 10, steel);
+            c.fill_rect(14, 13, 3, 1, steel);
+            c.set(15, 14, rgba(226, 190, 90));
+            c.fill_rect(23, 1, 1, 1, rgba(230, 82, 64));
+        }
+        BuildingOverlay::DamageCracks => {
+            let crack = rgba(44, 34, 28);
+            for (x, y) in [(8, 5), (9, 6), (9, 7), (8, 8), (7, 9), (7, 10), (6, 11)] {
+                c.set(x, y, crack);
+            }
+            for (x, y) in [(18, 12), (17, 13), (17, 14), (18, 15), (18, 16)] {
+                c.set(x, y, crack);
+            }
+            c.fill_rect(12, 16, 1, 4, crack);
+            c.fill_rect(13, 19, 2, 1, crack);
+            c.set(6, 15, rgba(112, 180, 206));
+            c.set(19, 10, rgba(112, 180, 206));
+            c.set(19, 11, rgba(38, 34, 32));
+        }
+        BuildingOverlay::DamageRoof => {
+            c.fill_rect(9, 5, 8, 2, rgba(38, 32, 28));
+            c.fill_rect(10, 7, 6, 1, rgba(62, 46, 34));
+            c.set(11, 5, rgba(210, 126, 56));
+            c.set(14, 4, rgba(238, 156, 70));
+            c.set(15, 6, rgba(54, 44, 40));
+            c.fill_rect(4, 23, 2, 2, rgba(104, 100, 96));
+            c.fill_rect(21, 24, 3, 1, rgba(122, 118, 112));
+            c.set(7, 25, rgba(160, 156, 148));
+        }
+        BuildingOverlay::DamageSoot => {
+            for y in 4..18 {
+                for x in 3..25 {
+                    let h = x * 13 + y * 7;
+                    if h % 17 == 0 || (y > 12 && h % 11 == 0) {
+                        c.set(x, y, [30, 26, 24, 92]);
+                    }
+                }
+            }
+            c.fill_rect(4, 18, 20, 1, [28, 24, 22, 72]);
+        }
+        BuildingOverlay::Rubble => {
+            for &(x, y, r) in &[(6, 24, 2), (12, 25, 2), (18, 24, 2), (23, 25, 1)] {
+                c.fill_circle(x, y, r, rgba(116, 112, 106));
+                c.set(x - 1, y - 1, rgba(166, 162, 154));
+                c.set(x + 1, y + 1, rgba(72, 68, 64));
+            }
+            c.fill_rect(9, 22, 1, 4, wood_dark);
+            c.fill_rect(16, 23, 1, 3, wood_dark);
+            c.fill_rect(10, 26, 8, 1, rgba(62, 58, 54));
+        }
+        BuildingOverlay::SnowCap => {
+            let snow = [246, 250, 255, 238];
+            c.fill_rect(7, 5, 14, 1, snow);
+            c.fill_rect(9, 6, 10, 1, snow);
+            c.fill_rect(5, 9, 18, 1, [236, 244, 252, 210]);
+            c.fill_rect(8, 12, 4, 1, [246, 250, 255, 190]);
+            c.fill_rect(17, 12, 5, 1, [246, 250, 255, 190]);
+            c.fill_rect(3, 24, 5, 1, [242, 248, 255, 200]);
+            c.fill_rect(21, 24, 5, 1, [242, 248, 255, 200]);
+            for &(x, y) in &[(6, 8), (12, 4), (20, 8), (10, 11), (23, 13)] {
+                c.set(x, y, [255, 255, 255, 225]);
+            }
+        }
+        BuildingOverlay::DustFilm => {
+            c.fill_rect(2, 17, 24, 2, [186, 146, 82, 58]);
+            c.fill_rect(3, 21, 22, 1, [174, 132, 70, 70]);
+            for &(x, y) in &[(5, 12), (9, 16), (15, 11), (20, 15), (23, 20), (11, 22)] {
+                c.set(x, y, [208, 168, 96, 88]);
+                c.set(x + 1, y, [194, 152, 82, 54]);
+            }
+        }
+        BuildingOverlay::Moss => {
+            for &(x, y) in &[
+                (4, 22),
+                (5, 21),
+                (5, 23),
+                (22, 21),
+                (23, 22),
+                (3, 8),
+                (24, 11),
+            ] {
+                c.set(x, y, rgba(70, 132, 66));
+                c.set(x + 1, y + 1, rgba(54, 106, 54));
+            }
+            c.fill_rect(4, 24, 3, 1, rgba(64, 122, 60));
+            c.fill_rect(21, 24, 3, 1, rgba(64, 122, 60));
+        }
+        BuildingOverlay::Flowers => {
+            let petals = [
+                rgba(224, 72, 86),
+                rgba(240, 188, 72),
+                rgba(120, 164, 232),
+                rgba(236, 236, 236),
+            ];
+            for (i, &(x, y)) in [(5, 22), (9, 23), (18, 22), (22, 23), (7, 14), (20, 14)]
+                .iter()
+                .enumerate()
+            {
+                c.fill_rect(x, y, 1, 2, rgba(68, 138, 64));
+                c.set(x, y - 1, petals[i % petals.len()]);
+                c.set(x + 1, y - 1, shade(petals[i % petals.len()], 1.14));
+            }
+        }
+    }
+    c.apply_outline([18, 16, 22, 190]);
+    c
+}
+
+// --- Humanoid layers --------------------------------------------------------
+
+fn make_humanoid_body_layer(
+    tier: usize,
+    cult: CultureStyle,
+    role: CitizenRole,
+    wealth: WealthTier,
+    frame: usize,
+    outline: [u8; 4],
+) -> PixelCanvas {
+    let mut c = PixelCanvas::new(16, 22);
+    let skin = match cult {
+        CultureStyle::Sunstone => rgba(186, 128, 86),
+        CultureStyle::Highland => rgba(236, 202, 180),
+        CultureStyle::Timberland => rgba(222, 178, 144),
+        CultureStyle::Verdant => rgba(206, 154, 114),
+    };
+    let culture_col = match cult {
+        CultureStyle::Timberland => rgba(88, 148, 78),
+        CultureStyle::Sunstone => rgba(210, 104, 66),
+        CultureStyle::Verdant => rgba(92, 174, 108),
+        CultureStyle::Highland => rgba(96, 128, 184),
+    };
+    let step = (frame & 1) as i32;
+    let pants = match tier {
+        0 => rgba(118, 82, 54),
+        1 => rgba(82, 70, 56),
+        2 => rgba(58, 56, 64),
+        _ => rgba(54, 62, 76),
+    };
+    let boots = match tier {
+        0 => rgba(84, 58, 38),
+        1 => rgba(70, 50, 36),
+        _ => rgba(38, 36, 38),
+    };
+    let trim = match wealth {
+        WealthTier::Humble => shade(culture_col, 0.78),
+        WealthTier::Comfortable => rgba(214, 180, 92),
+        WealthTier::Wealthy => rgba(248, 214, 108),
+    };
+
+    let (base, accent, sleeve) = match (tier, role) {
+        (0, _) => (rgba(154, 106, 64), shade(culture_col, 0.7), skin),
+        (1, CitizenRole::Forager) => (rgba(92, 132, 70), rgba(172, 142, 74), rgba(110, 148, 82)),
+        (1, CitizenRole::Builder) => (rgba(124, 96, 64), rgba(178, 134, 78), rgba(138, 110, 76)),
+        (1, CitizenRole::Scholar) => (rgba(74, 102, 148), rgba(214, 214, 210), rgba(88, 116, 160)),
+        (1, CitizenRole::Healer) => (rgba(224, 224, 212), rgba(206, 88, 88), rgba(232, 232, 220)),
+        (2, CitizenRole::Forager) => (rgba(78, 110, 72), rgba(196, 164, 82), rgba(94, 126, 86)),
+        (2, CitizenRole::Builder) => (rgba(118, 88, 56), rgba(148, 148, 156), rgba(132, 102, 68)),
+        (2, CitizenRole::Scholar) => (rgba(58, 82, 142), rgba(222, 196, 102), rgba(78, 102, 158)),
+        (2, CitizenRole::Healer) => (rgba(214, 218, 212), rgba(176, 70, 72), rgba(228, 230, 224)),
+        (3, CitizenRole::Forager) => (rgba(58, 102, 82), rgba(118, 214, 156), rgba(74, 120, 96)),
+        (3, CitizenRole::Builder) => (rgba(64, 84, 108), rgba(244, 190, 68), rgba(80, 100, 124)),
+        (3, CitizenRole::Scholar) => (rgba(226, 232, 240), rgba(64, 172, 216), rgba(234, 240, 248)),
+        (3, CitizenRole::Healer) => (rgba(236, 240, 244), rgba(206, 74, 86), rgba(244, 248, 250)),
+        _ => (culture_col, trim, culture_col),
+    };
+
+    // Legs / robe skirt.
+    let robe = matches!(role, CitizenRole::Scholar | CitizenRole::Healer) && tier >= 1;
+    if robe {
+        c.fill_rect(4, 12, 8, 6, shade(base, 0.86));
+        c.fill_rect(5 + step, 18, 2, 3, pants);
+        c.fill_rect(9 - step, 18, 2, 3, pants);
+        c.fill_rect(5 + step, 20, 2, 1, boots);
+        c.fill_rect(9 - step, 20, 2, 1, boots);
+        c.fill_rect(4, 17, 8, 1, trim);
+    } else {
+        c.fill_rect(5 + step, 15, 2, 6, pants);
+        c.fill_rect(9 - step, 15, 2, 6, pants);
+        c.fill_rect(5 + step, 20, 2, 1, boots);
+        c.fill_rect(9 - step, 20, 2, 1, boots);
+    }
+
+    // Torso, sleeves and arms.
+    c.fill_rect(4, 9, 8, 6, base);
+    c.fill_rect(5, 9, 6, 1, shade(base, 1.18));
+    c.fill_rect(4, 12, 8, 1, trim);
+    c.fill_rect(7, 9, 2, 3, accent);
+    c.fill_rect(2, 10 + step, 2, 4, sleeve);
+    c.fill_rect(12, 10 + (1 - step), 2, 4, sleeve);
+    c.set(2, 14 + step, skin);
+    c.set(3, 14 + step, skin);
+    c.set(12, 14 + (1 - step), skin);
+    c.set(13, 14 + (1 - step), skin);
+    c.fill_rect(7, 8, 2, 1, skin); // neck
+
+    match role {
+        CitizenRole::Builder => {
+            c.fill_rect(
+                5,
+                10,
+                6,
+                5,
+                shade(rgba(166, 116, 70), if tier >= 3 { 0.8 } else { 1.0 }),
+            );
+            c.fill_rect(6, 9, 1, 4, shade(rgba(166, 116, 70), 0.76));
+            c.set(10, 13, trim);
+        }
+        CitizenRole::Scholar => {
+            c.fill_rect(6, 9, 4, 1, accent);
+            c.set(7, 10, accent);
+            c.set(8, 10, accent);
+            c.fill_rect(5, 12, 6, 1, trim);
+            c.fill_rect(6, 18, 4, 1, shade(accent, 0.82));
+        }
+        CitizenRole::Healer => {
+            c.fill_rect(5, 10, 6, 4, rgba(242, 244, 242));
+            c.fill_rect(7, 11, 2, 1, rgba(210, 66, 76));
+            c.set(8, 10, rgba(210, 66, 76));
+            c.set(8, 12, rgba(210, 66, 76));
+            c.fill_rect(4, 13, 1, 3, accent);
+        }
+        CitizenRole::Forager => {
+            c.fill_rect(11, 9, 1, 5, shade(rgba(166, 116, 70), 0.82));
+            c.fill_rect(11, 13, 3, 2, shade(rgba(166, 116, 70), 0.92));
+            c.set(12, 12, rgba(92, 160, 74));
+        }
+    }
+    if wealth == WealthTier::Wealthy && tier >= 1 {
+        c.fill_rect(3, 9, 1, 6, trim);
+        c.fill_rect(12, 9, 1, 6, trim);
+        c.set(5, 11, trim);
+        c.set(10, 11, trim);
+    }
+    if tier == 0 && wealth == WealthTier::Wealthy {
+        c.set(6, 9, rgba(238, 230, 206));
+        c.set(9, 9, rgba(238, 230, 206));
+    }
+
+    c.apply_outline(outline);
+    c
+}
+
+fn make_humanoid_head_layer(style: usize, outline: [u8; 4]) -> PixelCanvas {
+    let mut c = PixelCanvas::new(16, 22);
+    let base = rgba(255, 255, 255);
+    let shade_col = rgba(204, 196, 190);
+    let dark = rgba(142, 132, 124);
+    let shape = style % 4;
+    let bearded = style >= 4;
+    match shape {
+        0 => {
+            c.fill_rect(5, 2, 6, 6, base);
+            c.set(4, 5, shade_col);
+            c.set(11, 5, shade_col);
+            c.fill_rect(5, 7, 6, 1, shade_col);
+        }
+        1 => {
+            c.fill_rect(5, 2, 6, 6, base);
+            c.fill_rect(5, 2, 6, 1, shade_col);
+            c.set(4, 5, shade_col);
+            c.set(11, 5, shade_col);
+        }
+        2 => {
+            c.fill_rect(5, 1, 5, 7, base);
+            c.set(4, 4, shade_col);
+            c.set(10, 4, shade_col);
+            c.fill_rect(5, 7, 5, 1, shade_col);
+        }
+        _ => {
+            c.fill_rect(5, 3, 6, 5, base);
+            c.set(4, 6, shade_col);
+            c.set(11, 6, shade_col);
+            c.set(5, 2, shade_col);
+            c.set(10, 2, shade_col);
+        }
+    }
+    // Facial pixels: multiply tint keeps these dark.
+    let eye = rgba(30, 26, 24);
+    let brow = rgba(76, 62, 52);
+    c.set(6, 4, eye);
+    c.set(9, 4, eye);
+    c.set(6, 3, brow);
+    c.set(9, 3, brow);
+    c.set(7, 5, shade_col);
+    c.set(8, 5, shade_col);
+    c.set(7, 6, dark);
+    if bearded {
+        let beard = rgba(88, 72, 56);
+        c.fill_rect(5, 6, 6, 1, beard);
+        c.set(5, 7, beard);
+        c.set(8, 7, beard);
+        c.set(10, 7, beard);
+        c.set(6, 7, dark);
+    }
+    // Ears.
+    c.set(4, 5, shade_col);
+    c.set(11, 5, shade_col);
+    c.apply_outline(outline);
+    c
+}
+
+fn make_humanoid_hair_layer(style: usize) -> PixelCanvas {
+    let mut c = PixelCanvas::new(16, 22);
+    let base = rgba(238, 238, 238);
+    let hi = rgba(255, 255, 255);
+    let dark = rgba(194, 194, 194);
+    match style % 8 {
+        0 => {
+            c.fill_rect(5, 1, 6, 2, base);
+            c.fill_rect(4, 2, 1, 3, base);
+            c.fill_rect(11, 2, 1, 3, base);
+            c.set(6, 1, hi);
+        }
+        1 => {
+            c.fill_rect(5, 1, 6, 2, base);
+            c.fill_rect(4, 2, 1, 6, base);
+            c.fill_rect(11, 2, 1, 6, base);
+            c.fill_rect(5, 7, 1, 2, base);
+            c.fill_rect(10, 7, 1, 2, dark);
+        }
+        2 => {
+            c.fill_rect(5, 1, 6, 2, base);
+            c.fill_rect(4, 2, 1, 3, base);
+            c.fill_rect(11, 2, 1, 3, base);
+            c.fill_circle(8, 0, 2, base);
+            c.set(7, 0, hi);
+        }
+        3 => {
+            c.fill_rect(7, 0, 2, 3, base);
+            c.fill_rect(6, 1, 1, 2, dark);
+            c.fill_rect(9, 1, 1, 2, dark);
+            c.set(8, 0, hi);
+        }
+        4 => {
+            c.fill_rect(5, 1, 1, 2, shade(dark, 0.86));
+            c.fill_rect(10, 1, 1, 2, shade(dark, 0.86));
+            c.set(6, 2, base);
+            c.set(9, 2, base);
+        }
+        5 => {
+            c.fill_rect(5, 1, 6, 2, base);
+            c.fill_rect(4, 2, 1, 7, base);
+            c.fill_rect(11, 2, 1, 7, base);
+            c.fill_rect(5, 7, 1, 3, dark);
+            c.fill_rect(10, 7, 1, 3, dark);
+            c.set(4, 8, base);
+            c.set(11, 8, base);
+        }
+        6 => {
+            c.fill_rect(5, 1, 6, 2, base);
+            for &(x, y) in &[(4, 3), (5, 2), (5, 4), (10, 2), (10, 4), (11, 3)] {
+                c.set(x, y, base);
+            }
+            c.set(6, 1, hi);
+            c.set(9, 1, dark);
+        }
+        _ => {
+            c.fill_rect(6, 0, 4, 2, base);
+            c.fill_rect(5, 1, 1, 3, base);
+            c.fill_rect(10, 1, 1, 3, base);
+            c.fill_rect(6, 2, 4, 1, dark);
+            c.set(7, 0, hi);
+        }
+    }
+    c
+}
+
+fn make_humanoid_tool_layer(
+    tier: usize,
+    role: CitizenRole,
+    has_tool: bool,
+    frame: usize,
+    outline: [u8; 4],
+) -> PixelCanvas {
+    let mut c = PixelCanvas::new(16, 22);
+    let wood = rgba(146, 100, 58);
+    let wood_dark = rgba(94, 62, 36);
+    let metal = match tier {
+        0 => rgba(122, 112, 94),
+        1 => rgba(194, 146, 76),
+        2 => rgba(170, 182, 194),
+        _ => rgba(206, 224, 236),
+    };
+    let swing = (frame & 1) as i32;
+    match role {
+        CitizenRole::Forager => {
+            if has_tool {
+                // Sickle / harvesting blade.
+                c.fill_rect(2, 10 + swing, 1, 6, wood_dark);
+                c.fill_rect(3, 14 + swing, 4, 1, metal);
+                c.fill_rect(5, 12 + swing, 2, 1, metal);
+                c.set(6, 13 + swing, shade(metal, 1.16));
+            } else {
+                // Digging stick and basket.
+                c.fill_rect(2, 10 + swing, 1, 7, wood);
+                c.fill_rect(12, 13, 3, 3, shade(wood, 0.94));
+                c.fill_rect(12, 13, 3, 1, wood_dark);
+                c.set(13, 12, rgba(96, 168, 78));
+                c.set(14, 12, rgba(212, 176, 82));
+            }
+        }
+        CitizenRole::Builder => {
+            // Hammer.
+            c.fill_rect(12, 10 + swing, 1, 6, wood);
+            c.fill_rect(
+                11,
+                9 + swing,
+                3,
+                2,
+                if has_tool { metal } else { rgba(118, 108, 94) },
+            );
+            if has_tool {
+                c.set(11, 8 + swing, shade(metal, 1.18));
+            }
+        }
+        CitizenRole::Scholar => {
+            // Book / tablet.
+            c.fill_rect(11, 11 + swing, 3, 4, rgba(72, 112, 186));
+            c.fill_rect(11, 11 + swing, 3, 1, rgba(140, 190, 240));
+            c.set(12, 13 + swing, rgba(238, 234, 210));
+            if has_tool {
+                c.set(10, 11 + swing, rgba(218, 184, 88));
+                c.set(14, 14 + swing, rgba(218, 184, 88));
+            }
+        }
+        CitizenRole::Healer => {
+            // Satchel and herb sprig.
+            c.fill_rect(2, 13, 3, 4, rgba(126, 84, 54));
+            c.fill_rect(2, 13, 3, 1, rgba(168, 120, 76));
+            c.set(
+                3,
+                14,
+                if has_tool {
+                    rgba(214, 62, 72)
+                } else {
+                    rgba(96, 62, 38)
+                },
+            );
+            c.set(1, 12, rgba(94, 172, 84));
+            c.set(2, 11, rgba(118, 196, 92));
+            if has_tool {
+                c.set(3, 15, rgba(214, 62, 72));
+                c.set(3, 16, rgba(214, 62, 72));
+                c.set(2, 15, rgba(214, 62, 72));
+                c.set(4, 15, rgba(214, 62, 72));
+            }
+        }
+    }
+    c.apply_outline(outline);
+    c
+}
+
+fn make_humanoid_hat_layer(hat: usize, outline: [u8; 4]) -> PixelCanvas {
+    let mut c = PixelCanvas::new(16, 22);
+    match hat % 8 {
+        0 => {
+            c.fill_rect(4, 1, 8, 3, rgba(238, 196, 62));
+            c.fill_rect(3, 3, 10, 1, rgba(214, 166, 44));
+            c.fill_rect(7, 0, 2, 1, rgba(255, 228, 112));
+        }
+        1 => {
+            c.fill_rect(5, 1, 6, 2, rgba(122, 92, 58));
+            c.fill_rect(4, 3, 8, 1, rgba(92, 66, 40));
+            c.set(6, 1, rgba(160, 126, 82));
+        }
+        2 => {
+            c.fill_rect(4, 0, 8, 2, rgba(226, 194, 104));
+            c.fill_rect(2, 2, 12, 1, rgba(198, 164, 82));
+            c.fill_rect(4, 3, 8, 1, rgba(176, 142, 68));
+        }
+        3 => {
+            c.fill_rect(5, 1, 6, 2, rgba(52, 66, 96));
+            c.fill_rect(7, 0, 2, 1, rgba(66, 86, 124));
+            c.fill_rect(4, 3, 8, 1, rgba(42, 54, 82));
+            c.set(8, 2, rgba(218, 184, 88));
+        }
+        4 => {
+            c.fill_rect(4, 1, 8, 2, rgba(96, 108, 92));
+            c.fill_rect(3, 2, 1, 4, rgba(78, 90, 78));
+            c.fill_rect(12, 2, 1, 4, rgba(78, 90, 78));
+            c.fill_rect(5, 3, 6, 1, rgba(66, 76, 68));
+        }
+        5 => {
+            c.fill_rect(5, 1, 6, 1, rgba(244, 246, 244));
+            c.fill_rect(6, 2, 4, 1, rgba(230, 234, 232));
+            c.fill_rect(7, 1, 2, 1, rgba(214, 66, 76));
+        }
+        6 => {
+            c.fill_rect(4, 3, 8, 1, rgba(232, 190, 70));
+            c.set(7, 2, rgba(255, 228, 120));
+            c.set(9, 2, rgba(255, 228, 120));
+        }
+        _ => {
+            c.fill_rect(4, 1, 8, 2, rgba(132, 98, 62));
+            c.fill_rect(2, 2, 12, 1, rgba(104, 74, 46));
+            c.fill_rect(5, 3, 6, 1, rgba(88, 62, 38));
+        }
+    }
+    c.apply_outline(outline);
+    c
+}
+
+// --- Ground / vegetation details -------------------------------------------
+
+fn make_ground_detail_sprite(detail: GroundDetail, _outline: [u8; 4]) -> PixelCanvas {
+    let mut c = PixelCanvas::new(16, 20);
+    match detail {
+        GroundDetail::TreeSnowOak => {
+            let snow = [246, 250, 255, 238];
+            c.fill_circle(8, 5, 3, snow);
+            c.fill_circle(5, 7, 2, snow);
+            c.fill_circle(11, 7, 2, snow);
+            c.fill_rect(6, 3, 4, 1, [255, 255, 255, 250]);
+            c.fill_rect(3, 9, 2, 1, [240, 246, 252, 200]);
+            c.fill_rect(11, 9, 2, 1, [240, 246, 252, 200]);
+            c.fill_rect(6, 16, 4, 1, [238, 246, 252, 210]);
+        }
+        GroundDetail::TreeSnowPine => {
+            let snow = [246, 250, 255, 236];
+            for y in [3, 5, 7, 9, 11] {
+                let hw = 1 + y / 3;
+                c.fill_rect(8 - hw, y, hw * 2, 1, snow);
+            }
+            c.fill_rect(6, 16, 4, 1, [238, 246, 252, 210]);
+            c.set(8, 2, [255, 255, 255, 250]);
+        }
+        GroundDetail::TreeSnowPalm => {
+            let snow = [246, 250, 255, 226];
+            c.fill_rect(3, 6, 10, 1, snow);
+            c.fill_rect(5, 4, 6, 1, snow);
+            c.fill_rect(7, 14, 3, 1, [240, 246, 252, 200]);
+            c.set(4, 5, [255, 255, 255, 240]);
+            c.set(12, 5, [255, 255, 255, 240]);
+        }
+        GroundDetail::FlowersRed
+        | GroundDetail::FlowersBlue
+        | GroundDetail::FlowersYellow
+        | GroundDetail::FlowersWhite => {
+            let petal = match detail {
+                GroundDetail::FlowersRed => rgba(224, 74, 86),
+                GroundDetail::FlowersBlue => rgba(112, 154, 236),
+                GroundDetail::FlowersYellow => rgba(242, 202, 82),
+                _ => rgba(242, 242, 238),
+            };
+            for (i, x) in [4, 8, 12].iter().enumerate() {
+                let h = 4 + i as i32;
+                c.fill_rect(*x, 12, 1, h, rgba(66, 136, 62));
+                c.set(*x, 11, petal);
+                c.set(*x + 1, 11, shade(petal, 1.18));
+                c.set(*x, 12, shade(petal, 0.84));
+                c.set(*x + 1, 13, rgba(70, 144, 66));
+            }
+        }
+        GroundDetail::GrassTuftA | GroundDetail::GrassTuftB => {
+            let col = if detail == GroundDetail::GrassTuftA {
+                rgba(76, 152, 66)
+            } else {
+                rgba(102, 170, 72)
+            };
+            for &(x, y, h) in &[(4, 12, 5), (7, 10, 7), (10, 13, 4), (12, 11, 6)] {
+                c.fill_rect(x, y, 1, h, col);
+                c.set(x + 1, y + 1, shade(col, 1.16));
+            }
+        }
+        GroundDetail::GrassDry => {
+            let col = rgba(176, 160, 82);
+            for &(x, y, h) in &[(4, 12, 5), (7, 11, 6), (10, 13, 4), (12, 12, 5)] {
+                c.fill_rect(x, y, 1, h, col);
+                c.set(x - 1, y + 2, shade(col, 0.84));
+            }
+        }
+        GroundDetail::GrassLush => {
+            let col = rgba(58, 144, 64);
+            for &(x, y, h) in &[(3, 11, 6), (6, 9, 8), (9, 12, 5), (12, 10, 7)] {
+                c.fill_rect(x, y, 1, h, col);
+                c.set(x + 1, y, shade(col, 1.2));
+                c.set(x - 1, y + 3, shade(col, 0.8));
+            }
+        }
+        GroundDetail::RockSmall => {
+            c.fill_rect(5, 13, 6, 3, rgba(128, 126, 122));
+            c.fill_rect(6, 12, 4, 1, rgba(154, 152, 146));
+            c.fill_rect(5, 15, 6, 1, rgba(88, 86, 82));
+            c.set(7, 12, rgba(186, 184, 176));
+        }
+        GroundDetail::RockMossy => {
+            c.fill_rect(4, 13, 7, 3, rgba(116, 116, 110));
+            c.fill_rect(5, 12, 5, 1, rgba(146, 144, 136));
+            c.fill_rect(5, 13, 2, 1, rgba(74, 138, 66));
+            c.set(9, 14, rgba(66, 122, 60));
+        }
+        GroundDetail::Reeds => {
+            for &(x, y, h) in &[(4, 8, 8), (7, 6, 10), (10, 9, 7), (12, 7, 9)] {
+                c.fill_rect(x, y, 1, h, rgba(110, 146, 62));
+                c.fill_rect(x, y, 1, 2, rgba(146, 110, 56));
+                c.set(x + 1, y + 3, rgba(132, 168, 72));
+            }
+            c.fill_rect(3, 16, 10, 1, rgba(72, 138, 70));
+        }
+        GroundDetail::LilyPad => {
+            c.fill_circle(8, 14, 3, rgba(66, 144, 70));
+            c.fill_circle(7, 13, 1, rgba(94, 170, 84));
+            c.set(8, 14, rgba(136, 194, 238));
+            c.set(6, 12, rgba(240, 220, 120));
+        }
+        GroundDetail::Cactus => {
+            c.fill_rect(7, 7, 2, 9, rgba(64, 138, 72));
+            c.fill_rect(5, 10, 2, 3, rgba(56, 126, 66));
+            c.fill_rect(9, 9, 2, 2, rgba(56, 126, 66));
+            c.fill_rect(6, 9, 1, 1, rgba(86, 164, 88));
+            c.set(7, 6, rgba(214, 84, 88));
+        }
+        GroundDetail::DesertShrub => {
+            let col = rgba(154, 138, 74);
+            for &(x, y, h) in &[(5, 12, 4), (8, 10, 6), (11, 13, 3)] {
+                c.fill_rect(x, y, 1, h, col);
+                c.set(x + 1, y + 2, shade(col, 0.82));
+            }
+            c.fill_rect(4, 16, 9, 1, rgba(174, 158, 96));
+        }
+        GroundDetail::MushroomRed | GroundDetail::MushroomBrown => {
+            let cap = if detail == GroundDetail::MushroomRed {
+                rgba(208, 72, 66)
+            } else {
+                rgba(142, 102, 66)
+            };
+            c.fill_rect(7, 11, 1, 4, rgba(236, 226, 202));
+            c.fill_rect(5, 9, 5, 2, cap);
+            c.fill_rect(6, 8, 3, 1, shade(cap, 1.16));
+            c.set(6, 9, rgba(248, 238, 222));
+            c.set(8, 10, rgba(226, 214, 190));
+        }
+        GroundDetail::Wheat => {
+            for &(x, y) in &[(5, 8), (7, 7), (9, 8), (11, 7)] {
+                c.fill_rect(x, y, 1, 9, rgba(196, 170, 76));
+                c.set(x, y - 1, rgba(238, 208, 96));
+                c.set(x + 1, y, rgba(224, 190, 82));
+            }
+            c.fill_rect(4, 16, 9, 1, rgba(160, 138, 68));
+        }
+        GroundDetail::Corn => {
+            for &(x, y) in &[(6, 7), (10, 8)] {
+                c.fill_rect(x, y, 2, 9, rgba(92, 162, 64));
+                c.fill_rect(x + 1, y + 2, 1, 4, rgba(230, 194, 90));
+                c.set(x, y - 1, rgba(136, 196, 82));
+            }
+            c.fill_rect(5, 16, 8, 1, rgba(68, 132, 58));
+        }
+        GroundDetail::Pumpkin => {
+            c.fill_circle(8, 14, 3, rgba(218, 122, 44));
+            c.set(7, 13, rgba(244, 160, 72));
+            c.set(8, 11, rgba(76, 138, 64));
+            c.fill_rect(8, 10, 1, 2, rgba(92, 152, 72));
+        }
+        GroundDetail::BerryBush => {
+            c.fill_circle(8, 13, 3, rgba(62, 128, 66));
+            c.fill_circle(6, 12, 2, rgba(78, 148, 74));
+            for &(x, y) in &[(6, 12), (8, 11), (9, 14), (7, 15)] {
+                c.set(x, y, rgba(206, 68, 82));
+            }
+            c.fill_rect(7, 16, 2, 1, rgba(104, 74, 44));
+        }
+    }
+    c.apply_outline([20, 18, 24, 180]);
+    c
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn canvas_diff(a: &PixelCanvas, b: &PixelCanvas) -> usize {
+        a.data
+            .iter()
+            .zip(b.data.iter())
+            .filter(|(x, y)| x != y)
+            .count()
+    }
+
+    #[test]
+    fn packed_sheet_budgets_fit() {
+        assert!(BUILDING_VARIANT_FRAMES + BUILDING_OVERLAY_FRAMES <= BUILDING_SHEET_FRAMES);
+        assert!(HUMAN_SHEET_FRAMES <= HUMAN_SHEET_COLS * HUMAN_SHEET_ROWS);
+        assert!(GroundDetail::ALL.len() <= DETAIL_SHEET_FRAMES);
+        assert_eq!(BUILDING_VARIANT_FRAMES, 792);
+        assert_eq!(HUMAN_BODY_FRAMES, 384);
+    }
+
+    #[test]
+    fn every_building_combo_has_art_and_materials_differ() {
+        for &kind in &ALL_BUILDING_KINDS {
+            for &material in &BuildingMaterial::ALL {
+                for &cult in &ALL_CULTURES {
+                    for &wealth in &WealthTier::ALL {
+                        let canvas = make_building_variant(kind, material, cult, wealth, [0; 4]);
+                        assert!(
+                            canvas.opaque_count() > 40,
+                            "{kind:?}/{material:?}/{cult:?}/{wealth:?} produced an empty sprite"
+                        );
+                    }
+                }
+            }
+        }
+        let thatch = make_building_variant(
+            BuildingKind::House,
+            BuildingMaterial::Thatch,
+            CultureStyle::Timberland,
+            WealthTier::Humble,
+            [0; 4],
+        );
+        let glass = make_building_variant(
+            BuildingKind::House,
+            BuildingMaterial::SteelGlass,
+            CultureStyle::Timberland,
+            WealthTier::Wealthy,
+            [0; 4],
+        );
+        assert!(
+            canvas_diff(&thatch, &glass) > 80,
+            "material variants should change a substantial number of pixels"
+        );
+    }
+
+    #[test]
+    fn building_frame_mapping_is_unique_and_stable() {
+        let mut seen = [false; BUILDING_SHEET_FRAMES];
+        for &kind in &ALL_BUILDING_KINDS {
+            for &material in &BuildingMaterial::ALL {
+                for &cult in &ALL_CULTURES {
+                    for &wealth in &WealthTier::ALL {
+                        let idx = building_frame_index(kind, material, cult, wealth);
+                        assert!(idx < BUILDING_OVERLAY_BASE);
+                        assert!(!seen[idx], "duplicate building frame index {idx}");
+                        seen[idx] = true;
+                    }
+                }
+            }
+        }
+        assert_eq!(seen.iter().filter(|v| **v).count(), BUILDING_VARIANT_FRAMES);
+        for &overlay in &BuildingOverlay::ALL {
+            let idx = BUILDING_OVERLAY_BASE + overlay.index();
+            assert!(idx < BUILDING_SHEET_FRAMES);
+        }
+    }
+
+    #[test]
+    fn humanoid_layers_are_nonempty_and_role_varied() {
+        for tier in 0..4 {
+            for &cult in &ALL_CULTURES {
+                for role in [
+                    CitizenRole::Forager,
+                    CitizenRole::Builder,
+                    CitizenRole::Scholar,
+                    CitizenRole::Healer,
+                ] {
+                    for &wealth in &WealthTier::ALL {
+                        let body = make_humanoid_body_layer(tier, cult, role, wealth, 0, [0; 4]);
+                        assert!(
+                            body.opaque_count() > 60,
+                            "empty body layer {tier}/{cult:?}/{role:?}/{wealth:?}"
+                        );
+                    }
+                }
+            }
+        }
+        for style in 0..HUMAN_HEAD_FRAMES {
+            assert!(make_humanoid_head_layer(style, [0; 4]).opaque_count() > 20);
+        }
+        for style in 0..HUMAN_HAIR_FRAMES {
+            assert!(make_humanoid_hair_layer(style).opaque_count() > 3);
+        }
+        for tier in 0..4 {
+            for role in [
+                CitizenRole::Forager,
+                CitizenRole::Builder,
+                CitizenRole::Scholar,
+                CitizenRole::Healer,
+            ] {
+                for has_tool in [false, true] {
+                    assert!(
+                        make_humanoid_tool_layer(tier, role, has_tool, 0, [0; 4]).opaque_count()
+                            > 3
+                    );
+                }
+            }
+        }
+        for hat in 0..HUMAN_HAT_FRAMES {
+            assert!(make_humanoid_hat_layer(hat, [0; 4]).opaque_count() > 6);
+        }
+        let forager = make_humanoid_body_layer(
+            2,
+            CultureStyle::Timberland,
+            CitizenRole::Forager,
+            WealthTier::Comfortable,
+            0,
+            [0; 4],
+        );
+        let scholar = make_humanoid_body_layer(
+            2,
+            CultureStyle::Timberland,
+            CitizenRole::Scholar,
+            WealthTier::Comfortable,
+            0,
+            [0; 4],
+        );
+        assert!(canvas_diff(&forager, &scholar) > 30);
+    }
+
+    #[test]
+    fn ground_detail_frames_are_nonempty() {
+        for &detail in &GroundDetail::ALL {
+            let canvas = make_ground_detail_sprite(detail, [0; 4]);
+            assert!(
+                canvas.opaque_count() > 8,
+                "{detail:?} produced an empty ground detail"
+            );
+        }
+    }
+
+    #[test]
+    fn wealth_and_material_progression_make_sense() {
+        assert!(WealthTier::Humble < WealthTier::Comfortable);
+        assert!(WealthTier::Comfortable < WealthTier::Wealthy);
+        assert_eq!(WealthTier::from_personal_wealth(0.0), WealthTier::Humble);
+        assert_eq!(WealthTier::from_personal_wealth(30.0), WealthTier::Wealthy);
+        let early = BuildingMaterial::for_era(TechEra::StoneAndFire, WealthTier::Humble);
+        let late = BuildingMaterial::for_era(TechEra::Aerospace, WealthTier::Wealthy);
+        assert_eq!(early, BuildingMaterial::Thatch);
+        assert_eq!(late, BuildingMaterial::SteelGlass);
+        assert_eq!(
+            BuildingMaterial::for_building(
+                BuildingKind::Hearth,
+                TechEra::StoneAndFire,
+                WealthTier::Humble
+            ),
+            BuildingMaterial::Stone
+        );
+    }
+
+    #[test]
+    fn atlas_builds_all_packed_sheets() {
+        let ctx = egui::Context::default();
+        let atlas = SpriteAtlas::build(&ctx);
+        assert_eq!(atlas.building_variants.capacity(), BUILDING_SHEET_FRAMES);
+        assert_eq!(
+            atlas.humanoid_parts.capacity(),
+            HUMAN_SHEET_COLS * HUMAN_SHEET_ROWS
+        );
+        assert_eq!(
+            atlas.ground_details.capacity(),
+            DETAIL_SHEET_COLS * DETAIL_SHEET_ROWS
+        );
+        let frame = atlas.building_variant(
+            BuildingKind::House,
+            TechEra::Engineering,
+            CultureStyle::Highland,
+            WealthTier::Comfortable,
+        );
+        assert!(frame.uv.min.x >= 0.0 && frame.uv.max.x <= 1.0);
+        assert!(frame.uv.min.y >= 0.0 && frame.uv.max.y <= 1.0);
+        assert!(frame.uv.width() > 0.0 && frame.uv.height() > 0.0);
+        let body = atlas.humanoid_body(
+            TechEra::Agriculture,
+            CultureStyle::Verdant,
+            CitizenRole::Healer,
+            WealthTier::Wealthy,
+            1,
+        );
+        assert!(body.uv.width() > 0.0 && body.uv.height() > 0.0);
+    }
+
+    #[test]
+    fn variant_hash_is_stable_and_dispersed() {
+        let a = variant_hash(1234);
+        assert_eq!(a, variant_hash(1234));
+        assert_ne!(a, variant_hash(1235));
+        let mut buckets = [0usize; 8];
+        for i in 0..4096u64 {
+            buckets[(variant_hash(i) % 8) as usize] += 1;
+        }
+        for b in buckets {
+            assert!(b > 380, "hash is poorly distributed: {buckets:?}");
+        }
+    }
+
+    #[test]
+    #[ignore]
+    fn dump_art_preview_ppm() {
+        fn blend_pixel(
+            buf: &mut [u8],
+            w: usize,
+            h: usize,
+            x: i32,
+            y: i32,
+            c: [u8; 4],
+            tint: [u8; 3],
+            scale: usize,
+        ) {
+            if c[3] == 0 || x < 0 || y < 0 {
+                return;
+            }
+            let alpha = c[3] as u32;
+            let sr = (c[0] as u32 * tint[0] as u32 / 255) as u32;
+            let sg = (c[1] as u32 * tint[1] as u32 / 255) as u32;
+            let sb = (c[2] as u32 * tint[2] as u32 / 255) as u32;
+            for sy in 0..scale {
+                for sx in 0..scale {
+                    let px = x as usize + sx;
+                    let py = y as usize + sy;
+                    if px >= w || py >= h {
+                        continue;
+                    }
+                    let i = (py * w + px) * 3;
+                    buf[i] = ((sr * alpha + buf[i] as u32 * (255 - alpha)) / 255) as u8;
+                    buf[i + 1] = ((sg * alpha + buf[i + 1] as u32 * (255 - alpha)) / 255) as u8;
+                    buf[i + 2] = ((sb * alpha + buf[i + 2] as u32 * (255 - alpha)) / 255) as u8;
+                }
+            }
+        }
+        fn blit_canvas(
+            buf: &mut [u8],
+            w: usize,
+            h: usize,
+            ox: i32,
+            oy: i32,
+            canvas: &PixelCanvas,
+            tint: [u8; 3],
+            scale: usize,
+        ) {
+            for y in 0..canvas.h {
+                for x in 0..canvas.w {
+                    let i = (y * canvas.w + x) * 4;
+                    let c = [
+                        canvas.data[i],
+                        canvas.data[i + 1],
+                        canvas.data[i + 2],
+                        canvas.data[i + 3],
+                    ];
+                    blend_pixel(buf, w, h, ox + x as i32, oy + y as i32, c, tint, scale);
+                }
+            }
+        }
+        fn write_ppm(path: &std::path::Path, w: usize, h: usize, buf: &[u8]) {
+            use std::io::Write;
+            let mut f = std::fs::File::create(path).unwrap();
+            write!(f, "P6\n{} {}\n255\n", w, h).unwrap();
+            f.write_all(buf).unwrap();
+        }
+
+        let scale = 3;
+        let cell = 32 * scale;
+        let mut buf = vec![22u8; 6 * cell * 11 * cell * 3];
+        for (ki, &kind) in ALL_BUILDING_KINDS.iter().enumerate() {
+            for (mi, &material) in BuildingMaterial::ALL.iter().enumerate() {
+                let c = make_building_variant(
+                    kind,
+                    material,
+                    CultureStyle::Timberland,
+                    WealthTier::Wealthy,
+                    [0; 4],
+                );
+                blit_canvas(
+                    &mut buf,
+                    6 * cell,
+                    11 * cell,
+                    (mi * cell + 4) as i32,
+                    (ki * cell + 4) as i32,
+                    &c,
+                    [255, 255, 255],
+                    scale,
+                );
+            }
+        }
+        let path = std::env::temp_dir().join("genesis_buildings_preview.ppm");
+        write_ppm(&path, 6 * cell, 11 * cell, &buf);
+        println!("wrote {}", path.display());
+
+        let hscale = 3;
+        let hcell_w = 20 * hscale;
+        let hcell_h = 24 * hscale;
+        let cols = 12;
+        let rows = 4;
+        let w = cols * hcell_w;
+        let hh = rows * hcell_h;
+        let mut hbuf = vec![22u8; w * hh * 3];
+        let mut n = 0;
+        for era in [
+            TechEra::StoneAndFire,
+            TechEra::Agriculture,
+            TechEra::Metallurgy,
+            TechEra::Engineering,
+        ] {
+            let tier = era_visual_tier(era);
+            for role in [
+                CitizenRole::Forager,
+                CitizenRole::Builder,
+                CitizenRole::Scholar,
+                CitizenRole::Healer,
+            ] {
+                for wealth in WealthTier::ALL {
+                    let col = n % cols;
+                    let row = n / cols;
+                    n += 1;
+                    let ox = (col * hcell_w + 2) as i32;
+                    let oy = (row * hcell_h + 1) as i32;
+                    let body = make_humanoid_body_layer(
+                        tier,
+                        CultureStyle::Timberland,
+                        role,
+                        wealth,
+                        0,
+                        [0; 4],
+                    );
+                    blit_canvas(&mut hbuf, w, hh, ox, oy, &body, [255, 255, 255], hscale);
+                    let head = make_humanoid_head_layer(0, [0; 4]);
+                    blit_canvas(&mut hbuf, w, hh, ox, oy, &head, [222, 178, 144], hscale);
+                    let hat = humanoid_hat_index(era, role, wealth);
+                    if let Some(hat) = hat {
+                        let h = make_humanoid_hat_layer(hat, [0; 4]);
+                        blit_canvas(&mut hbuf, w, hh, ox, oy, &h, [255, 255, 255], hscale);
+                    } else {
+                        let hair = make_humanoid_hair_layer((n % 8) as usize);
+                        blit_canvas(&mut hbuf, w, hh, ox, oy, &hair, [78, 48, 30], hscale);
+                    }
+                    let tool = make_humanoid_tool_layer(tier, role, true, 0, [0; 4]);
+                    blit_canvas(&mut hbuf, w, hh, ox, oy, &tool, [255, 255, 255], hscale);
+                }
+            }
+        }
+        let path = std::env::temp_dir().join("genesis_humanoids_preview.ppm");
+        write_ppm(&path, w, hh, &hbuf);
+        println!("wrote {}", path.display());
+    }
 }
