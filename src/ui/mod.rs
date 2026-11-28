@@ -76,6 +76,7 @@ pub struct GenesisApp {
     moon_texture: Option<TextureHandle>,
     mars_texture: Option<TextureHandle>,
     tex_dirty_timer: f32,
+    save_timer: f32,
     offworld_dirty_timer: f32,
     last_overlay: MapOverlay,
     last_dn_state: bool,
@@ -126,6 +127,7 @@ impl GenesisApp {
             moon_texture: None,
             mars_texture: None,
             tex_dirty_timer: 1.0,
+            save_timer: 0.0,
             offworld_dirty_timer: 1.0,
             last_overlay: MapOverlay::Biome,
             last_dn_state: true,
@@ -261,6 +263,11 @@ impl eframe::App for GenesisApp {
         }
 
         let dt = ctx.input(|i| i.unstable_dt).clamp(0.001, 0.1);
+        self.save_timer += dt;
+        if self.save_timer >= 60.0 {
+            self.save_timer = 0.0;
+            let _ = self.sim.save_learning();
+        }
         self.anim_time += dt;
         self.fps_smooth = self.fps_smooth * 0.9 + (1.0 / dt) * 0.1;
 

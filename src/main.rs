@@ -1,5 +1,15 @@
 #![cfg_attr(all(not(debug_assertions), not(test)), windows_subsystem = "windows")]
 
+// Ask Windows hybrid-graphics drivers to run the renderer on the discrete GPU
+// instead of the integrated one. NVIDIA Optimus and AMD PowerXpress both look
+// for these exported symbols.
+#[no_mangle]
+#[used]
+pub static NvOptimusEnablement: u32 = 1;
+#[no_mangle]
+#[used]
+pub static AmdPowerXpressRequestHighPerformance: u32 = 1;
+
 mod sim;
 mod ui;
 
