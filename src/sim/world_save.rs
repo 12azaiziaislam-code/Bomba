@@ -52,8 +52,12 @@ use crate::sim::infrastructure::{
     InfraLink, InfraNode, LinkKind, NetworkKind, NodeKind as InfraNodeKind, VehicleFleet, NET_COUNT,
 };
 use crate::sim::institutions::{Institutions, Laws, Polity, Regime};
-use crate::sim::knowledge::{Book, KnowledgeWorld, Library, ACADEMY_SHELVES};
-use crate::sim::language::{CommContext, LanguageTracker, Lexicon, WordEntryStats, SYLLABLES};
+use crate::sim::knowledge::{Book, GrammarStamp, KnowledgeWorld, Library, ACADEMY_SHELVES};
+use crate::sim::language::{
+    ClassEvidence, CommContext, GrammarBook, LanguageTracker, Lexicon, Morphology, Phonology,
+    TribeGrammar, WordClass, WordEntryStats, WordOrder, MAX_TRIBE_GRAMMARS, NUM_CLASSES, NUM_CUES,
+    SYLLABLES, VOCAB_SIZE,
+};
 use crate::sim::planet::{GRID_H, GRID_W};
 use crate::sim::proto_language::{
     ContextVec, LexEntry, ProtoLexicon, SoundSeq, CONTEXT_DIM, MAX_ENTRIES, MAX_SEQ, PHONEMES,
@@ -93,10 +97,13 @@ pub const WORLD_MAGIC: &[u8; 8] = b"GENWRLD1";
 /// and colony equipment/knowledge. v7 adds full climate episodes and the
 /// physical library/book knowledge layer. v8 adds the per-tile road surface
 /// class plus autonomy minds, the infrastructure graph, agriculture and
-/// underground mining state. v1-v7 files remain readable; old roads are
-/// re-derivable from their wear strength, missing extensions start empty and
-/// old saves re-derive technology conservatively from real institutions.
-pub const WORLD_VERSION: u16 = 8;
+/// underground mining state. v9 adds persisted lexicon evidence/confidence,
+/// learned per-tribe grammar (word classes, word order, morphology) and the
+/// grammatical phrase stamped into each book. v1-v8 files remain readable;
+/// old roads are re-derivable from their wear strength, missing extensions
+/// start empty and old saves re-derive technology conservatively from real
+/// institutions.
+pub const WORLD_VERSION: u16 = 9;
 const MIN_WORLD_VERSION: u16 = 1;
 /// First version whose buildings carry the extended multi-tile block.
 const BUILDING_STATE_VERSION: u16 = 3;
@@ -118,6 +125,9 @@ const ROAD_SURFACE_VERSION: u16 = 8;
 /// the fixed v8 stream order is: road surface, then autonomy, infrastructure,
 /// agriculture and finally the underground mining state.
 const AUTONOMY_INFRA_AGRI_UNDERGROUND_VERSION: u16 = 8;
+/// First version with persisted lexicon evidence, per-tribe learned grammar
+/// and the grammatical phrase/metadata stored with each book.
+const GRAMMAR_LEXICON_VERSION: u16 = 9;
 const END_MAGIC: &[u8; 4] = b"ENDW";
 
 const MAX_BEINGS: usize = 200_000;
@@ -169,6 +179,7 @@ const MAX_TOTAL_BOOKS: usize = 200_000;
 const MAX_BOOKS_PER_LIBRARY: usize = 2_048;
 const MAX_BOOK_WORDS: usize = 64;
 const MAX_BOOK_SCRIPT: usize = 64;
+const MAX_BOOK_PHRASE: usize = 8;
 const MAX_ECON_TRIBES: usize = 4_096;
 const MAX_MARKET_BOOKS: usize = 256;
 const MAX_INVENTORY_ITEMS: usize = 1_024;
@@ -412,7 +423,7 @@ fn write_world(path: impl AsRef<Path>, sim: &Simulation, version: u16) -> std::i
     write_solar(&mut e, sim)?;
     write_planet(&mut e, sim, version)?;
     write_fauna(&mut e, &sim.fauna)?;
-    write_beings(&mut e, &sim.beings)?;
+    write_beings(&mut e, &sim.beings, version)?;
     write_civ(&mut e, sim, version)?;
     if version >= WORLD_EXTENSION_VERSION {
         write_world_extensions(&mut e, sim)?;
@@ -421,7 +432,7 @@ fn write_world(path: impl AsRef<Path>, sim: &Simulation, version: u16) -> std::i
     write_hazards(&mut e, &sim.hazards)?;
     if version >= CLIMATE_KNOWLEDGE_VERSION {
         write_weather(&mut e, &sim.weather)?;
-        write_knowledge(&mut e, &sim.civ.knowledge)?;
+        write_knowledge(&mut e, &sim.civ.knowledge, version)?;
         write_economy(&mut e, &sim.civ.economy)?;
         write_institutions(&mut e, &sim.civ.institutions)?;
     }
@@ -479,7 +490,7 @@ pub fn load_world(path: impl AsRef<Path>, sim: &mut Simulation) -> std::io::Resu
     read_hazards(&mut d, sim)?;
     if version >= CLIMATE_KNOWLEDGE_VERSION {
         read_weather(&mut d, sim)?;
-        read_knowledge(&mut d, sim)?;
+        read_knowledge(&mut d, sim, version)?;
         read_economy(&mut d, sim)?;
         read_institutions(&mut d, sim)?;
     }
@@ -816,7 +827,7 @@ fn read_fauna<R: Read>(d: &mut Dec<R>, sim: &mut Simulation) -> std::io::Result<
 // Beings
 // ---------------------------------------------------------------------------
 
-fn write_beings<W: Write>(e: &mut Enc<W>, b: &BeingsWorld) -> std::io::Result<()> {
+fn write_beings<W: Write>(e: &mut Enc<W>, b: &BeingsWorld, version: u16) -> std::io::Result<()> {
     let n = b.ids.len();
     e.u32(n as u32)?;
     for i in 0..n {
@@ -838,6 +849,13 @@ fn write_beings<W: Write>(e: &mut Enc<W>, b: &BeingsWorld) -> std::io::Result<()
         for v in &b.lexicons[i].assoc {
             e.f32(*v)?;
         }
+        if version >= GRAMMAR_LEXICON_VERSION {
+            // Grounded evidence behind each word->meaning link. Quantised to
+            // 16 bits (0..=400) so 200k beings cannot bloat the checkpoint.
+            for ev in &b.lexicons[i].evidence {
+                e.u16(quantize_evidence(*ev))?;
+            }
+        }
         e.bool(b.speaking[i])?;
         e.u8(b.spoken_word[i])?;
         e.u8(comm_ctx_to_u8(b.spoken_ctx[i]))?;
@@ -858,7 +876,7 @@ fn write_beings<W: Write>(e: &mut Enc<W>, b: &BeingsWorld) -> std::io::Result<()
         write_opt_utterance(e, b.last_spoken[i])?;
         write_opt_utterance(e, b.heard_utterance[i])?;
         write_policy(e, &b.social_policies[i])?;
-        write_proto_lexicon(e, &b.proto_lexicons[i])?;
+        write_proto_lexicon(e, &b.proto_lexicons[i], version)?;
         write_opt_sound(e, b.last_sound[i])?;
         write_opt_context(e, b.last_sound_context[i])?;
         write_opt_sound(e, b.heard_sound[i])?;
@@ -906,7 +924,7 @@ fn write_beings<W: Write>(e: &mut Enc<W>, b: &BeingsWorld) -> std::io::Result<()
             e.f32(*v)?;
         }
     }
-    write_language_tracker(e, &b.language_tracker)?;
+    write_language_tracker(e, &b.language_tracker, version)?;
     e.u32(b.dictionary.len() as u32)?;
     for w in &b.dictionary {
         let idx = SYLLABLES.iter().position(|s| *s == w.syllable).unwrap_or(0);
@@ -914,6 +932,10 @@ fn write_beings<W: Write>(e: &mut Enc<W>, b: &BeingsWorld) -> std::io::Result<()
         e.u64(w.total_uses)?;
         e.u8(comm_ctx_to_u8(w.dominant))?;
         e.f32(w.purity)?;
+        if version >= GRAMMAR_LEXICON_VERSION {
+            e.u8(w.class as u8)?;
+            e.f32(w.class_confidence)?;
+        }
     }
     write_being_stats(e, b)?;
     Ok(())
@@ -1032,13 +1054,19 @@ fn read_beings<R: Read>(
         for v in &mut assoc {
             *v = d.f32()?;
         }
-        b.lexicons.push(Lexicon {
-            // Evidence is not serialized (v7 format unchanged); rebuild a
-            // conservative estimate from the stored associations so a loaded
-            // citizen keeps roughly the confidence it had.
-            evidence: assoc.map(|a| a * 30.0),
-            assoc,
-        });
+        let mut evidence =
+            [0.0f32; crate::sim::language::VOCAB_SIZE * crate::sim::language::NUM_MEANINGS];
+        if version >= GRAMMAR_LEXICON_VERSION {
+            for ev in &mut evidence {
+                *ev = dequantize_evidence(d.u16()?);
+            }
+        } else {
+            // Not serialized before v9: rebuild a conservative estimate from
+            // the stored associations so a loaded citizen keeps roughly the
+            // confidence it had.
+            evidence = assoc.map(|a| a * 30.0);
+        }
+        b.lexicons.push(Lexicon { assoc, evidence });
         b.speaking.push(d.bool()?);
         b.spoken_word.push(d.u8()?);
         b.spoken_ctx.push(comm_ctx_from_u8(d.u8()?)?);
@@ -1062,7 +1090,7 @@ fn read_beings<R: Read>(
         b.heard_utterance.push(read_opt_utterance(d)?);
         b.social_policies.push(read_policy(d)?);
         if version >= 2 {
-            b.proto_lexicons.push(read_proto_lexicon(d)?);
+            b.proto_lexicons.push(read_proto_lexicon(d, version)?);
             b.last_sound.push(read_opt_sound(d)?);
             b.last_sound_context.push(read_opt_context(d)?);
             b.heard_sound.push(read_opt_sound(d)?);
@@ -1166,17 +1194,31 @@ fn read_beings<R: Read>(
     b.mine_x.resize(len, 0.0);
     b.mine_y.clear();
     b.mine_y.resize(len, 0.0);
-    b.language_tracker = read_language_tracker(d)?;
+    b.language_tracker = read_language_tracker(d, version)?;
     let dict_n = d.count(MAX_DICTIONARY)?;
     b.dictionary.clear();
     for _ in 0..dict_n {
         let idx = d.u8()? as usize;
         let syllable = SYLLABLES.get(idx).copied().unwrap_or(SYLLABLES[0]);
+        let total_uses = d.u64()?;
+        let dominant = comm_ctx_from_u8(d.u8()?)?;
+        let purity = d.f32()?;
+        let (class, class_confidence) = if version >= GRAMMAR_LEXICON_VERSION {
+            let raw = d.u8()? as usize;
+            if raw >= NUM_CLASSES {
+                return Err(invalid("invalid word class in world file"));
+            }
+            (WordClass::from_index(raw), sanitize(d.f32()?, 0.0, 1.0))
+        } else {
+            (WordClass::Noun, 0.0)
+        };
         b.dictionary.push(WordEntryStats {
             syllable,
-            total_uses: d.u64()?,
-            dominant: comm_ctx_from_u8(d.u8()?)?,
-            purity: d.f32()?,
+            total_uses,
+            dominant,
+            purity,
+            class,
+            class_confidence,
         });
     }
     read_being_stats(d, b)?;
@@ -1397,7 +1439,11 @@ fn read_opt_context<R: Read>(d: &mut Dec<R>) -> std::io::Result<Option<ContextVe
     }
 }
 
-fn write_proto_lexicon<W: Write>(e: &mut Enc<W>, lex: &ProtoLexicon) -> std::io::Result<()> {
+fn write_proto_lexicon<W: Write>(
+    e: &mut Enc<W>,
+    lex: &ProtoLexicon,
+    version: u16,
+) -> std::io::Result<()> {
     let n = lex.entries.len().min(MAX_ENTRIES);
     e.u32(n as u32)?;
     for entry in lex.entries.iter().take(n) {
@@ -1405,13 +1451,19 @@ fn write_proto_lexicon<W: Write>(e: &mut Enc<W>, lex: &ProtoLexicon) -> std::io:
         write_context(e, entry.context)?;
         e.f32(entry.strength.clamp(0.0, 1.0))?;
         e.u32(entry.uses)?;
+        if version >= GRAMMAR_LEXICON_VERSION {
+            e.f32(entry.confidence.clamp(0.0, 1.0))?;
+        }
     }
     e.u64(lex.invented)?;
     e.u64(lex.learned)?;
     Ok(())
 }
 
-fn read_proto_lexicon<R: Read>(d: &mut Dec<R>) -> std::io::Result<ProtoLexicon> {
+fn read_proto_lexicon<R: Read>(
+    d: &mut Dec<R>,
+    version: u16,
+) -> std::io::Result<ProtoLexicon> {
     let n = d.count(MAX_ENTRIES)?;
     let mut entries = Vec::with_capacity(n);
     for _ in 0..n {
@@ -1419,12 +1471,19 @@ fn read_proto_lexicon<R: Read>(d: &mut Dec<R>) -> std::io::Result<ProtoLexicon> 
         let context = read_context(d)?;
         let strength = d.f32()?.clamp(0.0, 1.0);
         let uses = d.u32()?;
+        let confidence = if version >= GRAMMAR_LEXICON_VERSION {
+            sanitize(d.f32()?, 0.0, 1.0)
+        } else {
+            // Pre-v9 files only stored strength; derive a conservative
+            // confidence instead of trusting an unrecorded value.
+            strength * 0.5
+        };
         entries.push(LexEntry {
             sound,
             context,
             strength,
             uses,
-            confidence: strength * 0.5,
+            confidence,
         });
     }
     let invented = d.u64()?;
@@ -1498,7 +1557,162 @@ fn read_opt_utterance<R: Read>(d: &mut Dec<R>) -> std::io::Result<Option<Utteran
     }
 }
 
-fn write_language_tracker<W: Write>(e: &mut Enc<W>, t: &LanguageTracker) -> std::io::Result<()> {
+fn write_class_evidence<W: Write>(e: &mut Enc<W>, c: &ClassEvidence) -> std::io::Result<()> {
+    for v in &c.cues {
+        e.f32(*v)?;
+    }
+    e.f32(c.exposures)
+}
+
+fn read_class_evidence<R: Read>(d: &mut Dec<R>) -> std::io::Result<ClassEvidence> {
+    let mut cues = [0.0f32; NUM_CUES];
+    for v in &mut cues {
+        *v = sanitize(d.f32()?, 0.0, crate::sim::language::MAX_CLASS_EVIDENCE);
+    }
+    let exposures = sanitize(d.f32()?, 0.0, crate::sim::language::MAX_CLASS_EVIDENCE * 2.0);
+    Ok(ClassEvidence { cues, exposures })
+}
+
+fn write_word_order<W: Write>(e: &mut Enc<W>, order: WordOrder) -> std::io::Result<()> {
+    for slot in order.slots {
+        e.u8(slot as u8)?;
+    }
+    Ok(())
+}
+
+fn read_word_order<R: Read>(d: &mut Dec<R>) -> std::io::Result<WordOrder> {
+    let mut order = WordOrder::default();
+    for slot in &mut order.slots {
+        let raw = d.u8()? as usize;
+        if raw >= NUM_CLASSES {
+            return Err(invalid("invalid word-order class in world file"));
+        }
+        *slot = WordClass::from_index(raw);
+    }
+    Ok(order)
+}
+
+fn write_morphology<W: Write>(e: &mut Enc<W>, m: &Morphology) -> std::io::Result<()> {
+    write_sound(e, m.plural)?;
+    write_sound(e, m.past)?;
+    e.bool(m.prefix)?;
+    e.f32(m.confidence.clamp(0.0, 1.0))
+}
+
+fn read_morphology<R: Read>(d: &mut Dec<R>) -> std::io::Result<Morphology> {
+    Ok(Morphology {
+        plural: read_sound(d)?,
+        past: read_sound(d)?,
+        prefix: d.bool()?,
+        confidence: sanitize(d.f32()?, 0.0, 1.0),
+    })
+}
+
+fn write_phonology<W: Write>(e: &mut Enc<W>, p: &Phonology) -> std::io::Result<()> {
+    for v in &p.onset {
+        e.u16(*v)?;
+    }
+    for v in &p.vowel {
+        e.u16(*v)?;
+    }
+    for v in &p.consonant {
+        e.u16(*v)?;
+    }
+    for v in &p.coda {
+        e.u16(*v)?;
+    }
+    e.u16(p.forms)
+}
+
+fn read_phonology<R: Read>(d: &mut Dec<R>) -> std::io::Result<Phonology> {
+    let mut p = Phonology::EMPTY;
+    for v in &mut p.onset {
+        *v = d.u16()?;
+    }
+    for v in &mut p.vowel {
+        *v = d.u16()?;
+    }
+    for v in &mut p.consonant {
+        *v = d.u16()?;
+    }
+    for v in &mut p.coda {
+        *v = d.u16()?;
+    }
+    p.forms = d.u16()?;
+    Ok(p)
+}
+
+fn write_tribe_grammar<W: Write>(e: &mut Enc<W>, g: &TribeGrammar) -> std::io::Result<()> {
+    e.u32(g.tribe_id)?;
+    for c in &g.classes {
+        write_class_evidence(e, c)?;
+    }
+    for row in &g.order {
+        for v in row {
+            e.f32(sanitize(*v, 0.0, crate::sim::language::MAX_ORDER_EVIDENCE))?;
+        }
+    }
+    write_morphology(e, &g.morphology)?;
+    write_phonology(e, &g.phonology)?;
+    e.u32(g.observations)?;
+    e.u32(g.changes)
+}
+
+fn read_tribe_grammar<R: Read>(d: &mut Dec<R>) -> std::io::Result<TribeGrammar> {
+    let tribe_id = d.u32()?;
+    let mut classes = [ClassEvidence::default(); VOCAB_SIZE];
+    for c in &mut classes {
+        *c = read_class_evidence(d)?;
+    }
+    let mut order = [[0.0f32; NUM_CLASSES]; NUM_CLASSES];
+    for row in &mut order {
+        for v in row {
+            *v = sanitize(d.f32()?, 0.0, crate::sim::language::MAX_ORDER_EVIDENCE);
+        }
+    }
+    let morphology = read_morphology(d)?;
+    let phonology = read_phonology(d)?;
+    let observations = d.u32()?;
+    let changes = d.u32()?;
+    Ok(TribeGrammar {
+        tribe_id,
+        classes,
+        order,
+        morphology,
+        phonology,
+        observations,
+        changes,
+    })
+}
+
+fn write_grammar_book<W: Write>(e: &mut Enc<W>, book: &GrammarBook) -> std::io::Result<()> {
+    let n = book.tribes.len().min(MAX_TRIBE_GRAMMARS);
+    e.u32(n as u32)?;
+    for g in book.tribes.iter().take(n) {
+        write_tribe_grammar(e, g)?;
+    }
+    e.u64(book.dropped)?;
+    e.u64(book.inheritances)
+}
+
+fn read_grammar_book<R: Read>(d: &mut Dec<R>) -> std::io::Result<GrammarBook> {
+    let n = d.count(MAX_TRIBE_GRAMMARS)?;
+    let mut tribes = Vec::with_capacity(n);
+    for _ in 0..n {
+        tribes.push(read_tribe_grammar(d)?);
+    }
+    Ok(GrammarBook {
+        tribes,
+        dropped: d.u64()?,
+        inheritances: d.u64()?,
+    })
+}
+
+fn write_language_tracker<W: Write>(
+    e: &mut Enc<W>,
+    t: &LanguageTracker,
+    version: u16,
+) -> std::io::Result<()> {
     for row in &t.counts {
         for c in row {
             e.f64(*c)?;
@@ -1506,10 +1720,17 @@ fn write_language_tracker<W: Write>(e: &mut Enc<W>, t: &LanguageTracker) -> std:
     }
     e.u64(t.total_utterances)?;
     e.f32(t.consensus_score)?;
-    e.usize64(t.established_words)
+    e.usize64(t.established_words)?;
+    if version >= GRAMMAR_LEXICON_VERSION {
+        for c in &t.classes {
+            write_class_evidence(e, c)?;
+        }
+        write_grammar_book(e, &t.grammars)?;
+    }
+    Ok(())
 }
 
-fn read_language_tracker<R: Read>(d: &mut Dec<R>) -> std::io::Result<LanguageTracker> {
+fn read_language_tracker<R: Read>(d: &mut Dec<R>, version: u16) -> std::io::Result<LanguageTracker> {
     let mut counts =
         [[0.0f64; crate::sim::language::NUM_MEANINGS]; crate::sim::language::VOCAB_SIZE];
     for row in &mut counts {
@@ -1517,12 +1738,35 @@ fn read_language_tracker<R: Read>(d: &mut Dec<R>) -> std::io::Result<LanguageTra
             *c = d.f64()?;
         }
     }
+    let total_utterances = d.u64()?;
+    let consensus_score = d.f32()?;
+    let established_words = d.u64()? as usize;
+    let mut classes = [ClassEvidence::default(); VOCAB_SIZE];
+    let mut grammars = GrammarBook::new();
+    if version >= GRAMMAR_LEXICON_VERSION {
+        for c in &mut classes {
+            *c = read_class_evidence(d)?;
+        }
+        grammars = read_grammar_book(d)?;
+    }
     Ok(LanguageTracker {
         counts,
-        total_utterances: d.u64()?,
-        consensus_score: d.f32()?,
-        established_words: d.u64()? as usize,
+        total_utterances,
+        consensus_score,
+        established_words,
+        classes,
+        grammars,
     })
+}
+
+/// `Lexicon::evidence` is bounded at 400 by `Lexicon::reinforce`, so 16 bits
+/// are plenty and a full save stays small.
+fn quantize_evidence(ev: f32) -> u16 {
+    (ev.clamp(0.0, 400.0) * (65535.0 / 400.0)).round() as u16
+}
+
+fn dequantize_evidence(q: u16) -> f32 {
+    q as f32 * (400.0 / 65535.0)
 }
 
 fn write_being_stats<W: Write>(e: &mut Enc<W>, b: &BeingsWorld) -> std::io::Result<()> {
@@ -3267,7 +3511,11 @@ fn read_weather<R: Read>(d: &mut Dec<R>, sim: &mut Simulation) -> std::io::Resul
 // Physical knowledge: libraries and books (v3)
 // ---------------------------------------------------------------------------
 
-fn write_knowledge<W: Write>(e: &mut Enc<W>, k: &KnowledgeWorld) -> std::io::Result<()> {
+fn write_knowledge<W: Write>(
+    e: &mut Enc<W>,
+    k: &KnowledgeWorld,
+    version: u16,
+) -> std::io::Result<()> {
     let n = k.libraries.len().min(MAX_LIBRARIES);
     e.u32(n as u32)?;
     let mut books_written = 0usize;
@@ -3282,7 +3530,7 @@ fn write_knowledge<W: Write>(e: &mut Enc<W>, k: &KnowledgeWorld) -> std::io::Res
         let bn = lib.books.len().min(MAX_BOOKS_PER_LIBRARY).min(room);
         e.u32(bn as u32)?;
         for book in lib.books.iter().take(bn) {
-            write_book(e, book)?;
+            write_book(e, book, version)?;
         }
         books_written += bn;
         e.usize64(lib.readers)?;
@@ -3300,7 +3548,11 @@ fn write_knowledge<W: Write>(e: &mut Enc<W>, k: &KnowledgeWorld) -> std::io::Res
     e.u64(k.total_reads)
 }
 
-fn read_knowledge<R: Read>(d: &mut Dec<R>, sim: &mut Simulation) -> std::io::Result<()> {
+fn read_knowledge<R: Read>(
+    d: &mut Dec<R>,
+    sim: &mut Simulation,
+    version: u16,
+) -> std::io::Result<()> {
     let n = d.count(MAX_LIBRARIES)?;
     let mut libraries = Vec::with_capacity(n.min(256));
     let mut books_total = 0usize;
@@ -3324,7 +3576,7 @@ fn read_knowledge<R: Read>(d: &mut Dec<R>, sim: &mut Simulation) -> std::io::Res
         }
         let mut books = Vec::with_capacity(bn.min(128));
         for _ in 0..bn {
-            let book = read_book(d)?;
+            let book = read_book(d, version)?;
             max_book_id = max_book_id.max(book.id);
             books.push(book);
         }
@@ -3362,7 +3614,7 @@ fn read_knowledge<R: Read>(d: &mut Dec<R>, sim: &mut Simulation) -> std::io::Res
     Ok(())
 }
 
-fn write_book<W: Write>(e: &mut Enc<W>, b: &Book) -> std::io::Result<()> {
+fn write_book<W: Write>(e: &mut Enc<W>, b: &Book, version: u16) -> std::io::Result<()> {
     e.u32(b.id)?;
     e.u32(b.tribe_id)?;
     e.u64(b.author_id)?;
@@ -3390,10 +3642,20 @@ fn write_book<W: Write>(e: &mut Enc<W>, b: &Book) -> std::io::Result<()> {
             e.u32(t)
         }
         None => e.u8(0),
+    }?;
+    if version >= GRAMMAR_LEXICON_VERSION {
+        e.u32(b.phrase.len().min(MAX_BOOK_PHRASE) as u32)?;
+        for w in b.phrase.iter().take(MAX_BOOK_PHRASE) {
+            e.u16(*w)?;
+        }
+        write_word_order(e, b.grammar.order)?;
+        write_morphology(e, &b.grammar.morphology)?;
+        e.f32(b.grammar.confidence.clamp(0.0, 1.0))?;
     }
+    Ok(())
 }
 
-fn read_book<R: Read>(d: &mut Dec<R>) -> std::io::Result<Book> {
+fn read_book<R: Read>(d: &mut Dec<R>, version: u16) -> std::io::Result<Book> {
     let id = d.u32()?;
     if id > MAX_NEXT_ID {
         return Err(invalid("book id outside world limit"));
@@ -3430,6 +3692,35 @@ fn read_book<R: Read>(d: &mut Dec<R>) -> std::io::Result<Book> {
         1 => Some(d.u32()?),
         _ => return Err(invalid("invalid stolen book tag")),
     };
+    let (phrase, grammar) = if version >= GRAMMAR_LEXICON_VERSION {
+        let pn = d.count(MAX_BOOK_PHRASE)?;
+        let mut phrase = Vec::with_capacity(pn);
+        for _ in 0..pn {
+            phrase.push(d.u16()?);
+        }
+        let order = read_word_order(d)?;
+        let morphology = read_morphology(d)?;
+        let confidence = sanitize(d.f32()?, 0.0, 1.0);
+        (
+            phrase,
+            GrammarStamp {
+                order,
+                morphology,
+                confidence,
+            },
+        )
+    } else {
+        // Pre-v9 editions predate grammatical composition: fall back to the
+        // stored word list and the default order, honestly low-confidence.
+        (
+            words.clone(),
+            GrammarStamp {
+                order: WordOrder::default(),
+                morphology: Morphology::neutral(),
+                confidence: 0.0,
+            },
+        )
+    };
     Ok(Book {
         id,
         tribe_id,
@@ -3447,10 +3738,12 @@ fn read_book<R: Read>(d: &mut Dec<R>) -> std::io::Result<Book> {
         decipher,
         translated,
         stolen_from,
-        // Not stored in the v7 format: re-derive a conservative error level
-        // from edition quality so old saves remain readable.
+        // Not stored before v7: re-derive a conservative error level from
+        // edition quality so old saves remain readable.
         errors: ((1.0 - quality) * 0.08).clamp(0.0, 0.20),
         verified: 0.0,
+        phrase,
+        grammar,
     })
 }
 
@@ -5786,6 +6079,128 @@ mod tests {
             3
         );
         assert_eq!(loaded.conflict.event_log.back().unwrap(), "test war");
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn language_evidence_grammar_and_book_syntax_survive_save_load() {
+        use crate::sim::language::{word_slot, UsageCue};
+        let path = temp_path("grammar");
+        let mut sim = sample_sim();
+
+        let mut rng = StdRng::seed_from_u64(7);
+        let lang = TribeLanguage::new(&mut rng);
+        let verb = lang.term_word(0);
+        let noun = (1..NUM_TERMS)
+            .map(|t| lang.term_word(t))
+            .find(|w| word_slot(*w) != word_slot(verb))
+            .expect("two distinct word slots");
+        sim.civ.tribes.push(Tribe {
+            language: lang.clone(),
+            ..test_tribe()
+        });
+
+        // Grounded lexical evidence: this word has been heard with food present
+        // many times.
+        for _ in 0..24 {
+            sim.beings.lexicons[0].reinforce(3, CommContext::Food, 0.08);
+        }
+        // The tribe speaks predicate-first, so that convention must be learned.
+        for _ in 0..16 {
+            sim.beings.language_tracker.observe_tribe_utterance(
+                7,
+                &lang,
+                &[verb, noun],
+                &[UsageCue::Event, UsageCue::Referent],
+                2.0,
+            );
+        }
+        let grammar = sim
+            .beings
+            .language_tracker
+            .grammar(7)
+            .expect("tribe grammar")
+            .clone();
+        assert!(grammar.word_order().position(crate::sim::language::WordClass::Verb) < grammar.word_order().position(crate::sim::language::WordClass::Noun));
+
+        // A book written with the learned grammar.
+        sim.civ.knowledge.sync_libraries(
+            7,
+            &[Building::completed(
+                80,
+                BuildingKind::Academy,
+                TileRect::new(104, 204, 3, 3),
+                Orientation::South,
+            )],
+        );
+        let book_id = sim
+            .civ
+            .knowledge
+            .write_book_with_grammar(
+                7,
+                501,
+                "Arin".to_string(),
+                Concept::Knowledge,
+                Discovery::Writing as u16,
+                &lang,
+                &grammar,
+                0.9,
+                12.0,
+            )
+            .expect("book");
+        let expected_phrase = sim
+            .civ
+            .knowledge
+            .book(7, book_id)
+            .expect("book")
+            .phrase
+            .clone();
+        let expected_conf = sim.beings.proto_lexicons[0].entries[0].confidence;
+
+        save_world(&path, &sim).expect("save world");
+        let mut loaded = Simulation::new_fresh(sim.seed);
+        load_world(&path, &mut loaded).expect("load world");
+
+        // Evidence is persisted instead of being re-derived from weights.
+        let before = sim.beings.lexicons[0].evidence[3 * 5];
+        let after = loaded.beings.lexicons[0].evidence[3 * 5];
+        assert!(before > 1.0);
+        assert!(
+            (before - after).abs() < 1.5,
+            "lexicon evidence must survive reload: {before} vs {after}"
+        );
+        assert_eq!(
+            loaded.beings.proto_lexicons[0].entries[0].confidence,
+            expected_conf,
+            "proto-lexicon confidence must not be recomputed from strength"
+        );
+        assert_eq!(
+            loaded.beings.proto_lexicons[0].len(),
+            sim.beings.proto_lexicons[0].len()
+        );
+
+        // Per-tribe grammar survives reload.
+        let restored = loaded
+            .beings
+            .language_tracker
+            .grammar(7)
+            .expect("restored grammar");
+        assert_eq!(restored.word_order(), grammar.word_order());
+        assert_eq!(restored.morphology, grammar.morphology);
+        assert_eq!(restored.observations, grammar.observations);
+        assert_eq!(restored.changes, grammar.changes);
+
+        // The book keeps its grammatical phrase and stamp.
+        let book = loaded
+            .civ
+            .knowledge
+            .book(7, book_id)
+            .expect("restored book");
+        assert_eq!(book.phrase, expected_phrase);
+        assert_eq!(book.grammar.order, grammar.word_order());
+        assert!(book.grammar.confidence > 0.0);
+        assert!(book.readability_with_grammar(&lang, 1.0, restored) > 0.4);
 
         let _ = std::fs::remove_file(&path);
     }
