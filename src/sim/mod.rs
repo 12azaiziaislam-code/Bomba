@@ -221,6 +221,8 @@ impl Simulation {
                     x: t.center_x + 10.0,
                     y: t.center_y - 8.0,
                     residents: 0,
+                    construction_left: 1.0,
+                    construction_total: 1.0,
                 });
             }
         }

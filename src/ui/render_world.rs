@@ -162,6 +162,43 @@ pub fn draw_villages_and_buildings(
                     Color32::WHITE,
                 );
 
+                if b.construction_left > 0.0 {
+                    let total = b.construction_total.max(0.1);
+                    let progress = (1.0 - b.construction_left / total).clamp(0.0, 1.0);
+                    let r = Rect::from_center_size(bp, b_sz);
+                    let scaffold = Color32::from_rgb(190, 146, 82);
+                    painter.rect_stroke(
+                        r,
+                        0.0,
+                        Stroke::new(1.2, scaffold),
+                        egui::StrokeKind::Outside,
+                    );
+                    for k in 1..4 {
+                        let y = r.top() + r.height() * k as f32 / 4.0;
+                        painter.line_segment(
+                            [Pos2::new(r.left(), y), Pos2::new(r.right(), y)],
+                            Stroke::new(1.0, scaffold),
+                        );
+                    }
+                    for k in 1..3 {
+                        let x = r.left() + r.width() * k as f32 / 3.0;
+                        painter.line_segment(
+                            [Pos2::new(x, r.top()), Pos2::new(x, r.bottom())],
+                            Stroke::new(1.0, scaffold),
+                        );
+                    }
+                    let bar = Rect::from_min_size(
+                        Pos2::new(r.left(), r.bottom() + 2.0),
+                        Vec2::new(r.width(), 2.0),
+                    );
+                    painter.rect_filled(bar, 0.0, Color32::from_rgb(30, 26, 22));
+                    painter.rect_filled(
+                        Rect::from_min_size(bar.min, Vec2::new(bar.width() * progress, 2.0)),
+                        0.0,
+                        Color32::from_rgb(120, 220, 120),
+                    );
+                }
+
                 // Animated warm firelight on Hearths & drifting chimney smoke on Houses/Workshops!
                 if b.kind == BuildingKind::Hearth {
                     let pulse = (anim_time * 6.0).sin() * 0.18 + 1.0;

@@ -185,6 +185,9 @@ pub struct Building {
     pub x: f32,
     pub y: f32,
     pub residents: usize,
+    /// Remaining construction days. Zero means the building is complete.
+    pub construction_left: f32,
+    pub construction_total: f32,
 }
 
 #[derive(Clone, Debug)]
@@ -375,6 +378,9 @@ impl CivilizationSystem {
             t.member_count = 0;
             for b in &mut t.buildings {
                 b.residents = 0;
+                if b.construction_left > 0.0 {
+                    b.construction_left = (b.construction_left - dt_days).max(0.0);
+                }
             }
         }
 
@@ -754,12 +760,24 @@ impl CivilizationSystem {
                     if let Some((bx, by)) = find_build_spot(planet, t, &mut self.rng) {
                         let bid = self.next_building_id;
                         self.next_building_id += 1;
+                        let build_days = match bk {
+                            BuildingKind::Launchpad => 8.0,
+                            BuildingKind::Academy | BuildingKind::Lab | BuildingKind::Estate => 4.0,
+                            BuildingKind::House | BuildingKind::Workshop | BuildingKind::Clinic => {
+                                3.0
+                            }
+                            BuildingKind::Market => 2.5,
+                            BuildingKind::FarmPlot => 1.5,
+                            _ => 2.0,
+                        };
                         t.buildings.push(Building {
                             id: bid,
                             kind: bk,
                             x: bx,
                             y: by,
                             residents: 0,
+                            construction_left: build_days,
+                            construction_total: build_days,
                         });
                         beings.trigger_emote(m_idx, ReactionEmote::Build, 3.2);
                         beings.brains[m_idx].apply_reward(0.65);
@@ -1773,6 +1791,8 @@ impl CivilizationSystem {
                     x: cx,
                     y: cy,
                     residents: 0,
+                    construction_left: 1.0,
+                    construction_total: 1.0,
                 });
 
                 let mut init_disc = 0_u16;
