@@ -63,8 +63,8 @@ use crate::sim::social::{
     NUM_ACTS, NUM_POLICY_FEATURES, NUM_TERMS,
 };
 use crate::sim::space::{
-    ColonyStatus, EarthLiftoff, MissionKind, OffworldBldKind, OffworldBuilding, OffworldColonist,
-    SpaceColony, SpaceShip, MIN_COLONY_EQUIPMENT, MIN_COLONY_SUPPLIES,
+    ColonyKind, ColonyStatus, EarthLiftoff, MissionKind, OffworldBldKind, OffworldBuilding,
+    OffworldColonist, SpaceColony, SpaceShip, MIN_COLONY_EQUIPMENT, MIN_COLONY_SUPPLIES,
 };
 use crate::sim::tech::{TechId, TechState};
 use crate::sim::underground::{
@@ -93,10 +93,12 @@ pub const WORLD_MAGIC: &[u8; 8] = b"GENWRLD1";
 /// and colony equipment/knowledge. v7 adds full climate episodes and the
 /// physical library/book knowledge layer. v8 adds the per-tile road surface
 /// class plus autonomy minds, the infrastructure graph, agriculture and
-/// underground mining state. v1-v7 files remain readable; old roads are
-/// re-derivable from their wear strength, missing extensions start empty and
-/// old saves re-derive technology conservatively from real institutions.
-pub const WORLD_VERSION: u16 = 8;
+/// underground mining state. v9 adds colony anchor kinds (surface, aerostat,
+/// belt mining), their yields and lifetime extraction totals.
+pub const WORLD_VERSION: u16 = 9;
+/// v1-v8 files remain readable; old roads are re-derivable from their wear
+/// strength, missing extensions start empty and old saves re-derive technology
+/// conservatively from real institutions.
 const MIN_WORLD_VERSION: u16 = 1;
 /// First version whose buildings carry the extended multi-tile block.
 const BUILDING_STATE_VERSION: u16 = 3;
@@ -113,6 +115,8 @@ const POLITY_PRISON_VERSION: u16 = 5;
 const CLIMATE_KNOWLEDGE_VERSION: u16 = 7;
 /// First version with an explicit per-tile road surface class.
 const ROAD_SURFACE_VERSION: u16 = 8;
+/// First version with colony anchor kind, mining yield and extraction totals.
+const SPACE_COLONY_KIND_VERSION: u16 = 9;
 /// First version with autonomy minds, infrastructure, agriculture and the
 /// underground mining tail. Shares the v8 tail with the road surface layer;
 /// the fixed v8 stream order is: road surface, then autonomy, infrastructure,
@@ -2667,6 +2671,11 @@ fn write_space<W: Write>(e: &mut Enc<W>, sim: &Simulation, version: u16) -> std:
             e.f64(c.last_resupply_year)?;
             e.f32(c.resource_access)?;
             e.f32(c.hazard_risk)?;
+            if version >= SPACE_COLONY_KIND_VERSION {
+                e.u8(colony_kind_to_u8(c.kind))?;
+                e.f32(c.mining_yield)?;
+                e.f64(c.mined_units)?;
+            }
         }
     }
     write_log(e, &s.space_log)?;
@@ -2807,6 +2816,25 @@ fn read_space<R: Read>(
                     0.30,
                 )
             };
+        let (kind, mining_yield, mined_units) = if version >= SPACE_COLONY_KIND_VERSION {
+            (colony_kind_from_u8(d.u8()?)?, d.f32()?, d.f64()?)
+        } else {
+            let kind = sim
+                .solar
+                .bodies
+                .get(body_idx)
+                .map(ColonyKind::for_body)
+                .unwrap_or(ColonyKind::Surface);
+            (
+                kind,
+                if kind.is_mining() {
+                    0.55 + resource_access * 1.15
+                } else {
+                    0.0
+                },
+                0.0,
+            )
+        };
         colonies.push(SpaceColony {
             id,
             name,
@@ -2829,6 +2857,9 @@ fn read_space<R: Read>(
             last_resupply_year,
             resource_access,
             hazard_risk,
+            kind,
+            mining_yield,
+            mined_units,
         });
     }
     let space_log = read_log(d)?;
@@ -4345,6 +4376,21 @@ fn mission_from_u8(v: u8) -> std::io::Result<MissionKind> {
         4 => MissionKind::BodyOutpost,
         5 => MissionKind::SupplyRun,
         _ => return Err(invalid("invalid mission kind")),
+    })
+}
+fn colony_kind_to_u8(v: ColonyKind) -> u8 {
+    match v {
+        ColonyKind::Surface => 0,
+        ColonyKind::Aerostat => 1,
+        ColonyKind::MiningOutpost => 2,
+    }
+}
+fn colony_kind_from_u8(v: u8) -> std::io::Result<ColonyKind> {
+    Ok(match v {
+        0 => ColonyKind::Surface,
+        1 => ColonyKind::Aerostat,
+        2 => ColonyKind::MiningOutpost,
+        _ => return Err(invalid("invalid colony kind")),
     })
 }
 fn colony_status_to_u8(v: ColonyStatus) -> u8 {
