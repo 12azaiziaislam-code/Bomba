@@ -21,9 +21,46 @@ use crate::ui::pixel_sprites::ReactionEmote;
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
 use rayon::prelude::*;
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::f32::consts::TAU;
 use std::time::Instant;
+
+/// Minimum centre-to-centre distance (in map tiles) citizens try to keep.
+/// Roughly one body width: enough that sprites, shadows and faces do not merge
+/// into a single clump at normal zoom.
+pub const CITIZEN_PERSONAL_SPACE: f32 = 0.72;
+/// Hard cap on how far personal-space separation may move somebody per tick.
+const MAX_SEPARATION_STEP: f32 = 0.24;
+const SEPARATION_CELL: f32 = 1.25;
+/// Comparison budget per citizen, so a pathological pile cannot make the
+/// separation pass quadratic. Normal crowds touch a handful of neighbours.
+const SEPARATION_NEIGHBOR_BUDGET: usize = 32;
+
+fn splitmix64(mut z: u64) -> u64 {
+    z = z.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^ (z >> 31)
+}
+
+/// Deterministic pseudo-random unit vector for a citizen id. Used for exact
+/// overlaps (two citizens on the same point) and for resting/work slots, so
+/// the same world always resolves a clump the same way.
+fn crowd_direction(id: u64) -> (f32, f32) {
+    let h = splitmix64(id ^ 0xA5A5_5A5A_C3C3_3C3C);
+    let a = ((h & 0xFFFF) as f32 / 65535.0) * TAU;
+    (a.cos(), a.sin())
+}
+
+/// Deterministic offset around a shared destination (home, desk, work
+/// station). Spreads many citizens assigned to the same building instead of
+/// letting them converge on one exact tile.
+fn crowd_offset(id: u64, salt: u64, base: f32, span: f32) -> (f32, f32) {
+    let h = splitmix64(id ^ salt);
+    let a = ((h & 0xFFFF) as f32 / 65535.0) * TAU;
+    let r = base + (((h >> 16) & 0xFF) as f32 / 255.0) * span;
+    (a.cos() * r, a.sin() * r)
+}
 
 const FIRST_NAMES: [&str; 32] = [
     "Arin", "Lyra", "Tarek", "Nora", "Kael", "Zara", "Sora", "Vael", "Mira", "Omar", "Elia",
@@ -699,6 +736,110 @@ impl BeingSpatialGrid {
         }
         (best, best_speaker, nearby_count, nearby_sick)
     }
+}
+
+/// Push overlapping active citizens apart. Pure and deterministic: it uses a
+/// fine bucket grid (one pass over `n`), a per-tick displacement cap and an
+/// id-derived direction for exact overlaps, so stopping on the same target no
+/// longer means sharing the same point forever.
+///
+/// `blocked` rejects water/building-footprint destinations. Returns how many
+/// citizens were moved.
+pub fn resolve_personal_space<F>(
+    xs: &mut [f32],
+    ys: &mut [f32],
+    ids: &[u64],
+    active: &[bool],
+    blocked: F,
+) -> usize
+where
+    F: Fn(f32, f32) -> bool,
+{
+    let n = xs.len().min(ys.len()).min(ids.len()).min(active.len());
+    if n < 2 {
+        return 0;
+    }
+    let mut buckets: HashMap<(i32, i32), Vec<usize>> = HashMap::with_capacity(n);
+    for (i, a) in active.iter().enumerate().take(n) {
+        if !*a {
+            continue;
+        }
+        let key = (
+            (xs[i] / SEPARATION_CELL).floor() as i32,
+            (ys[i] / SEPARATION_CELL).floor() as i32,
+        );
+        buckets.entry(key).or_default().push(i);
+    }
+
+    let mut moved = 0usize;
+    for i in 0..n {
+        if !active[i] {
+            continue;
+        }
+        let xi = xs[i];
+        let yi = ys[i];
+        let cx = (xi / SEPARATION_CELL).floor() as i32;
+        let cy = (yi / SEPARATION_CELL).floor() as i32;
+        let mut push_x = 0.0_f32;
+        let mut push_y = 0.0_f32;
+        let mut checks = 0usize;
+
+        'cells: for oy in -1..=1 {
+            for ox in -1..=1 {
+                let key = (cx + ox, cy + oy);
+                let Some(list) = buckets.get(&key) else {
+                    continue;
+                };
+                for &j in list {
+                    if j == i {
+                        continue;
+                    }
+                    checks += 1;
+                    if checks > SEPARATION_NEIGHBOR_BUDGET {
+                        break 'cells;
+                    }
+                    let dx = SpatialGrid::wrapped_dx(xi, xs[j]);
+                    let dy = ys[j] - yi;
+                    let d2 = dx * dx + dy * dy;
+                    if d2 >= CITIZEN_PERSONAL_SPACE * CITIZEN_PERSONAL_SPACE {
+                        continue;
+                    }
+                    let d = d2.sqrt();
+                    if d > 1e-4 {
+                        let w = (CITIZEN_PERSONAL_SPACE - d) / CITIZEN_PERSONAL_SPACE * 0.55;
+                        push_x -= dx / d * w;
+                        push_y -= dy / d * w;
+                    } else {
+                        // Exact stack: each citizen takes a stable, id-derived
+                        // direction. Nobody is left on the same point.
+                        let (ux, uy) = crowd_direction(ids[i] ^ ids[j].rotate_left(17));
+                        push_x += ux * 0.60;
+                        push_y += uy * 0.60;
+                    }
+                }
+            }
+        }
+
+        let mag = (push_x * push_x + push_y * push_y).sqrt();
+        if mag < 1e-5 {
+            continue;
+        }
+        let scale = (MAX_SEPARATION_STEP / mag).min(1.0);
+        let nx = (xi + push_x * scale).rem_euclid(GRID_W as f32);
+        let ny = (yi + push_y * scale).clamp(10.0, (GRID_H - 11) as f32);
+        if !blocked(nx, ny) {
+            xs[i] = nx;
+            ys[i] = ny;
+            moved += 1;
+        } else if !blocked(nx, yi) {
+            xs[i] = nx;
+            moved += 1;
+        } else if !blocked(xi, ny) {
+            ys[i] = ny;
+            moved += 1;
+        }
+    }
+    moved
 }
 
 pub struct BeingsWorld {
@@ -2303,13 +2444,16 @@ impl BeingsWorld {
                         && (work_ids[i].is_some() || mining);
                     let steering = match autonomous.action {
                         AutonomyAction::Rest if home_ids[i].is_some() => {
-                            Some((hxs[i], hys[i]))
+                            let (ox, oy) = crowd_offset(ids[i], 0x1001, 0.35, 0.85);
+                            Some((hxs[i] + ox, hys[i] + oy))
                         }
                         AutonomyAction::Study if has_school[i] => {
-                            Some((school_xs[i], school_ys[i]))
+                            let (ox, oy) = crowd_offset(ids[i], 0x2002, 2.2, 3.8);
+                            Some((school_xs[i] + ox, school_ys[i] + oy))
                         }
                         AutonomyAction::Work if work_ids[i].is_some() => {
-                            Some((work_xs[i], work_ys[i]))
+                            let (ox, oy) = crowd_offset(ids[i], 0x3003, 0.7, 1.8);
+                            Some((work_xs[i] + ox, work_ys[i] + oy))
                         }
                         AutonomyAction::Work if mining => Some((mine_xs[i], mine_ys[i])),
                         AutonomyAction::Explore
@@ -2565,9 +2709,9 @@ impl BeingsWorld {
                 let mut going_to_school = false;
                 let mut going_to_work = false;
                 if autonomous.action == AutonomyAction::Rest && home_ids[i].is_some() {
-                    let pa = (ids[i] % 8) as f32 * (TAU / 8.0);
-                    let hx = hxs[i] + pa.cos() * 0.45;
-                    let hy = hys[i] + pa.sin() * 0.45;
+                    let (ox, oy) = crowd_offset(ids[i], 0x1001, 0.35, 0.85);
+                    let hx = hxs[i] + ox;
+                    let hy = hys[i] + oy;
                     let hdx = SpatialGrid::wrapped_dx(qx, hx);
                     let hdy = hy - qy;
                     let hd2 = hdx * hdx + hdy * hdy;
@@ -2578,10 +2722,9 @@ impl BeingsWorld {
                     }
                     going_home = true;
                 } else if autonomous.action == AutonomyAction::Study && has_school[i] {
-                    let seat_a = (ids[i] % 16) as f32 * (TAU / 16.0);
-                    let seat_r = 2.6 + ((ids[i] / 16) % 3) as f32 * 2.0;
-                    let sx_target = school_xs[i] + seat_a.cos() * seat_r;
-                    let sy_target = school_ys[i] + seat_a.sin() * seat_r;
+                    let (seat_x, seat_y) = crowd_offset(ids[i], 0x2002, 2.2, 3.8);
+                    let sx_target = school_xs[i] + seat_x;
+                    let sy_target = school_ys[i] + seat_y;
                     let sdx = SpatialGrid::wrapped_dx(qx, sx_target);
                     let sdy = sy_target - qy;
                     let sd2 = sdx * sdx + sdy * sdy;
@@ -2597,16 +2740,13 @@ impl BeingsWorld {
                     // Daily commute: artisans, scholars, healers and miners
                     // actually walk to their workplace or mine portal and can
                     // be watched working inside at deep zoom.
-                    let station = (ids[i] % 10) as f32 * (TAU / 10.0);
                     let (wx_target, wy_target) = if mine_entrances[i].is_some()
                         && work_ids[i].is_none()
                     {
                         (mine_xs[i], mine_ys[i])
                     } else {
-                        (
-                            work_xs[i] + station.cos() * 1.7,
-                            work_ys[i] + station.sin() * 1.7,
-                        )
+                        let (ox, oy) = crowd_offset(ids[i], 0x3003, 0.7, 1.8);
+                        (work_xs[i] + ox, work_ys[i] + oy)
                     };
                     let wdx = SpatialGrid::wrapped_dx(qx, wx_target);
                     let wdy = wy_target - qy;
@@ -3698,6 +3838,10 @@ impl BeingsWorld {
             }
         }
 
+        // Personal space: resolve body overlaps left by movement and shared
+        // destinations. Bounded per tick; never pushes into water/footprints.
+        self.apply_personal_space(planet);
+
         if !prey_killed.is_empty() {
             prey_killed.sort_unstable();
             prey_killed.dedup();
@@ -3778,6 +3922,30 @@ impl BeingsWorld {
         self.dictionary = self.language_tracker.decay_and_summarize();
         self.recompute_stats();
         self.last_step_ms = t0.elapsed().as_secs_f32() * 1000.0;
+    }
+
+    /// Keep active outdoor citizens out of each other's bodies. Runs once per
+    /// tick after movement, is bounded per citizen and never moves anybody into
+    /// water or a building footprint. Citizens inside a building are handled by
+    /// the interior layout instead.
+    pub fn apply_personal_space(&mut self, planet: &Planet) -> usize {
+        let n = self.active_len();
+        if n < 2 {
+            return 0;
+        }
+        let mut active = Vec::with_capacity(n);
+        for i in 0..n {
+            active.push(self.inside_building[i].is_none() && !self.inside_home[i]);
+        }
+        resolve_personal_space(
+            &mut self.x[..n],
+            &mut self.y[..n],
+            &self.ids[..n],
+            &active,
+            |x, y| {
+                planet.is_water_at(x, y) || planet.building_id[planet.idx_at(x, y)] != 0
+            },
+        )
     }
 
     pub fn recompute_stats(&mut self) {
@@ -4150,4 +4318,74 @@ fn spawn_position_in_region(
 
 fn wrap_angle(a: f32) -> f32 {
     (a + std::f32::consts::PI).rem_euclid(TAU) - std::f32::consts::PI
+}
+
+#[cfg(test)]
+mod personal_space_tests {
+    use super::*;
+
+    fn separate(stack: bool) -> (Vec<f32>, Vec<f32>) {
+        let n = 48usize;
+        let mut xs: Vec<f32> = (0..n)
+            .map(|i| if stack { 100.0 } else { 100.0 + i as f32 * 0.01 })
+            .collect();
+        let mut ys = vec![100.0; n];
+        let ids: Vec<u64> = (0..n as u64).map(|i| 7_000 + i * 17).collect();
+        let active = vec![true; n];
+        for _ in 0..60 {
+            resolve_personal_space(&mut xs, &mut ys, &ids, &active, |_, _| false);
+        }
+        (xs, ys)
+    }
+
+    fn min_distance(xs: &[f32], ys: &[f32]) -> f32 {
+        let mut min = f32::INFINITY;
+        for i in 0..xs.len() {
+            for j in (i + 1)..xs.len() {
+                let dx = SpatialGrid::wrapped_dx(xs[i], xs[j]);
+                let dy = ys[j] - ys[i];
+                min = min.min(dx * dx + dy * dy);
+            }
+        }
+        min.sqrt()
+    }
+
+    #[test]
+    fn exactly_stacked_citizens_gain_real_personal_space() {
+        let (xs, ys) = separate(true);
+        let min = min_distance(&xs, &ys);
+        assert!(
+            min > CITIZEN_PERSONAL_SPACE * 0.65,
+            "citizens still overlap: min distance {min} (want > {})",
+            CITIZEN_PERSONAL_SPACE * 0.65
+        );
+        // Nobody was left exactly on the original point forever.
+        assert!(xs.iter().zip(&ys).any(|(&x, &y)| x != 100.0 || y != 100.0));
+    }
+
+    #[test]
+    fn separation_is_deterministic_and_respects_blocked_tiles() {
+        let a = separate(true);
+        let b = separate(true);
+        assert_eq!(a.0, b.0, "x resolution must be deterministic");
+        assert_eq!(a.1, b.1, "y resolution must be deterministic");
+
+        let mut xs = vec![50.0; 8];
+        let mut ys = vec![50.0; 8];
+        let ids: Vec<u64> = (0..8u64).collect();
+        let active = vec![true; 8];
+        for _ in 0..30 {
+            resolve_personal_space(&mut xs, &mut ys, &ids, &active, |x, y| {
+                (x - 50.0).abs() < 0.05 && (y - 50.0).abs() < 0.05
+            });
+        }
+        for i in 0..8 {
+            assert!(
+                (xs[i] - 50.0).abs() >= 0.05 || (ys[i] - 50.0).abs() >= 0.05,
+                "blocked centre was entered at {i}: ({}, {})",
+                xs[i],
+                ys[i]
+            );
+        }
+    }
 }
