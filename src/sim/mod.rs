@@ -8,6 +8,7 @@ pub mod economy;
 pub mod espionage;
 pub mod fauna;
 pub mod hazards;
+pub mod infrastructure;
 pub mod institutions;
 pub mod knowledge;
 pub mod language;

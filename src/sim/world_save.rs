@@ -3466,6 +3466,7 @@ fn read_economy<R: Read>(d: &mut Dec<R>, sim: &mut Simulation) -> std::io::Resul
                 food_security,
                 last_tax,
                 route_cooldown,
+                transport_mult: 1.0,
                 last_price_move,
             },
         );

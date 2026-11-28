@@ -697,6 +697,43 @@ pub struct TribeEconomyInput {
     pub goods_stock: f32,
     pub materials: f32,
     pub at_war: bool,
+    /// Physical infrastructure quality observed by the economy this tick.
+    /// Defaults are neutral so isolated unit tests remain valid.
+    pub road_quality: f32,
+    pub water_coverage: f32,
+    pub power_coverage: f32,
+    pub telecom_coverage: f32,
+    /// Market throughput multiplier (roads, rail, ports, telecom).
+    pub trade_multiplier: f32,
+    /// Cost/time multiplier applied to trade routes (lower is better).
+    pub transport_cost: f32,
+}
+
+impl Default for TribeEconomyInput {
+    fn default() -> Self {
+        Self {
+            tribe_id: 0,
+            population: 0,
+            tax_rate: 0.0,
+            era: 0,
+            farms: 0,
+            workshops: 0,
+            labs: 0,
+            markets: 0,
+            food_stock: 0.0,
+            wood_stock: 0.0,
+            ore_stock: 0.0,
+            goods_stock: 0.0,
+            materials: 0.0,
+            at_war: false,
+            road_quality: 0.0,
+            water_coverage: 0.0,
+            power_coverage: 0.0,
+            telecom_coverage: 0.0,
+            trade_multiplier: 1.0,
+            transport_cost: 1.0,
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -708,6 +745,8 @@ pub struct TribeEconomy {
     pub food_security: f32,
     pub last_tax: Money,
     pub route_cooldown: f32,
+    /// Infrastructure transport cost multiplier applied to planned routes.
+    pub transport_mult: f32,
     pub(crate) last_price_move: Option<(ItemId, f32, f32)>,
 }
 
@@ -804,6 +843,7 @@ impl Economy {
             food_security: 1.0,
             last_tax: 0,
             route_cooldown: 20.0,
+            transport_mult: 1.0,
             last_price_move: None,
         })
     }
@@ -1114,6 +1154,11 @@ impl Economy {
         }
         let id = self.next_route_id;
         self.next_route_id += 1;
+        let transport = self
+            .tribes
+            .get(&from_tribe)
+            .map(|t| t.transport_mult.clamp(0.5, 2.0))
+            .unwrap_or(1.0);
         self.routes.push(TradeRoute {
             id,
             from_tribe,
@@ -1121,7 +1166,7 @@ impl Economy {
             item,
             quantity,
             unit_price,
-            days_left: 8.0,
+            days_left: 8.0 * transport,
             trips_left: 1,
             active: true,
         });
@@ -1232,22 +1277,34 @@ impl Economy {
             t.food_security =
                 input.food_stock / (input.population.max(1) as f32 * 0.07 * 30.0 + 1.0);
             t.food_security = t.food_security.clamp(0.0, 3.0);
+            t.transport_mult = input.transport_cost.clamp(0.5, 2.0);
         }
 
         for input in inputs {
             let pop = input.population.max(1) as f32;
             let era_mult = 1.0 + input.era as f32 * 0.22;
+            // Roads/power/telecom reduce transaction and spoilage losses; a
+            // connected market can move more real goods per day.
+            let infra_prod = (1.0
+                + input.road_quality * 0.12
+                + input.power_coverage * 0.18
+                + input.telecom_coverage * 0.05)
+                .clamp(0.8, 1.6);
+            let infra_trade = input.trade_multiplier.clamp(0.5, 2.5);
             let war_demand = if input.at_war { 0.06 } else { 0.0 };
             let promise = if input.goods_stock < 5.0 {
                 pop * 0.010
             } else {
                 0.0
             };
-            let food_supply = input.farms as f32 * 1.1 * era_mult
+            let food_supply = (input.farms as f32 * 1.1 * era_mult
                 + pop * 0.004
-                + input.food_stock.max(0.0) * 0.003;
+                + input.food_stock.max(0.0) * 0.003)
+                * infra_prod
+                * infra_trade;
             let food_demand = pop * 0.055 + input.workshops as f32 * 0.01 + 0.2 + promise;
-            let wood_supply = pop * 0.012 + 0.05 + input.wood_stock.max(0.0) * 0.002;
+            let wood_supply = (pop * 0.012 + 0.05 + input.wood_stock.max(0.0) * 0.002)
+                * (1.0 + input.road_quality * 0.06);
             let wood_demand = input.workshops as f32 * 0.30 + input.labs as f32 * 0.05;
             let ore_supply = pop * 0.009
                 + 0.02
@@ -1255,9 +1312,12 @@ impl Economy {
                 + input.materials.max(0.0) * 0.0005;
             let ore_demand =
                 input.workshops as f32 * 0.22 + input.labs as f32 * 0.12 + war_demand * 0.5;
-            let goods_supply = input.workshops as f32 * 0.20 * era_mult + input.labs as f32 * 0.16;
+            let goods_supply = (input.workshops as f32 * 0.20 * era_mult
+                + input.labs as f32 * 0.16)
+                * infra_prod
+                * infra_trade;
             let goods_demand = pop * 0.014 + input.markets as f32 * 0.08 + war_demand;
-            let tools_supply = input.workshops as f32 * 0.06;
+            let tools_supply = input.workshops as f32 * 0.06 * (1.0 + input.power_coverage * 0.1);
             let tools_demand = pop * 0.004 + input.workshops as f32 * 0.01 + war_demand;
 
             let market = &mut self.ensure_tribe(input.tribe_id, input.tax_rate).market;
@@ -1273,11 +1333,13 @@ impl Economy {
             market.record_demand(ITEM_TOOLS, tools_demand * dt);
 
             // Merchant aggregators hold a small part of each flow so trade
-            // routes have physical goods to move.
-            market.stock.add(ITEM_FOOD, food_supply * dt * 0.02);
-            market.stock.add(ITEM_WOOD, wood_supply * dt * 0.02);
+            // routes have physical goods to move. Infrastructure raises the
+            // share that reaches the market rather than creating goods.
+            let stock_gain = (infra_trade - 1.0).max(0.0).min(0.6) + 1.0;
+            market.stock.add(ITEM_FOOD, food_supply * dt * 0.02 * stock_gain);
+            market.stock.add(ITEM_WOOD, wood_supply * dt * 0.02 * stock_gain);
             market.stock.add(ITEM_ORE, ore_supply * dt * 0.02);
-            market.stock.add(ITEM_GOODS, goods_supply * dt * 0.03);
+            market.stock.add(ITEM_GOODS, goods_supply * dt * 0.03 * stock_gain);
             market.stock.add(ITEM_TOOLS, tools_supply * dt * 0.03);
         }
 
@@ -1538,5 +1600,57 @@ mod tests {
         assert!(report.money > 0);
         assert_eq!(economy.ledger.total(), before_total);
         assert!(economy.ensure_tribe(2, 0.1).market.stock.amount(ITEM_GOODS) > 0.0);
+    }
+
+    #[test]
+    fn infrastructure_quality_increases_market_throughput_and_shortens_routes() {
+        let base_input = TribeEconomyInput {
+            tribe_id: 1,
+            population: 120,
+            tax_rate: 0.2,
+            era: 4,
+            farms: 6,
+            workshops: 3,
+            labs: 1,
+            markets: 2,
+            food_stock: 200.0,
+            wood_stock: 80.0,
+            ore_stock: 80.0,
+            goods_stock: 40.0,
+            materials: 60.0,
+            at_war: false,
+            ..TribeEconomyInput::default()
+        };
+        let mut poor = Economy::new(21);
+        poor.step(&[base_input.clone()], 2.0, 1.0);
+        let poor_volume = poor.market_volume(1);
+        let poor_transport = poor.tribes.get(&1).unwrap().transport_mult;
+
+        let good_input = TribeEconomyInput {
+            road_quality: 1.0,
+            water_coverage: 1.0,
+            power_coverage: 1.0,
+            telecom_coverage: 1.0,
+            trade_multiplier: 1.6,
+            transport_cost: 0.6,
+            ..base_input
+        };
+        let mut good = Economy::new(21);
+        good.step(&[good_input], 2.0, 1.0);
+        let good_volume = good.market_volume(1);
+        let good_transport = good.tribes.get(&1).unwrap().transport_mult;
+
+        assert!(
+            good_volume >= poor_volume,
+            "infrastructure should not reduce throughput: {} vs {}",
+            good_volume,
+            poor_volume
+        );
+        assert!(
+            good_transport < poor_transport,
+            "infrastructure should shorten transport time: {} vs {}",
+            good_transport,
+            poor_transport
+        );
     }
 }

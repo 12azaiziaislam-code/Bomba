@@ -116,6 +116,13 @@ pub struct Planet {
     /// Active fire intensity per tile (0..1). 0 means no fire.
     pub fire: Vec<f32>,
     pub road: Vec<u8>,
+    /// Utility coverage painted by the infrastructure layer (0..255). These
+    /// layers are visual/telemetry outputs; the authoritative network graph
+    /// lives in `sim::infrastructure`.
+    pub water_service: Vec<u8>,
+    pub sewer_service: Vec<u8>,
+    pub power_service: Vec<u8>,
+    pub telecom_service: Vec<u8>,
     pub biome: Vec<Biome>,
     pub river: Vec<bool>,
     pub hillshade: Vec<f32>,
@@ -141,6 +148,10 @@ impl Planet {
         let mut biomass = vec![0.0; len];
         let mut ore = vec![0.0; len];
         let road = vec![0_u8; len];
+        let water_service = vec![0_u8; len];
+        let sewer_service = vec![0_u8; len];
+        let power_service = vec![0_u8; len];
+        let telecom_service = vec![0_u8; len];
         let mut biome = vec![Biome::DeepOcean; len];
         let mut river = vec![false; len];
 
@@ -317,6 +328,10 @@ impl Planet {
             standing_water,
             fire,
             road,
+            water_service,
+            sewer_service,
+            power_service,
+            telecom_service,
             biome,
             river,
             hillshade,
@@ -440,6 +455,10 @@ impl Planet {
             standing_water: vec![0.0; len],
             fire: vec![0.0; len],
             road: vec![0; len],
+            water_service: vec![0; len],
+            sewer_service: vec![0; len],
+            power_service: vec![0; len],
+            telecom_service: vec![0; len],
             biome: vec![Biome::Grassland; len],
             river: vec![false; len],
             hillshade: vec![1.0; len],
@@ -750,6 +769,59 @@ impl Planet {
             self.road[idx] = self.road[idx].saturating_add(4);
             self.mark_chunk_dirty_at(x, y);
         }
+    }
+
+    /// Paint a road segment between two world points. The x axis wraps; y is
+    /// clamped. Used when a physical infrastructure link is completed.
+    pub fn paint_road_line(&mut self, x0: f32, y0: f32, x1: f32, y1: f32, strength: u8) {
+        let mut dx = (x1 - x0).rem_euclid(GRID_W as f32);
+        if dx > GRID_W as f32 * 0.5 {
+            dx -= GRID_W as f32;
+        }
+        let dy = y1 - y0;
+        let steps = dx.abs().max(dy.abs()).ceil().max(1.0) as i32;
+        for i in 0..=steps {
+            let f = i as f32 / steps as f32;
+            let x = (x0 + dx * f).rem_euclid(GRID_W as f32);
+            let y = (y0 + dy * f).clamp(0.0, (GRID_H - 1) as f32);
+            let idx = self.idx_at(x, y);
+            if !self.biome[idx].is_water() || self.river[idx] {
+                self.road[idx] = self.road[idx].saturating_add(strength);
+            }
+            self.mark_chunk_dirty_at(x, y);
+        }
+    }
+
+    /// Paint utility coverage on a building tile and its immediate neighbours.
+    pub fn paint_service(
+        &mut self,
+        x: f32,
+        y: f32,
+        water: u8,
+        sewer: u8,
+        power: u8,
+        telecom: u8,
+    ) {
+        for (ox, oy) in [(0, 0), (1, 0), (-1, 0), (0, 1), (0, -1)] {
+            let tx = Self::wrap_x(x.round() as i32 + ox);
+            let ty = Self::clamp_y(y.round() as i32 + oy);
+            let idx = ty * GRID_W + tx;
+            self.water_service[idx] = self.water_service[idx].max(water);
+            self.sewer_service[idx] = self.sewer_service[idx].max(sewer);
+            self.power_service[idx] = self.power_service[idx].max(power);
+            self.telecom_service[idx] = self.telecom_service[idx].max(telecom);
+        }
+        self.mark_chunk_dirty_at(x, y);
+    }
+
+    pub fn service_at(&self, x: f32, y: f32) -> [u8; 4] {
+        let idx = self.idx_at(x, y);
+        [
+            self.water_service[idx],
+            self.sewer_service[idx],
+            self.power_service[idx],
+            self.telecom_service[idx],
+        ]
     }
 
     pub fn render_rgba(
