@@ -8,6 +8,7 @@ pub mod espionage;
 pub mod fauna;
 pub mod hazards;
 pub mod institutions;
+pub mod injury;
 pub mod knowledge;
 pub mod language;
 pub mod media;

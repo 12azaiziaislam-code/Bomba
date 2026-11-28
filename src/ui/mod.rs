@@ -2229,6 +2229,31 @@ impl GenesisApp {
                 }
                 ui.end_row();
 
+                ui.label("Wounds / Shock / Morale:");
+                let wound_txt = if snap.injuries.is_empty() {
+                    "none".to_string()
+                } else {
+                    snap.injuries
+                        .iter()
+                        .map(|w| {
+                            format!(
+                                "{} {} {:.0}%",
+                                w.kind.name(),
+                                w.location.name(),
+                                w.severity * 100.0
+                            )
+                        })
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                };
+                ui.monospace(format!(
+                    "{} | shock {:.0}% | morale {:.0}%",
+                    wound_txt,
+                    snap.shock * 100.0,
+                    snap.morale * 100.0
+                ));
+                ui.end_row();
+
                 ui.label("Food / Hunt / Kids:");
                 ui.monospace(format!(
                     "{:.1} / {} / {}",

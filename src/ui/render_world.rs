@@ -1280,6 +1280,56 @@ pub fn draw_humanoids(
     );
     let mut word_labels_drawn = 0usize;
 
+    // Minimal injury layer: bounded blood decals picked by camera LOD, plus
+    // short-lived distress rings. It is deliberately abstract, not gore.
+    let wx0 = ((view_rect.left() - map_rect.left()) / zoom).clamp(0.0, GRID_W as f32);
+    let wx1 = ((view_rect.right() - map_rect.left()) / zoom).clamp(0.0, GRID_W as f32);
+    let wy0 = ((view_rect.top() - map_rect.top()) / zoom).clamp(0.0, GRID_H as f32);
+    let wy1 = ((view_rect.bottom() - map_rect.top()) / zoom).clamp(0.0, GRID_H as f32);
+    let blood_cap = if zoom < 4.0 {
+        48
+    } else if zoom < 12.0 {
+        128
+    } else {
+        256
+    };
+    for d in beings
+        .injury
+        .blood
+        .lod_decals(wx0, wy0, wx1, wy1, blood_cap)
+    {
+        let pos = Pos2::new(
+            map_rect.left() + d.x * zoom,
+            map_rect.top() + d.y * zoom,
+        );
+        let radius = (zoom * 0.30).clamp(0.7, 4.5) * (0.6 + d.opacity() * 0.6);
+        let alpha = (70.0 + d.opacity() * 120.0).clamp(0.0, 190.0) as u8;
+        painter.circle_filled(
+            pos,
+            radius,
+            Color32::from_rgba_unmultiplied(112, 16, 22, alpha),
+        );
+    }
+    for ev in beings.injury.distress.active() {
+        let fresh = ev.freshness();
+        if fresh <= 0.0 {
+            continue;
+        }
+        let pos = Pos2::new(
+            map_rect.left() + ev.x * zoom,
+            map_rect.top() + ev.y * zoom,
+        );
+        let radius = (zoom * 0.9).clamp(3.0, 16.0) * (0.7 + ev.intensity * 0.5);
+        painter.circle_stroke(
+            pos,
+            radius,
+            Stroke::new(
+                1.0,
+                Color32::from_rgba_unmultiplied(255, 165, 120, (90.0 * fresh) as u8),
+            ),
+        );
+    }
+
     for i in 0..beings.len() {
         // Citizens who have entered a building are drawn inside its cutaway
         // interior by `draw_villages_and_buildings`.
