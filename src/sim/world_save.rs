@@ -87,8 +87,8 @@ use crate::sim::society::{
     MAX_PARCELS_PER_TRIBE, MAX_SOCIETIES, MAX_TRACKED_MEMBERS,
 };
 use crate::sim::space::{
-    ColonyStatus, EarthLiftoff, MissionKind, OffworldBldKind, OffworldBuilding, OffworldColonist,
-    SpaceColony, SpaceShip, MIN_COLONY_EQUIPMENT, MIN_COLONY_SUPPLIES,
+    ColonyKind, ColonyStatus, EarthLiftoff, MissionKind, OffworldBldKind, OffworldBuilding,
+    OffworldColonist, SpaceColony, SpaceShip, MIN_COLONY_EQUIPMENT, MIN_COLONY_SUPPLIES,
 };
 use crate::sim::tech::{TechId, TechState};
 use crate::sim::underground::{
@@ -124,15 +124,17 @@ pub const WORLD_MAGIC: &[u8; 8] = b"GENWRLD1";
 /// registry (partners, parents, children, lineage), the culture tail
 /// (beliefs, rites, festivals, artworks, priests and sacred sites), firm
 /// capital/ownership/credit/tax depth, formal law codes, courts, sentences,
-/// corruption records and diplomatic envoys, and social classes, land parcels,
-/// migration, crime and mobility state, so language, misinformation,
-/// families, culture, the deep economy, the law and the class structure survive
-/// a checkpoint. v1-v8 files remain readable; old roads are re-derivable from
-/// their wear strength, missing extensions start empty, old saves re-derive
-/// technology conservatively from real institutions and a pre-v9 save starts
-/// with an empty law layer that codifies on the next institutional cycle. A
-/// pre-v9 save also has no kinship links, so it loads with link-free records
-/// for its living citizens rather than invented family members.
+/// corruption records and diplomatic envoys, social classes, land parcels,
+/// migration, crime and mobility state, and colony anchor kinds (surface,
+/// aerostat, belt mining) with their yields and lifetime extraction totals, so
+/// language, misinformation, families, culture, the deep economy, the law, the
+/// class structure and offworld operations survive a checkpoint. v1-v8 files
+/// remain readable; old roads are re-derivable from their wear strength,
+/// missing extensions start empty, old saves re-derive technology
+/// conservatively from real institutions and a pre-v9 save starts with an
+/// empty law layer that codifies on the next institutional cycle. A pre-v9
+/// save also has no kinship links, so it loads with link-free records for its
+/// living citizens rather than invented family members.
 pub const WORLD_VERSION: u16 = 9;
 const MIN_WORLD_VERSION: u16 = 1;
 /// First version whose buildings carry the extended multi-tile block.
@@ -150,6 +152,8 @@ const POLITY_PRISON_VERSION: u16 = 5;
 const CLIMATE_KNOWLEDGE_VERSION: u16 = 7;
 /// First version with an explicit per-tile road surface class.
 const ROAD_SURFACE_VERSION: u16 = 8;
+/// First version with colony anchor kind, mining yield and extraction totals.
+const SPACE_COLONY_KIND_VERSION: u16 = 9;
 /// First version with autonomy minds, infrastructure, agriculture and the
 /// underground mining tail. Shares the v8 tail with the road surface layer;
 /// the fixed v8 stream order is: road surface, then autonomy, infrastructure,
@@ -3353,6 +3357,11 @@ fn write_space<W: Write>(e: &mut Enc<W>, sim: &Simulation, version: u16) -> std:
             e.f64(c.last_resupply_year)?;
             e.f32(c.resource_access)?;
             e.f32(c.hazard_risk)?;
+            if version >= SPACE_COLONY_KIND_VERSION {
+                e.u8(colony_kind_to_u8(c.kind))?;
+                e.f32(c.mining_yield)?;
+                e.f64(c.mined_units)?;
+            }
         }
     }
     write_log(e, &s.space_log)?;
@@ -3493,6 +3502,25 @@ fn read_space<R: Read>(
                     0.30,
                 )
             };
+        let (kind, mining_yield, mined_units) = if version >= SPACE_COLONY_KIND_VERSION {
+            (colony_kind_from_u8(d.u8()?)?, d.f32()?, d.f64()?)
+        } else {
+            let kind = sim
+                .solar
+                .bodies
+                .get(body_idx)
+                .map(ColonyKind::for_body)
+                .unwrap_or(ColonyKind::Surface);
+            (
+                kind,
+                if kind.is_mining() {
+                    0.55 + resource_access * 1.15
+                } else {
+                    0.0
+                },
+                0.0,
+            )
+        };
         colonies.push(SpaceColony {
             id,
             name,
@@ -3515,6 +3543,9 @@ fn read_space<R: Read>(
             last_resupply_year,
             resource_access,
             hazard_risk,
+            kind,
+            mining_yield,
+            mined_units,
         });
     }
     let space_log = read_log(d)?;
@@ -5418,6 +5449,21 @@ fn mission_from_u8(v: u8) -> std::io::Result<MissionKind> {
         4 => MissionKind::BodyOutpost,
         5 => MissionKind::SupplyRun,
         _ => return Err(invalid("invalid mission kind")),
+    })
+}
+fn colony_kind_to_u8(v: ColonyKind) -> u8 {
+    match v {
+        ColonyKind::Surface => 0,
+        ColonyKind::Aerostat => 1,
+        ColonyKind::MiningOutpost => 2,
+    }
+}
+fn colony_kind_from_u8(v: u8) -> std::io::Result<ColonyKind> {
+    Ok(match v {
+        0 => ColonyKind::Surface,
+        1 => ColonyKind::Aerostat,
+        2 => ColonyKind::MiningOutpost,
+        _ => return Err(invalid("invalid colony kind")),
     })
 }
 fn colony_status_to_u8(v: ColonyStatus) -> u8 {

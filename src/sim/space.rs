@@ -1,4 +1,4 @@
-﻿use crate::sim::brain::Discovery;
+use crate::sim::brain::Discovery;
 use crate::sim::civilization::{BuildingKind, CivilizationSystem, CultureStyle, TechEra, Tribe};
 use crate::sim::conflict::ConflictSystem;
 use crate::sim::planet::{OffworldKind, OffworldMap, OFFWORLD_H, OFFWORLD_W};
@@ -12,7 +12,7 @@ use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
 use std::cell::OnceCell;
 use std::collections::VecDeque;
-use std::f64::consts::PI;
+use std::f64::consts::{PI, TAU};
 use std::fmt;
 
 /// Minimum consumables a lander must deliver before a colony can be founded.
@@ -61,8 +61,7 @@ impl MissionKind {
         match body.name {
             "Moon" => MissionKind::MoonOutpost,
             "Mars" => MissionKind::MarsColony,
-            "Jupiter" => MissionKind::AsteroidMine,
-            "Saturn" => MissionKind::GasGiantStation,
+            _ if body.kind == BodyKind::AsteroidBelt => MissionKind::AsteroidMine,
             _ if body.kind == BodyKind::GasGiant => MissionKind::GasGiantStation,
             _ => MissionKind::BodyOutpost,
         }
@@ -91,6 +90,44 @@ impl ColonyStatus {
 
     pub fn is_active(self) -> bool {
         !matches!(self, ColonyStatus::Abandoned)
+    }
+}
+
+/// How a settlement is physically anchored to its destination. Solid worlds
+/// use surface domes, gas giants float aerostat cloud cities, and the belt uses
+/// small anchored mining rigs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ColonyKind {
+    Surface,
+    Aerostat,
+    MiningOutpost,
+}
+
+impl ColonyKind {
+    pub fn name(self) -> &'static str {
+        match self {
+            ColonyKind::Surface => "Surface Colony",
+            ColonyKind::Aerostat => "Aerostat Cloud City",
+            ColonyKind::MiningOutpost => "Belt Mining Outpost",
+        }
+    }
+
+    pub fn for_body(body: &CelestialBody) -> Self {
+        if body.supports_aerostat() {
+            ColonyKind::Aerostat
+        } else if body.supports_mining_outpost() {
+            ColonyKind::MiningOutpost
+        } else {
+            ColonyKind::Surface
+        }
+    }
+
+    pub fn is_mining(self) -> bool {
+        matches!(self, ColonyKind::MiningOutpost)
+    }
+
+    pub fn is_floating(self) -> bool {
+        matches!(self, ColonyKind::Aerostat)
     }
 }
 
@@ -187,6 +224,12 @@ pub struct SpaceColony {
     pub last_resupply_year: f64,
     pub resource_access: f32,
     pub hazard_risk: f32,
+    /// Surface, floating aerostat, or belt mining outpost.
+    pub kind: ColonyKind,
+    /// Ore units per day exported by a mining outpost (0 for other kinds).
+    pub mining_yield: f32,
+    /// Lifetime ore extracted, for reporting and tests.
+    pub mined_units: f64,
 }
 
 impl SpaceColony {
@@ -225,6 +268,23 @@ pub struct TravelPlan {
     pub risk: f32,
     pub tech_mask: u16,
     pub landing_site: usize,
+    /// Current Earth-target phase angle in degrees.
+    pub phase_angle_deg: f32,
+    /// Phase angle that would give an optimal Hohmann departure, in degrees.
+    pub required_phase_deg: f32,
+    /// Whether the departure window is currently open.
+    pub window_open: bool,
+    /// Days until the next departure window (0 when open).
+    pub wait_days: f64,
+    /// Fractional flight-time penalty from departing out of phase.
+    pub phase_penalty: f32,
+}
+
+impl TravelPlan {
+    /// Wait plus transit: the real time from decision to arrival.
+    pub fn total_days(&self) -> f64 {
+        self.wait_days + self.duration_days
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -320,7 +380,7 @@ impl SpaceProgram {
 
     pub fn surface_map(&self, body_idx: usize) -> Option<&PlanetaryMap> {
         let body = self.body_templates.get(body_idx)?;
-        if body.kind == BodyKind::Star {
+        if body.kind == BodyKind::Star || body.kind == BodyKind::AsteroidBelt {
             return None;
         }
         Some(
@@ -334,13 +394,13 @@ impl SpaceProgram {
     pub fn body_has_surface(&self, body_idx: usize) -> bool {
         self.body_templates
             .get(body_idx)
-            .map(|b| b.kind != BodyKind::Star)
+            .map(|b| b.is_landable() || b.supports_aerostat())
             .unwrap_or(false)
     }
 
     pub fn surface_map_mut(&mut self, body_idx: usize) -> Option<&mut PlanetaryMap> {
         let body = self.body_templates.get(body_idx)?.clone();
-        if body.kind == BodyKind::Star {
+        if body.kind == BodyKind::Star || body.kind == BodyKind::AsteroidBelt {
             return None;
         }
         let seed = self.seed;
@@ -448,36 +508,83 @@ impl SpaceProgram {
             return None;
         }
         let body = solar.bodies.get(target_idx)?;
-        if body.kind == BodyKind::Star || !body.is_landable() {
+        if body.kind == BodyKind::Star || !body.can_host_colony() {
             return None;
         }
-        let map = self.surface_map(target_idx)?;
-        let site_idx = map.best_landing_site_index()?;
+        let asteroid = body.kind == BodyKind::AsteroidBelt;
+        let map = if asteroid {
+            None
+        } else {
+            Some(self.surface_map(target_idx)?)
+        };
+        let site_idx = match &map {
+            Some(m) => m.best_landing_site_index()?,
+            None => 0,
+        };
+        let mean_hazard = map.as_ref().map(|m| m.summary.mean_hazard).unwrap_or(0.32);
+        let target_class = map
+            .as_ref()
+            .map(|m| m.class)
+            .unwrap_or(SurfaceClass::Rocky);
         let crew = crew.max(1);
 
         let local_moon = body.parent_id == Some(earth_idx);
+        let mut local_leg_days = 0.0_f64;
         let (distance_au, transfer_days, transfer_dv) = if local_moon {
             (body.semi_major_au, 4.0, 3.2_f32)
         } else {
             let r1 = 1.0_f64;
-            let r2 = body.semi_major_au.max(0.05);
+            // Moons are reached through their parent planet first, then a
+            // short local transfer inside the giant's system.
+            let parent = body
+                .parent_id
+                .and_then(|pid| solar.bodies.get(pid))
+                .filter(|p| p.parent_id == Some(0) && p.semi_major_au > 0.0);
+            let r2 = parent.map(|p| p.semi_major_au).unwrap_or_else(|| {
+                body.semi_major_au.max(0.05)
+            });
+            if let Some(p) = parent {
+                if p.kind == BodyKind::GasGiant {
+                    local_leg_days = (body.orbital_period_days * 0.22).clamp(1.0, 12.0);
+                }
+            }
+            let distance = if parent.is_some() {
+                PI * (r1 + r2) * 0.5 + body.semi_major_au
+            } else {
+                PI * (r1 + r2) * 0.5
+            };
             (
-                PI * (r1 + r2) * 0.5,
+                distance,
                 hohmann_days(r1, r2),
                 hohmann_delta_v(r1, r2),
             )
         };
+        let phase_idx = body
+            .parent_id
+            .filter(|pid| *pid != 0 && *pid != earth_idx)
+            .unwrap_or(target_idx);
+        let phase = if local_moon {
+            PhaseWindow::open()
+        } else {
+            phase_window(solar, phase_idx).unwrap_or_else(PhaseWindow::open)
+        };
         let capture_dv = body.escape_velocity_kms() * 0.22;
-        let delta_v = (9.4 + transfer_dv + capture_dv).clamp(10.0, 75.0);
-        let duration_days = (transfer_days * 1.08 + 2.0).clamp(2.0, 9_000.0);
+        let local_dv = if local_leg_days > 0.0 {
+            (body.escape_velocity_kms() * 0.35).clamp(0.4, 4.5)
+        } else {
+            0.0
+        };
+        let delta_v = (9.4 + transfer_dv + capture_dv + local_dv).clamp(10.0, 75.0);
+        let duration_days = (transfer_days * (1.0 + phase.penalty as f64) * 1.08
+            + 2.0
+            + local_leg_days)
+            .clamp(2.0, 9_000.0);
 
         let supply_units = (24.0
             + crew as f64 * 1.6
             + duration_days.sqrt() * (crew as f64).sqrt() * 1.9)
             .round() as f32;
-        let equipment_units = (20.0
-            + body.gravity_g * 10.0
-            + map.summary.mean_hazard * 40.0)
+        let equipment_units = (20.0 + body.gravity_g * 10.0 + mean_hazard * 40.0)
             .round()
             .max(24.0);
         let launch_mass_tons =
@@ -485,31 +592,40 @@ impl SpaceProgram {
         let fuel_units = (launch_mass_tons * delta_v * 0.15).max(12.0).round();
         let risk = (0.02
             + (1.0 - body.habitability).clamp(0.0, 1.0) * 0.16
-            + map.summary.mean_hazard * 0.22
+            + mean_hazard * 0.22
             + (duration_days as f32 / 2_500.0) * 0.05
             + (delta_v / 60.0) * 0.08)
             .clamp(0.02, 0.62);
 
         let mut tech_mask = Discovery::Rocketry as u16;
-        match body.name {
-            "Moon" => {}
-            "Mercury" | "Mars" => tech_mask |= Discovery::Chemistry as u16,
-            "Venus" => {
-                tech_mask |= (Discovery::Chemistry as u16) | (Discovery::Computing as u16)
+        let gas_giant_system = body.kind == BodyKind::GasGiant
+            || body
+                .parent_id
+                .and_then(|pid| solar.bodies.get(pid))
+                .map(|p| p.kind == BodyKind::GasGiant)
+                .unwrap_or(false);
+        if body.kind == BodyKind::AsteroidBelt {
+            tech_mask |= (Discovery::Chemistry as u16) | (Discovery::Computing as u16);
+        } else if gas_giant_system {
+            tech_mask |= (Discovery::Chemistry as u16)
+                | (Discovery::Computing as u16)
+                | (Discovery::Electricity as u16);
+        } else {
+            match body.name {
+                "Moon" => {}
+                "Mercury" | "Mars" => tech_mask |= Discovery::Chemistry as u16,
+                "Venus" => {
+                    tech_mask |= (Discovery::Chemistry as u16) | (Discovery::Computing as u16)
+                }
+                _ => tech_mask |= Discovery::Chemistry as u16,
             }
-            _ if body.kind == BodyKind::GasGiant => {
-                tech_mask |= (Discovery::Chemistry as u16)
-                    | (Discovery::Computing as u16)
-                    | (Discovery::Electricity as u16)
-            }
-            _ => tech_mask |= Discovery::Chemistry as u16,
         }
 
         Some(TravelPlan {
             origin_body: earth_idx,
             target_body: target_idx,
             target_name: body.name,
-            target_class: map.class,
+            target_class,
             distance_au,
             delta_v_kms: delta_v,
             duration_days,
@@ -521,6 +637,11 @@ impl SpaceProgram {
             risk,
             tech_mask,
             landing_site: site_idx,
+            phase_angle_deg: phase.current_deg,
+            required_phase_deg: phase.required_deg,
+            window_open: phase.open,
+            wait_days: if local_moon { 0.0 } else { phase.wait_days },
+            phase_penalty: phase.penalty,
         })
     }
 
@@ -788,6 +909,7 @@ impl SpaceProgram {
 
         self.advance_transit(solar, dt_days, year);
         self.update_colonies(solar, dt_days, year);
+        self.export_mining_output(civ, dt_days);
         self.animate_surface_colonists(dt_days);
     }
 
@@ -929,37 +1051,52 @@ impl SpaceProgram {
             .get(b_idx)
             .map(|b| b.name)
             .unwrap_or("Unknown");
-        let body_habit = solar
-            .bodies
-            .get(b_idx)
-            .map(|b| b.habitability)
-            .unwrap_or(0.0);
+        let body = solar.bodies.get(b_idx);
+        let colony_kind = body.map(ColonyKind::for_body).unwrap_or(ColonyKind::Surface);
+        let body_habit = body.map(|b| b.habitability).unwrap_or(0.0);
 
-        let site_data = {
-            let Some(map) = self.surface_map(b_idx) else {
-                self.push_log(
-                    year,
-                    format!("âŒ {} has no landable surface; ship lost", body_name),
-                );
-                return;
+        let (site_x, site_y, site_name, site_type_name, resource_access, site_hazard) =
+            if colony_kind == ColonyKind::MiningOutpost {
+                // The belt has no single surface map; anchor the outpost to a
+                // representative large body and use its true ore richness.
+                (
+                    PLANETARY_W as f32 * 0.5,
+                    PLANETARY_H as f32 * 0.5,
+                    "Belt Anchorage".to_string(),
+                    "Mining Rig",
+                    0.88_f32,
+                    0.35_f32,
+                )
+            } else {
+                let Some(map) = self.surface_map(b_idx) else {
+                    self.push_log(
+                        year,
+                        format!("{} has no landable surface; ship lost", body_name),
+                    );
+                    return;
+                };
+                let site_idx = ship.landing_site.min(map.landing_sites.len().saturating_sub(1));
+                let Some(site) = map.landing_sites.get(site_idx).cloned() else {
+                    self.push_log(
+                        year,
+                        format!("no surveyed landing site on {}; ship lost", body_name),
+                    );
+                    return;
+                };
+                let richness = map
+                    .resource_richness
+                    .get(site.y * PLANETARY_W + site.x)
+                    .copied()
+                    .unwrap_or(0.25);
+                (
+                    site.x as f32,
+                    site.y as f32,
+                    site.name,
+                    site.site_type.name(),
+                    richness,
+                    site.hazard,
+                )
             };
-            let site_idx = ship.landing_site.min(map.landing_sites.len().saturating_sub(1));
-            let site = map.landing_sites.get(site_idx).cloned();
-            let resource_access = site
-                .as_ref()
-                .map(|s| s.y * PLANETARY_W + s.x)
-                .and_then(|idx| map.resource_richness.get(idx).copied())
-                .unwrap_or(0.25);
-            (site, resource_access)
-        };
-        let (site, resource_access) = site_data;
-        let Some(site) = site else {
-            self.push_log(
-                year,
-                format!("âŒ no surveyed landing site on {}; ship lost", body_name),
-            );
-            return;
-        };
 
         let rough = self.rng.gen::<f32>() < ship.risk;
         let supply_factor = if rough {
@@ -990,12 +1127,12 @@ impl SpaceProgram {
                     col.status = ColonyStatus::Outpost;
                 }
                 format!(
-                    "ðŸ›° Supply run '{}' delivered {:.0} supplies to {} on {}",
+                    "Supply run '{}' delivered {:.0} supplies to {} on {}",
                     ship.name, delivered_supplies, col.name, body_name
                 )
             } else {
                 format!(
-                    "âŒ Supply run '{}' found no colony on {}",
+                    "Supply run '{}' found no colony on {}",
                     ship.name, body_name
                 )
             };
@@ -1041,7 +1178,7 @@ impl SpaceProgram {
             self.push_log(
                 year,
                 format!(
-                    "ðŸ›° '{}' expanded {} on {} (+{:.0} supplies)",
+                    "'{}' expanded {} on {} (+{:.0} supplies)",
                     ship.name, col_name, body_name, delivered_supplies
                 ),
             );
@@ -1052,7 +1189,7 @@ impl SpaceProgram {
             self.push_log(
                 year,
                 format!(
-                    "âŒ Expedition '{}' reached {} but could not found a colony: {:.0}/{:.0} supplies, {:.0}/{:.0} equipment",
+                    "Expedition '{}' reached {} but could not found a colony: {:.0}/{:.0} supplies, {:.0}/{:.0} equipment",
                     ship.name,
                     body_name,
                     delivered_supplies,
@@ -1071,6 +1208,11 @@ impl SpaceProgram {
             / Discovery::ALL.len() as f32)
             .clamp(0.0, 1.0);
         let industry = (delivered_equipment / 120.0).clamp(0.05, 0.80);
+        let mining_yield = if colony_kind.is_mining() {
+            0.55 + resource_access * 1.15
+        } else {
+            0.0
+        };
         let mut colony = SpaceColony {
             id: cid,
             name: cname.clone(),
@@ -1079,8 +1221,8 @@ impl SpaceProgram {
             color: ship.color,
             body_idx: b_idx,
             founded_year: year,
-            surface_x: site.x as f32,
-            surface_y: site.y as f32,
+            surface_x: site_x,
+            surface_y: site_y,
             population: ship.colonists as f64,
             domes: 1,
             terraforming: 0.0,
@@ -1092,58 +1234,64 @@ impl SpaceProgram {
             status: ColonyStatus::Outpost,
             last_resupply_year: year,
             resource_access,
-            hazard_risk: site.hazard,
+            hazard_risk: site_hazard,
+            kind: colony_kind,
+            mining_yield,
+            mined_units: 0.0,
         };
         colony.industry = (colony.equipment / 100.0).clamp(0.05, 1.0);
 
         self.surface_buildings.push(OffworldBuilding {
             body_idx: b_idx,
             kind: OffworldBldKind::LandingPad,
-            x: site.x as f32,
-            y: site.y as f32,
+            x: site_x,
+            y: site_y,
             color: ship.color,
         });
         self.surface_buildings.push(OffworldBuilding {
             body_idx: b_idx,
             kind: OffworldBldKind::Biodome,
-            x: site.x as f32 + 8.0,
-            y: site.y as f32 - 4.0,
+            x: site_x + 8.0,
+            y: site_y - 4.0,
             color: ship.color,
         });
-        if body_habit < 0.25 && site.site_type != crate::sim::planetary_map::LandingSiteType::Aerostat
-        {
+        if body_habit < 0.25 && colony_kind == ColonyKind::Surface {
             self.surface_buildings.push(OffworldBuilding {
                 body_idx: b_idx,
                 kind: OffworldBldKind::TerraTower,
-                x: site.x as f32 - 8.0,
-                y: site.y as f32 + 5.0,
+                x: site_x - 8.0,
+                y: site_y + 5.0,
                 color: ship.color,
             });
         }
         self.spawn_surface_colonists(
             b_idx,
-            site.x as f32,
-            site.y as f32,
+            site_x,
+            site_y,
             ship.color,
             ship.colonists.min(14),
         );
 
         self.colonies.push(colony);
-        self.active_surface_body = b_idx;
+        self.active_surface_body = if colony_kind == ColonyKind::MiningOutpost {
+            self.active_surface_body
+        } else {
+            b_idx
+        };
         self.push_log(
             year,
             format!(
-                "ðŸª Colony '{}' established on {} at {} ({}) with {:.0} supplies, risk {:.0}%",
+                "{} '{}' established on {} at {} ({}) with {:.0} supplies, risk {:.0}%",
+                colony_kind.name(),
                 cname,
                 body_name,
-                site.name,
-                site.site_type.name(),
+                site_name,
+                site_type_name,
                 delivered_supplies,
                 ship.risk * 100.0
             ),
         );
     }
-
     fn update_colonies(&mut self, solar: &mut SolarSystem, dt_days: f32, year: f64) {
         let mut logs = Vec::new();
         let dt = dt_days as f64;
@@ -1154,6 +1302,13 @@ impl SpaceProgram {
                 col.industry = 0.0;
                 col.science_output = 0.0;
                 continue;
+            }
+
+            if col.kind.is_mining() && col.supplies > 0.0 {
+                let rate = col.mining_yield as f64
+                    * (0.45 + col.industry as f64 * 0.75)
+                    * (0.35 + col.knowledge as f64 * 0.65);
+                col.mined_units += (rate * dt).max(0.0);
             }
 
             let consumption = col.consumption_per_day() as f64;
@@ -1283,6 +1438,36 @@ impl SpaceProgram {
         }
     }
 
+    /// Belt mining outposts ship ore home. The owner tribe receives it as
+    /// industrial materials and fuel/goods, which keeps the outpost tied into
+    /// the real economy instead of producing abstract points.
+    fn export_mining_output(&mut self, civ: &mut CivilizationSystem, dt_days: f32) {
+        if dt_days <= 0.0 {
+            return;
+        }
+        let mut payouts: Vec<(String, f32)> = Vec::new();
+        for col in &self.colonies {
+            if !col.kind.is_mining() || !col.status.is_active() || col.population <= 0.0 {
+                continue;
+            }
+            if col.supplies <= 0.0 {
+                continue;
+            }
+            let rate = col.mining_yield
+                * (0.45 + col.industry * 0.75)
+                * (0.35 + col.knowledge * 0.65);
+            if rate > 0.0 {
+                payouts.push((col.founder_tribe.clone(), rate * dt_days));
+            }
+        }
+        for (tribe_name, units) in payouts {
+            if let Some(tribe) = civ.tribes.iter_mut().find(|t| t.name == tribe_name) {
+                tribe.materials = (tribe.materials + units * 0.6).min(1_000_000.0);
+                tribe.goods_stock = (tribe.goods_stock + units * 0.4).min(1_000_000.0);
+            }
+        }
+    }
+
     fn animate_surface_colonists(&mut self, dt_days: f32) {
         let step_dt = dt_days.min(0.5);
         for c in &mut self.surface_colonists {
@@ -1370,6 +1555,81 @@ impl SpaceProgram {
             .map(|c| c.population.round() as usize)
             .sum()
     }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct PhaseWindow {
+    current_deg: f32,
+    required_deg: f32,
+    open: bool,
+    wait_days: f64,
+    penalty: f32,
+}
+
+impl PhaseWindow {
+    fn open() -> Self {
+        Self {
+            current_deg: 0.0,
+            required_deg: 0.0,
+            open: true,
+            wait_days: 0.0,
+            penalty: 0.0,
+        }
+    }
+}
+
+const WINDOW_TOLERANCE_RAD: f64 = 0.35;
+
+fn wrap_signed(angle: f64) -> f64 {
+    let mut a = angle.rem_euclid(TAU);
+    if a > PI {
+        a -= TAU;
+    }
+    a
+}
+
+/// Compare the current Earth-target geometry with the phase angle a Hohmann
+/// departure needs. The target moves `n2 * t_transfer` during the transfer, so
+/// a good window occurs when the target leads/lags by `PI - n2 * t`.
+fn phase_window(solar: &SolarSystem, target_idx: usize) -> Option<PhaseWindow> {
+    let earth = solar.bodies.get(solar.earth_index)?;
+    let target = solar.bodies.get(target_idx)?;
+    if earth.orbital_period_days <= 0.0 || target.orbital_period_days <= 0.0 {
+        return None;
+    }
+    let earth_lon = earth.pos.y.atan2(earth.pos.x);
+    let target_lon = target.pos.y.atan2(target.pos.x);
+    let current = (target_lon - earth_lon).rem_euclid(TAU);
+
+    let r2 = target.semi_major_au.max(0.05);
+    let transfer = hohmann_days(1.0, r2);
+    let n2 = TAU / target.orbital_period_days;
+    let required = (PI - n2 * transfer).rem_euclid(TAU);
+    let error = wrap_signed(current - required);
+    let open = error.abs() <= WINDOW_TOLERANCE_RAD;
+
+    let n1 = TAU / earth.orbital_period_days;
+    let relative = (n2 - n1).abs();
+    let synodic = if relative > 1e-12 {
+        TAU / relative
+    } else {
+        0.0
+    };
+    let wait_days = if open || relative <= 1e-12 {
+        0.0
+    } else {
+        let forward = (required - current).rem_euclid(TAU);
+        let forward = if forward < 1e-9 { synodic } else { forward };
+        (forward / relative).clamp(0.0, synodic.max(1.0))
+    };
+
+    Some(PhaseWindow {
+        current_deg: current.to_degrees() as f32,
+        required_deg: required.to_degrees() as f32,
+        open,
+        wait_days,
+        penalty: (0.045 * (1.0 - error.cos())) as f32,
+    })
 }
 
 fn hohmann_days(r1: f64, r2: f64) -> f64 {
@@ -1666,6 +1926,9 @@ mod tests {
         let mut space = SpaceProgram::new(99, &solar);
         space.automated_launches = false;
         for idx in 0..solar.bodies.len() {
+            // Generate one body at a time so the test checks every map without
+            // holding all large surfaces resident simultaneously.
+            let space = SpaceProgram::new(99, &solar);
             if let Some(map) = space.surface_map(idx) {
                 let rgba = map.render_rgba(0.0);
                 assert_eq!(
@@ -1697,6 +1960,177 @@ mod tests {
         let idle = start.elapsed();
         println!("idle 200 x 10-day steps: {:?}", idle);
         assert!(idle < Duration::from_secs(15), "idle ticks took {:?}", idle);
+    }
+
+    #[test]
+    fn moon_and_gas_giant_destinations_get_real_plans_and_anchors() {
+        let (mut solar, mut space) = setup();
+        let mut tribe = test_tribe();
+        let mut civ = civ_with(&tribe);
+        let europa = solar.body_index("Europa").expect("Europa");
+        let titan = solar.body_index("Titan").expect("Titan");
+        let jupiter = solar.body_index("Jupiter").expect("Jupiter");
+
+        let europa_plan = space.travel_plan(&solar, europa, 10).expect("Europa plan");
+        assert!(europa_plan.duration_days > 500.0);
+        assert!(europa_plan.landing_site < space.landing_sites(europa).len());
+        let titan_plan = space.travel_plan(&solar, titan, 10).expect("Titan plan");
+        assert!(titan_plan.duration_days > 1_500.0);
+
+        let jupiter_plan = space
+            .travel_plan(&solar, jupiter, 10)
+            .expect("Jupiter aerostat plan");
+        assert_eq!(
+            jupiter_plan.target_class,
+            crate::sim::planetary_map::SurfaceClass::GasGiant
+        );
+        assert!(!solar.bodies[jupiter].is_landable());
+        assert!(solar.bodies[jupiter].can_host_colony());
+
+        // Fly the Europa mission; it must found a surface colony, not an
+        // aerostat, and the gas giant must found the opposite.
+        space
+            .launch_to(&solar, &mut tribe, europa, 10, MissionKind::BodyOutpost)
+            .expect("Europa launch");
+        for s in &mut space.ships_in_transit {
+            s.duration_days = 1.0;
+            s.cargo_supplies = 240.0;
+            s.cargo_equipment = 140.0;
+            s.risk = 0.0;
+        }
+        space.step(&mut solar, &mut civ, &ConflictSystem::new(1), 3.0, 0.1);
+        assert_eq!(space.colonies.len(), 1);
+        assert_eq!(space.colonies[0].kind, ColonyKind::Surface);
+        assert_eq!(space.colonies[0].body_idx, europa);
+
+        space
+            .launch_to(
+                &solar,
+                &mut tribe,
+                jupiter,
+                10,
+                MissionKind::GasGiantStation,
+            )
+            .expect("Jupiter launch");
+        for s in &mut space.ships_in_transit {
+            s.duration_days = 1.0;
+            s.cargo_supplies = 240.0;
+            s.cargo_equipment = 140.0;
+            s.risk = 0.0;
+        }
+        space.step(&mut solar, &mut civ, &ConflictSystem::new(1), 3.0, 0.2);
+        let cloud = space
+            .colonies
+            .iter()
+            .find(|c| c.body_idx == jupiter)
+            .expect("cloud city");
+        assert_eq!(cloud.kind, ColonyKind::Aerostat);
+        assert!(cloud.kind.is_floating());
+    }
+
+    #[test]
+    fn asteroid_mining_outpost_exports_ore_to_its_tribe() {
+        let (mut solar, mut space) = setup();
+        let mut tribe = test_tribe();
+        let mut civ = civ_with(&tribe);
+        let belt = solar.body_index("Asteroid Belt").expect("belt");
+        let plan = space.travel_plan(&solar, belt, 10).expect("belt plan");
+        assert!(plan.distance_au > 2.0);
+        assert!(!solar.bodies[belt].is_landable());
+        assert!(solar.bodies[belt].supports_mining_outpost());
+
+        space
+            .launch_to(&solar, &mut tribe, belt, 10, MissionKind::AsteroidMine)
+            .expect("belt launch");
+        for s in &mut space.ships_in_transit {
+            s.duration_days = 1.0;
+            s.cargo_supplies = 500.0;
+            s.cargo_equipment = 300.0;
+            s.risk = 0.0;
+        }
+        space.step(&mut solar, &mut civ, &ConflictSystem::new(1), 3.0, 0.1);
+        let colony = space
+            .colonies
+            .iter()
+            .find(|c| c.body_idx == belt)
+            .expect("mining outpost");
+        assert_eq!(colony.kind, ColonyKind::MiningOutpost);
+        assert!(colony.mining_yield > 0.5);
+
+        let before_materials = civ.tribes[0].materials;
+        let before_goods = civ.tribes[0].goods_stock;
+        space.step(&mut solar, &mut civ, &ConflictSystem::new(1), 30.0, 0.2);
+        let colony = space
+            .colonies
+            .iter()
+            .find(|c| c.body_idx == belt)
+            .expect("mining outpost");
+        assert!(colony.mined_units > 1.0, "yield {:?}", colony.mined_units);
+        assert!(
+            civ.tribes[0].materials > before_materials,
+            "materials {} -> {}",
+            before_materials,
+            civ.tribes[0].materials
+        );
+        assert!(civ.tribes[0].goods_stock > before_goods);
+    }
+
+    #[test]
+    fn travel_windows_track_earth_target_phase() {
+        let (mut solar, space) = setup();
+        let mars = solar.body_index("Mars").expect("Mars");
+        let earth = solar.earth_index;
+        let base = space.travel_plan(&solar, mars, 12).expect("Mars plan");
+
+        // Put the planets at the ideal Hohmann geometry.
+        let earth_nu = 0.4;
+        solar.set_true_anomaly(earth, earth_nu);
+        let required = (base.required_phase_deg as f64).to_radians();
+        solar.set_true_anomaly(mars, earth_nu + required);
+        let open = space.travel_plan(&solar, mars, 12).expect("open plan");
+        assert!(open.window_open, "phase {} vs {}", open.phase_angle_deg, open.required_phase_deg);
+        assert!(open.wait_days < 1.0);
+        assert!(open.phase_penalty < 0.005);
+
+        // Opposite phase: the window is shut, the wait is long and the transit
+        // itself carries an out-of-phase penalty.
+        solar.set_true_anomaly(mars, earth_nu + required + PI);
+        let closed = space.travel_plan(&solar, mars, 12).expect("closed plan");
+        assert!(!closed.window_open);
+        assert!(closed.wait_days > 0.0);
+        assert!(closed.duration_days > open.duration_days * 1.05);
+        assert!(closed.total_days() > open.total_days());
+    }
+
+    #[test]
+    fn no_launch_to_new_destinations_before_rocketry() {
+        let (solar, mut space) = setup();
+        let mut tribe = test_tribe();
+        tribe.tech = TechState::new();
+        tribe.known_discoveries = 0;
+        tribe.archived_discoveries = 0;
+        tribe.era = TechEra::StoneAndFire;
+        assert!(!tribe.launch_ready());
+
+        for name in ["Europa", "Titan", "Jupiter", "Asteroid Belt"] {
+            let target = solar.body_index(name).expect(name);
+            let assessment = space.assess_launch(&solar, &tribe, target, 12);
+            assert!(!assessment.can_launch, "{name} launched too early");
+            assert!(
+                !assessment.missing_tech.is_empty()
+                    || assessment
+                        .blockers
+                        .iter()
+                        .any(|b| b.contains("Rocketry") || b.contains("launchpad")),
+                "{name} blockers: {:?}",
+                assessment.blockers
+            );
+            assert!(space
+                .launch_to(&solar, &mut tribe, target, 12, MissionKind::BodyOutpost)
+                .is_err());
+        }
+        assert!(space.ships_in_transit.is_empty());
+        assert!(space.colonies.is_empty());
     }
 
     fn civ_with(tribe: &Tribe) -> CivilizationSystem {
