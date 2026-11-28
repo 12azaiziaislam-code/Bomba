@@ -973,7 +973,7 @@ fn outfit_spec(
     }
     // Wealth changes the fabric lustre and the amount of trim.
     base = match wealth {
-        WealthTier::Humble => shade(base, 0.82),
+        WealthTier::Humble => shade(base, 0.9),
         WealthTier::Comfortable => base,
         WealthTier::Wealthy => mix(base, rgba(246, 234, 196), 0.12),
     };
@@ -983,15 +983,15 @@ fn outfit_spec(
         WealthTier::Wealthy => rgba(248, 216, 112),
     };
     let lower = match tier {
-        0 => rgba(116, 80, 52),
-        1 => rgba(82, 70, 56),
-        2 => rgba(58, 56, 64),
-        _ => rgba(52, 62, 78),
+        0 => rgba(132, 94, 62),
+        1 => rgba(104, 88, 68),
+        2 => rgba(80, 78, 90),
+        _ => rgba(70, 84, 104),
     };
     let boots = match tier {
-        0 => rgba(84, 58, 38),
-        1 => rgba(70, 50, 36),
-        _ => rgba(40, 38, 42),
+        0 => rgba(100, 70, 46),
+        1 => rgba(88, 64, 44),
+        _ => rgba(58, 54, 60),
     };
     let insignia = match role {
         CitizenRole::Healer => Some(rgba(206, 66, 76)),
@@ -1090,8 +1090,12 @@ impl SpriteAtlas {
         debug_assert!(GroundDetail::ALL.len() <= DETAIL_SHEET_FRAMES);
 
         let outline = [18, 16, 22, 255];
+        // Creatures use a warm, hue-shifted ink instead of near-black. At the
+        // 8-14 px on-screen sizes a pure black 1 px ring eats the silhouette
+        // and turns small fauna/citizens into dark blobs.
+        let creature_outline = [54, 42, 42, 255];
 
-        // 1. Wildlife 16x16 sprites (2 animation frames each)
+        // 1. Wildlife 18x16 sprites (2 animation frames each)
         let species_list = [
             Species::Deer,
             Species::Bison,
@@ -1103,8 +1107,10 @@ impl SpriteAtlas {
         ];
         let mut wildlife = Vec::with_capacity(species_list.len());
         for (si, &sp) in species_list.iter().enumerate() {
-            let f0 = make_animal_sprite(sp, 0, outline).to_texture(ctx, &format!("w_{}_0", si));
-            let f1 = make_animal_sprite(sp, 1, outline).to_texture(ctx, &format!("w_{}_1", si));
+            let f0 = make_animal_sprite(sp, 0, creature_outline)
+                .to_texture(ctx, &format!("w_{}_0", si));
+            let f1 = make_animal_sprite(sp, 1, creature_outline)
+                .to_texture(ctx, &format!("w_{}_1", si));
             wildlife.push([f0, f1]);
         }
 
@@ -1119,9 +1125,9 @@ impl SpriteAtlas {
         for tier in 0..5 {
             let mut cult_vec = Vec::with_capacity(4);
             for (ci, &cult) in cultures.iter().enumerate() {
-                let h0 = make_humanoid_sprite(tier, cult, 0, outline)
+                let h0 = make_humanoid_sprite(tier, cult, 0, creature_outline)
                     .to_texture(ctx, &format!("hum_{}_{}_0", tier, ci));
-                let h1 = make_humanoid_sprite(tier, cult, 1, outline)
+                let h1 = make_humanoid_sprite(tier, cult, 1, creature_outline)
                     .to_texture(ctx, &format!("hum_{}_{}_1", tier, ci));
                 cult_vec.push([h0, h1]);
             }
@@ -1194,7 +1200,7 @@ impl SpriteAtlas {
         // 9. Packed procedural variant sheets: all new era/culture/wealth/
         // material art lives in three textures instead of hundreds.
         let building_variants = build_building_variant_sheet(ctx, outline);
-        let humanoid_parts = build_humanoid_part_sheet(ctx, outline);
+        let humanoid_parts = build_humanoid_part_sheet(ctx, creature_outline);
         let ground_details = build_ground_detail_sheet(ctx, outline);
 
         Self {
@@ -1577,106 +1583,242 @@ fn building_label(kind: BuildingKind) -> &'static str {
     }
 }
 
+/// Wildlife sprites are authored at 18x16 and keep a transparent ring so the
+/// NEAREST-sampled texture never clips the silhouette. Every species gets a
+/// bright dorsal rim, a shaded underside and species-specific reads (antlers,
+/// hump, tusks, bushy tail, wings, forked tail) so it stays legible at ~8 px.
 fn make_animal_sprite(sp: Species, frame: usize, outline: [u8; 4]) -> PixelCanvas {
     let mut c = PixelCanvas::new(18, 16);
-    let step = if frame == 0 { 0 } else { 1 };
+    let step = (frame & 1) as i32;
     match sp {
         Species::Deer => {
-            let fur = [196, 134, 72, 255];
-            let belly = [232, 198, 152, 255];
-            let antler = [238, 224, 192, 255];
-            // Body & spots
-            c.fill_rect(4, 7, 8, 4, fur);
-            c.fill_rect(5, 9, 6, 2, belly);
-            c.set(6, 8, belly);
-            c.set(9, 8, belly);
-            // Neck & head
-            c.fill_rect(10, 4, 2, 4, fur);
-            c.fill_rect(11, 3, 4, 3, fur);
-            c.set(13, 4, [25, 22, 22, 255]); // Eye
-                                             // Antlers
-            c.set(11, 2, antler);
-            c.set(10, 1, antler);
-            c.set(12, 1, antler);
-            // Animated legs
-            c.fill_rect(5 + step, 11, 1, 3, fur);
-            c.fill_rect(10 - step, 11, 1, 3, fur);
-            // White tail
-            c.set(3, 7, [245, 240, 232, 255]);
+            let fur = rgba(198, 140, 76);
+            let fur_hi = rgba(238, 190, 128);
+            let fur_dk = rgba(138, 88, 48);
+            let belly = rgba(246, 224, 186);
+            let antler = rgba(244, 232, 202);
+            let hoof = rgba(74, 54, 42);
+            let eye = rgba(34, 26, 22);
+            let nose = rgba(58, 40, 32);
+            // Legs first so the body reads as standing on them.
+            c.fill_rect(6, 11, 1, 2, shade(fur, 0.82));
+            c.fill_rect(5 + step, 11, 1, 3, fur_dk);
+            c.set(5 + step, 13, hoof);
+            c.fill_rect(10 - step, 11, 1, 3, fur_dk);
+            c.set(10 - step, 13, hoof);
+            // Body, bright back rim and pale belly.
+            c.fill_rect(3, 6, 9, 5, fur);
+            c.fill_rect(3, 6, 8, 1, fur_hi);
+            c.fill_rect(4, 9, 7, 2, belly);
+            c.set(3, 10, fur_dk);
+            // Chest and neck carry the eye toward the head.
+            c.fill_rect(10, 5, 2, 5, fur);
+            c.set(10, 5, fur_hi);
+            c.fill_rect(11, 4, 2, 3, fur);
+            c.set(11, 4, fur_hi);
+            // Head, muzzle, ear, eye and antler crown.
+            c.fill_rect(12, 3, 3, 3, fur);
+            c.set(12, 3, fur_hi);
+            c.set(11, 3, fur_dk); // Ear
+            c.fill_rect(14, 4, 2, 1, shade(fur, 1.08)); // Muzzle
+            c.set(15, 4, nose);
+            c.set(13, 4, eye);
+            c.fill_rect(11, 2, 4, 1, antler);
+            c.set(12, 2, antler);
+            c.set(14, 2, antler);
+            // White rump patch and tail.
+            c.set(2, 7, rgba(250, 246, 238));
+            c.set(2, 8, belly);
         }
         Species::Bison => {
-            let dark = [98, 60, 36, 255];
-            let mane = [68, 40, 24, 255];
-            let horn = [242, 238, 224, 255];
-            c.fill_rect(3, 6, 10, 6, dark);
-            c.fill_rect(8, 4, 6, 7, mane);
-            c.set(12, 6, [25, 20, 20, 255]);
-            c.set(13, 3, horn);
-            c.set(14, 4, horn);
-            c.fill_rect(4 + step, 12, 2, 2, dark);
-            c.fill_rect(10 - step, 12, 2, 2, dark);
+            let fur = rgba(136, 92, 56);
+            let hi = rgba(188, 138, 88);
+            let mane = rgba(86, 54, 32);
+            let belly = rgba(170, 118, 74);
+            let horn = rgba(246, 240, 218);
+            let hoof = rgba(54, 38, 28);
+            let eye = rgba(30, 22, 18);
+            // Short, heavy legs.
+            c.fill_rect(3, 11, 2, 3, fur);
+            c.fill_rect(9 - step, 11, 2, 3, fur);
+            c.set(4, 13, hoof);
+            c.set(9 - step, 13, hoof);
+            // Massive barrel body and shoulder hump.
+            c.fill_rect(2, 6, 12, 5, fur);
+            c.fill_rect(3, 6, 10, 1, hi);
+            c.fill_rect(4, 9, 8, 2, belly);
+            c.fill_rect(6, 3, 6, 3, mane);
+            c.fill_rect(7, 3, 4, 1, hi);
+            c.fill_rect(11, 4, 3, 5, mane);
+            // Head, muzzle, eye, curved horns.
+            c.fill_rect(12, 5, 3, 4, mane);
+            c.fill_rect(14, 7, 2, 2, belly);
+            c.set(13, 6, eye);
+            c.set(12, 4, horn);
+            c.set(11, 3, horn);
+            c.set(14, 3, horn);
+            c.set(15, 3, horn);
+            c.set(15, 4, horn);
+            // Tail with a dark tuft.
+            c.set(2, 7, mane);
+            c.set(2, 8, shade(mane, 0.7));
         }
         Species::Boar => {
-            let fur = [128, 78, 62, 255];
-            let snout = [214, 142, 130, 255];
-            let tusk = [245, 240, 225, 255];
-            c.fill_rect(4, 7, 8, 5, fur);
-            c.fill_rect(12, 8, 2, 3, snout);
-            c.set(13, 10, tusk);
-            c.set(11, 8, [22, 18, 18, 255]);
-            c.fill_rect(5 + step, 12, 1, 2, fur);
-            c.fill_rect(10 - step, 12, 1, 2, fur);
-        }
-        Species::Wolf => {
-            let fur = [156, 164, 178, 255];
-            let light = [212, 218, 226, 255];
-            c.fill_rect(4, 7, 8, 4, fur);
-            c.fill_rect(5, 9, 6, 2, light);
-            c.fill_rect(11, 5, 4, 3, fur);
-            c.set(11, 4, fur); // Ear
-            c.set(13, 5, [245, 210, 75, 255]); // Glowing eye
-            c.fill_rect(2, 6 + step, 2, 2, fur); // Tail
-            c.fill_rect(5 + step, 11, 1, 3, fur);
-            c.fill_rect(10 - step, 11, 1, 3, fur);
-        }
-        Species::Bear => {
-            let fur = [104, 58, 34, 255];
-            let snout = [165, 116, 76, 255];
-            c.fill_rect(3, 5, 10, 7, fur);
-            c.fill_rect(11, 4, 4, 4, fur);
-            c.set(11, 3, fur); // Round ear
-            c.fill_rect(14, 6, 2, 2, snout);
-            c.set(13, 5, [20, 18, 18, 255]);
+            let fur = rgba(136, 94, 70);
+            let hi = rgba(182, 128, 98);
+            let bristle = rgba(62, 42, 34);
+            let belly = rgba(182, 130, 104);
+            let snout = rgba(228, 164, 152);
+            let tusk = rgba(248, 242, 226);
+            let hoof = rgba(62, 44, 36);
+            let eye = rgba(28, 22, 18);
+            // Stubby legs.
             c.fill_rect(4 + step, 12, 2, 2, fur);
             c.fill_rect(10 - step, 12, 2, 2, fur);
+            c.set(4 + step, 13, hoof);
+            c.set(10 - step, 13, hoof);
+            // Low, heavy body with a bristled spine.
+            c.fill_rect(3, 7, 10, 5, fur);
+            c.fill_rect(4, 7, 8, 1, hi);
+            c.fill_rect(4, 10, 8, 2, belly);
+            for x in [4, 6, 8, 10] {
+                c.set(x, 6, bristle);
+            }
+            c.set(5, 5, bristle);
+            c.set(9, 5, bristle);
+            // Head, snout, tusk and ear.
+            c.fill_rect(11, 6, 4, 4, fur);
+            c.fill_rect(11, 6, 4, 1, hi);
+            c.set(11, 5, fur);
+            c.set(12, 5, bristle);
+            c.fill_rect(14, 8, 2, 2, snout);
+            c.set(15, 8, shade(snout, 0.82));
+            c.set(12, 8, eye);
+            c.set(13, 9, tusk);
+            c.set(14, 10, tusk);
+            // Curly tail.
+            c.set(2, 7, fur);
+            c.set(2, 6, hi);
+        }
+        Species::Wolf => {
+            let fur = rgba(150, 158, 172);
+            let hi = rgba(210, 218, 230);
+            let dk = rgba(98, 106, 122);
+            let belly = rgba(228, 234, 242);
+            let paw = rgba(72, 74, 84);
+            let eye = rgba(250, 208, 74);
+            let nose = rgba(38, 34, 34);
+            // Long legs and dark paws.
+            c.fill_rect(4 + step, 10, 1, 4, dk);
+            c.set(4 + step, 13, paw);
+            c.fill_rect(10 - step, 10, 1, 4, dk);
+            c.set(10 - step, 13, paw);
+            // Lean body with a bright dorsal rim.
+            c.fill_rect(3, 7, 9, 4, fur);
+            c.fill_rect(3, 7, 8, 1, hi);
+            c.fill_rect(4, 9, 6, 1, belly);
+            c.fill_rect(10, 6, 2, 4, fur);
+            c.set(10, 6, hi);
+            // Head, pointed ears, pale muzzle.
+            c.fill_rect(11, 4, 4, 3, fur);
+            c.set(11, 3, dk);
+            c.set(13, 3, dk);
+            c.set(12, 4, hi);
+            c.fill_rect(14, 5, 2, 1, belly);
+            c.set(15, 5, nose);
+            c.set(13, 4, eye);
+            // Bushy tail, angled up.
+            c.fill_rect(2, 5, 2, 3, fur);
+            c.set(2, 5, hi);
+            c.set(2, 7, dk);
+        }
+        Species::Bear => {
+            let fur = rgba(134, 90, 56);
+            let hi = rgba(176, 122, 76);
+            let dk = rgba(88, 54, 34);
+            let belly = rgba(160, 108, 68);
+            let muzzle = rgba(182, 136, 96);
+            let eye = rgba(28, 22, 18);
+            // Thick legs and paws.
+            c.fill_rect(3 + step, 11, 2, 3, dk);
+            c.fill_rect(9 - step, 11, 2, 3, dk);
+            c.set(4 + step, 13, shade(dk, 0.72));
+            c.set(9 - step, 13, shade(dk, 0.72));
+            // Bulky body with a shoulder hump.
+            c.fill_rect(2, 5, 11, 7, fur);
+            c.fill_rect(3, 5, 9, 1, hi);
+            c.fill_rect(5, 3, 6, 2, fur);
+            c.fill_rect(6, 3, 4, 1, hi);
+            c.fill_rect(4, 9, 8, 3, belly);
+            // Round head, ears, muzzle and eye.
+            c.fill_rect(11, 5, 4, 4, fur);
+            c.set(11, 4, dk);
+            c.set(14, 4, dk);
+            c.fill_rect(14, 7, 2, 2, muzzle);
+            c.set(15, 8, dk);
+            c.set(13, 6, eye);
         }
         Species::Eagle => {
-            let wing = [128, 78, 38, 255];
-            let dark = [86, 50, 26, 255];
-            let tip = [242, 238, 226, 255];
-            c.fill_rect(5, 7, 7, 3, wing); // Feathered body
-            c.fill_rect(11, 6, 3, 2, tip); // Crisp white eagle head
-            c.set(14, 7, [245, 195, 50, 255]); // Golden beak
-            c.fill_rect(3, 8, 2, 2, tip); // White tail feathers
+            let body = rgba(104, 66, 36);
+            let wing = rgba(136, 88, 46);
+            let hi = rgba(182, 128, 74);
+            let dk = rgba(76, 46, 24);
+            let white = rgba(248, 246, 238);
+            let gold = rgba(246, 198, 58);
+            let eye = rgba(36, 30, 24);
+            // White tail fans behind the body.
+            c.fill_rect(4, 8, 3, 2, white);
+            c.set(3, 9, shade(white, 0.86));
+            // Body and white head.
+            c.fill_rect(7, 7, 4, 4, body);
+            c.set(7, 7, hi);
+            c.fill_rect(11, 7, 3, 3, white);
+            c.set(12, 7, [255, 255, 255, 255]);
+            c.set(14, 8, gold);
+            c.set(13, 8, eye);
+            // Two-frame wing beat: high sweep vs. downstroke.
             if frame == 0 {
-                // Wings swept high
-                c.fill_rect(6, 3, 3, 4, wing);
-                c.fill_rect(9, 4, 2, 3, dark);
-                c.set(6, 2, dark);
+                c.fill_rect(6, 4, 3, 4, wing);
+                c.fill_rect(5, 2, 2, 3, hi);
+                c.fill_rect(9, 4, 2, 3, dk);
+                c.set(4, 2, dk);
+                c.set(8, 6, dk);
             } else {
-                // Wings sweeping down
-                c.fill_rect(6, 9, 3, 4, wing);
-                c.fill_rect(9, 9, 2, 3, dark);
-                c.set(6, 13, dark);
+                c.fill_rect(6, 8, 3, 5, wing);
+                c.fill_rect(5, 10, 2, 3, hi);
+                c.fill_rect(9, 8, 2, 4, dk);
+                c.set(4, 12, dk);
+                c.set(8, 12, dk);
             }
         }
         Species::Fish => {
-            let body = [78, 198, 232, 255];
-            let fin = [150, 235, 248, 255];
-            c.fill_rect(5, 6, 7, 4, body);
-            c.fill_rect(7, 5, 3, 1, fin);
-            c.set(10, 7, [22, 22, 28, 255]);
-            c.fill_rect(3, 6 + step, 2, 3, fin);
+            let body = rgba(74, 194, 230);
+            let hi = rgba(158, 240, 252);
+            let dk = rgba(42, 124, 168);
+            let fin = rgba(132, 228, 246);
+            let belly = rgba(214, 250, 254);
+            let eye = rgba(24, 26, 36);
+            // Forked tail shifts with the swim cycle.
+            c.set(3, 5 + step, fin);
+            c.set(2, 6 + step, dk);
+            c.set(3, 7 + step, fin);
+            c.set(2, 8 + step, dk);
+            c.set(3, 9 + step, fin);
+            // Round body, bright back and pale belly.
+            c.fill_rect(4, 6, 9, 5, body);
+            c.fill_rect(5, 6, 7, 1, hi);
+            c.fill_rect(5, 10, 7, 1, belly);
+            c.set(4, 6, dk);
+            c.set(4, 10, dk);
+            // Dorsal fin, gill line and eye.
+            c.fill_rect(7, 4, 3, 2, fin);
+            c.set(7, 3, hi);
+            c.set(9, 8, dk);
+            c.set(11, 8, eye);
+            c.set(11, 7, [255, 255, 255, 255]);
+            // Pectoral fin.
+            c.set(7, 9, fin);
+            c.set(8, 9, fin);
         }
     }
     c.apply_outline(outline);
@@ -1752,27 +1894,49 @@ fn make_humanoid_sprite(
     };
 
     let step = if frame == 0 { 0 } else { 1 };
-    let pants = if tier == 4 {
-        [210, 220, 234, 255]
+    // Trousers stay clearly lighter than the outline at tiny sizes; the old
+    // near-black legs merged with the shadow under the sprite.
+    let pants = match tier {
+        0 => [128, 92, 62, 255],
+        1 => [108, 90, 70, 255],
+        2 => [82, 80, 92, 255],
+        3 => [74, 88, 106, 255],
+        _ => [212, 222, 236, 255],
+    };
+    let boots = if tier == 4 {
+        [178, 190, 208, 255]
     } else {
-        [62, 54, 50, 255]
+        [74, 58, 48, 255]
     };
 
     // Legs (animated walk!)
     c.fill_rect(5 + step, 15, 2, 5, pants);
     c.fill_rect(9 - step, 15, 2, 5, pants);
+    // A one-pixel highlight on the leading leg keeps the stride readable.
+    c.set(5 + step, 16, shade(pants, 1.2));
+    c.set(9 - step, 17, shade(pants, 0.82));
+    c.set(5 + step, 19, boots);
+    c.set(9 - step, 19, boots);
 
     // Torso / Coat / Armor
     c.fill_rect(4, 9, 8, 6, tunic);
     c.fill_rect(4, 12, 8, 1, trim); // Belt / Sash
     c.fill_rect(7, 9, 2, 4, trim); // Collar / Trim
+    // Warm shoulder rim and belt buckle.
+    c.set(4, 9, shade(tunic, 1.2));
+    c.set(11, 9, shade(tunic, 1.2));
+    c.set(7, 12, shade(trim, 1.24));
 
     // Arms (animated swing)
     c.fill_rect(2, 10 + step, 2, 4, skin);
     c.fill_rect(12, 10 + (1 - step), 2, 4, skin);
+    c.set(2, 10 + step, shade(skin, 1.12));
 
-    // Head
+    // Head with a lit brow and readable eyes.
     c.fill_rect(5, 3, 6, 6, skin);
+    c.fill_rect(5, 3, 6, 1, shade(skin, 1.1));
+    c.set(5, 6, shade(skin, 0.86));
+    c.set(10, 6, shade(skin, 0.86));
     c.set(6, 6, [25, 25, 30, 255]); // Left eye
     c.set(9, 6, [25, 25, 30, 255]); // Right eye
 
@@ -1784,11 +1948,17 @@ fn make_humanoid_sprite(
         c.set(6, 4, [185, 248, 255, 255]); // Visor shine
     } else if let Some(hcol) = hat {
         c.fill_rect(4, 2, 8, 3, hcol);
+        c.set(5, 2, shade(hcol, 1.16));
+        c.set(4, 4, shade(hcol, 0.82));
         if cult == CultureStyle::Sunstone && tier == 1 {
-            c.fill_rect(5, 1, 6, 2, hcol);
+            c.fill_rect(5, 2, 6, 2, hcol);
+            c.set(6, 2, shade(hcol, 1.16));
         }
     } else {
         c.fill_rect(5, 2, 6, 2, hair);
+        c.fill_rect(4, 2, 1, 3, hair);
+        c.fill_rect(11, 2, 1, 3, hair);
+        c.set(6, 2, shade(hair, 1.35));
         c.set(4, 4, hair);
         c.set(11, 4, hair);
     }
@@ -4329,8 +4499,8 @@ fn make_humanoid_body_layer(
     c.fill_rect(5 + step, 20, 2, 2, spec.boots);
     c.fill_rect(9 - step, 20, 2, 2, spec.boots);
     // Trouser highlight and foot sole give the legs readable depth.
-    c.set(5 + step, 16, shade(spec.lower, 1.18));
-    c.set(9 - step, 16, shade(spec.lower, 1.18));
+    c.fill_rect(5 + step, 16, 1, 3, shade(spec.lower, 1.22));
+    c.set(9 - step, 16, shade(spec.lower, 1.12));
     c.set(5 + step, 21, shade(spec.boots, 0.7));
     c.set(10 - step, 21, shade(spec.boots, 0.7));
 
@@ -4387,6 +4557,9 @@ fn make_humanoid_body_layer(
     };
     c.fill_rect(tx, 9, tw, 6, base);
     c.fill_rect(tx + 1, 9, tw - 2, 1, light);
+    // Lit outer shoulder edges make the torso read against dark terrain.
+    c.fill_rect(tx, 10, 1, 2, light);
+    c.fill_rect(tx + tw - 1, 10, 1, 2, shade(base, 0.82));
     c.fill_rect(tx, 13, tw, 1, spec.lower);
     c.fill_rect(4, 12, 8, 1, trim);
     // Chest panel / shirt front.
@@ -5334,8 +5507,7 @@ mod tests {
     }
 
     #[test]
-    fn packed_sheet_budgets_fit() {
-        assert!(BUILDING_VARIANT_FRAMES + BUILDING_OVERLAY_FRAMES <= BUILDING_SHEET_FRAMES);
+    fn packed_sheet_budgets_fit() {        assert!(BUILDING_VARIANT_FRAMES + BUILDING_OVERLAY_FRAMES <= BUILDING_SHEET_FRAMES);
         assert!(HUMAN_SHEET_FRAMES <= HUMAN_SHEET_COLS * HUMAN_SHEET_ROWS);
         assert!(GroundDetail::ALL.len() <= DETAIL_SHEET_FRAMES);
         assert_eq!(BUILDING_VARIANT_FRAMES, 792);
@@ -5351,6 +5523,141 @@ mod tests {
         assert!(HUMAN_SHEET_FRAMES < HUMAN_SHEET_COLS * HUMAN_SHEET_ROWS);
         assert_eq!(HUMAN_DISASTER_FRAMES, DisasterOverlay::ACTIVE.len());
         assert_eq!(HUMAN_HEAD_FRAMES, 12);
+    }
+
+    /// Opaque pixel count, bbox, distinct colours, near-black and bright
+    /// fractions. Used by the creature readability tests.
+    fn sprite_stats(c: &PixelCanvas) -> (usize, [usize; 4], usize, usize, usize) {
+        let mut min_x = usize::MAX;
+        let mut min_y = usize::MAX;
+        let mut max_x = 0usize;
+        let mut max_y = 0usize;
+        let mut opaque = 0usize;
+        let mut near_black = 0usize;
+        let mut bright = 0usize;
+        let mut colors = std::collections::HashSet::new();
+        for y in 0..c.h {
+            for x in 0..c.w {
+                let i = (y * c.w + x) * 4;
+                if c.data[i + 3] == 0 {
+                    continue;
+                }
+                min_x = min_x.min(x);
+                min_y = min_y.min(y);
+                max_x = max_x.max(x);
+                max_y = max_y.max(y);
+                opaque += 1;
+                colors.insert([c.data[i], c.data[i + 1], c.data[i + 2]]);
+                let luma = 0.2126 * c.data[i] as f32
+                    + 0.7152 * c.data[i + 1] as f32
+                    + 0.0722 * c.data[i + 2] as f32;
+                if luma < 35.0 {
+                    near_black += 1;
+                }
+                if luma >= 90.0 {
+                    bright += 1;
+                }
+            }
+        }
+        let bbox = if opaque == 0 {
+            [0, 0, 0, 0]
+        } else {
+            [min_x, min_y, max_x, max_y]
+        };
+        (opaque, bbox, colors.len(), near_black, bright)
+    }
+
+    #[test]
+    fn every_fauna_kind_is_readable_padded_and_not_a_dark_box() {
+        let kinds = [
+            Species::Deer,
+            Species::Bison,
+            Species::Boar,
+            Species::Wolf,
+            Species::Bear,
+            Species::Eagle,
+            Species::Fish,
+        ];
+        let outline = [54, 42, 42, 255];
+        for &sp in &kinds {
+            let f0 = make_animal_sprite(sp, 0, outline);
+            let f1 = make_animal_sprite(sp, 1, outline);
+            assert!(
+                canvas_diff(&f0, &f1) > 0,
+                "{sp:?} has no visible two-frame animation"
+            );
+            for (frame, canvas) in [f0, f1].into_iter().enumerate() {
+                assert_eq!((canvas.w, canvas.h), (18, 16));
+                let (opaque, bbox, colors, near_black, bright) = sprite_stats(&canvas);
+                assert!(
+                    opaque >= 50,
+                    "{sp:?}/{frame} is nearly empty ({opaque} px)"
+                );
+                // One transparent texel on every edge for clean NEAREST draws.
+                assert!(bbox[0] >= 1, "{sp:?}/{frame} touches the left edge");
+                assert!(bbox[1] >= 1, "{sp:?}/{frame} touches the top edge");
+                assert!(
+                    bbox[2] + 1 < canvas.w,
+                    "{sp:?}/{frame} touches the right edge"
+                );
+                assert!(
+                    bbox[3] + 1 < canvas.h,
+                    "{sp:?}/{frame} touches the bottom edge"
+                );
+                assert!(
+                    colors >= 5,
+                    "{sp:?}/{frame} has only {colors} colours; silhouette lacks separation"
+                );
+                assert!(
+                    near_black * 100 / opaque <= 10,
+                    "{sp:?}/{frame} is a dark blob ({}% near-black)",
+                    near_black * 100 / opaque
+                );
+                assert!(
+                    bright * 100 / opaque >= 25,
+                    "{sp:?}/{frame} lacks a lit rim ({}% bright)",
+                    bright * 100 / opaque
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn legacy_humanoid_frames_are_readable_and_budget_holds() {
+        // The atlas budget must not grow just because the art became more
+        // readable: wildlife textures are 7 species x 2 frames and the packed
+        // humanoid sheet stays inside its fixed 51x16 grid.
+        assert_eq!(HUMAN_SHEET_FRAMES, 499);
+        assert!(HUMAN_SHEET_FRAMES <= HUMAN_SHEET_COLS * HUMAN_SHEET_ROWS);
+        assert!(BUILDING_VARIANT_FRAMES + BUILDING_OVERLAY_FRAMES <= BUILDING_SHEET_FRAMES);
+
+        let outline = [54, 42, 42, 255];
+        for tier in 0..5 {
+            for &cult in &ALL_CULTURES {
+                for frame in 0..2 {
+                    let canvas = make_humanoid_sprite(tier, cult, frame, outline);
+                    let (opaque, bbox, colors, near_black, bright) = sprite_stats(&canvas);
+                    assert!(
+                        opaque > 90,
+                        "humanoid {tier}/{cult:?}/{frame} is empty ({opaque} px)"
+                    );
+                    assert!(bbox[0] >= 1 && bbox[1] >= 1);
+                    assert!(bbox[2] + 1 < canvas.w && bbox[3] + 1 < canvas.h);
+                    assert!(
+                        colors >= 4,
+                        "humanoid {tier}/{cult:?}/{frame} has no colour separation"
+                    );
+                    assert!(
+                        near_black * 100 / opaque <= 10,
+                        "humanoid {tier}/{cult:?}/{frame} is a dark blob"
+                    );
+                    assert!(
+                        bright * 100 / opaque >= 25,
+                        "humanoid {tier}/{cult:?}/{frame} lacks contrast"
+                    );
+                }
+            }
+        }
     }
 
     fn outfit_pixel_signature(canvas: &PixelCanvas) -> u64 {
