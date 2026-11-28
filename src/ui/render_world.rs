@@ -2707,15 +2707,8 @@ pub fn draw_wildlife(
 
         if !sprite_mode {
             // LOD marker: still tile-proportional, with a 1 px raster guard.
-            let (col, radius_tiles) = match sp {
-                Species::Deer => (Color32::from_rgb(205, 155, 92), 0.30),
-                Species::Bison => (Color32::from_rgb(138, 92, 56), 0.38),
-                Species::Boar => (Color32::from_rgb(156, 102, 82), 0.28),
-                Species::Wolf => (Color32::from_rgb(190, 200, 215), 0.32),
-                Species::Bear => (Color32::from_rgb(112, 68, 42), 0.40),
-                Species::Eagle => (Color32::from_rgb(240, 225, 180), 0.28),
-                Species::Fish => (Color32::from_rgb(90, 220, 235), 0.24),
-            };
+            let (rgb, radius_tiles) = sp.lod_marker();
+            let col = Color32::from_rgb(rgb[0], rgb[1], rgb[2]);
             let r = (radius_tiles * zoom).max(MIN_MARKER_PX);
             painter.circle_filled(pos, r * age_scale, col);
         } else {

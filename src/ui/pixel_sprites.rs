@@ -1348,16 +1348,12 @@ impl SpriteAtlas {
         // and turns small fauna/citizens into dark blobs.
         let creature_outline = [54, 42, 42, 255];
 
-        // 1. Wildlife 18x16 sprites (2 animation frames each)
-        let species_list = [
-            Species::Deer,
-            Species::Bison,
-            Species::Boar,
-            Species::Wolf,
-            Species::Bear,
-            Species::Eagle,
-            Species::Fish,
-        ];
+        // 1. Wildlife 18x16 sprites (2 animation frames each).
+        // Bounded atlas cells, indexed by `Species::index()`:
+        //   0 Deer, 1 Bison, 2 Boar, 3 Wolf, 4 Bear, 5 Eagle, 6 Fish,
+        //   7 Hare, 8 Elk, 9 Fox, 10 Cougar, 11 Vulture, 12 Seal, 13 Crab.
+        // Every cell is one 18x16 canvas with frame 0 and frame 1.
+        let species_list = Species::ALL;
         let mut wildlife = Vec::with_capacity(species_list.len());
         for (si, &sp) in species_list.iter().enumerate() {
             let f0 = make_animal_sprite(sp, 0, creature_outline)
@@ -1476,16 +1472,9 @@ impl SpriteAtlas {
     }
 
     pub fn wildlife_tex(&self, sp: Species, frame: usize) -> &TextureHandle {
-        let idx = match sp {
-            Species::Deer => 0,
-            Species::Bison => 1,
-            Species::Boar => 2,
-            Species::Wolf => 3,
-            Species::Bear => 4,
-            Species::Eagle => 5,
-            Species::Fish => 6,
-        };
-        &self.wildlife[idx][frame % 2]
+        let idx = sp.index();
+        debug_assert!(idx < self.wildlife.len(), "wildlife atlas cell out of range");
+        &self.wildlife[idx.min(self.wildlife.len() - 1)][frame % 2]
     }
 
     pub fn humanoid_tex(&self, era: TechEra, cult: CultureStyle, frame: usize) -> &TextureHandle {
@@ -2175,6 +2164,284 @@ fn make_animal_sprite(sp: Species, frame: usize, outline: [u8; 4]) -> PixelCanva
             }
             c.set(8, 9, fin);
             c.set(9, 9, fin);
+        }
+        Species::Hare => {
+            let fur = rgba(186, 166, 132);
+            let hi = rgba(228, 210, 174);
+            let rim = rgba(248, 236, 202);
+            let dk = rgba(122, 100, 74);
+            let belly = rgba(252, 246, 228);
+            let eye = rgba(38, 30, 24);
+            let nose = rgba(214, 144, 132);
+            // Powerful hind legs and small front paws.
+            c.fill_rect(3 + step, 10, 2, 3, dk);
+            c.set(3 + step, 13, shade(dk, 0.72));
+            c.fill_rect(9 - step, 10, 1, 3, shade(dk, 0.9));
+            c.set(9 - step, 13, shade(dk, 0.72));
+            // Low crouched body with a sunlit back and pale flank.
+            c.hline(3, 9, 8, fur);
+            c.hline(2, 10, 9, fur);
+            c.hline(3, 9, 10, belly);
+            c.hline(3, 8, 7, rim);
+            c.set(2, 8, hi);
+            // Rounded head and muzzle.
+            c.fill_rect(10, 5, 3, 4, fur);
+            c.hline(10, 12, 5, hi);
+            c.set(13, 7, nose);
+            c.set(12, 6, eye);
+            // Two tall ears with dark outer edges.
+            c.fill_rect(9, 2, 1, 4, dk);
+            c.fill_rect(9, 2, 1, 3, rim);
+            c.fill_rect(11, 2, 1, 4, dk);
+            c.fill_rect(11, 2, 1, 3, rim);
+            c.set(12, 3, hi);
+            // Cotton tail.
+            c.set(2, 7, belly);
+            c.set(2, 8, belly);
+            c.set(3, 7, belly);
+            c.set(2, 9, shade(belly, 0.9));
+        }
+        Species::Elk => {
+            let fur = rgba(150, 104, 62);
+            let hi = rgba(200, 152, 98);
+            let rim = rgba(236, 192, 138);
+            let dk = rgba(96, 60, 36);
+            let belly = rgba(184, 138, 92);
+            let horn = rgba(240, 228, 194);
+            let eye = rgba(34, 26, 20);
+            // Heavy legs.
+            c.fill_rect(3, 10, 2, 3, dk);
+            c.fill_rect(9 - step, 10, 2, 3, dk);
+            c.hline(3, 4, 13, shade(dk, 0.68));
+            c.hline(9 - step, 10 - step, 13, shade(dk, 0.68));
+            // Tall barrel body and shoulder hump.
+            c.hline(2, 11, 7, fur);
+            c.hline(2, 12, 8, fur);
+            c.hline(2, 12, 9, fur);
+            c.hline(3, 11, 10, belly);
+            c.hline(4, 9, 6, fur);
+            c.hline(4, 9, 5, dk);
+            c.hline(5, 9, 5, rim);
+            // Long neck and lowered head.
+            c.fill_rect(11, 5, 2, 4, fur);
+            c.hline(12, 14, 5, hi);
+            c.fill_rect(13, 5, 2, 3, fur);
+            c.hline(14, 15, 7, hi);
+            c.set(15, 7, eye);
+            c.set(12, 6, eye);
+            // Sweeping multi-tine antlers.
+            c.hline(8, 12, 3, horn);
+            c.set(8, 2, horn);
+            c.set(10, 2, horn);
+            c.set(12, 2, horn);
+            c.set(13, 2, horn);
+            c.set(7, 4, horn);
+            c.set(15, 3, horn);
+            c.set(14, 4, horn);
+            c.set(9, 4, shade(horn, 0.9));
+            // Pale rump and short tail.
+            c.set(2, 8, rim);
+            c.set(2, 7, rim);
+            c.set(2, 9, shade(rim, 0.9));
+        }
+        Species::Fox => {
+            let fur = rgba(226, 130, 62);
+            let hi = rgba(250, 178, 98);
+            let rim = rgba(255, 218, 156);
+            let dk = rgba(148, 70, 34);
+            let belly = rgba(252, 246, 234);
+            let paw = rgba(48, 38, 34);
+            let eye = rgba(36, 28, 22);
+            let nose = rgba(30, 26, 24);
+            // Slim black-stockinged legs.
+            c.fill_rect(3 + step, 10, 1, 3, paw);
+            c.fill_rect(9 - step, 10, 1, 3, paw);
+            c.set(4 + step, 12, dk);
+            // Lean body with white chest.
+            c.hline(3, 9, 8, fur);
+            c.hline(2, 10, 9, fur);
+            c.hline(3, 8, 7, rim);
+            c.hline(3, 8, 10, belly);
+            c.set(9, 7, belly);
+            // Pointed head, black nose and tall triangular ears.
+            c.fill_rect(10, 5, 3, 3, fur);
+            c.hline(10, 12, 5, hi);
+            c.set(13, 6, nose);
+            c.set(12, 6, eye);
+            c.set(10, 3, dk);
+            c.set(10, 4, hi);
+            c.set(12, 3, dk);
+            c.set(12, 4, hi);
+            c.hline(13, 15, 7, hi);
+            // Huge brush tail with a white tip.
+            c.fill_rect(2, 5, 2, 4, fur);
+            c.set(3, 5, hi);
+            c.set(2, 4, rim);
+            c.set(3, 4, rim);
+            c.set(2, 9, belly);
+            c.set(3, 9, belly);
+            c.set(3, 8, belly);
+        }
+        Species::Cougar => {
+            let fur = rgba(198, 158, 104);
+            let hi = rgba(234, 198, 142);
+            let rim = rgba(252, 228, 184);
+            let dk = rgba(132, 96, 58);
+            let belly = rgba(238, 214, 174);
+            let eye = rgba(72, 150, 96);
+            let nose = rgba(72, 48, 40);
+            // Muscular legs.
+            c.fill_rect(4 + step, 10, 2, 3, dk);
+            c.fill_rect(9 - step, 10, 2, 3, dk);
+            c.hline(4 + step, 5 + step, 13, shade(dk, 0.7));
+            // Long low body.
+            c.hline(3, 10, 8, fur);
+            c.hline(2, 11, 9, fur);
+            c.hline(3, 10, 7, rim);
+            c.hline(3, 10, 10, belly);
+            // Broad head with small round ears.
+            c.fill_rect(11, 5, 3, 4, fur);
+            c.hline(11, 13, 5, hi);
+            c.set(11, 4, dk);
+            c.set(13, 4, dk);
+            c.hline(14, 15, 7, hi);
+            c.set(15, 7, nose);
+            c.set(12, 6, eye);
+            // Long curving tail.
+            c.set(3, 7, fur);
+            c.set(2, 6, fur);
+            c.set(2, 5, hi);
+            c.set(3, 4, rim);
+            c.set(4, 4, rim);
+            c.set(2, 8, dk);
+        }
+        Species::Vulture => {
+            let body = rgba(104, 78, 58);
+            let wing = rgba(134, 104, 76);
+            let dk = rgba(62, 46, 36);
+            let hi = rgba(176, 142, 106);
+            let skin = rgba(220, 148, 126);
+            let ruff = rgba(246, 234, 212);
+            let beak = rgba(238, 214, 168);
+            let eye = rgba(32, 26, 22);
+            // Pale ruff behind the bare head.
+            c.hline(10, 12, 6, ruff);
+            c.hline(10, 12, 7, ruff);
+            c.set(9, 7, shade(ruff, 0.85));
+            // Heavy body.
+            c.hline(7, 11, 8, body);
+            c.hline(7, 11, 9, body);
+            c.hline(8, 10, 10, body);
+            c.hline(7, 11, 8, hi);
+            // Bald pink head with a hooked beak.
+            c.fill_rect(12, 6, 3, 3, skin);
+            c.set(12, 6, [250, 200, 182, 255]);
+            c.set(13, 7, eye);
+            c.set(15, 7, beak);
+            c.set(15, 8, shade(beak, 0.8));
+            // Broad two-frame wing beat.
+            if frame == 0 {
+                c.hline(3, 6, 2, wing);
+                c.hline(2, 7, 3, wing);
+                c.hline(2, 8, 4, wing);
+                c.hline(3, 9, 5, wing);
+                c.hline(4, 9, 6, wing);
+                c.hline(3, 6, 2, hi);
+                c.hline(3, 8, 3, hi);
+                c.set(2, 2, dk);
+                c.set(5, 3, dk);
+                c.set(8, 5, dk);
+            } else {
+                c.hline(3, 8, 9, wing);
+                c.hline(2, 7, 10, wing);
+                c.hline(3, 6, 11, wing);
+                c.hline(4, 5, 12, wing);
+                c.hline(3, 8, 9, hi);
+                c.hline(4, 7, 10, hi);
+                c.set(3, 12, dk);
+                c.set(6, 11, dk);
+                c.set(8, 9, dk);
+            }
+            // Pale talons.
+            c.set(9, 10, beak);
+            c.set(10, 11, beak);
+        }
+        Species::Seal => {
+            let body = rgba(138, 156, 172);
+            let hi = rgba(186, 204, 216);
+            let rim = rgba(228, 240, 248);
+            let dk = rgba(84, 100, 118);
+            let belly = rgba(216, 230, 238);
+            let eye = rgba(22, 28, 38);
+            let whisker = rgba(250, 250, 250);
+            // Rear flippers shift with the stroke.
+            c.set(4, 5 + step, dk);
+            c.set(3, 4 + step, dk);
+            c.set(3, 7 + step, dk);
+            c.set(2, 8 + step, dk);
+            c.set(4, 9, body);
+            // Sleek torpedo body with a bright dorsal line.
+            c.hline(4, 11, 6, body);
+            c.hline(3, 12, 7, body);
+            c.hline(3, 12, 8, body);
+            c.hline(4, 11, 9, body);
+            c.hline(5, 11, 6, rim);
+            c.hline(4, 11, 9, belly);
+            // Round whiskered head.
+            c.fill_rect(12, 5, 3, 4, body);
+            c.hline(12, 14, 5, hi);
+            c.set(13, 6, eye);
+            c.set(15, 8, dk);
+            c.set(14, 9, whisker);
+            c.set(15, 9, whisker);
+            // Front flipper.
+            c.set(9, 10, dk);
+            c.set(10, 10, dk);
+            c.set(9, 11, hi);
+            // Wet highlight.
+            c.set(6, 7, rim);
+            c.set(8, 7, hi);
+        }
+        Species::Crab => {
+            let shell = rgba(226, 96, 52);
+            let hi = rgba(250, 152, 92);
+            let rim = rgba(255, 198, 142);
+            let dk = rgba(150, 52, 30);
+            let belly = rgba(248, 194, 136);
+            let eye = rgba(30, 24, 20);
+            let claw = rgba(242, 124, 72);
+            // Eight jointed legs.
+            for x in [4, 6, 9, 11] {
+                c.set(x, 10, dk);
+                c.set(x, 11, shade(dk, 0.85));
+            }
+            // Wide domed shell.
+            c.hline(4, 11, 6, shell);
+            c.hline(3, 12, 7, shell);
+            c.hline(3, 12, 8, shade(shell, 0.92));
+            c.hline(4, 11, 9, belly);
+            c.hline(4, 10, 6, rim);
+            c.set(5, 5, hi);
+            c.set(6, 5, hi);
+            c.set(8, 5, hi);
+            c.set(9, 5, hi);
+            // Eye stalks.
+            c.set(5, 4, dk);
+            c.set(5, 3, eye);
+            c.set(10, 4, dk);
+            c.set(10, 3, eye);
+            // Big claws, one raised on the second frame.
+            c.set(3, 6, claw);
+            c.set(2, 6, claw);
+            c.set(2, 5 - step, claw);
+            c.set(13, 6, claw);
+            c.set(14, 6, claw);
+            c.set(15, 6 - step, claw);
+            c.set(3, 7, dk);
+            c.set(14, 7, dk);
+            // Mouth parts.
+            c.set(7, 10, dk);
+            c.set(8, 10, dk);
         }
     }
     c.apply_outline(outline);
@@ -7495,15 +7762,7 @@ mod tests {
 
     #[test]
     fn every_fauna_kind_is_readable_padded_and_not_a_dark_box() {
-        let kinds = [
-            Species::Deer,
-            Species::Bison,
-            Species::Boar,
-            Species::Wolf,
-            Species::Bear,
-            Species::Eagle,
-            Species::Fish,
-        ];
+        let kinds = Species::ALL;
         let outline = [54, 42, 42, 255];
         for &sp in &kinds {
             let f0 = make_animal_sprite(sp, 0, outline);
@@ -7635,15 +7894,7 @@ mod tests {
     #[test]
     fn portrait_sprites_are_centred_padded_and_fill_their_cells() {
         let outline = [54, 42, 42, 255];
-        let species_list = [
-            Species::Deer,
-            Species::Bison,
-            Species::Boar,
-            Species::Wolf,
-            Species::Bear,
-            Species::Eagle,
-            Species::Fish,
-        ];
+        let species_list = Species::ALL;
         for &sp in &species_list {
             let f0 = make_animal_sprite(sp, 0, outline);
             let f1 = make_animal_sprite(sp, 1, outline);

@@ -93,11 +93,16 @@ pub const WORLD_MAGIC: &[u8; 8] = b"GENWRLD1";
 /// and colony equipment/knowledge. v7 adds full climate episodes and the
 /// physical library/book knowledge layer. v8 adds the per-tile road surface
 /// class plus autonomy minds, the infrastructure graph, agriculture and
-/// underground mining state. v1-v7 files remain readable; old roads are
+/// underground mining state. v9 adds deeper wildlife ecology: separate
+/// health/injury, hunger, sex, stored herd ids, disease burden, carrion and
+/// predation/scavenging statistics. v1-v7 files remain readable; old roads are
 /// re-derivable from their wear strength, missing extensions start empty and
 /// old saves re-derive technology conservatively from real institutions.
-pub const WORLD_VERSION: u16 = 8;
+pub const WORLD_VERSION: u16 = 9;
 const MIN_WORLD_VERSION: u16 = 1;
+/// First version whose fauna rows carry separate health, hunger, sex, herd,
+/// disease and the carrion tail.
+const FAUNA_ECOLOGY_VERSION: u16 = 9;
 /// First version whose buildings carry the extended multi-tile block.
 const BUILDING_STATE_VERSION: u16 = 3;
 /// First version with economy, institutions and conflict state.
@@ -411,7 +416,7 @@ fn write_world(path: impl AsRef<Path>, sim: &Simulation, version: u16) -> std::i
     write_history(&mut e, sim)?;
     write_solar(&mut e, sim)?;
     write_planet(&mut e, sim, version)?;
-    write_fauna(&mut e, &sim.fauna)?;
+    write_fauna(&mut e, &sim.fauna, version)?;
     write_beings(&mut e, &sim.beings)?;
     write_civ(&mut e, sim, version)?;
     if version >= WORLD_EXTENSION_VERSION {
@@ -469,7 +474,7 @@ pub fn load_world(path: impl AsRef<Path>, sim: &mut Simulation) -> std::io::Resu
     read_history(&mut d, sim)?;
     read_solar(&mut d, sim)?;
     read_planet(&mut d, sim, version)?;
-    read_fauna(&mut d, sim)?;
+    read_fauna(&mut d, sim, version)?;
     let beings = read_beings(&mut d, sim, version)?;
     read_civ(&mut d, sim, version)?;
     if version >= WORLD_EXTENSION_VERSION {
@@ -751,7 +756,11 @@ fn read_planet<R: Read>(d: &mut Dec<R>, sim: &mut Simulation, version: u16) -> s
 // Fauna
 // ---------------------------------------------------------------------------
 
-fn write_fauna<W: Write>(e: &mut Enc<W>, f: &crate::sim::fauna::FaunaWorld) -> std::io::Result<()> {
+fn write_fauna<W: Write>(
+    e: &mut Enc<W>,
+    f: &crate::sim::fauna::FaunaWorld,
+    version: u16,
+) -> std::io::Result<()> {
     let n = f.ids.len();
     e.u32(n as u32)?;
     for i in 0..n {
@@ -766,6 +775,14 @@ fn write_fauna<W: Write>(e: &mut Enc<W>, f: &crate::sim::fauna::FaunaWorld) -> s
         e.f32(f.age_days[i])?;
         e.u32(f.generation[i])?;
         e.u8(fauna_state_to_u8(f.state[i]))?;
+        if version >= FAUNA_ECOLOGY_VERSION {
+            e.f32(f.health[i])?;
+            e.f32(f.max_health[i])?;
+            e.f32(f.hunger[i])?;
+            e.u8(f.sex[i])?;
+            e.u32(f.herd_id[i])?;
+            e.f32(f.disease[i])?;
+        }
     }
     e.usize64(f.herbivore_count)?;
     e.usize64(f.predator_count)?;
@@ -773,10 +790,29 @@ fn write_fauna<W: Write>(e: &mut Enc<W>, f: &crate::sim::fauna::FaunaWorld) -> s
     e.u64(f.total_births)?;
     e.u64(f.total_deaths)?;
     e.f32(f.last_step_ms)?;
+    if version >= FAUNA_ECOLOGY_VERSION {
+        e.usize64(f.scavenger_count)?;
+        e.u64(f.total_predation_kills)?;
+        e.u64(f.total_scavenge_events)?;
+        e.u64(f.total_disease_deaths)?;
+        e.u32(f.carcasses.len() as u32)?;
+        for c in &f.carcasses {
+            e.f32(c.x)?;
+            e.f32(c.y)?;
+            e.f32(c.biomass)?;
+            e.f32(c.decay_days)?;
+        }
+        e.u32(f.next_herd_id)?;
+        e.u64(f.next_id)?;
+    }
     Ok(())
 }
 
-fn read_fauna<R: Read>(d: &mut Dec<R>, sim: &mut Simulation) -> std::io::Result<()> {
+fn read_fauna<R: Read>(
+    d: &mut Dec<R>,
+    sim: &mut Simulation,
+    version: u16,
+) -> std::io::Result<()> {
     let n = d.count(MAX_FAUNA)?;
     let f = &mut sim.fauna;
     f.ids.clear();
@@ -787,21 +823,58 @@ fn read_fauna<R: Read>(d: &mut Dec<R>, sim: &mut Simulation) -> std::io::Result<
     f.vy.clear();
     f.energy.clear();
     f.max_energy.clear();
+    f.health.clear();
+    f.max_health.clear();
+    f.hunger.clear();
+    f.sex.clear();
+    f.herd_id.clear();
+    f.disease.clear();
     f.age_days.clear();
     f.generation.clear();
     f.state.clear();
+    f.carcasses.clear();
+    let mut max_id = 0u64;
+    let ecology = version >= FAUNA_ECOLOGY_VERSION;
     for _ in 0..n {
-        f.ids.push(d.u64()?);
-        f.species.push(species_from_u8(d.u8()?)?);
-        f.x.push(d.f32()?);
-        f.y.push(d.f32()?);
-        f.vx.push(d.f32()?);
-        f.vy.push(d.f32()?);
-        f.energy.push(d.f32()?);
-        f.max_energy.push(d.f32()?);
-        f.age_days.push(d.f32()?);
+        let id = d.u64()?;
+        max_id = max_id.max(id);
+        f.ids.push(id);
+        let sp = species_from_u8(d.u8()?)?;
+        f.species.push(sp);
+        f.x.push(sanitize(d.f32()?, 0.0, MAX_COORD));
+        f.y.push(sanitize(d.f32()?, 0.0, MAX_COORD));
+        f.vx.push(sanitize(d.f32()?, -MAX_COORD, MAX_COORD));
+        f.vy.push(sanitize(d.f32()?, -MAX_COORD, MAX_COORD));
+        // Stream order matches write_fauna: energy, then max_energy.
+        let energy = sanitize(d.f32()?, 0.0, MAX_COORD);
+        let max_e = sanitize(d.f32()?, 0.001, MAX_COORD);
+        f.energy.push(energy.min(max_e));
+        f.max_energy.push(max_e);
+        f.age_days.push(sanitize(d.f32()?, 0.0, MAX_DAYS));
         f.generation.push(d.u32()?);
         f.state.push(fauna_state_from_u8(d.u8()?)?);
+        if ecology {
+            let health = sanitize(d.f32()?, 0.0, MAX_COORD);
+            let max_h = sanitize(d.f32()?, 0.001, MAX_COORD);
+            f.health.push(health.min(max_h));
+            f.max_health.push(max_h);
+            f.hunger.push(sanitize(d.f32()?, 0.0, 1.0));
+            f.sex.push(d.u8()? & 1);
+            f.herd_id.push(d.u32()?);
+            f.disease.push(sanitize(d.f32()?, 0.0, 1.0));
+        } else {
+            // Legacy v1-v8 animals have no health pool: derive a sensible
+            // starting condition from their energy so loaded worlds feel
+            // continuous.
+            let hp = sp.max_health();
+            let frac = (f.energy[f.energy.len() - 1] / max_e).clamp(0.0, 1.0);
+            f.max_health.push(hp);
+            f.health.push(hp * (0.55 + 0.45 * frac));
+            f.hunger.push((1.0 - frac).clamp(0.0, 1.0));
+            f.sex.push((f.ids.len() as u8) & 1);
+            f.herd_id.push(0);
+            f.disease.push(0.0);
+        }
     }
     f.herbivore_count = d.u64()? as usize;
     f.predator_count = d.u64()? as usize;
@@ -809,6 +882,35 @@ fn read_fauna<R: Read>(d: &mut Dec<R>, sim: &mut Simulation) -> std::io::Result<
     f.total_births = d.u64()?;
     f.total_deaths = d.u64()?;
     f.last_step_ms = d.f32()?;
+    if ecology {
+        f.scavenger_count = d.u64()? as usize;
+        f.total_predation_kills = d.u64()?;
+        f.total_scavenge_events = d.u64()?;
+        f.total_disease_deaths = d.u64()?;
+        let carcasses = d.count(crate::sim::fauna::MAX_CARCASSES)?;
+        for _ in 0..carcasses {
+            let x = sanitize(d.f32()?, 0.0, MAX_COORD);
+            let y = sanitize(d.f32()?, 0.0, MAX_COORD);
+            let biomass = sanitize(d.f32()?, 0.0, MAX_COORD);
+            let decay_days = sanitize(d.f32()?, 0.0, MAX_DAYS);
+            f.carcasses.push(crate::sim::fauna::Carcass {
+                x,
+                y,
+                biomass,
+                decay_days,
+            });
+        }
+        f.next_herd_id = d.u32()?.max(1);
+        f.next_id = d.u64()?;
+    } else {
+        f.scavenger_count = 0;
+        f.total_predation_kills = 0;
+        f.total_scavenge_events = 0;
+        f.total_disease_deaths = 0;
+    }
+    // Never reuse a live id after a load, even if an older file omitted the
+    // counter or a future file contains sparse ids.
+    f.next_id = f.next_id.max(max_id.saturating_add(1));
     Ok(())
 }
 
@@ -4223,6 +4325,13 @@ fn species_to_u8(v: Species) -> u8 {
         Species::Bear => 4,
         Species::Eagle => 5,
         Species::Fish => 6,
+        Species::Hare => 7,
+        Species::Elk => 8,
+        Species::Fox => 9,
+        Species::Cougar => 10,
+        Species::Vulture => 11,
+        Species::Seal => 12,
+        Species::Crab => 13,
     }
 }
 fn species_from_u8(v: u8) -> std::io::Result<Species> {
@@ -4234,6 +4343,13 @@ fn species_from_u8(v: u8) -> std::io::Result<Species> {
         4 => Species::Bear,
         5 => Species::Eagle,
         6 => Species::Fish,
+        7 => Species::Hare,
+        8 => Species::Elk,
+        9 => Species::Fox,
+        10 => Species::Cougar,
+        11 => Species::Vulture,
+        12 => Species::Seal,
+        13 => Species::Crab,
         _ => return Err(invalid("invalid fauna species")),
     })
 }
@@ -4245,6 +4361,7 @@ fn fauna_state_to_u8(v: FaunaState) -> u8 {
         FaunaState::Fleeing => 3,
         FaunaState::Soaring => 4,
         FaunaState::Swimming => 5,
+        FaunaState::Herding => 6,
     }
 }
 fn fauna_state_from_u8(v: u8) -> std::io::Result<FaunaState> {
@@ -4255,6 +4372,7 @@ fn fauna_state_from_u8(v: u8) -> std::io::Result<FaunaState> {
         3 => FaunaState::Fleeing,
         4 => FaunaState::Soaring,
         5 => FaunaState::Swimming,
+        6 => FaunaState::Herding,
         _ => return Err(invalid("invalid fauna state")),
     })
 }
@@ -5786,6 +5904,56 @@ mod tests {
             3
         );
         assert_eq!(loaded.conflict.event_log.back().unwrap(), "test war");
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn fauna_ecology_round_trip_keeps_health_herds_and_carrion() {
+        let path = temp_path("fauna_ecology");
+        let mut sim = sample_sim();
+        assert!(!sim.fauna.ids.is_empty(), "fixture needs fauna");
+        let i = 0;
+        sim.fauna.health[i] = 12.5;
+        sim.fauna.max_health[i] = 77.0;
+        sim.fauna.hunger[i] = 0.77;
+        sim.fauna.sex[i] = 1;
+        sim.fauna.herd_id[i] = 4242;
+        sim.fauna.disease[i] = 0.33;
+        sim.fauna.state[i] = FaunaState::Herding;
+        sim.fauna.carcasses.push(crate::sim::fauna::Carcass {
+            x: 11.5,
+            y: 22.5,
+            biomass: 9.5,
+            decay_days: 44.0,
+        });
+        sim.fauna.total_predation_kills = 7;
+        sim.fauna.total_scavenge_events = 3;
+        sim.fauna.total_disease_deaths = 1;
+        sim.fauna.scavenger_count = 5;
+        sim.fauna.next_herd_id = 999;
+        sim.fauna.next_id = 123_456;
+
+        save_world(&path, &sim).expect("save world");
+        let mut loaded = Simulation::new_fresh(sim.seed);
+        load_world(&path, &mut loaded).expect("load world");
+
+        assert_eq!(loaded.fauna.health[i], 12.5);
+        assert_eq!(loaded.fauna.max_health[i], 77.0);
+        assert_eq!(loaded.fauna.hunger[i], 0.77);
+        assert_eq!(loaded.fauna.sex[i], 1);
+        assert_eq!(loaded.fauna.herd_id[i], 4242);
+        assert!((loaded.fauna.disease[i] - 0.33).abs() < 1e-6);
+        assert_eq!(loaded.fauna.state[i], FaunaState::Herding);
+        assert_eq!(loaded.fauna.carcasses.len(), 1);
+        let c = &loaded.fauna.carcasses[0];
+        assert_eq!((c.x, c.y, c.biomass, c.decay_days), (11.5, 22.5, 9.5, 44.0));
+        assert_eq!(loaded.fauna.total_predation_kills, 7);
+        assert_eq!(loaded.fauna.total_scavenge_events, 3);
+        assert_eq!(loaded.fauna.total_disease_deaths, 1);
+        assert_eq!(loaded.fauna.scavenger_count, 5);
+        assert_eq!(loaded.fauna.next_herd_id, 999);
+        assert_eq!(loaded.fauna.next_id, 123_456);
 
         let _ = std::fs::remove_file(&path);
     }
