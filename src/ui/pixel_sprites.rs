@@ -287,18 +287,16 @@ impl BuildingMaterial {
             // A hearth is always a stone ring; huts stay low-tech longer.
             BuildingKind::Hearth => 3,
             BuildingKind::Hut => base.min(1),
-            // Fields are fenced in timber; late wealthy farms become greenhouses.
-            BuildingKind::FarmPlot => {
-                if base >= 5 {
-                    5
-                } else {
-                    1
-                }
-            }
+            // Fields evolve with the era: open plots and barns give way to
+            // silos, irrigation works and greenhouses. The art reads the same
+            // material progression as the rest of the settlement.
+            BuildingKind::FarmPlot => base,
             BuildingKind::Market => base.min(3),
             BuildingKind::Clinic => base.clamp(2, 4),
             BuildingKind::Academy => base.clamp(2, 4),
-            BuildingKind::Workshop => base.max(2),
+            // Workshops start as timber forges and grow into masonry factories,
+            // mine works, warehouses and power stations.
+            BuildingKind::Workshop => base,
             BuildingKind::Lab => base.max(4),
             BuildingKind::Launchpad => {
                 if base >= 5 {
@@ -311,6 +309,117 @@ impl BuildingMaterial {
             BuildingKind::House => base,
         };
         Self::from_index(idx)
+    }
+}
+
+/// Industrial silhouettes used by workshops as materials and wealth improve.
+/// The simulation still has one `Workshop` kind; the art reads as a forge, a
+/// factory, a quarry/mine works, a warehouse or a power station without adding
+/// simulation variants or atlas memory.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum IndustrialArchetype {
+    Workshop,
+    Factory,
+    Mine,
+    Warehouse,
+    PowerPlant,
+}
+
+#[allow(dead_code)]
+impl IndustrialArchetype {
+    const ALL: [IndustrialArchetype; 5] = [
+        IndustrialArchetype::Workshop,
+        IndustrialArchetype::Factory,
+        IndustrialArchetype::Mine,
+        IndustrialArchetype::Warehouse,
+        IndustrialArchetype::PowerPlant,
+    ];
+
+    fn index(self) -> usize {
+        self as usize
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            IndustrialArchetype::Workshop => "workshop",
+            IndustrialArchetype::Factory => "factory",
+            IndustrialArchetype::Mine => "mine works",
+            IndustrialArchetype::Warehouse => "warehouse",
+            IndustrialArchetype::PowerPlant => "power station",
+        }
+    }
+
+    /// Deterministic visual evolution. Every archetype is reachable in the
+    /// material × wealth matrix so the gallery and tests cover all of them.
+    fn for_variant(material: BuildingMaterial, wealth: WealthTier) -> Self {
+        use BuildingMaterial::*;
+        match material {
+            Thatch | Timber => IndustrialArchetype::Workshop,
+            Brick => IndustrialArchetype::Factory,
+            Stone => {
+                if wealth == WealthTier::Wealthy {
+                    IndustrialArchetype::Factory
+                } else {
+                    IndustrialArchetype::Mine
+                }
+            }
+            Concrete => IndustrialArchetype::Warehouse,
+            SteelGlass => IndustrialArchetype::PowerPlant,
+        }
+    }
+}
+
+/// Agricultural silhouettes layered over the same crop plot: open fields,
+/// barns, silos, irrigation works and greenhouses. Crop rows stay visible in
+/// every variant so the plot still reads as farmland at map zoom.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FarmArchetype {
+    OpenField,
+    Barn,
+    Silo,
+    Irrigation,
+    Greenhouse,
+}
+
+#[allow(dead_code)]
+impl FarmArchetype {
+    const ALL: [FarmArchetype; 5] = [
+        FarmArchetype::OpenField,
+        FarmArchetype::Barn,
+        FarmArchetype::Silo,
+        FarmArchetype::Irrigation,
+        FarmArchetype::Greenhouse,
+    ];
+
+    fn index(self) -> usize {
+        self as usize
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            FarmArchetype::OpenField => "open field",
+            FarmArchetype::Barn => "barn",
+            FarmArchetype::Silo => "silo",
+            FarmArchetype::Irrigation => "irrigation",
+            FarmArchetype::Greenhouse => "greenhouse",
+        }
+    }
+
+    fn for_variant(material: BuildingMaterial, wealth: WealthTier) -> Self {
+        use BuildingMaterial::*;
+        match material {
+            Thatch => {
+                if wealth == WealthTier::Humble {
+                    FarmArchetype::OpenField
+                } else {
+                    FarmArchetype::Barn
+                }
+            }
+            Timber => FarmArchetype::Barn,
+            Brick => FarmArchetype::Silo,
+            Stone => FarmArchetype::Irrigation,
+            Concrete | SteelGlass => FarmArchetype::Greenhouse,
+        }
     }
 }
 
@@ -2770,6 +2879,181 @@ fn draw_banner(c: &mut PixelCanvas, x: i32, y: i32, pal: &BuildingPalette) {
     c.set(x + 2, y + 1, pal.trim);
 }
 
+// --- Industrial / agricultural silhouettes ----------------------------------
+
+fn draw_chimney(c: &mut PixelCanvas, x: i32, y: i32, w: i32, h: i32, pal: &BuildingPalette) {
+    c.fill_rect(x, y, w, h, pal.wall_dark);
+    c.fill_rect(x + 1, y, (w - 2).max(1), h, shade(pal.wall_dark, 1.14));
+    c.fill_rect(x - 1, y, w + 2, 1, shade(pal.stone, 0.74));
+    c.fill_rect(x - 1, y + 1, 1, 2, shade(pal.stone, 0.66));
+    c.fill_rect(x + w, y + 1, 1, 2, shade(pal.stone, 0.66));
+    c.fill_rect(x, y + h / 2, w, 1, pal.trim);
+    c.set(x + w / 2, y - 1, rgba(214, 112, 60));
+}
+
+fn draw_sawtooth_roof(c: &mut PixelCanvas, x: i32, y: i32, w: i32, h: i32, pal: &BuildingPalette) {
+    let tooth_w = 6;
+    let teeth = (w / tooth_w).max(1);
+    for t in 0..teeth {
+        let tx = x + t * tooth_w;
+        c.fill_rect(tx, y + 3, tooth_w, h - 3, pal.roof);
+        c.fill_rect(tx, y + 3, tooth_w, 1, pal.roof_dark);
+        // North-light glazing catches the sky on each tooth.
+        c.fill_rect(tx + 4, y + 1, 2, h - 1, pal.roof_hi);
+        c.fill_rect(tx + 4, y + 1, 1, h - 1, pal.glass_hi);
+        c.set(tx + 5, y + h - 1, pal.metal);
+    }
+}
+
+fn draw_pipe_run(c: &mut PixelCanvas, x: i32, y: i32, len: i32, pal: &BuildingPalette) {
+    c.fill_rect(x, y, len, 2, pal.metal);
+    c.fill_rect(x, y, len, 1, shade(pal.metal, 1.24));
+    c.fill_rect(x, y + 2, len, 1, shade(pal.metal, 0.66));
+    for bx in (x + 2..x + len).step_by(5) {
+        c.fill_rect(bx, y - 1, 1, 3, shade(pal.metal, 0.72));
+    }
+    c.fill_rect(x + len / 2 - 1, y - 1, 2, 2, pal.trim);
+}
+
+fn draw_silo(c: &mut PixelCanvas, x: i32, y: i32, w: i32, h: i32, pal: &BuildingPalette) {
+    let body = mix(pal.wall_light, pal.metal, 0.35);
+    c.fill_rect(x + 1, y + 2, w - 2, h - 2, body);
+    c.fill_rect(x, y + 2, 1, h - 2, shade(body, 0.78));
+    c.fill_rect(x + w - 1, y + 2, 1, h - 2, shade(body, 0.64));
+    c.fill_rect(x + 2, y + 2, 1, h - 2, shade(body, 1.16));
+    c.fill_rect(x + 1, y + 1, w - 2, 2, pal.roof_dark);
+    c.fill_rect(x + 2, y, w - 4, 1, pal.roof);
+    c.set(x + w / 2, y - 1, pal.roof_hi);
+    for band in [y + h / 3, y + (h * 2) / 3] {
+        c.fill_rect(x + 1, band, w - 2, 1, shade(pal.metal, 0.82));
+    }
+    // Ladder and grain auger make the cylinder read as a silo, not a tank.
+    c.fill_rect(x + w - 2, y + 3, 1, h - 5, pal.wood_dark);
+    for ry in (y + 4..y + h - 2).step_by(2) {
+        c.set(x + w - 3, ry, pal.wood);
+    }
+    c.fill_rect(x + w, y + h - 5, 3, 1, pal.metal);
+    c.set(x + w + 2, y + h - 4, pal.metal);
+}
+
+fn draw_barn(c: &mut PixelCanvas, x: i32, y: i32, w: i32, h: i32, pal: &BuildingPalette) {
+    let barn_roof = mix(pal.roof, pal.wood_dark, 0.52);
+    let barn_roof_hi = mix(barn_roof, rgba(246, 236, 210), 0.28);
+    c.fill_rect(x, y + 5, w, h - 5, pal.wall);
+    c.fill_rect(x - 1, y + 5, w + 2, 2, shade(barn_roof, 0.78));
+    // Gambrel profile: steep upper slope, flared lower eaves.
+    for i in 0..3 {
+        c.fill_rect(x + 2 + i, y + 2 + i, w - 4 - i * 2, 1, barn_roof);
+    }
+    c.fill_rect(x - 1, y + 6, w + 2, 1, barn_roof_hi);
+    // Hayloft cupola.
+    c.fill_rect(x + w / 2 - 2, y, 4, 3, pal.wall);
+    c.fill_rect(x + w / 2 - 3, y - 1, 6, 1, barn_roof);
+    c.set(x + w / 2, y + 1, pal.lit);
+    // Big braced doors with pale trim.
+    c.fill_rect(x + 2, y + 8, w - 4, h - 8, pal.wood_dark);
+    c.fill_rect(x + 3, y + 9, w - 6, h - 10, pal.wood);
+    let trim = mix(pal.wall_light, rgba(250, 246, 232), 0.45);
+    c.fill_rect(x + 3, y + 9, w - 6, 1, trim);
+    for k in 0..(w - 7).max(1) {
+        c.set(x + 3 + k, y + 9 + k.min(h - 11), trim);
+        c.set(x + w - 4 - k, y + 9 + k.min(h - 11), trim);
+    }
+    c.fill_rect(x + w / 2, y + 8, 1, h - 8, pal.wood_dark);
+    c.fill_rect(x + 2, y + 8, 1, h - 8, pal.wall_light);
+    c.fill_rect(x + w - 3, y + 8, 1, h - 8, shade(pal.wall, 0.72));
+}
+
+fn draw_cooling_tower(c: &mut PixelCanvas, x: i32, y: i32, w: i32, h: i32, pal: &BuildingPalette) {
+    // Hyperboloid waist: wide base, pinched middle, flared rim.
+    for i in 0..h {
+        let t = i as f32 / (h - 1).max(1) as f32;
+        let waist = (t * std::f32::consts::PI).sin() * 0.30;
+        let half = (w as f32 * 0.5 * (1.0 - waist)).round() as i32;
+        let cx = x + w / 2;
+        c.fill_rect(cx - half, y + i, half * 2, 1, mix(pal.wall_light, pal.metal, 0.22));
+    }
+    c.fill_rect(x + 1, y, w - 2, 1, shade(pal.wall_light, 1.10));
+    c.fill_rect(x + 2, y + h - 1, w - 4, 1, shade(pal.stone, 0.74));
+    c.fill_rect(x + w / 2 - 1, y + 2, 1, h - 4, shade(pal.wall, 0.84));
+    for (sx, sy) in [(2, 0), (-3, 2), (1, 4)] {
+        c.fill_circle(x + w / 2 + sx, y - 2 - sy, 2, rgba(216, 222, 232));
+        c.set(x + w / 2 + sx, y - 4 - sy, rgba(238, 242, 248));
+    }
+}
+
+fn draw_power_pylon(c: &mut PixelCanvas, x: i32, y: i32, pal: &BuildingPalette) {
+    let metal = shade(pal.metal, 0.86);
+    c.fill_rect(x, y + 3, 1, 12, metal);
+    c.fill_rect(x + 5, y + 3, 1, 12, metal);
+    for i in 0..4 {
+        c.set(x + 1 + i, y + 5 + i * 3, metal);
+        c.set(x + 4 - i, y + 5 + i * 3, metal);
+    }
+    c.fill_rect(x - 1, y + 3, 8, 1, metal);
+    c.fill_rect(x + 1, y + 1, 3, 2, metal);
+    c.set(x + 2, y, rgba(230, 92, 70));
+    c.fill_rect(x - 2, y + 4, 2, 1, metal);
+    c.fill_rect(x + 5, y + 4, 2, 1, metal);
+    c.set(x - 3, y + 5, rgba(240, 220, 120));
+    c.set(x + 7, y + 5, rgba(240, 220, 120));
+}
+
+fn draw_mine_headframe(c: &mut PixelCanvas, x: i32, y: i32, pal: &BuildingPalette) {
+    let beam = pal.wood_dark;
+    // Thick A-frame legs with pale cross-braces.
+    for i in 0..13 {
+        let yy = y + 13 - i;
+        c.fill_rect(x + i / 2, yy, 2, 1, beam);
+        c.fill_rect(x + 12 - i / 2, yy, 2, 1, beam);
+        if i % 4 == 0 {
+            c.fill_rect(x + 1 + i / 2, yy, 11 - i, 1, shade(beam, 1.24));
+        }
+    }
+    // Winding wheel, hub and cable dropping into the adit.
+    c.fill_circle(x + 6, y + 1, 2, shade(pal.metal, 0.8));
+    c.fill_circle(x + 6, y + 1, 1, pal.wood_dark);
+    c.set(x + 5, y - 1, shade(pal.metal, 1.3));
+    c.set(x + 7, y + 3, shade(pal.metal, 0.7));
+    c.fill_rect(x + 6, y + 4, 1, 9, shade(pal.metal, 0.9));
+    c.set(x + 6, y + 13, rgba(255, 196, 86));
+}
+
+fn draw_ore_cart(c: &mut PixelCanvas, x: i32, y: i32, pal: &BuildingPalette) {
+    c.fill_rect(x, y, 5, 3, pal.metal);
+    c.fill_rect(x + 1, y - 1, 3, 1, shade(pal.metal, 0.78));
+    c.set(x + 1, y - 2, rgba(188, 126, 74));
+    c.set(x + 3, y - 2, rgba(144, 154, 168));
+    c.set(x + 1, y + 3, pal.wood_dark);
+    c.set(x + 4, y + 3, pal.wood_dark);
+}
+
+fn draw_greenhouse_frame(c: &mut PixelCanvas, pal: &BuildingPalette) {
+    c.fill_rect(3, 4, 22, 1, pal.metal);
+    for bx in (4..25).step_by(5) {
+        c.fill_rect(bx, 4, 1, 19, pal.metal);
+        c.set(bx, 3, pal.metal);
+    }
+    for y in 5..23 {
+        for x in 4..24 {
+            if x % 5 == 0 {
+                continue;
+            }
+            if y % 6 == 0 {
+                c.blend(x, y, [86, 130, 148, 190]);
+            } else {
+                c.blend(x, y, [126, 216, 238, 62]);
+            }
+        }
+    }
+    c.fill_rect(4, 3, 20, 1, pal.glass_hi);
+    // Roof vents.
+    for vx in [7, 16] {
+        c.fill_rect(vx, 2, 3, 2, pal.glass_hi);
+        c.set(vx + 1, 1, pal.metal);
+    }
+}
+
 // --- Building composites ----------------------------------------------------
 
 fn make_building_variant(
@@ -3024,27 +3308,32 @@ fn draw_farm_building(
     wealth: WealthTier,
     seed: u32,
 ) {
+    let arch = FarmArchetype::for_variant(material, wealth);
+    draw_farm_archetype(c, arch, pal, material, wealth, seed);
+}
+
+fn draw_farm_archetype(
+    c: &mut PixelCanvas,
+    arch: FarmArchetype,
+    pal: &BuildingPalette,
+    material: BuildingMaterial,
+    wealth: WealthTier,
+    seed: u32,
+) {
+    // Shared crop bed. Architecture is layered on top, but a strip of rows
+    // always stays visible so every farm variant reads as worked land.
     c.fill_rect(3, 4, 22, 21, shade(pal.soil, 0.78));
     c.fill_rect(4, 5, 20, 19, pal.soil);
     for row in 0..6 {
         let y = 6 + row * 3;
         c.fill_rect(5, y + 1, 18, 1, shade(pal.soil, 0.62));
-        let crop = match wealth {
-            WealthTier::Humble => pal.crop_b,
-            WealthTier::Comfortable => {
-                if row % 2 == 0 {
-                    pal.crop_a
-                } else {
-                    pal.crop_b
-                }
-            }
-            WealthTier::Wealthy => {
-                if row % 2 == 0 {
-                    pal.leaf
-                } else {
-                    pal.crop_b
-                }
-            }
+        let crop = match (wealth, row % 3) {
+            (WealthTier::Humble, _) => pal.crop_b,
+            (WealthTier::Comfortable, 0) | (WealthTier::Comfortable, 2) => pal.crop_a,
+            (WealthTier::Comfortable, _) => pal.crop_b,
+            (WealthTier::Wealthy, 0) => pal.leaf,
+            (WealthTier::Wealthy, 1) => pal.crop_b,
+            (WealthTier::Wealthy, _) => pal.crop_a,
         };
         c.fill_rect(5, y, 18, 2, crop);
         for gx in (5..22).step_by(3) {
@@ -3054,75 +3343,106 @@ fn draw_farm_building(
             }
         }
     }
-    if wealth >= WealthTier::Comfortable {
-        c.fill_rect(3, 23, 22, 1, rgba(72, 144, 208));
-        c.set(4, 22, rgba(142, 206, 240));
-    }
 
-    match material {
-        BuildingMaterial::Thatch | BuildingMaterial::Timber => {
+    match arch {
+        FarmArchetype::OpenField => {
+            // Fence, scarecrow and a windpump.
             for x in (3..26).step_by(4) {
                 c.fill_rect(x, 3, 1, 4, pal.wood_dark);
                 c.fill_rect(x, 23, 1, 3, pal.wood_dark);
             }
             c.fill_rect(3, 4, 22, 1, pal.wood);
             c.fill_rect(3, 24, 22, 1, pal.wood);
+            c.fill_rect(8, 8, 1, 6, pal.wood_dark);
+            c.fill_rect(6, 9, 6, 1, pal.wood);
+            c.set(6, 8, pal.wood_dark);
+            c.set(11, 8, pal.wood_dark);
+            c.fill_rect(7, 5, 4, 1, pal.wood);
+            c.fill_rect(8, 4, 2, 1, pal.wood_dark);
+            c.fill_rect(7, 6, 3, 3, pal.wall_light);
+            c.set(7, 7, rgba(30, 26, 24));
+            c.set(9, 7, rgba(30, 26, 24));
+            c.fill_rect(7, 10, 3, 3, pal.accent);
+            c.set(8, 11, pal.trim);
+            c.fill_rect(8, 13, 1, 3, pal.wood_dark);
+            draw_small_tree(c, 21, 8, pal, seed);
+            c.fill_rect(20, 19, 1, 4, pal.wood_dark);
+            c.fill_rect(18, 18, 5, 1, pal.wood);
         }
-        BuildingMaterial::Brick | BuildingMaterial::Stone => {
-            c.fill_rect(2, 24, 24, 2, pal.stone);
-            c.fill_rect(2, 5, 1, 20, shade(pal.stone, 0.8));
-            c.fill_rect(25, 5, 1, 20, shade(pal.stone, 0.8));
-        }
-        BuildingMaterial::Concrete | BuildingMaterial::SteelGlass => {
-            for x in (3..26).step_by(5) {
-                c.fill_rect(x, 3, 1, 3, pal.metal);
-                c.fill_rect(x, 23, 1, 3, pal.metal);
+        FarmArchetype::Barn => {
+            draw_barn(c, 11, 7, 14, 16, pal);
+            c.fill_rect(4, 19, 6, 5, pal.crop_a);
+            c.fill_rect(4, 22, 6, 1, pal.crop_b);
+            for gx in (4..10).step_by(3) {
+                c.set(gx, 19, shade(pal.crop_a, 1.2));
             }
-            c.fill_rect(3, 4, 22, 1, pal.metal);
-            // Translucent greenhouse glazing over the crop rows.
-            for y in 5..17 {
-                for x in 4..24 {
-                    if x % 6 == 0 || y % 5 == 0 {
-                        c.blend(x, y, [86, 130, 148, 225]);
-                    } else {
-                        c.blend(x, y, [126, 216, 238, 74]);
-                    }
+            c.fill_rect(3, 24, 22, 1, pal.wood);
+            // Hay bales by the doors.
+            c.fill_rect(5, 22, 3, 2, pal.crop_b);
+            c.fill_rect(6, 21, 2, 1, shade(pal.crop_b, 0.84));
+            c.set(4, 24, pal.wood_dark);
+        }
+        FarmArchetype::Silo => {
+            draw_silo(c, 17, 4, 7, 20, pal);
+            c.fill_rect(3, 3, 14, 1, pal.metal);
+            c.fill_rect(3, 4, 1, 20, pal.metal);
+            c.fill_rect(18, 15, 2, 1, pal.metal);
+            // Grain auger angling into a waiting cart.
+            c.fill_rect(4, 21, 9, 2, pal.wood);
+            c.fill_rect(5, 19, 6, 2, pal.crop_b);
+            c.fill_rect(6, 18, 4, 1, shade(pal.crop_b, 1.12));
+            c.set(3, 23, pal.wood_dark);
+            c.set(13, 23, pal.wood_dark);
+            draw_small_tree(c, 6, 8, pal, seed);
+        }
+        FarmArchetype::Irrigation => {
+            // Stone-lined channel with a sluice gate.
+            c.fill_rect(3, 18, 22, 5, rgba(58, 96, 122));
+            c.fill_rect(3, 18, 22, 4, rgba(72, 144, 208));
+            c.fill_rect(3, 18, 22, 1, rgba(142, 206, 240));
+            c.fill_rect(3, 22, 22, 1, pal.stone);
+            for x in (5..24).step_by(6) {
+                c.fill_rect(x, 16, 1, 3, pal.wood_dark);
+                c.fill_rect(x - 1, 16, 3, 1, pal.wood);
+            }
+            c.fill_rect(3, 20, 1, 2, shade(pal.stone, 1.12));
+            c.fill_rect(14, 15, 4, 2, pal.metal);
+            c.fill_rect(15, 17, 2, 2, pal.metal);
+            // Windpump lifts water into the channel.
+            c.fill_rect(7, 6, 1, 10, pal.wood_dark);
+            c.fill_rect(3, 6, 9, 1, pal.wood);
+            c.fill_rect(5, 4, 5, 2, pal.metal);
+            c.set(7, 3, pal.trim);
+            c.set(4, 7, pal.trim);
+            c.set(10, 7, pal.trim);
+            c.fill_rect(8, 14, 2, 1, pal.metal);
+            draw_small_tree(c, 21, 7, pal, seed);
+        }
+        FarmArchetype::Greenhouse => {
+            draw_greenhouse_frame(c, pal);
+            // Visible planting benches under the glass.
+            for row in [7, 13, 19] {
+                c.fill_rect(6, row, 16, 2, shade(pal.soil, 0.74));
+                for gx in (7..21).step_by(2) {
+                    c.set(gx, row, pal.crop_a);
+                    c.set(gx, row + 1, pal.leaf);
                 }
             }
-        }
-    }
-
-    if wealth == WealthTier::Humble {
-        // Scarecrow
-        c.fill_rect(7, 7, 1, 7, pal.wood_dark);
-        c.fill_rect(5, 9, 5, 1, pal.wood);
-        c.fill_rect(6, 6, 3, 2, pal.crop_b);
-        c.set(6, 7, rgba(30, 26, 24));
-        c.set(8, 7, rgba(30, 26, 24));
-    } else {
-        // Windmill / irrigation wheel
-        let wx = 20;
-        let wy = 8;
-        c.fill_rect(wx, wy, 3, 8, pal.wood);
-        c.fill_rect(wx - 2, wy - 2, 7, 1, pal.wood_dark);
-        c.fill_rect(wx, wy - 3, 1, 7, pal.wood_dark);
-        c.set(wx - 1, wy - 1, pal.trim);
-        c.set(wx + 3, wy + 2, pal.trim);
-    }
-    if wealth == WealthTier::Wealthy {
-        if material.index() >= BuildingMaterial::Concrete.index() {
-            // Tractor
-            c.fill_rect(16, 18, 6, 3, rgba(70, 142, 74));
-            c.fill_rect(18, 16, 3, 3, rgba(88, 166, 88));
-            c.fill_rect(17, 19, 1, 3, rgba(34, 32, 30));
-            c.fill_rect(21, 19, 1, 3, rgba(34, 32, 30));
-            c.set(22, 18, rgba(240, 220, 120));
-        } else {
-            draw_small_tree(c, 6, 8, pal, seed);
-            draw_small_tree(c, 10, 7, pal, seed ^ 7);
+            draw_tank(c, 24, 15, 3, 5, pal);
+            c.fill_rect(24, 14, 3, 1, pal.metal);
+            c.set(25, 13, pal.trim);
+            if material == BuildingMaterial::SteelGlass {
+                c.fill_rect(4, 22, 5, 2, pal.glass_hi);
+                c.fill_rect(4, 21, 5, 1, pal.metal);
+            } else {
+                c.fill_rect(4, 21, 3, 2, pal.metal);
+                c.fill_rect(4, 20, 3, 1, pal.glass_hi);
+            }
         }
     }
 }
+
+
 
 fn draw_clinic_building(
     c: &mut PixelCanvas,
@@ -3170,6 +3490,25 @@ fn draw_clinic_building(
     c.fill_rect(3, 6, 1, 3, pal.metal);
     c.fill_rect(2, 5, 4, 2, rgba(238, 244, 248));
     c.fill_rect(3, 5, 2, 1, rgba(224, 52, 62));
+    if wealth >= WealthTier::Comfortable {
+        // Civic hospital wing and entrance canopy.
+        c.fill_rect(2, 15, 3, 9, pal.wall_light);
+        c.fill_rect(1, 13, 5, 2, pal.roof);
+        c.fill_rect(2, 14, 3, 1, pal.roof_hi);
+        draw_window(c, 2, 17, 2, 2, pal, wealth, seed);
+        c.fill_rect(2, 24, 3, 1, shade(pal.stone, 0.82));
+        c.fill_rect(10, 18, 8, 1, pal.accent);
+        c.fill_rect(10, 19, 1, 1, pal.metal);
+        c.fill_rect(17, 19, 1, 1, pal.metal);
+    }
+    if wealth == WealthTier::Wealthy && material.index() >= BuildingMaterial::Concrete.index() {
+        // Helicopter landing circle for a modern hospital.
+        c.fill_circle(20, 6, 3, shade(pal.stone, 0.72));
+        c.fill_circle(20, 6, 2, rgba(238, 222, 122));
+        c.fill_rect(19, 5, 1, 3, rgba(52, 52, 58));
+        c.fill_rect(21, 5, 1, 3, rgba(52, 52, 58));
+        c.fill_rect(20, 6, 1, 1, rgba(52, 52, 58));
+    }
 }
 
 fn draw_academy_building(
@@ -3219,6 +3558,13 @@ fn draw_academy_building(
     if modern {
         c.fill_rect(18, 5, 3, 3, pal.glass_hi);
         c.fill_rect(19, 6, 1, 1, rgba(240, 252, 255));
+    } else if wealth >= WealthTier::Comfortable {
+        // Civic clock in the bell tower.
+        c.fill_circle(19, 7, 2, rgba(246, 242, 226));
+        c.set(19, 7, rgba(50, 44, 38));
+        c.set(19, 6, rgba(50, 44, 38));
+        c.set(20, 7, rgba(50, 44, 38));
+        c.set(18, 7, pal.trim);
     }
 
     draw_window(c, 3, 17, 3, 3, pal, wealth, seed);
@@ -3252,74 +3598,256 @@ fn draw_workshop_building(
     wealth: WealthTier,
     seed: u32,
 ) {
-    let modern = material.index() >= BuildingMaterial::Concrete.index();
-    c.fill_rect(4, 12, 20, 12, pal.wall);
-    clad_walls(c, pal.wall, pal, material, seed);
-    c.fill_rect(3, 25, 22, 1, shade(pal.stone, 0.82));
+    let arch = IndustrialArchetype::for_variant(material, wealth);
+    draw_industrial_archetype(c, arch, pal, wealth, seed);
+}
 
-    if modern {
-        c.fill_rect(3, 9, 22, 3, pal.roof);
-        clad_roof(c, pal.roof, pal, material);
-        c.fill_rect(3, 8, 22, 1, pal.metal);
-        c.fill_rect(6, 8, 5, 1, pal.glass);
-        c.fill_rect(15, 8, 4, 1, pal.glass_hi);
-        c.fill_rect(23, 5, 2, 4, pal.metal);
-    } else {
-        for i in 0..3 {
-            let x = 4 + i * 7;
-            c.fill_rect(x, 10, 7, 2, pal.roof);
-            c.fill_rect(x + 1, 8, 5, 2, pal.roof);
-            c.fill_rect(x + 2, 7, 3, 1, pal.roof);
-        }
-        clad_roof(c, pal.roof, pal, material);
-    }
-
-    // Smokestack with banding and a hot cap.
-    c.fill_rect(5, 3, 4, 10, if modern { pal.wall } else { pal.wall_dark });
-    c.fill_rect(4, 2, 6, 1, shade(pal.stone, 0.72));
-    c.fill_rect(5, 4, 4, 1, pal.trim);
-    c.fill_rect(5, 7, 4, 1, shade(pal.wall_dark, 0.86));
-    c.set(6, 1, rgba(212, 116, 62));
-    if modern {
-        c.fill_rect(5, 9, 4, 1, pal.metal);
-    }
-
-    draw_door(c, 12, 19, 4, 5, pal);
-    draw_window(c, 7, 16, 3, 3, pal, wealth, seed);
-    // Forge glow
-    c.fill_rect(18, 17, 3, 3, rgba(252, 146, 42));
-    c.fill_rect(19, 18, 1, 1, rgba(255, 232, 116));
-    // Machinery gear
-    c.fill_circle(10, 21, 2, pal.metal);
-    c.fill_circle(10, 21, 1, pal.wood_dark);
-    c.set(10, 18, pal.metal);
-    c.set(10, 24, pal.metal);
-    c.set(7, 21, pal.metal);
-    c.set(13, 21, pal.metal);
-    c.fill_rect(19, 23, 4, 2, pal.wood);
-    c.fill_rect(19, 23, 4, 1, shade(pal.wood, 1.18));
-
-    if wealth >= WealthTier::Comfortable && !modern {
-        // Waterwheel fed by a little millrace.
-        c.fill_circle(2, 20, 3, pal.wood_dark);
-        c.fill_circle(2, 20, 2, pal.wood);
-        c.set(2, 18, pal.metal);
-        c.set(2, 22, pal.metal);
-        c.set(0, 20, pal.metal);
-        c.set(4, 20, pal.metal);
-        c.fill_rect(1, 23, 4, 1, rgba(72, 144, 208));
-    }
-    if wealth == WealthTier::Wealthy {
-        draw_banner(c, 25, 4, pal);
-        if modern {
-            // Small gantry crane.
-            c.fill_rect(23, 10, 1, 9, pal.metal);
-            c.fill_rect(18, 10, 6, 1, pal.metal);
-            c.fill_rect(18, 11, 1, 3, pal.metal);
-            c.set(18, 14, pal.trim);
-        }
+fn draw_industrial_archetype(
+    c: &mut PixelCanvas,
+    arch: IndustrialArchetype,
+    pal: &BuildingPalette,
+    wealth: WealthTier,
+    seed: u32,
+) {
+    match arch {
+        IndustrialArchetype::Workshop => draw_industrial_workshop(c, pal, wealth, seed),
+        IndustrialArchetype::Factory => draw_industrial_factory(c, pal, wealth, seed),
+        IndustrialArchetype::Mine => draw_industrial_mine(c, pal, wealth, seed),
+        IndustrialArchetype::Warehouse => draw_industrial_warehouse(c, pal, wealth, seed),
+        IndustrialArchetype::PowerPlant => draw_industrial_power(c, pal, wealth, seed),
     }
 }
+
+fn draw_industrial_workshop(
+    c: &mut PixelCanvas,
+    pal: &BuildingPalette,
+    wealth: WealthTier,
+    seed: u32,
+) {
+    let material = BuildingMaterial::Timber;
+    c.fill_rect(7, 13, 14, 11, pal.wall);
+    clad_walls(c, pal.wall, pal, material, seed);
+    c.fill_rect(6, 24, 16, 2, shade(pal.stone, 0.82));
+
+    for i in 0..6 {
+        let hw = 3 + i;
+        c.fill_rect(14 - hw, 7 + i, hw * 2, 1, pal.roof);
+    }
+    clad_roof(c, pal.roof, pal, material);
+    c.fill_rect(9, 7, 10, 1, pal.roof_hi);
+    draw_chimney(c, 20, 4, 3, 8, pal);
+
+    // Waterwheel on the millrace.
+    c.fill_circle(4, 20, 3, pal.wood_dark);
+    c.fill_circle(4, 20, 2, pal.wood);
+    for (dx, dy) in [(0, -3), (0, 3), (-3, 0), (3, 0)] {
+        c.set(4 + dx, 20 + dy, pal.metal);
+    }
+    c.fill_rect(2, 24, 5, 1, rgba(72, 144, 208));
+    c.set(3, 23, rgba(142, 206, 240));
+
+    draw_door(c, 12, 18, 4, 6, pal);
+    draw_window(c, 8, 16, 3, 3, pal, wealth, seed);
+    c.fill_rect(17, 17, 3, 3, rgba(252, 146, 42));
+    c.fill_rect(18, 18, 1, 1, rgba(255, 232, 116));
+    c.fill_circle(10, 21, 2, pal.metal);
+    c.fill_circle(10, 21, 1, pal.wood_dark);
+    c.fill_rect(18, 22, 4, 2, pal.wood);
+    c.fill_rect(18, 22, 4, 1, shade(pal.wood, 1.18));
+
+    if wealth >= WealthTier::Comfortable {
+        c.fill_rect(7, 3, 2, 4, pal.stone);
+        c.fill_rect(7, 2, 3, 1, shade(pal.stone, 0.72));
+        c.set(8, 1, rgba(214, 112, 60));
+    }
+    if wealth == WealthTier::Wealthy {
+        draw_banner(c, 23, 4, pal);
+        c.fill_rect(21, 18, 4, 2, pal.metal);
+        c.fill_rect(21, 18, 4, 1, shade(pal.metal, 1.24));
+    }
+}
+
+fn draw_industrial_factory(
+    c: &mut PixelCanvas,
+    pal: &BuildingPalette,
+    wealth: WealthTier,
+    seed: u32,
+) {
+    let material = BuildingMaterial::Brick;
+    c.fill_rect(3, 12, 22, 12, pal.wall);
+    clad_walls(c, pal.wall, pal, material, seed);
+    c.fill_rect(2, 24, 24, 2, shade(pal.stone, 0.8));
+    draw_sawtooth_roof(c, 3, 8, 22, 5, pal);
+
+    // Twin stacks with banding and heat caps.
+    draw_chimney(c, 5, 2, 3, 10, pal);
+    draw_chimney(c, 20, 4, 3, 8, pal);
+    c.set(6, 0, rgba(226, 226, 232));
+    c.set(21, 2, rgba(226, 226, 232));
+
+    // Pipe run and valve manifold across the facade.
+    draw_pipe_run(c, 4, 18, 12, pal);
+    c.fill_rect(17, 18, 1, 2, pal.metal);
+    c.fill_rect(16, 20, 3, 1, pal.metal);
+
+    // Roller shutter and vented windows.
+    c.fill_rect(19, 16, 5, 8, pal.metal);
+    for y in (17..23).step_by(2) {
+        c.fill_rect(19, y, 5, 1, shade(pal.metal, 0.72));
+    }
+    draw_window(c, 4, 14, 3, 3, pal, wealth, seed);
+    draw_window(c, 10, 14, 3, 3, pal, wealth, seed);
+    c.fill_rect(14, 14, 3, 3, rgba(252, 146, 42));
+    c.set(15, 15, rgba(255, 232, 116));
+    if wealth >= WealthTier::Comfortable {
+        c.fill_rect(4, 21, 3, 1, pal.trim);
+        c.fill_rect(9, 21, 6, 1, pal.trim);
+        c.fill_rect(2, 26, 24, 1, shade(pal.stone, 0.62));
+    }
+    if wealth == WealthTier::Wealthy {
+        draw_banner(c, 23, 6, pal);
+        c.fill_rect(17, 12, 2, 4, pal.metal);
+        c.set(18, 11, rgba(255, 220, 120));
+    }
+}
+
+fn draw_industrial_mine(
+    c: &mut PixelCanvas,
+    pal: &BuildingPalette,
+    wealth: WealthTier,
+    seed: u32,
+) {
+    let material = BuildingMaterial::Stone;
+    // Rocky bench the works are cut into.
+    c.fill_rect(2, 22, 24, 4, shade(pal.stone, 0.86));
+    c.fill_rect(2, 22, 24, 1, shade(pal.stone, 1.06));
+    c.set(2, 23, shade(pal.stone, 1.18));
+    c.set(25, 24, shade(pal.stone, 0.62));
+
+    // Processing shed.
+    c.fill_rect(4, 14, 9, 8, pal.wall);
+    clad_walls(c, pal.wall, pal, material, seed);
+    for i in 0..4 {
+        c.fill_rect(3, 10 + i, 11, 1, pal.roof);
+    }
+    clad_roof(c, pal.roof, pal, material);
+    c.fill_rect(5, 17, 2, 2, rgba(252, 178, 74));
+    draw_door(c, 7, 17, 4, 5, pal);
+
+    // Adit and timber portal.
+    c.fill_rect(15, 16, 10, 6, shade(pal.stone, 0.92));
+    c.fill_rect(17, 17, 6, 5, rgba(32, 28, 26));
+    c.fill_rect(16, 16, 1, 6, pal.wood_dark);
+    c.fill_rect(23, 16, 1, 6, pal.wood_dark);
+    c.fill_rect(16, 15, 8, 1, pal.wood);
+    c.set(19, 20, rgba(255, 196, 86));
+    c.set(20, 20, rgba(255, 196, 86));
+
+    draw_mine_headframe(c, 13, 4, pal);
+    draw_ore_cart(c, 5, 22, pal);
+    // Spoil pile and tram rails in front of the adit.
+    c.fill_rect(15, 22, 6, 2, shade(pal.stone, 0.72));
+    c.set(16, 22, rgba(188, 126, 74));
+    c.set(18, 22, rgba(144, 154, 168));
+    c.set(20, 23, rgba(188, 126, 74));
+    c.fill_rect(3, 25, 22, 1, pal.wood_dark);
+    for rx in (3..24).step_by(4) {
+        c.set(rx, 26, pal.metal);
+    }
+    c.set(21, 16, rgba(255, 196, 86));
+    if wealth >= WealthTier::Comfortable {
+        draw_pipe_run(c, 15, 13, 9, pal);
+        c.fill_rect(21, 20, 2, 1, pal.trim);
+    }
+    if wealth == WealthTier::Wealthy {
+        draw_silo(c, 23, 10, 4, 8, pal);
+        draw_banner(c, 2, 8, pal);
+    }
+}
+
+fn draw_industrial_warehouse(
+    c: &mut PixelCanvas,
+    pal: &BuildingPalette,
+    wealth: WealthTier,
+    seed: u32,
+) {
+    let material = BuildingMaterial::Concrete;
+    c.fill_rect(2, 13, 24, 11, pal.wall);
+    clad_walls(c, pal.wall, pal, material, seed);
+    c.fill_rect(1, 24, 26, 2, shade(pal.stone, 0.78));
+    c.fill_rect(1, 10, 26, 3, pal.roof);
+    clad_roof(c, pal.roof, pal, material);
+    c.fill_rect(1, 9, 26, 1, pal.metal);
+    for x in (4..26).step_by(7) {
+        c.set(x, 8, pal.metal);
+        c.fill_rect(x - 1, 7, 3, 1, pal.roof_hi);
+    }
+    // Loading bays with roller shutters and dock bumpers.
+    for bx in [4, 12, 20] {
+        c.fill_rect(bx, 16, 5, 8, pal.metal);
+        for y in (17..23).step_by(2) {
+            c.fill_rect(bx, y, 5, 1, shade(pal.metal, 0.7));
+        }
+        c.fill_rect(bx, 24, 5, 1, pal.trim);
+    }
+    c.fill_rect(2, 22, 24, 1, shade(pal.wall, 0.72));
+    draw_crate(c, 22, 20, 4, 4, pal, pal.crop_b);
+    draw_crate(c, 3, 20, 3, 3, pal, pal.crop_a);
+    draw_window(c, 4, 12, 3, 2, pal, wealth, seed);
+    c.fill_rect(17, 11, 5, 1, pal.glass_hi);
+    if wealth >= WealthTier::Comfortable {
+        c.fill_rect(3, 3, 2, 5, pal.metal);
+        c.fill_rect(3, 2, 8, 1, pal.metal);
+        c.fill_rect(10, 3, 1, 2, pal.metal);
+        c.set(10, 5, pal.trim);
+        c.fill_rect(12, 3, 3, 2, pal.trim);
+    }
+    if wealth == WealthTier::Wealthy {
+        draw_banner(c, 23, 6, pal);
+        c.fill_rect(10, 25, 8, 1, pal.trim);
+    }
+}
+
+fn draw_industrial_power(
+    c: &mut PixelCanvas,
+    pal: &BuildingPalette,
+    wealth: WealthTier,
+    seed: u32,
+) {
+    let material = BuildingMaterial::SteelGlass;
+    c.fill_rect(9, 14, 16, 10, pal.wall);
+    clad_walls(c, pal.wall, pal, material, seed);
+    c.fill_rect(8, 24, 18, 2, shade(pal.stone, 0.78));
+    c.fill_rect(8, 12, 18, 2, pal.roof);
+    clad_roof(c, pal.roof, pal, material);
+    c.fill_rect(8, 11, 18, 1, pal.metal);
+    draw_cooling_tower(c, 1, 8, 8, 17, pal);
+    draw_chimney(c, 22, 6, 3, 9, pal);
+    // Glazed turbine hall.
+    for x in (10..24).step_by(4) {
+        c.fill_rect(x, 15, 3, 4, pal.glass);
+        c.fill_rect(x, 15, 3, 1, pal.glass_hi);
+    }
+    draw_pipe_run(c, 9, 21, 15, pal);
+    c.fill_rect(12, 18, 4, 5, shade(pal.glass, 0.66));
+    c.fill_rect(12, 18, 4, 1, pal.metal);
+    draw_power_pylon(c, 20, 3, pal);
+    // Transformer bank.
+    c.fill_rect(10, 20, 2, 2, pal.metal);
+    c.fill_rect(14, 20, 2, 2, pal.metal);
+    if wealth >= WealthTier::Comfortable {
+        c.fill_rect(2, 2, 5, 1, rgba(226, 226, 232));
+        c.set(6, 4, rgba(226, 226, 232));
+        c.fill_rect(9, 8, 2, 2, pal.trim);
+    }
+    if wealth == WealthTier::Wealthy {
+        c.fill_rect(2, 21, 5, 2, pal.metal);
+        c.fill_rect(3, 20, 1, 1, pal.trim);
+        c.fill_rect(5, 20, 1, 1, pal.trim);
+        draw_banner(c, 10, 13, pal);
+    }
+}
+
 
 fn draw_lab_building(
     c: &mut PixelCanvas,
@@ -3485,6 +4013,22 @@ fn draw_market_building(
     c.fill_rect(5, 13, 18, 1, pal.wood_dark);
     c.fill_rect(5, 12, 1, 13, post);
     c.fill_rect(22, 12, 1, 13, post);
+    if material.index() >= BuildingMaterial::Brick.index() {
+        // A permanent market hall grows over the bazaar: civic roof and crest.
+        for i in 0..3 {
+            c.fill_rect(6 + i, 3 + i, 16 - i * 2, 1, pal.roof);
+        }
+        c.fill_rect(4, 5, 20, 1, pal.roof_hi);
+        c.fill_rect(13, 3, 2, 2, pal.accent);
+        c.set(14, 4, pal.trim);
+        c.fill_rect(6, 6, 16, 1, pal.roof_dark);
+    }
+    // Public notice board beside the stall.
+    c.fill_rect(2, 19, 1, 6, pal.wood_dark);
+    c.fill_rect(1, 20, 3, 3, pal.wood);
+    c.set(2, 21, cream);
+    c.set(3, 21, pal.accent);
+    c.set(2, 22, shade(cream, 0.86));
     if modern {
         c.fill_rect(6, 14, 2, 9, pal.glass);
         c.fill_rect(6, 14, 2, 1, pal.glass_hi);
@@ -5037,6 +5581,188 @@ mod tests {
     }
 
     #[test]
+    fn industrial_archetypes_cover_matrix_and_are_unique() {
+        let mut seen = [false; 5];
+        for &material in &BuildingMaterial::ALL {
+            for &wealth in &WealthTier::ALL {
+                let arch = IndustrialArchetype::for_variant(material, wealth);
+                seen[arch.index()] = true;
+            }
+        }
+        let eras = [
+            TechEra::StoneAndFire,
+            TechEra::Agriculture,
+            TechEra::Medicine,
+            TechEra::Metallurgy,
+            TechEra::WritingAndSchools,
+            TechEra::Engineering,
+            TechEra::Computing,
+            TechEra::Aerospace,
+        ];
+        for era in eras {
+            for &wealth in &WealthTier::ALL {
+                let material = BuildingMaterial::for_building(BuildingKind::Workshop, era, wealth);
+                seen[IndustrialArchetype::for_variant(material, wealth).index()] = true;
+            }
+        }
+        assert!(
+            seen.iter().all(|v| *v),
+            "some industrial silhouettes never appear: {seen:?}"
+        );
+
+        let pal = building_palette(
+            BuildingMaterial::Concrete,
+            CultureStyle::Highland,
+            WealthTier::Wealthy,
+        );
+        let mut canvases = Vec::new();
+        for arch in IndustrialArchetype::ALL {
+            let mut c = PixelCanvas::new(28, 28);
+            draw_industrial_archetype(&mut c, arch, &pal, WealthTier::Wealthy, 99);
+            assert!(
+                c.opaque_count() > 120,
+                "{} is too sparse: {} px",
+                arch.label(),
+                c.opaque_count()
+            );
+            canvases.push((arch, c));
+        }
+        for i in 0..canvases.len() {
+            for j in i + 1..canvases.len() {
+                let diff = canvas_diff(&canvases[i].1, &canvases[j].1);
+                assert!(
+                    diff > 120,
+                    "{} and {} are too similar: {diff} px",
+                    canvases[i].0.label(),
+                    canvases[j].0.label()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn farm_archetypes_cover_matrix_keep_crops_and_are_unique() {
+        let mut seen = [false; 5];
+        for &material in &BuildingMaterial::ALL {
+            for &wealth in &WealthTier::ALL {
+                let arch = FarmArchetype::for_variant(material, wealth);
+                seen[arch.index()] = true;
+            }
+        }
+        let eras = [
+            TechEra::StoneAndFire,
+            TechEra::Agriculture,
+            TechEra::Medicine,
+            TechEra::Metallurgy,
+            TechEra::WritingAndSchools,
+            TechEra::Engineering,
+            TechEra::Computing,
+            TechEra::Aerospace,
+        ];
+        for era in eras {
+            for &wealth in &WealthTier::ALL {
+                let material = BuildingMaterial::for_building(BuildingKind::FarmPlot, era, wealth);
+                seen[FarmArchetype::for_variant(material, wealth).index()] = true;
+            }
+        }
+        assert!(
+            seen.iter().all(|v| *v),
+            "some farm silhouettes never appear: {seen:?}"
+        );
+
+        let pal = building_palette(
+            BuildingMaterial::Timber,
+            CultureStyle::Verdant,
+            WealthTier::Comfortable,
+        );
+        let mut canvases = Vec::new();
+        for arch in FarmArchetype::ALL {
+            let mut c = PixelCanvas::new(28, 28);
+            draw_farm_archetype(
+                &mut c,
+                arch,
+                &pal,
+                BuildingMaterial::Timber,
+                WealthTier::Comfortable,
+                41,
+            );
+            let green = c
+                .data
+                .chunks_exact(4)
+                .filter(|p| {
+                    p[3] > 0 && p[1] as i32 > p[0] as i32 + 12 && p[1] > 70 && p[1] > p[2]
+                })
+                .count();
+            assert!(
+                green > 24,
+                "{} hides its crop rows ({green} green px)",
+                arch.label()
+            );
+            canvases.push((arch, c));
+        }
+        for i in 0..canvases.len() {
+            for j in i + 1..canvases.len() {
+                let diff = canvas_diff(&canvases[i].1, &canvases[j].1);
+                assert!(
+                    diff > 100,
+                    "{} and {} are too similar: {diff} px",
+                    canvases[i].0.label(),
+                    canvases[j].0.label()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn building_pixel_budgets_stay_bounded() {
+        let mut widest = 0usize;
+        for &kind in &ALL_BUILDING_KINDS {
+            for &material in &BuildingMaterial::ALL {
+                for &cult in &ALL_CULTURES {
+                    for &wealth in &WealthTier::ALL {
+                        let c = make_building_variant(kind, material, cult, wealth, [0; 4]);
+                        let px = c.opaque_count();
+                        widest = widest.max(px);
+                        assert!(
+                            px > 40 && px < 720,
+                            "{kind:?}/{material:?}/{cult:?}/{wealth:?} uses {px} px"
+                        );
+                        assert_eq!((c.w, c.h), (28, 28));
+                    }
+                }
+            }
+        }
+        assert!(widest < 720, "a building sprite filled the whole cell");
+    }
+
+    #[test]
+    fn every_building_kind_silhouette_is_distinct() {
+        for &material in &BuildingMaterial::ALL {
+            for &cult in &ALL_CULTURES {
+                for &wealth in &WealthTier::ALL {
+                    let canvases: Vec<_> = ALL_BUILDING_KINDS
+                        .iter()
+                        .map(|&kind| {
+                            make_building_variant(kind, material, cult, wealth, [0; 4])
+                        })
+                        .collect();
+                    for i in 0..canvases.len() {
+                        for j in i + 1..canvases.len() {
+                            let diff = canvas_diff(&canvases[i], &canvases[j]);
+                            assert!(
+                                diff > 64,
+                                "{:?} and {:?} collapse at {material:?}/{cult:?}/{wealth:?}: {diff} px",
+                                ALL_BUILDING_KINDS[i],
+                                ALL_BUILDING_KINDS[j]
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn building_frame_mapping_is_unique_and_stable() {
         let mut seen = [false; BUILDING_SHEET_FRAMES];
         for &kind in &ALL_BUILDING_KINDS {
@@ -5720,7 +6446,16 @@ mod tests {
                         canvas.data[i + 2],
                         canvas.data[i + 3],
                     ];
-                    blend_pixel(buf, w, h, ox + x as i32, oy + y as i32, c, tint, scale);
+                    blend_pixel(
+                        buf,
+                        w,
+                        h,
+                        ox + (x as i32) * scale as i32,
+                        oy + (y as i32) * scale as i32,
+                        c,
+                        tint,
+                        scale,
+                    );
                 }
             }
         }
@@ -5758,6 +6493,45 @@ mod tests {
         let path = std::env::temp_dir().join("genesis_buildings_preview.ppm");
         write_ppm(&path, 6 * cell, 11 * cell, &buf);
         println!("wrote {}", path.display());
+
+        // Focused industrial/farm matrix: 6 materials across, kind × wealth
+        // down, so every archetype (including humble mine/open field) is
+        // visible side by side for art review.
+        let fscale = 5;
+        let fcell = 32 * fscale;
+        let fw = 6 * fcell;
+        let fh = 6 * fcell;
+        let mut fbuf = vec![24u8; fw * fh * 3];
+        for row in 0..6 {
+            let kind = if row < 3 {
+                BuildingKind::Workshop
+            } else {
+                BuildingKind::FarmPlot
+            };
+            let wealth = WealthTier::ALL[row % 3];
+            for (mi, &material) in BuildingMaterial::ALL.iter().enumerate() {
+                let c = make_building_variant(
+                    kind,
+                    material,
+                    CultureStyle::Timberland,
+                    wealth,
+                    [0; 4],
+                );
+                blit_canvas(
+                    &mut fbuf,
+                    fw,
+                    fh,
+                    (mi * fcell + 6) as i32,
+                    (row * fcell + 6) as i32,
+                    &c,
+                    [255, 255, 255],
+                    fscale,
+                );
+            }
+        }
+        let fpath = std::env::temp_dir().join("genesis_industry_farm_preview.ppm");
+        write_ppm(&fpath, fw, fh, &fbuf);
+        println!("wrote {}", fpath.display());
 
         let hscale = 3;
         let hcell_w = 20 * hscale;
