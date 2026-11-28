@@ -616,6 +616,83 @@ impl BuildingOverlay {
     }
 }
 
+/// Visible construction phase of a building. The renderer maps simulation
+/// progress (0.0..=1.0) onto these stages and draws the matching frame inside
+/// the building's fixed footprint.
+///
+/// `Complete` is not stored as stage art: it delegates to the existing
+/// material/culture/wealth building variant so a finished house is pixel
+/// identical to the one drawn by `building_variant`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum BuildingStage {
+    /// Surveyed/cleared plot: stakes, string outline and spoil.
+    Plot = 0,
+    /// Trench and footing: rubble, block course or rebar pad.
+    Foundation,
+    /// Posts, beams and rafters with light scaffolding.
+    Frame,
+    /// Partial walls up to the eaves with door/window openings.
+    Walls,
+    /// Finished walls plus a partially laid / scaffolded roof.
+    Roof,
+    /// Finished building frame (delegates to `building_variant_explicit`).
+    Complete,
+}
+
+impl BuildingStage {
+    pub const ALL: [BuildingStage; 6] = [
+        BuildingStage::Plot,
+        BuildingStage::Foundation,
+        BuildingStage::Frame,
+        BuildingStage::Walls,
+        BuildingStage::Roof,
+        BuildingStage::Complete,
+    ];
+
+    /// Number of stages with dedicated art. `Complete` reuses the finished
+    /// building sheet instead of consuming a stage cell.
+    pub const ART_STAGES: usize = 5;
+
+    #[inline]
+    pub fn index(self) -> usize {
+        self as usize
+    }
+
+    #[allow(dead_code)]
+    pub fn name(self) -> &'static str {
+        match self {
+            BuildingStage::Plot => "Plot",
+            BuildingStage::Foundation => "Foundation",
+            BuildingStage::Frame => "Frame",
+            BuildingStage::Walls => "Walls",
+            BuildingStage::Roof => "Roof",
+            BuildingStage::Complete => "Complete",
+        }
+    }
+
+    /// Thresholds are deliberately front-loaded: the plot/foundation phases
+    /// take the first quarter of progress, framing and walls the middle, and
+    /// the roof only wraps up in the last 20%.
+    pub fn from_progress(p: f32) -> BuildingStage {
+        // NaN has no meaningful stage; clamp infinities instead of punting them
+        // to the plot, so an over-complete progress value lands on Complete.
+        let p = if p.is_nan() { 0.0 } else { p.clamp(0.0, 1.0) };
+        if p < 0.08 {
+            BuildingStage::Plot
+        } else if p < 0.25 {
+            BuildingStage::Foundation
+        } else if p < 0.50 {
+            BuildingStage::Frame
+        } else if p < 0.75 {
+            BuildingStage::Walls
+        } else if p < 0.95 {
+            BuildingStage::Roof
+        } else {
+            BuildingStage::Complete
+        }
+    }
+}
+
 /// Cheap 16x20 ground/vegetation details. Tree snow frames line up exactly
 /// with the existing 16x20 tree sprites.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -768,10 +845,14 @@ pub(crate) fn packed_frame_uv(
 // sheet. The two new families are `Hide` (Stone & Fire) and `Wattle`
 // (Agriculture), which give primitive architecture its own atlas rows instead
 // of reusing a modern material. 32 x 36 = 1152 cells leaves 84 spare cells.
+// Construction stages get a small dedicated sheet (5 stages x 8 materials x 4
+// cultures = 160 frames) rather than multiplying the 1056-frame building grid
+// by six. The stage sheet is only 512 x 352 (176 cells, 16 spare), and
+// `Complete` borrows the finished building frame so no cell is wasted on it.
 // Humanoids: 384 body/outfit frames (192 outfits x 2 walk frames) + 12 heads
 // + 8 hairs + 64 tools + 8 hats, plus a bounded 23-frame tail for age
 // proportions (3), climate x season garments (16) and disaster residue (4).
-// Details: 23 ground/vegetation frames. Three new textures in total.
+// Details: 23 ground/vegetation frames. Four new textures in total.
 pub const BUILDING_VARIANT_FRAMES: usize = 11 * 8 * 4 * 3;
 pub const BUILDING_OVERLAY_FRAMES: usize = 12;
 pub const BUILDING_OVERLAY_BASE: usize = BUILDING_VARIANT_FRAMES;
@@ -779,6 +860,17 @@ pub const BUILDING_SHEET_COLS: usize = 32;
 pub const BUILDING_SHEET_ROWS: usize = 36;
 pub const BUILDING_SHEET_FRAMES: usize = BUILDING_SHEET_COLS * BUILDING_SHEET_ROWS;
 pub const BUILDING_CELL: usize = 32;
+
+// Construction-stage sheet: 5 art stages x 8 material families x 4 culture
+// tints. Stage art is intentionally generic over `BuildingKind` (it only needs
+// to read as "something is being built here"); the fixed footprint matches the
+// building cell so stage frames and the finished frame line up exactly.
+pub const CONSTRUCTION_STAGES: usize = BuildingStage::ART_STAGES;
+pub const CONSTRUCTION_STAGE_FRAMES: usize = CONSTRUCTION_STAGES * 8 * 4;
+pub const CONSTRUCTION_SHEET_COLS: usize = 16;
+pub const CONSTRUCTION_SHEET_ROWS: usize = 11;
+pub const CONSTRUCTION_SHEET_FRAMES: usize = CONSTRUCTION_SHEET_COLS * CONSTRUCTION_SHEET_ROWS;
+
 
 // Clothing/outfit matrix. Era tier x region/culture x role x wealth gives 192
 // deterministic outfits, each with its own cut, palette and detailing. The
@@ -859,6 +951,21 @@ fn building_frame_index(
         * 3
         + wealth.index()
 }
+
+/// Stage art is indexed by stage x material x culture. Kind and wealth are
+/// deliberately not part of the key: a shared construction footprint serves
+/// every building, and the finished frame (which *is* kind/wealth aware) takes
+/// over at `Complete`.
+#[inline]
+fn construction_frame_index(
+    stage: BuildingStage,
+    material: BuildingMaterial,
+    cult: CultureStyle,
+) -> usize {
+    debug_assert!(stage != BuildingStage::Complete);
+    (stage.index() * BuildingMaterial::ALL.len() + material.index()) * 4 + culture_index(cult)
+}
+
 
 #[inline]
 fn era_visual_tier(era: TechEra) -> usize {
@@ -1210,9 +1317,10 @@ pub struct SpriteAtlas {
     pub planets: Vec<TextureHandle>,
     pub mars_terra_overlay: TextureHandle,
 
-    // Packed procedural variants. These three sheets replace what would
+    // Packed procedural variants. These four sheets replace what would
     // otherwise be over a thousand individual GPU textures.
     pub building_variants: SpriteSheet,
+    pub construction_stages: SpriteSheet,
     pub humanoid_parts: SpriteSheet,
     pub ground_details: SpriteSheet,
 }
@@ -1221,6 +1329,8 @@ impl SpriteAtlas {
     pub fn build(ctx: &egui::Context) -> Self {
         debug_assert_eq!(BUILDING_VARIANT_FRAMES, 1056);
         debug_assert!(BUILDING_VARIANT_FRAMES + BUILDING_OVERLAY_FRAMES <= BUILDING_SHEET_FRAMES);
+        debug_assert_eq!(CONSTRUCTION_STAGE_FRAMES, 160);
+        debug_assert!(CONSTRUCTION_STAGE_FRAMES <= CONSTRUCTION_SHEET_FRAMES);
         debug_assert!(HUMAN_SHEET_FRAMES <= HUMAN_SHEET_COLS * HUMAN_SHEET_ROWS);
         debug_assert_eq!(
             HUMAN_OUTFIT_TAIL_FRAMES,
@@ -1341,8 +1451,10 @@ impl SpriteAtlas {
         let mars_terra_overlay = make_mars_terra_sprite().to_texture(ctx, "mars_terra_px");
 
         // 9. Packed procedural variant sheets: all new era/culture/wealth/
-        // material art lives in three textures instead of hundreds.
+        // material and construction-stage art lives in four textures instead
+        // of hundreds.
         let building_variants = build_building_variant_sheet(ctx, outline);
+        let construction_stages = build_construction_stage_sheet(ctx, outline);
         let humanoid_parts = build_humanoid_part_sheet(ctx, creature_outline);
         let ground_details = build_ground_detail_sheet(ctx, outline);
 
@@ -1357,6 +1469,7 @@ impl SpriteAtlas {
             planets,
             mars_terra_overlay,
             building_variants,
+            construction_stages,
             humanoid_parts,
             ground_details,
         }
@@ -1445,6 +1558,31 @@ impl SpriteAtlas {
             BuildingOverlay::ScaffoldHigh
         };
         self.building_overlay(overlay)
+    }
+
+    /// Art for one progressive construction stage inside the building's fixed
+    /// footprint. `culture`/`wealth` are plain indices (as stored by the
+    /// simulation); out-of-range values wrap defensively. `Complete` delegates
+    /// to the existing finished building selector, so the last frame matches
+    /// `building_variant_explicit` pixel for pixel.
+    pub fn construction_frame(
+        &self,
+        kind: BuildingKind,
+        material: BuildingMaterial,
+        culture: usize,
+        wealth: usize,
+        stage: BuildingStage,
+    ) -> SpriteFrame<'_> {
+        let cult = ALL_CULTURES[culture % ALL_CULTURES.len()];
+        let wealth = WealthTier::ALL[wealth % WealthTier::ALL.len()];
+        match stage {
+            BuildingStage::Complete => {
+                self.building_variant_explicit(kind, material, cult, wealth)
+            }
+            _ => self
+                .construction_stages
+                .frame(construction_frame_index(stage, material, cult)),
+        }
     }
 
     /// Headless outfit layer: era tier x culture x role x wealth x walk frame.
@@ -2753,6 +2891,32 @@ fn mix(a: [u8; 4], b: [u8; 4], t: f32) -> [u8; 4] {
     ]
 }
 
+/// Bresenham line. Used by scaffolding, string outlines and exposed rafters;
+/// pixel art needs hard 1-px diagonals rather than antialiased geometry.
+fn draw_line(c: &mut PixelCanvas, x0: i32, y0: i32, x1: i32, y1: i32, col: [u8; 4]) {
+    let dx = (x1 - x0).abs();
+    let sx = if x0 < x1 { 1 } else { -1 };
+    let dy = -(y1 - y0).abs();
+    let sy = if y0 < y1 { 1 } else { -1 };
+    let mut err = dx + dy;
+    let (mut x, mut y) = (x0, y0);
+    loop {
+        c.set(x, y, col);
+        if x == x1 && y == y1 {
+            break;
+        }
+        let e2 = 2 * err;
+        if e2 >= dy {
+            err += dy;
+            x += sx;
+        }
+        if e2 <= dx {
+            err += dx;
+            y += sy;
+        }
+    }
+}
+
 fn blit_cell(
     dst: &mut [u8],
     sheet_w: usize,
@@ -2836,6 +3000,51 @@ fn build_building_variant_sheet(ctx: &egui::Context, outline: [u8; 4]) -> Sprite
         BUILDING_CELL,
         BUILDING_SHEET_COLS,
         BUILDING_SHEET_ROWS,
+    )
+}
+
+/// Builds the dedicated construction-stage sheet. Only the five art stages are
+/// packed; `Complete` reads from the finished building sheet.
+fn build_construction_stage_sheet(ctx: &egui::Context, outline: [u8; 4]) -> SpriteSheet {
+    let width = CONSTRUCTION_SHEET_COLS * BUILDING_CELL;
+    let height = CONSTRUCTION_SHEET_ROWS * BUILDING_CELL;
+    let mut data = vec![0_u8; width * height * 4];
+
+    for stage in [
+        BuildingStage::Plot,
+        BuildingStage::Foundation,
+        BuildingStage::Frame,
+        BuildingStage::Walls,
+        BuildingStage::Roof,
+    ] {
+        for &material in &BuildingMaterial::ALL {
+            for &cult in &ALL_CULTURES {
+                let idx = construction_frame_index(stage, material, cult);
+                let canvas = make_construction_stage(stage, material, cult, outline);
+                blit_cell(
+                    &mut data,
+                    width,
+                    height,
+                    idx,
+                    BUILDING_CELL,
+                    BUILDING_CELL,
+                    &canvas,
+                );
+            }
+        }
+    }
+
+    let texture = ctx.load_texture(
+        "packed_construction_stages",
+        ColorImage::from_rgba_unmultiplied([width, height], &data),
+        TextureOptions::NEAREST,
+    );
+    SpriteSheet::new(
+        texture,
+        BUILDING_CELL,
+        BUILDING_CELL,
+        CONSTRUCTION_SHEET_COLS,
+        CONSTRUCTION_SHEET_ROWS,
     )
 }
 
@@ -4268,6 +4477,718 @@ fn make_building_variant(
     }
     c.apply_outline(outline);
     c
+}
+
+// ===========================================================================
+// Progressive construction stages
+// ===========================================================================
+
+/// Structural family drives which skeleton the stage frames show. Material
+/// families still share one silhouette so a settlement's buildings visibly
+/// grow through the same phases.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ConstructionFamily {
+    Wood,
+    Masonry,
+    Steel,
+}
+
+#[inline]
+fn construction_family(material: BuildingMaterial) -> ConstructionFamily {
+    match material {
+        BuildingMaterial::Hide
+        | BuildingMaterial::Wattle
+        | BuildingMaterial::Thatch
+        | BuildingMaterial::Timber => ConstructionFamily::Wood,
+        BuildingMaterial::Stone | BuildingMaterial::Brick | BuildingMaterial::Concrete => {
+            ConstructionFamily::Masonry
+        }
+        BuildingMaterial::SteelGlass => ConstructionFamily::Steel,
+    }
+}
+
+/// Ground, survey and scaffold colours shared by every stage. The string and
+/// flag take the culture accent from the material palette so the four cultures
+/// stay readable even before a wall exists.
+struct StageColors {
+    dirt: [u8; 4],
+    dirt_dark: [u8; 4],
+    dirt_light: [u8; 4],
+    string: [u8; 4],
+    stake: [u8; 4],
+    stake_light: [u8; 4],
+    stake_dark: [u8; 4],
+    scaffold: [u8; 4],
+    scaffold_dark: [u8; 4],
+    rust: [u8; 4],
+}
+
+fn stage_colors(pal: &BuildingPalette, material: BuildingMaterial) -> StageColors {
+    let (stake, stake_light, stake_dark) = match construction_family(material) {
+        ConstructionFamily::Wood => (
+            pal.wood,
+            mix(pal.wood, rgba(220, 176, 118), 0.45),
+            pal.wood_dark,
+        ),
+        ConstructionFamily::Masonry => (
+            pal.stone,
+            shade(pal.stone, 1.16),
+            shade(pal.stone, 0.68),
+        ),
+        ConstructionFamily::Steel => (
+            pal.metal,
+            shade(pal.metal, 1.18),
+            shade(pal.metal, 0.66),
+        ),
+    };
+    let (scaffold, scaffold_dark) = if construction_family(material) == ConstructionFamily::Steel {
+        (pal.metal, shade(pal.metal, 0.62))
+    } else {
+        (rgba(150, 110, 64), rgba(98, 70, 40))
+    };
+    StageColors {
+        dirt: rgba(108, 82, 54),
+        dirt_dark: rgba(70, 52, 36),
+        dirt_light: rgba(142, 112, 76),
+        string: mix(pal.accent, rgba(238, 226, 190), 0.42),
+        stake,
+        stake_light,
+        stake_dark,
+        scaffold,
+        scaffold_dark,
+        rust: rgba(156, 88, 52),
+    }
+}
+
+/// One 28x28 stage canvas, matching the size of `make_building_variant` so the
+/// finished frame and every construction frame share the same footprint.
+fn make_construction_stage(
+    stage: BuildingStage,
+    material: BuildingMaterial,
+    cult: CultureStyle,
+    outline: [u8; 4],
+) -> PixelCanvas {
+    let mut c = PixelCanvas::new(28, 28);
+    let pal = building_palette(material, cult, WealthTier::Humble);
+    let sc = stage_colors(&pal, material);
+    match stage {
+        BuildingStage::Plot => draw_construction_plot(&mut c, &pal, material, &sc),
+        BuildingStage::Foundation => draw_construction_foundation(&mut c, &pal, material, &sc),
+        BuildingStage::Frame => draw_construction_frame(&mut c, &pal, material, &sc),
+        BuildingStage::Walls => draw_construction_walls(&mut c, &pal, material, &sc),
+        BuildingStage::Roof => draw_construction_roof(&mut c, &pal, material, &sc),
+        // Complete is served by the finished building sheet.
+        BuildingStage::Complete => {}
+    }
+    c.apply_outline(outline);
+    c
+}
+
+fn draw_stake(c: &mut PixelCanvas, x: i32, y: i32, h: i32, sc: &StageColors) {
+    c.fill_rect(x, y, 1, h, sc.stake_dark);
+    c.set(x, y, sc.stake_light);
+    c.set(x, y + 1, sc.stake);
+}
+
+fn draw_ground_contact(c: &mut PixelCanvas, sc: &StageColors) {
+    c.fill_rect(2, 24, 24, 2, sc.dirt_dark);
+    c.fill_rect(3, 24, 22, 1, sc.dirt);
+}
+
+fn draw_stage_sill(c: &mut PixelCanvas, pal: &BuildingPalette, material: BuildingMaterial) {
+    match construction_family(material) {
+        ConstructionFamily::Wood => {
+            c.fill_rect(5, 23, 18, 2, pal.wood_dark);
+            c.fill_rect(5, 23, 18, 1, pal.wood);
+        }
+        ConstructionFamily::Masonry => {
+            c.fill_rect(5, 23, 18, 2, pal.stone);
+            c.fill_rect(5, 23, 18, 1, shade(pal.stone, 1.14));
+        }
+        ConstructionFamily::Steel => {
+            c.fill_rect(5, 23, 18, 2, pal.metal);
+            c.fill_rect(5, 23, 18, 1, pal.wall_light);
+        }
+    }
+}
+
+/// Door and window holes are painted as dark interiors, not holes, so the
+/// stage reads as a building under construction rather than lace.
+fn draw_stage_openings(
+    c: &mut PixelCanvas,
+    pal: &BuildingPalette,
+    material: BuildingMaterial,
+    door_top: i32,
+) {
+    let interior = rgba(38, 33, 30);
+    let casing = if construction_family(material) == ConstructionFamily::Steel {
+        pal.metal
+    } else {
+        pal.wood_dark
+    };
+    let window_y = door_top - 5;
+    c.fill_rect(7, window_y, 4, 3, interior);
+    c.fill_rect(7, window_y - 1, 4, 1, casing);
+    c.set(9, window_y + 1, casing);
+    c.fill_rect(11, door_top, 5, 24 - door_top, interior);
+    c.fill_rect(10, door_top - 1, 1, 25 - door_top, casing);
+    c.fill_rect(16, door_top - 1, 1, 25 - door_top, casing);
+    c.fill_rect(10, door_top - 1, 7, 1, casing);
+}
+
+/// Stage 0: surveyed ground plot. Cleared dirt, stakes, string outline and a
+/// culture-accent flag. No structure yet, so the frame stays low in the cell.
+fn draw_construction_plot(
+    c: &mut PixelCanvas,
+    pal: &BuildingPalette,
+    material: BuildingMaterial,
+    sc: &StageColors,
+) {
+    if material.is_primitive() {
+        draw_primitive_plot(c, pal, sc);
+        return;
+    }
+    // Footprint widens toward the viewer like a raked building pad.
+    for (y, x, w) in [
+        (18, 9, 10),
+        (19, 8, 12),
+        (20, 6, 16),
+        (21, 5, 18),
+        (22, 4, 20),
+        (23, 4, 20),
+        (24, 5, 18),
+    ] {
+        c.fill_rect(x, y, w, 1, sc.dirt);
+    }
+    // Rake marks, turned soil and a lighter sunlit edge.
+    c.fill_rect(5, 21, 18, 1, sc.dirt_light);
+    for x in [8, 12, 17, 21] {
+        c.fill_rect(x, 22, 1, 1, sc.dirt_dark);
+    }
+    for (x, y) in [(9, 23), (15, 20), (19, 23), (11, 19), (22, 20)] {
+        c.set(x, y, sc.dirt_light);
+    }
+    // Spoil pile and cut stubble at the corners.
+    c.fill_rect(2, 22, 3, 2, sc.dirt_dark);
+    c.set(3, 21, sc.dirt_light);
+    for (x, y) in [(2, 19), (26, 21), (26, 25), (1, 25)] {
+        c.set(x, y, sc.dirt_dark);
+    }
+    // Corner stakes and the string outline between them.
+    draw_stake(c, 6, 15, 4, sc);
+    draw_stake(c, 21, 12, 7, sc);
+    draw_stake(c, 3, 21, 4, sc);
+    draw_stake(c, 24, 21, 4, sc);
+    draw_line(c, 6, 16, 21, 16, sc.string);
+    draw_line(c, 3, 22, 24, 22, sc.string);
+    draw_line(c, 6, 16, 3, 22, sc.string);
+    draw_line(c, 21, 16, 24, 22, sc.string);
+    // Surveyor flag in the culture accent.
+    c.fill_rect(22, 12, 4, 2, pal.accent);
+    c.set(25, 13, shade(pal.accent, 0.72));
+}
+
+/// Stage 1: trench and footing. Fieldstone plus a timber sill for organic
+/// families, staggered masonry courses for stone/brick/concrete, and a rebar
+/// pad for steel-and-glass.
+fn draw_construction_foundation(
+    c: &mut PixelCanvas,
+    pal: &BuildingPalette,
+    material: BuildingMaterial,
+    sc: &StageColors,
+) {
+    if material.is_primitive() {
+        draw_primitive_foundation(c, pal, sc);
+        return;
+    }
+    draw_ground_contact(c, sc);
+    // Open trench with a darker floor.
+    c.fill_rect(5, 20, 18, 4, sc.dirt_dark);
+    c.fill_rect(6, 21, 16, 3, shade(sc.dirt_dark, 0.74));
+
+    match construction_family(material) {
+        ConstructionFamily::Wood => {
+            // Rough fieldstone footing.
+            for i in 0..6 {
+                let x = 5 + i * 3;
+                c.fill_rect(x, 21, 3, 3, mix(pal.stone, sc.dirt, 0.18));
+                c.set(x, 21, shade(pal.stone, 1.12));
+            }
+            // Timber sill laid on the stones, ends proud of the footprint.
+            c.fill_rect(4, 19, 20, 2, pal.wood);
+            c.fill_rect(4, 19, 20, 1, mix(pal.wood, rgba(214, 170, 112), 0.35));
+            c.fill_rect(4, 20, 20, 1, pal.wood_dark);
+            // Corner post stubs (the frame stage grows out of these).
+            c.fill_rect(6, 16, 2, 3, pal.wood_dark);
+            c.fill_rect(20, 16, 2, 3, pal.wood_dark);
+            c.set(6, 16, pal.wood);
+            c.set(20, 16, pal.wood);
+            // Spoil heap.
+            c.fill_rect(22, 22, 3, 2, sc.dirt_dark);
+            c.set(23, 21, sc.dirt_light);
+        }
+        ConstructionFamily::Masonry => {
+            // Dressed block footing with staggered joints.
+            c.fill_rect(5, 20, 18, 4, pal.wall);
+            c.fill_rect(5, 20, 18, 1, pal.wall_light);
+            c.fill_rect(5, 23, 18, 1, pal.wall_dark);
+            for x in [9, 14, 19] {
+                c.fill_rect(x, 20, 1, 2, pal.wall_dark);
+            }
+            for x in [7, 12, 17, 21] {
+                c.fill_rect(x, 22, 1, 1, pal.wall_dark);
+            }
+            // First courses rising at both corners.
+            c.fill_rect(5, 17, 3, 3, pal.wall);
+            c.fill_rect(20, 17, 3, 3, pal.wall);
+            c.fill_rect(5, 17, 3, 1, pal.wall_light);
+            c.fill_rect(20, 17, 3, 1, pal.wall_light);
+            c.fill_rect(5, 19, 3, 1, pal.wall_dark);
+            c.fill_rect(20, 19, 3, 1, pal.wall_dark);
+            // Mortar board and a few loose blocks.
+            c.fill_rect(12, 16, 4, 1, pal.wood);
+            c.fill_rect(23, 22, 2, 1, pal.wall_dark);
+            c.set(24, 21, pal.wall_light);
+        }
+        ConstructionFamily::Steel => {
+            // Concrete pad with formwork joints.
+            c.fill_rect(4, 20, 20, 4, pal.wall);
+            c.fill_rect(4, 20, 20, 1, pal.wall_light);
+            c.fill_rect(4, 23, 20, 1, pal.wall_dark);
+            for x in [8, 13, 18] {
+                c.fill_rect(x, 20, 1, 3, pal.wall_dark);
+            }
+            // Rebar cage and anchor plates.
+            for x in [7, 11, 15, 19] {
+                c.fill_rect(x, 15, 1, 5, sc.rust);
+                c.set(x, 15, shade(sc.rust, 1.2));
+            }
+            c.fill_rect(6, 17, 15, 1, sc.rust);
+            for x in [6, 10, 14, 18] {
+                c.fill_rect(x, 19, 3, 1, pal.metal);
+            }
+        }
+    }
+}
+
+/// Stage 2: skeleton. Posts and top plate plus rafters, with light scaffolding
+/// outside the footprint. Wood shows braced timber, masonry shows stone piers
+/// under a timber plate, steel shows columns and truss diagonals.
+fn draw_construction_frame(
+    c: &mut PixelCanvas,
+    pal: &BuildingPalette,
+    material: BuildingMaterial,
+    sc: &StageColors,
+) {
+    if material.is_primitive() {
+        draw_primitive_frame(c, pal, sc);
+        return;
+    }
+    draw_ground_contact(c, sc);
+    let fam = construction_family(material);
+    let rafter = if fam == ConstructionFamily::Steel {
+        pal.metal
+    } else {
+        pal.wood_dark
+    };
+    let plate = if fam == ConstructionFamily::Masonry {
+        pal.wood_dark
+    } else {
+        rafter
+    };
+
+    // Rafters first so the plate and posts sit in front of them.
+    draw_line(c, 14, 2, 4, 8, rafter);
+    draw_line(c, 14, 2, 8, 8, rafter);
+    draw_line(c, 14, 2, 20, 8, rafter);
+    draw_line(c, 14, 2, 24, 8, rafter);
+    c.fill_rect(13, 2, 3, 1, rafter);
+    // King post and ridge tie.
+    c.fill_rect(14, 3, 1, 4, plate);
+
+    match fam {
+        ConstructionFamily::Wood => {
+            for x in [6, 11, 17, 21] {
+                c.fill_rect(x, 8, 2, 15, pal.wood_dark);
+                c.fill_rect(x, 8, 1, 15, pal.wood);
+            }
+            // Diagonal braces from the corner posts to the plate.
+            draw_line(c, 8, 14, 12, 9, pal.wood_dark);
+            draw_line(c, 20, 14, 16, 9, pal.wood_dark);
+            // Plate.
+            c.fill_rect(5, 6, 18, 2, pal.wood_dark);
+            c.fill_rect(5, 6, 18, 1, mix(pal.wood, rgba(218, 178, 118), 0.30));
+            // Lumber stack.
+            c.fill_rect(22, 22, 4, 1, pal.wood);
+            c.fill_rect(22, 21, 3, 1, pal.wood_dark);
+        }
+        ConstructionFamily::Masonry => {
+            for x in [5, 20] {
+                c.fill_rect(x, 8, 3, 15, pal.stone);
+                c.fill_rect(x, 8, 1, 15, shade(pal.stone, 1.12));
+                for y in [12, 16, 20] {
+                    c.fill_rect(x, y, 3, 1, shade(pal.stone, 0.76));
+                }
+            }
+            // Intermediate brick/stone piers keep the frame from reading empty.
+            for x in [11, 16] {
+                c.fill_rect(x, 12, 2, 11, pal.wall);
+                c.fill_rect(x, 12, 1, 11, pal.wall_light);
+            }
+            // Timber lintel/plate over the piers.
+            c.fill_rect(4, 6, 20, 2, plate);
+            c.fill_rect(4, 6, 20, 1, mix(plate, rgba(206, 168, 110), 0.28));
+            // Brick stack.
+            c.fill_rect(22, 22, 4, 1, pal.wall);
+            c.fill_rect(23, 21, 2, 1, pal.wall_light);
+        }
+        ConstructionFamily::Steel => {
+            for x in [6, 20] {
+                c.fill_rect(x, 7, 2, 16, pal.metal);
+                c.fill_rect(x, 7, 1, 16, pal.wall_light);
+                // I-beam flanges.
+                c.fill_rect(x - 1, 12, 4, 1, pal.metal);
+                c.fill_rect(x - 1, 19, 4, 1, pal.metal);
+            }
+            // Steel plate and truss diagonals.
+            c.fill_rect(4, 6, 20, 2, pal.metal);
+            c.fill_rect(4, 6, 20, 1, pal.wall_light);
+            draw_line(c, 8, 8, 12, 5, pal.metal);
+            draw_line(c, 20, 8, 16, 5, pal.metal);
+            // Stacked beams.
+            c.fill_rect(21, 22, 5, 1, pal.metal);
+            c.fill_rect(22, 21, 3, 1, pal.wall_light);
+        }
+    }
+
+    // Scaffolding outside the footprint, plus a ladder to the plate.
+    draw_stage_scaffold(c, sc, 8, 2, 25, 24);
+    draw_line(c, 24, 9, 24, 8, sc.scaffold_dark);
+    for y in (10..23).step_by(2) {
+        c.set(23, y, sc.scaffold_dark);
+    }
+}
+
+fn draw_stage_scaffold(
+    c: &mut PixelCanvas,
+    sc: &StageColors,
+    top_y: i32,
+    left: i32,
+    right: i32,
+    bottom: i32,
+) {
+    for x in [left, right] {
+        c.fill_rect(x, top_y, 2, bottom - top_y, sc.scaffold_dark);
+        c.fill_rect(x, top_y, 1, bottom - top_y, sc.scaffold);
+        c.fill_rect(x - 1, bottom, 3, 1, sc.scaffold_dark);
+    }
+    for y in [top_y + 3, top_y + 9] {
+        c.fill_rect(left, y, right - left + 2, 1, sc.scaffold);
+        c.fill_rect(left, y + 1, right - left + 2, 1, sc.scaffold_dark);
+    }
+    draw_line(c, left + 1, top_y + 8, right, top_y + 2, sc.scaffold_dark);
+}
+
+/// Stage 3: partial walls. Left bay rises to the eaves, right bay is still
+/// short, with exposed studs above it. Door and window openings are roughed in.
+fn draw_construction_walls(
+    c: &mut PixelCanvas,
+    pal: &BuildingPalette,
+    material: BuildingMaterial,
+    sc: &StageColors,
+) {
+    if material.is_primitive() {
+        draw_primitive_walls(c, pal, material, sc);
+        return;
+    }
+    draw_ground_contact(c, sc);
+    draw_stage_sill(c, pal, material);
+
+    // Main wall bay and the unfinished right-hand return.
+    c.fill_rect(6, 9, 10, 14, pal.wall);
+    c.fill_rect(16, 13, 6, 10, pal.wall);
+    let seed = material.index() as u32 * 131;
+    clad_walls(c, pal.wall, pal, material, seed);
+
+    draw_stage_openings(c, pal, material, 17);
+
+    // Exposed studs / rebar over the unfinished bay and the eaves plate.
+    let exposed = if construction_family(material) == ConstructionFamily::Steel {
+        pal.metal
+    } else {
+        rgba(150, 110, 66)
+    };
+    for x in [17, 19, 21] {
+        c.fill_rect(x, 9, 1, 4, exposed);
+    }
+    c.fill_rect(15, 8, 7, 1, exposed);
+    c.fill_rect(6, 8, 10, 1, exposed);
+
+    // Culture-tinted trim chip on the wall plate.
+    c.set(7, 8, pal.accent);
+    c.set(13, 8, pal.accent);
+}
+
+/// Stage 4: full walls plus a half-laid roof. The left slope is shingled, the
+/// right slope is still open rafters with a scaffold walk-board.
+fn draw_construction_roof(
+    c: &mut PixelCanvas,
+    pal: &BuildingPalette,
+    material: BuildingMaterial,
+    sc: &StageColors,
+) {
+    if material.is_primitive() {
+        draw_primitive_roof(c, pal, material, sc);
+        return;
+    }
+    draw_ground_contact(c, sc);
+    draw_stage_sill(c, pal, material);
+
+    // Complete wall box up to the eaves.
+    c.fill_rect(6, 11, 16, 12, pal.wall);
+    let seed = material.index() as u32 * 131 + 7;
+    clad_walls(c, pal.wall, pal, material, seed);
+    draw_stage_openings(c, pal, material, 18);
+
+    let fam = construction_family(material);
+    let rafter = if fam == ConstructionFamily::Steel {
+        pal.metal
+    } else {
+        pal.wood_dark
+    };
+    // Exposed rafters on both slopes.
+    draw_line(c, 14, 2, 4, 10, rafter);
+    draw_line(c, 14, 2, 9, 10, rafter);
+    draw_line(c, 14, 2, 19, 10, rafter);
+    draw_line(c, 14, 2, 24, 10, rafter);
+    c.fill_rect(13, 2, 3, 1, rafter);
+    c.fill_rect(14, 3, 1, 3, rafter);
+
+    // Left slope: shingles laid ridge-to-eaves.
+    for y in 3..=10 {
+        let span = (y - 2) * 10 / 9;
+        let x0 = 14 - span;
+        c.fill_rect(x0, y, span, 1, if y % 2 == 0 { pal.roof_dark } else { pal.roof });
+        c.set(x0, y, pal.roof_hi);
+    }
+    // Right slope: only the first two courses are on.
+    for y in 3..=4 {
+        let span = (y - 2) * 10 / 9;
+        c.fill_rect(15, y, span, 1, pal.roof);
+        c.set(14 + span, y, pal.roof_hi);
+    }
+    // Ridge cap.
+    c.fill_rect(13, 2, 3, 1, pal.roof_hi);
+
+    // Scaffold tower and roof walk-board on the unfinished slope.
+    draw_stage_scaffold(c, sc, 6, 25, 26, 24);
+    c.fill_rect(17, 8, 8, 1, sc.scaffold);
+    c.fill_rect(17, 9, 8, 1, sc.scaffold_dark);
+    c.fill_rect(20, 7, 2, 1, pal.roof);
+    // Tiles/bucket waiting on the ground.
+    c.fill_rect(22, 22, 3, 2, pal.roof_dark);
+    c.set(23, 21, pal.roof_hi);
+}
+
+// --- Primitive round-hut staging ------------------------------------------
+// Stone & Fire and Agriculture finish as round tents/huts, so their stages
+// use a circular plan instead of the rectangular frame used by later eras.
+// That keeps the hand-off to `Complete` coherent.
+
+fn ring_points(cx: i32, cy: i32, rx: i32, ry: i32, n: usize) -> Vec<(i32, i32)> {
+    (0..n)
+        .map(|i| {
+            let a = i as f32 / n as f32 * std::f32::consts::TAU;
+            (
+                cx + (a.cos() * rx as f32).round() as i32,
+                cy + (a.sin() * ry as f32).round() as i32,
+            )
+        })
+        .collect()
+}
+
+fn draw_ring_string(c: &mut PixelCanvas, ring: &[(i32, i32)], col: [u8; 4]) {
+    for i in 0..ring.len() {
+        let a = ring[i];
+        let b = ring[(i + 1) % ring.len()];
+        draw_line(c, a.0, a.1, b.0, b.1, col);
+    }
+}
+
+fn draw_primitive_plot(c: &mut PixelCanvas, pal: &BuildingPalette, sc: &StageColors) {
+    // Round cleared pad with raked rings of turned soil.
+    c.fill_circle(14, 21, 8, sc.dirt_dark);
+    c.fill_circle(14, 20, 7, sc.dirt);
+    c.fill_circle(14, 20, 5, mix(sc.dirt, sc.dirt_light, 0.32));
+    for (x, y) in [(9, 22), (11, 24), (18, 21), (19, 18), (14, 25), (13, 17)] {
+        c.set(x, y, sc.dirt_dark);
+    }
+    // Stakes on the circle, string ring, culture flag at the back.
+    let ring = ring_points(14, 20, 8, 4, 8);
+    for (i, &(x, y)) in ring.iter().enumerate() {
+        if i % 2 == 0 {
+            draw_stake(c, x, y - 3, 4, sc);
+        } else {
+            c.set(x, y, sc.stake_dark);
+        }
+    }
+    draw_ring_string(c, &ring, sc.string);
+    c.fill_rect(18, 12, 4, 2, pal.accent);
+    c.set(21, 13, shade(pal.accent, 0.72));
+    // Spoil heap beyond the ring.
+    c.fill_rect(23, 22, 3, 2, sc.dirt_dark);
+    c.set(24, 21, sc.dirt_light);
+}
+
+fn draw_primitive_foundation(c: &mut PixelCanvas, pal: &BuildingPalette, sc: &StageColors) {
+    draw_ground_contact(c, sc);
+    // Circular trench and floor.
+    c.fill_circle(14, 21, 8, sc.dirt_dark);
+    c.fill_circle(14, 21, 6, shade(sc.dirt_dark, 0.72));
+    // Fieldstone ring.
+    let stones = ring_points(14, 20, 7, 3, 14);
+    for (i, &(x, y)) in stones.iter().enumerate() {
+        let col = if i % 3 == 0 {
+            shade(pal.stone, 1.12)
+        } else {
+            pal.stone
+        };
+        c.fill_rect(x - 1, y - 1, 2, 2, col);
+        c.set(x - 1, y - 1, shade(col, 1.1));
+    }
+    // Timber sill ring laid inside the stones.
+    let sill = ring_points(14, 20, 6, 2, 12);
+    draw_ring_string(c, &sill, pal.wood);
+    // Side wall stubs and a rubble heap.
+    c.fill_rect(7, 15, 1, 3, pal.wood_dark);
+    c.fill_rect(20, 15, 1, 3, pal.wood_dark);
+    c.set(7, 15, pal.wood);
+    c.set(20, 15, pal.wood);
+    c.fill_rect(22, 22, 3, 2, sc.dirt_dark);
+    c.set(23, 21, sc.dirt_light);
+}
+
+fn draw_primitive_frame(c: &mut PixelCanvas, pal: &BuildingPalette, sc: &StageColors) {
+    draw_ground_contact(c, sc);
+    let eaves = ring_points(14, 18, 7, 3, 10);
+    // Conical rafter crown from the apex to the eave ring.
+    for &(x, y) in &eaves {
+        draw_line(c, 14, 2, x, y, pal.wood_dark);
+    }
+    // Ring beam and the posts that carry it.
+    draw_ring_string(c, &eaves, pal.wood);
+    for (i, &(x, y)) in eaves.iter().enumerate() {
+        if i % 2 == 0 {
+            c.fill_rect(x, y, 1, 24 - y, pal.wood_dark);
+            c.set(x, y, pal.wood);
+        }
+    }
+    // Lashed apex and a couple of brace poles.
+    c.fill_rect(13, 2, 3, 2, pal.wood_dark);
+    c.set(14, 2, mix(pal.wood, rgba(224, 186, 128), 0.4));
+    draw_line(c, 7, 21, 11, 17, pal.wood_dark);
+    draw_line(c, 21, 21, 17, 17, pal.wood_dark);
+    // Lean-poles instead of a full scaffold cage, so the cone stays readable.
+    draw_line(c, 3, 24, 8, 11, sc.scaffold_dark);
+    draw_line(c, 24, 24, 19, 11, sc.scaffold_dark);
+    c.fill_rect(2, 20, 2, 1, sc.scaffold);
+    c.fill_rect(23, 20, 2, 1, sc.scaffold);
+    // Lumber stack.
+    c.fill_rect(22, 22, 4, 1, pal.wood);
+    c.fill_rect(22, 21, 3, 1, pal.wood_dark);
+}
+
+fn draw_primitive_drum(
+    c: &mut PixelCanvas,
+    pal: &BuildingPalette,
+    material: BuildingMaterial,
+    top: i32,
+) {
+    for y in top..=24 {
+        let hw = 5 + ((y - top) * 3) / (24 - top).max(1);
+        c.fill_rect(14 - hw, y, hw * 2, 1, pal.wall);
+    }
+    let seed = material.index() as u32 * 131 + 3;
+    clad_walls(c, pal.wall, pal, material, seed);
+    // Curved rim keeps the drum from reading as a rectangular wall box.
+    draw_ring_string(c, &ring_points(14, top, 5, 1, 10), shade(pal.wall_light, 0.94));
+}
+
+fn draw_primitive_walls(
+    c: &mut PixelCanvas,
+    pal: &BuildingPalette,
+    material: BuildingMaterial,
+    sc: &StageColors,
+) {
+    draw_ground_contact(c, sc);
+    draw_primitive_drum(c, pal, material, 11);
+    let interior = rgba(38, 33, 30);
+    // Hide flap / wattle door at the front and one smoke window.
+    c.fill_rect(11, 18, 5, 6, interior);
+    c.fill_rect(10, 17, 7, 1, pal.wood_dark);
+    c.fill_rect(8, 14, 3, 3, interior);
+    c.fill_rect(8, 13, 3, 1, pal.wood_dark);
+    // Exposed roof poles above the unfinished rim.
+    for x in [9, 12, 16, 19] {
+        c.fill_rect(x, 8, 1, 4, rgba(150, 110, 66));
+    }
+    c.fill_rect(8, 8, 5, 1, mix(pal.wood, rgba(214, 180, 124), 0.35));
+    c.set(10, 10, pal.accent);
+    c.set(17, 10, pal.accent);
+}
+
+fn draw_primitive_roof(
+    c: &mut PixelCanvas,
+    pal: &BuildingPalette,
+    material: BuildingMaterial,
+    sc: &StageColors,
+) {
+    draw_ground_contact(c, sc);
+    draw_primitive_drum(c, pal, material, 11);
+    let interior = rgba(38, 33, 30);
+    c.fill_rect(11, 19, 5, 5, interior);
+    c.fill_rect(10, 18, 7, 1, pal.wood_dark);
+    c.fill_rect(8, 15, 3, 3, interior);
+    c.fill_rect(8, 14, 3, 1, pal.wood_dark);
+
+    // Exposed cone rafters.
+    for &(x, y) in &ring_points(14, 11, 8, 1, 10) {
+        draw_line(c, 14, 2, x, y, pal.wood_dark);
+    }
+    // Left half thatched, right half still open (plus two ridge courses).
+    for y in 3..=11 {
+        let span = (y - 2) * 8 / 9;
+        let x0 = 14 - span;
+        c.fill_rect(
+            x0,
+            y,
+            span,
+            1,
+            if y % 2 == 0 {
+                pal.roof_dark
+            } else {
+                pal.roof
+            },
+        );
+        c.set(x0, y, pal.roof_hi);
+    }
+    for y in 3..=4 {
+        let span = (y - 2) * 8 / 9;
+        c.fill_rect(15, y, span, 1, pal.roof);
+        c.set(14 + span, y, pal.roof_hi);
+    }
+    c.fill_rect(13, 2, 3, 1, pal.roof_hi);
+
+    // Single ladder pole and a thatch walk-board on the open slope.
+    c.fill_rect(25, 6, 2, 19, sc.scaffold_dark);
+    c.fill_rect(25, 6, 1, 19, sc.scaffold);
+    for y in (8..24).step_by(3) {
+        c.fill_rect(24, y, 3, 1, sc.scaffold_dark);
+    }
+    c.fill_rect(18, 8, 7, 1, sc.scaffold);
+    c.fill_rect(18, 9, 7, 1, sc.scaffold_dark);
+    c.fill_rect(22, 22, 3, 2, pal.roof_dark);
+    c.set(23, 21, pal.roof_hi);
 }
 
 fn draw_hearth_building(
@@ -7316,6 +8237,151 @@ mod tests {
     }
 
     #[test]
+    fn construction_stage_progress_thresholds() {
+        use BuildingStage::*;
+        assert_eq!(BuildingStage::from_progress(0.0), Plot);
+        assert_eq!(BuildingStage::from_progress(0.079), Plot);
+        assert_eq!(BuildingStage::from_progress(0.08), Foundation);
+        assert_eq!(BuildingStage::from_progress(0.249), Foundation);
+        assert_eq!(BuildingStage::from_progress(0.25), Frame);
+        assert_eq!(BuildingStage::from_progress(0.499), Frame);
+        assert_eq!(BuildingStage::from_progress(0.50), Walls);
+        assert_eq!(BuildingStage::from_progress(0.749), Walls);
+        assert_eq!(BuildingStage::from_progress(0.75), Roof);
+        assert_eq!(BuildingStage::from_progress(0.949), Roof);
+        assert_eq!(BuildingStage::from_progress(0.95), Complete);
+        assert_eq!(BuildingStage::from_progress(1.0), Complete);
+        // Out-of-range and non-finite progress is handled without panicking.
+        assert_eq!(BuildingStage::from_progress(-1.0), Plot);
+        assert_eq!(BuildingStage::from_progress(f32::NEG_INFINITY), Plot);
+        assert_eq!(BuildingStage::from_progress(2.0), Complete);
+        assert_eq!(BuildingStage::from_progress(f32::INFINITY), Complete);
+        assert_eq!(BuildingStage::from_progress(f32::NAN), Plot);
+
+        // Progress can only move a building forward, never back a stage.
+        let mut prev = BuildingStage::Plot.index();
+        for i in 0..=1000 {
+            let idx = BuildingStage::from_progress(i as f32 / 1000.0).index();
+            assert!(idx >= prev, "stage regressed at {i}/1000");
+            prev = idx;
+        }
+        assert_eq!(prev, BuildingStage::Complete.index());
+    }
+
+    #[test]
+    fn construction_stage_budget_and_mapping() {
+        assert_eq!(CONSTRUCTION_STAGES, BuildingStage::ART_STAGES);
+        assert_eq!(CONSTRUCTION_STAGE_FRAMES, 160);
+        assert_eq!(
+            CONSTRUCTION_SHEET_FRAMES,
+            CONSTRUCTION_SHEET_COLS * CONSTRUCTION_SHEET_ROWS
+        );
+        assert!(CONSTRUCTION_STAGE_FRAMES <= CONSTRUCTION_SHEET_FRAMES);
+        assert!(
+            CONSTRUCTION_SHEET_FRAMES - CONSTRUCTION_STAGE_FRAMES >= 16,
+            "stage sheet lost its headroom"
+        );
+
+        // Stage art must not consume a single cell of the finished-building
+        // sheet: the existing 84-cell headroom stays intact.
+        assert_eq!(BUILDING_VARIANT_FRAMES, 1056);
+        assert_eq!(BUILDING_VARIANT_FRAMES + BUILDING_OVERLAY_FRAMES, 1068);
+        assert!(BUILDING_SHEET_FRAMES - (BUILDING_VARIANT_FRAMES + BUILDING_OVERLAY_FRAMES) >= 64);
+
+        let mut seen = [false; CONSTRUCTION_SHEET_FRAMES];
+        for stage in [
+            BuildingStage::Plot,
+            BuildingStage::Foundation,
+            BuildingStage::Frame,
+            BuildingStage::Walls,
+            BuildingStage::Roof,
+        ] {
+            for &material in &BuildingMaterial::ALL {
+                for &cult in &ALL_CULTURES {
+                    let idx = construction_frame_index(stage, material, cult);
+                    assert!(idx < CONSTRUCTION_SHEET_FRAMES);
+                    assert!(!seen[idx], "duplicate construction frame index {idx}");
+                    seen[idx] = true;
+                }
+            }
+        }
+        assert_eq!(
+            seen.iter().filter(|v| **v).count(),
+            CONSTRUCTION_STAGE_FRAMES
+        );
+        // Stable layout: stage-major, then material, then culture.
+        assert_eq!(
+            construction_frame_index(BuildingStage::Plot, BuildingMaterial::Hide, ALL_CULTURES[0]),
+            0
+        );
+        assert_eq!(
+            construction_frame_index(
+                BuildingStage::Roof,
+                BuildingMaterial::SteelGlass,
+                ALL_CULTURES[3]
+            ),
+            CONSTRUCTION_STAGE_FRAMES - 1
+        );
+    }
+
+    #[test]
+    fn construction_stage_art_is_readable_and_distinct() {
+        let stages = [
+            BuildingStage::Plot,
+            BuildingStage::Foundation,
+            BuildingStage::Frame,
+            BuildingStage::Walls,
+            BuildingStage::Roof,
+        ];
+        for &material in &BuildingMaterial::ALL {
+            for &cult in &ALL_CULTURES {
+                let canvases: Vec<PixelCanvas> = stages
+                    .iter()
+                    .map(|&stage| make_construction_stage(stage, material, cult, [0; 4]))
+                    .collect();
+                for (stage, c) in stages.iter().zip(canvases.iter()) {
+                    let (opaque, bbox, colors, _, _) = sprite_stats(c);
+                    assert!(
+                        opaque > 60,
+                        "{stage:?}/{material:?}/{cult:?} is nearly empty: {opaque} px"
+                    );
+                    assert!(
+                        colors >= 5,
+                        "{stage:?}/{material:?}/{cult:?} is flat: {colors} colours"
+                    );
+                    // Keep the frame inside the 32x32 cell and on the same
+                    // bottom baseline as the finished building art.
+                    assert!(bbox[2] <= 27 && bbox[3] <= 27, "{stage:?} overflows its cell");
+                    assert!(bbox[3] >= 20, "{stage:?} floats above the footprint");
+                }
+                for i in 0..canvases.len() - 1 {
+                    let diff = canvas_diff(&canvases[i], &canvases[i + 1]);
+                    assert!(
+                        diff > 200,
+                        "{:?} -> {:?} barely changes at {material:?}/{cult:?}: {diff}",
+                        stages[i],
+                        stages[i + 1]
+                    );
+                }
+                // The roof stage must still read as unfinished next to the
+                // finished building frame it hands over to.
+                let finished = make_building_variant(
+                    BuildingKind::House,
+                    material,
+                    cult,
+                    WealthTier::Comfortable,
+                    [0; 4],
+                );
+                let diff = canvas_diff(&canvases[4], &finished);
+                assert!(
+                    diff > 200,
+                    "Roof and Complete collapse at {material:?}/{cult:?}: {diff}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn humanoid_layers_are_nonempty_and_role_varied() {
         for tier in 0..4 {
             for &cult in &ALL_CULTURES {
@@ -7885,6 +8951,10 @@ mod tests {
         let atlas = SpriteAtlas::build(&ctx);
         assert_eq!(atlas.building_variants.capacity(), BUILDING_SHEET_FRAMES);
         assert_eq!(
+            atlas.construction_stages.capacity(),
+            CONSTRUCTION_SHEET_FRAMES
+        );
+        assert_eq!(
             atlas.humanoid_parts.capacity(),
             HUMAN_SHEET_COLS * HUMAN_SHEET_ROWS
         );
@@ -7901,6 +8971,36 @@ mod tests {
         assert!(frame.uv.min.x >= 0.0 && frame.uv.max.x <= 1.0);
         assert!(frame.uv.min.y >= 0.0 && frame.uv.max.y <= 1.0);
         assert!(frame.uv.width() > 0.0 && frame.uv.height() > 0.0);
+        // Construction stages live in their own sheet, and `Complete` hands
+        // back the exact finished building frame.
+        let walls = atlas.construction_frame(
+            BuildingKind::House,
+            BuildingMaterial::Timber,
+            1,
+            2,
+            BuildingStage::Walls,
+        );
+        assert!(walls.uv.min.x >= 0.0 && walls.uv.max.x <= 1.0);
+        assert!(walls.uv.min.y >= 0.0 && walls.uv.max.y <= 1.0);
+        assert!(walls.uv.width() > 0.0 && walls.uv.height() > 0.0);
+        assert_ne!(walls.uv, frame.uv);
+        let expected = atlas.building_variant_explicit(
+            BuildingKind::House,
+            BuildingMaterial::Timber,
+            CultureStyle::Sunstone,
+            WealthTier::Wealthy,
+        );
+        for (culture, wealth) in [(1, 2), (5, 5)] {
+            let complete = atlas.construction_frame(
+                BuildingKind::House,
+                BuildingMaterial::Timber,
+                culture,
+                wealth,
+                BuildingStage::Complete,
+            );
+            assert!(std::ptr::eq(complete.texture, expected.texture));
+            assert_eq!(complete.uv, expected.uv);
+        }
         let body = atlas.humanoid_body(
             TechEra::Agriculture,
             CultureStyle::Verdant,
@@ -8136,5 +9236,43 @@ mod tests {
         let path = std::env::temp_dir().join("genesis_humanoids_preview.ppm");
         write_ppm(&path, w, hh, &hbuf);
         println!("wrote {}", path.display());
+
+        // Progressive construction matrix: Plot..Roof across, material
+        // families down, with the finished House frame in the last column for
+        // a side-by-side hand-off check.
+        let cscale = 5;
+        let ccell = 32 * cscale;
+        let ccols = 6;
+        let cw = ccols * ccell;
+        let ch = BuildingMaterial::ALL.len() * ccell;
+        let mut cbuf = vec![26u8; cw * ch * 3];
+        for (mi, &material) in BuildingMaterial::ALL.iter().enumerate() {
+            for (si, stage) in BuildingStage::ALL.iter().enumerate() {
+                let canvas = if *stage == BuildingStage::Complete {
+                    make_building_variant(
+                        BuildingKind::House,
+                        material,
+                        CultureStyle::Sunstone,
+                        WealthTier::Comfortable,
+                        [0; 4],
+                    )
+                } else {
+                    make_construction_stage(*stage, material, CultureStyle::Sunstone, [0; 4])
+                };
+                blit_canvas(
+                    &mut cbuf,
+                    cw,
+                    ch,
+                    (si * ccell + 6) as i32,
+                    (mi * ccell + 6) as i32,
+                    &canvas,
+                    [255, 255, 255],
+                    cscale,
+                );
+            }
+        }
+        let cpath = std::env::temp_dir().join("genesis_construction_stages_preview.ppm");
+        write_ppm(&cpath, cw, ch, &cbuf);
+        println!("wrote {}", cpath.display());
     }
 }
