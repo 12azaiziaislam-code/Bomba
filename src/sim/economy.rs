@@ -11,6 +11,7 @@
 //! reads back prices, crafted goods and market events. Nothing here mutates
 //! the planet or the renderer.
 
+use crate::sim::defs;
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
 use std::collections::{BTreeMap, VecDeque};
@@ -51,10 +52,22 @@ pub enum ItemClass {
     Capital,
 }
 
+impl ItemClass {
+    pub fn from_key(key: &str) -> Option<Self> {
+        match key {
+            "food" => Some(ItemClass::Food),
+            "raw_material" => Some(ItemClass::RawMaterial),
+            "manufactured" => Some(ItemClass::Manufactured),
+            "capital" => Some(ItemClass::Capital),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct ItemDef {
     pub id: ItemId,
-    pub name: &'static str,
+    pub name: String,
     pub class: ItemClass,
     /// Long-run average price in wealth units.
     pub base_price: f32,
@@ -74,46 +87,21 @@ impl Default for ItemRegistry {
 }
 
 impl ItemRegistry {
+    /// Build the registry from the validated content pack in [`defs`].
     pub fn new() -> Self {
-        Self {
-            defs: vec![
-                ItemDef {
-                    id: ITEM_FOOD,
-                    name: "Food",
-                    class: ItemClass::Food,
-                    base_price: 1.0,
-                    perishable: true,
-                },
-                ItemDef {
-                    id: ITEM_WOOD,
-                    name: "Wood",
-                    class: ItemClass::RawMaterial,
-                    base_price: 0.8,
-                    perishable: false,
-                },
-                ItemDef {
-                    id: ITEM_ORE,
-                    name: "Ore",
-                    class: ItemClass::RawMaterial,
-                    base_price: 1.4,
-                    perishable: false,
-                },
-                ItemDef {
-                    id: ITEM_GOODS,
-                    name: "Goods",
-                    class: ItemClass::Manufactured,
-                    base_price: 2.6,
-                    perishable: false,
-                },
-                ItemDef {
-                    id: ITEM_TOOLS,
-                    name: "Tools",
-                    class: ItemClass::Capital,
-                    base_price: 3.4,
-                    perishable: false,
-                },
-            ],
-        }
+        let defs = defs::content()
+            .goods
+            .entries()
+            .iter()
+            .map(|good| ItemDef {
+                id: ItemId(good.id),
+                name: good.name.clone(),
+                class: ItemClass::from_key(&good.class).unwrap_or(ItemClass::RawMaterial),
+                base_price: good.base_price,
+                perishable: good.perishable,
+            })
+            .collect();
+        Self { defs }
     }
 
     pub fn def(&self, id: ItemId) -> Option<&ItemDef> {
@@ -221,19 +209,25 @@ impl Inventory {
 // Recipes
 // ---------------------------------------------------------------------------
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum RecipeId {
-    GrowFood,
-    CutWood,
-    MineOre,
-    CraftGoods,
-    MakeTools,
+/// Identifies a recipe. The value is the recipe's deterministic position in
+/// `assets/data/recipes.json`. The named constants below cover the recipes the
+/// engine currently wires into firms and farm/workshop production.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct RecipeId(pub u16);
+
+#[allow(non_upper_case_globals)]
+impl RecipeId {
+    pub const GrowFood: Self = Self(0);
+    pub const CutWood: Self = Self(1);
+    pub const MineOre: Self = Self(2);
+    pub const CraftGoods: Self = Self(3);
+    pub const MakeTools: Self = Self(4);
 }
 
 #[derive(Clone, Debug)]
 pub struct Recipe {
     pub id: RecipeId,
-    pub name: &'static str,
+    pub name: String,
     pub output: ItemId,
     pub output_qty: f32,
     pub inputs: Vec<(ItemId, f32)>,
@@ -273,48 +267,32 @@ impl Recipe {
 }
 
 pub fn default_recipes() -> Vec<Recipe> {
-    vec![
-        Recipe {
-            id: RecipeId::GrowFood,
-            name: "Grow food",
-            output: ITEM_FOOD,
-            output_qty: 4.0,
-            inputs: Vec::new(),
-            labor_days: 3.6,
-        },
-        Recipe {
-            id: RecipeId::CutWood,
-            name: "Cut wood",
-            output: ITEM_WOOD,
-            output_qty: 3.0,
-            inputs: Vec::new(),
-            labor_days: 2.0,
-        },
-        Recipe {
-            id: RecipeId::MineOre,
-            name: "Mine ore",
-            output: ITEM_ORE,
-            output_qty: 2.0,
-            inputs: Vec::new(),
-            labor_days: 2.4,
-        },
-        Recipe {
-            id: RecipeId::CraftGoods,
-            name: "Craft goods",
-            output: ITEM_GOODS,
-            output_qty: 3.0,
-            inputs: vec![(ITEM_WOOD, 2.0), (ITEM_ORE, 1.0)],
-            labor_days: 1.0,
-        },
-        Recipe {
-            id: RecipeId::MakeTools,
-            name: "Make tools",
-            output: ITEM_TOOLS,
-            output_qty: 1.0,
-            inputs: vec![(ITEM_WOOD, 1.0), (ITEM_ORE, 2.0)],
-            labor_days: 1.4,
-        },
-    ]
+    let content = defs::content();
+    content
+        .recipes
+        .entries()
+        .iter()
+        .map(|recipe| {
+            let inputs = recipe
+                .inputs
+                .iter()
+                .filter_map(|input| {
+                    content
+                        .goods
+                        .id_of(&input.good)
+                        .map(|id| (ItemId(id), input.qty))
+                })
+                .collect();
+            Recipe {
+                id: RecipeId(recipe.id),
+                name: recipe.name.clone(),
+                output: ItemId(content.goods.id_of(&recipe.output).unwrap_or(0)),
+                output_qty: recipe.output_qty,
+                inputs,
+                labor_days: recipe.labor_days,
+            }
+        })
+        .collect()
 }
 
 // ---------------------------------------------------------------------------
@@ -1642,6 +1620,29 @@ mod tests {
         assert_eq!(economy.ledger.balance(worker), 100);
         assert_eq!(economy.ledger.total(), supply_before);
         assert!(economy.ledger.check());
+    }
+
+    #[test]
+    fn item_registry_is_loaded_from_validated_content() {
+        let registry = ItemRegistry::new();
+        assert_eq!(registry.len(), 5);
+        assert_eq!(registry.get(ITEM_FOOD).name, "Food");
+        assert_eq!(registry.get(ITEM_WOOD).class, ItemClass::RawMaterial);
+        assert_eq!(registry.get(ITEM_TOOLS).class, ItemClass::Capital);
+        assert_eq!(registry.def(ItemId(0)).unwrap().base_price, 1.0);
+        assert_eq!(registry.def(ItemId(4)).unwrap().name, "Tools");
+    }
+
+    #[test]
+    fn recipe_ids_match_the_data_pack_order() {
+        let recipes = default_recipes();
+        let by_id = |id| recipes.iter().find(|r| r.id == id).unwrap();
+        assert_eq!(by_id(RecipeId::GrowFood).output, ITEM_FOOD);
+        assert_eq!(by_id(RecipeId::CutWood).output, ITEM_WOOD);
+        assert_eq!(by_id(RecipeId::MineOre).output, ITEM_ORE);
+        assert_eq!(by_id(RecipeId::CraftGoods).output, ITEM_GOODS);
+        assert_eq!(by_id(RecipeId::MakeTools).output, ITEM_TOOLS);
+        assert_eq!(by_id(RecipeId::CraftGoods).inputs.len(), 2);
     }
 
     #[test]

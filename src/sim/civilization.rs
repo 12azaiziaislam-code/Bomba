@@ -4,6 +4,7 @@ use crate::sim::brain::Discovery;
 use crate::sim::agriculture::{
     AgriOutput, Agriculture, FarmSite, TribeAgriInput,
 };
+use crate::sim::defs;
 use crate::sim::economy::{
     money_from_units, money_to_units, Economy, TribeEconomyInput, ITEM_FOOD,
 };
@@ -153,6 +154,31 @@ pub enum BuildingKind {
 }
 
 impl BuildingKind {
+    /// Stable key used by `assets/data/buildings.json`.
+    pub fn key(self) -> &'static str {
+        match self {
+            BuildingKind::Hearth => "hearth",
+            BuildingKind::Hut => "hut",
+            BuildingKind::House => "house",
+            BuildingKind::Estate => "estate",
+            BuildingKind::FarmPlot => "farm_plot",
+            BuildingKind::Barn => "barn",
+            BuildingKind::Clinic => "clinic",
+            BuildingKind::Academy => "academy",
+            BuildingKind::Workshop => "workshop",
+            BuildingKind::Lab => "lab",
+            BuildingKind::Market => "market",
+            BuildingKind::Launchpad => "launchpad",
+        }
+    }
+
+    fn content_def(self) -> &'static defs::BuildingDef {
+        defs::content()
+            .buildings
+            .get(self.key())
+            .expect("BuildingKind key must exist in the validated content pack")
+    }
+
     pub fn is_home(self) -> bool {
         matches!(
             self,
@@ -161,85 +187,38 @@ impl BuildingKind {
     }
 
     pub fn home_capacity(self) -> usize {
-        match self {
-            BuildingKind::Hut => 3,
-            BuildingKind::House => 5,
-            BuildingKind::Estate => 8,
-            _ => 0,
-        }
+        self.content_def().home_capacity as usize
     }
 
     /// Footprint in world tiles. Placement uses this for spacing and the
     /// renderer uses it for scale. The authoritative shape is stored on the
     /// building as a [`TileRect`].
     pub fn footprint_tiles(self) -> f32 {
-        match self {
-            BuildingKind::Hearth => 1.0,
-            BuildingKind::Hut => 2.0,
-            BuildingKind::House => 2.0,
-            BuildingKind::Estate => 3.0,
-            BuildingKind::FarmPlot => 3.0,
-            BuildingKind::Barn => 2.0,
-            BuildingKind::Clinic => 2.0,
-            BuildingKind::Academy => 3.0,
-            BuildingKind::Workshop => 2.0,
-            BuildingKind::Lab => 3.0,
-            BuildingKind::Launchpad => 4.0,
-            BuildingKind::Market => 2.0,
-        }
+        self.content_def().footprint
     }
 
     /// Materials that must be physically delivered to the construction site.
     pub fn material_cost(self) -> f32 {
-        match self {
-            BuildingKind::Hearth => 0.0,
-            BuildingKind::Hut | BuildingKind::House | BuildingKind::Estate => 12.0,
-            BuildingKind::FarmPlot => 16.0,
-            BuildingKind::Barn => 12.0,
-            BuildingKind::Clinic => 20.0,
-            BuildingKind::Academy => 24.0,
-            BuildingKind::Workshop => 26.0,
-            BuildingKind::Market => 18.0,
-            BuildingKind::Lab => 35.0,
-            BuildingKind::Launchpad => 80.0,
-        }
+        self.content_def().cost
     }
 
     /// Extra materials required to upgrade an existing structure.
     pub fn upgrade_cost(self, next: BuildingKind) -> Option<f32> {
-        match (self, next) {
-            (BuildingKind::Hut, BuildingKind::House) => Some(10.0),
-            (BuildingKind::House, BuildingKind::Estate) => Some(16.0),
-            _ => None,
+        let def = self.content_def();
+        if def.upgrade_to.as_deref() == Some(next.key()) {
+            Some(def.upgrade_cost)
+        } else {
+            None
         }
     }
 
     pub fn build_days(self) -> f32 {
-        match self {
-            BuildingKind::Hearth => 1.0,
-            BuildingKind::Launchpad => 8.0,
-            BuildingKind::Academy | BuildingKind::Lab | BuildingKind::Estate => 4.0,
-            BuildingKind::House | BuildingKind::Workshop | BuildingKind::Clinic => 3.0,
-            BuildingKind::Market => 2.5,
-            BuildingKind::FarmPlot => 1.5,
-            BuildingKind::Barn => 2.0,
-            _ => 2.0,
-        }
+        self.content_def().build_days
     }
 
     /// How many citizens can work in this building when it is operational.
     pub fn workplace_capacity(self) -> usize {
-        match self {
-            BuildingKind::FarmPlot => 4,
-            BuildingKind::Barn => 2,
-            BuildingKind::Clinic => 2,
-            BuildingKind::Academy => 4,
-            BuildingKind::Workshop => 4,
-            BuildingKind::Lab => 2,
-            BuildingKind::Market => 3,
-            BuildingKind::Launchpad => 5,
-            _ => 0,
-        }
+        self.content_def().workplace_capacity as usize
     }
 
     pub fn is_workplace(self) -> bool {
@@ -5673,5 +5652,32 @@ mod tests {
         assert_eq!(TechEra::from_discoveries(full), TechEra::Aerospace);
         let no_rocketry = full & !(Discovery::Rocketry as u16);
         assert_eq!(TechEra::from_discoveries(no_rocketry), TechEra::Computing);
+    }
+
+    #[test]
+    fn building_stats_come_from_the_content_pack() {
+        let content = defs::content();
+        for kind in [
+            BuildingKind::Hearth,
+            BuildingKind::Hut,
+            BuildingKind::House,
+            BuildingKind::Estate,
+            BuildingKind::FarmPlot,
+            BuildingKind::Clinic,
+            BuildingKind::Academy,
+            BuildingKind::Workshop,
+            BuildingKind::Lab,
+            BuildingKind::Market,
+            BuildingKind::Launchpad,
+        ] {
+            let def = content.buildings.get(kind.key()).expect("building entry");
+            assert_eq!(kind.material_cost(), def.cost);
+            assert_eq!(kind.build_days(), def.build_days);
+            assert_eq!(kind.footprint_tiles(), def.footprint);
+            assert_eq!(kind.home_capacity(), def.home_capacity as usize);
+            assert_eq!(kind.workplace_capacity(), def.workplace_capacity as usize);
+        }
+        assert_eq!(BuildingKind::Hut.upgrade_cost(BuildingKind::House), Some(10.0));
+        assert_eq!(BuildingKind::Hut.upgrade_cost(BuildingKind::Estate), None);
     }
 }

@@ -1,0 +1,42 @@
+[
+  {
+    "key": "food",
+    "name": "Food",
+    "class": "food",
+    "base_price": 1.0,
+    "perishable": true,
+    "rarity": "common"
+  },
+  {
+    "key": "wood",
+    "name": "Wood",
+    "class": "raw_material",
+    "base_price": 0.8,
+    "perishable": false,
+    "rarity": "common"
+  },
+  {
+    "key": "ore",
+    "name": "Ore",
+    "class": "raw_material",
+    "base_price": 1.4,
+    "perishable": false,
+    "rarity": "uncommon"
+  },
+  {
+    "key": "goods",
+    "name": "Goods",
+    "class": "manufactured",
+    "base_price": 2.6,
+    "perishable": false,
+    "rarity": "common"
+  },
+  {
+    "key": "tools",
+    "name": "Tools",
+    "class": "capital",
+    "base_price": 3.4,
+    "perishable": false,
+    "rarity": "rare"
+  }
+]
