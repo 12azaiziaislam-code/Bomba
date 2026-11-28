@@ -2527,6 +2527,9 @@ fn read_caravan<R: Read>(d: &mut Dec<R>) -> std::io::Result<TradeCaravan> {
         vy: d.f32()?,
         walk_phase: d.f32()?,
         knowledge_bit: d.u16()?,
+        // Not stored: re-derived from the origin tribe in
+        // `recompute_derived_state` right after loading.
+        mode: crate::sim::transport_tech::HaulStage::Carry,
     })
 }
 

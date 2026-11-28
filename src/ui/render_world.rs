@@ -2932,17 +2932,16 @@ pub fn draw_caravans(
         let pos = Pos2::new(sx, sy);
         let frame = if c.walk_phase.sin() >= 0.0 { 0 } else { 1 };
         let uv = if c.vx < 0.0 { UV_FLIP_X } else { UV_NORMAL };
-        painter.image(
-            atlas.caravan[frame].id(),
-            Rect::from_center_size(pos, sz),
-            uv,
-            Color32::WHITE,
-        );
+        let tex_id = match SpriteAtlas::hauler_index(c.mode) {
+            Some(row) => atlas.haulers[row][frame].id(),
+            None => atlas.caravan[frame].id(),
+        };
+        painter.image(tex_id, Rect::from_center_size(pos, sz), uv, Color32::WHITE);
         if zoom >= 4.0 {
             painter.text(
                 pos - Vec2::new(0.0, sz.y * 0.62),
                 egui::Align2::CENTER_BOTTOM,
-                format!("{}->{}", c.cargo.name(), c.to_name),
+                format!("{} {}->{}", c.mode.caravan_label(), c.cargo.name(), c.to_name),
                 egui::FontId::proportional(9.5),
                 Color32::from_rgb(255, 224, 130),
             );

@@ -475,6 +475,27 @@ impl VehicleFleet {
         }
     }
 
+    /// Remove every vehicle the tribe has not actually invented. `mask` uses
+    /// the bits of `transport_tech::HaulStage`.
+    pub fn restrict_to_known(&mut self, mask: u16) {
+        use crate::sim::transport_tech::HaulStage;
+        if mask & HaulStage::PackAnimal.bit() == 0 {
+            self.horses = 0;
+        }
+        if mask & HaulStage::Cart.bit() == 0 {
+            self.carts = 0;
+        }
+        if mask & HaulStage::Boat.bit() == 0 {
+            self.boats = 0;
+        }
+        if mask & HaulStage::Rail.bit() == 0 {
+            self.trains = 0;
+        }
+        if mask & HaulStage::Truck.bit() == 0 {
+            self.trucks = 0;
+        }
+    }
+
     pub fn count(&self, mode: TransportMode) -> u32 {
         match mode {
             TransportMode::Foot => self.foot,
@@ -626,6 +647,9 @@ pub struct InfrastructureSystem {
     pub nodes: Vec<InfraNode>,
     pub links: Vec<InfraLink>,
     pub fleets: BTreeMap<u32, VehicleFleet>,
+    /// Transport stages each tribe has really invented (bit mask of
+    /// `transport_tech::HaulStage`). Published by the civilization layer.
+    pub transport_unlocked: BTreeMap<u32, u16>,
     pub effects: BTreeMap<u32, InfraEffects>,
     pub stats: InfraStats,
     pub log: VecDeque<String>,
@@ -644,6 +668,7 @@ impl InfrastructureSystem {
             nodes: Vec::new(),
             links: Vec::new(),
             fleets: BTreeMap::new(),
+            transport_unlocked: BTreeMap::new(),
             effects: BTreeMap::new(),
             stats: InfraStats::default(),
             log: VecDeque::with_capacity(40),
@@ -1402,7 +1427,13 @@ impl InfrastructureSystem {
     fn refresh_fleet(&mut self, t: &Tribe) {
         let has_port = self.find_kind(t.id, NodeKind::Port).is_some();
         let has_rail = self.find_kind(t.id, NodeKind::RailDepot).is_some();
-        let fleet = VehicleFleet::for_era(t.id, t.era, t.member_count, has_port, has_rail);
+        let mut fleet = VehicleFleet::for_era(t.id, t.era, t.member_count, has_port, has_rail);
+        // Vehicles only exist once the tribe has worked them out itself. When
+        // no knowledge mask is published (unit tests, tools) the era-based
+        // estimate is kept unchanged.
+        if let Some(mask) = self.transport_unlocked.get(&t.id) {
+            fleet.restrict_to_known(*mask);
+        }
         self.fleets.insert(t.id, fleet);
     }
 
