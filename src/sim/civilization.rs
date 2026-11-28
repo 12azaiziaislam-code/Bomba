@@ -1006,7 +1006,7 @@ impl CivilizationSystem {
             .unwrap_or_else(|| TribeRelation::new(lo, hi))
     }
 
-    fn relation_mut(&mut self, a: u32, b: u32) -> &mut TribeRelation {
+    pub(crate) fn relation_mut(&mut self, a: u32, b: u32) -> &mut TribeRelation {
         let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
         if let Some(i) = self.relation_index(lo, hi) {
             return &mut self.relations[i];
