@@ -785,6 +785,7 @@ pub struct Economy {
     pub log: VecDeque<String>,
     pub stats: EconomyStats,
     pub tax_policy: TaxPolicy,
+    pub blockades: Vec<(u32, u32)>,
     pub(crate) next_firm_id: u32,
     pub(crate) next_route_id: u32,
     rng: StdRng,
@@ -819,6 +820,7 @@ impl Economy {
             log: VecDeque::with_capacity(40),
             stats: EconomyStats::default(),
             tax_policy: TaxPolicy::default(),
+            blockades: Vec::new(),
             next_firm_id: 1,
             next_route_id: 1,
             rng: StdRng::seed_from_u64(seed ^ 0xE0C0_2026),
@@ -930,6 +932,49 @@ impl Economy {
         }
         self.stats.food_grown += food_recorded;
         self.stats.goods_crafted += goods_recorded;
+    }
+
+    /// How far a tribe's local market price has moved above the long-run
+    /// reference price. 0 = at/below base, 1 = at least twice base, and the
+    /// value is capped so a single hyper-inflated good cannot dominate a war
+    /// decision. This is the direct bridge between prices and conflict
+    /// pressure.
+    pub fn scarcity_index(&self, tribe_id: u32, item: ItemId) -> f32 {
+        let base = self.registry.base_price(item).max(0.01);
+        let price = self.price(tribe_id, item).max(0.01);
+        ((price / base - 1.0) / 1.5).clamp(0.0, 1.0)
+    }
+
+    /// Combined food/ore/goods market stress for a tribe. Used by conflict and
+    /// institutions as a price-driven scarcity signal independent of the
+    /// physical stock fields.
+    pub fn strategic_scarcity(&self, tribe_id: u32) -> f32 {
+        (self.scarcity_index(tribe_id, ITEM_FOOD) * 0.52
+            + self.scarcity_index(tribe_id, ITEM_ORE) * 0.33
+            + self.scarcity_index(tribe_id, ITEM_GOODS) * 0.15)
+            .clamp(0.0, 1.0)
+    }
+
+    /// Total cargo value currently moving on a tribe's routes. Conflict uses
+    /// this as the prize value of cutting the enemy's trade.
+    pub fn route_value(&self, tribe_id: u32) -> f32 {
+        self.routes
+            .iter()
+            .filter(|r| r.active && (r.from_tribe == tribe_id || r.to_tribe == tribe_id))
+            .map(|r| r.quantity * r.unit_price)
+            .sum()
+    }
+
+    pub fn is_blockaded(&self, a: u32, b: u32) -> bool {
+        self.blockades
+            .iter()
+            .any(|&(x, y)| (x == a && y == b) || (x == b && y == a))
+    }
+
+    /// Replace the set of blockaded pairs. Called by the conflict layer from
+    /// the authoritative list of active wars.
+    pub fn set_blockades(&mut self, pairs: Vec<(u32, u32)>) {
+        self.blockades = pairs;
     }
 
     /// Recipe-driven farm output. Used by civilization for each finished farm.
@@ -1165,6 +1210,9 @@ impl Economy {
 
     pub fn plan_route(&mut self, from_tribe: u32, to_tribe: u32, item: ItemId) -> Option<u32> {
         if from_tribe == to_tribe || self.routes.len() >= 64 {
+            return None;
+        }
+        if self.is_blockaded(from_tribe, to_tribe) {
             return None;
         }
         let from_price = self.price(from_tribe, item);
@@ -1452,6 +1500,9 @@ impl Economy {
                 } else {
                     continue;
                 };
+                if self.is_blockaded(from_tribe, to_tribe) {
+                    continue;
+                }
                 for item in items {
                     if self.plan_route(from_tribe, to_tribe, item).is_some() {
                         events.push(format!(

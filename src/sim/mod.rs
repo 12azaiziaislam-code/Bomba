@@ -407,5 +407,12 @@ impl Simulation {
     pub fn years(&self) -> f64 {
         self.elapsed_days / 365.25
     }
+
+    /// Explainability hook for UI/sandbox: why would `a` attack `b` right now?
+    /// Uses exactly the same structural pressure function as the simulation.
+    pub fn war_pressure_between(&self, a: u32, b: u32) -> conflict::WarPressure {
+        self.conflict
+            .war_pressure(&self.civ, &self.hazards, a, b, self.years())
+    }
 }
 

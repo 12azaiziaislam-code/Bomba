@@ -11,6 +11,7 @@ use crate::sim::brain::Discovery;
 use crate::sim::civilization::{CivilizationSystem, GovType, TechEra, Tribe, TribePolicy};
 use crate::sim::fauna::SpatialGrid;
 use crate::sim::hazards::{HazardsSystem, IncidentKind};
+use crate::sim::institutions::ConflictStress;
 use crate::sim::planet::{Planet, GRID_H, GRID_W};
 use crate::sim::space::SpaceProgram;
 use crate::sim::weather::WeatherSystem;
@@ -185,6 +186,10 @@ pub struct NuclearReadiness {
 #[derive(Clone, Copy, Debug, Default)]
 pub struct WarPressure {
     pub resource: f32,
+    /// Market-price stress (food/ore/goods above long-run base prices).
+    pub price: f32,
+    /// Prize value of enemy mines, fields, ports and trade routes.
+    pub strategic: f32,
     pub fear: f32,
     pub politics: f32,
     pub opportunity: f32,
@@ -195,10 +200,114 @@ pub struct WarPressure {
     pub cause: CasusBelli,
 }
 
+/// A physical asset that makes a place worth fighting over. Sites are derived
+/// from real buildings (workshops -> mines, farm plots -> fields, markets ->
+/// ports) and can also be created explicitly by sandbox tooling/tests.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SiteKind {
+    Mine,
+    Field,
+    Port,
+}
+
+impl SiteKind {
+    pub fn name(self) -> &'static str {
+        match self {
+            SiteKind::Mine => "mine",
+            SiteKind::Field => "field",
+            SiteKind::Port => "port",
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct StrategicSite {
+    pub id: u32,
+    pub kind: SiteKind,
+    pub name: String,
+    pub x: f32,
+    pub y: f32,
+    pub owner: u32,
+    /// A foreign power physically holding the site. While set, all output
+    /// flows to the occupier, not the legal owner.
+    pub occupier: Option<u32>,
+    /// 0..1 structural integrity. At zero the site produces nothing and has
+    /// already generated refugees.
+    pub integrity: f32,
+    /// True once razed; prevents duplicate refugee/event records.
+    pub destroyed: bool,
+    /// Base output per day at full integrity.
+    pub output_per_day: f32,
+    /// Building this site was synthesized from, if any.
+    pub source_building: Option<u32>,
+}
+
+impl StrategicSite {
+    pub fn operational(&self) -> bool {
+        self.integrity > 0.05
+    }
+
+    pub fn effective_owner(&self) -> u32 {
+        self.occupier.unwrap_or(self.owner)
+    }
+
+    pub fn output(&self) -> f32 {
+        if self.operational() {
+            self.output_per_day * self.integrity
+        } else {
+            0.0
+        }
+    }
+
+    pub fn value(&self) -> f32 {
+        self.output() * 12.0 + self.integrity * 2.0
+    }
+}
+
+/// Record of a foreign army holding a settlement or asset. Tribute is real:
+/// the occupier skims a fraction of the victim's stock each step.
+#[derive(Clone, Debug)]
+pub struct Occupation {
+    pub id: u32,
+    pub victim: u32,
+    pub occupier: u32,
+    pub x: f32,
+    pub y: f32,
+    pub radius: f32,
+    pub since_year: f64,
+    pub active: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct Reparation {
+    pub war_id: u64,
+    pub payer: u32,
+    pub receiver: u32,
+    pub food: f32,
+    pub ore: f32,
+    pub goods: f32,
+    pub materials: f32,
+    pub year: f64,
+}
+
+#[derive(Clone, Debug)]
+pub struct Betrayal {
+    pub ally: u32,
+    pub betrayed: u32,
+    pub aggressor: u32,
+    pub year: f64,
+    pub reason: &'static str,
+}
+
 pub struct ConflictSystem {
     pub states: Vec<TribeWarState>,
     pub wars: Vec<War>,
     pub treaties: Vec<Treaty>,
+    /// Strategic mines, fields, ports and the buildings they represent.
+    pub sites: Vec<StrategicSite>,
+    pub occupations: Vec<Occupation>,
+    pub reparations: Vec<Reparation>,
+    pub betrayals: Vec<Betrayal>,
     pub event_log: VecDeque<String>,
     pub total_wars_declared: u64,
     pub total_peace_treaties: u64,
@@ -210,13 +319,22 @@ pub struct ConflictSystem {
     pub total_incident_casualties: u64,
     pub total_refugees: u64,
     pub total_economic_damage: f64,
+    pub total_famine_deaths: u64,
+    pub total_occupied_sites: u64,
+    pub total_sites_destroyed: u64,
+    pub total_reparations: u64,
+    pub total_betrayals: u64,
+    pub last_famine_pressure: f32,
     pub nuclear_winter: f32,
     pub global_fallout: f32,
     pub last_war_pressure: f32,
     pub(crate) next_war_id: u64,
     pub(crate) next_treaty_id: u32,
+    pub(crate) next_site_id: u32,
+    pub(crate) next_occupation_id: u32,
     pub(crate) decision_cooldown_days: f32,
     pub(crate) treaty_cooldown_days: f32,
+    pub(crate) famine_cooldown_days: f32,
     pub(crate) last_nuclear_year: f64,
     rng: StdRng,
 }
@@ -227,6 +345,10 @@ impl ConflictSystem {
             states: Vec::new(),
             wars: Vec::new(),
             treaties: Vec::new(),
+            sites: Vec::new(),
+            occupations: Vec::new(),
+            reparations: Vec::new(),
+            betrayals: Vec::new(),
             event_log: VecDeque::with_capacity(48),
             total_wars_declared: 0,
             total_peace_treaties: 0,
@@ -238,13 +360,22 @@ impl ConflictSystem {
             total_incident_casualties: 0,
             total_refugees: 0,
             total_economic_damage: 0.0,
+            total_famine_deaths: 0,
+            total_occupied_sites: 0,
+            total_sites_destroyed: 0,
+            total_reparations: 0,
+            total_betrayals: 0,
+            last_famine_pressure: 0.0,
             nuclear_winter: 0.0,
             global_fallout: 0.0,
             last_war_pressure: 0.0,
             next_war_id: 1,
             next_treaty_id: 1,
+            next_site_id: 1,
+            next_occupation_id: 1,
             decision_cooldown_days: 4.0,
             treaty_cooldown_days: 8.0,
+            famine_cooldown_days: 2.0,
             last_nuclear_year: -999.0,
             rng: StdRng::seed_from_u64(seed ^ 0xC0F1_1C7A),
         }
@@ -386,6 +517,347 @@ impl ConflictSystem {
 
     pub fn are_allies(&self, a: u32, b: u32, year: f64) -> bool {
         self.allies_of(a, year).contains(&b)
+    }
+
+    // -- strategic sites ----------------------------------------------------
+
+    /// Create an explicit strategic asset. Tests and sandbox tooling use this;
+    /// the normal simulation synthesizes sites from buildings in `sync_sites`.
+    pub fn add_site(
+        &mut self,
+        kind: SiteKind,
+        x: f32,
+        y: f32,
+        owner: u32,
+        output_per_day: f32,
+    ) -> u32 {
+        let id = self.next_site_id;
+        self.next_site_id += 1;
+        self.sites.push(StrategicSite {
+            id,
+            kind,
+            name: format!("{} #{}", kind.name(), id),
+            x,
+            y,
+            owner,
+            occupier: None,
+            integrity: 1.0,
+            destroyed: false,
+            output_per_day: output_per_day.max(0.0),
+            source_building: None,
+        });
+        id
+    }
+
+    pub fn site(&self, id: u32) -> Option<&StrategicSite> {
+        self.sites.iter().find(|s| s.id == id)
+    }
+
+    pub fn site_mut(&mut self, id: u32) -> Option<&mut StrategicSite> {
+        self.sites.iter_mut().find(|s| s.id == id)
+    }
+
+    pub fn sites_of(&self, tribe_id: u32) -> impl Iterator<Item = &StrategicSite> {
+        self.sites
+            .iter()
+            .filter(move |s| s.owner == tribe_id || s.occupier == Some(tribe_id))
+    }
+
+    /// Total output value a tribe draws from its mines/fields/ports, including
+    /// sites it currently occupies. This is the strategic prize of attacking
+    /// that tribe.
+    pub fn strategic_value(&self, tribe_id: u32) -> f32 {
+        self.sites
+            .iter()
+            .filter(|s| s.effective_owner() == tribe_id)
+            .map(|s| s.value())
+            .sum()
+    }
+
+    /// Rebuild strategic sites from real operational buildings. Existing
+    /// occupation and damage are preserved; only ownership/location follows the
+    /// underlying structure. Workshop -> mine (ore), farm -> field (food),
+    /// market -> port (goods).
+    pub fn sync_sites(&mut self, civ: &CivilizationSystem) {
+        for tribe in &civ.tribes {
+            for b in &tribe.buildings {
+                if b.construction_left > 0.0 {
+                    continue;
+                }
+                let (kind, output) = match b.kind {
+                    crate::sim::civilization::BuildingKind::Workshop => (SiteKind::Mine, 0.65),
+                    crate::sim::civilization::BuildingKind::FarmPlot => (SiteKind::Field, 1.15),
+                    crate::sim::civilization::BuildingKind::Market => (SiteKind::Port, 0.42),
+                    _ => continue,
+                };
+                if let Some(site) = self
+                    .sites
+                    .iter_mut()
+                    .find(|s| s.source_building == Some(b.id))
+                {
+                    site.owner = tribe.id;
+                    site.x = b.x;
+                    site.y = b.y;
+                    site.output_per_day = output;
+                } else {
+                    let id = self.next_site_id;
+                    self.next_site_id += 1;
+                    self.sites.push(StrategicSite {
+                        id,
+                        kind,
+                        name: format!("{} {}", tribe.name, kind.name()),
+                        x: b.x,
+                        y: b.y,
+                        owner: tribe.id,
+                        occupier: None,
+                        integrity: 1.0,
+                        destroyed: false,
+                        output_per_day: output,
+                        source_building: Some(b.id),
+                    });
+                }
+            }
+        }
+        // Drop sites whose source building vanished (peaceful demolition or a
+        // previous war razing it physically).
+        let live_buildings: Vec<u32> = civ
+            .tribes
+            .iter()
+            .flat_map(|t| t.buildings.iter().map(|b| b.id))
+            .collect();
+        self.sites.retain(|s| {
+            s.source_building
+                .map(|bid| live_buildings.contains(&bid))
+                .unwrap_or(true)
+        });
+    }
+
+    /// Transfer effective control of a site. Returns false for a missing or
+    /// razed site, or when the occupier is already the legal owner.
+    pub fn occupy_site(&mut self, site_id: u32, occupier: u32, year: f64) -> bool {
+        let (x, y, owner) = match self.site(site_id) {
+            Some(s) if s.operational() => (s.x, s.y, s.owner),
+            _ => return false,
+        };
+        if owner == occupier {
+            return false;
+        }
+        if let Some(site) = self.site_mut(site_id) {
+            site.occupier = Some(occupier);
+        }
+        let id = self.next_occupation_id;
+        self.next_occupation_id += 1;
+        self.occupations.push(Occupation {
+            id,
+            victim: owner,
+            occupier,
+            x,
+            y,
+            radius: 24.0,
+            since_year: year,
+            active: true,
+        });
+        self.total_occupied_sites += 1;
+        true
+    }
+
+    /// Occupy a whole settlement area. All of the victim's sites inside the
+    /// territory become occupied, and a standing garrison extracts a small
+    /// tribute each step until the occupation ends.
+    pub fn occupy_territory(
+        &mut self,
+        civ: &CivilizationSystem,
+        victim: u32,
+        occupier: u32,
+        year: f64,
+    ) -> u32 {
+        let Some(t) = civ.tribes.iter().find(|t| t.id == victim) else {
+            return 0;
+        };
+        let (x, y, radius) = (t.center_x, t.center_y, t.territory_radius);
+        let sites: Vec<u32> = self
+            .sites
+            .iter()
+            .filter(|s| {
+                let dx = SpatialGrid::wrapped_dx(s.x, x);
+                let dy = s.y - y;
+                s.owner == victim && dx * dx + dy * dy <= radius * radius && s.operational()
+            })
+            .map(|s| s.id)
+            .collect();
+        let mut taken = 0;
+        for id in sites {
+            if self.occupy_site(id, occupier, year) {
+                taken += 1;
+            }
+        }
+        let id = self.next_occupation_id;
+        self.next_occupation_id += 1;
+        self.occupations.push(Occupation {
+            id,
+            victim,
+            occupier,
+            x,
+            y,
+            radius,
+            since_year: year,
+            active: true,
+        });
+        taken
+    }
+
+    /// Transfer a small share of an occupied settlement's stocks to its
+    /// garrison. Peace deactivates the occupation, so this is temporary.
+    fn collect_occupation_tribute(&mut self, civ: &mut CivilizationSystem, dt_days: f32) {
+        let active: Vec<(u32, u32)> = self
+            .occupations
+            .iter()
+            .filter(|o| o.active)
+            .map(|o| (o.victim, o.occupier))
+            .collect();
+        for (victim, occupier) in active {
+            let mut food = 0.0;
+            let mut ore = 0.0;
+            let mut goods = 0.0;
+            if let Some(v) = civ.tribes.iter_mut().find(|t| t.id == victim) {
+                let rate = (0.004 * dt_days).clamp(0.0, 0.05);
+                food = v.food_stock * rate;
+                ore = v.ore_stock * rate;
+                goods = v.goods_stock * rate;
+                v.food_stock -= food;
+                v.ore_stock -= ore;
+                v.goods_stock -= goods;
+            }
+            if let Some(o) = civ.tribes.iter_mut().find(|t| t.id == occupier) {
+                o.food_stock = (o.food_stock + food).min(4000.0);
+                o.ore_stock = (o.ore_stock + ore).min(4000.0);
+                o.goods_stock = (o.goods_stock + goods).min(4000.0);
+            }
+        }
+    }
+
+    /// Damage an asset without necessarily razing it. Output scales with the
+    /// remaining integrity, so even a partial strike has economic consequences.
+    pub fn damage_site(&mut self, site_id: u32, amount: f32) -> f32 {
+        let Some(site) = self.site_mut(site_id) else {
+            return 0.0;
+        };
+        let before = site.integrity;
+        site.integrity = (site.integrity - amount.max(0.0)).clamp(0.0, 1.0);
+        before - site.integrity
+    }
+
+    /// Raze a site. Destruction is physical: it stops output immediately,
+    /// displaces nearby people, and (for fields) makes famine more likely.
+    pub fn destroy_site(
+        &mut self,
+        site_id: u32,
+        civ: &CivilizationSystem,
+        beings: &mut BeingsWorld,
+        year: f64,
+    ) -> bool {
+        let Some(site) = self.site(site_id) else {
+            return false;
+        };
+        if site.destroyed {
+            return false;
+        }
+        let (x, y, owner, kind, name) =
+            (site.x, site.y, site.owner, site.kind, site.name.clone());
+        if let Some(site) = self.site_mut(site_id) {
+            site.integrity = 0.0;
+            site.occupier = None;
+            site.destroyed = true;
+        }
+        self.total_sites_destroyed += 1;
+        let report = beings.apply_area_damage(x, y, 20.0, 0.55, DeathCause::Disaster);
+        self.total_refugees += report.displaced as u64;
+        if let Some(t) = civ.tribes.iter().find(|t| t.id == owner) {
+            if t.member_count > 0 {
+                self.last_famine_pressure = self.last_famine_pressure.max(0.15);
+            }
+        }
+        self.push_log(
+            year,
+            format!(
+                "💥 {} {} destroyed: {} displaced",
+                name,
+                kind.name(),
+                report.displaced
+            ),
+        );
+        true
+    }
+
+    /// Move daily production from sites to whoever controls them. Occupied
+    /// sites pay the occupier, not the legal owner.
+    pub fn distribute_site_output(
+        &mut self,
+        civ: &mut CivilizationSystem,
+        dt_days: f32,
+    ) -> Vec<String> {
+        let mut logs = Vec::new();
+        if dt_days <= 0.0 {
+            return logs;
+        }
+        for site in &self.sites {
+            let output = site.output() * dt_days;
+            if output <= 0.0 {
+                continue;
+            }
+            let recipient = site.effective_owner();
+            let Some(t) = civ.tribes.iter_mut().find(|t| t.id == recipient) else {
+                continue;
+            };
+            match site.kind {
+                SiteKind::Mine => t.ore_stock = (t.ore_stock + output).min(4000.0),
+                SiteKind::Field => t.food_stock = (t.food_stock + output).min(4000.0),
+                SiteKind::Port => t.goods_stock = (t.goods_stock + output).min(4000.0),
+            }
+            if let Some(occ) = site.occupier {
+                if occ != site.owner && self.rng.gen_bool(0.01) {
+                    logs.push(format!(
+                        "{}'s {} is occupied; output now feeds {}",
+                        site.owner, site.name, occ
+                    ));
+                }
+            }
+        }
+        for message in &logs {
+            self.push_log(0.0, message.clone());
+        }
+        logs
+    }
+
+    /// Pure alliance-honoring probability. A trusted ally is never betrayed;
+    /// otherwise fear of the aggressor, relative power, and the ally's own war
+    /// exhaustion raise the chance, capped at 60% so betrayal can never be a
+    /// certainty.
+    pub fn betrayal_chance(
+        &self,
+        civ: &CivilizationSystem,
+        ally: u32,
+        defender: u32,
+        aggressor: u32,
+        year: f64,
+    ) -> f32 {
+        if !self.are_allies(ally, defender, year) {
+            return 0.0;
+        }
+        let trust = civ.get_relation(ally, defender).trust;
+        if trust >= 0.78 {
+            return 0.0;
+        }
+        let ally_power = self.battle_power(civ, ally).max(1.0);
+        let aggressor_power = self.battle_power(civ, aggressor).max(0.0);
+        let power_ratio = (aggressor_power / ally_power).clamp(0.0, 2.0) * 0.5;
+        let exhaustion = self.state(ally).map(|s| s.war_exhaustion).unwrap_or(0.0);
+        let deterrence = self.deterrence_of(aggressor);
+        let base = (1.0 - trust) * 0.40
+            + power_ratio * 0.20
+            + exhaustion * 0.20
+            + deterrence * 0.20;
+        (base - 0.10).clamp(0.0, 0.60)
     }
 
     fn sync_states(&mut self, civ: &CivilizationSystem) {
@@ -579,12 +1051,29 @@ impl ConflictSystem {
         let ore_need_a = pop_a * 1.4 + 4.0;
         let food_scarcity = (1.0 - ta.food_stock / food_need_a).clamp(0.0, 1.0);
         let ore_scarcity = (1.0 - ta.ore_stock / ore_need_a).clamp(0.0, 1.0);
+        // Market prices are a second, independent scarcity signal: even a
+        // tribe with a little stock in the granary feels pressure when food or
+        // ore prices have doubled. Blockaded routes and lost sites show up in
+        // these prices because the economy cannot resupply normally.
+        let price = civ.economy.strategic_scarcity(a);
+        let own_sites = self.sites.iter().filter(|s| s.owner == a).count() as f32;
+        let lost_sites = self
+            .sites
+            .iter()
+            .filter(|s| s.owner == a && !s.operational())
+            .count() as f32;
+        let disruption = (lost_sites / (own_sites + 1.0)).clamp(0.0, 1.0);
         let target_surplus = ((tb.food_stock + tb.ore_stock * 1.8 + tb.goods_stock * 1.6)
             / (pop_b * 5.0 + 12.0))
             .clamp(0.0, 1.0);
-        let resource = ((food_scarcity * 0.60 + ore_scarcity * 0.40) * 0.68
+        let resource = (((food_scarcity * 0.60 + ore_scarcity * 0.40) * 0.55
+            + price * 0.27
+            + disruption * 0.18)
+            * 0.68
             + target_surplus * 0.32)
             .clamp(0.0, 1.0);
+        let target_sites = self.strategic_value(b);
+        let strategic = (target_sites / (target_sites + 18.0)).clamp(0.0, 1.0);
 
         let fear_here = hazards.hazard_at(ta.center_x, ta.center_y);
         let recently_hit = hazards
@@ -612,7 +1101,18 @@ impl ConflictSystem {
             TribePolicy::FocusIndustryAndSpace => 0.06,
             _ => 0.0,
         };
-        let politics = (gov + policy + (1.0 - ta.approval).clamp(0.0, 1.0) * 0.18).clamp(0.0, 1.0);
+        let (legitimacy, repression, ambition) = civ
+            .institutions
+            .polity(a)
+            .map(|p| (p.legitimacy, p.repression, p.leader_ambition))
+            .unwrap_or((0.62, 0.10, 0.30));
+        let politics = (gov
+            + policy
+            + (1.0 - ta.approval).clamp(0.0, 1.0) * 0.18
+            + (1.0 - legitimacy).clamp(0.0, 1.0) * 0.14
+            + repression * 0.06
+            + ambition * 0.04)
+            .clamp(0.0, 1.0);
 
         let power = |t: &Tribe| {
             let state = self.state(t.id);
@@ -630,7 +1130,9 @@ impl ConflictSystem {
         let pa = power(ta);
         let pb = power(tb);
         let ratio = (pa / (pb + 1.0)).clamp(0.0, 3.0);
-        let opportunity = ((ratio - 1.0) * 0.35).clamp(0.0, 0.55);
+        let route_prize = (civ.economy.route_value(b) / 40.0).clamp(0.0, 1.0);
+        let opportunity = (((ratio - 1.0) * 0.35) + strategic * 0.20 + route_prize * 0.07)
+            .clamp(0.0, 0.72);
 
         let rel = civ.get_relation(a, b);
         let own_deterrence = self.deterrence_of(b);
@@ -659,7 +1161,6 @@ impl ConflictSystem {
             - 0.30 * rel.trust
             - 0.42 * deterrence
             - treaty_penalty;
-        // A nuclear defender is a hard deterrent for a non-nuclear attacker.
         if defender_nukes && !attacker_nukes {
             total *= 0.12;
         }
@@ -675,6 +1176,8 @@ impl ConflictSystem {
         };
         WarPressure {
             resource,
+            price,
+            strategic,
             fear,
             politics,
             opportunity,
@@ -737,12 +1240,65 @@ impl ConflictSystem {
         if !self.declare_war_raw(civ, attacker, defender, cause, year) {
             return false;
         }
-        // Defensive alliances are real obligations, not labels.
+        // Defensive alliances are real obligations, not labels. An ally can
+        // still defect when it is exhausted, distrustful, or afraid of the
+        // aggressor; `betrayal_chance` is bounded so this never becomes a
+        // certainty or a scripted event.
         let allies = self.allies_of(defender, year);
         for ally in allies {
-            if ally != attacker {
-                self.declare_war_raw(civ, ally, attacker, CasusBelli::AllianceObligation, year);
+            if ally == attacker {
+                continue;
             }
+            let chance = self.betrayal_chance(civ, ally, defender, attacker, year);
+            if chance > 0.0 && self.rng.gen_bool(chance as f64) {
+                let reason = if self.deterrence_of(attacker) > 0.35 {
+                    "fear of the aggressor"
+                } else if civ.get_relation(ally, defender).trust < 0.4 {
+                    "distrust of its ally"
+                } else {
+                    "war exhaustion"
+                };
+                for t in &mut self.treaties {
+                    if t.active
+                        && t.kind == TreatyKind::Alliance
+                        && t.involves(ally)
+                        && t.involves(defender)
+                    {
+                        t.active = false;
+                    }
+                }
+                {
+                    let rel = civ.relation_mut(ally, defender);
+                    rel.trust = (rel.trust - 0.25).max(0.0);
+                    rel.truce_days = 0.0;
+                }
+                self.betrayals.push(Betrayal {
+                    ally,
+                    betrayed: defender,
+                    aggressor: attacker,
+                    year,
+                    reason,
+                });
+                self.total_betrayals += 1;
+                let an = civ
+                    .tribes
+                    .iter()
+                    .find(|t| t.id == ally)
+                    .map(|t| t.name.clone())
+                    .unwrap_or_else(|| format!("#{}", ally));
+                let dn = civ
+                    .tribes
+                    .iter()
+                    .find(|t| t.id == defender)
+                    .map(|t| t.name.clone())
+                    .unwrap_or_else(|| format!("#{}", defender));
+                self.push_log(
+                    year,
+                    format!("🗡 {} abandoned its alliance with {} ({})", an, dn, reason),
+                );
+                continue;
+            }
+            self.declare_war_raw(civ, ally, attacker, CasusBelli::AllianceObligation, year);
         }
         true
     }
@@ -841,6 +1397,35 @@ impl ConflictSystem {
             rel.truce_days = 220.0;
             rel.trust = (rel.trust + 0.15).min(1.0);
         }
+        // The side with fewer battlefield deaths is treated as the victor;
+        // exact parity falls back to relative power. The victor annexes any
+        // sites it physically holds and extracts a bounded indemnity.
+        let war_snapshot = self
+            .wars
+            .iter()
+            .find(|w| {
+                w.active
+                    && ((w.attacker == a && w.defender == b)
+                        || (w.attacker == b && w.defender == a))
+            })
+            .cloned();
+        if let Some(war) = war_snapshot {
+            let winner = if war.deaths_attacker < war.deaths_defender {
+                war.attacker
+            } else if war.deaths_defender < war.deaths_attacker {
+                war.defender
+            } else if self.battle_power(civ, war.attacker) >= self.battle_power(civ, war.defender) {
+                war.attacker
+            } else {
+                war.defender
+            };
+            let loser = if winner == war.attacker {
+                war.defender
+            } else {
+                war.attacker
+            };
+            self.settle_war(civ, war.id, winner, loser, year);
+        }
         for war in &mut self.wars {
             if war.active
                 && ((war.attacker == a && war.defender == b)
@@ -866,6 +1451,91 @@ impl ConflictSystem {
             .unwrap_or_else(|| format!("#{}", b));
         self.push_log(year, format!("🕊 {} and {} signed a ceasefire", an, bn));
         true
+    }
+
+    /// Settle the material terms of a peace: occupied sites held by the victor
+    /// become its territory, and the loser pays a bounded share of its stocks
+    /// as reparations.
+    fn settle_war(
+        &mut self,
+        civ: &mut CivilizationSystem,
+        war_id: u64,
+        winner: u32,
+        loser: u32,
+        year: f64,
+    ) {
+        let mut annexed = 0u32;
+        for site in &mut self.sites {
+            if site.owner == loser && site.occupier == Some(winner) {
+                site.owner = winner;
+                site.occupier = None;
+                annexed += 1;
+            } else if site.owner == winner && site.occupier == Some(loser) {
+                site.occupier = None;
+            }
+        }
+        for occ in &mut self.occupations {
+            if occ.victim == loser && occ.occupier == winner {
+                occ.active = false;
+            }
+        }
+        let (food, ore, goods, materials) = if let Some(l) =
+            civ.tribes.iter_mut().find(|t| t.id == loser)
+        {
+            let food = l.food_stock * 0.12;
+            let ore = l.ore_stock * 0.16;
+            let goods = l.goods_stock * 0.12;
+            let materials = l.materials * 0.10;
+            l.food_stock -= food;
+            l.ore_stock -= ore;
+            l.goods_stock -= goods;
+            l.materials -= materials;
+            l.approval = (l.approval - 0.03).max(0.05);
+            (food, ore, goods, materials)
+        } else {
+            (0.0, 0.0, 0.0, 0.0)
+        };
+        if let Some(w) = civ.tribes.iter_mut().find(|t| t.id == winner) {
+            w.food_stock = (w.food_stock + food).min(4000.0);
+            w.ore_stock = (w.ore_stock + ore).min(4000.0);
+            w.goods_stock = (w.goods_stock + goods).min(4000.0);
+            w.materials = (w.materials + materials).min(4000.0);
+            w.approval = (w.approval + 0.04).min(0.99);
+        }
+        let paid = food + ore + goods + materials;
+        if paid > 0.01 || annexed > 0 {
+            self.reparations.push(Reparation {
+                war_id,
+                payer: loser,
+                receiver: winner,
+                food,
+                ore,
+                goods,
+                materials,
+                year,
+            });
+            self.total_reparations += 1;
+            self.total_economic_damage += paid as f64;
+            let wn = civ
+                .tribes
+                .iter()
+                .find(|t| t.id == winner)
+                .map(|t| t.name.clone())
+                .unwrap_or_else(|| format!("#{}", winner));
+            let ln = civ
+                .tribes
+                .iter()
+                .find(|t| t.id == loser)
+                .map(|t| t.name.clone())
+                .unwrap_or_else(|| format!("#{}", loser));
+            self.push_log(
+                year,
+                format!(
+                    "📜 {} imposes reparations on {} ({:.0} goods, {} sites annexed)",
+                    wn, ln, paid, annexed
+                ),
+            );
+        }
     }
 
     fn add_treaty(&mut self, a: u32, b: u32, kind: TreatyKind, year: f64, duration: f64) {
@@ -1132,6 +1802,9 @@ impl ConflictSystem {
             }
 
             self.total_battles += 1;
+            if let Some(message) = self.raid_strategic_target(civ, beings, winner, loser, year) {
+                logs.push(message);
+            }
             if killed > 0 {
                 logs.push(format!(
                     "⚔ {} clashed with {} near {} ({} killed)",
@@ -1510,6 +2183,218 @@ impl ConflictSystem {
         true
     }
 
+    /// Pick a real enemy asset and resolve what the battle does to it:
+    /// occupy it (transfer output) or damage/raze it (destroy output and
+    /// displace people). Returns a log line for important outcomes.
+    fn raid_strategic_target(
+        &mut self,
+        civ: &mut CivilizationSystem,
+        beings: &mut BeingsWorld,
+        winner: u32,
+        loser: u32,
+        year: f64,
+    ) -> Option<String> {
+        let candidates: Vec<(u32, f32)> = self
+            .sites
+            .iter()
+            .filter(|s| s.owner == loser && s.operational())
+            .map(|s| (s.id, s.value()))
+            .collect();
+        if candidates.is_empty() {
+            return None;
+        }
+        let total: f32 = candidates.iter().map(|(_, v)| *v).sum();
+        let mut roll = self.rng.gen_range(0.0..total.max(0.001));
+        let mut chosen = candidates[0].0;
+        for (id, value) in &candidates {
+            if roll <= *value {
+                chosen = *id;
+                break;
+            }
+            roll -= *value;
+        }
+        let site = self.site(chosen)?;
+        let (kind, name, integrity) = (site.kind, site.name.clone(), site.integrity);
+        let capture = self.rng.gen_bool(0.55);
+        if capture {
+            if self.occupy_site(chosen, winner, year) {
+                return Some(format!(
+                    "🚩 {} captured {}'s {} ({})",
+                    civ.tribes
+                        .iter()
+                        .find(|t| t.id == winner)
+                        .map(|t| t.name.as_str())
+                        .unwrap_or("the victor"),
+                    civ.tribes
+                        .iter()
+                        .find(|t| t.id == loser)
+                        .map(|t| t.name.as_str())
+                        .unwrap_or("the enemy"),
+                    name,
+                    kind.name()
+                ));
+            }
+        }
+        let damage = 0.20 + self.rng.gen_range(0.0..0.35);
+        self.damage_site(chosen, damage);
+        let new_integrity = self.site(chosen).map(|s| s.integrity).unwrap_or(0.0);
+        if integrity > 0.05 && new_integrity <= 0.05 {
+            self.destroy_site(chosen, civ, beings, year);
+            return Some(format!("💥 {} destroyed {}", name, kind.name()));
+        }
+        Some(format!(
+            "{} damaged ({} integrity {:.0}%)",
+            name,
+            kind.name(),
+            new_integrity * 100.0
+        ))
+    }
+
+    /// War cuts trade. Enemy routes are raided: the cargo is lost, the route is
+    /// removed, and merchants cannot re-plan it while the blockade is active.
+    fn raid_trade_routes(&mut self, civ: &mut CivilizationSystem, year: f64) {
+        let pairs: Vec<(u32, u32)> = self
+            .wars
+            .iter()
+            .filter(|w| w.active)
+            .map(|w| (w.attacker, w.defender))
+            .collect();
+        if pairs.is_empty() {
+            return;
+        }
+        let mut lost_value = 0.0f32;
+        let mut raided = 0usize;
+        let mut log: Option<String> = None;
+        civ.economy.routes.retain(|route| {
+            let enemy_pair = pairs
+                .iter()
+                .any(|&(a, b)| {
+                    route.from_tribe == a
+                        || route.to_tribe == a
+                        || route.from_tribe == b
+                        || route.to_tribe == b
+                });
+            if !enemy_pair || !route.active {
+                return true;
+            }
+            if self.rng.gen_bool(0.08) {
+                lost_value += route.quantity * route.unit_price;
+                raided += 1;
+                log = Some(format!(
+                    "🏴 Raiders cut a {} route between {} and {}",
+                    route.item.0, route.from_tribe, route.to_tribe
+                ));
+                false
+            } else {
+                true
+            }
+        });
+        if raided > 0 {
+            self.total_economic_damage += lost_value as f64;
+            if let Some(message) = log {
+                self.push_log(year, message);
+            }
+        }
+    }
+
+    /// Famine is endogenous: low food per capita, compounded by destroyed
+    /// fields, displaces and kills real beings. It is not a timer or a script.
+    pub fn apply_famine(
+        &mut self,
+        civ: &CivilizationSystem,
+        beings: &mut BeingsWorld,
+        dt_days: f32,
+        year: f64,
+    ) -> u64 {
+        let mut deaths = 0u64;
+        let mut displaced = 0u64;
+        let mut max_pressure = 0.0f32;
+        let mut log: Option<String> = None;
+        for t in &civ.tribes {
+            let pop = t.member_count.max(1) as f32;
+            let need = pop * 2.5 + 6.0;
+            let food_ratio = (t.food_stock / need).clamp(0.0, 1.0);
+            let lost_fields = self
+                .sites
+                .iter()
+                .filter(|s| s.owner == t.id && s.kind == SiteKind::Field && !s.operational())
+                .count() as f32;
+            let destroyed_any = self
+                .sites
+                .iter()
+                .any(|s| s.owner == t.id && !s.operational());
+            let pressure =
+                ((1.0 - food_ratio) * (0.55 + lost_fields * 0.13)).clamp(0.0, 1.0);
+            if pressure > max_pressure {
+                max_pressure = pressure;
+            }
+            // An empty treasury alone is normal for early foragers. Famine
+            // only becomes lethal when war or destroyed infrastructure cuts
+            // the food supply, so the mechanism cannot erase pre-agricultural
+            // bands.
+            let at_war = self.is_tribe_at_war(t.id);
+            if pressure > 0.36 && t.member_count > 0 && (at_war || destroyed_any) {
+                let severity = ((pressure - 0.30) * 0.75 * dt_days.max(0.4)).clamp(0.04, 0.85);
+                let report = beings.apply_area_damage(
+                    t.center_x,
+                    t.center_y,
+                    t.territory_radius,
+                    severity,
+                    DeathCause::Starvation,
+                );
+                deaths += report.killed as u64;
+                displaced += report.displaced as u64;
+                if report.killed > 0 {
+                    log = Some(format!(
+                        "🍞 Famine in {}: {} died, {} fled",
+                        t.name, report.killed, report.displaced
+                    ));
+                }
+            }
+        }
+        self.last_famine_pressure = max_pressure;
+        self.total_famine_deaths += deaths;
+        self.total_refugees += displaced;
+        if let Some(message) = log {
+            self.push_log(year, message);
+        }
+        deaths
+    }
+
+    fn apply_institutional_stress(&mut self, civ: &mut CivilizationSystem, dt_days: f32) {
+        let ids: Vec<u32> = civ.tribes.iter().map(|t| t.id).collect();
+        for id in ids {
+            let at_war = self.is_tribe_at_war(id);
+            let Some(tribe) = civ.tribes.iter().find(|t| t.id == id) else {
+                continue;
+            };
+            let pop = tribe.member_count.max(1) as f32;
+            let food_ratio = (tribe.food_stock / (pop * 2.5 + 6.0)).clamp(0.0, 1.0);
+            let destroyed = self
+                .sites
+                .iter()
+                .filter(|s| s.owner == id && !s.operational())
+                .count() as f32;
+            let occupied = self
+                .sites
+                .iter()
+                .filter(|s| s.owner == id && s.occupier.is_some())
+                .count() as f32;
+            let stress = ConflictStress {
+                war_pressure: if at_war {
+                    self.last_war_pressure.max(0.30)
+                } else {
+                    0.0
+                },
+                resource_scarcity: (1.0 - food_ratio).max(civ.economy.strategic_scarcity(id)),
+                refugee_ratio: (destroyed + occupied) / (self.sites.len().max(1) as f32),
+                battle_deaths: self.total_combat_deaths as f32,
+            };
+            civ.institutions
+                .apply_conflict_stress(id, stress, dt_days);
+        }
+    }
+
     pub fn step(
         &mut self,
         planet: &mut Planet,
@@ -1526,11 +2411,28 @@ impl ConflictSystem {
         }
         self.sync_states(civ);
         self.decay_treaties(civ, dt_days);
+        self.sync_sites(civ);
+        let _ = self.distribute_site_output(civ, dt_days);
+        self.collect_occupation_tribute(civ, dt_days);
+        let war_pairs: Vec<(u32, u32)> = self
+            .wars
+            .iter()
+            .filter(|w| w.active)
+            .map(|w| (w.attacker, w.defender))
+            .collect();
+        civ.economy.set_blockades(war_pairs);
+        self.raid_trade_routes(civ, year);
         self.run_economy(civ, dt_days, year, hazards);
         self.apply_incident_casualties(civ, beings, hazards, dt_days, year);
         self.maybe_man_made_incidents(planet, civ, hazards, weather, dt_days, year);
         self.sync_war_records(civ, year);
         self.update_deterrence(civ);
+        self.apply_institutional_stress(civ, dt_days);
+        self.famine_cooldown_days -= dt_days;
+        if self.famine_cooldown_days <= 0.0 {
+            self.famine_cooldown_days = 4.0;
+            self.apply_famine(civ, beings, 4.0, year);
+        }
 
         self.decision_cooldown_days -= dt_days;
         if self.decision_cooldown_days <= 0.0 {
@@ -1557,6 +2459,7 @@ mod tests {
     use super::*;
     use crate::sim::beings::BeingsWorld;
     use crate::sim::civilization::{Building, BuildingKind, Orientation, TileRect, Tribe};
+    use crate::sim::economy::{ITEM_FOOD, ITEM_ORE};
     use crate::sim::hazards::HazardsSystem;
     use crate::sim::planet::Planet;
     use crate::sim::social::{TribeLanguage, NUM_TERMS};
@@ -1863,5 +2766,122 @@ mod tests {
             "warhead must be consumed"
         );
         let _ = weather.step(&mut planet, 1.0, 31.0, 0.0);
+    }
+
+    #[test]
+    fn market_prices_feed_war_pressure() {
+        let (mut civ, conflict) = two_tribe_setup(TechEra::Metallurgy, 0);
+        civ.tribes[0].food_stock = 60.0;
+        civ.tribes[0].ore_stock = 60.0;
+        civ.tribes[1].food_stock = 60.0;
+        civ.tribes[1].ore_stock = 60.0;
+        let hazards = HazardsSystem::new(7);
+        let calm = conflict.war_pressure(&civ, &hazards, 1, 2, 1.0);
+
+        {
+            let market = &mut civ.economy.ensure_tribe(1, 0.0).market;
+            market.book_mut(ITEM_FOOD).unwrap().price = 3.2;
+            market.book_mut(ITEM_ORE).unwrap().price = 4.0;
+        }
+        let stressed = conflict.war_pressure(&civ, &hazards, 1, 2, 1.0);
+        assert!(stressed.price > calm.price);
+        assert!(stressed.resource > calm.resource);
+        assert!(stressed.total > calm.total);
+        assert!(stressed.price <= 1.0);
+    }
+
+    #[test]
+    fn occupying_a_mine_transfers_its_output() {
+        let (mut civ, mut conflict) = two_tribe_setup(TechEra::Metallurgy, 0);
+        let site = conflict.add_site(SiteKind::Mine, 200.0, 200.0, 1, 4.0);
+        conflict.declare_war(&mut civ, 2, 1, CasusBelli::ResourceScarcity, 2.0);
+        let owner_before = civ.tribes[0].ore_stock;
+        let occupier_before = civ.tribes[1].ore_stock;
+        assert!(conflict.occupy_site(site, 2, 2.5));
+        assert_eq!(conflict.site(site).unwrap().occupier, Some(2));
+        conflict.distribute_site_output(&mut civ, 5.0);
+        assert!(
+            civ.tribes[1].ore_stock > occupier_before + 15.0,
+            "occupier must receive the mine's output"
+        );
+        assert!(
+            (civ.tribes[0].ore_stock - owner_before).abs() < 0.01,
+            "legal owner must not receive output while occupied"
+        );
+        assert_eq!(conflict.total_occupied_sites, 1);
+    }
+
+    #[test]
+    fn destroyed_infrastructure_causes_refugees_and_famine() {
+        let (mut civ, mut conflict) = two_tribe_setup(TechEra::Metallurgy, 0);
+        civ.tribes[0].food_stock = 0.0;
+        civ.tribes[0].member_count = 40;
+        let planet = Planet::generate(11);
+        let mut beings = BeingsWorld::new(11, &planet, 120);
+        for i in 0..beings.len() {
+            beings.x[i] = 200.0;
+            beings.y[i] = 200.0;
+            beings.health[i] = 0.85;
+            beings.energy[i] = 60.0;
+            beings.inside_home[i] = false;
+            beings.death_cause[i] = None;
+        }
+        let site = conflict.add_site(SiteKind::Field, 200.0, 200.0, 1, 3.0);
+        assert!(conflict.destroy_site(site, &civ, &mut beings, 3.0));
+        assert!(!conflict.site(site).unwrap().operational());
+        assert!(conflict.total_refugees > 0, "destruction must displace people");
+        assert_eq!(conflict.total_sites_destroyed, 1);
+
+        for i in 0..beings.len() {
+            beings.health[i] = 0.03;
+            beings.energy[i] = 2.0;
+        }
+        let deaths = conflict.apply_famine(&civ, &mut beings, 4.0, 3.5);
+        assert!(conflict.last_famine_pressure > 0.5);
+        assert!(
+            deaths > 0 || conflict.total_famine_deaths > 0,
+            "destroyed fields plus empty granaries must cause famine deaths"
+        );
+    }
+
+    #[test]
+    fn treaty_ends_war_and_imposes_bounded_reparations() {
+        let (mut civ, mut conflict) = two_tribe_setup(TechEra::Metallurgy, 0);
+        civ.tribes[0].food_stock = 120.0;
+        civ.tribes[0].ore_stock = 120.0;
+        civ.tribes[1].food_stock = 120.0;
+        civ.tribes[1].ore_stock = 120.0;
+        assert!(conflict.declare_war(&mut civ, 1, 2, CasusBelli::ResourceScarcity, 5.0));
+        conflict.state_mut(1).arsenal = 90.0;
+        conflict.state_mut(1).army = 60.0;
+        assert!(conflict.make_peace(&mut civ, 1, 2, 6.0));
+        assert!(!civ.get_relation(1, 2).at_war);
+        assert!(conflict.active_treaty(1, 2, TreatyKind::Ceasefire, 6.0));
+        assert_eq!(conflict.total_peace_treaties, 1);
+        assert_eq!(conflict.total_reparations, 1);
+        let reparation = conflict.reparations.last().unwrap();
+        assert_eq!(reparation.receiver, 1);
+        let paid = reparation.food + reparation.ore + reparation.goods + reparation.materials;
+        assert!(paid > 0.0 && paid < 120.0, "indemnity must be bounded");
+        assert!(civ.tribes[1].ore_stock < 120.0);
+    }
+
+    #[test]
+    fn alliance_betrayal_is_bounded_and_trusted_allies_hold() {
+        let (mut civ, mut conflict) = two_tribe_setup(TechEra::WritingAndSchools, 0);
+        civ.tribes
+            .push(test_tribe(3, 700.0, 400.0, TechEra::Metallurgy, 0));
+        civ.relation_mut(1, 2).trust = 0.9;
+        assert!(conflict.sign_treaty(&mut civ, 1, 2, TreatyKind::Alliance, 5.0));
+        assert_eq!(
+            conflict.betrayal_chance(&civ, 1, 2, 3, 6.0),
+            0.0,
+            "a trusted alliance must be honored"
+        );
+        civ.relation_mut(1, 2).trust = 0.2;
+        conflict.state_mut(3).arsenal = 220.0;
+        let chance = conflict.betrayal_chance(&civ, 1, 2, 3, 6.0);
+        assert!(chance > 0.0, "distrust and a strong aggressor create defection risk");
+        assert!(chance <= 0.60, "betrayal probability must stay bounded");
     }
 }
