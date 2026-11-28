@@ -9,6 +9,7 @@
 //! random rolls.
 
 use crate::sim::economy::{money_to_units, Money};
+use crate::sim::law::{CourtOutcome, CrimeKind, CrimeReport, LawSystem, Verdict};
 use crate::sim::prerequisites::{CivProfile, CivRequirements, GovernmentTier, InstitutionKind};
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
@@ -347,6 +348,12 @@ pub enum InstitutionEvent {
         law: &'static str,
         value: f32,
     },
+    LawEnacted {
+        tribe_id: u32,
+        tier: &'static str,
+        development: f32,
+    },
+    CourtRuling(CourtOutcome),
     CourtBuilt {
         tribe_id: u32,
         cost: Money,
@@ -362,6 +369,12 @@ pub enum InstitutionEvent {
     CorruptionScandal {
         tribe_id: u32,
         stolen: Money,
+    },
+    OfficialCorruption {
+        tribe_id: u32,
+        official: Option<u64>,
+        kind: &'static str,
+        amount: Money,
     },
 }
 
@@ -397,6 +410,13 @@ impl InstitutionEvent {
             InstitutionEvent::LawAdopted { law, value, .. } => {
                 format!("Law adopted: {} = {:.2}", law, value)
             }
+            InstitutionEvent::LawEnacted {
+                tier, development, ..
+            } => format!(
+                "Law code revised under the {} (development {:.2})",
+                tier, development
+            ),
+            InstitutionEvent::CourtRuling(outcome) => format!("⚖ {}", outcome.describe()),
             InstitutionEvent::CourtBuilt { cost, .. } => {
                 format!("A courthouse was funded ({} wealth)", money_to_units(*cost))
             }
@@ -413,6 +433,17 @@ impl InstitutionEvent {
                 "Corruption scandal: {} wealth diverted",
                 money_to_units(*stolen)
             ),
+            InstitutionEvent::OfficialCorruption {
+                official,
+                kind,
+                amount,
+                ..
+            } => format!(
+                "Official {} {} took {:.2} wealth",
+                official.map(|id| format!("#{id}")).unwrap_or_else(|| "clerk".to_string()),
+                kind,
+                money_to_units(*amount)
+            ),
         }
     }
 }
@@ -423,6 +454,8 @@ pub struct Institutions {
     pub total_thefts: u64,
     pub total_coups: u64,
     pub total_revolutions: u64,
+    /// Formal law codes, courts, punishments and recorded corruption.
+    pub law: LawSystem,
     pub(crate) accum_days: f32,
     rng: StdRng,
 }
@@ -435,6 +468,7 @@ impl Institutions {
             total_thefts: 0,
             total_coups: 0,
             total_revolutions: 0,
+            law: LawSystem::new(seed ^ 0x1A2B_3C4D),
             accum_days: 0.0,
             rng: StdRng::seed_from_u64(seed ^ 0x1A57_1F0E),
         }
@@ -455,6 +489,48 @@ impl Institutions {
 
     pub fn polity(&self, tribe_id: u32) -> Option<&Polity> {
         self.polities.get(&tribe_id)
+    }
+
+    /// Accept a crime report from another subsystem (conflict, espionage).
+    /// The law layer hears it on the next institutional cycle.
+    pub fn report_crime(&mut self, report: CrimeReport) {
+        self.law.report(report);
+    }
+
+    fn status_of(inputs: &SocietyInputs, id: u64) -> f32 {
+        let richest = inputs
+            .members
+            .iter()
+            .map(|m| m.wealth.max(0.0))
+            .fold(0.0_f32, f32::max);
+        if richest <= 1e-4 {
+            return 0.0;
+        }
+        inputs
+            .members
+            .iter()
+            .find(|m| m.id == id)
+            .map(|m| (m.wealth.max(0.0) / richest).clamp(0.0, 1.0))
+            .unwrap_or(0.0)
+    }
+
+    /// Evidence comes from real police work, courts and written property law.
+    fn evidence_for(&self, inputs: &SocietyInputs, kind: CrimeKind) -> f32 {
+        let Some(polity) = self.polities.get(&inputs.tribe_id) else {
+            return 0.10;
+        };
+        let area = kind.law_area();
+        let coverage = self
+            .law
+            .book(inputs.tribe_id)
+            .map(|b| b.coverage(area))
+            .unwrap_or(0.0);
+        (0.18
+            + polity.police as f32 * 0.045
+            + polity.courts as f32 * 0.025
+            + polity.laws.property_rights * 0.10
+            + coverage * 0.20)
+            .clamp(0.02, 0.95)
     }
 
     pub fn regime(&self, tribe_id: u32) -> Regime {
@@ -680,6 +756,17 @@ impl Institutions {
                 p.crime = (p.crime + 0.01).min(0.95);
             }
             self.total_thefts += 1;
+            let evidence = self.evidence_for(inputs, CrimeKind::Theft);
+            self.law.report(CrimeReport {
+                tribe_id: inputs.tribe_id,
+                kind: CrimeKind::Theft,
+                accused: Some(thief),
+                victim: Some(victim.id),
+                evidence,
+                damage: amount,
+                accused_status: Self::status_of(inputs, thief),
+                year: 0.0,
+            });
             event = Some(InstitutionEvent::Theft {
                 tribe_id: inputs.tribe_id,
                 thief_id: thief,
@@ -691,8 +778,58 @@ impl Institutions {
         event
     }
 
-    fn coup_pressure(polity: &Polity, inputs: &SocietyInputs) -> f32 {
-        let avg = inputs.avg_wealth().max(0.5);
+    /// Assaults emerge from the same real crime pressure as theft, but they
+    /// target a real person and reach the court as a violent crime.
+    fn maybe_assault(&mut self, inputs: &SocietyInputs, dt_days: f32) -> Option<CrimeReport> {
+        let crime = self.polities.get(&inputs.tribe_id)?.crime;
+        if crime < 0.20 || inputs.members.len() < 2 {
+            return None;
+        }
+        let probability =
+            (1.0 - (-(crime - 0.20) * dt_days / 8.0).exp()).clamp(0.0, 0.30);
+        if !self.rng.gen_bool(probability as f64) {
+            return None;
+        }
+        let total: f32 = inputs.members.iter().map(|m| m.wealth.max(0.0)).sum();
+        if total < 0.5 {
+            return None;
+        }
+        let mut roll = self.rng.gen_range(0.0..total);
+        let mut victim_id = None;
+        for m in &inputs.members {
+            if m.wealth <= 0.0 {
+                continue;
+            }
+            if roll <= m.wealth {
+                victim_id = Some((m.id, m.wealth));
+                break;
+            }
+            roll -= m.wealth;
+        }
+        let (victim_id, victim_wealth) = victim_id?;
+        let victim = WealthSnapshot {
+            id: victim_id,
+            wealth: victim_wealth,
+        };
+        let accused = Self::choose_thief(inputs, &victim, &mut self.rng)?;
+        let damage = 0.4 + self.rng.gen_range(0.0..2.6);
+        if let Some(p) = self.polities.get_mut(&inputs.tribe_id) {
+            p.crime = (p.crime + 0.004).min(0.95);
+        }
+        let evidence = self.evidence_for(inputs, CrimeKind::Assault);
+        Some(CrimeReport {
+            tribe_id: inputs.tribe_id,
+            kind: CrimeKind::Assault,
+            accused: Some(accused),
+            victim: Some(victim_id),
+            evidence,
+            damage,
+            accused_status: Self::status_of(inputs, accused),
+            year: 0.0,
+        })
+    }
+
+    fn coup_pressure(polity: &Polity, inputs: &SocietyInputs) -> f32 {        let avg = inputs.avg_wealth().max(0.5);
         let wealth_ratio = (inputs.leader_wealth() / avg).clamp(0.0, 6.0);
         let security =
             polity.police as f32 * 0.06 + polity.courts as f32 * 0.02 + polity.repression * 0.45;
@@ -929,16 +1066,9 @@ impl Institutions {
             });
         }
 
-        // Corruption skims the treasury when oversight is weak.
-        if polity.corruption > 0.55 && polity.treasury > 200 {
-            let skim = ((polity.treasury as f64 * polity.corruption as f64 * 0.02) as Money).max(1);
-            let skim = skim.min(polity.treasury);
-            polity.treasury -= skim;
-            events.push(InstitutionEvent::CorruptionScandal {
-                tribe_id: inputs.tribe_id,
-                stolen: skim,
-            });
-        }
+        // Corruption skims the treasury through the law layer's officials
+        // (`LawSystem::maybe_corruption`), which also records the offender and
+        // feeds approval/productivity feedback.
     }
 
     /// Advance institutions. The internal timer throttles expensive social
@@ -960,6 +1090,29 @@ impl Institutions {
         for input in inputs {
             self.ensure_polity(input.tribe_id, input.leader_id);
             self.update_beliefs(input);
+            let (corruption, courts, prisons, independence) = self
+                .polities
+                .get(&input.tribe_id)
+                .map(|p| (p.corruption, p.courts, p.prisons, p.laws.court_independence))
+                .unwrap_or((0.0, 0, 0, 0.0));
+            self.law.set_corruption(input.tribe_id, corruption);
+            self.law
+                .sync_court(input.tribe_id, courts, prisons, independence);
+            if self
+                .law
+                .ensure_book(input.tribe_id, input.government_tier, corruption, year)
+            {
+                let development = self
+                    .law
+                    .book(input.tribe_id)
+                    .map(|b| b.development())
+                    .unwrap_or(0.0);
+                events.push(InstitutionEvent::LawEnacted {
+                    tribe_id: input.tribe_id,
+                    tier: input.government_tier.name(),
+                    development,
+                });
+            }
             // Laws change gradually; publish only meaningful shifts.
             let law_update = {
                 let Some(p) = self.polities.get(&input.tribe_id) else {
@@ -1006,6 +1159,77 @@ impl Institutions {
 
             if let Some(theft) = self.maybe_theft(input, dt) {
                 events.push(theft);
+            }
+            if let Some(report) = self.maybe_assault(input, dt) {
+                self.law.report(report);
+            }
+
+            // Real crimes are heard by the real court. A polity without a
+            // funded bench dismisses the case, which is itself a grievance.
+            let outcomes = self.law.try_cases(input.tribe_id, year);
+            if !outcomes.is_empty() {
+                let mut crime_delta = 0.0_f32;
+                let mut legitimacy_delta = 0.0_f32;
+                let independent = independence > 0.50;
+                for outcome in &outcomes {
+                    match outcome.verdict {
+                        Verdict::Convicted => {
+                            crime_delta -= 0.005;
+                            if independent {
+                                legitimacy_delta += 0.001;
+                            }
+                        }
+                        Verdict::Acquitted => crime_delta += 0.001,
+                        Verdict::Dismissed => {
+                            crime_delta += 0.006;
+                            legitimacy_delta -= 0.001;
+                        }
+                        Verdict::Bribed => {
+                            crime_delta += 0.008;
+                            legitimacy_delta -= 0.003;
+                        }
+                    }
+                }
+                if let Some(p) = self.polities.get_mut(&input.tribe_id) {
+                    p.crime = (p.crime + crime_delta).clamp(0.0, 0.95);
+                    p.legitimacy = (p.legitimacy + legitimacy_delta).clamp(0.02, 0.99);
+                }
+                events.extend(outcomes.into_iter().map(InstitutionEvent::CourtRuling));
+            }
+
+            // Officials skim the treasury and take bribes when oversight is
+            // weak. The law layer records the offender; the polity pays.
+            let treasury = self
+                .polities
+                .get(&input.tribe_id)
+                .map(|p| p.treasury)
+                .unwrap_or(0);
+            let official = self
+                .polities
+                .get(&input.tribe_id)
+                .and_then(|p| p.leader_id)
+                .or(input.leader_id);
+            let corruption_roll = self.rng.gen_range(0.0..1.0_f32);
+            if let Some(record) = self.law.maybe_corruption(
+                input.tribe_id,
+                treasury,
+                corruption,
+                official,
+                year,
+                dt,
+                corruption_roll,
+            ) {
+                if let Some(p) = self.polities.get_mut(&input.tribe_id) {
+                    p.treasury = (p.treasury - record.amount).max(0);
+                    p.corruption = (p.corruption + 0.002).min(0.98);
+                    p.legitimacy = (p.legitimacy - 0.0015).max(0.02);
+                }
+                events.push(InstitutionEvent::OfficialCorruption {
+                    tribe_id: input.tribe_id,
+                    official: record.official,
+                    kind: record.kind.name(),
+                    amount: record.amount,
+                });
             }
 
             let coup_roll = self.rng.gen_range(0.0..1.0_f32);

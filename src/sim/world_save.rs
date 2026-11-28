@@ -45,7 +45,9 @@ use crate::sim::civilization::{
     CultureStyle, GovType, MaterialStockpile, Orientation, TechEra, TileRect, TradeCaravan,
     TradeCargo, Tribe, TribePolicy,
 };
-use crate::sim::conflict::{CasusBelli, ConflictSystem, Treaty, TreatyKind, TribeWarState, War};
+use crate::sim::conflict::{
+    CasusBelli, ConflictSystem, Envoy, EnvoyPurpose, Treaty, TreatyKind, TribeWarState, War,
+};
 use crate::sim::culture::{
     ArtForm, ArtSubject, Artwork, Belief, BeliefKind, BeliefOrigin, CultureSystem, FestivalKind,
     FestivalRecord, Priest, Rite, SacredSite, SacredSiteKind, TribeCulture,
@@ -63,12 +65,16 @@ use crate::sim::infrastructure::{
 };
 use crate::sim::institutions::{Institutions, Laws, Polity, Regime};
 use crate::sim::knowledge::{Book, GrammarStamp, KnowledgeWorld, Library, ACADEMY_SHELVES};
+use crate::sim::law::{
+    Court, CrimeKind, CrimeReport, LawArea, LawBook, LawCode, LawStats, LawSystem,
+};
 use crate::sim::language::{
     ClassEvidence, CommContext, GrammarBook, LanguageTracker, Lexicon, Morphology, Phonology,
     TribeGrammar, WordClass, WordEntryStats, WordOrder, MAX_TRIBE_GRAMMARS, NUM_CLASSES, NUM_CUES,
     SYLLABLES, VOCAB_SIZE,
 };
 use crate::sim::planet::{GRID_H, GRID_W};
+use crate::sim::prerequisites::GovernmentTier;
 use crate::sim::proto_language::{
     ContextVec, LexEntry, ProtoLexicon, SoundSeq, CONTEXT_DIM, MAX_ENTRIES, MAX_SEQ, PHONEMES,
 };
@@ -112,14 +118,16 @@ pub const WORLD_MAGIC: &[u8; 8] = b"GENWRLD1";
 /// grammatical phrase stamped into each book, per-citizen belief books
 /// (food, danger, trust, efficacy and disease attribution), the real kinship
 /// registry (partners, parents, children, lineage), the culture tail
-/// (beliefs, rites, festivals, artworks, priests and sacred sites) and firm
-/// capital, ownership, credit-market, taxation-receipt and public-works state,
-/// so language, misinformation, families, culture and the deep economy survive
-/// a checkpoint. v1-v8 files remain readable; old roads are re-derivable from
-/// their wear strength, missing extensions start empty and old saves re-derive
-/// technology conservatively from real institutions. A pre-v9 save has no
-/// kinship links, so it loads with link-free records for its living citizens
-/// rather than invented family members.
+/// (beliefs, rites, festivals, artworks, priests and sacred sites), firm
+/// capital/ownership/credit/tax depth and formal law codes, courts, sentences,
+/// corruption records and diplomatic envoys, so language, misinformation,
+/// families, culture, the deep economy and the law survive a checkpoint. v1-v8
+/// files remain readable; old roads are re-derivable from their wear strength,
+/// missing extensions start empty, old saves re-derive technology
+/// conservatively from real institutions and a pre-v9 save starts with an
+/// empty law layer that codifies on the next institutional cycle. A pre-v9
+/// save also has no kinship links, so it loads with link-free records for its
+/// living citizens rather than invented family members.
 pub const WORLD_VERSION: u16 = 9;
 const MIN_WORLD_VERSION: u16 = 1;
 /// First version whose buildings carry the extended multi-tile block.
@@ -153,6 +161,8 @@ const FAMILY_VERSION: u16 = 9;
 const CULTURE_VERSION: u16 = 9;
 /// First version with firm capital/credit/tax depth.
 const ECONOMY_DEPTH_VERSION: u16 = 9;
+/// First version with formal law codes, courts and envoys.
+const LAW_DIPLOMACY_VERSION: u16 = 9;
 const END_MAGIC: &[u8; 4] = b"ENDW";
 
 const MAX_BEINGS: usize = 200_000;
@@ -178,6 +188,11 @@ const MAX_WARS: usize = 100_000;
 const MAX_TREATIES: usize = 100_000;
 const MAX_POLITIES: usize = 4_096;
 const MAX_ACCOUNTS: usize = 1_000_000;
+const MAX_LAW_BOOKS: usize = 4_096;
+const MAX_LAW_COURTS: usize = 4_096;
+const MAX_LAW_STATS: usize = 4_096;
+const MAX_LAW_PENDING: usize = 256;
+const MAX_ENVOYS: usize = 20_000;
 const MAX_SHIPS: usize = 100_000;
 const MAX_COLONISTS: usize = 10_000;
 
@@ -478,7 +493,7 @@ fn write_world(path: impl AsRef<Path>, sim: &Simulation, version: u16) -> std::i
     write_beings(&mut e, &sim.beings, version)?;
     write_civ(&mut e, sim, version)?;
     if version >= WORLD_EXTENSION_VERSION {
-        write_world_extensions(&mut e, sim)?;
+        write_world_extensions(&mut e, sim, version)?;
     }
     write_space(&mut e, sim, version)?;
     write_hazards(&mut e, &sim.hazards)?;
@@ -2036,6 +2051,7 @@ fn casus_to_u8(v: CasusBelli) -> u8 {
         CasusBelli::PoliticalAmbition => 2,
         CasusBelli::Retaliation => 3,
         CasusBelli::AllianceObligation => 4,
+        CasusBelli::TradeDispute => 6,
         CasusBelli::Unknown => 5,
     }
 }
@@ -2048,6 +2064,7 @@ fn casus_from_u8(v: u8) -> std::io::Result<CasusBelli> {
         3 => CasusBelli::Retaliation,
         4 => CasusBelli::AllianceObligation,
         5 => CasusBelli::Unknown,
+        6 => CasusBelli::TradeDispute,
         _ => return Err(invalid("invalid casus belli")),
     })
 }
@@ -2057,6 +2074,7 @@ fn treaty_kind_to_u8(v: TreatyKind) -> u8 {
         TreatyKind::Ceasefire => 0,
         TreatyKind::NonAggression => 1,
         TreatyKind::Alliance => 2,
+        TreatyKind::TradePact => 3,
     }
 }
 
@@ -2065,6 +2083,7 @@ fn treaty_kind_from_u8(v: u8) -> std::io::Result<TreatyKind> {
         0 => TreatyKind::Ceasefire,
         1 => TreatyKind::NonAggression,
         2 => TreatyKind::Alliance,
+        3 => TreatyKind::TradePact,
         _ => return Err(invalid("invalid treaty kind")),
     })
 }
@@ -2152,7 +2171,11 @@ fn read_opt_string<R: Read>(d: &mut Dec<R>) -> std::io::Result<Option<String>> {
     }
 }
 
-fn write_world_extensions<W: Write>(e: &mut Enc<W>, sim: &Simulation) -> std::io::Result<()> {
+fn write_world_extensions<W: Write>(
+    e: &mut Enc<W>,
+    sim: &Simulation,
+    version: u16,
+) -> std::io::Result<()> {
     // Economy: exact balances, aggregate statistics and tax policy. Market
     // prices and firm inventories are derived and restart from their defaults.
     let eco = &sim.civ.economy;
@@ -2280,6 +2303,10 @@ fn write_world_extensions<W: Write>(e: &mut Enc<W>, sim: &Simulation) -> std::io
     e.f32(conflict.decision_cooldown_days)?;
     e.f32(conflict.treaty_cooldown_days)?;
     e.f64(conflict.last_nuclear_year)?;
+    if version >= LAW_DIPLOMACY_VERSION {
+        write_law(e, &sim.civ.institutions.law)?;
+        write_diplomacy_extras(e, conflict)?;
+    }
     Ok(())
 }
 
@@ -2490,7 +2517,300 @@ fn read_world_extensions<R: Read>(
     conflict.decision_cooldown_days = decision_cooldown_days;
     conflict.treaty_cooldown_days = treaty_cooldown_days;
     conflict.last_nuclear_year = last_nuclear_year;
+    if version >= LAW_DIPLOMACY_VERSION {
+        read_law(d, &mut sim.civ.institutions.law)?;
+        read_diplomacy_extras(d, conflict)?;
+    }
     Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Law, courts and diplomacy (v9)
+// ---------------------------------------------------------------------------
+
+fn write_law<W: Write>(e: &mut Enc<W>, law: &LawSystem) -> std::io::Result<()> {
+    let n = law.books.len().min(MAX_LAW_BOOKS);
+    e.u32(n as u32)?;
+    for book in law.books.values().take(n) {
+        e.u32(book.tribe_id)?;
+        e.f64(book.last_revision_year)?;
+        for area in LawArea::ALL {
+            match book.code(area) {
+                Some(code) => {
+                    e.u8(1)?;
+                    e.f32(code.severity)?;
+                    e.f32(code.coverage)?;
+                    e.f64(code.enacted_year)?;
+                    e.u8(code.tier.index())?;
+                }
+                None => e.u8(0)?,
+            }
+        }
+    }
+
+    let n = law.courts.len().min(MAX_LAW_COURTS);
+    e.u32(n as u32)?;
+    for court in law.courts.values().take(n) {
+        e.u32(court.tribe_id)?;
+        e.u16(court.benches)?;
+        e.u16(court.prisons)?;
+        e.f32(court.independence)?;
+        e.f32(court.bias)?;
+        e.u32(court.backlog)?;
+        e.u64(court.cases)?;
+        e.u64(court.convictions)?;
+        e.u64(court.acquittals)?;
+        e.u64(court.bribes.max(0) as u64)?;
+    }
+
+    let n = law.stats.len().min(MAX_LAW_STATS);
+    e.u32(n as u32)?;
+    for stats in law.stats.values().take(n) {
+        e.u32(stats.tribe_id)?;
+        e.u64(stats.cases)?;
+        e.u64(stats.convictions)?;
+        e.u64(stats.acquittals)?;
+        e.u64(stats.dismissed)?;
+        e.u64(stats.bribed)?;
+        e.u64(stats.fines.max(0) as u64)?;
+        e.f32(stats.labor_days)?;
+        e.u32(stats.exiles)?;
+        e.f32(stats.prison_days)?;
+        e.u64(stats.bribes.max(0) as u64)?;
+        e.u64(stats.skimmed.max(0) as u64)?;
+        write_opt_string(e, stats.last_verdict.as_deref())?;
+    }
+
+    let n = law.levels.len().min(MAX_LAW_STATS);
+    e.u32(n as u32)?;
+    for (tribe_id, level) in law.levels.iter().take(n) {
+        e.u32(*tribe_id)?;
+        e.f32(*level)?;
+    }
+
+    let n = law.pending.len().min(MAX_LAW_PENDING);
+    e.u32(n as u32)?;
+    for report in law.pending.iter().take(n) {
+        e.u32(report.tribe_id)?;
+        e.u8(report.kind.to_u8())?;
+        write_opt_u64(e, report.accused)?;
+        write_opt_u64(e, report.victim)?;
+        e.f32(report.evidence)?;
+        e.f32(report.damage)?;
+        e.f32(report.accused_status)?;
+        e.f64(report.year)?;
+    }
+
+    e.u64(law.total_crimes)?;
+    e.u64(law.total_convictions)?;
+    e.u64(law.total_acquittals)?;
+    e.u64(law.total_dismissed)?;
+    e.u64(law.total_bribes)?;
+    e.u64(law.total_fines.max(0) as u64)?;
+    e.f32(law.total_labor_days)?;
+    e.u64(law.next_case_id.max(1))?;
+    e.u64(law.next_corruption_id.max(1))?;
+    Ok(())
+}
+
+fn read_law<R: Read>(d: &mut Dec<R>, law: &mut LawSystem) -> std::io::Result<()> {
+    let n = d.count(MAX_LAW_BOOKS)?;
+    let mut books = BTreeMap::new();
+    for _ in 0..n {
+        let tribe_id = d.u32()?;
+        let last_revision_year = d.f64()?;
+        let mut codes = [None; 5];
+        for area in LawArea::ALL {
+            match d.u8()? {
+                0 => {}
+                1 => {
+                    let severity = d.f32()?.clamp(0.0, 1.0);
+                    let coverage = d.f32()?.clamp(0.0, 1.0);
+                    let enacted_year = d.f64()?;
+                    let tier = GovernmentTier::from_index(d.u8()?);
+                    codes[area.index()] = Some(LawCode {
+                        area,
+                        severity,
+                        coverage,
+                        enacted_year,
+                        tier,
+                    });
+                }
+                _ => return Err(invalid("invalid law code tag")),
+            }
+        }
+        books.insert(
+            tribe_id,
+            LawBook {
+                tribe_id,
+                codes,
+                last_revision_year,
+            },
+        );
+    }
+    law.books = books;
+
+    let n = d.count(MAX_LAW_COURTS)?;
+    let mut courts = BTreeMap::new();
+    for _ in 0..n {
+        let tribe_id = d.u32()?;
+        let benches = d.u16()?;
+        let prisons = d.u16()?;
+        let independence = d.f32()?.clamp(0.0, 1.0);
+        let bias = d.f32()?.clamp(0.0, 1.0);
+        let backlog = d.u32()?;
+        let cases = d.u64()?;
+        let convictions = d.u64()?;
+        let acquittals = d.u64()?;
+        let bribes = d.u64()? as Money;
+        courts.insert(
+            tribe_id,
+            Court {
+                tribe_id,
+                benches,
+                prisons,
+                independence,
+                bias,
+                backlog,
+                cases,
+                convictions,
+                acquittals,
+                bribes,
+            },
+        );
+    }
+    law.courts = courts;
+
+    let n = d.count(MAX_LAW_STATS)?;
+    let mut stats = BTreeMap::new();
+    for _ in 0..n {
+        let tribe_id = d.u32()?;
+        let entry = LawStats {
+            tribe_id,
+            cases: d.u64()?,
+            convictions: d.u64()?,
+            acquittals: d.u64()?,
+            dismissed: d.u64()?,
+            bribed: d.u64()?,
+            fines: d.u64()? as Money,
+            labor_days: d.f32()?,
+            exiles: d.u32()?,
+            prison_days: d.f32()?,
+            bribes: d.u64()? as Money,
+            skimmed: d.u64()? as Money,
+            last_verdict: read_opt_string(d)?,
+        };
+        stats.insert(tribe_id, entry);
+    }
+    law.stats = stats;
+
+    let n = d.count(MAX_LAW_STATS)?;
+    let mut levels = BTreeMap::new();
+    for _ in 0..n {
+        levels.insert(d.u32()?, d.f32()?.clamp(0.0, 1.0));
+    }
+    law.levels = levels;
+
+    let n = d.count(MAX_LAW_PENDING)?;
+    let mut pending = VecDeque::with_capacity(n);
+    for _ in 0..n {
+        let tribe_id = d.u32()?;
+        let kind = CrimeKind::from_u8(d.u8()?)
+            .ok_or_else(|| invalid("invalid crime kind in world file"))?;
+        let accused = read_opt_u64(d)?;
+        let victim = read_opt_u64(d)?;
+        let evidence = d.f32()?.clamp(0.0, 1.0);
+        let damage = d.f32()?.max(0.0);
+        let accused_status = d.f32()?.clamp(0.0, 1.0);
+        let year = d.f64()?;
+        pending.push_back(CrimeReport {
+            tribe_id,
+            kind,
+            accused,
+            victim,
+            evidence,
+            damage,
+            accused_status,
+            year,
+        });
+    }
+    law.pending = pending;
+
+    law.total_crimes = d.u64()?;
+    law.total_convictions = d.u64()?;
+    law.total_acquittals = d.u64()?;
+    law.total_dismissed = d.u64()?;
+    law.total_bribes = d.u64()?;
+    law.total_fines = d.u64()? as Money;
+    law.total_labor_days = d.f32()?;
+    law.next_case_id = d.u64()?.max(1);
+    law.next_corruption_id = d.u64()?.max(1);
+    Ok(())
+}
+
+fn write_diplomacy_extras<W: Write>(e: &mut Enc<W>, conflict: &ConflictSystem) -> std::io::Result<()> {
+    let n = conflict.envoys.len().min(MAX_ENVOYS);
+    e.u32(n as u32)?;
+    for envoy in conflict.envoys.iter().take(n) {
+        e.u32(envoy.id)?;
+        e.u32(envoy.from)?;
+        e.u32(envoy.to)?;
+        e.u8(envoy_purpose_to_u8(envoy.purpose))?;
+        e.f64(envoy.sent_year)?;
+        e.bool(envoy.success)?;
+        e.bool(envoy.resolved)?;
+    }
+    e.u64(conflict.total_trade_pacts)?;
+    e.u64(conflict.total_envoys)?;
+    e.u64(conflict.total_envoys_succeeded)?;
+    e.u64(conflict.total_alliances)?;
+    e.u32(conflict.next_envoy_id.max(1))?;
+    e.f32(conflict.envoy_cooldown_days)?;
+    Ok(())
+}
+
+fn read_diplomacy_extras<R: Read>(
+    d: &mut Dec<R>,
+    conflict: &mut ConflictSystem,
+) -> std::io::Result<()> {
+    let n = d.count(MAX_ENVOYS)?;
+    let mut envoys = Vec::with_capacity(n);
+    for _ in 0..n {
+        envoys.push(Envoy {
+            id: d.u32()?,
+            from: d.u32()?,
+            to: d.u32()?,
+            purpose: envoy_purpose_from_u8(d.u8()?)?,
+            sent_year: d.f64()?,
+            success: d.bool()?,
+            resolved: d.bool()?,
+        });
+    }
+    conflict.envoys = envoys;
+    conflict.total_trade_pacts = d.u64()?;
+    conflict.total_envoys = d.u64()?;
+    conflict.total_envoys_succeeded = d.u64()?;
+    conflict.total_alliances = d.u64()?;
+    conflict.next_envoy_id = d.u32()?.max(1);
+    conflict.envoy_cooldown_days = d.f32()?;
+    Ok(())
+}
+
+fn envoy_purpose_to_u8(v: EnvoyPurpose) -> u8 {
+    match v {
+        EnvoyPurpose::ProposeTradePact => 0,
+        EnvoyPurpose::ProposeAlliance => 1,
+        EnvoyPurpose::SueForPeace => 2,
+    }
+}
+
+fn envoy_purpose_from_u8(v: u8) -> std::io::Result<EnvoyPurpose> {
+    Ok(match v {
+        0 => EnvoyPurpose::ProposeTradePact,
+        1 => EnvoyPurpose::ProposeAlliance,
+        2 => EnvoyPurpose::SueForPeace,
+        _ => return Err(invalid("invalid envoy purpose")),
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -7215,6 +7535,101 @@ mod tests {
         assert_eq!(p.treasury, 4_200);
         assert_eq!(p.last_event.as_deref(), Some("Coup installed #5 as dictator"));
         assert_eq!(p.reported_laws, [0.3, 0.4, 0.1, 0.2, 0.5]);
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn law_and_diplomacy_round_trip() {
+        let path = temp_path("law_diplomacy");
+        let mut sim = sample_sim();
+        sim.civ.tribes.push(test_tribe());
+        let (expected_cases, expected_convictions) = {
+            let law = &mut sim.civ.institutions.law;
+            assert!(law.ensure_book(
+                7,
+                crate::sim::prerequisites::GovernmentTier::Republic,
+                0.2,
+                3.0
+            ));
+            law.sync_court(7, 2, 1, 0.8);
+            law.set_corruption(7, 0.33);
+            law.report(CrimeReport {
+                tribe_id: 7,
+                kind: CrimeKind::Theft,
+                accused: Some(1),
+                victim: Some(2),
+                evidence: 0.9,
+                damage: 3.0,
+                accused_status: 0.2,
+                year: 3.0,
+            });
+            law.report(CrimeReport {
+                tribe_id: 7,
+                kind: CrimeKind::Sabotage,
+                accused: Some(3),
+                victim: None,
+                evidence: 0.8,
+                damage: 5.0,
+                accused_status: 0.1,
+                year: 3.0,
+            });
+            let outcomes = law.try_cases(7, 3.0);
+            assert!(!outcomes.is_empty());
+            let readout = law.readout(7);
+            (readout.cases, readout.convictions)
+        };
+        let expected_property = sim
+            .civ
+            .institutions
+            .law
+            .book(7)
+            .unwrap()
+            .severity(LawArea::Property);
+        sim.conflict.treaties.push(Treaty {
+            id: 9,
+            a: 7,
+            b: 9,
+            kind: TreatyKind::TradePact,
+            signed_year: 2.0,
+            expires_year: 500.0,
+            active: true,
+        });
+        sim.conflict.envoys.push(Envoy {
+            id: 1,
+            from: 7,
+            to: 9,
+            purpose: EnvoyPurpose::ProposeTradePact,
+            sent_year: 2.0,
+            success: true,
+            resolved: true,
+        });
+        sim.conflict.total_trade_pacts = 1;
+        sim.conflict.total_envoys = 1;
+        sim.conflict.total_envoys_succeeded = 1;
+        sim.conflict.next_envoy_id = 2;
+
+        save_world(&path, &sim).expect("save world");
+        let mut loaded = Simulation::new_fresh(sim.seed);
+        load_world(&path, &mut loaded).expect("load world");
+
+        let law = &loaded.civ.institutions.law;
+        let book = law.book(7).expect("law book restored");
+        assert!((book.severity(LawArea::Property) - expected_property).abs() < 1e-6);
+        let court = law.court(7).expect("court restored");
+        assert_eq!(court.benches, 2);
+        assert_eq!(court.prisons, 1);
+        let readout = law.readout(7);
+        assert_eq!(readout.cases, expected_cases);
+        assert_eq!(readout.convictions, expected_convictions);
+        assert!(loaded.conflict.has_trade_pact(7, 9, 10.0));
+        assert_eq!(loaded.conflict.envoys.len(), 1);
+        assert_eq!(
+            loaded.conflict.envoys[0].purpose,
+            EnvoyPurpose::ProposeTradePact
+        );
+        assert_eq!(loaded.conflict.total_envoys, 1);
+        assert_eq!(loaded.conflict.total_envoys_succeeded, 1);
 
         let _ = std::fs::remove_file(&path);
     }

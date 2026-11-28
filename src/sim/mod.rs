@@ -23,6 +23,7 @@ pub mod innovation;
 pub mod injury;
 pub mod knowledge;
 pub mod language;
+pub mod law;
 pub mod media;
 pub mod persistence;
 pub mod planet;
@@ -488,5 +489,19 @@ impl Simulation {
     pub fn war_pressure_between(&self, a: u32, b: u32) -> conflict::WarPressure {
         self.conflict
             .war_pressure(&self.civ, &self.hazards, a, b, self.years())
+    }
+
+    /// Numbers-only legal readout for every living tribe.
+    pub fn legal_readouts(&self) -> Vec<law::LegalReadout> {
+        self.civ.legal_readouts()
+    }
+
+    pub fn legal_readout(&self, tribe_id: u32) -> Option<law::LegalReadout> {
+        self.civ.legal_readout(tribe_id)
+    }
+
+    /// Numbers-only diplomacy readout (envoys, treaties, wars, betrayal).
+    pub fn diplomacy_readout(&self) -> conflict::DiplomacyReadout {
+        self.conflict.diplomacy_readout(self.years())
     }
 }
