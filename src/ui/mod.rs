@@ -1,4 +1,5 @@
 mod arabic;
+mod inspector_panels;
 mod menu;
 pub mod outfit_variants;
 pub mod pixel_sprites;
@@ -1456,14 +1457,18 @@ impl eframe::App for GenesisApp {
                                         }
                                     } else if let Some(fid) = self.selected_fauna_id {
                                         if let Some(snap) = self.sim.fauna.snapshot_by_id(fid) {
-                                            theme::content_heading(ui, format!("Animal #{}", snap.id));
-                                            ui.label(snap.species.name());
-                                            ui.label(format!("Generation: {}", snap.generation));
-                                            ui.label(format!("Age: {:.1} days", snap.age_days));
-                                            ui.label(format!("State: {}", snap.state.name()));
-                                            ui.label(format!("Pos: ({:.1}, {:.1})", snap.x, snap.y));
-                                            let pct = (snap.energy / snap.max_energy).clamp(0.0, 1.0);
-                                            ui.add(egui::ProgressBar::new(pct).text(format!("Energy {:.0}/{:.0}", snap.energy, snap.max_energy)));
+                                            let extras = inspector_panels::FaunaExtras::collect(
+                                                &self.sim.fauna,
+                                                &snap,
+                                                28.0,
+                                            );
+                                            inspector_panels::draw_fauna_dossier(
+                                                ui,
+                                                &snap,
+                                                &extras,
+                                                self.atlas.as_ref(),
+                                                self.anim_time,
+                                            );
                                         } else {
                                             ui.label("Selected animal died.");
                                             self.selected_fauna_id = None;
@@ -2789,21 +2794,22 @@ impl GenesisApp {
     }
 
     fn draw_being_inspector(&mut self, ui: &mut egui::Ui, snap: &BeingSnapshot) {
-        let skin = Color32::from_rgb(snap.skin_tone[0], snap.skin_tone[1], snap.skin_tone[2]);
-        ui.horizontal(|ui| {
-            ui.colored_label(skin, "■");
-            theme::content_heading(ui, format!("{} (#{})", snap.name, snap.id));
-        });
-        ui.horizontal(|ui| {
-            ui.checkbox(&mut self.follow_selected_being, "Follow");
-            ui.small(format!(
-                "{} | {} | {:?}",
-                snap.personality.name(),
-                snap.culture.name(),
-                snap.emote
-            ));
-        });
+        let extras = inspector_panels::BeingExtras::collect(&self.sim, snap);
+        let mut follow = self.follow_selected_being;
+        inspector_panels::draw_being_dossier(
+            ui,
+            snap,
+            &extras,
+            self.atlas.as_ref(),
+            self.anim_time,
+            &mut follow,
+        );
+        self.follow_selected_being = follow;
 
+        ui.add_space(4.0);
+        egui::CollapsingHeader::new("Field Telemetry (simulation detail)")
+            .default_open(false)
+            .show(ui, |ui| {
         egui::Grid::new("being_info_grid")
             .num_columns(2)
             .spacing([10.0, 2.0])
@@ -3097,12 +3103,6 @@ impl GenesisApp {
             ));
         }
 
-        ui.add_space(3.0);
-        ui.strong("Personal Life Chronicle:");
-        for entry in snap.bio.iter().rev().take(4) {
-            ui.small(entry);
-        }
-
         ui.add_space(4.0);
         theme::content_heading(ui, "Live Neural Network (20->10)");
         ui.small(format!(
@@ -3124,6 +3124,7 @@ impl GenesisApp {
             snap.hue,
             snap.hair_color
         ));
+            });
     }
 
     fn draw_language_tab(&self, ui: &mut egui::Ui) {
