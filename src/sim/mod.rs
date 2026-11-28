@@ -5,6 +5,7 @@ pub mod fauna;
 pub mod hazards;
 pub mod language;
 pub mod planet;
+pub mod proto_language;
 pub mod social;
 pub mod solar_system;
 pub mod space;
