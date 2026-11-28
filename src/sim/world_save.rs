@@ -51,8 +51,8 @@ use crate::sim::culture::{
     FestivalRecord, Priest, Rite, SacredSite, SacredSiteKind, TribeCulture,
 };
 use crate::sim::economy::{
-    AccountId, Economy, EconomyStats, Firm, FirmKind, Inventory, ItemId, Ledger, Market, Money,
-    PriceBook, TaxPolicy, TradeRoute, TribeEconomy,
+    AccountId, CreditMarket, Economy, EconomyStats, Firm, FirmKind, FirmOwner, Inventory, ItemId,
+    Ledger, Market, Money, PriceBook, RecipeId, TaxPolicy, TradeRoute, TribeEconomy,
 };
 use crate::sim::fauna::{FaunaState, Species};
 use crate::sim::hazards::{
@@ -111,14 +111,15 @@ pub const WORLD_MAGIC: &[u8; 8] = b"GENWRLD1";
 /// learned per-tribe grammar (word classes, word order, morphology), the
 /// grammatical phrase stamped into each book, per-citizen belief books
 /// (food, danger, trust, efficacy and disease attribution), the real kinship
-/// registry (partners, parents, children, lineage) and the culture tail
-/// (beliefs, rites, festivals, artworks, priests and sacred sites), so
-/// language, misinformation, families and culture survive a checkpoint. v1-v8
-/// files remain readable; old roads are re-derivable from their wear strength,
-/// missing extensions start empty and old saves re-derive technology
-/// conservatively from real institutions. A pre-v9 save has no kinship links,
-/// so it loads with link-free records for its living citizens rather than
-/// invented family members.
+/// registry (partners, parents, children, lineage), the culture tail
+/// (beliefs, rites, festivals, artworks, priests and sacred sites) and firm
+/// capital, ownership, credit-market, taxation-receipt and public-works state,
+/// so language, misinformation, families, culture and the deep economy survive
+/// a checkpoint. v1-v8 files remain readable; old roads are re-derivable from
+/// their wear strength, missing extensions start empty and old saves re-derive
+/// technology conservatively from real institutions. A pre-v9 save has no
+/// kinship links, so it loads with link-free records for its living citizens
+/// rather than invented family members.
 pub const WORLD_VERSION: u16 = 9;
 const MIN_WORLD_VERSION: u16 = 1;
 /// First version whose buildings carry the extended multi-tile block.
@@ -150,6 +151,8 @@ const BELIEFS_VERSION: u16 = 9;
 const FAMILY_VERSION: u16 = 9;
 /// First version with the emergent culture tail.
 const CULTURE_VERSION: u16 = 9;
+/// First version with firm capital/credit/tax depth.
+const ECONOMY_DEPTH_VERSION: u16 = 9;
 const END_MAGIC: &[u8; 4] = b"ENDW";
 
 const MAX_BEINGS: usize = 200_000;
@@ -482,7 +485,7 @@ fn write_world(path: impl AsRef<Path>, sim: &Simulation, version: u16) -> std::i
     if version >= CLIMATE_KNOWLEDGE_VERSION {
         write_weather(&mut e, &sim.weather)?;
         write_knowledge(&mut e, &sim.civ.knowledge, version)?;
-        write_economy(&mut e, &sim.civ.economy)?;
+        write_economy(&mut e, &sim.civ.economy, version)?;
         write_institutions(&mut e, &sim.civ.institutions)?;
     }
     if version >= AUTONOMY_INFRA_AGRI_UNDERGROUND_VERSION {
@@ -549,7 +552,7 @@ pub fn load_world(path: impl AsRef<Path>, sim: &mut Simulation) -> std::io::Resu
     if version >= CLIMATE_KNOWLEDGE_VERSION {
         read_weather(&mut d, sim)?;
         read_knowledge(&mut d, sim, version)?;
-        read_economy(&mut d, sim)?;
+        read_economy(&mut d, sim, version)?;
         read_institutions(&mut d, sim)?;
     }
     if version >= AUTONOMY_INFRA_AGRI_UNDERGROUND_VERSION {
@@ -2011,6 +2014,7 @@ fn account_tag(account: AccountId) -> (u8, u64) {
         AccountId::Firm(id) => (1, id as u64),
         AccountId::Being(id) => (2, id),
         AccountId::Household(id) => (3, id as u64),
+        AccountId::Bank(id) => (4, id as u64),
     }
 }
 
@@ -2020,6 +2024,7 @@ fn account_from_tag(tag: u8, id: u64) -> std::io::Result<AccountId> {
         1 => AccountId::Firm(id as u32),
         2 => AccountId::Being(id),
         3 => AccountId::Household(id as u32),
+        4 => AccountId::Bank(id as u32),
         _ => return Err(invalid("invalid ledger account tag")),
     })
 }
@@ -2302,11 +2307,13 @@ fn read_world_extensions<R: Read>(
         taxes_collected: d.u64()? as Money,
         route_trades: d.u64()?,
         market_volume: d.f32()?,
+        ..EconomyStats::default()
     };
     let tax_policy = TaxPolicy {
         income_rate: d.f32()?,
         sales_rate: d.f32()?,
         tariff_rate: d.f32()?,
+        ..TaxPolicy::default()
     };
     let eco_log = read_log(d)?;
     let eco = &mut sim.civ.economy;
@@ -3852,7 +3859,7 @@ fn read_tribe_language<R: Read>(d: &mut Dec<R>) -> std::io::Result<TribeLanguage
 // Economy: ledger, markets, firms and routes (v3)
 // ---------------------------------------------------------------------------
 
-fn write_economy<W: Write>(e: &mut Enc<W>, eco: &Economy) -> std::io::Result<()> {
+fn write_economy<W: Write>(e: &mut Enc<W>, eco: &Economy, version: u16) -> std::io::Result<()> {
     let an = eco.ledger.accounts.len().min(MAX_ACCOUNTS);
     e.u32(an as u32)?;
     for (account, balance) in eco.ledger.accounts.iter().take(an) {
@@ -3920,10 +3927,65 @@ fn write_economy<W: Write>(e: &mut Enc<W>, eco: &Economy) -> std::io::Result<()>
     e.f32(eco.tax_policy.sales_rate)?;
     e.f32(eco.tax_policy.tariff_rate)?;
     e.u32(eco.next_firm_id)?;
-    e.u32(eco.next_route_id)
+    e.u32(eco.next_route_id)?;
+    if version >= ECONOMY_DEPTH_VERSION {
+        // Firm capital, ownership and credit.
+        e.u32(eco.firms.len() as u32)?;
+        for f in &eco.firms {
+            e.u16(f.recipe.0)?;
+            let (owner_tag, owner_id) = match f.owner {
+                FirmOwner::Household(id) => (0u8, id as u64),
+                FirmOwner::Being(id) => (1, id),
+                FirmOwner::State(id) => (2, id as u64),
+            };
+            e.u8(owner_tag)?;
+            e.u64(owner_id)?;
+            e.i64(f.capital)?;
+            e.i64(f.debt)?;
+            e.f32(f.loan_rate)?;
+            e.f32(f.loan_days_left)?;
+            e.i64(f.arrears)?;
+            e.i64(f.profit_last)?;
+            e.i64(f.equity)?;
+            e.bool(f.last_default)?;
+        }
+        // Per-tribe credit market, fiscal receipts and public capital.
+        e.u32(eco.tribes.len() as u32)?;
+        for (tribe_id, t) in &eco.tribes {
+            e.u32(*tribe_id)?;
+            e.f32(t.credit.base_rate)?;
+            e.f32(t.credit.lending_rate)?;
+            e.i64(t.credit.credit_issued)?;
+            e.i64(t.credit.interest_earned)?;
+            e.i64(t.credit.written_off)?;
+            e.u64(t.credit.defaults)?;
+            e.f32(t.public_capital)?;
+            e.i64(t.public_spending)?;
+            e.i64(t.tax_income)?;
+            e.i64(t.tax_profit)?;
+            e.i64(t.tax_sales)?;
+            e.i64(t.tax_tariff)?;
+            e.i64(t.wages_paid)?;
+        }
+        // Sector aggregates.
+        e.i64(eco.stats.wages_paid)?;
+        e.i64(eco.stats.profits)?;
+        e.i64(eco.stats.interest_paid)?;
+        e.i64(eco.stats.credit_issued)?;
+        e.u64(eco.stats.loan_defaults)?;
+        e.f32(eco.stats.chain_output)?;
+        e.i64(eco.stats.public_investment)?;
+        e.i64(eco.stats.income_tax)?;
+        e.i64(eco.stats.profit_tax)?;
+        e.f32(eco.tax_policy.profit_rate)?;
+        e.f32(eco.tax_policy.payroll_rate)?;
+        e.f32(eco.tax_policy.dividend_share)?;
+        e.f32(eco.tax_policy.public_works_rate)?;
+    }
+    Ok(())
 }
 
-fn read_economy<R: Read>(d: &mut Dec<R>, sim: &mut Simulation) -> std::io::Result<()> {
+fn read_economy<R: Read>(d: &mut Dec<R>, sim: &mut Simulation, version: u16) -> std::io::Result<()> {
     let an = d.count(MAX_ACCOUNTS)?;
     let mut accounts = BTreeMap::new();
     let mut account_total: i128 = 0;
@@ -3975,6 +4037,14 @@ fn read_economy<R: Read>(d: &mut Dec<R>, sim: &mut Simulation) -> std::io::Resul
                 last_tax,
                 route_cooldown,
                 transport_mult: 1.0,
+                credit: CreditMarket::new(tribe_id),
+                public_capital: 0.0,
+                public_spending: 0,
+                tax_income: 0,
+                tax_profit: 0,
+                tax_sales: 0,
+                tax_tariff: 0,
+                wages_paid: 0,
                 last_price_move,
             },
         );
@@ -3992,16 +4062,15 @@ fn read_economy<R: Read>(d: &mut Dec<R>, sim: &mut Simulation) -> std::io::Resul
         let tribe_id = d.u32()?;
         let kind = firm_kind_from_u8(d.u8()?)?;
         let inventory = read_inventory(d)?;
-        firms.push(Firm {
-            id,
-            tribe_id,
-            kind,
-            inventory,
-            workers: d.u16()?,
-            wage: clamp_money(d.i64()?),
-            productivity: sanitize(d.f32()?, 0.0, 100.0),
-            output_sold: sanitize(d.f32()?, 0.0, 1.0e12),
-        });
+        let workers = d.u16()?;
+        let wage = clamp_money(d.i64()?);
+        let productivity = sanitize(d.f32()?, 0.0, 100.0);
+        let output_sold = sanitize(d.f32()?, 0.0, 1.0e12);
+        let mut firm = Firm::new(id, tribe_id, kind, workers, wage);
+        firm.inventory = inventory;
+        firm.productivity = productivity;
+        firm.output_sold = output_sold;
+        firms.push(firm);
     }
 
     let rn = d.count(MAX_ROUTES)?;
@@ -4027,20 +4096,80 @@ fn read_economy<R: Read>(d: &mut Dec<R>, sim: &mut Simulation) -> std::io::Resul
     }
 
     let log = read_log(d)?;
-    let stats = EconomyStats {
+    let mut stats = EconomyStats {
         goods_crafted: sanitize(d.f32()?, 0.0, 1.0e12),
         food_grown: sanitize(d.f32()?, 0.0, 1.0e12),
         taxes_collected: clamp_money(d.i64()?),
         route_trades: d.u64()?,
         market_volume: sanitize(d.f32()?, 0.0, 1.0e12),
+        ..EconomyStats::default()
     };
-    let tax_policy = TaxPolicy {
+    let mut tax_policy = TaxPolicy {
         income_rate: sanitize(d.f32()?, 0.0, 1.0),
         sales_rate: sanitize(d.f32()?, 0.0, 1.0),
         tariff_rate: sanitize(d.f32()?, 0.0, 1.0),
+        ..TaxPolicy::default()
     };
     let next_firm_id = next_id_from_file(d.u32()?, max_firm_id);
     let next_route_id = next_id_from_file(d.u32()?, max_route_id);
+
+    if version >= ECONOMY_DEPTH_VERSION {
+        // Firm depth, index-aligned with the base records above.
+        let n = d.count(MAX_FIRMS)?;
+        if n != firms.len() {
+            return Err(invalid("economy firm depth count mismatch"));
+        }
+        for firm in firms.iter_mut() {
+            firm.recipe = RecipeId(d.u16()?);
+            firm.owner = match d.u8()? {
+                0 => FirmOwner::Household(d.u64()? as u32),
+                1 => FirmOwner::Being(d.u64()?),
+                2 => FirmOwner::State(d.u64()? as u32),
+                _ => return Err(invalid("invalid firm owner tag")),
+            };
+            firm.capital = clamp_money(d.i64()?);
+            firm.debt = clamp_money(d.i64()?);
+            firm.loan_rate = sanitize(d.f32()?, 0.0, 1.0);
+            firm.loan_days_left = sanitize(d.f32()?, -MAX_DAYS, MAX_DAYS);
+            firm.arrears = clamp_money(d.i64()?);
+            firm.profit_last = clamp_money(d.i64()?);
+            firm.equity = clamp_money(d.i64()?);
+            firm.last_default = d.bool()?;
+        }
+        let n = d.count(MAX_ECON_TRIBES)?;
+        for _ in 0..n {
+            let tribe_id = d.u32()?;
+            let Some(t) = tribes.get_mut(&tribe_id) else {
+                return Err(invalid("economy tribe depth references missing tribe"));
+            };
+            t.credit.base_rate = sanitize(d.f32()?, 0.0, 1.0);
+            t.credit.lending_rate = sanitize(d.f32()?, 0.0, 1.0);
+            t.credit.credit_issued = clamp_money(d.i64()?);
+            t.credit.interest_earned = clamp_money(d.i64()?);
+            t.credit.written_off = clamp_money(d.i64()?);
+            t.credit.defaults = d.u64()?;
+            t.public_capital = sanitize(d.f32()?, 0.0, 1.0e6);
+            t.public_spending = clamp_money(d.i64()?);
+            t.tax_income = clamp_money(d.i64()?);
+            t.tax_profit = clamp_money(d.i64()?);
+            t.tax_sales = clamp_money(d.i64()?);
+            t.tax_tariff = clamp_money(d.i64()?);
+            t.wages_paid = clamp_money(d.i64()?);
+        }
+        stats.wages_paid = clamp_money(d.i64()?);
+        stats.profits = clamp_money(d.i64()?);
+        stats.interest_paid = clamp_money(d.i64()?);
+        stats.credit_issued = clamp_money(d.i64()?);
+        stats.loan_defaults = d.u64()?;
+        stats.chain_output = sanitize(d.f32()?, 0.0, 1.0e12);
+        stats.public_investment = clamp_money(d.i64()?);
+        stats.income_tax = clamp_money(d.i64()?);
+        stats.profit_tax = clamp_money(d.i64()?);
+        tax_policy.profit_rate = sanitize(d.f32()?, 0.0, 1.0);
+        tax_policy.payroll_rate = sanitize(d.f32()?, 0.0, 1.0);
+        tax_policy.dividend_share = sanitize(d.f32()?, 0.0, 1.0);
+        tax_policy.public_works_rate = sanitize(d.f32()?, 0.0, 1.0);
+    }
 
     let eco = &mut sim.civ.economy;
     eco.ledger = Ledger {
@@ -4297,6 +4426,10 @@ fn write_account<W: Write>(e: &mut Enc<W>, a: AccountId) -> std::io::Result<()> 
             e.u8(3)?;
             e.u64(id as u64)
         }
+        AccountId::Bank(id) => {
+            e.u8(4)?;
+            e.u64(id as u64)
+        }
     }
 }
 
@@ -4311,6 +4444,7 @@ fn read_account<R: Read>(d: &mut Dec<R>) -> std::io::Result<AccountId> {
         1 => AccountId::Firm(raw as u32),
         2 => AccountId::Being(raw),
         3 => AccountId::Household(raw as u32),
+        4 => AccountId::Bank(raw as u32),
         _ => return Err(invalid("invalid ledger account kind")),
     })
 }
@@ -6831,6 +6965,17 @@ mod tests {
             te.last_tax = 777;
             te.route_cooldown = 4.5;
             te.last_price_move = Some((ItemId(3), 2.5, 2.75));
+            te.credit.base_rate = 0.07;
+            te.credit.lending_rate = 0.11;
+            te.credit.credit_issued = 1_200;
+            te.credit.interest_earned = 90;
+            te.credit.written_off = 30;
+            te.credit.defaults = 2;
+            te.public_capital = 3.5;
+            te.public_spending = 240;
+            te.tax_income = 60;
+            te.tax_profit = 45;
+            te.wages_paid = 180;
             te.market.sales_tax = 0.07;
             let b = te.market.book_mut(ItemId(0)).unwrap();
             b.price = 1.75;
@@ -6846,6 +6991,7 @@ mod tests {
             let led = &mut sim.civ.economy.ledger;
             led.mint(AccountId::Treasury(7), 12_345);
             led.mint(AccountId::Household(7), 900);
+            led.mint(AccountId::Bank(7), 500);
             led.transfer(AccountId::Household(7), AccountId::Being(42), 250);
             led.burn(AccountId::Household(7), 50);
         }
@@ -6863,6 +7009,16 @@ mod tests {
                 .unwrap();
             f.productivity = 1.4;
             f.output_sold = 12.5;
+            f.recipe = RecipeId(3);
+            f.owner = FirmOwner::Being(42);
+            f.capital = 4_000;
+            f.debt = 700;
+            f.loan_rate = 0.09;
+            f.loan_days_left = 120.0;
+            f.arrears = 25;
+            f.profit_last = 190;
+            f.equity = 3_400;
+            f.last_default = false;
             f.inventory.add(ItemId(1), 8.0);
         }
         sim.civ.economy.routes.push(TradeRoute {
@@ -6885,11 +7041,24 @@ mod tests {
             taxes_collected: 321,
             route_trades: 9,
             market_volume: 77.5,
+            wages_paid: 410,
+            profits: 150,
+            interest_paid: 32,
+            credit_issued: 900,
+            loan_defaults: 2,
+            chain_output: 6.5,
+            public_investment: 120,
+            income_tax: 40,
+            profit_tax: 25,
         };
         sim.civ.economy.tax_policy = TaxPolicy {
             income_rate: 0.12,
             sales_rate: 0.05,
             tariff_rate: 0.08,
+            profit_rate: 0.18,
+            payroll_rate: 0.09,
+            dividend_share: 0.4,
+            public_works_rate: 0.3,
         };
 
         {
@@ -6967,6 +7136,20 @@ mod tests {
         assert_eq!(f.productivity, 1.4);
         assert_eq!(f.output_sold, 12.5);
         assert_eq!(f.inventory.amount(ItemId(1)), 8.0);
+        assert_eq!(f.recipe, RecipeId(3));
+        assert_eq!(f.owner, FirmOwner::Being(42));
+        assert_eq!(f.capital, 4_000);
+        assert_eq!(f.debt, 700);
+        assert_eq!(f.loan_rate, 0.09);
+        assert_eq!(f.loan_days_left, 120.0);
+        assert_eq!(f.arrears, 25);
+        assert_eq!(f.profit_last, 190);
+        assert_eq!(f.equity, 3_400);
+        assert!(!f.last_default);
+        assert_eq!(te.credit.defaults, 2);
+        assert_eq!(te.credit.credit_issued, 1_200);
+        assert_eq!(te.public_capital, 3.5);
+        assert_eq!(te.tax_profit, 45);
 
         assert_eq!(eco.routes.len(), 1);
         let r = &eco.routes[0];
@@ -6988,10 +7171,17 @@ mod tests {
         assert_eq!(eco.stats.taxes_collected, 321);
         assert_eq!(eco.stats.route_trades, 9);
         assert_eq!(eco.stats.market_volume, 77.5);
+        assert_eq!(eco.stats.wages_paid, 410);
+        assert_eq!(eco.stats.loan_defaults, 2);
+        assert_eq!(eco.stats.chain_output, 6.5);
         assert_eq!(eco.tax_policy, TaxPolicy {
             income_rate: 0.12,
             sales_rate: 0.05,
             tariff_rate: 0.08,
+            profit_rate: 0.18,
+            payroll_rate: 0.09,
+            dividend_share: 0.4,
+            public_works_rate: 0.3,
         });
 
         let ins = &loaded.civ.institutions;

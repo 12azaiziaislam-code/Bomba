@@ -305,6 +305,9 @@ pub enum AccountId {
     Firm(u32),
     Being(u64),
     Household(u32),
+    /// Commercial bank of a tribe. Holds reserves and interest income. Loans
+    /// create deposits, so the bank is the counterparty for firm credit.
+    Bank(u32),
 }
 
 /// Double-entry-ish ledger. Transfers can never create money; only explicit
@@ -587,6 +590,38 @@ impl FirmKind {
             FirmKind::Toolworks => RecipeId::MakeTools,
         }
     }
+
+    /// Category used when the economy auto-founds a firm for a recipe that is
+    /// not one of the five built-in extractor/processor recipes.
+    pub fn for_output_class(class: ItemClass) -> Self {
+        match class {
+            ItemClass::Food => FirmKind::Farm,
+            ItemClass::RawMaterial => FirmKind::Mine,
+            ItemClass::Capital => FirmKind::Toolworks,
+            ItemClass::Manufactured => FirmKind::Workshop,
+        }
+    }
+}
+
+/// Who owns the residual profit and equity of a firm.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FirmOwner {
+    /// The local household sector (worker/consumer cooperatives, families).
+    Household(u32),
+    /// A single proprietor, identified by their being id.
+    Being(u64),
+    /// A public enterprise; profits flow back to the treasury.
+    State(u32),
+}
+
+impl FirmOwner {
+    pub fn account(self) -> AccountId {
+        match self {
+            FirmOwner::Household(id) => AccountId::Household(id),
+            FirmOwner::Being(id) => AccountId::Being(id),
+            FirmOwner::State(id) => AccountId::Treasury(id),
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -594,25 +629,68 @@ pub struct Firm {
     pub id: u32,
     pub tribe_id: u32,
     pub kind: FirmKind,
+    /// The recipe this firm actually runs. Usually derived from `kind`, but a
+    /// data-pack recipe can be attached to any firm, which is how new JSON
+    /// recipes become economically active without engine changes.
+    pub recipe: RecipeId,
+    pub owner: FirmOwner,
     pub inventory: Inventory,
     pub workers: u16,
     /// Cents per worker per day.
     pub wage: Money,
     pub productivity: f32,
     pub output_sold: f32,
+    // -- capital, credit and profit -----------------------------------------
+    /// Paid-in capital (collateral and book equity), in cents.
+    pub capital: Money,
+    /// Outstanding loan principal, in cents.
+    pub debt: Money,
+    /// Annualised interest rate on the current loan.
+    pub loan_rate: f32,
+    /// Days until the loan principal falls due. Negative means past due.
+    pub loan_days_left: f32,
+    /// Missed interest/principal payments, in cents.
+    pub arrears: Money,
+    /// Last settlement's operating profit (revenue - wages - inputs), cents.
+    pub profit_last: Money,
+    /// Owner equity: capital + retained cash - debt, in cents.
+    pub equity: Money,
+    /// Set when the last debt service triggered a write-off.
+    pub last_default: bool,
 }
 
 impl Firm {
     pub fn new(id: u32, tribe_id: u32, kind: FirmKind, workers: u16, wage: Money) -> Self {
+        Self::with_recipe(id, tribe_id, kind, kind.recipe(), workers, wage)
+    }
+
+    pub fn with_recipe(
+        id: u32,
+        tribe_id: u32,
+        kind: FirmKind,
+        recipe: RecipeId,
+        workers: u16,
+        wage: Money,
+    ) -> Self {
         Self {
             id,
             tribe_id,
             kind,
+            recipe,
+            owner: FirmOwner::Household(tribe_id),
             inventory: Inventory::new(2_000.0),
             workers,
             wage: wage.max(0),
             productivity: 1.0,
             output_sold: 0.0,
+            capital: 0,
+            debt: 0,
+            loan_rate: 0.0,
+            loan_days_left: 0.0,
+            arrears: 0,
+            profit_last: 0,
+            equity: 0,
+            last_default: false,
         }
     }
 
@@ -625,7 +703,128 @@ impl Firm {
     pub fn payroll(&self, dt_days: f32) -> Money {
         (self.wage as f64 * self.workers as f64 * dt_days.max(0.0) as f64).round() as Money
     }
+
+    /// Macro leverage: debt relative to paid-in capital. Used by the credit
+    /// market to price risk, not to force an outcome.
+    pub fn leverage(&self) -> f32 {
+        if self.capital <= 0 {
+            if self.debt <= 0 {
+                0.0
+            } else {
+                4.0
+            }
+        } else {
+            self.debt as f32 / self.capital as f32
+        }
+    }
 }
+
+/// A quote from the tribal credit market. Rates are annualised fractions.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LoanTerms {
+    pub amount: Money,
+    pub rate: f32,
+    pub term_days: f32,
+    pub risk: f32,
+}
+
+/// Result of servicing a firm's debt for one accounting period.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct DebtService {
+    pub interest_due: Money,
+    pub interest_paid: Money,
+    pub principal_paid: Money,
+    pub defaulted: bool,
+    pub written_off: Money,
+}
+
+/// Per-tribe credit market. The policy rate is a slow anchor; the lending rate
+/// is an emergent premium over it driven by default risk and recent losses.
+#[derive(Clone, Debug)]
+pub struct CreditMarket {
+    pub tribe_id: u32,
+    /// Slow-moving policy/reference rate.
+    pub base_rate: f32,
+    /// Smoothed rate actually charged to borrowers.
+    pub lending_rate: f32,
+    pub credit_issued: Money,
+    pub interest_earned: Money,
+    pub written_off: Money,
+    pub defaults: u64,
+}
+
+impl CreditMarket {
+    pub fn new(tribe_id: u32) -> Self {
+        Self {
+            tribe_id,
+            base_rate: 0.06,
+            lending_rate: 0.08,
+            credit_issued: 0,
+            interest_earned: 0,
+            written_off: 0,
+            defaults: 0,
+        }
+    }
+
+    /// Risk-based quote. A firm with high leverage, no cash or a history of
+    /// arrears pays more; the tribal default record pushes the whole curve up.
+    pub fn quote_rate(&self, risk: f32) -> f32 {
+        let default_premium = (self.defaults as f32 * 0.002).min(0.10);
+        (self.base_rate + risk.clamp(0.0, 1.0) * 0.40 + default_premium)
+            .clamp(0.01, 0.75)
+    }
+
+    fn observe_default(&mut self, lost: Money) {
+        self.defaults = self.defaults.saturating_add(1);
+        self.written_off = self.written_off.saturating_add(lost.max(0));
+        self.base_rate = (self.base_rate + 0.004).min(0.20);
+    }
+}
+
+/// Snapshot used by the inspector/UI readouts and by tests.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct FirmSectorStats {
+    pub firms: u32,
+    pub workers: u32,
+    pub capital: Money,
+    pub debt: Money,
+    pub equity: Money,
+    pub cash: Money,
+    pub profit_last: Money,
+    pub wages_last: Money,
+    pub output: f32,
+    pub lending_rate: f32,
+    pub defaults: u64,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct CreditReport {
+    pub base_rate: f32,
+    pub lending_rate: f32,
+    pub credit_issued: Money,
+    pub interest_earned: Money,
+    pub written_off: Money,
+    pub defaults: u64,
+}
+
+/// Detailed result of settling one firm for a period. Exposed so the UI and
+/// tests can inspect the full wage/profit/tax/interest flow.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct FirmSettlement {
+    pub firm_id: u32,
+    pub produced: f32,
+    pub sold: f32,
+    pub revenue: Money,
+    pub input_cost: Money,
+    pub wages_paid: Money,
+    pub payroll_tax: Money,
+    pub profit: Money,
+    pub profit_tax: Money,
+    pub dividend: Money,
+    pub interest: Money,
+    pub defaulted: bool,
+}
+
 
 // ---------------------------------------------------------------------------
 // Trade routes
@@ -729,6 +928,17 @@ pub struct TribeEconomy {
     pub route_cooldown: f32,
     /// Infrastructure transport cost multiplier applied to planned routes.
     pub transport_mult: f32,
+    /// Tribal credit market (bank reserves, lending rate, default record).
+    pub credit: CreditMarket,
+    /// Public capital accumulated by treasury-funded works (wells, roads,
+    /// granaries, schools). Raises productivity and trade throughput modestly.
+    pub public_capital: f32,
+    pub public_spending: Money,
+    pub tax_income: Money,
+    pub tax_profit: Money,
+    pub tax_sales: Money,
+    pub tax_tariff: Money,
+    pub wages_paid: Money,
     pub(crate) last_price_move: Option<(ItemId, f32, f32)>,
 }
 
@@ -739,6 +949,16 @@ pub struct EconomyStats {
     pub taxes_collected: Money,
     pub route_trades: u64,
     pub market_volume: f32,
+    // -- firm sector depth ---------------------------------------------------
+    pub wages_paid: Money,
+    pub profits: Money,
+    pub interest_paid: Money,
+    pub credit_issued: Money,
+    pub loan_defaults: u64,
+    pub chain_output: f32,
+    pub public_investment: Money,
+    pub income_tax: Money,
+    pub profit_tax: Money,
 }
 
 #[derive(Clone, Debug)]
@@ -752,6 +972,16 @@ pub struct CraftOutcome {
 // ---------------------------------------------------------------------------
 // Economy
 // ---------------------------------------------------------------------------
+
+/// Hard cap on firms. Keeps per-tick work and memory bounded regardless of
+/// how many recipes the data pack grows to.
+pub const MAX_FIRMS: usize = 512;
+/// One-off capitalisation of an auto-founded processing firm, in cents.
+const AUTO_FIRM_CAPITAL: Money = 900;
+/// Maximum number of auto-founded processor firms per tribe.
+const MAX_CHAIN_FIRMS_PER_TRIBE: usize = 8;
+/// Baseline loan term in days.
+const LOAN_TERM_DAYS: f32 = 180.0;
 
 pub struct Economy {
     pub registry: ItemRegistry,
@@ -774,6 +1004,14 @@ pub struct TaxPolicy {
     pub income_rate: f32,
     pub sales_rate: f32,
     pub tariff_rate: f32,
+    /// Tax on positive firm operating profit.
+    pub profit_rate: f32,
+    /// Withheld from gross wages at settlement.
+    pub payroll_rate: f32,
+    /// Share of after-tax profit distributed to owners (rest is retained).
+    pub dividend_share: f32,
+    /// Share of treasury revenue reserved for public works.
+    pub public_works_rate: f32,
 }
 
 impl Default for TaxPolicy {
@@ -782,6 +1020,10 @@ impl Default for TaxPolicy {
             income_rate: 0.10,
             sales_rate: 0.04,
             tariff_rate: 0.06,
+            profit_rate: 0.15,
+            payroll_rate: 0.08,
+            dividend_share: 0.50,
+            public_works_rate: 0.25,
         }
     }
 }
@@ -828,6 +1070,14 @@ impl Economy {
             last_tax: 0,
             route_cooldown: 20.0,
             transport_mult: 1.0,
+            credit: CreditMarket::new(tribe_id),
+            public_capital: 0.0,
+            public_spending: 0,
+            tax_income: 0,
+            tax_profit: 0,
+            tax_sales: 0,
+            tax_tariff: 0,
+            wages_paid: 0,
             last_price_move: None,
         })
     }
@@ -1143,11 +1393,29 @@ impl Economy {
         wage: Money,
         capital: Money,
     ) -> u32 {
+        self.found_firm_with_recipe(tribe_id, kind, kind.recipe(), workers, wage, capital)
+    }
+
+    /// Found a firm that runs an arbitrary data-pack recipe. This is the entry
+    /// point used for production chains: `kind` is only the physical category,
+    /// while `recipe` decides inputs and output.
+    pub fn found_firm_with_recipe(
+        &mut self,
+        tribe_id: u32,
+        kind: FirmKind,
+        recipe: RecipeId,
+        workers: u16,
+        wage: Money,
+        capital: Money,
+    ) -> u32 {
         let id = self.next_firm_id;
         self.next_firm_id += 1;
-        self.ledger.mint(AccountId::Firm(id), capital.max(0));
-        self.firms
-            .push(Firm::new(id, tribe_id, kind, workers, wage));
+        let capital = capital.max(0);
+        self.ledger.mint(AccountId::Firm(id), capital);
+        let mut firm = Firm::with_recipe(id, tribe_id, kind, recipe, workers, wage);
+        firm.capital = capital;
+        firm.equity = capital;
+        self.firms.push(firm);
         id
     }
 
@@ -1160,12 +1428,562 @@ impl Economy {
             .transfer(AccountId::Firm(firm_id), worker, amount)
     }
 
+    fn firm_index(&self, firm_id: u32) -> Option<usize> {
+        self.firms.iter().position(|f| f.id == firm_id)
+    }
+
+    /// Estimated probability that a firm fails to service its debt. Cash
+    /// coverage, leverage and missed payments all contribute; nothing is
+    /// authored.
+    pub fn firm_default_risk(&self, firm_id: u32) -> f32 {
+        let Some(idx) = self.firm_index(firm_id) else {
+            return 1.0;
+        };
+        let f = &self.firms[idx];
+        if f.debt <= 0 {
+            return 0.0;
+        }
+        let cash = self.ledger.balance(AccountId::Firm(firm_id)).max(0) as f32;
+        let debt = f.debt as f32;
+        let coverage = (cash / debt.max(1.0)).clamp(0.0, 1.0);
+        let arrears = (f.arrears as f32 / debt.max(1.0)).clamp(0.0, 1.0);
+        let profitability = if f.profit_last < 0 { 0.20 } else { 0.0 };
+        (0.02 + f.leverage().min(5.0) * 0.10 + (1.0 - coverage) * 0.35
+            + arrears * 0.35
+            + profitability)
+            .clamp(0.005, 0.98)
+    }
+
+    /// Borrow from the tribe's credit market. The bank creates a deposit and
+    /// the firm owes principal plus interest; the amount is capped by a
+    /// collateral/working-capital limit so no firm can borrow without bound.
+    pub fn borrow(&mut self, firm_id: u32, requested: Money) -> Option<LoanTerms> {
+        let idx = self.firm_index(firm_id)?;
+        let tribe_id = self.firms[idx].tribe_id;
+        let debt = self.firms[idx].debt.max(0);
+        let risk = self.firm_default_risk(firm_id);
+        let rate = self
+            .ensure_tribe(tribe_id, 0.0)
+            .credit
+            .quote_rate(risk);
+        // Collateral plus a small working-capital line, so a young firm with
+        // no capital can still buy its first inputs.
+        let limit = self.firms[idx]
+            .capital
+            .saturating_mul(2)
+            .saturating_add(600)
+            .saturating_add(money_from_units(40.0));
+        let capacity = (limit - debt).max(0);
+        let amount = requested.max(0).min(capacity);
+        if amount <= 0 {
+            return None;
+        }
+        self.ledger.mint(AccountId::Bank(tribe_id), amount);
+        let paid = self
+            .ledger
+            .transfer(AccountId::Bank(tribe_id), AccountId::Firm(firm_id), amount);
+        if paid <= 0 {
+            return None;
+        }
+        let f = &mut self.firms[idx];
+        f.debt = f.debt.saturating_add(paid);
+        f.loan_rate = rate;
+        f.loan_days_left = LOAN_TERM_DAYS;
+        f.last_default = false;
+        {
+            let credit = &mut self.ensure_tribe(tribe_id, 0.0).credit;
+            credit.credit_issued = credit.credit_issued.saturating_add(paid);
+            credit.lending_rate = (credit.lending_rate * 0.8 + rate * 0.2).clamp(0.01, 0.75);
+        }
+        self.stats.credit_issued = self.stats.credit_issued.saturating_add(paid);
+        Some(LoanTerms {
+            amount: paid,
+            rate,
+            term_days: LOAN_TERM_DAYS,
+            risk,
+        })
+    }
+
+    /// Make sure a firm can cover an imminent payment by borrowing the
+    /// shortfall. Returns the cash available afterwards.
+    fn ensure_firm_liquidity(&mut self, firm_id: u32, needed: Money) -> Money {
+        let cash = self.firm_cash(firm_id).max(0);
+        if cash >= needed {
+            return cash;
+        }
+        let short = needed - cash;
+        self.borrow(firm_id, short);
+        self.firm_cash(firm_id).max(0)
+    }
+
+    /// Charge interest for `dt_days` and, when the term ends, attempt to repay
+    /// principal. A firm with no cash and mounting arrears is written off: the
+    /// debt is cleared, the default is recorded and the tribal risk premium
+    /// rises.
+    pub fn service_debt(&mut self, firm_id: u32, dt_days: f32) -> DebtService {
+        let Some(idx) = self.firm_index(firm_id) else {
+            return DebtService::default();
+        };
+        let dt = dt_days.clamp(0.0, 730.0);
+        let debt = self.firms[idx].debt.max(0);
+        if debt <= 0 || dt <= 0.0 {
+            return DebtService::default();
+        }
+        let rate = self.firms[idx].loan_rate.max(0.0);
+        let interest_due = (debt as f64 * rate as f64 * dt as f64 / 365.0).round() as Money;
+        let tribe_id = self.firms[idx].tribe_id;
+        let bank = AccountId::Bank(tribe_id);
+        let firm_acc = AccountId::Firm(firm_id);
+        let interest_paid = self.ledger.transfer(firm_acc, bank, interest_due);
+        {
+            let f = &mut self.firms[idx];
+            f.arrears = f
+                .arrears
+                .saturating_add((interest_due - interest_paid).max(0));
+            f.loan_days_left -= dt;
+        }
+        self.stats.interest_paid = self.stats.interest_paid.saturating_add(interest_paid);
+        if interest_paid > 0 {
+            let credit = &mut self.ensure_tribe(tribe_id, 0.0).credit;
+            credit.interest_earned = credit.interest_earned.saturating_add(interest_paid);
+        }
+
+        let mut principal_paid = 0;
+        let days_left = self.firms[idx].loan_days_left;
+        if days_left <= 0.0 {
+            let cash = self.firm_cash(firm_id).max(0);
+            let due = self.firms[idx].debt.min(cash);
+            principal_paid = self.ledger.transfer(firm_acc, bank, due);
+            let f = &mut self.firms[idx];
+            f.debt = f.debt.saturating_sub(principal_paid);
+            if principal_paid > 0 {
+                f.loan_days_left = LOAN_TERM_DAYS;
+            }
+        }
+
+        let f = &self.firms[idx];
+        let cash = self.firm_cash(firm_id).max(0);
+        let debt_now = f.debt.max(0);
+        let overdue = f.arrears >= (debt_now / 4).max(COIN) || days_left <= 0.0;
+        let distressed = cash * 2 < debt_now && overdue;
+        let mut result = DebtService {
+            interest_due,
+            interest_paid,
+            principal_paid,
+            defaulted: false,
+            written_off: 0,
+        };
+        if distressed && debt_now > 0 {
+            let written = debt_now;
+            {
+                let f = &mut self.firms[idx];
+                f.debt = 0;
+                f.arrears = 0;
+                f.loan_days_left = 0.0;
+                f.last_default = true;
+                // Collateral is impaired when the loan is written off.
+                f.capital = (f.capital / 2).max(0);
+            }
+            let credit = &mut self.ensure_tribe(tribe_id, 0.0).credit;
+            credit.observe_default(written);
+            credit.lending_rate = (credit.lending_rate + 0.05).clamp(0.01, 0.75);
+            self.stats.loan_defaults = self.stats.loan_defaults.saturating_add(1);
+            result.defaulted = true;
+            result.written_off = written;
+        }
+        let cash_after = self.firm_cash(firm_id);
+        let f = &mut self.firms[idx];
+        f.equity = f.capital + cash_after - f.debt;
+        result
+    }
+
+    /// Tax a firm's last operating profit. Transfers from firm cash to the
+    /// tribal treasury; unpaid tax is simply not collected.
+    pub fn tax_firm_profit(&mut self, firm_id: u32, rate: f32) -> Money {
+        let Some(idx) = self.firm_index(firm_id) else {
+            return 0;
+        };
+        let tribe_id = self.firms[idx].tribe_id;
+        let profit = self.firms[idx].profit_last.max(0);
+        let due = (profit as f64 * rate.clamp(0.0, 0.9) as f64).round() as Money;
+        let paid = self.ledger.transfer(
+            AccountId::Firm(firm_id),
+            AccountId::Treasury(tribe_id),
+            due,
+        );
+        if paid > 0 {
+            self.stats.taxes_collected = self.stats.taxes_collected.saturating_add(paid);
+            self.stats.profit_tax = self.stats.profit_tax.saturating_add(paid);
+            let t = self.ensure_tribe(tribe_id, 0.0);
+            t.tax_profit = t.tax_profit.saturating_add(paid);
+            t.last_tax = t.last_tax.saturating_add(paid);
+        }
+        paid
+    }
+
+    /// Distribute a share of distributable profit to the firm's owner.
+    pub fn pay_dividend(&mut self, firm_id: u32, share: f32) -> Money {
+        let Some(idx) = self.firm_index(firm_id) else {
+            return 0;
+        };
+        let owner = self.firms[idx].owner.account();
+        let profit = self.firms[idx].profit_last.max(0);
+        let due = (profit as f64 * share.clamp(0.0, 1.0) as f64).round() as Money;
+        self.ledger.transfer(AccountId::Firm(firm_id), owner, due)
+    }
+
+    /// Snapshots for the inspector. These read only, never mutate.
+    pub fn credit_report(&self, tribe_id: u32) -> CreditReport {
+        self.tribes
+            .get(&tribe_id)
+            .map(|t| CreditReport {
+                base_rate: t.credit.base_rate,
+                lending_rate: t.credit.lending_rate,
+                credit_issued: t.credit.credit_issued,
+                interest_earned: t.credit.interest_earned,
+                written_off: t.credit.written_off,
+                defaults: t.credit.defaults,
+            })
+            .unwrap_or_default()
+    }
+
+    pub fn firm_sector_stats(&self, tribe_id: u32) -> FirmSectorStats {
+        let mut out = FirmSectorStats::default();
+        for f in self.firms.iter().filter(|f| f.tribe_id == tribe_id) {
+            out.firms += 1;
+            out.workers += f.workers as u32;
+            out.capital = out.capital.saturating_add(f.capital);
+            out.debt = out.debt.saturating_add(f.debt);
+            out.output += f.output_sold;
+        }
+        out.cash = (0..self.firms.len())
+            .filter(|i| self.firms[*i].tribe_id == tribe_id)
+            .map(|i| self.firm_cash(self.firms[i].id))
+            .sum();
+        out.equity = out.capital + out.cash - out.debt;
+        out.profit_last = self
+            .firms
+            .iter()
+            .filter(|f| f.tribe_id == tribe_id)
+            .map(|f| f.profit_last)
+            .sum();
+        if let Some(t) = self.tribes.get(&tribe_id) {
+            out.lending_rate = t.credit.lending_rate;
+            out.defaults = t.credit.defaults;
+            out.wages_last = t.wages_paid;
+        }
+        out
+    }
+
+    // -- recipe-driven production chains ------------------------------------
+
+    /// Recipes that transform inputs into outputs, in dependency order. The
+    /// order is derived from the data pack each time, so appending a recipe to
+    /// `recipes.json` automatically extends the chain.
+    pub fn production_order(&self) -> Vec<RecipeId> {
+        let mut chain: Vec<&Recipe> = self
+            .recipes
+            .iter()
+            .filter(|r| !r.inputs.is_empty())
+            .collect();
+        chain.sort_by_key(|r| (self.recipe_depth(r.id), r.id.0));
+        chain.into_iter().map(|r| r.id).collect()
+    }
+
+    /// Longest input chain leading to this recipe's output. Used only to sort
+    /// production, with a hard cap so a malformed (cyclic) data pack cannot
+    /// loop.
+    pub fn recipe_depth(&self, id: RecipeId) -> u32 {
+        let mut depth = 0;
+        let mut frontier = vec![id];
+        let mut guard = 0;
+        while !frontier.is_empty() && guard < 32 {
+            guard += 1;
+            let mut next = Vec::new();
+            let mut grew = false;
+            for rid in frontier {
+                let Some(recipe) = self.recipe(rid) else {
+                    continue;
+                };
+                for (item, _) in &recipe.inputs {
+                    if let Some(upstream) = self.recipes.iter().find(|r| r.output == *item) {
+                        if upstream.id != rid {
+                            next.push(upstream.id);
+                            grew = true;
+                        }
+                    }
+                }
+            }
+            if grew {
+                depth += 1;
+            }
+            frontier = next;
+        }
+        depth
+    }
+
+    /// Ensure that every transformable data recipe has at most one firm in this
+    /// tribe, subject to era, demand and hard caps. Firms are only created
+    /// when the output is scarce or priced near its reference value.
+    pub fn ensure_chain_firms(&mut self, input: &TribeEconomyInput) -> usize {
+        if input.population == 0 || (input.markets == 0 && input.workshops == 0 && input.era == 0) {
+            return 0;
+        }
+        if self.firms.len() >= MAX_FIRMS {
+            return 0;
+        }
+        let mut founded = 0;
+        let order = self.production_order();
+        for rid in order {
+            if self.firms.len() >= MAX_FIRMS {
+                break;
+            }
+            let tribe_firms = self
+                .firms
+                .iter()
+                .filter(|f| f.tribe_id == input.tribe_id && f.recipe == rid)
+                .count();
+            if tribe_firms > 0 {
+                continue;
+            }
+            let total: usize = self
+                .firms
+                .iter()
+                .filter(|f| f.tribe_id == input.tribe_id)
+                .count();
+            if total >= MAX_CHAIN_FIRMS_PER_TRIBE {
+                break;
+            }
+            let Some(recipe) = self.recipe(rid).cloned() else {
+                continue;
+            };
+            let class = self.registry.get(recipe.output).class;
+            if class == ItemClass::Capital && input.era == 0 {
+                continue;
+            }
+            let stock = self
+                .tribes
+                .get(&input.tribe_id)
+                .map(|t| t.market.stock.amount(recipe.output))
+                .unwrap_or(0.0);
+            let price = self.price(input.tribe_id, recipe.output);
+            let base = self.registry.base_price(recipe.output).max(0.05);
+            if stock > 12.0 && price < base * 0.85 {
+                continue;
+            }
+            // Do not create a firm that cannot buy even one batch of inputs
+            // from the local market; wait until the upstream stage exists.
+            let inputs_ready = recipe.inputs.iter().all(|(item, per)| {
+                self.tribes
+                    .get(&input.tribe_id)
+                    .map(|t| t.market.stock.amount(*item) >= per * 0.5)
+                    .unwrap_or(false)
+            });
+            if !inputs_ready {
+                continue;
+            }
+            let workers = (input.population / 40).clamp(1, 6) as u16;
+            let wage = money_from_units(1.1);
+            let kind = FirmKind::for_output_class(class);
+            let id = self.found_firm_with_recipe(
+                input.tribe_id,
+                kind,
+                rid,
+                workers,
+                wage,
+                AUTO_FIRM_CAPITAL,
+            );
+            if let Some(f) = self.firms.iter_mut().find(|f| f.id == id) {
+                f.owner = FirmOwner::Household(input.tribe_id);
+                f.productivity = 1.0 + self
+                    .tribes
+                    .get(&input.tribe_id)
+                    .map(|t| t.public_capital * 0.02)
+                    .unwrap_or(0.0);
+            }
+            founded += 1;
+        }
+        founded
+    }
+
+    /// Settle one firm for an accounting period: withhold payroll tax, pay
+    /// wages, buy missing inputs on the local market, produce, sell output,
+    /// service debt, pay profit tax and dividends. All money moves through the
+    /// ledger, so the conservation invariant still holds.
+    pub fn settle_firm(&mut self, firm_id: u32, dt_days: f32) -> Option<FirmSettlement> {
+        let idx = self.firm_index(firm_id)?;
+        let dt = dt_days.clamp(0.0, 8.0);
+        if dt <= 0.0 {
+            return None;
+        }
+        let tribe_id = self.firms[idx].tribe_id;
+        let recipe_id = self.firms[idx].recipe;
+        let recipe = self.recipe(recipe_id)?.clone();
+        let workers = self.firms[idx].workers;
+        let wage = self.firms[idx].wage;
+        let productivity = self.firms[idx].productivity.max(0.1);
+        let firm_acc = AccountId::Firm(firm_id);
+        let household = AccountId::Household(tribe_id);
+        let treasury = AccountId::Treasury(tribe_id);
+
+        // An idle firm does not hire or borrow: production needs both a
+        // solvent buyer (treasury liquidity) and at least one batch of inputs
+        // either in stock or purchasable on the local market.
+        let treasury_liquid = self.treasury(tribe_id) >= money_from_units(1.0);
+        let inputs_available = recipe.inputs.iter().all(|(item, per)| {
+            let owned = self.firms[idx].inventory.amount(*item);
+            let market = self
+                .tribes
+                .get(&tribe_id)
+                .map(|t| t.market.stock.amount(*item))
+                .unwrap_or(0.0);
+            owned + market >= *per
+        });
+        if !treasury_liquid || !inputs_available {
+            return Some(FirmSettlement {
+                firm_id,
+                ..FirmSettlement::default()
+            });
+        }
+
+        // 1. Payroll with withholding.
+        let payroll = (wage as f64 * workers as f64 * dt as f64).round() as Money;
+        self.ensure_firm_liquidity(firm_id, payroll);
+        let payroll_rate = self.tax_policy.payroll_rate.clamp(0.0, 0.9);
+        let withheld = (payroll as f64 * payroll_rate as f64).round() as Money;
+        let wages_paid = self.ledger.transfer(firm_acc, household, payroll - withheld);
+        let tax_paid = self.ledger.transfer(firm_acc, treasury, withheld);
+        if tax_paid > 0 {
+            self.stats.taxes_collected = self.stats.taxes_collected.saturating_add(tax_paid);
+            self.stats.income_tax = self.stats.income_tax.saturating_add(tax_paid);
+            let t = self.ensure_tribe(tribe_id, 0.0);
+            t.tax_income = t.tax_income.saturating_add(tax_paid);
+            t.last_tax = t.last_tax.saturating_add(tax_paid);
+        }
+
+        // 2. Buy missing inputs at the local market price.
+        let labor = workers as f32 * productivity * dt;
+        let capacity = labor / recipe.labor_days.max(0.01);
+        let mut inventory = self.firms[idx].inventory.clone();
+        let mut input_cost = 0;
+        for (item, per_batch) in recipe.inputs.clone() {
+            let need = per_batch * capacity;
+            let missing = (need - inventory.amount(item)).max(0.0);
+            if missing <= 0.0 {
+                continue;
+            }
+            let buy_price = self.price(tribe_id, item) * 1.04;
+            let cash_needed = money_from_units(missing * buy_price);
+            self.ensure_firm_liquidity(firm_id, cash_needed);
+            let got = self.buy_from_market(tribe_id, firm_acc, &mut inventory, item, missing);
+            input_cost += money_from_units(got * buy_price);
+        }
+
+        // 3. Produce.
+        let batches = recipe.max_batches(&inventory, labor);
+        let produced = recipe.execute(&mut inventory, batches);
+
+        // 4. Sell output; revenue comes from the market's cash buyer.
+        let sold = self.sell_to_market(tribe_id, firm_acc, &mut inventory, recipe.output, produced);
+        let revenue = money_from_units(sold * self.price(tribe_id, recipe.output) * 0.96);
+
+        // 5. Book the operating result.
+        let gross_profit = revenue - input_cost - wages_paid.max(0);
+        let cash = self.firm_cash(firm_id);
+        {
+            let f = &mut self.firms[idx];
+            f.inventory = inventory;
+            f.profit_last = gross_profit;
+            f.output_sold += sold;
+            f.equity = f.capital + cash - f.debt;
+        }
+        self.stats.wages_paid = self.stats.wages_paid.saturating_add(wages_paid.max(0));
+        self.stats.profits = self.stats.profits.saturating_add(gross_profit.max(0));
+        self.stats.chain_output += produced;
+        self.stats.goods_crafted += produced;
+        {
+            let t = self.ensure_tribe(tribe_id, 0.0);
+            t.wages_paid = t.wages_paid.saturating_add(wages_paid.max(0));
+        }
+
+        // 6. Debt, profit tax and distribution.
+        let debt = self.service_debt(firm_id, dt);
+        let profit_tax = self.tax_firm_profit(firm_id, self.tax_policy.profit_rate);
+        let dividend = self.pay_dividend(firm_id, self.tax_policy.dividend_share);
+        let cash_after = self.firm_cash(firm_id);
+        let f = &mut self.firms[idx];
+        f.equity = f.capital + cash_after - f.debt;
+        Some(FirmSettlement {
+            firm_id,
+            produced,
+            sold,
+            revenue,
+            input_cost,
+            wages_paid: wages_paid.max(0),
+            payroll_tax: tax_paid,
+            profit: gross_profit,
+            profit_tax,
+            dividend,
+            interest: debt.interest_paid,
+            defaulted: debt.defaulted,
+        })
+    }
+
+    /// Settle every firm in a tribe, in id order.
+    pub fn settle_tribe_firms(&mut self, tribe_id: u32, dt_days: f32) -> Vec<FirmSettlement> {
+        let mut ids: Vec<u32> = self
+            .firms
+            .iter()
+            .filter(|f| f.tribe_id == tribe_id)
+            .map(|f| f.id)
+            .collect();
+        ids.sort_unstable();
+        ids.into_iter()
+            .filter_map(|id| self.settle_firm(id, dt_days))
+            .collect()
+    }
+
+    /// Treasury-funded public works. Revenue is transferred to the household
+    /// sector as public employment, adds real public capital and creates
+    /// market demand for goods/tools. Returns the amount spent.
+    pub fn run_public_works(&mut self, tribe_id: u32, dt_days: f32) -> Money {
+        let dt = dt_days.clamp(0.0, 8.0);
+        let share = self.tax_policy.public_works_rate.clamp(0.0, 0.9);
+        let treasury = self.treasury(tribe_id).max(0);
+        let reserve = money_from_units(5.0);
+        if treasury <= reserve || dt <= 0.0 {
+            return 0;
+        }
+        let budget = money_from_units(money_to_units(treasury - reserve) * share * 0.25 * dt);
+        let spend = budget.min(treasury - reserve).max(0);
+        if spend <= 0 {
+            return 0;
+        }
+        let paid = self.ledger.transfer(
+            AccountId::Treasury(tribe_id),
+            AccountId::Household(tribe_id),
+            spend,
+        );
+        let units = money_to_units(paid);
+        {
+            let t = self.ensure_tribe(tribe_id, 0.0);
+            t.public_spending = t.public_spending.saturating_add(paid);
+            t.public_capital = (t.public_capital + units * 0.06).min(50.0);
+            let market = &mut t.market;
+            market.record_demand(ITEM_GOODS, units * 0.15);
+            market.record_demand(ITEM_TOOLS, units * 0.06);
+            market.record_demand(ITEM_FOOD, units * 0.05);
+        }
+        self.stats.public_investment = self.stats.public_investment.saturating_add(paid);
+        paid
+    }
+
     /// Advance firm production and payroll. Wages that cannot be paid are not
     /// created; the firm simply underpays for the day.
     pub fn run_firms(&mut self, dt_days: f32) -> f32 {
         let mut produced_total = 0.0;
         for i in 0..self.firms.len() {
-            let recipe = self.firms[i].kind.recipe();
+            let recipe = self.firms[i].recipe;
             let Some(recipe) = self.recipe(recipe).cloned() else {
                 continue;
             };
@@ -1349,7 +2167,12 @@ impl Economy {
             let infra_prod = (1.0
                 + input.road_quality * 0.12
                 + input.power_coverage * 0.18
-                + input.telecom_coverage * 0.05)
+                + input.telecom_coverage * 0.05
+                + self
+                    .tribes
+                    .get(&input.tribe_id)
+                    .map(|t| t.public_capital * 0.005)
+                    .unwrap_or(0.0))
                 .clamp(0.8, 1.6);
             let infra_trade = input.trade_multiplier.clamp(0.5, 2.5);
             let war_demand = if input.at_war { 0.06 } else { 0.0 };
@@ -1403,6 +2226,47 @@ impl Economy {
             market.stock.add(ITEM_ORE, ore_supply * dt * 0.02);
             market.stock.add(ITEM_GOODS, goods_supply * dt * 0.03 * stock_gain);
             market.stock.add(ITEM_TOOLS, tools_supply * dt * 0.03);
+            // A small share of physical village stock reaches the merchant
+            // market, so recipe-driven processors have real inputs to buy.
+            market.stock.add(ITEM_WOOD, input.wood_stock.max(0.0) * 0.01);
+            market.stock.add(ITEM_ORE, input.ore_stock.max(0.0) * 0.01);
+            market.stock.add(ITEM_GOODS, input.goods_stock.max(0.0) * 0.01);
+        }
+
+        // Recipe-driven production chains. Every data recipe that transforms
+        // inputs gets at most one processor firm per tribe, then each firm is
+        // settled against the same market: it buys inputs, produces, sells its
+        // output, services debt and pays taxes. Appending a recipe to the data
+        // pack therefore activates a new economic link without engine edits.
+        for input in inputs {
+            self.ensure_chain_firms(input);
+        }
+        for input in inputs {
+            let settlements = self.settle_tribe_firms(input.tribe_id, dt);
+            let mut defaulted = 0u32;
+            let mut output = 0.0f32;
+            for s in &settlements {
+                if s.defaulted {
+                    defaulted += 1;
+                }
+                output += s.produced;
+            }
+            if defaulted > 0 {
+                events.push(format!(
+                    "{} firms defaulted on bank credit ({} written off)",
+                    input.tribe_id,
+                    self.credit_report(input.tribe_id).defaults
+                ));
+            }
+            if output >= 25.0 {
+                events.push(format!(
+                    "{} workshops processed {:.0} units through supply chains",
+                    input.tribe_id, output
+                ));
+            }
+        }
+        for input in inputs {
+            self.run_public_works(input.tribe_id, dt);
         }
 
         for t in self.tribes.values_mut() {
@@ -1779,5 +2643,226 @@ mod tests {
             after
         );
         assert!(economy.stats.food_grown >= 500.0);
+    }
+
+    // -- firm capital, credit and taxation ---------------------------------
+
+    #[test]
+    fn credit_market_charges_interest_and_keeps_the_ledger_balanced() {
+        let mut economy = Economy::new(31);
+        economy.ensure_tribe(1, 0.1);
+        let firm = economy.found_firm(1, FirmKind::Workshop, 2, 120, 2_000);
+        let supply_before = economy.ledger.issued();
+
+        let terms = economy.borrow(firm, 1_000).expect("credit is available");
+        assert_eq!(terms.amount, 1_000);
+        assert!(terms.rate > 0.0, "interest rate must be positive");
+        assert_eq!(economy.firms[0].debt, 1_000);
+        assert_eq!(economy.firm_cash(firm), 3_000);
+        // Lending creates a deposit through the banking sector.
+        assert_eq!(economy.ledger.issued(), supply_before + 1_000);
+
+        let expected =
+            (1_000f64 * economy.firms[0].loan_rate as f64 * 30.0f64 / 365.0).round() as Money;
+        let interest_before = economy.credit_report(1).interest_earned;
+        let service = economy.service_debt(firm, 30.0);
+        assert_eq!(service.interest_due, expected);
+        assert_eq!(service.interest_paid, expected);
+        assert!(!service.defaulted);
+        assert_eq!(
+            economy.ledger.balance(AccountId::Bank(1)),
+            expected,
+            "interest is paid to the bank"
+        );
+        assert_eq!(
+            economy.credit_report(1).interest_earned - interest_before,
+            expected
+        );
+        assert!(economy.ledger.check());
+    }
+
+    #[test]
+    fn insolvent_firm_defaults_and_credit_conditions_tighten() {
+        let mut economy = Economy::new(37);
+        economy.ensure_tribe(1, 0.1);
+        let firm = economy.found_firm(1, FirmKind::Workshop, 1, 0, 200);
+        let terms = economy.borrow(firm, 1_000).expect("loan issued");
+        // Spend the loan and stop servicing it.
+        economy.ledger.transfer(
+            AccountId::Firm(firm),
+            AccountId::Treasury(1),
+            economy.firm_cash(firm),
+        );
+        {
+            let f = economy.firms.iter_mut().find(|f| f.id == firm).unwrap();
+            f.loan_rate = 0.30;
+            f.loan_days_left = 0.0;
+        }
+        let rate_before = economy.credit_report(1).lending_rate;
+        let service = economy.service_debt(firm, 365.0);
+        assert!(service.defaulted, "zero-cash overdue firm should default");
+        assert_eq!(service.written_off, 1_000);
+        assert_eq!(economy.firms[0].debt, 0);
+        let report = economy.credit_report(1);
+        assert_eq!(report.defaults, 1);
+        assert!(report.written_off >= 1_000);
+        assert!(
+            report.lending_rate > rate_before,
+            "a default should raise the tribal lending rate: {} -> {}",
+            rate_before,
+            report.lending_rate
+        );
+        assert!(economy.ledger.check());
+        assert_eq!(terms.amount, 1_000);
+    }
+
+    #[test]
+    fn profit_and_payroll_taxes_reach_the_treasury() {
+        let mut economy = Economy::new(41);
+        economy.ensure_tribe(1, 0.2);
+        let firm = economy.found_firm(1, FirmKind::Farm, 2, 100, 1_000);
+        {
+            let f = economy.firms.iter_mut().find(|f| f.id == firm).unwrap();
+            f.profit_last = 1_000;
+        }
+        let treasury_before = economy.treasury(1);
+        let paid = economy.tax_firm_profit(firm, 0.20);
+        assert_eq!(paid, 200);
+        assert_eq!(economy.treasury(1), treasury_before + 200);
+        assert_eq!(economy.stats.profit_tax, 200);
+        assert_eq!(economy.tribes[&1].tax_profit, 200);
+
+        // A settlement withholds payroll tax from gross wages.
+        let settlement = economy.settle_firm(firm, 1.0).expect("firm settles");
+        assert_eq!(settlement.wages_paid, 184, "net wage after 8% withholding");
+        assert_eq!(settlement.payroll_tax, 16);
+        assert!(economy.stats.income_tax >= 16);
+        assert_eq!(economy.tribes[&1].tax_income, 16);
+        assert!(economy.ledger.check());
+    }
+
+    #[test]
+    fn treasury_funds_public_works_and_raises_public_capital() {
+        let mut economy = Economy::new(43);
+        economy.ensure_tribe(1, 0.2);
+        economy.ledger.mint(AccountId::Treasury(1), 20_000);
+        let household_before = economy.ledger.balance(AccountId::Household(1));
+        let spent = economy.run_public_works(1, 1.0);
+        assert!(spent > 0);
+        assert_eq!(
+            economy.ledger.balance(AccountId::Household(1)),
+            household_before + spent
+        );
+        assert!(economy.tribes[&1].public_capital > 0.0);
+        assert_eq!(economy.tribes[&1].public_spending, spent);
+        assert_eq!(economy.stats.public_investment, spent);
+        let demand = economy.tribes[&1]
+            .market
+            .book(ITEM_GOODS)
+            .map(|b| b.demand)
+            .unwrap_or(0.0);
+        assert!(demand > 0.0, "public procurement should add market demand");
+        assert!(economy.ledger.check());
+    }
+
+    #[test]
+    fn recipe_chain_is_data_driven_and_produces_through_market_stages() {
+        let mut economy = Economy::new(47);
+        economy.ensure_tribe(1, 0.1);
+        // A new recipe as it would appear after appending to recipes.json:
+        // goods + ore -> tools. The engine must schedule it after the goods
+        // recipe and found a firm for it with no code changes.
+        economy.recipes.push(Recipe {
+            id: RecipeId(5),
+            name: "Assemble tools".to_string(),
+            output: ITEM_TOOLS,
+            output_qty: 2.0,
+            inputs: vec![(ITEM_GOODS, 2.0), (ITEM_ORE, 1.0)],
+            labor_days: 1.0,
+        });
+        let order = economy.production_order();
+        let craft_pos = order.iter().position(|r| *r == RecipeId::CraftGoods).unwrap();
+        let assemble_pos = order.iter().position(|r| *r == RecipeId(5)).unwrap();
+        assert!(
+            assemble_pos > craft_pos,
+            "downstream recipe must sort after its supplier: {:?}",
+            order
+        );
+
+        let input = TribeEconomyInput {
+            tribe_id: 1,
+            population: 80,
+            era: 2,
+            workshops: 2,
+            markets: 1,
+            ..TribeEconomyInput::default()
+        };
+        // Upstream inputs are already on the market, which is what the chain
+        // founder checks before it commits capital.
+        {
+            let t = economy.ensure_tribe(1, 0.1);
+            t.market.stock.add(ITEM_WOOD, 100.0);
+            t.market.stock.add(ITEM_ORE, 100.0);
+            t.market.stock.add(ITEM_GOODS, 20.0);
+        }
+        economy.ledger.mint(AccountId::Treasury(1), 200_000);
+        economy.ensure_chain_firms(&input);
+        assert!(economy
+            .firms
+            .iter()
+            .any(|f| f.tribe_id == 1 && f.recipe == RecipeId::CraftGoods));
+        let assemble_firm = economy
+            .firms
+            .iter()
+            .find(|f| f.tribe_id == 1 && f.recipe == RecipeId(5))
+            .map(|f| f.id)
+            .expect("new data recipe activated a firm");
+
+        // Stage 1: raw wood/ore -> goods on the market.
+        let craft_firm = economy
+            .firms
+            .iter()
+            .find(|f| f.tribe_id == 1 && f.recipe == RecipeId::CraftGoods)
+            .unwrap()
+            .id;
+        economy.settle_firm(craft_firm, 1.0);
+        let goods_after_craft = economy.ensure_tribe(1, 0.1).market.stock.amount(ITEM_GOODS);
+        assert!(goods_after_craft > 0.0, "stage one must put goods on the market");
+
+        // Stage 2: those goods are bought as an input and become tools.
+        let tools_before = economy.ensure_tribe(1, 0.1).market.stock.amount(ITEM_TOOLS);
+        economy.settle_firm(assemble_firm, 1.0);
+        let tools_after = economy.ensure_tribe(1, 0.1).market.stock.amount(ITEM_TOOLS);
+        assert!(
+            tools_after > tools_before,
+            "downstream firm must transform goods into tools: {} -> {}",
+            tools_before,
+            tools_after
+        );
+        assert!(economy.ledger.check());
+    }
+
+    #[test]
+    fn firm_sector_readout_exposes_capital_credit_and_profit() {
+        let mut economy = Economy::new(53);
+        economy.ensure_tribe(1, 0.1);
+        let firm = economy.found_firm(1, FirmKind::Toolworks, 3, 150, 1_500);
+        economy.borrow(firm, 500);
+        economy
+            .firms
+            .iter_mut()
+            .find(|f| f.id == firm)
+            .unwrap()
+            .profit_last = 240;
+        let stats = economy.firm_sector_stats(1);
+        assert_eq!(stats.firms, 1);
+        assert_eq!(stats.workers, 3);
+        assert_eq!(stats.debt, 500);
+        assert_eq!(stats.capital, 1_500);
+        assert_eq!(stats.profit_last, 240);
+        assert!(stats.lending_rate > 0.0);
+        let credit = economy.credit_report(1);
+        assert_eq!(credit.credit_issued, 500);
+        assert!(credit.lending_rate >= credit.base_rate);
     }
 }
