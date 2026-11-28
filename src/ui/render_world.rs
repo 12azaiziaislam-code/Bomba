@@ -1833,6 +1833,120 @@ fn draw_construction_site(
             Color32::from_rgba_unmultiplied(196, 178, 148, ((1.0 - phase) * 80.0) as u8),
         );
     }
+    draw_construction_crew(painter, b, frame, progress, anim_time);
+}
+
+/// Animated build crew: little workers that hammer in rhythm, sparks at the
+/// point of impact, a bright shimmer riding the edge of the reveal, and a soft
+/// pulse each time the build passes a quarter of its progress. Pure drawing:
+/// everything derives from the building id, its progress and the clock, so it
+/// is deterministic and costs a handful of primitives per site.
+fn draw_construction_crew(
+    painter: &egui::Painter,
+    b: &Building,
+    frame: Rect,
+    progress: f32,
+    anim_time: f32,
+) {
+    let w = frame.width();
+    if w < 14.0 {
+        return;
+    }
+    let seed = b.id as f32 * 0.713;
+    let crew = if w > 90.0 {
+        4
+    } else if w > 46.0 {
+        3
+    } else {
+        2
+    };
+    let skin = Color32::from_rgb(214, 168, 128);
+    let tunic = [
+        Color32::from_rgb(206, 92, 70),
+        Color32::from_rgb(84, 150, 206),
+        Color32::from_rgb(232, 184, 70),
+        Color32::from_rgb(112, 178, 98),
+    ];
+    let unit = (w / 26.0).clamp(1.0, 4.0);
+    for k in 0..crew {
+        let kf = k as f32;
+        // Workers drift slowly along the foot of the site.
+        let along = 0.14 + 0.72 * ((kf + 0.5) / crew as f32);
+        let sway = (anim_time * 0.9 + seed + kf * 1.7).sin() * w * 0.035;
+        let base = Pos2::new(frame.left() + w * along + sway, frame.bottom() + unit * 0.4);
+        // Hammer rhythm: a fast downward strike followed by a pause.
+        let beat = (anim_time * 3.1 + seed + kf * 0.9).rem_euclid(std::f32::consts::TAU);
+        let strike = (beat.sin().max(0.0)).powi(3);
+        let body_h = unit * 4.2;
+        // legs, body, head
+        painter.line_segment(
+            [base, base - Vec2::new(0.0, unit * 1.6)],
+            Stroke::new(unit * 0.9, Color32::from_rgb(70, 58, 48)),
+        );
+        painter.rect_filled(
+            Rect::from_center_size(
+                base - Vec2::new(0.0, unit * 2.6),
+                Vec2::new(unit * 1.8, unit * 2.0),
+            ),
+            unit * 0.3,
+            tunic[(k + b.id as usize) % tunic.len()],
+        );
+        painter.circle_filled(base - Vec2::new(0.0, body_h), unit * 0.95, skin);
+        // arm + hammer swinging from shoulder
+        let shoulder = base - Vec2::new(0.0, unit * 3.2);
+        let angle = -1.9 + strike * 2.3;
+        let hand = shoulder + Vec2::new(angle.cos(), angle.sin()) * unit * 2.1;
+        painter.line_segment([shoulder, hand], Stroke::new(unit * 0.7, skin));
+        let head_pos = hand + Vec2::new(angle.cos(), angle.sin()) * unit * 0.9;
+        painter.line_segment(
+            [hand, head_pos],
+            Stroke::new(unit * 0.55, Color32::from_rgb(112, 78, 44)),
+        );
+        painter.circle_filled(head_pos, unit * 0.8, Color32::from_rgb(120, 124, 132));
+        // sparks on impact
+        if strike > 0.82 {
+            for sp in 0..4 {
+                let a = sp as f32 * 1.57 + beat;
+                painter.circle_filled(
+                    head_pos + Vec2::new(a.cos(), a.sin() - 0.6) * unit * 1.5,
+                    (unit * 0.35).max(0.7),
+                    Color32::from_rgb(255, 214, 102),
+                );
+            }
+        }
+    }
+
+    // Shimmer riding the top edge of what has been built so far.
+    let visible = 0.28 + 0.72 * progress;
+    let edge_y = frame.bottom() - frame.height() * visible;
+    let glow = ((anim_time * 2.4 + seed).sin() * 0.5 + 0.5) * 0.6 + 0.25;
+    painter.line_segment(
+        [
+            Pos2::new(frame.left(), edge_y),
+            Pos2::new(frame.right(), edge_y),
+        ],
+        Stroke::new(
+            1.4,
+            Color32::from_rgba_unmultiplied(255, 238, 170, (glow * 150.0) as u8),
+        ),
+    );
+
+    // Milestone pulse at 25 / 50 / 75 % of the build.
+    for m in [0.25_f32, 0.5, 0.75] {
+        let d = progress - m;
+        if (0.0..0.045).contains(&d) {
+            let t = d / 0.045;
+            painter.rect_stroke(
+                frame.expand(2.0 + t * unit * 3.0),
+                unit,
+                Stroke::new(
+                    1.6,
+                    Color32::from_rgba_unmultiplied(255, 226, 140, ((1.0 - t) * 190.0) as u8),
+                ),
+                egui::StrokeKind::Outside,
+            );
+        }
+    }
 }
 
 /// Draw one building in strict world space.
