@@ -523,10 +523,7 @@ impl SpaceProgram {
         if lost > 0 {
             self.push_log(
                 year,
-                format!(
-                    "☢ {} supply ships lost in the nuclear catastrophe",
-                    lost
-                ),
+                format!("☢ {} supply ships lost in the nuclear catastrophe", lost),
             );
         } else {
             self.push_log(

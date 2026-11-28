@@ -131,7 +131,6 @@ impl CohortCell {
             (self.population as f32 / self.capacity).clamp(0.0, 1.0)
         }
     }
-
 }
 
 /// Summary of one multi-layer cohort update.
@@ -232,8 +231,7 @@ impl CohortLayer {
         }
         let c = &mut self.cells[region];
         let n = c.population as f32;
-        c.energy = ((c.energy * n + energy_fraction.clamp(0.0, 1.0)) / (n + 1.0))
-            .clamp(0.0, 1.0);
+        c.energy = ((c.energy * n + energy_fraction.clamp(0.0, 1.0)) / (n + 1.0)).clamp(0.0, 1.0);
         c.age = ((c.age * n + age_days.max(0.0)) / (n + 1.0)).clamp(0.0, 10_000.0);
         c.population = c.population.saturating_add(1);
         self.mark_dirty(region);
@@ -274,13 +272,7 @@ impl CohortLayer {
     /// Every touched region integrates the full `day - last_update_day`
     /// interval, so a region that waits several frames still advances at the
     /// correct long-run rate.
-    pub fn advance(
-        &mut self,
-        planet: &Planet,
-        day: f64,
-        dt_days: f64,
-        global_cap: u32,
-    ) -> usize {
+    pub fn advance(&mut self, planet: &Planet, day: f64, dt_days: f64, global_cap: u32) -> usize {
         if self.kind == CohortKind::Buildings || dt_days <= 0.0 {
             self.last_updated_regions = 0;
             return 0;
@@ -292,10 +284,7 @@ impl CohortLayer {
         }
         self.accumulator_days = 0.0;
 
-        let budget = self
-            .max_regions_per_update
-            .clamp(1, COHORT_REGIONS)
-            .max(1);
+        let budget = self.max_regions_per_update.clamp(1, COHORT_REGIONS).max(1);
         let mut processed = Vec::with_capacity(budget);
         let mut guard = 0usize;
 
@@ -314,8 +303,7 @@ impl CohortLayer {
             }
             processed.push(region);
 
-            let (land_fraction, mean_capacity, _mean_biomass) =
-                planet.cohort_region_sample(region);
+            let (land_fraction, mean_capacity, _mean_biomass) = planet.cohort_region_sample(region);
             let cell_dt = (day - self.cells[region].last_update_day).clamp(0.0, 64.0);
             if cell_dt <= 0.0 {
                 self.cells[region].last_update_day = day;
@@ -374,10 +362,8 @@ impl CohortLayer {
             * dt_days
             * (0.45 + 0.55 * (1.0 - density))
             * (0.35 + 0.65 * food);
-        let deaths_f = pop as f32
-            * death_rate
-            * dt_days
-            * (0.45 + 0.90 * density + (1.0 - food) * 0.25);
+        let deaths_f =
+            pop as f32 * death_rate * dt_days * (0.45 + 0.90 * density + (1.0 - food) * 0.25);
 
         c.birth_accumulator += births_f.max(0.0);
         c.death_accumulator += deaths_f.max(0.0);
@@ -405,8 +391,7 @@ impl CohortLayer {
         let target_energy = (0.86 - 0.52 * density).clamp(0.10, 0.90);
         let relax = (0.18 * dt_days).clamp(0.0, 1.0);
         c.energy = (c.energy + (target_energy - c.energy) * relax).clamp(0.02, 1.0);
-        c.production +=
-            c.population as f64 * kind.production_rate() as f64 * dt_days as f64;
+        c.production += c.population as f64 * kind.production_rate() as f64 * dt_days as f64;
         c.changed = births != 0 || deaths != 0;
 
         if births != 0 || deaths != 0 {
@@ -442,11 +427,13 @@ impl CohortLayer {
             return;
         }
         self.cells[region].population = self.cells[region].population.saturating_sub(target_room);
-        self.cells[region].migration_out =
-            self.cells[region].migration_out.saturating_add(target_room as u64);
+        self.cells[region].migration_out = self.cells[region]
+            .migration_out
+            .saturating_add(target_room as u64);
         self.cells[target].population = self.cells[target].population.saturating_add(target_room);
-        self.cells[target].migration_in =
-            self.cells[target].migration_in.saturating_add(target_room as u64);
+        self.cells[target].migration_in = self.cells[target]
+            .migration_in
+            .saturating_add(target_room as u64);
         self.total_migration_out = self.total_migration_out.saturating_add(target_room as u64);
         self.total_migration_in = self.total_migration_in.saturating_add(target_room as u64);
         self.mark_dirty(target);
@@ -621,27 +608,21 @@ impl CohortSystem {
             + self.fauna_predators.total_deaths
             + self.fauna_other.total_deaths;
 
-        let mut updated = self
-            .beings
-            .advance(planet, day, dt_days, max_beings.min(u32::MAX as usize) as u32);
-        updated += self.fauna_herbivores.advance(
+        let mut updated = self.beings.advance(
             planet,
             day,
             dt_days,
-            ((max_fauna as f32) * 0.68) as u32,
+            max_beings.min(u32::MAX as usize) as u32,
         );
-        updated += self.fauna_predators.advance(
-            planet,
-            day,
-            dt_days,
-            ((max_fauna as f32) * 0.20) as u32,
-        );
-        updated += self.fauna_other.advance(
-            planet,
-            day,
-            dt_days,
-            ((max_fauna as f32) * 0.14) as u32,
-        );
+        updated +=
+            self.fauna_herbivores
+                .advance(planet, day, dt_days, ((max_fauna as f32) * 0.68) as u32);
+        updated +=
+            self.fauna_predators
+                .advance(planet, day, dt_days, ((max_fauna as f32) * 0.20) as u32);
+        updated +=
+            self.fauna_other
+                .advance(planet, day, dt_days, ((max_fauna as f32) * 0.14) as u32);
 
         let beings_after = self.beings.total_population() as u64;
         let fauna_after = self.fauna_total_population() as u64;
@@ -654,8 +635,14 @@ impl CohortSystem {
             + self.fauna_other.total_deaths;
         let report = CohortStepReport {
             updated_regions: updated,
-            being_births: self.beings.total_births.saturating_sub(beings_births_before),
-            being_deaths: self.beings.total_deaths.saturating_sub(beings_deaths_before),
+            being_births: self
+                .beings
+                .total_births
+                .saturating_sub(beings_births_before),
+            being_deaths: self
+                .beings
+                .total_deaths
+                .saturating_sub(beings_deaths_before),
             fauna_births: fauna_births_after.saturating_sub(fauna_births_before),
             fauna_deaths: fauna_deaths_after.saturating_sub(fauna_deaths_before),
             elapsed_ms: t0.elapsed().as_secs_f32() * 1000.0,
@@ -696,7 +683,9 @@ impl CohortSystem {
             let region = cohort_region_at(x, y);
             let cell = &mut self.buildings.cells[region];
             cell.structures = cell.structures.saturating_add(1);
-            cell.residents = cell.residents.saturating_add(residents.min(u32::MAX as usize) as u32);
+            cell.residents = cell
+                .residents
+                .saturating_add(residents.min(u32::MAX as usize) as u32);
             cell.production += residents as f64 * 0.02 * dt as f64;
             cell.population = cell.residents;
         }
@@ -724,10 +713,9 @@ impl CohortSystem {
 /// Y is clamped at the poles.
 #[inline]
 pub fn cohort_region_at(x: f32, y: f32) -> usize {
-    let cx = ((x / REGION_TILE_W as f32).floor() as i32)
-        .rem_euclid(COHORT_COLS as i32) as usize;
-    let cy = ((y / REGION_TILE_H as f32).floor() as i32)
-        .clamp(0, (COHORT_ROWS - 1) as i32) as usize;
+    let cx = ((x / REGION_TILE_W as f32).floor() as i32).rem_euclid(COHORT_COLS as i32) as usize;
+    let cy =
+        ((y / REGION_TILE_H as f32).floor() as i32).clamp(0, (COHORT_ROWS - 1) as i32) as usize;
     cy * COHORT_COLS + cx
 }
 
@@ -830,7 +818,9 @@ mod tests {
         let mut land = None;
         'search: for y in (12..crate::sim::planet::GRID_H - 12).step_by(7) {
             for x in (0..crate::sim::planet::GRID_W).step_by(7) {
-                if !planet.is_water_at(x as f32, y as f32) && planet.biomass[y * crate::sim::planet::GRID_W + x] > 0.10 {
+                if !planet.is_water_at(x as f32, y as f32)
+                    && planet.biomass[y * crate::sim::planet::GRID_W + x] > 0.10
+                {
                     land = Some((x as f32 + 0.5, y as f32 + 0.5));
                     break 'search;
                 }
@@ -864,10 +854,8 @@ mod tests {
 
         for step in 0..12 {
             let day = step as f64 * 0.5;
-            a.cohorts
-                .step(&a.planet, day, 0.5, a.max_beings, 10_000);
-            b.cohorts
-                .step(&b.planet, day, 0.5, b.max_beings, 10_000);
+            a.cohorts.step(&a.planet, day, 0.5, a.max_beings, 10_000);
+            b.cohorts.step(&b.planet, day, 0.5, b.max_beings, 10_000);
             a.beings.step(
                 &mut a.planet,
                 &mut a.fauna,
@@ -1003,10 +991,7 @@ mod tests {
                 beings.cohort_len(),
                 "cohort targets must always match dormant records"
             );
-            assert_eq!(
-                beings.len(),
-                beings.active_len() + beings.cohort_len()
-            );
+            assert_eq!(beings.len(), beings.active_len() + beings.cohort_len());
             let _ = report;
         }
         let after = beings.len();
@@ -1090,7 +1075,10 @@ mod tests {
             sim.beings.cohort_len(),
             sim.cohorts.being_population(),
         );
-        assert!(sim.beings.cohort_len() > 5_000, "LOD did not park enough agents");
+        assert!(
+            sim.beings.cohort_len() > 5_000,
+            "LOD did not park enough agents"
+        );
         assert_eq!(
             sim.cohorts.being_population() as usize,
             sim.beings.cohort_len()
@@ -1124,7 +1112,11 @@ mod tests {
             sim.beings.active_len(),
             sim.beings.cohort_len()
         );
-        assert!(elapsed < 20_000, "high-speed LOD frames too slow: {} ms", elapsed);
+        assert!(
+            elapsed < 20_000,
+            "high-speed LOD frames too slow: {} ms",
+            elapsed
+        );
         assert!(sim.beings.len() > 0);
         assert_eq!(
             sim.cohorts.being_population() as usize,

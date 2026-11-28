@@ -459,10 +459,9 @@ impl Planet {
     /// Coarse chunk index for a world position (x wraps, y clamps).
     #[inline]
     pub fn chunk_index_at(&self, x: f32, y: f32) -> usize {
-        let cx = ((x / CHUNK_TILES as f32).floor() as i32)
-            .rem_euclid(CHUNK_COLS as i32) as usize;
-        let cy = ((y / CHUNK_TILES as f32).floor() as i32)
-            .clamp(0, (CHUNK_ROWS - 1) as i32) as usize;
+        let cx = ((x / CHUNK_TILES as f32).floor() as i32).rem_euclid(CHUNK_COLS as i32) as usize;
+        let cy =
+            ((y / CHUNK_TILES as f32).floor() as i32).clamp(0, (CHUNK_ROWS - 1) as i32) as usize;
         cy * CHUNK_COLS + cx
     }
 
@@ -550,16 +549,8 @@ impl Planet {
             return (0.0, 0.0, 0.0);
         }
         let land_fraction = land as f32 / samples as f32;
-        let mean_cap = if land > 0 {
-            cap_sum / land as f32
-        } else {
-            0.0
-        };
-        let mean_bio = if land > 0 {
-            bio_sum / land as f32
-        } else {
-            0.0
-        };
+        let mean_cap = if land > 0 { cap_sum / land as f32 } else { 0.0 };
+        let mean_bio = if land > 0 { bio_sum / land as f32 } else { 0.0 };
         (land_fraction, mean_cap, mean_bio)
     }
 

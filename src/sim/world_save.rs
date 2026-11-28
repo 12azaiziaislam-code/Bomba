@@ -20,9 +20,7 @@ use crate::sim::civilization::{
     MaterialStockpile, Orientation, Room, RoomKind, TechEra, TileRect, TradeCaravan, TradeCargo,
     Tribe, TribePolicy,
 };
-use crate::sim::conflict::{
-    CasusBelli, ConflictSystem, Treaty, TreatyKind, TribeWarState, War,
-};
+use crate::sim::conflict::{CasusBelli, ConflictSystem, Treaty, TreatyKind, TribeWarState, War};
 use crate::sim::economy::{AccountId, EconomyStats, Money, TaxPolicy};
 use crate::sim::fauna::{FaunaState, Species};
 use crate::sim::hazards::{
@@ -1800,10 +1798,7 @@ fn read_world_extensions<R: Read>(
     let accum_days = d.f32()?;
     let inst_log = read_log(d)?;
     let inst = &mut sim.civ.institutions;
-    inst.polities = polities
-        .into_iter()
-        .map(|p| (p.tribe_id, p))
-        .collect();
+    inst.polities = polities.into_iter().map(|p| (p.tribe_id, p)).collect();
     inst.total_thefts = total_thefts;
     inst.total_coups = total_coups;
     inst.total_revolutions = total_revolutions;
@@ -3117,12 +3112,7 @@ mod tests {
         polity.corruption = 0.42;
         polity.legitimacy = 0.61;
         sim.conflict.ensure_tribe_state(7);
-        if let Some(state) = sim
-            .conflict
-            .states
-            .iter_mut()
-            .find(|s| s.tribe_id == 7)
-        {
+        if let Some(state) = sim.conflict.states.iter_mut().find(|s| s.tribe_id == 7) {
             state.warheads = 3;
             state.nuclear_ready = true;
         }

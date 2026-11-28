@@ -503,8 +503,8 @@ impl FaunaWorld {
             self.y[active] = sy;
         }
         let frac = (0.30 + 0.55 * cell.energy).clamp(0.30, 0.90);
-        self.energy[active] = (self.max_energy[active] * frac)
-            .max(self.energy[active].min(self.max_energy[active]));
+        self.energy[active] =
+            (self.max_energy[active] * frac).max(self.energy[active].min(self.max_energy[active]));
         self.age_days[active] = self.age_days[active].max(cell.age).min(500.0);
     }
 
@@ -1164,8 +1164,7 @@ fn fauna_spawn_position(
     rng: &mut StdRng,
 ) -> Option<(f32, f32)> {
     let cx = region % crate::sim::cohorts::COHORT_COLS;
-    let cy = (region / crate::sim::cohorts::COHORT_COLS)
-        .min(crate::sim::cohorts::COHORT_ROWS - 1);
+    let cy = (region / crate::sim::cohorts::COHORT_COLS).min(crate::sim::cohorts::COHORT_ROWS - 1);
     let x0 = (cx * crate::sim::cohorts::REGION_TILE_W) as f32;
     let y0 = (cy * crate::sim::cohorts::REGION_TILE_H) as f32;
     let w = crate::sim::cohorts::REGION_TILE_W as f32;

@@ -1061,12 +1061,7 @@ impl BeingsWorld {
 
     /// Wake a dormant being using its regional cohort aggregate.  The row is
     /// moved back into the active prefix and is not counted twice.
-    fn activate_being(
-        &mut self,
-        i: usize,
-        planet: &Planet,
-        cohorts: &mut CohortSystem,
-    ) {
+    fn activate_being(&mut self, i: usize, planet: &Planet, cohorts: &mut CohortSystem) {
         let region = self.cohort_region[i] as usize;
         if region >= COHORT_REGIONS {
             return;
@@ -1086,8 +1081,8 @@ impl BeingsWorld {
             self.angle[active] = self.rng.gen_range(0.0..TAU);
         }
         let frac = (0.30 + 0.55 * cell.energy).clamp(0.30, 0.90);
-        self.energy[active] = (self.max_energy[active] * frac)
-            .max(self.energy[active].min(self.max_energy[active]));
+        self.energy[active] =
+            (self.max_energy[active] * frac).max(self.energy[active].min(self.max_energy[active]));
         self.age_days[active] = self.age_days[active].max(cell.age).min(600.0);
         self.speaking[active] = false;
         self.inside_home[active] = false;
@@ -2664,15 +2659,21 @@ impl BeingsWorld {
             if bleed > 0.001 {
                 self.health[i] = (self.health[i] - bleed * 0.050 * sim_dt).clamp(0.0, 1.0);
                 self.energy[i] -= bleed * 9.0 * sim_dt;
-                self.bleeding[i] = (bleed - (0.010 + if self.inside_home[i] { 0.018 } else { 0.0 }) * sim_dt)
+                self.bleeding[i] = (bleed
+                    - (0.010 + if self.inside_home[i] { 0.018 } else { 0.0 }) * sim_dt)
                     .max(0.0);
                 self.pain[i] = self.pain[i].max((bleed * 0.85 + wound * 0.45).min(1.0));
                 if self.health[i] <= 0.0 && self.death_cause[i].is_none() {
                     self.death_cause[i] = Some(DeathCause::Wound);
                 }
             } else if wound > 0.001 {
-                let heal = (0.004 + if self.inside_home[i] { 0.020 } else { 0.0 }
-                    + if self.energy[i] > self.max_energy[i] * 0.65 { 0.006 } else { 0.0 })
+                let heal = (0.004
+                    + if self.inside_home[i] { 0.020 } else { 0.0 }
+                    + if self.energy[i] > self.max_energy[i] * 0.65 {
+                        0.006
+                    } else {
+                        0.0
+                    })
                     * sim_dt;
                 self.wounds[i] = (wound - heal).max(0.0);
                 self.pain[i] = (self.wounds[i] * 0.9).min(1.0);
@@ -3170,15 +3171,16 @@ fn spawn_position_in_region(
     rng: &mut StdRng,
 ) -> Option<(f32, f32)> {
     let cx = region % crate::sim::cohorts::COHORT_COLS;
-    let cy = (region / crate::sim::cohorts::COHORT_COLS)
-        .min(crate::sim::cohorts::COHORT_ROWS - 1);
+    let cy = (region / crate::sim::cohorts::COHORT_COLS).min(crate::sim::cohorts::COHORT_ROWS - 1);
     let x0 = (cx * crate::sim::cohorts::REGION_TILE_W) as f32;
     let y0 = (cy * crate::sim::cohorts::REGION_TILE_H) as f32;
     let w = crate::sim::cohorts::REGION_TILE_W as f32;
     let h = crate::sim::cohorts::REGION_TILE_H as f32;
     for _ in 0..32 {
         let px = rng.gen_range(x0..(x0 + w)).rem_euclid(GRID_W as f32);
-        let py = rng.gen_range(y0..(y0 + h)).clamp(10.0, (GRID_H - 11) as f32);
+        let py = rng
+            .gen_range(y0..(y0 + h))
+            .clamp(10.0, (GRID_H - 11) as f32);
         let idx = planet.idx_at(px, py);
         if !planet.biome[idx].is_water() && planet.biomass[idx] > 0.04 {
             return Some((px, py));

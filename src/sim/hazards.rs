@@ -342,14 +342,9 @@ impl HazardsSystem {
     ) -> u32 {
         let id = self.next_incident_id;
         self.next_incident_id += 1;
-        let (direct_damage, damage_interval_days, economic_damage) =
-            Self::incident_profile(kind);
+        let (direct_damage, damage_interval_days, economic_damage) = Self::incident_profile(kind);
         if self.incidents.len() >= 64 {
-            if let Some(pos) = self
-                .incidents
-                .iter()
-                .position(|i| i.remaining_days <= 0.0)
-            {
+            if let Some(pos) = self.incidents.iter().position(|i| i.remaining_days <= 0.0) {
                 self.incidents.remove(pos);
             } else {
                 self.incidents.remove(0);
@@ -409,13 +404,7 @@ impl HazardsSystem {
     /// Releases a pathogen from a research lab. Returns (incident, strain).
     /// This is the only man-made route to a new strain, so a leak is a real
     /// epidemiological event rather than a cosmetic label.
-    pub fn spawn_lab_leak(
-        &mut self,
-        x: f32,
-        y: f32,
-        source_tribe: u32,
-        year: f64,
-    ) -> (u32, u32) {
+    pub fn spawn_lab_leak(&mut self, x: f32, y: f32, source_tribe: u32, year: f64) -> (u32, u32) {
         let incident_id = self.spawn_incident(
             IncidentKind::LabLeak,
             x,
@@ -444,13 +433,7 @@ impl HazardsSystem {
         (incident_id, strain_id)
     }
 
-    pub fn spawn_sabotage(
-        &mut self,
-        x: f32,
-        y: f32,
-        source_tribe: Option<u32>,
-        year: f64,
-    ) -> u32 {
+    pub fn spawn_sabotage(&mut self, x: f32, y: f32, source_tribe: Option<u32>, year: f64) -> u32 {
         self.spawn_incident(
             IncidentKind::Sabotage,
             x,
@@ -463,13 +446,7 @@ impl HazardsSystem {
         )
     }
 
-    pub fn spawn_pollution(
-        &mut self,
-        x: f32,
-        y: f32,
-        source_tribe: u32,
-        year: f64,
-    ) -> u32 {
+    pub fn spawn_pollution(&mut self, x: f32, y: f32, source_tribe: u32, year: f64) -> u32 {
         self.spawn_incident(
             IncidentKind::Pollution,
             x,

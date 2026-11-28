@@ -305,10 +305,7 @@ impl ConflictSystem {
             TribePolicy::FocusDefenseAndMedicine => 4.0,
             _ => 0.0,
         };
-        (tribe.workshops as f32 * 2.4
-            + tribe.labs as f32 * 0.8
-            + era * 1.3
-            + policy)
+        (tribe.workshops as f32 * 2.4 + tribe.labs as f32 * 0.8 + era * 1.3 + policy)
             .clamp(0.0, 100.0)
     }
 
@@ -424,9 +421,9 @@ impl ConflictSystem {
     }
 
     fn snapshot_at_war(&self, civ: &CivilizationSystem, tribe_id: u32) -> bool {
-        civ.relations.iter().any(|r| {
-            r.at_war && (r.a == tribe_id || r.b == tribe_id)
-        })
+        civ.relations
+            .iter()
+            .any(|r| r.at_war && (r.a == tribe_id || r.b == tribe_id))
     }
 
     fn run_economy(
@@ -448,9 +445,7 @@ impl ConflictSystem {
             let Some(ti) = civ.tribes.iter().position(|t| t.id == tid) else {
                 continue;
             };
-            let at_war = war_pairs
-                .iter()
-                .any(|&(a, b)| a == tid || b == tid);
+            let at_war = war_pairs.iter().any(|&(a, b)| a == tid || b == tid);
             {
                 let tribe = &mut civ.tribes[ti];
                 let state = &mut self.states[si];
@@ -467,7 +462,7 @@ impl ConflictSystem {
                     + era * 1.3
                     + policy_bonus
                     + if at_war { 7.0 } else { 0.0 })
-                    .clamp(0.0, 110.0);
+                .clamp(0.0, 110.0);
                 let growth = (target - state.military_industry) * dt_days.min(1.0) * 0.035;
                 state.military_industry = (state.military_industry + growth).clamp(0.0, 110.0);
 
@@ -479,13 +474,13 @@ impl ConflictSystem {
                     tribe.materials -= mat_use;
                     let input = ore_use + mat_use;
                     if input < need * 0.55 {
-                        state.military_industry = (state.military_industry - 0.15 * dt_days).max(0.0);
+                        state.military_industry =
+                            (state.military_industry - 0.15 * dt_days).max(0.0);
                         state.morale = (state.morale - 0.002 * dt_days).max(0.0);
                     }
-                    state.arsenal = (state.arsenal
-                        + input * 0.35
-                        + state.military_industry * 0.0015 * dt_days)
-                        .min(350.0);
+                    state.arsenal =
+                        (state.arsenal + input * 0.35 + state.military_industry * 0.0015 * dt_days)
+                            .min(350.0);
                 }
 
                 let threat = at_war
@@ -521,8 +516,7 @@ impl ConflictSystem {
                         .min(1.0);
                     state.last_war_year = year;
                 } else {
-                    state.war_exhaustion =
-                        (state.war_exhaustion - 0.010 * dt_days).max(0.0);
+                    state.war_exhaustion = (state.war_exhaustion - 0.010 * dt_days).max(0.0);
                 }
                 let food_ratio = (tribe.food_stock / (pop * 2.5 + 4.0)).clamp(0.0, 1.0);
                 state.morale = (tribe.approval * 0.55 + food_ratio * 0.35
@@ -532,9 +526,7 @@ impl ConflictSystem {
                 let readiness = Self::readiness_for_tribe(tribe, state.military_industry);
                 if readiness.ready {
                     state.nuclear_program_days += dt_days
-                        * (0.0015
-                            + tribe.labs as f32 * 0.0012
-                            + state.military_industry * 0.00002);
+                        * (0.0015 + tribe.labs as f32 * 0.0012 + state.military_industry * 0.00002);
                     if state.nuclear_program_days >= 1.0 {
                         state.nuclear_program_days -= 1.0;
                         if state.warheads < 3 {
@@ -543,7 +535,11 @@ impl ConflictSystem {
                             logs.push(format!(
                                 "☢ {} assembled a nuclear weapon ({})",
                                 tribe.name,
-                                if at_war { "wartime program" } else { "strategic program" }
+                                if at_war {
+                                    "wartime program"
+                                } else {
+                                    "strategic program"
+                                }
                             ));
                         }
                     }
@@ -586,9 +582,9 @@ impl ConflictSystem {
         let target_surplus = ((tb.food_stock + tb.ore_stock * 1.8 + tb.goods_stock * 1.6)
             / (pop_b * 5.0 + 12.0))
             .clamp(0.0, 1.0);
-        let resource =
-            ((food_scarcity * 0.60 + ore_scarcity * 0.40) * 0.68 + target_surplus * 0.32)
-                .clamp(0.0, 1.0);
+        let resource = ((food_scarcity * 0.60 + ore_scarcity * 0.40) * 0.68
+            + target_surplus * 0.32)
+            .clamp(0.0, 1.0);
 
         let fear_here = hazards.hazard_at(ta.center_x, ta.center_y);
         let recently_hit = hazards
@@ -613,12 +609,13 @@ impl ConflictSystem {
             TribePolicy::FocusIndustryAndSpace => 0.06,
             _ => 0.0,
         };
-        let politics =
-            (gov + policy + (1.0 - ta.approval).clamp(0.0, 1.0) * 0.18).clamp(0.0, 1.0);
+        let politics = (gov + policy + (1.0 - ta.approval).clamp(0.0, 1.0) * 0.18).clamp(0.0, 1.0);
 
         let power = |t: &Tribe| {
             let state = self.state(t.id);
-            let industry = state.map(|s| s.military_industry).unwrap_or_else(|| Self::industry_capacity(t));
+            let industry = state
+                .map(|s| s.military_industry)
+                .unwrap_or_else(|| Self::industry_capacity(t));
             let arsenal = state.map(|s| s.arsenal).unwrap_or(0.0);
             let army = state.map(|s| s.army).unwrap_or(0.0);
             industry * 0.22
@@ -641,8 +638,9 @@ impl ConflictSystem {
             .sum();
         let defender_nukes = self.state(b).map(|s| s.warheads > 0).unwrap_or(false);
         let attacker_nukes = self.state(a).map(|s| s.warheads > 0).unwrap_or(false);
-        let deterrence = (own_deterrence + allied_deterrence + if defender_nukes { 0.35 } else { 0.0 })
-            .clamp(0.0, 1.0);
+        let deterrence =
+            (own_deterrence + allied_deterrence + if defender_nukes { 0.35 } else { 0.0 })
+                .clamp(0.0, 1.0);
 
         let treaty_penalty = if self.active_treaty(a, b, TreatyKind::Alliance, year) {
             0.85
@@ -685,12 +683,7 @@ impl ConflictSystem {
         }
     }
 
-    fn evaluate_wars(
-        &mut self,
-        civ: &mut CivilizationSystem,
-        hazards: &HazardsSystem,
-        year: f64,
-    ) {
+    fn evaluate_wars(&mut self, civ: &mut CivilizationSystem, hazards: &HazardsSystem, year: f64) {
         let ids: Vec<u32> = civ.tribes.iter().map(|t| t.id).collect();
         let mut best: Option<(f32, u32, u32, CasusBelli)> = None;
         for i in 0..ids.len() {
@@ -723,8 +716,7 @@ impl ConflictSystem {
     fn war_already_recorded(&self, a: u32, b: u32) -> bool {
         self.wars.iter().any(|w| {
             w.active
-                && ((w.attacker == a && w.defender == b)
-                    || (w.attacker == b && w.defender == a))
+                && ((w.attacker == a && w.defender == b) || (w.attacker == b && w.defender == a))
         })
     }
 
@@ -776,8 +768,14 @@ impl ConflictSystem {
             {
                 return false;
             }
-            let defender_nukes = self.state(defender).map(|s| s.warheads > 0).unwrap_or(false);
-            let attacker_nukes = self.state(attacker).map(|s| s.warheads > 0).unwrap_or(false);
+            let defender_nukes = self
+                .state(defender)
+                .map(|s| s.warheads > 0)
+                .unwrap_or(false);
+            let attacker_nukes = self
+                .state(attacker)
+                .map(|s| s.warheads > 0)
+                .unwrap_or(false);
             if defender_nukes && !attacker_nukes {
                 return false;
             }
@@ -829,13 +827,7 @@ impl ConflictSystem {
 
     /// Ends an active war with a ceasefire, closes the war record, and starts a
     /// truce. Also used by the structural peace process and by tests.
-    pub fn make_peace(
-        &mut self,
-        civ: &mut CivilizationSystem,
-        a: u32,
-        b: u32,
-        year: f64,
-    ) -> bool {
+    pub fn make_peace(&mut self, civ: &mut CivilizationSystem, a: u32, b: u32, year: f64) -> bool {
         let rel = civ.get_relation(a, b);
         if !rel.at_war {
             return false;
@@ -875,9 +867,7 @@ impl ConflictSystem {
 
     fn add_treaty(&mut self, a: u32, b: u32, kind: TreatyKind, year: f64, duration: f64) {
         if let Some(existing) = self.treaties.iter_mut().find(|t| {
-            t.active
-                && t.kind == kind
-                && ((t.a == a && t.b == b) || (t.a == b && t.b == a))
+            t.active && t.kind == kind && ((t.a == a && t.b == b) || (t.a == b && t.b == a))
         }) {
             existing.expires_year = existing.expires_year.max(year + duration);
             return;
@@ -904,9 +894,7 @@ impl ConflictSystem {
         kind: TreatyKind,
         year: f64,
     ) -> bool {
-        if a == b
-            || !civ.tribes.iter().any(|t| t.id == a)
-            || !civ.tribes.iter().any(|t| t.id == b)
+        if a == b || !civ.tribes.iter().any(|t| t.id == a) || !civ.tribes.iter().any(|t| t.id == b)
         {
             return false;
         }
@@ -917,11 +905,25 @@ impl ConflictSystem {
         if rel.at_war {
             return false;
         }
-        let min_trust = if kind == TreatyKind::Alliance { 0.60 } else { 0.30 };
+        let min_trust = if kind == TreatyKind::Alliance {
+            0.60
+        } else {
+            0.30
+        };
         if rel.trust < min_trust {
             return false;
         }
-        self.add_treaty(a, b, kind, year, if kind == TreatyKind::Alliance { 650.0 } else { 520.0 });
+        self.add_treaty(
+            a,
+            b,
+            kind,
+            year,
+            if kind == TreatyKind::Alliance {
+                650.0
+            } else {
+                520.0
+            },
+        );
         let an = civ
             .tribes
             .iter()
@@ -1074,7 +1076,11 @@ impl ConflictSystem {
                 .iter()
                 .find(|t| t.id == loser)
                 .map(|t| (t.center_x, t.center_y, t.name.clone()))
-                .unwrap_or((GRID_W as f32 * 0.5, GRID_H as f32 * 0.5, format!("#{}", loser)));
+                .unwrap_or((
+                    GRID_W as f32 * 0.5,
+                    GRID_H as f32 * 0.5,
+                    format!("#{}", loser),
+                ));
             let report = beings.apply_area_damage(lx, ly, 15.0, severity, DeathCause::Combat);
             let killed = report.killed as u64;
             self.total_combat_deaths += killed;
@@ -1191,7 +1197,9 @@ impl ConflictSystem {
                 continue;
             }
             let angle = self.rng.gen_range(0.0..std::f32::consts::TAU);
-            let dist = self.rng.gen_range(4.0..(tribe.territory_radius * 0.7).max(8.0));
+            let dist = self
+                .rng
+                .gen_range(4.0..(tribe.territory_radius * 0.7).max(8.0));
             let x = (tribe.center_x + angle.cos() * dist).rem_euclid(GRID_W as f32);
             let y = (tribe.center_y + angle.sin() * dist).clamp(10.0, (GRID_H - 11) as f32);
             if planet.is_water_at(x, y) {
@@ -1360,7 +1368,7 @@ impl ConflictSystem {
                 + state.arsenal * 0.003
                 + state.army / pop * 0.25
                 + if state.nuclear_ready { 0.10 } else { 0.0 })
-                .clamp(0.0, 1.0);
+            .clamp(0.0, 1.0);
         }
     }
 
@@ -1385,8 +1393,12 @@ impl ConflictSystem {
         for (a, b, da, db) in wars {
             let sa = self.state(a);
             let sb = self.state(b);
-            let a_ready = sa.map(|s| s.warheads > 0 && s.war_exhaustion > 0.68).unwrap_or(false);
-            let b_ready = sb.map(|s| s.warheads > 0 && s.war_exhaustion > 0.68).unwrap_or(false);
+            let a_ready = sa
+                .map(|s| s.warheads > 0 && s.war_exhaustion > 0.68)
+                .unwrap_or(false);
+            let b_ready = sb
+                .map(|s| s.warheads > 0 && s.war_exhaustion > 0.68)
+                .unwrap_or(false);
             let a_desperate = da > db * 3 / 2 + 2;
             let b_desperate = db > da * 3 / 2 + 2;
             let (attacker, defender) = if a_ready && (a_desperate || !b_ready) {
@@ -1396,8 +1408,9 @@ impl ConflictSystem {
             } else {
                 continue;
             };
-            if self.launch_nuclear_strike(planet, civ, beings, hazards, space, attacker, defender, year)
-            {
+            if self.launch_nuclear_strike(
+                planet, civ, beings, hazards, space, attacker, defender, year,
+            ) {
                 break;
             }
         }
@@ -1447,9 +1460,10 @@ impl ConflictSystem {
                     true
                 }
             });
-            t.has_launchpad = t.buildings.iter().any(|b| {
-                b.kind == crate::sim::civilization::BuildingKind::Launchpad
-            });
+            t.has_launchpad = t
+                .buildings
+                .iter()
+                .any(|b| b.kind == crate::sim::civilization::BuildingKind::Launchpad);
             t.food_stock *= 0.25;
             t.goods_stock *= 0.2;
             t.materials *= 0.3;
@@ -1539,9 +1553,7 @@ impl ConflictSystem {
 mod tests {
     use super::*;
     use crate::sim::beings::BeingsWorld;
-    use crate::sim::civilization::{
-        Building, BuildingKind, Orientation, TileRect, Tribe,
-    };
+    use crate::sim::civilization::{Building, BuildingKind, Orientation, TileRect, Tribe};
     use crate::sim::hazards::HazardsSystem;
     use crate::sim::planet::Planet;
     use crate::sim::social::{TribeLanguage, NUM_TERMS};
@@ -1600,8 +1612,10 @@ mod tests {
 
     fn two_tribe_setup(era: TechEra, discoveries: u16) -> (CivilizationSystem, ConflictSystem) {
         let mut civ = CivilizationSystem::new(7);
-        civ.tribes.push(test_tribe(1, 200.0, 200.0, era, discoveries));
-        civ.tribes.push(test_tribe(2, 400.0, 300.0, era, discoveries));
+        civ.tribes
+            .push(test_tribe(1, 200.0, 200.0, era, discoveries));
+        civ.tribes
+            .push(test_tribe(2, 400.0, 300.0, era, discoveries));
         (civ, ConflictSystem::new(7))
     }
 
@@ -1620,7 +1634,13 @@ mod tests {
         let conflict = ConflictSystem::new(3);
         let calm = conflict.war_pressure(&civ, &hazards, 1, 2, 1.0);
         let mut planet = Planet::generate(3);
-        hazards.spawn_disaster_at(&planet, crate::sim::hazards::DisasterKind::Volcano, 200.0, 200.0, 1.0);
+        hazards.spawn_disaster_at(
+            &planet,
+            crate::sim::hazards::DisasterKind::Volcano,
+            200.0,
+            200.0,
+            1.0,
+        );
         let afraid = conflict.war_pressure(&civ, &hazards, 1, 2, 1.0);
         assert!(afraid.resource > 0.5);
         assert!(afraid.fear > calm.fear);
@@ -1641,7 +1661,10 @@ mod tests {
         civ.relation_mut(1, 2).trust = 0.9;
         assert!(conflict.sign_treaty(&mut civ, 1, 2, TreatyKind::Alliance, 5.0));
         assert!(conflict.declare_war(&mut civ, 3, 2, CasusBelli::ResourceScarcity, 6.0));
-        assert!(civ.get_relation(1, 3).at_war, "ally must honor the alliance");
+        assert!(
+            civ.get_relation(1, 3).at_war,
+            "ally must honor the alliance"
+        );
 
         let (mut civ2, mut conflict2) = two_tribe_setup(TechEra::Metallurgy, 0);
         conflict2.set_warheads(2, 1);
@@ -1677,13 +1700,7 @@ mod tests {
     #[test]
     fn war_declaration_and_ceasefire_treaty() {
         let (mut civ, mut conflict) = two_tribe_setup(TechEra::Metallurgy, 0);
-        assert!(conflict.declare_war(
-            &mut civ,
-            1,
-            2,
-            CasusBelli::ResourceScarcity,
-            10.0
-        ));
+        assert!(conflict.declare_war(&mut civ, 1, 2, CasusBelli::ResourceScarcity, 10.0));
         assert!(civ.get_relation(1, 2).at_war);
         assert_eq!(conflict.active_wars().count(), 1);
         assert_eq!(conflict.total_wars_declared, 1);
@@ -1722,7 +1739,10 @@ mod tests {
         let high_ready = conflict.nuclear_readiness(&civ, 2);
         assert!(!low_ready.ready);
         assert!(!low_ready.chemistry || !low_ready.era_ok);
-        assert!(high_ready.ready, "high tech tribe should pass prerequisites");
+        assert!(
+            high_ready.ready,
+            "high tech tribe should pass prerequisites"
+        );
         assert!(high_ready.era_ok && high_ready.chemistry && high_ready.rocketry);
         assert!(high_ready.has_lab && high_ready.has_industry);
     }
@@ -1730,8 +1750,13 @@ mod tests {
     #[test]
     fn lab_leak_infects_a_local_cluster() {
         let mut civ = CivilizationSystem::new(13);
-        civ.tribes
-            .push(test_tribe(1, 300.0, 300.0, TechEra::Computing, Discovery::Chemistry as u16));
+        civ.tribes.push(test_tribe(
+            1,
+            300.0,
+            300.0,
+            TechEra::Computing,
+            Discovery::Chemistry as u16,
+        ));
         let planet = Planet::generate(13);
         let mut hazards = HazardsSystem::new(13);
         let mut beings = BeingsWorld::new(13, &planet, 80);
@@ -1781,8 +1806,10 @@ mod tests {
     #[test]
     fn nuclear_strike_is_catastrophic_and_leaves_fallout() {
         let mut civ = CivilizationSystem::new(5);
-        civ.tribes.push(test_tribe(1, 200.0, 200.0, TechEra::Aerospace, 0));
-        civ.tribes.push(test_tribe(2, 215.0, 200.0, TechEra::Metallurgy, 0));
+        civ.tribes
+            .push(test_tribe(1, 200.0, 200.0, TechEra::Aerospace, 0));
+        civ.tribes
+            .push(test_tribe(2, 215.0, 200.0, TechEra::Metallurgy, 0));
         let mut conflict = ConflictSystem::new(5);
         conflict.set_warheads(1, 1);
         conflict.declare_war(&mut civ, 1, 2, CasusBelli::ResourceScarcity, 30.0);
@@ -1817,7 +1844,10 @@ mod tests {
             .any(|i| i.kind == IncidentKind::NuclearFallout));
         assert!(
             conflict.total_nuclear_deaths > 0
-                || beings.death_cause.iter().any(|c| *c == Some(DeathCause::Nuclear)),
+                || beings
+                    .death_cause
+                    .iter()
+                    .any(|c| *c == Some(DeathCause::Nuclear)),
             "expected nuclear casualties or pending nuclear deaths"
         );
         assert!(beings.len() <= before);

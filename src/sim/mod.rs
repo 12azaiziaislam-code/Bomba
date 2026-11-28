@@ -201,9 +201,7 @@ impl Simulation {
         self.fauna.cohort_reconcile_budget = self.beings.cohort_reconcile_budget;
 
         let being_cohort_cap = self.max_beings.saturating_sub(self.beings.active_len());
-        let fauna_cohort_cap = self
-            .max_population
-            .saturating_sub(self.fauna.active_len());
+        let fauna_cohort_cap = self.max_population.saturating_sub(self.fauna.active_len());
         self.cohorts.step(
             &self.planet,
             self.elapsed_days,
@@ -272,8 +270,13 @@ impl Simulation {
             target_days as f32,
             year,
         );
-        self.space
-            .step(&mut self.solar, &mut self.civ, &self.conflict, target_days as f32, year);
+        self.space.step(
+            &mut self.solar,
+            &mut self.civ,
+            &self.conflict,
+            target_days as f32,
+            year,
+        );
 
         // Buildings are only observed for coarse off-camera telemetry; the
         // civilization itself remains the owner of construction/economy state.
