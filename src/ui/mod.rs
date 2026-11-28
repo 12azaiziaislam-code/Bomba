@@ -132,6 +132,24 @@ impl GenesisApp {
 
         let menu_cfg = MenuSettings::load();
         let mut sim = Simulation::new(menu_cfg.seed);
+        // GPU compute is on by default. If no adapter can be opened the
+        // accelerator stays on the CPU and the game continues unchanged.
+        #[cfg(feature = "gpu")]
+        {
+            let info = sim.set_gpu_enabled(true);
+            if info.enabled {
+                eprintln!(
+                    "Genesis 2D: GPU compute enabled on {} ({})",
+                    info.adapter.as_deref().unwrap_or("GPU"),
+                    info.backend.as_deref().unwrap_or("unknown backend")
+                );
+            } else {
+                eprintln!(
+                    "Genesis 2D: GPU compute unavailable, using CPU ({})",
+                    info.reason.as_deref().unwrap_or("no adapter")
+                );
+            }
+        }
         sim.max_beings = menu_cfg.max_citizens;
         sim.time_scale = menu_cfg.initial_speed;
         let show_day_night = menu_cfg.day_night;
@@ -700,6 +718,24 @@ impl eframe::App for GenesisApp {
                         &format!("{:.1} (x{})", self.fps_smooth, self.last_substeps),
                         theme::GREEN,
                     );
+                    let gpu = self.sim.gpu_info();
+                    let (gpu_label, gpu_color) = if gpu.enabled {
+                        (
+                            format!(
+                                "{} · {}",
+                                gpu.adapter.as_deref().unwrap_or("GPU"),
+                                gpu.backend.as_deref().unwrap_or("")
+                            ),
+                            theme::GREEN,
+                        )
+                    } else if gpu.available {
+                        ("Available · CPU".to_string(), theme::AMBER)
+                    } else if gpu.feature_compiled {
+                        ("CPU fallback".to_string(), theme::AMBER)
+                    } else {
+                        ("CPU only".to_string(), theme::TEXT_FAINT)
+                    };
+                    theme::stat_row(ui, "GPU Compute", &gpu_label, gpu_color);
                     theme::stat_row(
                         ui,
                         "Step (Wild / AI)",

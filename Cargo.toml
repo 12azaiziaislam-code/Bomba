@@ -5,7 +5,10 @@ edition = "2021"
 description = "2D Miniature Solar System, Emergent Neural Evolution & Civilization Simulator"
 
 [features]
-default = []
+# GPU is the default: the UI renders through wgpu and GPU compute is enabled
+# automatically at startup (CPU fallback still keeps the game running if no
+# adapter is available).
+default = ["gpu", "gpu-render"]
 # Optional GPU (wgpu) compute for batched language-grounding distances.
 # CPU fallback is always built and used unless this feature is enabled and the
 # caller explicitly opts in at runtime.
@@ -13,6 +16,15 @@ gpu = ["dep:wgpu"]
 # Render the whole UI through wgpu (Vulkan / DirectX 12 / Metal) and ask the
 # driver for the high-performance adapter, instead of the default OpenGL path.
 gpu-render = ["eframe/wgpu"]
+
+# Fast test profile: release optimisations without thin-LTO linking. Cuts
+# link time and LLVM memory dramatically on big test binaries. Final
+# verification still uses the real `release` profile.
+[profile.testfast]
+inherits = "release"
+lto = false
+codegen-units = 16
+debug = false
 
 [dependencies]
 eframe = "0.31"
