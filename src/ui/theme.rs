@@ -43,7 +43,6 @@ pub const VIOLET: Color32 = Color32::from_rgb(190, 146, 250);
 pub const AMBER: Color32 = Color32::from_rgb(240, 170, 82);
 pub const RED: Color32 = Color32::from_rgb(236, 112, 106);
 
-
 // ---------------------------------------------------------------------------
 // Fonts
 // ---------------------------------------------------------------------------
@@ -73,11 +72,12 @@ pub fn install_fonts(ctx: &egui::Context) {
     fonts.font_data.insert(
         "ui_emoji".to_owned(),
         Arc::new(
-            FontData::from_static(include_bytes!("../../assets/fonts/UIEmoji.ttf"))
-                .tweak(egui::FontTweak {
+            FontData::from_static(include_bytes!("../../assets/fonts/UIEmoji.ttf")).tweak(
+                egui::FontTweak {
                     scale: 0.82,
                     ..Default::default()
-                }),
+                },
+            ),
         ),
     );
     fonts.font_data.insert(
@@ -317,12 +317,7 @@ pub fn content_heading_accent(ui: &mut Ui, text: impl Into<String>, accent: Colo
     ui.horizontal(|ui| {
         let (bar, _) = ui.allocate_exact_size(Vec2::new(3.0, 15.0), Sense::hover());
         ui.painter().rect_filled(bar, 0.0, accent);
-        ui.label(
-            RichText::new(text)
-                .size(14.2)
-                .strong()
-                .color(TEXT),
-        );
+        ui.label(RichText::new(text).size(14.2).strong().color(TEXT));
     });
 }
 
@@ -341,16 +336,13 @@ pub fn badge(ui: &mut Ui, text: &str, color: Color32) -> Response {
 pub fn stat_row(ui: &mut Ui, label: &str, value: &str, color: Color32) {
     ui.horizontal(|ui| {
         ui.label(RichText::new(label).size(11.4).color(TEXT_DIM));
-        ui.with_layout(
-            egui::Layout::right_to_left(Align::Center),
-            |ui| {
-                ui.label(
-                    RichText::new(value)
-                        .font(egui::FontId::monospace(11.4))
-                        .color(color),
-                );
-            },
-        );
+        ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+            ui.label(
+                RichText::new(value)
+                    .font(egui::FontId::monospace(11.4))
+                    .color(color),
+            );
+        });
     });
 }
 
@@ -408,8 +400,18 @@ mod tests {
         assert!(has_glyph(arabic, '\u{FEFC}'), "lam-alef ligature missing");
 
         let emoji = include_bytes!("../../assets/fonts/UIEmoji.ttf");
-        for ch in ['\u{2699}', '\u{1F680}', '\u{1FA90}', '\u{1F9A0}', '\u{26A0}'] {
-            assert!(has_glyph(emoji, ch), "missing UI symbol U+{:04X}", ch as u32);
+        for ch in [
+            '\u{2699}',
+            '\u{1F680}',
+            '\u{1FA90}',
+            '\u{1F9A0}',
+            '\u{26A0}',
+        ] {
+            assert!(
+                has_glyph(emoji, ch),
+                "missing UI symbol U+{:04X}",
+                ch as u32
+            );
         }
 
         let pixel = include_bytes!("../../assets/fonts/Silkscreen-Regular.ttf");
