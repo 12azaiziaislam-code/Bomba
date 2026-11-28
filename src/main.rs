@@ -419,9 +419,15 @@ mod tests {
             sim.cpu_pressure = 0.0;
             sim.advance(0.05);
         }
-        for _ in 0..8 {
-            sim.boost_leading_tribe_era();
-        }
+        assert_eq!(
+            sim.space.total_launches, 0,
+            "No rocket may launch before the full prerequisite chain"
+        );
+        // Clearly marked scripted scenario: install a village that already
+        // satisfies every real prerequisite (completed DAG + operational
+        // schools, labs, workshops and launchpad). Normal gameplay cannot
+        // call this helper.
+        sim.install_scripted_space_scenario();
         for _ in 0..240 {
             // This is a functional space scenario, not a CPU benchmark.
             sim.cpu_pressure = 0.0;

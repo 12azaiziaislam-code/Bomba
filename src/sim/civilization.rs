@@ -13,57 +13,13 @@ use crate::sim::social::{
     act_term, concept_term, Concept, SocialStats, SpeechAct, TribeLanguage, TribeRelation,
     Utterance, NUM_POLICY_FEATURES,
 };
+use crate::sim::tech::{TechContext, TechId, TechState};
 use crate::ui::pixel_sprites::ReactionEmote;
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
 use std::collections::VecDeque;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub enum TechEra {
-    StoneAndFire = 0,
-    Agriculture = 1,
-    Medicine = 2,
-    Metallurgy = 3,
-    WritingAndSchools = 4,
-    Engineering = 5,
-    Computing = 6,
-    Aerospace = 7,
-}
-
-impl TechEra {
-    pub fn name(self) -> &'static str {
-        match self {
-            TechEra::StoneAndFire => "0: Stone & Fire",
-            TechEra::Agriculture => "1: Agriculture",
-            TechEra::Medicine => "2: Medicine",
-            TechEra::Metallurgy => "3: Metallurgy",
-            TechEra::WritingAndSchools => "4: Academies",
-            TechEra::Engineering => "5: Engineering",
-            TechEra::Computing => "6: Computing",
-            TechEra::Aerospace => "7: Aerospace",
-        }
-    }
-
-    pub fn from_discoveries(mask: u16) -> Self {
-        if (mask & (Discovery::Rocketry as u16)) != 0 {
-            TechEra::Aerospace
-        } else if (mask & (Discovery::Computing as u16)) != 0 {
-            TechEra::Computing
-        } else if (mask & (Discovery::Engineering as u16)) != 0 {
-            TechEra::Engineering
-        } else if (mask & (Discovery::Writing as u16)) != 0 {
-            TechEra::WritingAndSchools
-        } else if (mask & (Discovery::Smelting as u16)) != 0 {
-            TechEra::Metallurgy
-        } else if (mask & (Discovery::Herbalism as u16)) != 0 {
-            TechEra::Medicine
-        } else if (mask & (Discovery::Agriculture as u16)) != 0 {
-            TechEra::Agriculture
-        } else {
-            TechEra::StoneAndFire
-        }
-    }
-}
+pub use crate::sim::tech::TechEra;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CultureStyle {
@@ -869,9 +825,14 @@ pub struct Tribe {
     pub ore_stock: f32,
     pub goods_stock: f32,
     pub materials: f32,
-    /// Real collective discoveries currently alive in citizens + preserved in Academies
+    /// Legacy individual-knowledge cache. Books, teaching and the UI still use
+    /// these bits, but they never authorise an era, a building tier or a
+    /// launch. The authoritative institutional DAG is `tech`.
     pub known_discoveries: u16,
     pub archived_discoveries: u16,
+    pub tech: TechState,
+    /// Cached derived era. Recomputed every tick from `tech` plus the
+    /// operational institutions in this village.
     pub era: TechEra,
     pub tools_crafted: u32,
     pub buildings: Vec<Building>,
@@ -886,6 +847,52 @@ pub struct Tribe {
 }
 
 impl Tribe {
+    /// Count only completed, operational buildings of a kind. Planned sites do
+    /// not satisfy technology gates.
+    pub fn operational_buildings(&self, kind: BuildingKind) -> u16 {
+        self.buildings
+            .iter()
+            .filter(|b| b.kind == kind && b.is_operational())
+            .count() as u16
+    }
+
+    /// Real institutional snapshot used by the technology DAG. Literacy is
+    /// supplied by the caller from living citizens.
+    pub fn tech_context(&self, literacy: f32) -> TechContext {
+        let schools = self.operational_buildings(BuildingKind::Academy);
+        let universities = self.operational_buildings(BuildingKind::Lab);
+        let workshops = self.operational_buildings(BuildingKind::Workshop);
+        let clinics = self.operational_buildings(BuildingKind::Clinic);
+        let farms = self.operational_buildings(BuildingKind::FarmPlot);
+        let launchpads = self.operational_buildings(BuildingKind::Launchpad);
+        TechContext {
+            population: self.member_count,
+            schools,
+            universities,
+            workshops,
+            clinics,
+            farms,
+            launchpads,
+            literacy: literacy.clamp(0.0, 1.0),
+            materials: self.materials,
+            goods: self.goods_stock,
+            industry_score: TechContext::industry_score(
+                workshops,
+                universities,
+                self.goods_stock,
+                self.ore_stock,
+            ),
+        }
+    }
+
+    /// Spaceflight requires the complete DAG and operational launch
+    /// infrastructure, not an era label or a legacy discovery bit.
+    pub fn launch_ready(&self) -> bool {
+        let ctx = self.tech_context(1.0);
+        self.tech.permits_launch(&ctx)
+            && self.operational_buildings(BuildingKind::Launchpad) > 0
+    }
+
     /// Materials already promised to construction queues but not yet
     /// physically delivered. These are still in the treasury.
     pub fn materials_committed(&self) -> f32 {
@@ -1124,6 +1131,7 @@ impl CivilizationSystem {
             let mut hungry_in_tribe = 0usize;
             let mut homeless_count = 0usize;
             let mut sum_complexity = 0.0_f32;
+            let mut sum_education = 0.0_f32;
             let mut living_disc_union = 0_u16;
 
             for i in 0..n {
@@ -1140,12 +1148,15 @@ impl CivilizationSystem {
                         homeless_count += 1;
                     }
                     sum_complexity += beings.brains[i].complexity_score();
+                    sum_education += beings.education_level[i];
                 }
             }
             if members.is_empty() {
                 continue;
             }
             let avg_comp = sum_complexity / members.len() as f32;
+            let avg_education = sum_education / members.len() as f32;
+            let literacy = (0.15 + avg_education * 0.85).clamp(0.0, 1.0);
 
             // Real Cultural Knowledge: books are the long-term archive. An
             // Academy preserves only oral basics without physical copies.
@@ -1158,7 +1169,11 @@ impl CivilizationSystem {
             t.archived_discoveries = book_archive | oral_archive;
             let prev_era = t.era;
             t.known_discoveries = living_disc_union | t.archived_discoveries;
-            t.era = TechEra::from_discoveries(t.known_discoveries);
+            // Era is a function of completed institutional technology plus the
+            // schools, laboratories, workshops and launch site that really
+            // exist. It is not a lookup of the highest discovery bit.
+            let tech_ctx = t.tech_context(literacy);
+            t.era = t.tech.era(&tech_ctx);
             if t.era > new_highest {
                 new_highest = t.era;
             }
@@ -1166,7 +1181,7 @@ impl CivilizationSystem {
                 logs.push(format!("{} reached Era {}!", t.name, t.era.name()));
             } else if t.era < prev_era {
                 logs.push(format!(
-                    "⚠ Dark Age in {} (lost unarchived knowledge!)",
+                    "⚠ Dark Age in {} (lost institutions or technology!)",
                     t.name
                 ));
             }
@@ -1316,6 +1331,7 @@ impl CivilizationSystem {
                 }
             }
             t.materials = treasury.clamp(0.0, 4000.0);
+            t.has_launchpad = t.operational_buildings(BuildingKind::Launchpad) > 0;
 
             // Citizens deposit part of their harvested Food / Wood / Ore / Materials into Village Treasury
             let era_mult = 1.0 + (t.era as usize as f32) * 0.25;
@@ -1454,15 +1470,19 @@ impl CivilizationSystem {
                 let disc = beings.discoveries[m_idx];
                 let mut built_kind: Option<BuildingKind> = None;
 
-                let has_shelter = (disc & (Discovery::ShelterCraft as u16)) != 0;
-                let has_masonry = (disc & (Discovery::Masonry as u16)) != 0;
-                let has_arch = (disc & (Discovery::Architecture as u16)) != 0;
-                let has_agri = (disc & (Discovery::Agriculture as u16)) != 0;
-                let has_herb = (disc & (Discovery::Herbalism as u16)) != 0;
-                let has_writ = (disc & (Discovery::Writing as u16)) != 0;
-                let has_smelt = (disc & (Discovery::Smelting as u16)) != 0;
-                let has_comp = (disc & (Discovery::Computing as u16)) != 0;
-                let has_rocket = (disc & (Discovery::Rocketry as u16)) != 0;
+                // Building tiers are unlocked by completed institutional
+                // technology, not by one citizen's raw discovery bit.
+                let has_shelter = t.tech.is_complete(TechId::Shelter)
+                    || (disc & (Discovery::ShelterCraft as u16)) != 0;
+                let has_masonry = t.tech.is_complete(TechId::Masonry);
+                let has_arch = t.tech.is_complete(TechId::Mathematics)
+                    || t.tech.is_complete(TechId::Engineering);
+                let has_agri = t.tech.is_complete(TechId::Agriculture);
+                let has_herb = t.tech.is_complete(TechId::Herbalism);
+                let has_school = t.tech.is_complete(TechId::Schooling);
+                let has_workshop = t.tech.is_complete(TechId::Masonry);
+                let has_university = t.tech.is_complete(TechId::Universities);
+                let has_launch_infra = t.tech.is_complete(TechId::LaunchInfrastructure);
 
                 let home_count = t.buildings.iter().filter(|b| b.kind.is_home()).count();
 
@@ -1511,8 +1531,13 @@ impl CivilizationSystem {
                 // Otherwise pick what structure this citizen knows how to
                 // build. This only checks affordability; material is moved to
                 // the site later by the delivery queue.
-                if has_rocket && !t.has_launchpad && t.materials_available() >= 80.0 {
-                    t.has_launchpad = true;
+                if has_launch_infra
+                    && !t
+                        .buildings
+                        .iter()
+                        .any(|b| b.kind == BuildingKind::Launchpad)
+                    && t.materials_available() >= 80.0
+                {
                     built_kind = Some(BuildingKind::Launchpad);
                 } else if homeless_count > 0
                     && has_shelter
@@ -1542,20 +1567,20 @@ impl CivilizationSystem {
                 {
                     t.clinics += 1;
                     built_kind = Some(BuildingKind::Clinic);
-                } else if has_writ && t.schools < 4 && t.materials_available() >= 24.0 {
+                } else if has_school && t.schools < 4 && t.materials_available() >= 24.0 {
                     t.schools += 1;
                     built_kind = Some(BuildingKind::Academy);
-                } else if has_smelt && t.workshops < 4 && t.materials_available() >= 26.0 {
+                } else if has_workshop && t.workshops < 4 && t.materials_available() >= 26.0 {
                     t.workshops += 1;
                     built_kind = Some(BuildingKind::Workshop);
-                } else if (has_agri || has_writ)
+                } else if (has_agri || has_school)
                     && t.markets < 3
                     && t.materials_available() >= 18.0
                     && (t.farms > 0 || t.schools > 0)
                 {
                     t.markets += 1;
                     built_kind = Some(BuildingKind::Market);
-                } else if has_comp && t.labs < 3 && t.materials_available() >= 35.0 {
+                } else if has_university && t.labs < 3 && t.materials_available() >= 35.0 {
                     t.labs += 1;
                     built_kind = Some(BuildingKind::Lab);
                 }
@@ -1589,6 +1614,75 @@ impl CivilizationSystem {
                         }
                     }
                 }
+            }
+
+            // Institutional research. Scholars, schools, laboratories and
+            // workshops generate bounded research points; a node only
+            // completes when its full prerequisite/institution/industry chain
+            // is present. Caravans and teachers can add capped progress but
+            // never take this path.
+            let research_ctx = t.tech_context(literacy);
+            let scholars = members
+                .iter()
+                .filter(|&&m| beings.role[m] == CitizenRole::Scholar)
+                .count() as f32;
+            let education = members
+                .iter()
+                .map(|&m| beings.education_level[m])
+                .sum::<f32>()
+                / members.len() as f32;
+            let research_rate = (0.04
+                + scholars * 0.018
+                + research_ctx.schools as f32 * 0.05
+                + research_ctx.universities as f32 * 0.11
+                + research_ctx.workshops as f32 * 0.008)
+                * (0.35 + education.clamp(0.0, 1.0))
+                * (1.0 + (members.len() as f32 / 80.0).min(0.6));
+            if research_rate > 0.0 && dt_days > 0.0 {
+                let points = (research_rate * dt_days).min(500.0);
+                if let Some(target) = t.tech.next_research(&research_ctx) {
+                    if let Some(done) = t.tech.add_research(target, points, &research_ctx) {
+                        t.materials =
+                            (t.materials - done.node().materials).clamp(0.0, 4000.0);
+                        let legacy_bit = done.legacy_bit();
+                        if legacy_bit != 0 {
+                            t.known_discoveries |= legacy_bit;
+                            t.archived_discoveries |= legacy_bit;
+                            for &m_idx in &members {
+                                beings.discoveries[m_idx] |= legacy_bit;
+                            }
+                        }
+                        logs.push(format!(
+                            "🔬 {} completed {} (materials {:.0})",
+                            t.name,
+                            done.name(),
+                            done.node().materials
+                        ));
+                    }
+                }
+            }
+            let tech_ctx = t.tech_context(literacy);
+            let era_after_research = t.tech.era(&tech_ctx);
+            if era_after_research > t.era {
+                logs.push(format!(
+                    "{} advanced to Era {} via {}",
+                    t.name,
+                    era_after_research.name(),
+                    t.tech
+                        .active_research(&tech_ctx)
+                        .map(|id| id.name())
+                        .unwrap_or("institutions")
+                ));
+            } else if era_after_research < t.era {
+                logs.push(format!(
+                    "⚠ {} lost the institutions for Era {}",
+                    t.name,
+                    t.era.name()
+                ));
+            }
+            t.era = era_after_research;
+            if t.era > new_highest {
+                new_highest = t.era;
             }
 
             // Elections (driven by citizen Personality + crisis + neural traits!)
@@ -2793,30 +2887,35 @@ impl CivilizationSystem {
                     }
                 }
                 SpeechAct::Teach | SpeechAct::Discuss if accepted => {
-                    let src_mask = self.tribes[from_idx].known_discoveries;
-                    let dst_mask = self.tribes[to_idx].known_discoveries;
-                    let missing = src_mask & !dst_mask;
-                    if missing != 0 {
-                        let bit = 1u16 << missing.trailing_zeros();
-                        if let Some(d) = Discovery::ALL.iter().find(|&&d| d as u16 == bit) {
-                            if (dst_mask & d.prereq_mask()) == d.prereq_mask() {
-                                self.tribes[to_idx].known_discoveries |= bit;
-                                if (beings.discoveries[listener_idx] & d.prereq_mask())
-                                    == d.prereq_mask()
-                                {
-                                    beings.discoveries[listener_idx] |= bit;
-                                }
-                                self.social_stats.teachings += 1;
-                                self.push_social(
-                                    year,
-                                    format!(
-                                        "📖 {} taught {} ({})",
-                                        speaker_name,
-                                        d.name(),
-                                        target_name
-                                    ),
-                                );
-                            }
+                    // Diffusion is knowledge transfer, not a completed
+                    // technology. It can only add capped research progress to
+                    // a node whose real prerequisites and era gate already
+                    // exist in the receiving village; the receiver must still
+                    // build schools, laboratories and industry to finish it.
+                    let source_tech = self.tribes[from_idx].tech.completed_mask();
+                    let target_ctx = self.tribes[to_idx].tech_context(0.5);
+                    let candidate = TechId::ALL
+                        .into_iter()
+                        .find(|id| {
+                            (source_tech & id.bit()) != 0
+                                && !self.tribes[to_idx].tech.is_complete(*id)
+                        });
+                    if let Some(id) = candidate {
+                        let amount = id.node().cost * 0.25;
+                        if self.tribes[to_idx]
+                            .tech
+                            .diffuse(id, amount, &target_ctx)
+                        {
+                            self.social_stats.teachings += 1;
+                            self.push_social(
+                                year,
+                                format!(
+                                    "📖 {} shared knowledge of {} with {} (research progress only)",
+                                    speaker_name,
+                                    id.name(),
+                                    target_name
+                                ),
+                            );
                         }
                     }
                 }
@@ -2978,6 +3077,7 @@ impl CivilizationSystem {
             }
             let mut payment_ore = 0.0_f32;
             let mut payment_goods = 0.0_f32;
+            let mut knowledge_note: Option<String> = None;
             if let Some(dest) = self.tribes.iter_mut().find(|t| t.id == c.to_tribe) {
                 match c.cargo {
                     TradeCargo::Food => dest.food_stock = (dest.food_stock + c.amount).min(4000.0),
@@ -2996,30 +3096,23 @@ impl CivilizationSystem {
                 payment_goods = dest.goods_stock.min(c.amount * 0.25);
                 dest.goods_stock -= payment_goods;
                 if c.knowledge_bit != 0 {
-                    if let Some(d) = Discovery::ALL
-                        .iter()
-                        .find(|&&d| d as u16 == c.knowledge_bit)
-                    {
-                        if (dest.known_discoveries & d.prereq_mask()) == d.prereq_mask() {
-                            dest.known_discoveries |= c.knowledge_bit;
-                            // If the destination has a shelf, the caravan's
-                            // knowledge is copied into a physical volume
-                            // instead of remaining an abstract bit.
-                            let lang = dest.language.clone();
-                            let tid = dest.id;
-                            self.knowledge.write_book(
-                                tid,
-                                0,
-                                "traveling scribe".to_string(),
-                                Concept::Knowledge,
-                                c.knowledge_bit,
-                                &lang,
-                                0.45,
-                                year * 365.25,
-                            );
+                    if let Some(id) = TechId::from_legacy_bit(c.knowledge_bit) {
+                        // A caravan carries know-how, not an instant finished
+                        // technology. The destination receives capped research
+                        // progress only if its own DAG/era prerequisites exist.
+                        let dest_ctx = dest.tech_context(0.5);
+                        if dest.tech.diffuse(id, id.node().cost * 0.30, &dest_ctx) {
+                            knowledge_note = Some(format!(
+                                "Caravan knowledge: {} gained research notes on {}",
+                                dest.name,
+                                id.name()
+                            ));
                         }
                     }
                 }
+            }
+            if let Some(note) = knowledge_note {
+                self.push_trade_log(year, note);
             }
             if let Some(src) = self.tribes.iter_mut().find(|t| t.id == c.from_tribe) {
                 src.ore_stock = (src.ore_stock + payment_ore).min(4000.0);
@@ -3101,6 +3194,18 @@ impl CivilizationSystem {
                 });
             }
         }
+    }
+
+    /// Re-derive cached era labels after loading a world or changing the
+    /// technology schema. Legacy saved era bytes are not trusted.
+    pub fn recompute_derived_state(&mut self) {
+        let mut highest = TechEra::StoneAndFire;
+        for t in &mut self.tribes {
+            t.has_launchpad = t.operational_buildings(BuildingKind::Launchpad) > 0;
+            t.era = t.tech.era(&t.tech_context(0.5));
+            highest = highest.max(t.era);
+        }
+        self.highest_era = highest;
     }
 
     fn try_found_tribe(&mut self, planet: &mut Planet, beings: &mut BeingsWorld, year: f64) {
@@ -3194,7 +3299,8 @@ impl CivilizationSystem {
                     materials: 20.0,
                     known_discoveries: init_disc,
                     archived_discoveries: 0,
-                    era: TechEra::from_discoveries(init_disc),
+                    tech: TechState::new(),
+                    era: TechEra::StoneAndFire,
                     tools_crafted: 0,
                     buildings,
                     farms: 0,

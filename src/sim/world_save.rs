@@ -37,6 +37,7 @@ use crate::sim::space::{
     EarthLiftoff, MissionKind, OffworldBldKind, OffworldBuilding, OffworldColonist, SpaceColony,
     SpaceShip,
 };
+use crate::sim::tech::{TechId, TechState};
 use crate::sim::{Simulation, TelemetrySample};
 use crate::ui::pixel_sprites::ReactionEmote;
 use glam::DVec2;
@@ -49,8 +50,10 @@ use std::path::Path;
 
 pub const WORLD_MAGIC: &[u8; 8] = b"GENWRLD1";
 /// v2 adds per-being proto-language lexicons and last heard/spoken sounds,
-/// plus real multi-tile building state. v1 files remain readable.
-pub const WORLD_VERSION: u16 = 2;
+/// plus real multi-tile building state. v3 adds the institutional technology
+/// DAG. v1/v2 files remain readable; their tech state starts empty and is
+/// re-derived conservatively from real institutions instead of old bits.
+pub const WORLD_VERSION: u16 = 3;
 const MIN_WORLD_VERSION: u16 = 1;
 const END_MAGIC: &[u8; 4] = b"ENDW";
 
@@ -1411,6 +1414,23 @@ fn read_civ<R: Read>(d: &mut Dec<R>, sim: &mut Simulation, version: u16) -> std:
     Ok(())
 }
 
+fn write_tech<W: Write>(e: &mut Enc<W>, tech: &TechState) -> std::io::Result<()> {
+    e.u64(tech.completed_mask())?;
+    for id in TechId::ALL {
+        e.f32(tech.progress(id))?;
+    }
+    Ok(())
+}
+
+fn read_tech<R: Read>(d: &mut Dec<R>) -> std::io::Result<TechState> {
+    let completed = d.u64()?;
+    let mut progress = [0.0f32; TechId::COUNT];
+    for id in TechId::ALL {
+        progress[id.index()] = d.f32()?;
+    }
+    Ok(TechState::from_parts(completed, progress))
+}
+
 fn write_tribe<W: Write>(e: &mut Enc<W>, t: &Tribe) -> std::io::Result<()> {
     e.u32(t.id)?;
     e.str(&t.name)?;
@@ -1459,6 +1479,7 @@ fn write_tribe<W: Write>(e: &mut Enc<W>, t: &Tribe) -> std::io::Result<()> {
     e.u16(t.known_discoveries)?;
     e.u16(t.archived_discoveries)?;
     e.u8(era_to_u8(t.era))?;
+    write_tech(e, &t.tech)?;
     e.u32(t.tools_crafted)?;
     e.u32(t.buildings.len() as u32)?;
     for b in &t.buildings {
@@ -1574,6 +1595,11 @@ fn read_tribe<R: Read>(d: &mut Dec<R>, version: u16) -> std::io::Result<Tribe> {
     let known_discoveries = d.u16()?;
     let archived_discoveries = d.u16()?;
     let era = era_from_u8(d.u8()?)?;
+    let tech = if version >= 3 {
+        read_tech(d)?
+    } else {
+        TechState::new()
+    };
     let tools_crafted = d.u32()?;
     let bn = d.count(MAX_BUILDINGS)?;
     let mut buildings = Vec::with_capacity(bn);
@@ -1694,6 +1720,7 @@ fn read_tribe<R: Read>(d: &mut Dec<R>, version: u16) -> std::io::Result<Tribe> {
         materials,
         known_discoveries,
         archived_discoveries,
+        tech,
         era,
         tools_crafted,
         buildings,
@@ -2580,6 +2607,7 @@ mod tests {
             materials: 50.0,
             known_discoveries: 3,
             archived_discoveries: 1,
+            tech: TechState::new(),
             era: TechEra::Agriculture,
             tools_crafted: 2,
             buildings: vec![Building::completed(

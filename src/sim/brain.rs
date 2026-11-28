@@ -61,7 +61,11 @@ pub const OUTPUT_LABELS: [&str; NUM_OUTPUTS] = [
     "Rest",
 ];
 
-/// Real Discoveries earned individually via neural curiosity & experimentation (never scripted!).
+/// Legacy individual-knowledge bits earned by neural curiosity, teaching or
+/// reading. These bits are useful for citizen biographies, books and school
+/// lessons, but they are not institutional technology. The authoritative
+/// village DAG lives in `sim::tech::TechState`; only that state can raise an
+/// era or authorise advanced buildings and launches.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u16)]
 pub enum Discovery {
@@ -116,6 +120,21 @@ impl Discovery {
             Discovery::Chemistry => "Chemistry",
             Discovery::Rocketry => "Rocketry",
         }
+    }
+
+    /// Only these skills can be invented by a lone curious citizen. Formal
+    /// writing, mathematics, physics, laboratories, industry and rocketry are
+    /// institutional programmes and must be researched through the tech DAG.
+    pub fn is_organic(self) -> bool {
+        matches!(
+            self,
+            Discovery::Fire
+                | Discovery::FlintTools
+                | Discovery::ShelterCraft
+                | Discovery::Agriculture
+                | Discovery::Herbalism
+                | Discovery::Masonry
+        )
     }
 
     pub fn prereq_mask(self) -> u16 {

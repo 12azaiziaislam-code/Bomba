@@ -725,26 +725,20 @@ mod tests {
     }
 
     #[test]
-    fn tech_and_era_depend_on_readable_books() {
+    fn readable_archive_is_lost_with_the_library() {
         let (mut world, lang, mut rng) = world_with_book(15);
         let archive = world.archive_mask(7, &lang);
         assert_eq!(
             archive & (Discovery::Writing as u16),
             Discovery::Writing as u16
         );
-        assert_eq!(
-            crate::sim::civilization::TechEra::from_discoveries(archive),
-            crate::sim::civilization::TechEra::WritingAndSchools
-        );
 
         // With no living inventor left, the book is the only archive. Losing
-        // it is a real dark age, not a cosmetic counter.
+        // it is a real loss of readable knowledge, not a cosmetic counter.
+        // Institutional technology remains tracked separately by `TechState`;
+        // a book bit alone cannot complete a DAG node.
         let _ = world.raid(7, 1.0, &mut rng);
         let archive = world.archive_mask(7, &lang);
         assert_eq!(archive, 0);
-        assert_eq!(
-            crate::sim::civilization::TechEra::from_discoveries(archive),
-            crate::sim::civilization::TechEra::StoneAndFire
-        );
     }
 }

@@ -1,4 +1,4 @@
-use crate::sim::civilization::{BuildingKind, CivilizationSystem, CultureStyle, TechEra};
+use crate::sim::civilization::{BuildingKind, CivilizationSystem, CultureStyle};
 use crate::sim::planet::{OffworldKind, OffworldMap, OFFWORLD_H, OFFWORLD_W};
 use crate::sim::solar_system::SolarSystem;
 use glam::DVec2;
@@ -190,8 +190,10 @@ impl SpaceProgram {
         if self.launch_cooldown_days <= 0.0 && self.ships_in_transit.len() < 8 {
             self.launch_cooldown_days = 65.0;
             for tribe in &mut civ.tribes {
-                if tribe.era == TechEra::Aerospace
-                    && tribe.has_launchpad
+                // No era label and no raw discovery bit can launch a rocket.
+                // The complete institutional DAG, operational launch site and
+                // industrial base are checked directly.
+                if tribe.launch_ready()
                     && tribe.goods_stock >= 40.0
                     && tribe.materials >= 60.0
                     && tribe.member_count >= 14
@@ -237,7 +239,7 @@ impl SpaceProgram {
                     let (lx, ly) = tribe
                         .buildings
                         .iter()
-                        .find(|b| b.kind == BuildingKind::Launchpad)
+                        .find(|b| b.kind == BuildingKind::Launchpad && b.is_operational())
                         .map(|b| (b.x, b.y))
                         .unwrap_or((tribe.center_x, tribe.center_y));
 

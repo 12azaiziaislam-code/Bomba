@@ -1589,6 +1589,14 @@ impl BeingsWorld {
                         (0.0045 * curious_mult * brain_mult * mat_mult * sim_dt).clamp(0.0, 0.08);
                     if self.rng.gen_bool(prob as f64) {
                         for d in Discovery::ALL {
+                            // Solo inspiration can produce only organic
+                            // skills. Institutional technologies (writing,
+                            // mathematics, physics, computing, rocketry) are
+                            // researched by the village tech DAG, never
+                            // invented for free by one citizen.
+                            if !d.is_organic() {
+                                continue;
+                            }
                             let bit = d as u16;
                             if (cur_disc & bit) == 0
                                 && (cur_disc & d.prereq_mask()) == d.prereq_mask()
