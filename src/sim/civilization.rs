@@ -394,6 +394,7 @@ impl CivilizationSystem {
                     if dx * dx + dy * dy <= t.territory_radius * t.territory_radius {
                         beings.tribe_id[i] = Some(t.id);
                         beings.culture[i] = t.culture;
+                        beings.adopt_tribe_language(i, &t.language);
                         t.member_count += 1;
                         beings.add_bio(i, year, format!("Settled in {}", t.name));
                         break;
@@ -549,7 +550,10 @@ impl CivilizationSystem {
                     beings.wealth[m_idx] += f_dep * 0.20;
                 }
                 if beings.role[m_idx] == CitizenRole::Forager {
-                    food_income += 0.35 * era_mult * dt_days;
+                    // Foragers eat from the actual biomass under their feet.
+                    // No food is created from an abstract role label.
+                    let eaten = planet.graze_at(beings.x[m_idx], beings.y[m_idx], 0.055 * dt_days);
+                    food_income += eaten * 6.0;
                 }
             }
 
@@ -983,9 +987,38 @@ impl CivilizationSystem {
                     + beings.goods_inv[i] * 0.8
                     + beings.wood_inv[i] * 0.5
                     + beings.ore_inv[i] * 0.6;
+                // Prefer an actual younger heir in the same settlement.
+                let heir = {
+                    let mut best: Option<(usize, f32)> = None;
+                    for j in 0..beings.len() {
+                        if j == i
+                            || beings.tribe_id[j] != Some(tid)
+                            || beings.age_days[j] < 10.0
+                            || beings.age_days[j] >= beings.age_days[i]
+                        {
+                            continue;
+                        }
+                        let dx = SpatialGrid::wrapped_dx(beings.x[i], beings.x[j]);
+                        let dy = beings.y[i] - beings.y[j];
+                        let d2 = dx * dx + dy * dy;
+                        if best.map(|(_, bd)| d2 < bd).unwrap_or(true) {
+                            best = Some((j, d2));
+                        }
+                    }
+                    best.map(|(j, _)| j)
+                };
+                let heir_name = heir.map(|j| beings.names[j].clone());
+                if let Some(j) = heir {
+                    let share = 0.35;
+                    beings.wealth[j] += beings.wealth[i] * share;
+                    beings.food_inv[j] =
+                        (beings.food_inv[j] + beings.food_inv[i] * share).min(14.0);
+                    beings.goods_inv[j] =
+                        (beings.goods_inv[j] + beings.goods_inv[i] * share).min(14.0);
+                }
                 t.materials = (t.materials + estate * 0.4).min(4000.0);
-                t.food_stock = (t.food_stock + beings.food_inv[i]).min(4000.0);
-                t.goods_stock = (t.goods_stock + beings.goods_inv[i]).min(4000.0);
+                t.food_stock = (t.food_stock + beings.food_inv[i] * 0.65).min(4000.0);
+                t.goods_stock = (t.goods_stock + beings.goods_inv[i] * 0.65).min(4000.0);
                 t.wood_stock = (t.wood_stock + beings.wood_inv[i]).min(4000.0);
                 t.ore_stock = (t.ore_stock + beings.ore_inv[i]).min(4000.0);
                 beings.wealth[i] = 0.0;
@@ -997,8 +1030,13 @@ impl CivilizationSystem {
                 self.social_stats.wills += 1;
                 let word = t.language.surface(act_term(SpeechAct::Will));
                 let message = format!(
-                    "{} #{} left a will ({}) to {}: {:.1} estate",
-                    beings.names[i], beings.ids[i], word, t.name, estate
+                    "{} #{} left a will ({}) to {} / heir {}: {:.1} estate",
+                    beings.names[i],
+                    beings.ids[i],
+                    word,
+                    t.name,
+                    heir_name.as_deref().unwrap_or("the tribe"),
+                    estate
                 );
                 // Defer the log write until the mutable tribe borrow ends.
                 will_msgs.push(message);
@@ -1056,7 +1094,7 @@ impl CivilizationSystem {
 
         // One diplomatic exchange per tribe per social tick. The speaker is
         // chosen by the brain's dialogue drive, personality, and role.
-        let mut events: Vec<(u32, u32, SpeechAct, Concept, i16, f32)> = Vec::new();
+        let mut events: Vec<(u32, u32, usize, SpeechAct, Concept, i16)> = Vec::new();
         for t in &self.tribes {
             let target = self.tribes.iter().filter(|o| o.id != t.id).min_by(|a, b| {
                 let da = SpatialGrid::wrapped_dx(t.center_x, a.center_x).powi(2)
@@ -1096,9 +1134,21 @@ impl CivilizationSystem {
                     || t.member_count < 8
                     || target.member_count < 8
                     || rel.wars > 1);
-            let act =
+            let out = beings.last_outputs[speaker_idx];
+            let mut act =
                 act_for_personality(speaker_personality, rel.at_war, rel.trust, ready_for_peace);
-            let topic = if rel.at_war {
+            // The brain can push an otherwise peaceful speaker into a gift
+            // or a war declaration. These are learned action tendencies.
+            if out[12] > 0.55 {
+                act = SpeechAct::Gift;
+            } else if out[13] > 0.35 && !rel.at_war && rel.trust < 0.45 {
+                act = SpeechAct::DeclareWar;
+            }
+            let topic = if out[11].abs() > 0.18 {
+                let idx = (((out[11] + 1.0) * 0.5) * Concept::ALL.len() as f32)
+                    .clamp(0.0, (Concept::ALL.len() - 1) as f32) as usize;
+                Concept::from_index(idx)
+            } else if rel.at_war {
                 Concept::Peace
             } else if t.food_stock < 25.0 {
                 Concept::Food
@@ -1112,41 +1162,72 @@ impl CivilizationSystem {
             } else {
                 0
             };
-            let comprehension = t.language.comprehension(&target.language);
-            events.push((t.id, target.id, act, topic, value, comprehension));
+            events.push((t.id, target.id, speaker_idx, act, topic, value));
         }
 
-        for (from_id, to_id, act, topic, value, comprehension) in events {
+        for (from_id, to_id, speaker_idx, act, topic, value) in events {
             let Some(from_idx) = self.tribes.iter().position(|t| t.id == from_id) else {
                 continue;
             };
             let Some(to_idx) = self.tribes.iter().position(|t| t.id == to_id) else {
                 continue;
             };
-            if from_idx == to_idx {
+            if from_idx == to_idx || speaker_idx >= beings.len() {
                 continue;
             }
+            let listener_idx = {
+                let mut best: Option<(usize, f32)> = None;
+                for j in 0..beings.len() {
+                    if j == speaker_idx || beings.tribe_id[j] != Some(to_id) {
+                        continue;
+                    }
+                    let dx = SpatialGrid::wrapped_dx(beings.x[speaker_idx], beings.x[j]);
+                    let dy = beings.y[speaker_idx] - beings.y[j];
+                    let d2 = dx * dx + dy * dy;
+                    if best.map(|(_, bd)| d2 < bd).unwrap_or(true) {
+                        best = Some((j, d2));
+                    }
+                }
+                best.map(|(j, _)| j)
+            };
+            let Some(listener_idx) = listener_idx else {
+                continue;
+            };
             let speaker_name = self.tribes[from_idx].name.clone();
             let target_name = self.tribes[to_idx].name.clone();
-            let words = {
-                let lang = &self.tribes[from_idx].language;
-                [
-                    lang.term_word(act_term(act)),
-                    lang.term_word(concept_term(topic)),
-                    u16::MAX,
-                ]
-            };
-            let utterance = Utterance {
+            let fallback_act = self.tribes[from_idx].language.term_word(act_term(act));
+            let fallback_topic = self.tribes[from_idx]
+                .language
+                .term_word(concept_term(topic));
+            let act_word = beings.speaker_word(speaker_idx, act_term(act), fallback_act);
+            let topic_word = beings.speaker_word(speaker_idx, concept_term(topic), fallback_topic);
+            let mut utterance = Utterance {
                 speaker_tribe: from_id,
                 target_tribe: to_id,
                 act,
                 topic,
                 value,
-                comprehension,
-                words,
+                comprehension: 0.0,
+                words: [act_word, topic_word, u16::MAX],
             };
+            let comprehension = beings.comprehension_for(listener_idx, &utterance);
+            utterance.comprehension = comprehension;
+            beings.last_spoken[speaker_idx] = Some(utterance);
+            beings.heard_utterance[listener_idx] = Some(utterance);
+            beings.learn_utterance(listener_idx, &utterance, 80);
+            if self.rng.gen_bool(0.45) {
+                let l_act = beings.social_words[listener_idx][act_term(act)];
+                if beings.social_conf[listener_idx][act_term(act)] > 0 {
+                    beings.social_words[speaker_idx][act_term(act)] = l_act;
+                    beings.social_conf[speaker_idx][act_term(act)] =
+                        beings.social_conf[speaker_idx][act_term(act)].max(50);
+                }
+            }
             self.last_utterance = Some(utterance);
             self.tribes[from_idx].language.speakers += 1;
+            let trust_delta = if comprehension > 0.35 { 0.02 } else { -0.01 };
+            beings.heard_trust[listener_idx] =
+                (beings.heard_trust[listener_idx] + trust_delta).clamp(0.0, 1.0);
             if comprehension < 0.22 {
                 // They are speaking different dialects; they learn a little
                 // from the attempt but the act does not yet land.
@@ -1224,13 +1305,19 @@ impl CivilizationSystem {
                         self.tribes[from_idx].food_stock -= food;
                         self.tribes[to_idx].food_stock =
                             (self.tribes[to_idx].food_stock + food).min(4000.0);
+                        let personal = beings.food_inv[speaker_idx].min(1.2);
+                        if personal > 0.05 {
+                            beings.food_inv[speaker_idx] -= personal;
+                            beings.food_inv[listener_idx] =
+                                (beings.food_inv[listener_idx] + personal).min(14.0);
+                        }
                         self.social_stats.gifts += 1;
                         let trust = (self.get_relation(from_id, to_id).trust + 0.08).min(1.0);
                         self.relation_mut(from_id, to_id).trust = trust;
                         self.push_social(
                             year,
                             format!(
-                                "🎁 {} sent {:.0} food to {}",
+                                "🎁 {} sent {:.0} food to {} (+ personal gift)",
                                 speaker_name, food, target_name
                             ),
                         );
@@ -1245,6 +1332,11 @@ impl CivilizationSystem {
                         if let Some(d) = Discovery::ALL.iter().find(|&&d| d as u16 == bit) {
                             if (dst_mask & d.prereq_mask()) == d.prereq_mask() {
                                 self.tribes[to_idx].known_discoveries |= bit;
+                                if (beings.discoveries[listener_idx] & d.prereq_mask())
+                                    == d.prereq_mask()
+                                {
+                                    beings.discoveries[listener_idx] |= bit;
+                                }
                                 self.social_stats.teachings += 1;
                                 self.push_social(
                                     year,

@@ -993,7 +993,32 @@ impl GenesisApp {
                 };
                 ui.monospace(format!("{} | {}", sp_txt, hr_txt));
                 ui.end_row();
+
+                ui.label("Social need / Trust:");
+                ui.monospace(format!(
+                    "{:.0}% / {:.0}%",
+                    snap.social_need * 100.0,
+                    snap.heard_trust * 100.0
+                ));
+                ui.end_row();
             });
+
+        if let Some(u) = snap.last_spoken {
+            ui.small(format!(
+                "Said: \"{}\" → {} [{}%]",
+                u.surface_text(),
+                u.meaning_text(),
+                (u.comprehension * 100.0).round() as u32
+            ));
+        }
+        if let Some(u) = snap.heard_utterance {
+            ui.small(format!(
+                "Heard: \"{}\" → {} [{}%]",
+                u.surface_text(),
+                u.meaning_text(),
+                (u.comprehension * 100.0).round() as u32
+            ));
+        }
 
         let pct = (snap.energy / snap.max_energy).clamp(0.0, 1.0);
         ui.add(

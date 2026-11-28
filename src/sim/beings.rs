@@ -4,6 +4,7 @@ use crate::sim::fauna::{FaunaWorld, SpatialGrid};
 use crate::sim::hazards::HazardsSystem;
 use crate::sim::language::{quantize_word, CommContext, LanguageTracker, Lexicon, WordEntryStats};
 use crate::sim::planet::{Biome, Planet, GRID_H, GRID_W};
+use crate::sim::social::{act_term, concept_term, Utterance, NUM_TERMS};
 use crate::ui::pixel_sprites::ReactionEmote;
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
@@ -127,6 +128,8 @@ pub struct BeingSnapshot {
     pub heard_meaning: f32,
     pub heard_trust: f32,
     pub social_need: f32,
+    pub last_spoken: Option<Utterance>,
+    pub heard_utterance: Option<Utterance>,
     pub mem_food_str: f32,
     pub food_eaten: f32,
     pub prey_hunted: u32,
@@ -315,6 +318,12 @@ pub struct BeingsWorld {
     pub heard_meaning: Vec<f32>,
     pub heard_trust: Vec<f32>,
     pub social_need: Vec<f32>,
+    /// Per-being vocabulary: the same term can have a different word for
+    /// each individual. This is the substrate for dialect learning.
+    pub social_words: Vec<[u16; NUM_TERMS]>,
+    pub social_conf: Vec<[u8; NUM_TERMS]>,
+    pub last_spoken: Vec<Option<Utterance>>,
+    pub heard_utterance: Vec<Option<Utterance>>,
     pub mem_food_x: Vec<f32>,
     pub mem_food_y: Vec<f32>,
     pub mem_food_str: Vec<f32>,
@@ -418,6 +427,10 @@ impl BeingsWorld {
             heard_meaning: Vec::with_capacity(2048),
             heard_trust: Vec::with_capacity(2048),
             social_need: Vec::with_capacity(2048),
+            social_words: Vec::with_capacity(2048),
+            social_conf: Vec::with_capacity(2048),
+            last_spoken: Vec::with_capacity(2048),
+            heard_utterance: Vec::with_capacity(2048),
             mem_food_x: Vec::with_capacity(2048),
             mem_food_y: Vec::with_capacity(2048),
             mem_food_str: Vec::with_capacity(2048),
@@ -607,6 +620,10 @@ impl BeingsWorld {
             } else {
                 0.35
             });
+        self.social_words.push([0; NUM_TERMS]);
+        self.social_conf.push([0; NUM_TERMS]);
+        self.last_spoken.push(None);
+        self.heard_utterance.push(None);
         self.mem_food_x.push(px);
         self.mem_food_y.push(py);
         self.mem_food_str.push(0.0);
@@ -972,11 +989,8 @@ impl BeingsWorld {
                 let mut speed = if sprint { base_speed * 1.6 } else { base_speed };
 
                 let wants_home_rest = home_ids[i].is_some()
-                    && ((energies[i] < max_energies[i] * 0.36 && local_food < 0.12)
-                        || (out[4] > 0.12
-                            && energies[i] > max_energies[i] * 0.78
-                            && ages[i] > 10.0)
-                        || out[15] > 0.55
+                    && ((energies[i] < max_energies[i] * 0.22 && local_food < 0.10)
+                        || (out[15] > 0.35 && energies[i] < max_energies[i] * 0.90)
                         || hazard_here > 0.25);
 
                 let mut going_home = false;
@@ -998,9 +1012,7 @@ impl BeingsWorld {
                     && hazard_here < 0.20
                     && energies[i] > max_energies[i] * 0.46
                     && (school_masks[i] & !discoveries[i]) != 0
-                    && (out[9] > -0.10
-                        || personalities[i] == Personality::Curious
-                        || ages[i] < 45.0)
+                    && (out[9] > 0.12 || personalities[i] == Personality::Curious)
                 {
                     let seat_a = (ids[i] % 16) as f32 * (TAU / 16.0);
                     let seat_r = 2.6 + ((ids[i] / 16) % 3) as f32 * 2.0;
@@ -1604,6 +1616,10 @@ impl BeingsWorld {
                 self.heard_meaning.swap_remove(i);
                 self.heard_trust.swap_remove(i);
                 self.social_need.swap_remove(i);
+                self.social_words.swap_remove(i);
+                self.social_conf.swap_remove(i);
+                self.last_spoken.swap_remove(i);
+                self.heard_utterance.swap_remove(i);
                 self.mem_food_x.swap_remove(i);
                 self.mem_food_y.swap_remove(i);
                 self.mem_food_str.swap_remove(i);
@@ -1752,6 +1768,59 @@ impl BeingsWorld {
         self.signaling_ratio = sig_active as f32 / nf;
     }
 
+    pub fn adopt_tribe_language(&mut self, idx: usize, lang: &crate::sim::social::TribeLanguage) {
+        for term in 0..NUM_TERMS {
+            if self.social_conf[idx][term] < 40 && self.rng.gen_bool(0.75) {
+                self.social_words[idx][term] = lang.words[term];
+                self.social_conf[idx][term] = 40;
+            }
+        }
+    }
+
+    pub fn speaker_word(&mut self, idx: usize, term: usize, fallback: u16) -> u16 {
+        if self.social_conf[idx][term] > 0 {
+            self.social_words[idx][term]
+        } else {
+            self.social_words[idx][term] = fallback;
+            self.social_conf[idx][term] = 30;
+            fallback
+        }
+    }
+
+    pub fn comprehension_for(&self, idx: usize, u: &Utterance) -> f32 {
+        let mut c = 0.0;
+        let at = act_term(u.act);
+        let ct = concept_term(u.topic);
+        if self.social_conf[idx][at] > 10 && self.social_words[idx][at] == u.words[0] {
+            c += 0.5;
+        }
+        if self.social_conf[idx][ct] > 10 && self.social_words[idx][ct] == u.words[1] {
+            c += 0.5;
+        }
+        c
+    }
+
+    pub fn learn_utterance(&mut self, idx: usize, u: &Utterance, confidence: u8) {
+        let at = act_term(u.act);
+        let ct = concept_term(u.topic);
+        if confidence > self.social_conf[idx][at] {
+            self.social_words[idx][at] = u.words[0];
+            self.social_conf[idx][at] = confidence;
+        }
+        if confidence > self.social_conf[idx][ct] {
+            self.social_words[idx][ct] = u.words[1];
+            self.social_conf[idx][ct] = confidence;
+        }
+    }
+
+    pub fn word_text_for(&self, idx: usize, term: usize) -> String {
+        if self.social_conf[idx][term] > 0 {
+            crate::sim::social::word_text(self.social_words[idx][term])
+        } else {
+            "—".to_string()
+        }
+    }
+
     pub fn find_closest_at(&self, px: f32, py: f32, max_dist: f32) -> Option<usize> {
         let mut best = None;
         let mut best_d2 = max_dist * max_dist;
@@ -1819,6 +1888,8 @@ impl BeingsWorld {
             heard_meaning: self.heard_meaning[idx],
             heard_trust: self.heard_trust[idx],
             social_need: self.social_need[idx],
+            last_spoken: self.last_spoken[idx],
+            heard_utterance: self.heard_utterance[idx],
             mem_food_str: self.mem_food_str[idx],
             food_eaten: self.food_eaten[idx],
             prey_hunted: self.prey_hunted[idx],
