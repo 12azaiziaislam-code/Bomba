@@ -154,6 +154,20 @@ impl GovType {
             GovernmentTier::Technocracy => GovType::Technocracy,
         }
     }
+
+    /// Ladder position represented by this government. Emergency rule is a
+    /// crisis overlay, not a rung on the ladder.
+    pub fn tier(self) -> Option<GovernmentTier> {
+        match self {
+            GovType::TribalCouncil => Some(GovernmentTier::TribalCouncil),
+            GovType::Chiefdom => Some(GovernmentTier::Chiefdom),
+            GovType::Kingdom => Some(GovernmentTier::Kingdom),
+            GovType::Empire => Some(GovernmentTier::Empire),
+            GovType::Republic => Some(GovernmentTier::Republic),
+            GovType::Technocracy => Some(GovernmentTier::Technocracy),
+            GovType::EmergencyRule => None,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

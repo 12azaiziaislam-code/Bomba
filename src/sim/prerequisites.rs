@@ -493,6 +493,15 @@ impl CivRequirementsState {
             .unwrap_or(GovernmentTier::TribalCouncil)
     }
 
+    /// Restore the derived ladder position from a loaded government. Used
+    /// after loading a world, where the ladder state is rebuilt from the saved
+    /// `GovType` instead of being persisted twice.
+    pub fn seed_government_tier(&mut self, tribe_id: u32, tier: GovernmentTier) {
+        let state = self.governments.entry(tribe_id).or_default();
+        state.tier = tier;
+        state.unmet_days = 0.0;
+    }
+
     /// Update the derived profile and advance/decay the government by at most
     /// one tier per call. Promotion requires every prerequisite of the next
     /// tier; demotion requires a sustained failure of the current tier.
@@ -544,8 +553,8 @@ impl CivRequirementsState {
 // --- Requirement tables ---------------------------------------------------
 
 use Discovery::{
-    Agriculture, Architecture, Chemistry, Computing, Electricity, Engineering, Fire, FlintTools,
-    Herbalism, Masonry, Rocketry, ShelterCraft, Smelting, Writing,
+    Agriculture, Chemistry, Computing, Electricity, Engineering, Herbalism, Masonry, Rocketry,
+    Smelting, Writing,
 };
 
 const CHIEFDOM_REQUIREMENTS: &[Prerequisite] = &[
@@ -742,13 +751,10 @@ const LAUNCHPAD_REQUIREMENTS: &[Prerequisite] = &[
     Prerequisite::Materials(80.0),
 ];
 
-// Keep the imported early-era discoveries referenced so a future reader can
-// see the full prerequisite chain in one place.
-const _EARLY_CHAIN: &[Discovery] = &[Fire, FlintTools, ShelterCraft, Architecture];
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::sim::brain::Discovery::{Fire, FlintTools, ShelterCraft};
 
     fn basic_profile() -> CivProfile {
         CivProfile {
