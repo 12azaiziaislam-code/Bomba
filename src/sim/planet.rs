@@ -110,6 +110,9 @@ pub struct Planet {
     pub biome: Vec<Biome>,
     pub river: Vec<bool>,
     pub hillshade: Vec<f32>,
+    /// Building id occupying each tile (0 = free). This is the authoritative
+    /// multi-tile land reservation used for placement and future interiors.
+    pub building_id: Vec<u32>,
     pub land_tiles: usize,
     pub total_biomass: f64,
     pub mean_surface_temp_c: f32,
@@ -304,6 +307,7 @@ impl Planet {
             biome,
             river,
             hillshade,
+            building_id: vec![0; len],
             land_tiles,
             total_biomass: 0.0,
             mean_surface_temp_c: 15.0,
@@ -405,6 +409,35 @@ impl Planet {
 
     pub fn is_water_at(&self, x: f32, y: f32) -> bool {
         self.biome[self.idx_at(x, y)].is_water()
+    }
+
+    pub fn footprint_blocked(&self, cx: f32, cy: f32, size: f32) -> bool {
+        let half = (size * 0.5).max(0.5) as i32;
+        let bx = cx.floor() as i32;
+        let by = cy.floor() as i32;
+        for oy in -half..=half {
+            let ty = Self::clamp_y(by + oy);
+            for ox in -half..=half {
+                let tx = Self::wrap_x(bx + ox);
+                if self.building_id[ty * GRID_W + tx] != 0 {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    pub fn occupy_footprint(&mut self, cx: f32, cy: f32, size: f32, id: u32) {
+        let half = (size * 0.5).max(0.5) as i32;
+        let bx = cx.floor() as i32;
+        let by = cy.floor() as i32;
+        for oy in -half..=half {
+            let ty = Self::clamp_y(by + oy);
+            for ox in -half..=half {
+                let tx = Self::wrap_x(bx + ox);
+                self.building_id[ty * GRID_W + tx] = id;
+            }
+        }
     }
 
     pub fn graze_at(&mut self, x: f32, y: f32, amount: f32) -> f32 {

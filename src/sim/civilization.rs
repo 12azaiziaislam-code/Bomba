@@ -818,6 +818,7 @@ impl CivilizationSystem {
                             construction_total: build_days,
                             footprint_tiles: bk.footprint_tiles(),
                         });
+                        planet.occupy_footprint(bx, by, bk.footprint_tiles(), bid);
                         beings.trigger_emote(m_idx, ReactionEmote::Build, 3.2);
                         beings.brains[m_idx].apply_reward(0.65);
                         if bk == BuildingKind::Launchpad {
@@ -1775,7 +1776,7 @@ impl CivilizationSystem {
         }
     }
 
-    fn try_found_tribe(&mut self, planet: &Planet, beings: &mut BeingsWorld, year: f64) {
+    fn try_found_tribe(&mut self, planet: &mut Planet, beings: &mut BeingsWorld, year: f64) {
         let n = beings.len();
         if n < 12 {
             return;
@@ -1834,6 +1835,7 @@ impl CivilizationSystem {
                     construction_total: 1.0,
                     footprint_tiles: BuildingKind::Hearth.footprint_tiles(),
                 });
+                planet.occupy_footprint(cx, cy, 1.0, hearth_id);
 
                 let mut init_disc = 0_u16;
                 for idx in cluster {
@@ -1912,6 +1914,9 @@ fn find_build_spot(
         let bx = (tribe.center_x + ang.cos() * dist).rem_euclid(GRID_W as f32);
         let by = (tribe.center_y + ang.sin() * dist).clamp(12.0, (GRID_H - 13) as f32);
         if planet.is_water_at(bx, by) {
+            continue;
+        }
+        if planet.footprint_blocked(bx, by, new_footprint) {
             continue;
         }
         let overlap = tribe.buildings.iter().any(|b| {
