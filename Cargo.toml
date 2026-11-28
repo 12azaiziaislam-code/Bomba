@@ -11,6 +11,9 @@ glam = "0.29"
 rand = "0.8"
 rayon = "1.10"
 
+[dev-dependencies]
+ttf-parser = "0.25"
+
 [profile.dev]
 opt-level = 2
 
