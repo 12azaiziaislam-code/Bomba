@@ -2460,10 +2460,10 @@ pub fn draw_humanoids(
     // extra quads. Below it the legacy single composite keeps draw calls flat.
     let layered_mode = zoom >= LAYERED_HUMANOID_MIN_ZOOM;
     let show_words = show_signals_and_vision && zoom >= 18.0;
-    let sz = Vec2::new(
-        (zoom * 1.15).clamp(7.5, 18.0),
-        (zoom * 1.58).clamp(10.5, 26.0),
-    );
+    // World-space size: a citizen is ~0.95 x 1.32 tiles, so the sprite scales
+    // linearly with zoom. The old clamps froze the sprite at 18x26 px, which
+    // made citizens stop growing (and look tiny) once you zoomed in.
+    let sz = Vec2::new(zoom * 0.95, zoom * 1.32);
     let mut word_labels_drawn = 0usize;
 
     if lod == AgentLod::Aggregate {
@@ -2520,8 +2520,33 @@ pub fn draw_humanoids(
         return;
     }
 
-    let cap = agent_draw_cap(zoom, false);
-    let stride = subsample_stride(beings.len(), cap);
+    let cap = agent_draw_cap(zoom, false).max(1);
+    // Count only agents actually on screen. Using the TOTAL population made
+    // the stride huge (2200 citizens vs a 320 cap => every 7th), so most
+    // visible citizens were silently dropped. The old selection was also by
+    // depth-order position, which changes every frame and made citizens pop
+    // in and out. We now derive the stride from the visible set and select
+    // with a stable per-id hash, so the same citizens stay drawn.
+    let mut visible_count = 0usize;
+    for i in 0..beings.len() {
+        if beings.inside_building_id(i).is_some() || beings.inside_home[i] {
+            continue;
+        }
+        if civ.espionage.agent_for_being(beings.ids[i]).is_some() {
+            continue;
+        }
+        let sx = map_rect.left() + beings.x[i] * zoom;
+        let sy = map_rect.top() + beings.y[i] * zoom;
+        if sx < view_rect.left() - 25.0
+            || sx > view_rect.right() + 25.0
+            || sy < view_rect.top() - 25.0
+            || sy > view_rect.bottom() + 25.0
+        {
+            continue;
+        }
+        visible_count += 1;
+    }
+    let stride = ((visible_count + cap - 1) / cap).max(1);
 
     // Deterministic depth order: agents share the building layer, and their
     // elevation shifts them slightly further back so hills occlude correctly.
@@ -2536,15 +2561,10 @@ pub fn draw_humanoids(
         )
     });
 
-    for (order_pos, i) in order.into_iter().enumerate() {
+    for i in order {
         // Citizens who have entered a building are drawn inside its cutaway
         // interior by `draw_villages_and_buildings`.
         if beings.inside_building_id(i).is_some() || beings.inside_home[i] {
-            continue;
-        }
-        // Never draw a citizen standing on top of a building footprint.
-        let tile = planet.idx_at(beings.x[i], beings.y[i]);
-        if planet.building_id[tile] != 0 {
             continue;
         }
         // A citizen on a covert itinerary is drawn at the target settlement
@@ -2561,10 +2581,11 @@ pub fn draw_humanoids(
         {
             continue;
         }
-        // Deterministic subsampling keeps the frame bounded at medium zoom;
-        // the selected citizen always bypasses the budget.
+        // Stable subsampling: selection depends only on the citizen's id, not
+        // on the frame's depth order, so nobody pops in and out as the camera
+        // or the crowd moves. The selected citizen always bypasses the budget.
         let is_selected = selected_being_id == Some(beings.ids[i]);
-        if !is_selected && order_pos % stride != 0 {
+        if !is_selected && stride > 1 && beings.ids[i] % stride as u64 != 0 {
             continue;
         }
         let pos = Pos2::new(sx, sy);
