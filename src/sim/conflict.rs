@@ -11,6 +11,7 @@ use crate::sim::brain::Discovery;
 use crate::sim::civilization::{CivilizationSystem, GovType, TechEra, Tribe, TribePolicy};
 use crate::sim::fauna::SpatialGrid;
 use crate::sim::hazards::{HazardsSystem, IncidentKind};
+use crate::sim::injury::{MassacreKind, MassacreRecord};
 use crate::sim::planet::{Planet, GRID_H, GRID_W};
 use crate::sim::space::SpaceProgram;
 use crate::sim::weather::WeatherSystem;
@@ -1087,6 +1088,37 @@ impl ConflictSystem {
             let report = beings.apply_area_damage(lx, ly, 15.0, severity, DeathCause::Combat);
             let killed = report.killed as u64;
             self.total_combat_deaths += killed;
+
+            // Massacres are remembered as bounded history and leave a lasting
+            // relationship/memory scar rather than only a one-line event log.
+            if report.killed >= crate::sim::injury::MASSACRE_THRESHOLD {
+                if beings.record_massacre(MassacreRecord::new(
+                    year,
+                    lx,
+                    ly,
+                    Some(winner),
+                    Some(loser),
+                    report.killed,
+                    report.injured,
+                    MassacreKind::Battle,
+                )) {
+                    let rel = civ.relation_mut(winner, loser);
+                    rel.trust = (rel.trust - 0.18).max(0.0);
+                    if let Some(t) = civ.tribes.iter_mut().find(|t| t.id == loser) {
+                        t.approval = (t.approval - 0.05).max(0.02);
+                    }
+                    if let Some(t) = civ.tribes.iter_mut().find(|t| t.id == winner) {
+                        t.approval = (t.approval - 0.02).max(0.02);
+                    }
+                    self.push_log(
+                        year,
+                        format!(
+                            "Massacre near {}: {} killed and {} injured",
+                            lname, report.killed, report.injured
+                        ),
+                    );
+                }
+            }
             if loser == self.wars[wi].attacker {
                 self.wars[wi].deaths_attacker += killed;
             } else {
@@ -1333,6 +1365,18 @@ impl ConflictSystem {
                     t.approval = (t.approval - 0.006).max(0.05);
                 }
             }
+            if report.killed >= crate::sim::injury::MASSACRE_THRESHOLD {
+                beings.record_massacre(MassacreRecord::new(
+                    year,
+                    incident.x,
+                    incident.y,
+                    incident.source_tribe,
+                    victim,
+                    report.killed,
+                    report.injured,
+                    MassacreKind::Disaster,
+                ));
+            }
             if !incident.reported && report.exposed > 0 {
                 incident.reported = true;
                 logs.push(format!(
@@ -1450,6 +1494,21 @@ impl ConflictSystem {
         let defender_name = defender_tribe.name.clone();
 
         let report = beings.apply_area_damage(cx, cy, 42.0, 2.8, DeathCause::Nuclear);
+        if report.killed >= crate::sim::injury::MASSACRE_THRESHOLD {
+            if beings.record_massacre(MassacreRecord::new(
+                year,
+                cx,
+                cy,
+                Some(attacker),
+                Some(defender),
+                report.killed,
+                report.injured,
+                MassacreKind::Nuclear,
+            )) {
+                let rel = civ.relation_mut(attacker, defender);
+                rel.trust = (rel.trust - 0.55).max(0.0);
+            }
+        }
         let mut buildings_destroyed = 0usize;
         if let Some(t) = civ.tribes.iter_mut().find(|t| t.id == defender) {
             let before = t.buildings.len();
@@ -1858,6 +1917,18 @@ mod tests {
             conflict.state(1).map(|s| s.warheads),
             Some(0),
             "warhead must be consumed"
+        );
+        assert!(
+            beings.injury.total_massacres > 0,
+            "nuclear strike should be remembered as a massacre"
+        );
+        assert_eq!(
+            beings.injury.last_massacre().map(|m| m.kind),
+            Some(MassacreKind::Nuclear)
+        );
+        assert!(
+            civ.get_relation(1, 2).trust < 0.2,
+            "massacre must scar the relationship"
         );
         let _ = weather.step(&mut planet, 1.0, 31.0, 0.0);
     }

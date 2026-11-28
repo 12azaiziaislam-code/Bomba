@@ -5,6 +5,9 @@ use crate::sim::cohorts::{
 };
 use crate::sim::fauna::{FaunaWorld, SpatialGrid};
 use crate::sim::hazards::HazardsSystem;
+use crate::sim::injury::{
+    BodyLocation, DistressKind, Injury, InjurySet, InjuryType, InjuryWorld, MassacreRecord,
+};
 use crate::sim::language::{quantize_word, CommContext, LanguageTracker, Lexicon, WordEntryStats};
 use crate::sim::planet::{Biome, Planet, GRID_H, GRID_W};
 use crate::sim::proto_language::{ContextVec, ProtoLexicon, SoundSeq};
@@ -64,6 +67,9 @@ pub enum DeathCause {
     Predation,
     Disease,
     Wound,
+    Bleeding,
+    Infection,
+    Shock,
     Disaster,
     Combat,
     Nuclear,
@@ -71,12 +77,15 @@ pub enum DeathCause {
 }
 
 impl DeathCause {
-    pub const ALL: [DeathCause; 9] = [
+    pub const ALL: [DeathCause; 12] = [
         DeathCause::OldAge,
         DeathCause::Starvation,
         DeathCause::Predation,
         DeathCause::Disease,
         DeathCause::Wound,
+        DeathCause::Bleeding,
+        DeathCause::Infection,
+        DeathCause::Shock,
         DeathCause::Disaster,
         DeathCause::Combat,
         DeathCause::Nuclear,
@@ -90,6 +99,9 @@ impl DeathCause {
             DeathCause::Predation => "predation",
             DeathCause::Disease => "disease",
             DeathCause::Wound => "wounds",
+            DeathCause::Bleeding => "blood loss",
+            DeathCause::Infection => "wound infection",
+            DeathCause::Shock => "shock",
             DeathCause::Disaster => "disaster",
             DeathCause::Combat => "combat",
             DeathCause::Nuclear => "nuclear blast/fallout",
@@ -104,10 +116,13 @@ impl DeathCause {
             DeathCause::Predation => 2,
             DeathCause::Disease => 3,
             DeathCause::Wound => 4,
-            DeathCause::Disaster => 5,
-            DeathCause::Combat => 6,
-            DeathCause::Nuclear => 7,
-            DeathCause::Unknown => 8,
+            DeathCause::Bleeding => 5,
+            DeathCause::Infection => 6,
+            DeathCause::Shock => 7,
+            DeathCause::Disaster => 8,
+            DeathCause::Combat => 9,
+            DeathCause::Nuclear => 10,
+            DeathCause::Unknown => 11,
         }
     }
 }
@@ -119,6 +134,9 @@ pub struct DeathCounts {
     pub predation: u64,
     pub disease: u64,
     pub wound: u64,
+    pub bleeding: u64,
+    pub infection: u64,
+    pub shock: u64,
     pub disaster: u64,
     pub combat: u64,
     pub nuclear: u64,
@@ -133,6 +151,9 @@ impl DeathCounts {
             DeathCause::Predation => self.predation += 1,
             DeathCause::Disease => self.disease += 1,
             DeathCause::Wound => self.wound += 1,
+            DeathCause::Bleeding => self.bleeding += 1,
+            DeathCause::Infection => self.infection += 1,
+            DeathCause::Shock => self.shock += 1,
             DeathCause::Disaster => self.disaster += 1,
             DeathCause::Combat => self.combat += 1,
             DeathCause::Nuclear => self.nuclear += 1,
@@ -147,6 +168,9 @@ impl DeathCounts {
             DeathCause::Predation => self.predation,
             DeathCause::Disease => self.disease,
             DeathCause::Wound => self.wound,
+            DeathCause::Bleeding => self.bleeding,
+            DeathCause::Infection => self.infection,
+            DeathCause::Shock => self.shock,
             DeathCause::Disaster => self.disaster,
             DeathCause::Combat => self.combat,
             DeathCause::Nuclear => self.nuclear,
@@ -160,6 +184,9 @@ impl DeathCounts {
             + self.predation
             + self.disease
             + self.wound
+            + self.bleeding
+            + self.infection
+            + self.shock
             + self.disaster
             + self.combat
             + self.nuclear
@@ -283,6 +310,10 @@ pub struct BeingSnapshot {
     pub wounds: f32,
     pub bleeding: f32,
     pub pain: f32,
+    pub shock: f32,
+    pub morale: f32,
+    /// Detailed, bounded injuries for inspection UI. Never rendered as gore.
+    pub injuries: Vec<Injury>,
     pub age_days: f32,
     pub sensor_range: f32,
     pub speed_gene: f32,
@@ -431,6 +462,14 @@ macro_rules! being_rows_swap {
         $s.infection_strain.swap($a, $b);
         $s.infection_days.swap($a, $b);
         $s.recovered_immunity.swap($a, $b);
+        $s.health.swap($a, $b);
+        $s.wounds.swap($a, $b);
+        $s.bleeding.swap($a, $b);
+        $s.pain.swap($a, $b);
+        $s.injuries.swap($a, $b);
+        $s.shock.swap($a, $b);
+        $s.morale.swap($a, $b);
+        $s.death_cause.swap($a, $b);
         $s.carried_mats.swap($a, $b);
         $s.food_inv.swap($a, $b);
         $s.wood_inv.swap($a, $b);
@@ -501,6 +540,14 @@ macro_rules! being_rows_pop {
         let _ = $s.infection_strain.pop();
         let _ = $s.infection_days.pop();
         let _ = $s.recovered_immunity.pop();
+        let _ = $s.health.pop();
+        let _ = $s.wounds.pop();
+        let _ = $s.bleeding.pop();
+        let _ = $s.pain.pop();
+        let _ = $s.injuries.pop();
+        let _ = $s.shock.pop();
+        let _ = $s.morale.pop();
+        let _ = $s.death_cause.pop();
         let _ = $s.carried_mats.pop();
         let _ = $s.food_inv.pop();
         let _ = $s.wood_inv.pop();
@@ -695,6 +742,15 @@ pub struct BeingsWorld {
     pub wounds: Vec<f32>,
     pub bleeding: Vec<f32>,
     pub pain: Vec<f32>,
+    /// Detailed injuries (type, location, severity, treatment) behind the
+    /// aggregate vectors above. Bounded per being.
+    pub injuries: Vec<InjurySet>,
+    /// Acute shock 0..1; high values incapacitate movement and decisions.
+    pub shock: Vec<f32>,
+    /// Collective/individual morale 0..1; distress and massacres lower it.
+    pub morale: Vec<f32>,
+    /// World-level blood decals, distress signals and massacre memory.
+    pub injury: InjuryWorld,
     /// Set when damage marks a being for death; consumed by the removal pass.
     pub death_cause: Vec<Option<DeathCause>>,
     pub death_counts: DeathCounts,
@@ -852,6 +908,10 @@ impl BeingsWorld {
             wounds: Vec::with_capacity(2048),
             bleeding: Vec::with_capacity(2048),
             pain: Vec::with_capacity(2048),
+            injuries: Vec::with_capacity(2048),
+            shock: Vec::with_capacity(2048),
+            morale: Vec::with_capacity(2048),
+            injury: InjuryWorld::default(),
             death_cause: Vec::with_capacity(2048),
             death_counts: DeathCounts::default(),
             recent_deaths: VecDeque::with_capacity(32),
@@ -1437,6 +1497,9 @@ impl BeingsWorld {
         self.wounds.push(0.0);
         self.bleeding.push(0.0);
         self.pain.push(0.0);
+        self.injuries.push(InjurySet::default());
+        self.shock.push(0.0);
+        self.morale.push(0.55);
         self.death_cause.push(None);
         self.carried_mats.push(0.0);
         self.food_inv.push(0.0);
@@ -1541,6 +1604,15 @@ impl BeingsWorld {
         if self.pain.len() != n {
             self.pain.resize(n, 0.0);
         }
+        if self.injuries.len() != n {
+            self.injuries.resize(n, InjurySet::default());
+        }
+        if self.shock.len() != n {
+            self.shock.resize(n, 0.0);
+        }
+        if self.morale.len() != n {
+            self.morale.resize(n, 0.55);
+        }
         if self.death_cause.len() != n {
             self.death_cause.resize(n, None);
         }
@@ -1564,6 +1636,155 @@ impl BeingsWorld {
     #[inline]
     pub fn pain_at(&self, idx: usize) -> f32 {
         self.pain.get(idx).copied().unwrap_or(0.0)
+    }
+
+    #[inline]
+    pub fn shock_at(&self, idx: usize) -> f32 {
+        self.shock.get(idx).copied().unwrap_or(0.0)
+    }
+
+    #[inline]
+    pub fn morale_at(&self, idx: usize) -> f32 {
+        self.morale.get(idx).copied().unwrap_or(0.55)
+    }
+
+    #[inline]
+    pub fn injuries_at(&self, idx: usize) -> Option<&InjurySet> {
+        self.injuries.get(idx)
+    }
+
+    /// Deterministic injury classification from a damage cause and a stable
+    /// hash of the victim. No RNG is consumed, so replays stay reproducible.
+    fn classify_damage(cause: DeathCause, hash: u64) -> (InjuryType, BodyLocation) {
+        let kind = match cause {
+            DeathCause::Combat => {
+                if hash & 1 == 0 {
+                    InjuryType::Stab
+                } else {
+                    InjuryType::Cut
+                }
+            }
+            DeathCause::Predation => {
+                if hash & 1 == 0 {
+                    InjuryType::Cut
+                } else {
+                    InjuryType::Crush
+                }
+            }
+            DeathCause::Nuclear => InjuryType::Burn,
+            DeathCause::Disaster => match (hash >> 3) % 3 {
+                0 => InjuryType::Burn,
+                1 => InjuryType::Crush,
+                _ => InjuryType::Fracture,
+            },
+            DeathCause::Bleeding => InjuryType::Cut,
+            DeathCause::Infection => InjuryType::Stab,
+            _ => InjuryType::Crush,
+        };
+        (kind, BodyLocation::from_hash(hash >> 8))
+    }
+
+    /// Adds one bounded injury and immediately updates the aggregate
+    /// wounds/bleeding/pain/shock vectors, blood decals and distress signals.
+    pub fn add_injury(
+        &mut self,
+        idx: usize,
+        kind: InjuryType,
+        location: BodyLocation,
+        severity: f32,
+    ) -> bool {
+        let n = self.ids.len();
+        if idx >= n {
+            return false;
+        }
+        self.ensure_health_arrays();
+        let severity = severity.clamp(0.01, 1.0);
+        self.injuries[idx].add(Injury::new(kind, location, severity));
+        self.shock[idx] = self.shock[idx]
+            .max(severity.powf(1.4) * kind.shock_factor() * location.shock_mult())
+            .clamp(0.0, 1.0);
+        self.wounds[idx] = self.injuries[idx].severity();
+        self.bleeding[idx] = self.injuries[idx].bleeding();
+        self.pain[idx] = self.pain[idx].max(self.injuries[idx].pain());
+        let x = self.x[idx];
+        let y = self.y[idx];
+        // Routine predation nips must stay cheap; serious trauma leaves a
+        // stain and an audible signal.
+        if severity >= 0.28 {
+            self.injury.blood.spawn(x, y, (severity * 0.32).clamp(0.03, 0.55));
+        }
+        if severity > 0.36 {
+            let signal = if severity > 0.78 {
+                DistressKind::Scream
+            } else {
+                DistressKind::Agonized
+            };
+            self.injury
+                .distress
+                .emit(x, y, severity, signal, self.ids[idx]);
+        }
+        true
+    }
+
+    /// Applies pending screams/agonized signals to nearby listeners and
+    /// returns how many beings heard at least one signal this tick.
+    pub fn process_distress_events(&mut self) -> usize {
+        let events = self.injury.distress.drain_pending();
+        if events.is_empty() {
+            return 0;
+        }
+        let n = self.active_len();
+        let mut heard = 0usize;
+        for ev in events {
+            let radius = ev.radius();
+            let r2 = radius * radius;
+            for i in 0..n {
+                if self.ids[i] == ev.source_id {
+                    continue;
+                }
+                let dx = SpatialGrid::wrapped_dx(self.x[i], ev.x);
+                let dy = self.y[i] - ev.y;
+                let d2 = dx * dx + dy * dy;
+                if d2 > r2 {
+                    continue;
+                }
+                let dist = d2.sqrt();
+                let proximity = (1.0 - dist / radius.max(0.1)).clamp(0.0, 1.0);
+                let sensitivity = match self.personality[i] {
+                    Personality::Brave => 0.45,
+                    Personality::Cautious => 1.25,
+                    _ => 1.0,
+                };
+                let loss = (ev.intensity * proximity * 0.16 * sensitivity).clamp(0.0, 0.25);
+                self.morale[i] = (self.morale[i] - loss).clamp(0.0, 1.0);
+                if loss > 0.015 && self.emote_timer[i] <= 0.0 {
+                    self.emote[i] = ReactionEmote::Alert;
+                    self.emote_timer[i] = 1.5;
+                }
+                heard += 1;
+            }
+        }
+        self.injury.distress.total_heard =
+            self.injury.distress.total_heard.saturating_add(heard as u64);
+        heard
+    }
+
+    /// Records a massacre into bounded history. Callers remain responsible for
+    /// relationship/political effects.
+    pub fn record_massacre(&mut self, record: MassacreRecord) -> bool {
+        let recorded = self.injury.record_massacre(record);
+        if recorded {
+            if let Some(rec) = self.injury.massacres.back().cloned() {
+                self.injury.distress.emit(
+                    rec.x,
+                    rec.y,
+                    1.0,
+                    DistressKind::DeathRattle,
+                    u64::MAX,
+                );
+            }
+        }
+        recorded
     }
 
     /// Infects up to `count` beings within a radius. Deterministic: nearest
@@ -1638,10 +1859,17 @@ impl BeingsWorld {
             }
             report.exposed += 1;
             self.health[i] = (self.health[i] - exposure * 0.75).clamp(0.0, 1.0);
-            self.wounds[i] = (self.wounds[i] + exposure * 0.55).min(1.0);
-            self.bleeding[i] = (self.bleeding[i] + exposure * 0.40).min(1.0);
-            self.pain[i] = self.pain[i].max((exposure * 1.2).min(1.0));
             self.energy[i] -= exposure * 42.0;
+
+            // Deterministic wound typing from the victim's stable id and
+            // position; no RNG is consumed by damage pulses.
+            let hash = self.ids[i]
+                .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+                ^ (self.x[i].to_bits() as u64).rotate_left(17)
+                ^ (self.y[i].to_bits() as u64).rotate_left(31);
+            let (kind, location) = Self::classify_damage(cause, hash);
+            let severity = (exposure * 0.90).clamp(0.01, 1.0);
+            self.add_injury(i, kind, location, severity);
 
             if self.health[i] <= 0.0 || self.energy[i] <= 0.0 {
                 self.health[i] = 0.0;
@@ -1649,6 +1877,14 @@ impl BeingsWorld {
                 if self.death_cause[i].is_none() {
                     self.death_cause[i] = Some(cause);
                 }
+                self.injury.blood.spawn(self.x[i], self.y[i], 0.65);
+                self.injury.distress.emit(
+                    self.x[i],
+                    self.y[i],
+                    1.0,
+                    DistressKind::DeathRattle,
+                    self.ids[i],
+                );
                 report.killed += 1;
             } else {
                 report.injured += 1;
@@ -1691,6 +1927,9 @@ impl BeingsWorld {
         self.full_think_count = 0;
         self.skipped_think_count = 0;
         self.ensure_health_arrays();
+        // Blood fades and old distress signals expire regardless of how many
+        // agents are currently active.
+        self.injury.step(dt_days);
         self.ensure_lod_layout();
         self.sync_cohort_lod(
             planet,
@@ -1712,6 +1951,10 @@ impl BeingsWorld {
             self.last_step_ms = 0.0;
             return;
         }
+
+        // Pending screams/agonized signals from the previous tick affect
+        // morale before this tick's decisions are made.
+        self.process_distress_events();
 
         for strain in &mut hazards.strains {
             if strain.total_cases == 0 && n > 0 {
@@ -1743,6 +1986,8 @@ impl BeingsWorld {
         let max_energies = &self.max_energy;
         let healths = &self.health;
         let pains = &self.pain;
+        let shocks = &self.shock;
+        let morales = &self.morale;
         let ages = &self.age_days;
         let genomes = &self.genome;
         let personalities = &self.personality;
@@ -2050,12 +2295,23 @@ impl BeingsWorld {
                     base_speed *= 0.82;
                 }
                 let mut speed = if sprint { base_speed * 1.6 } else { base_speed };
-                speed *= (0.55 + healths[i] * 0.45 - pains[i] * 0.25).clamp(0.35, 1.0);
+                // Pain slows every action; shock can incapacitate outright.
+                speed *= (0.55 + healths[i] * 0.45
+                    - pains[i] * 0.25
+                    - shocks[i] * 0.55
+                    + (morales[i] - 0.55) * 0.20)
+                    .clamp(0.0, 1.0);
+                if shocks[i] > 0.62 {
+                    speed *= (1.0 - (shocks[i] - 0.62) * 2.6).clamp(0.0, 1.0);
+                }
 
                 let wants_home_rest = home_ids[i].is_some()
                     && ((energies[i] < max_energies[i] * 0.22 && local_food < 0.10)
                         || (out[15] > 0.35 && energies[i] < max_energies[i] * 0.90)
-                        || hazard_here > 0.25);
+                        || hazard_here > 0.25
+                        || pains[i] > 0.52
+                        || shocks[i] > 0.35
+                        || morales[i] < 0.20);
 
                 let mut going_home = false;
                 let mut going_to_school = false;
@@ -2746,9 +3002,12 @@ impl BeingsWorld {
                 let bite = 24.0 * sim_dt * group_shield * tool_def;
                 self.energy[i] -= bite;
                 let trauma = (bite / 70.0).clamp(0.0, 0.45);
-                self.wounds[i] = (self.wounds[i] + trauma).min(1.0);
-                self.bleeding[i] = (self.bleeding[i] + trauma * 0.55).min(1.0);
-                self.pain[i] = self.pain[i].max(trauma * 1.5).min(1.0);
+                let hash = self.ids[i]
+                    .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+                    ^ (self.x[i].to_bits() as u64).rotate_left(9);
+                let (kind, location) =
+                    Self::classify_damage(DeathCause::Predation, hash);
+                self.add_injury(i, kind, location, (trauma * 1.35).min(1.0));
                 if self.energy[i] <= 0.0 && self.death_cause[i].is_none() {
                     self.death_cause[i] = Some(DeathCause::Predation);
                 }
@@ -2758,42 +3017,58 @@ impl BeingsWorld {
                 }
             }
 
-            // Bounded wound/bleeding model. Bleeding drains health slowly;
-            // rest inside a home or with good energy allows clotting and
-            // healing. The brain already reacts to low energy, so pain is
-            // also exposed as a speed penalty in the decision pass.
-            let bleed = self.bleeding[i];
-            let wound = self.wounds[i];
+            // Detailed, bounded injury progression. The five injury types share
+            // one normalized model: bleeding drains health, pain slows action
+            // and pushes rest, shock can incapacitate, untreated wounds can
+            // turn into systemic infection. Care is available at home.
+            let resting = self.inside_home[i]
+                || self.energy[i] < self.max_energy[i] * 0.35
+                || self.shock[i] > 0.45;
+            let care = self.inside_home[i] && self.energy[i] > self.max_energy[i] * 0.12;
+            self.injuries[i].advance(sim_dt, resting, care);
+            let bleed = self.injuries[i].bleeding();
+            let wound = self.injuries[i].severity();
+            let infection = self.injuries[i].systemic_infection();
+            self.bleeding[i] = bleed;
+            self.wounds[i] = wound;
+            self.pain[i] = self.pain[i].max(self.injuries[i].pain()).min(1.0);
+
             if bleed > 0.001 {
                 self.health[i] = (self.health[i] - bleed * 0.050 * sim_dt).clamp(0.0, 1.0);
                 self.energy[i] -= bleed * 9.0 * sim_dt;
-                self.bleeding[i] = (bleed
-                    - (0.010 + if self.inside_home[i] { 0.018 } else { 0.0 }) * sim_dt)
-                    .max(0.0);
-                self.pain[i] = self.pain[i].max((bleed * 0.85 + wound * 0.45).min(1.0));
                 if self.health[i] <= 0.0 && self.death_cause[i].is_none() {
-                    self.death_cause[i] = Some(DeathCause::Wound);
-                }
-            } else if wound > 0.001 {
-                let heal = (0.004
-                    + if self.inside_home[i] { 0.020 } else { 0.0 }
-                    + if self.energy[i] > self.max_energy[i] * 0.65 {
-                        0.006
-                    } else {
-                        0.0
-                    })
-                    * sim_dt;
-                self.wounds[i] = (wound - heal).max(0.0);
-                self.pain[i] = (self.wounds[i] * 0.9).min(1.0);
-                if self.health[i] < 1.0 && !self.inside_home[i] {
-                    self.health[i] = (self.health[i] + 0.003 * sim_dt).min(1.0);
-                }
-            } else {
-                self.pain[i] = (self.pain[i] - 0.02 * sim_dt).max(0.0);
-                if self.inside_home[i] && self.energy[i] > self.max_energy[i] * 0.35 {
-                    self.health[i] = (self.health[i] + 0.010 * sim_dt).min(1.0);
+                    self.death_cause[i] = Some(DeathCause::Bleeding);
                 }
             }
+            if infection > 0.01 {
+                self.health[i] = (self.health[i] - infection * 0.010 * sim_dt).clamp(0.0, 1.0);
+                self.energy[i] -= infection * 1.2 * sim_dt;
+                if self.health[i] <= 0.0 && self.death_cause[i].is_none() {
+                    self.death_cause[i] = Some(DeathCause::Infection);
+                }
+            }
+            if bleed <= 0.001 && infection <= 0.05 {
+                if self.health[i] < 1.0 {
+                    self.health[i] = (self.health[i]
+                        + (0.003 + if self.inside_home[i] { 0.007 } else { 0.0 }) * sim_dt)
+                        .min(1.0);
+                }
+            }
+            // Shock decays quickly, but very severe wounds keep a floor.
+            let shock_decay = 0.14 + if self.inside_home[i] { 0.10 } else { 0.0 };
+            self.shock[i] = (self.shock[i] - shock_decay * sim_dt).max(0.0);
+            if wound > 0.65 {
+                self.shock[i] = self.shock[i].max((wound - 0.65) * 0.45);
+            }
+            if self.shock[i] > 0.97 && self.health[i] < 0.12 && self.death_cause[i].is_none() {
+                self.death_cause[i] = Some(DeathCause::Shock);
+            }
+            if wound < 0.001 {
+                self.pain[i] = (self.pain[i] - 0.02 * sim_dt).max(0.0);
+            }
+            // Morale recovers slowly in normal life; distress and massacres
+            // reset it downward through `process_distress_events`.
+            self.morale[i] = (self.morale[i] + 0.004 * sim_dt).min(1.0);
 
             self.brains[i].apply_reward(reward);
 
@@ -3204,6 +3479,13 @@ impl BeingsWorld {
             wounds: self.wounds_at(idx),
             bleeding: self.bleeding_at(idx),
             pain: self.pain_at(idx),
+            shock: self.shock_at(idx),
+            morale: self.morale_at(idx),
+            injuries: self
+                .injuries
+                .get(idx)
+                .map(|set| set.iter().copied().collect())
+                .unwrap_or_default(),
             age_days: self.age_days[idx],
             sensor_range: self.genome[idx].sensor_range,
             speed_gene: self.genome[idx].speed_gene,
