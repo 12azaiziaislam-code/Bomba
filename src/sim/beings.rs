@@ -4,7 +4,7 @@ use crate::sim::fauna::{FaunaWorld, SpatialGrid};
 use crate::sim::hazards::HazardsSystem;
 use crate::sim::language::{quantize_word, CommContext, LanguageTracker, Lexicon, WordEntryStats};
 use crate::sim::planet::{Biome, Planet, GRID_H, GRID_W};
-use crate::sim::social::{act_term, concept_term, Utterance, NUM_TERMS};
+use crate::sim::social::{act_term, concept_term, SocialPolicy, Utterance, NUM_TERMS};
 use crate::ui::pixel_sprites::ReactionEmote;
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
@@ -324,6 +324,7 @@ pub struct BeingsWorld {
     pub social_conf: Vec<[u8; NUM_TERMS]>,
     pub last_spoken: Vec<Option<Utterance>>,
     pub heard_utterance: Vec<Option<Utterance>>,
+    pub social_policies: Vec<SocialPolicy>,
     pub mem_food_x: Vec<f32>,
     pub mem_food_y: Vec<f32>,
     pub mem_food_str: Vec<f32>,
@@ -431,6 +432,7 @@ impl BeingsWorld {
             social_conf: Vec::with_capacity(2048),
             last_spoken: Vec::with_capacity(2048),
             heard_utterance: Vec::with_capacity(2048),
+            social_policies: Vec::with_capacity(2048),
             mem_food_x: Vec::with_capacity(2048),
             mem_food_y: Vec::with_capacity(2048),
             mem_food_str: Vec::with_capacity(2048),
@@ -624,6 +626,7 @@ impl BeingsWorld {
         self.social_conf.push([0; NUM_TERMS]);
         self.last_spoken.push(None);
         self.heard_utterance.push(None);
+        self.social_policies.push(SocialPolicy::new(&mut self.rng));
         self.mem_food_x.push(px);
         self.mem_food_y.push(py);
         self.mem_food_str.push(0.0);
@@ -1620,6 +1623,7 @@ impl BeingsWorld {
                 self.social_conf.swap_remove(i);
                 self.last_spoken.swap_remove(i);
                 self.heard_utterance.swap_remove(i);
+                self.social_policies.swap_remove(i);
                 self.mem_food_x.swap_remove(i);
                 self.mem_food_y.swap_remove(i);
                 self.mem_food_str.swap_remove(i);

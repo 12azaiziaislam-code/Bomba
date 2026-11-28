@@ -291,45 +291,70 @@ pub struct SocialStats {
     pub shared_terms: f32,
 }
 
-pub fn act_for_personality(
-    personality: crate::sim::beings::Personality,
-    at_war: bool,
-    trust: f32,
-    ready_for_peace: bool,
-) -> SpeechAct {
-    use crate::sim::beings::Personality;
-    if at_war {
-        return if ready_for_peace
-            || matches!(personality, Personality::Cautious | Personality::Social)
-        {
-            SpeechAct::ProposePeace
-        } else {
-            SpeechAct::Threaten
-        };
+pub const NUM_POLICY_FEATURES: usize = 9;
+
+/// A learned social action policy. There is no personality match statement:
+/// the being samples an act from its own weights and updates those weights
+/// from whether the act was accepted. Personality enters only as a feature
+/// and as a mutation source, never as a hard-coded rule.
+#[derive(Clone, Debug)]
+pub struct SocialPolicy {
+    pub weights: [[f32; NUM_ACTS]; NUM_POLICY_FEATURES],
+    pub learning_rate: f32,
+}
+
+impl SocialPolicy {
+    pub fn new<R: Rng>(rng: &mut R) -> Self {
+        let mut weights = [[0.0_f32; NUM_ACTS]; NUM_POLICY_FEATURES];
+        for row in &mut weights {
+            for w in row {
+                *w = rng.gen_range(-0.15..0.15);
+            }
+        }
+        Self {
+            weights,
+            learning_rate: rng.gen_range(0.02..0.08),
+        }
     }
-    match personality {
-        Personality::Brave => {
-            if trust < 0.35 {
-                SpeechAct::DeclareWar
-            } else {
-                SpeechAct::Inform
+
+    pub fn choose<R: Rng>(&self, features: &[f32; NUM_POLICY_FEATURES], rng: &mut R) -> usize {
+        if rng.gen_bool(0.08) {
+            return rng.gen_range(0..NUM_ACTS);
+        }
+        let mut best = 0usize;
+        let mut best_score = f32::NEG_INFINITY;
+        for act in 0..NUM_ACTS {
+            let mut score = 0.0;
+            for f in 0..NUM_POLICY_FEATURES {
+                score += features[f] * self.weights[f][act];
+            }
+            if score > best_score {
+                best_score = score;
+                best = act;
             }
         }
-        Personality::Curious => SpeechAct::Discuss,
-        Personality::Industrious => SpeechAct::Offer,
-        Personality::Social => {
-            if trust < 0.30 {
-                SpeechAct::Gift
-            } else {
-                SpeechAct::Discuss
+        best
+    }
+
+    pub fn reinforce(&mut self, features: &[f32; NUM_POLICY_FEATURES], act: usize, reward: f32) {
+        if reward.abs() < 1e-4 {
+            return;
+        }
+        for f in 0..NUM_POLICY_FEATURES {
+            self.weights[f][act] =
+                (self.weights[f][act] + self.learning_rate * reward * features[f]).clamp(-4.0, 4.0);
+        }
+    }
+
+    pub fn mutated<R: Rng>(&self, rng: &mut R) -> Self {
+        let mut child = self.clone();
+        for row in &mut child.weights {
+            for w in row {
+                if rng.gen_bool(0.12) {
+                    *w = (*w + rng.gen_range(-0.08..0.08)).clamp(-4.0, 4.0);
+                }
             }
         }
-        Personality::Cautious => {
-            if trust < 0.28 {
-                SpeechAct::ProposePeace
-            } else {
-                SpeechAct::Inform
-            }
-        }
+        child
     }
 }

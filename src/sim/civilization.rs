@@ -3,8 +3,8 @@ use crate::sim::brain::Discovery;
 use crate::sim::fauna::SpatialGrid;
 use crate::sim::planet::{Biome, Planet, GRID_H, GRID_W};
 use crate::sim::social::{
-    act_for_personality, act_term, concept_term, Concept, SocialStats, SpeechAct, TribeLanguage,
-    TribeRelation, Utterance,
+    act_term, concept_term, Concept, SocialStats, SpeechAct, TribeLanguage, TribeRelation,
+    Utterance, NUM_POLICY_FEATURES,
 };
 use crate::ui::pixel_sprites::ReactionEmote;
 use rand::rngs::StdRng;
@@ -1150,7 +1150,16 @@ impl CivilizationSystem {
 
         // One diplomatic exchange per tribe per social tick. The speaker is
         // chosen by the brain's dialogue drive, personality, and role.
-        let mut events: Vec<(u32, u32, usize, SpeechAct, Concept, i16)> = Vec::new();
+        let mut events: Vec<(
+            u32,
+            u32,
+            usize,
+            SpeechAct,
+            Concept,
+            i16,
+            [f32; NUM_POLICY_FEATURES],
+            usize,
+        )> = Vec::new();
         for t in &self.tribes {
             let target = self.tribes.iter().filter(|o| o.id != t.id).min_by(|a, b| {
                 let da = SpatialGrid::wrapped_dx(t.center_x, a.center_x).powi(2)
@@ -1184,22 +1193,25 @@ impl CivilizationSystem {
             let Some((speaker_idx, _)) = best else {
                 continue;
             };
-            let speaker_personality = beings.personality[speaker_idx];
             let ready_for_peace = rel.at_war
                 && (t.food_stock < 18.0
                     || t.member_count < 8
                     || target.member_count < 8
                     || rel.wars > 1);
             let out = beings.last_outputs[speaker_idx];
-            let mut act =
-                act_for_personality(speaker_personality, rel.at_war, rel.trust, ready_for_peace);
-            // The brain can push an otherwise peaceful speaker into a gift
-            // or a war declaration. These are learned action tendencies.
-            if out[12] > 0.55 {
-                act = SpeechAct::Gift;
-            } else if out[13] > 0.35 && !rel.at_war && rel.trust < 0.45 {
-                act = SpeechAct::DeclareWar;
-            }
+            let features: [f32; NUM_POLICY_FEATURES] = [
+                1.0,
+                (1.0 - (t.food_stock / 60.0)).clamp(0.0, 1.0),
+                rel.trust,
+                if rel.at_war { 1.0 } else { 0.0 },
+                beings.social_need[speaker_idx],
+                out[13].max(0.0),
+                out[12].max(0.0),
+                out[11].abs(),
+                if ready_for_peace { 1.0 } else { 0.0 },
+            ];
+            let act_idx = beings.social_policies[speaker_idx].choose(&features, &mut self.rng);
+            let act = SpeechAct::ALL[act_idx];
             let topic = if out[11].abs() > 0.18 {
                 let idx = (((out[11] + 1.0) * 0.5) * Concept::ALL.len() as f32)
                     .clamp(0.0, (Concept::ALL.len() - 1) as f32) as usize;
@@ -1218,10 +1230,19 @@ impl CivilizationSystem {
             } else {
                 0
             };
-            events.push((t.id, target.id, speaker_idx, act, topic, value));
+            events.push((
+                t.id,
+                target.id,
+                speaker_idx,
+                act,
+                topic,
+                value,
+                features,
+                act_idx,
+            ));
         }
 
-        for (from_id, to_id, speaker_idx, act, topic, value) in events {
+        for (from_id, to_id, speaker_idx, act, topic, value, features, act_idx) in events {
             let Some(from_idx) = self.tribes.iter().position(|t| t.id == from_id) else {
                 continue;
             };
@@ -1339,6 +1360,11 @@ impl CivilizationSystem {
             }
             let accepted =
                 comprehension > 0.35 && self.rng.gen_bool((0.35 + comprehension * 0.5) as f64);
+
+            // Trial-and-error social learning: the act is reinforced by the
+            // actual outcome, not by the being's personality label.
+            let reward = if accepted { 0.25 } else { -0.06 };
+            beings.social_policies[speaker_idx].reinforce(&features, act_idx, reward);
 
             match act {
                 SpeechAct::DeclareWar if accepted => {

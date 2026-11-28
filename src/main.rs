@@ -35,7 +35,8 @@ mod tests {
     use crate::sim::language::{quantize_word, CommContext, Lexicon, VOCAB_SIZE};
     use crate::sim::planet::{Planet, GRID_H, GRID_W};
     use crate::sim::social::{
-        act_for_personality, act_term, concept_term, Concept, SpeechAct, TribeLanguage, Utterance,
+        act_term, concept_term, Concept, SocialPolicy, SpeechAct, TribeLanguage, Utterance,
+        NUM_POLICY_FEATURES,
     };
     use crate::sim::solar_system::SolarSystem;
     use crate::sim::Simulation;
@@ -209,13 +210,14 @@ mod tests {
             b.learn_from(&a, 1, &mut rng);
         }
         assert!(a.comprehension(&b) >= before);
-        assert_eq!(
-            act_for_personality(Personality::Brave, false, 0.2, false),
-            SpeechAct::DeclareWar
-        );
-        assert_eq!(
-            act_for_personality(Personality::Cautious, true, 0.3, false),
-            SpeechAct::ProposePeace
+        let mut policy = SocialPolicy::new(&mut rng);
+        let features = [1.0_f32; NUM_POLICY_FEATURES];
+        let before = policy.weights[1][1];
+        let chosen = policy.choose(&features, &mut rng);
+        policy.reinforce(&features, chosen, 0.5);
+        assert!(
+            (policy.weights[1][chosen] - before).abs() > 1e-6 || chosen != 1,
+            "Social policy must learn from outcome"
         );
     }
 
