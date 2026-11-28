@@ -636,8 +636,71 @@ fn make_building_sprite(kind: BuildingKind, cult: CultureStyle, outline: [u8; 4]
             c.fill_rect(16, 17, 4, 4, [235, 195, 72, 255]); // Gold/Goods Crate
         }
     }
+    add_architecture_details(&mut c, kind, wall, roof);
     c.apply_outline(outline);
     c
+}
+
+/// Shared architectural language: foundation, eaves, door casing, window
+/// sills, chimney caps, field fences and pad markings. This is the first pass
+/// of the architectural art layer; era/wealth/material variants build on it.
+fn add_architecture_details(c: &mut PixelCanvas, kind: BuildingKind, wall: [u8; 4], roof: [u8; 4]) {
+    let stone = [82, 80, 76, 255];
+    let wood = [76, 50, 30, 255];
+    let dark_roof = [
+        (roof[0] as u16 * 2 / 3) as u8,
+        (roof[1] as u16 * 2 / 3) as u8,
+        (roof[2] as u16 * 2 / 3) as u8,
+        255,
+    ];
+    let lit = [255, 224, 130, 255];
+
+    if !matches!(
+        kind,
+        BuildingKind::Hearth | BuildingKind::FarmPlot | BuildingKind::Launchpad
+    ) {
+        c.fill_rect(3, 25, 22, 2, stone);
+        c.fill_rect(4, 11, 20, 1, dark_roof);
+    }
+    if matches!(
+        kind,
+        BuildingKind::Hut | BuildingKind::House | BuildingKind::Estate
+    ) {
+        c.fill_rect(11, 17, 1, 7, wood);
+        c.fill_rect(16, 17, 1, 7, wood);
+        c.set(15, 20, lit);
+    }
+    if matches!(
+        kind,
+        BuildingKind::House
+            | BuildingKind::Estate
+            | BuildingKind::Clinic
+            | BuildingKind::Academy
+            | BuildingKind::Lab
+    ) {
+        for x in [6, 17] {
+            c.fill_rect(x, 19, 4, 1, stone);
+            c.fill_rect(x, 15, 3, 1, [220, 230, 240, 255]);
+        }
+    }
+    if matches!(kind, BuildingKind::House | BuildingKind::Workshop) {
+        c.fill_rect(17, 3, 5, 1, [60, 60, 60, 255]);
+    }
+    if kind == BuildingKind::FarmPlot {
+        for x in (3..24).step_by(5) {
+            c.fill_rect(x, 4, 1, 20, [126, 94, 52, 255]);
+        }
+        c.fill_rect(3, 4, 22, 1, [126, 94, 52, 255]);
+    }
+    if kind == BuildingKind::Launchpad {
+        for x in (4..24).step_by(4) {
+            c.fill_rect(x, 21, 2, 2, [240, 190, 60, 255]);
+        }
+    }
+    if kind == BuildingKind::Market {
+        c.fill_rect(4, 12, 20, 1, [86, 62, 40, 255]);
+    }
+    let _ = wall;
 }
 
 fn make_tree_sprite(kind: usize, outline: [u8; 4]) -> PixelCanvas {
