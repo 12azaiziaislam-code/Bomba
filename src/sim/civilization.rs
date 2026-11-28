@@ -20,6 +20,7 @@ use crate::sim::planet::{Biome, Planet, GRID_H, GRID_W};
 use crate::sim::prerequisites::{
     CivProfile, CivRequirements, CivRequirementsState, GovernmentChange, GovernmentTier, Structure,
 };
+use crate::sim::remnants::{RemnantCause, RemnantsSystem};
 use crate::sim::social::{
     act_term, concept_term, Concept, SocialStats, SpeechAct, TribeLanguage, TribeRelation,
     Utterance, NUM_POLICY_FEATURES,
@@ -1844,6 +1845,9 @@ pub struct CivilizationSystem {
     next_event_id: u32,
     event_cooldown_days: f32,
     public_rng: StdRng,
+    /// Year of the last completed step, used by out-of-band actions such as
+    /// demolition so their remnants get a sensible timestamp.
+    last_year: f64,
 }
 
 impl CivilizationSystem {
@@ -1886,6 +1890,7 @@ impl CivilizationSystem {
             next_event_id: 1,
             event_cooldown_days: 3.0,
             public_rng: StdRng::seed_from_u64(seed ^ 0xF3E5_71A2),
+            last_year: 0.0,
         }
     }
 
@@ -1949,10 +1954,12 @@ impl CivilizationSystem {
         underground: &mut UndergroundWorld,
         dt_days: f32,
         year: f64,
+        remnants: &mut RemnantsSystem,
     ) {
         if dt_days <= 0.0 || beings.len() == 0 {
             return;
         }
+        self.last_year = year;
 
         // 1. Scan for clusters to found organic Villages
         self.check_cooldown_days -= dt_days;
@@ -1982,6 +1989,15 @@ impl CivilizationSystem {
 
         let n = beings.len();
         for i in 0..n {
+            // Remember where this person came from so joining a new tribe can
+            // leave a visible migration trail instead of a silent teleport.
+            let previous_tribe = beings.tribe_id[i];
+            let previous_center = previous_tribe.and_then(|id| {
+                self.tribes
+                    .iter()
+                    .find(|t| t.id == id)
+                    .map(|t| (t.center_x, t.center_y))
+            });
             if let Some(tid) = beings.tribe_id[i] {
                 if let Some(t_idx) = self.tribes.iter().position(|t| t.id == tid) {
                     let dx = SpatialGrid::wrapped_dx(beings.x[i], self.tribes[t_idx].center_x);
@@ -2013,6 +2029,16 @@ impl CivilizationSystem {
                         beings.culture[i] = t.culture;
                         beings.adopt_tribe_language(i, &t.language);
                         t.member_count += 1;
+                        if let Some(from) = previous_center {
+                            if previous_tribe != Some(t.id) {
+                                remnants.record_migration(
+                                    from,
+                                    (t.center_x, t.center_y),
+                                    1,
+                                    year,
+                                );
+                            }
+                        }
                         beings.add_bio(i, year, format!("Settled in {}", t.name));
                         break;
                     }
@@ -2054,16 +2080,10 @@ impl CivilizationSystem {
             }
         }
 
-        self.tribes.retain(|t| {
-            if t.member_count > 0 {
-                return true;
-            }
-            // A vanished tribe must not leave phantom building reservations.
-            for b in &t.buildings {
-                planet.clear_footprint_for(b.footprint, b.id);
-            }
-            false
-        });
+        // A vanished tribe must not leave phantom building reservations, but
+        // it must leave evidence: every structure becomes a ruin and the
+        // settlement gets a grave instead of silently disappearing.
+        self.retire_extinct_tribes(planet, year, remnants);
         let live_tribe_ids: Vec<u32> = self.tribes.iter().map(|t| t.id).collect();
         self.knowledge.retain_tribes(&live_tribe_ids);
         self.civ_requirements.retain(&live_tribe_ids);
@@ -5893,6 +5913,46 @@ impl CivilizationSystem {
         }
     }
 
+    /// Drop tribes whose last member is gone while leaving physical evidence
+    /// (ruins, belongings, a grave) at the settlement site.
+    fn retire_extinct_tribes(
+        &mut self,
+        planet: &mut Planet,
+        year: f64,
+        remnants: &mut RemnantsSystem,
+    ) {
+        self.tribes.retain(|t| {
+            if t.member_count > 0 {
+                return true;
+            }
+            let remembered = t
+                .buildings
+                .iter()
+                .filter(|b| b.kind.is_home())
+                .count()
+                .max(1) as u32;
+            for b in &t.buildings {
+                planet.clear_footprint_for(b.footprint, b.id);
+                remnants.record_building_loss(
+                    b.kind,
+                    b.footprint,
+                    b.x,
+                    b.y,
+                    RemnantCause::Extinct,
+                    year,
+                );
+            }
+            remnants.record_deaths(
+                t.center_x,
+                t.center_y,
+                remembered,
+                RemnantCause::Extinct,
+                year,
+            );
+            false
+        });
+    }
+
     pub fn find_tribe_at(&self, wx: f32, wy: f32) -> Option<u32> {
         for t in &self.tribes {
             let dx = SpatialGrid::wrapped_dx(wx, t.center_x);
@@ -5912,6 +5972,7 @@ impl CivilizationSystem {
         planet: &mut Planet,
         tribe_id: u32,
         building_id: u32,
+        remnants: &mut RemnantsSystem,
     ) -> bool {
         let Some(t) = self.tribes.iter_mut().find(|t| t.id == tribe_id) else {
             return false;
@@ -5921,6 +5982,14 @@ impl CivilizationSystem {
         };
         let b = t.buildings.remove(pos);
         planet.clear_footprint_for(b.footprint, b.id);
+        remnants.record_building_loss(
+            b.kind,
+            b.footprint,
+            b.x,
+            b.y,
+            RemnantCause::Abandoned,
+            self.last_year,
+        );
         match b.kind {
             BuildingKind::FarmPlot => t.farms = t.farms.saturating_sub(1),
             BuildingKind::Clinic => t.clinics = t.clinics.saturating_sub(1),
@@ -6483,6 +6552,36 @@ mod tests {
             beings.y[i] = tribe.center_y;
         }
         beings
+    }
+
+    #[test]
+    fn extinct_tribe_leaves_ruins_and_graves() {
+        let mut civ = CivilizationSystem::new(7);
+        let mut tribe = test_tribe();
+        tribe.member_count = 0; // last citizen just died
+        civ.tribes.push(tribe);
+        let mut planet = Planet::flat_test();
+        let mut remnants = RemnantsSystem::new();
+
+        civ.retire_extinct_tribes(&mut planet, 3.5, &mut remnants);
+
+        assert!(civ.tribes.is_empty(), "extinct tribe is retired");
+        assert_eq!(
+            remnants.ruins().len(),
+            4,
+            "every building leaves a ruin, not a silent deletion"
+        );
+        assert!(remnants
+            .ruins()
+            .iter()
+            .all(|r| r.cause == RemnantCause::Extinct));
+        assert_eq!(remnants.graves().len(), 1);
+        assert!(remnants.graves()[0].count >= 1);
+        assert_eq!(remnants.graves()[0].cause, RemnantCause::Extinct);
+        assert!(
+            !remnants.bundles().is_empty(),
+            "lost homes leave belongings"
+        );
     }
 
     #[test]

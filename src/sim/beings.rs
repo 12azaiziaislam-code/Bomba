@@ -770,6 +770,9 @@ pub struct BeingsWorld {
     pub death_cause: Vec<Option<DeathCause>>,
     pub death_counts: DeathCounts,
     pub recent_deaths: VecDeque<DeathRecord>,
+    /// Death positions/causes since the last drain, consumed by the simulation
+    /// to leave graves/corpses. Bounded; never part of the save stream.
+    pub pending_remnant_deaths: Vec<(f32, f32, DeathCause)>,
 
     // Agency: Materials, Inventories, Economy, Education, Discoveries, Reactions, Homes
     pub carried_mats: Vec<f32>,
@@ -942,6 +945,7 @@ impl BeingsWorld {
             death_cause: Vec::with_capacity(2048),
             death_counts: DeathCounts::default(),
             recent_deaths: VecDeque::with_capacity(32),
+            pending_remnant_deaths: Vec::with_capacity(64),
             carried_mats: Vec::with_capacity(2048),
             food_inv: Vec::with_capacity(2048),
             wood_inv: Vec::with_capacity(2048),
@@ -1033,6 +1037,12 @@ impl BeingsWorld {
 
     pub fn len(&self) -> usize {
         self.ids.len()
+    }
+
+    /// Take the deaths recorded since the last call so the world can leave
+    /// graves, corpses and plague markers behind.
+    pub fn drain_remnant_deaths(&mut self) -> Vec<(f32, f32, DeathCause)> {
+        std::mem::take(&mut self.pending_remnant_deaths)
     }
 
     pub fn add_bio(&mut self, idx: usize, year: f64, event: String) {
@@ -3722,6 +3732,12 @@ impl BeingsWorld {
                     cause,
                     age_days: self.age_days[i],
                 });
+                // Preserve where the body fell before the row is swapped out.
+                if self.pending_remnant_deaths.len() >= 256 {
+                    self.pending_remnant_deaths.remove(0);
+                }
+                self.pending_remnant_deaths
+                    .push((self.x[i], self.y[i], cause));
                 self.remove_active_being(i);
             }
         }
