@@ -5,6 +5,7 @@ use crate::sim::economy::{
 };
 use crate::sim::espionage::EspionageSystem;
 use crate::sim::fauna::SpatialGrid;
+use crate::sim::infrastructure::{InfraEffects, InfrastructureSystem};
 use crate::sim::institutions::{
     InstitutionEvent, Institutions, Regime, SocietyInputs, WealthSnapshot,
 };
@@ -1355,6 +1356,8 @@ pub struct CivilizationSystem {
     /// written into a library and that library survives.
     pub knowledge: KnowledgeWorld,
     pub economy: Economy,
+    /// Roads, utilities, vehicles and physical transport networks.
+    pub infrastructure: InfrastructureSystem,
     pub institutions: Institutions,
     /// Minimal shared cutaway layouts for every completed building.
     pub interiors: Vec<BuildingInterior>,
@@ -1399,6 +1402,7 @@ impl CivilizationSystem {
             last_utterance: None,
             knowledge: KnowledgeWorld::new(),
             economy: Economy::new(seed),
+            infrastructure: InfrastructureSystem::new(seed ^ 0x1F7A_5EED),
             institutions: Institutions::new(seed),
             interiors: Vec::new(),
             espionage: EspionageSystem::new(seed ^ 0xE5B1_0A6E),
@@ -2310,10 +2314,73 @@ impl CivilizationSystem {
                 goods_stock: t.goods_stock,
                 materials: t.materials,
                 at_war,
+                road_quality: 0.0,
+                water_coverage: 0.0,
+                power_coverage: 0.0,
+                telecom_coverage: 0.0,
+                trade_multiplier: 1.0,
+                transport_cost: 1.0,
             });
         }
 
         self.highest_era = new_highest;
+
+        // 2a2. Physical infrastructure: connect buildings, build/maintain
+        // roads and utilities, compute flow and coverage. This runs after the
+        // building loop so newly started structures are visible, and before
+        // the economy so coverage affects this tick's prices and trade.
+        let infra_events =
+            self.infrastructure
+                .step(planet, &mut self.tribes, dt_days, year);
+        for msg in infra_events {
+            logs.push(msg);
+        }
+        let infra_effects: Vec<(u32, InfraEffects)> = self
+            .tribes
+            .iter()
+            .map(|t| (t.id, self.infrastructure.effects_for(t.id)))
+            .collect();
+        for input in &mut econ_inputs {
+            if let Some((_, fx)) = infra_effects.iter().find(|(id, _)| *id == input.tribe_id) {
+                input.road_quality = fx.road_quality;
+                input.water_coverage = fx.water_coverage;
+                input.power_coverage = fx.power_coverage;
+                input.telecom_coverage = fx.telecom_coverage;
+                input.trade_multiplier = fx.trade_multiplier;
+                input.transport_cost = fx.transport_cost;
+            }
+        }
+        for (tid, fx) in &infra_effects {
+            if let Some(t) = self.tribes.iter_mut().find(|t| t.id == *tid) {
+                // Sanitation and communication make public life a little
+                // more stable; failed links are felt politically.
+                let gain = (fx.water_coverage * 0.003
+                    + fx.sewer_coverage * 0.002
+                    + fx.telecom_coverage * 0.001)
+                    * dt_days;
+                let loss = fx.maintenance_failures as f32 * 0.001 * dt_days;
+                t.approval = (t.approval + gain - loss).clamp(0.05, 0.99);
+            }
+        }
+        // Health: clean water/sewage accelerates recovery; dirty or missing
+        // service slows it. Applied directly to infected citizens.
+        let fx_by_id: HashMap<u32, InfraEffects> = infra_effects.iter().copied().collect();
+        for i in 0..n {
+            let Some(tid) = beings.tribe_id[i] else {
+                continue;
+            };
+            let Some(fx) = fx_by_id.get(&tid) else {
+                continue;
+            };
+            if beings.infection_strain[i].is_some() {
+                let health = (fx.health_multiplier - 1.0).max(-0.15);
+                beings.infection_days[i] -= health * 0.35 * dt_days;
+            }
+            let hydration = fx.water_coverage * 0.02 * dt_days;
+            if hydration > 0.0 {
+                beings.energy[i] = (beings.energy[i] + hydration).min(beings.max_energy[i]);
+            }
+        }
 
         // 2b. Markets, firms, prices, trade routes, courts and power.
         let econ_events = self.economy.step(&econ_inputs, dt_days, year);
@@ -3527,8 +3594,13 @@ impl CivilizationSystem {
             let src_idx = self.tribes.iter().position(|t| t.id == src);
             let dst_idx = self.tribes.iter().position(|t| t.id == dst);
             if let (Some(si), Some(di)) = (src_idx, dst_idx) {
-                let stolen_food = self.tribes[di].food_stock.min(9.0);
-                let stolen_goods = self.tribes[di].goods_stock.min(4.0);
+                // Logistics infrastructure changes what a raiding party can
+                // carry home; the defender's roads also speed the response.
+                let attacker_mob = self.infrastructure.effects_for(src).conflict_mobility;
+                let defender_mob = self.infrastructure.effects_for(dst).conflict_mobility;
+                let loot_mult = (attacker_mob / defender_mob.max(0.5)).clamp(0.45, 2.0);
+                let stolen_food = self.tribes[di].food_stock.min(9.0 * loot_mult);
+                let stolen_goods = self.tribes[di].goods_stock.min(4.0 * loot_mult);
                 self.tribes[di].food_stock -= stolen_food;
                 self.tribes[di].goods_stock -= stolen_goods;
                 self.tribes[si].food_stock =
@@ -4003,7 +4075,12 @@ impl CivilizationSystem {
                 if dist < 9.0 {
                     arrived.push(c);
                 } else {
-                    let speed = 13.5 * dt_days.min(0.6);
+                    let road_speed = self
+                        .infrastructure
+                        .effects_for(c.from_tribe)
+                        .transport_speed
+                        .clamp(0.8, 2.0);
+                    let speed = 13.5 * road_speed * dt_days.min(0.6);
                     c.vx = (dx / dist) * speed;
                     c.vy = (dy / dist) * speed;
                     c.x = (c.x + c.vx).rem_euclid(GRID_W as f32);
