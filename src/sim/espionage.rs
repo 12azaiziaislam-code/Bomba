@@ -949,6 +949,7 @@ mod tests {
     };
     use crate::sim::knowledge::Library;
     use crate::sim::planet::Planet;
+    use crate::sim::tech::TechState;
     use crate::sim::social::{Concept, TribeLanguage};
     use rand::rngs::StdRng;
 
@@ -991,6 +992,7 @@ mod tests {
             materials: 100.0,
             known_discoveries: known,
             archived_discoveries: 0,
+            tech: TechState::new(),
             era: TechEra::from_discoveries(known),
             tools_crafted: 0,
             buildings: vec![building(

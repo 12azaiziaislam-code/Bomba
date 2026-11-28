@@ -17,12 +17,12 @@ pub mod proto_language;
 pub mod social;
 pub mod solar_system;
 pub mod space;
+pub mod tech;
 pub mod weather;
 pub mod world_map;
 pub mod world_save;
 
 use beings::BeingsWorld;
-use brain::Discovery;
 use civilization::CivilizationSystem;
 use cohorts::CohortSystem;
 use conflict::ConflictSystem;
@@ -154,6 +154,9 @@ impl Simulation {
         // active/dormant partition from the restored agent rows.
         sim.beings.ensure_lod_layout();
         sim.fauna.ensure_lod_layout();
+        // Saved era bytes and raw discovery masks are caches. Re-derive the
+        // authoritative era from real technology and operational institutions.
+        sim.civ.recompute_derived_state();
         Ok(sim)
     }
 
@@ -318,65 +321,55 @@ impl Simulation {
         sub_steps
     }
 
-    /// Optional Sandbox helper: grants the leading village's scholars the next discovery tier to test Space quickly.
-    pub fn boost_leading_tribe_era(&mut self) {
-        if let Some(t) = self.civ.tribes.iter_mut().max_by_key(|t| t.member_count) {
-            let next_mask: u16 = match t.era {
-                civilization::TechEra::StoneAndFire => {
-                    (Discovery::Fire as u16)
-                        | (Discovery::FlintTools as u16)
-                        | (Discovery::ShelterCraft as u16)
-                        | (Discovery::Agriculture as u16)
-                }
-                civilization::TechEra::Agriculture => Discovery::Herbalism as u16,
-                civilization::TechEra::Medicine => {
-                    (Discovery::Masonry as u16) | (Discovery::Smelting as u16)
-                }
-                civilization::TechEra::Metallurgy => Discovery::Writing as u16,
-                civilization::TechEra::WritingAndSchools => {
-                    (Discovery::Architecture as u16) | (Discovery::Engineering as u16)
-                }
-                civilization::TechEra::Engineering => {
-                    (Discovery::Electricity as u16) | (Discovery::Computing as u16)
-                }
-                civilization::TechEra::Computing | civilization::TechEra::Aerospace => {
-                    (Discovery::Chemistry as u16) | (Discovery::Rocketry as u16)
-                }
-            };
-            let tid = t.id;
-            t.archived_discoveries |= next_mask;
-            t.known_discoveries |= next_mask;
-            t.era = civilization::TechEra::from_discoveries(t.known_discoveries);
-            t.materials = (t.materials + 200.0).min(4000.0);
-            t.wood_stock = (t.wood_stock + 90.0).min(4000.0);
-            t.ore_stock = (t.ore_stock + 90.0).min(4000.0);
-            t.goods_stock = (t.goods_stock + 90.0).min(4000.0);
-            for i in 0..self.beings.len() {
-                if self.beings.tribe_id[i] == Some(tid) {
-                    self.beings.discoveries[i] |= next_mask;
-                    self.beings.carried_mats[i] = 10.0;
-                    self.beings.build_intent[i] = true;
-                }
-            }
-            if !t.has_launchpad && (t.known_discoveries & (Discovery::Rocketry as u16)) != 0 {
-                // Ensure a rocket launchpad can be built immediately on next tick or directly
-                t.has_launchpad = true;
-                let kind = civilization::BuildingKind::Launchpad;
-                let rect = civilization::TileRect::from_center_size(
-                    t.center_x + 10.0,
-                    t.center_y - 8.0,
-                    kind.footprint_tiles(),
-                );
-                let id = 999_000 + tid;
-                t.buildings.push(civilization::Building::completed(
-                    id,
-                    kind,
-                    rect,
-                    civilization::Orientation::South,
-                ));
+    /// Test-only scripted scenario. It installs a village that already meets
+    /// every real aerospace prerequisite (completed DAG, schools, labs,
+    /// workshops, launchpad, materials and population) so the space layer can
+    /// be exercised without waiting for centuries of simulation. This is not
+    /// available to normal gameplay and never replaces prerequisite checks.
+    #[cfg(test)]
+    pub fn install_scripted_space_scenario(&mut self) {
+        use civilization::{Building, BuildingKind, Orientation, TileRect};
+
+        let Some(tribe) = self
+            .civ
+            .tribes
+            .iter_mut()
+            .max_by_key(|t| t.member_count)
+        else {
+            return;
+        };
+        tribe.tech.complete_all_for_scripted_scenario();
+        tribe.materials = 4000.0;
+        tribe.goods_stock = 4000.0;
+        tribe.wood_stock = 4000.0;
+        tribe.ore_stock = 4000.0;
+        tribe.food_stock = 4000.0;
+
+        let mut next_id = 9_000_000 + tribe.id * 100;
+        let mut add = |kind: BuildingKind, ox: f32, oy: f32| {
+            let rect = TileRect::from_center_size(
+                tribe.center_x + ox,
+                tribe.center_y + oy,
+                kind.footprint_tiles(),
+            );
+            if !self.planet.footprint_blocked_rect(rect) {
+                let id = next_id;
+                next_id += 1;
+                tribe
+                    .buildings
+                    .push(Building::completed(id, kind, rect, Orientation::South));
                 self.planet.occupy_rect(rect, id);
             }
-        }
+        };
+        // Closed roads around the village keep the scripted buildings clear.
+        add(BuildingKind::Academy, -14.0, -12.0);
+        add(BuildingKind::Lab, 0.0, -14.0);
+        add(BuildingKind::Lab, 14.0, -12.0);
+        add(BuildingKind::Workshop, -14.0, 8.0);
+        add(BuildingKind::Workshop, 0.0, 12.0);
+        add(BuildingKind::Workshop, 14.0, 8.0);
+        add(BuildingKind::Launchpad, 0.0, -3.0);
+        tribe.has_launchpad = tribe.operational_buildings(BuildingKind::Launchpad) > 0;
     }
 
     fn record_history(&mut self) {

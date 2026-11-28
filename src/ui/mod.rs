@@ -13,6 +13,7 @@ use crate::sim::planet::{
     TEX_W,
 };
 use crate::sim::solar_system::BodyKind;
+use crate::sim::tech::TechId;
 use crate::sim::world_map::{ZoomTier, MAX_DEEP_ZOOM};
 use crate::sim::Simulation;
 use eframe::egui::{
@@ -870,8 +871,23 @@ impl eframe::App for GenesisApp {
                         ui.small("(Auto-dimmed at high warp)");
                     }
 
-                    if ui.button("Research Boost (+Tech Tier)").clicked() {
-                        self.sim.boost_leading_tribe_era();
+                    let lead = self
+                        .sim
+                        .civ
+                        .tribes
+                        .iter()
+                        .max_by_key(|t| t.member_count);
+                    if let Some(t) = lead {
+                        let ctx = t.tech_context(0.5);
+                        let next = t.tech.active_research(&ctx);
+                        ui.small(format!(
+                            "Tech DAG: {}/{} | Era: {} | {}",
+                            t.tech.completed_count(),
+                            TechId::COUNT,
+                            t.era.name(),
+                            next.map(|id| format!("researching {}", id.name()))
+                                .unwrap_or_else(|| "all known technologies complete".to_string())
+                        ));
                     }
 
                     if ui.button("New Earth Seed (1280x640)").clicked() {
@@ -2579,21 +2595,53 @@ impl GenesisApp {
                         ui.end_row();
                     });
 
-                let known_names: Vec<&str> = Discovery::ALL
+                let known_names: Vec<&str> = TechId::ALL
                     .iter()
-                    .filter(|&&d| (t.known_discoveries & (d as u16)) != 0)
-                    .map(|d| d.name())
+                    .filter(|&&id| t.tech.is_complete(id))
+                    .map(|id| id.name())
                     .collect();
                 ui.small(format!(
-                    "Active Tech ({}/14, Archived: {}/14): {}",
+                    "Institutional Tech ({}/{}): {}",
                     known_names.len(),
-                    t.archived_discoveries.count_ones(),
+                    TechId::COUNT,
                     if known_names.is_empty() {
                         "None".to_string()
                     } else {
                         known_names.join(", ")
                     }
                 ));
+                let tech_ctx = t.tech_context(0.5);
+                if let Some(next) = t.tech.active_research(&tech_ctx) {
+                    let missing = t.tech.missing(next, &tech_ctx);
+                    ui.small(format!(
+                        "Next: {} ({:.0}%){}",
+                        next.name(),
+                        t.tech.progress_fraction(next) * 100.0,
+                        if missing.is_empty() {
+                            format!(
+                                " — ready, {:.0} mats",
+                                next.node().materials
+                            )
+                        } else {
+                            format!(
+                                " — {}",
+                                missing
+                                    .iter()
+                                    .take(3)
+                                    .map(|r| r.describe())
+                                    .collect::<Vec<_>>()
+                                    .join("; ")
+                            )
+                        }
+                    ));
+                    ui.small(next.node().description);
+                    if !next.node().unlocks.is_empty() {
+                        ui.small(format!(
+                            "Unlocks: {}",
+                            next.node().unlocks.join(", ")
+                        ));
+                    }
+                }
 
                 ui.small(format!(
                     "Buildings: Total:{} (Farms:{} Clinics:{} Schools:{} Work:{} Mkt:{} Labs:{}{})",
@@ -3080,7 +3128,7 @@ impl GenesisApp {
         ui.add_space(4.0);
         ui.strong("Active Spaceflights:");
         if self.sim.space.ships_in_transit.is_empty() {
-            ui.small("No ships in transit. Wait for Rocketry discovery + Launchpad!");
+            ui.small("No ships in transit. Complete the Rocketry/Aerospace chain and an operational Launchpad.");
         } else {
             for ship in &self.sim.space.ships_in_transit {
                 let target_name = self.sim.solar.bodies[ship.target_body_idx].name;

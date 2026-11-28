@@ -40,6 +40,7 @@ use crate::sim::space::{
     EarthLiftoff, MissionKind, OffworldBldKind, OffworldBuilding, OffworldColonist, SpaceColony,
     SpaceShip,
 };
+use crate::sim::tech::{TechId, TechState};
 use crate::sim::{Simulation, TelemetrySample};
 use crate::ui::pixel_sprites::ReactionEmote;
 use glam::DVec2;
@@ -54,13 +55,17 @@ pub const WORLD_MAGIC: &[u8; 8] = b"GENWRLD1";
 /// v2 adds per-being proto-language lexicons and last heard/spoken sounds.
 /// v3 adds real multi-tile building state (footprints, rooms, stockpiles).
 /// v4 adds economy accounts, institutions and the conflict/war layer.
-/// v1-v3 files remain readable; missing extensions start empty.
-pub const WORLD_VERSION: u16 = 4;
+/// v5 adds the institutional technology DAG carried by each tribe.
+/// v1-v4 files remain readable; missing extensions start empty and old saves
+/// re-derive technology conservatively from real institutions.
+pub const WORLD_VERSION: u16 = 5;
 const MIN_WORLD_VERSION: u16 = 1;
 /// First version whose buildings carry the extended multi-tile block.
 const BUILDING_STATE_VERSION: u16 = 3;
 /// First version with economy, institutions and conflict state.
 const WORLD_EXTENSION_VERSION: u16 = 4;
+/// First version whose tribes carry the institutional technology DAG.
+const TECH_STATE_VERSION: u16 = 5;
 const END_MAGIC: &[u8; 4] = b"ENDW";
 
 const MAX_BEINGS: usize = 200_000;
@@ -1913,6 +1918,27 @@ fn read_world_extensions<R: Read>(
     Ok(())
 }
 
+// ---------------------------------------------------------------------------
+// Institutional technology DAG (v5)
+// ---------------------------------------------------------------------------
+
+fn write_tech<W: Write>(e: &mut Enc<W>, tech: &TechState) -> std::io::Result<()> {
+    e.u64(tech.completed_mask())?;
+    for id in TechId::ALL {
+        e.f32(tech.progress(id))?;
+    }
+    Ok(())
+}
+
+fn read_tech<R: Read>(d: &mut Dec<R>) -> std::io::Result<TechState> {
+    let completed = d.u64()?;
+    let mut progress = [0.0f32; TechId::COUNT];
+    for id in TechId::ALL {
+        progress[id.index()] = d.f32()?;
+    }
+    Ok(TechState::from_parts(completed, progress))
+}
+
 fn write_tribe<W: Write>(e: &mut Enc<W>, t: &Tribe) -> std::io::Result<()> {
     e.u32(t.id)?;
     e.str(&t.name)?;
@@ -1961,6 +1987,7 @@ fn write_tribe<W: Write>(e: &mut Enc<W>, t: &Tribe) -> std::io::Result<()> {
     e.u16(t.known_discoveries)?;
     e.u16(t.archived_discoveries)?;
     e.u8(era_to_u8(t.era))?;
+    write_tech(e, &t.tech)?;
     e.u32(t.tools_crafted)?;
     e.u32(t.buildings.len() as u32)?;
     for b in &t.buildings {
@@ -2076,6 +2103,11 @@ fn read_tribe<R: Read>(d: &mut Dec<R>, version: u16) -> std::io::Result<Tribe> {
     let known_discoveries = d.u16()?;
     let archived_discoveries = d.u16()?;
     let era = era_from_u8(d.u8()?)?;
+    let tech = if version >= TECH_STATE_VERSION {
+        read_tech(d)?
+    } else {
+        TechState::new()
+    };
     let tools_crafted = d.u32()?;
     let bn = d.count(MAX_BUILDINGS)?;
     let mut buildings = Vec::with_capacity(bn);
@@ -2196,6 +2228,7 @@ fn read_tribe<R: Read>(d: &mut Dec<R>, version: u16) -> std::io::Result<Tribe> {
         materials,
         known_discoveries,
         archived_discoveries,
+        tech,
         era,
         tools_crafted,
         buildings,
@@ -3082,6 +3115,7 @@ mod tests {
             materials: 50.0,
             known_discoveries: 3,
             archived_discoveries: 1,
+            tech: TechState::new(),
             era: TechEra::Agriculture,
             tools_crafted: 2,
             buildings: vec![Building::completed(

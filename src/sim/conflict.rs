@@ -1557,6 +1557,7 @@ mod tests {
     use crate::sim::hazards::HazardsSystem;
     use crate::sim::planet::Planet;
     use crate::sim::social::{TribeLanguage, NUM_TERMS};
+    use crate::sim::tech::TechState;
     use crate::sim::space::SpaceProgram;
     use crate::sim::weather::WeatherSystem;
 
@@ -1586,6 +1587,7 @@ mod tests {
             materials: 50.0,
             known_discoveries: discoveries,
             archived_discoveries: discoveries,
+            tech: TechState::new(),
             era,
             tools_crafted: 0,
             buildings: vec![Building::completed(

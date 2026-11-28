@@ -1483,6 +1483,7 @@ mod tests {
     use crate::sim::brain::Discovery;
     use crate::sim::civilization::{CultureStyle, Tribe, TribePolicy};
     use crate::sim::social::TribeLanguage;
+    use crate::sim::tech::TechState;
     use rand::rngs::StdRng;
     use rand::SeedableRng;
 
@@ -1512,6 +1513,7 @@ mod tests {
             materials: 300.0,
             known_discoveries: discoveries,
             archived_discoveries: discoveries,
+            tech: TechState::new(),
             era: TechEra::from_discoveries(discoveries),
             tools_crafted: 0,
             buildings: Vec::new(),
