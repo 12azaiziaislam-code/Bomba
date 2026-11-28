@@ -1,5 +1,8 @@
 use crate::sim::beings::{BeingsWorld, Personality};
 use crate::sim::brain::Discovery;
+use crate::sim::agriculture::{
+    AgriOutput, Agriculture, FarmSite, TribeAgriInput,
+};
 use crate::sim::economy::{
     money_from_units, money_to_units, Economy, TribeEconomyInput, ITEM_FOOD,
 };
@@ -161,6 +164,7 @@ pub enum BuildingKind {
     House,
     Estate,
     FarmPlot,
+    Barn,
     Clinic,
     Academy,
     Workshop,
@@ -196,6 +200,7 @@ impl BuildingKind {
             BuildingKind::House => 2.0,
             BuildingKind::Estate => 3.0,
             BuildingKind::FarmPlot => 3.0,
+            BuildingKind::Barn => 2.0,
             BuildingKind::Clinic => 2.0,
             BuildingKind::Academy => 3.0,
             BuildingKind::Workshop => 2.0,
@@ -211,6 +216,7 @@ impl BuildingKind {
             BuildingKind::Hearth => 0.0,
             BuildingKind::Hut | BuildingKind::House | BuildingKind::Estate => 12.0,
             BuildingKind::FarmPlot => 16.0,
+            BuildingKind::Barn => 12.0,
             BuildingKind::Clinic => 20.0,
             BuildingKind::Academy => 24.0,
             BuildingKind::Workshop => 26.0,
@@ -237,6 +243,7 @@ impl BuildingKind {
             BuildingKind::House | BuildingKind::Workshop | BuildingKind::Clinic => 3.0,
             BuildingKind::Market => 2.5,
             BuildingKind::FarmPlot => 1.5,
+            BuildingKind::Barn => 2.0,
             _ => 2.0,
         }
     }
@@ -245,6 +252,7 @@ impl BuildingKind {
     pub fn workplace_capacity(self) -> usize {
         match self {
             BuildingKind::FarmPlot => 4,
+            BuildingKind::Barn => 2,
             BuildingKind::Clinic => 2,
             BuildingKind::Academy => 4,
             BuildingKind::Workshop => 4,
@@ -263,7 +271,9 @@ impl BuildingKind {
         match self {
             BuildingKind::Hearth => BuildingRoomKind::Commons,
             BuildingKind::Hut | BuildingKind::House | BuildingKind::Estate => BuildingRoomKind::Living,
-            BuildingKind::FarmPlot | BuildingKind::Workshop => BuildingRoomKind::Work,
+            BuildingKind::FarmPlot => BuildingRoomKind::Work,
+            BuildingKind::Barn => BuildingRoomKind::Storage,
+            BuildingKind::Workshop => BuildingRoomKind::Work,
             BuildingKind::Clinic => BuildingRoomKind::Healing,
             BuildingKind::Academy => BuildingRoomKind::Study,
             BuildingKind::Lab => BuildingRoomKind::Research,
@@ -977,6 +987,14 @@ impl BuildingInterior {
                 place_furniture(&mut furniture, a, &[FurnitureKind::Plow, FurnitureKind::Plow, FurnitureKind::Crate], 0.05, 0.07, 0.62, 0.86);
                 place_furniture(&mut furniture, b, &[FurnitureKind::Crate, FurnitureKind::Crate], 0.71, 0.07, 0.24, 0.86);
             }
+            BuildingKind::Barn => {
+                let a = add_room(RoomKind::Storage, 0.05, 0.07, 0.56, 0.50);
+                let b = add_room(RoomKind::Storage, 0.05, 0.61, 0.56, 0.32);
+                let c = add_room(RoomKind::Common, 0.65, 0.07, 0.30, 0.86);
+                place_furniture(&mut furniture, a, &[FurnitureKind::Crate, FurnitureKind::Crate, FurnitureKind::Shelf], 0.05, 0.07, 0.56, 0.50);
+                place_furniture(&mut furniture, b, &[FurnitureKind::Crate, FurnitureKind::Crate], 0.05, 0.61, 0.56, 0.32);
+                place_furniture(&mut furniture, c, &[FurnitureKind::Table, FurnitureKind::Bench], 0.65, 0.07, 0.30, 0.86);
+            }
             BuildingKind::Clinic => {
                 let a = add_room(RoomKind::Ward, 0.05, 0.07, 0.50, 0.86);
                 let b = add_room(RoomKind::Apothecary, 0.59, 0.07, 0.36, 0.47);
@@ -1355,6 +1373,8 @@ pub struct CivilizationSystem {
     /// written into a library and that library survives.
     pub knowledge: KnowledgeWorld,
     pub economy: Economy,
+    /// Persistent crop fields, soils, herds, breeds and barn storage.
+    pub agri: Agriculture,
     pub institutions: Institutions,
     /// Minimal shared cutaway layouts for every completed building.
     pub interiors: Vec<BuildingInterior>,
@@ -1399,6 +1419,7 @@ impl CivilizationSystem {
             last_utterance: None,
             knowledge: KnowledgeWorld::new(),
             economy: Economy::new(seed),
+            agri: Agriculture::new(seed ^ 0xA6C1_2026),
             institutions: Institutions::new(seed),
             interiors: Vec::new(),
             espionage: EspionageSystem::new(seed ^ 0xE5B1_0A6E),
@@ -1424,6 +1445,44 @@ impl CivilizationSystem {
         }
         self.trade_log
             .push_back(format!("[Yr {:.1}] {}", year, msg));
+    }
+
+    /// Build the per-village agriculture view. Only finished farm plots are
+    /// fields; a plot under construction cannot produce.
+    fn build_agri_inputs(&self) -> Vec<TribeAgriInput> {
+        self.tribes
+            .iter()
+            .map(|t| {
+                let farms = t
+                    .buildings
+                    .iter()
+                    .filter(|b| b.kind == BuildingKind::FarmPlot && b.construction_left <= 0.0)
+                    .map(|b| FarmSite {
+                        id: b.id,
+                        x: b.x,
+                        y: b.y,
+                    })
+                    .collect();
+                let barns = t
+                    .buildings
+                    .iter()
+                    .filter(|b| b.kind == BuildingKind::Barn && b.construction_left <= 0.0)
+                    .count() as u16;
+                TribeAgriInput {
+                    tribe_id: t.id,
+                    center_x: t.center_x,
+                    center_y: t.center_y,
+                    population: t.member_count as u32,
+                    era: t.era as usize as u8,
+                    has_agriculture: (t.known_discoveries
+                        & (Discovery::Agriculture as u16))
+                        != 0,
+                    farms,
+                    barns,
+                    food_stock: t.food_stock,
+                }
+            })
+            .collect()
     }
 
     pub fn step(&mut self, planet: &mut Planet, beings: &mut BeingsWorld, dt_days: f32, year: f64) {
@@ -1555,6 +1614,16 @@ impl CivilizationSystem {
             .filter(|(_, p)| p.regime.is_authoritarian())
             .map(|(id, _)| *id)
             .collect();
+
+        // Real agriculture: fields, soils, herds and barns advance before the
+        // village food balance is evaluated. Yields are physical products,
+        // not a function of an abstract `farms` counter.
+        let agri_inputs = self.build_agri_inputs();
+        let agri_report = self.agri.step(planet, dt_days, year, &agri_inputs);
+        let agri_outputs: Vec<AgriOutput> = agri_report.outputs;
+        for event in agri_report.events {
+            logs.push(format!("🌾 {}", event.message));
+        }
 
         for t in &mut self.tribes {
             let pop = t.member_count as f32;
@@ -1867,21 +1936,25 @@ impl CivilizationSystem {
             }
 
             if t.farms > 0 {
-                let farm_yield = self.economy.farm_output(t.farms, era_mult, dt_days);
-                food_income += farm_yield;
-                let cx = t.center_x as i32;
-                let cy = t.center_y as i32;
-                for oy in -6..=6 {
-                    let ty = (cy + oy).clamp(0, (GRID_H - 1) as i32) as usize;
-                    for ox in -6..=6 {
-                        let tx = (cx + ox).rem_euclid(GRID_W as i32) as usize;
-                        let pidx = ty * GRID_W + tx;
-                        if !planet.biome[pidx].is_water() {
-                            planet.biomass[pidx] =
-                                (planet.biomass[pidx] + 0.025 * dt_days).min(1.0);
-                        }
-                    }
+                // Farm buildings exist, but output comes from the fields and
+                // herds owned by `self.agri`, not from this counter.
+                let agri_out = agri_outputs
+                    .iter()
+                    .find(|o| o.tribe_id == t.id)
+                    .copied()
+                    .unwrap_or_default();
+                food_income += agri_out.food;
+                let fibre = agri_out.fibre + agri_out.wool * 0.5 + agri_out.hides * 0.8;
+                if fibre > 0.0 {
+                    t.goods_stock = (t.goods_stock + fibre).min(4000.0);
                 }
+                self.economy.record_agricultural_supply(
+                    t.id,
+                    agri_out.food,
+                    agri_out.fibre,
+                    agri_out.wool,
+                    agri_out.hides,
+                );
             }
             t.food_stock = (t.food_stock + food_income * t.tax_rate).min(4000.0);
 
@@ -1977,6 +2050,11 @@ impl CivilizationSystem {
                 let has_rocket = (disc & (Discovery::Rocketry as u16)) != 0;
 
                 let home_count = t.buildings.iter().filter(|b| b.kind.is_home()).count();
+                let barn_count = t
+                    .buildings
+                    .iter()
+                    .filter(|b| b.kind == BuildingKind::Barn && b.construction_left <= 0.0)
+                    .count();
 
                 // Upgrade Hut -> House -> Estate as a real construction task:
                 // extra material is delivered to the existing site and spent
@@ -2047,6 +2125,12 @@ impl CivilizationSystem {
                 {
                     t.farms += 1;
                     built_kind = Some(BuildingKind::FarmPlot);
+                } else if has_agri
+                    && barn_count < 6
+                    && t.farms >= 2
+                    && t.materials_available() >= 12.0
+                {
+                    built_kind = Some(BuildingKind::Barn);
                 } else if has_herb
                     && t.clinics < 4
                     && t.materials_available() >= 20.0
@@ -2305,6 +2389,11 @@ impl CivilizationSystem {
                 labs: t.labs,
                 markets: t.markets,
                 food_stock: t.food_stock,
+                agri_food_supply: agri_outputs
+                    .iter()
+                    .find(|o| o.tribe_id == t.id)
+                    .map(|o| o.food)
+                    .unwrap_or(0.0),
                 wood_stock: t.wood_stock,
                 ore_stock: t.ore_stock,
                 goods_stock: t.goods_stock,
@@ -2946,6 +3035,13 @@ impl CivilizationSystem {
                 BuildingKind::FarmPlot => {
                     if beings.work_id[i] == Some(building_id) && beings.working[i] {
                         Some(IndoorActivity::Farming)
+                    } else {
+                        None
+                    }
+                }
+                BuildingKind::Barn => {
+                    if beings.work_id[i] == Some(building_id) && beings.working[i] {
+                        Some(IndoorActivity::Working)
                     } else {
                         None
                     }

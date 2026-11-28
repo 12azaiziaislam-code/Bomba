@@ -692,6 +692,9 @@ pub struct TribeEconomyInput {
     pub labs: u16,
     pub markets: u16,
     pub food_stock: f32,
+    /// Food physically delivered by fields and livestock this tick (already
+    /// net of spoilage and feed). Replaces the old farm counter in pricing.
+    pub agri_food_supply: f32,
     pub wood_stock: f32,
     pub ore_stock: f32,
     pub goods_stock: f32,
@@ -855,6 +858,37 @@ impl Economy {
             .get(&tribe_id)
             .map(|t| t.market.books.values().map(|b| b.volume).sum::<f32>())
             .unwrap_or(0.0)
+    }
+
+    /// Record physical agricultural deliveries in the local market. Unlike the
+    /// old abstract `farm_output`, the quantities come from real fields,
+    /// herds and barn stocks owned by the agriculture module.
+    pub fn record_agricultural_supply(
+        &mut self,
+        tribe_id: u32,
+        food: f32,
+        fibre: f32,
+        wool: f32,
+        hides: f32,
+    ) {
+        let mut food_recorded = 0.0;
+        let mut goods_recorded = 0.0;
+        {
+            let t = self.ensure_tribe(tribe_id, 0.0);
+            if food > 0.0 {
+                t.market.record_supply(ITEM_FOOD, food);
+                t.market.stock.add(ITEM_FOOD, food * 0.04);
+                food_recorded = food;
+            }
+            let goods = fibre + wool * 0.5 + hides * 1.5;
+            if goods > 0.0 {
+                t.market.record_supply(ITEM_GOODS, goods * 0.35);
+                t.market.stock.add(ITEM_GOODS, goods * 0.02);
+                goods_recorded = goods * 0.35;
+            }
+        }
+        self.stats.food_grown += food_recorded;
+        self.stats.goods_crafted += goods_recorded;
     }
 
     /// Recipe-driven farm output. Used by civilization for each finished farm.
@@ -1243,7 +1277,8 @@ impl Economy {
             } else {
                 0.0
             };
-            let food_supply = input.farms as f32 * 1.1 * era_mult
+            let food_supply = input.agri_food_supply.max(0.0) * 1.10
+                + input.farms as f32 * 0.15 * era_mult
                 + pop * 0.004
                 + input.food_stock.max(0.0) * 0.003;
             let food_demand = pop * 0.055 + input.workshops as f32 * 0.01 + 0.2 + promise;
@@ -1538,5 +1573,43 @@ mod tests {
         assert!(report.money > 0);
         assert_eq!(economy.ledger.total(), before_total);
         assert!(economy.ensure_tribe(2, 0.1).market.stock.amount(ITEM_GOODS) > 0.0);
+    }
+
+    #[test]
+    fn agricultural_supply_is_stored_and_lowers_food_price() {
+        let mut economy = Economy::new(23);
+        let mut input = TribeEconomyInput {
+            tribe_id: 1,
+            population: 40,
+            tax_rate: 0.2,
+            era: 2,
+            farms: 4,
+            workshops: 1,
+            labs: 0,
+            markets: 1,
+            food_stock: 20.0,
+            agri_food_supply: 0.0,
+            wood_stock: 5.0,
+            ore_stock: 5.0,
+            goods_stock: 5.0,
+            materials: 10.0,
+            at_war: false,
+        };
+        economy.step(std::slice::from_ref(&input), 1.0, 0.0);
+        let before = economy.price(1, ITEM_FOOD);
+        economy.record_agricultural_supply(1, 500.0, 20.0, 10.0, 5.0);
+        assert!(economy.ensure_tribe(1, 0.2).market.stock.amount(ITEM_FOOD) > 10.0);
+        input.agri_food_supply = 300.0;
+        for _ in 0..12 {
+            economy.step(std::slice::from_ref(&input), 1.0, 0.0);
+        }
+        let after = economy.price(1, ITEM_FOOD);
+        assert!(
+            after < before,
+            "real food deliveries should lower the price: {} -> {}",
+            before,
+            after
+        );
+        assert!(economy.stats.food_grown >= 500.0);
     }
 }
