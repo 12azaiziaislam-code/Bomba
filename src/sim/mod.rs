@@ -7,6 +7,7 @@ pub mod cohorts;
 pub mod defs;
 pub mod dossier;
 pub mod conflict;
+pub mod culture;
 pub mod economy;
 pub mod espionage;
 pub mod fauna;
@@ -239,6 +240,13 @@ impl Simulation {
             for b in &t.buildings {
                 self.planet.occupy_rect(b.footprint, b.id);
             }
+        }
+        // Sacred sites are real reserved footprints too. They share the same
+        // occupancy grid, so loading a world must restore them before new
+        // buildings are placed.
+        for site in self.civ.culture.sites() {
+            self.planet
+                .occupy_rect(site.rect, site.occupancy_id());
         }
     }
 
