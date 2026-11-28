@@ -1,6 +1,7 @@
 pub mod beings;
 pub mod brain;
 pub mod civilization;
+pub mod conflict;
 pub mod economy;
 pub mod fauna;
 pub mod hazards;
@@ -19,6 +20,7 @@ pub mod world_save;
 use beings::BeingsWorld;
 use brain::Discovery;
 use civilization::CivilizationSystem;
+use conflict::ConflictSystem;
 use fauna::FaunaWorld;
 use hazards::HazardsSystem;
 use planet::Planet;
@@ -48,6 +50,7 @@ pub struct Simulation {
     pub hazards: HazardsSystem,
     pub weather: WeatherSystem,
     pub civ: CivilizationSystem,
+    pub conflict: ConflictSystem,
     pub space: SpaceProgram,
 
     pub elapsed_days: f64,
@@ -83,6 +86,7 @@ impl Simulation {
         let hazards = HazardsSystem::new(seed);
         let weather = WeatherSystem::new(seed, &planet);
         let civ = CivilizationSystem::new(seed);
+        let conflict = ConflictSystem::new(seed);
         let space = SpaceProgram::new(seed);
 
         let mut sim = Self {
@@ -94,6 +98,7 @@ impl Simulation {
             hazards,
             weather,
             civ,
+            conflict,
             space,
             elapsed_days: 0.0,
             total_ticks: 0,
@@ -129,6 +134,7 @@ impl Simulation {
         let mut sim = Self::new_fresh(seed);
         world_save::load_world(&path, &mut sim)?;
         sim.rebuild_building_occupancy();
+        sim.beings.ensure_health_arrays();
         Ok(sim)
     }
 
@@ -180,8 +186,9 @@ impl Simulation {
             year,
             self.solar.earth_season_factor,
         );
-        self.hazards.step(
+        self.hazards.step_with_weather(
             &mut self.planet,
+            Some(&self.weather),
             target_days as f32,
             year,
             self.beings.len(),
@@ -208,8 +215,18 @@ impl Simulation {
 
         self.civ
             .step(&mut self.planet, &mut self.beings, target_days as f32, year);
+        self.conflict.step(
+            &mut self.planet,
+            &mut self.civ,
+            &mut self.beings,
+            &mut self.hazards,
+            &mut self.weather,
+            &mut self.space,
+            target_days as f32,
+            year,
+        );
         self.space
-            .step(&mut self.solar, &mut self.civ, target_days as f32, year);
+            .step(&mut self.solar, &mut self.civ, &self.conflict, target_days as f32, year);
 
         if self.elapsed_days - self.last_history_day >= 2.0 {
             self.record_history();

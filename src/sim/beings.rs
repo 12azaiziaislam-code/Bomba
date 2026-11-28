@@ -51,6 +51,138 @@ impl Personality {
     }
 }
 
+/// Why a being died. Causes are assigned from state that already exists in the
+/// simulation (age, infection, wounds, hazard exposure, combat damage), so this
+/// adds bookkeeping rather than new scripted mortality.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DeathCause {
+    OldAge,
+    Starvation,
+    Predation,
+    Disease,
+    Wound,
+    Disaster,
+    Combat,
+    Nuclear,
+    Unknown,
+}
+
+impl DeathCause {
+    pub const ALL: [DeathCause; 9] = [
+        DeathCause::OldAge,
+        DeathCause::Starvation,
+        DeathCause::Predation,
+        DeathCause::Disease,
+        DeathCause::Wound,
+        DeathCause::Disaster,
+        DeathCause::Combat,
+        DeathCause::Nuclear,
+        DeathCause::Unknown,
+    ];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            DeathCause::OldAge => "old age",
+            DeathCause::Starvation => "starvation",
+            DeathCause::Predation => "predation",
+            DeathCause::Disease => "disease",
+            DeathCause::Wound => "wounds",
+            DeathCause::Disaster => "disaster",
+            DeathCause::Combat => "combat",
+            DeathCause::Nuclear => "nuclear blast/fallout",
+            DeathCause::Unknown => "unknown",
+        }
+    }
+
+    fn index(self) -> usize {
+        match self {
+            DeathCause::OldAge => 0,
+            DeathCause::Starvation => 1,
+            DeathCause::Predation => 2,
+            DeathCause::Disease => 3,
+            DeathCause::Wound => 4,
+            DeathCause::Disaster => 5,
+            DeathCause::Combat => 6,
+            DeathCause::Nuclear => 7,
+            DeathCause::Unknown => 8,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct DeathCounts {
+    pub old_age: u64,
+    pub starvation: u64,
+    pub predation: u64,
+    pub disease: u64,
+    pub wound: u64,
+    pub disaster: u64,
+    pub combat: u64,
+    pub nuclear: u64,
+    pub unknown: u64,
+}
+
+impl DeathCounts {
+    pub fn add(&mut self, cause: DeathCause) {
+        match cause {
+            DeathCause::OldAge => self.old_age += 1,
+            DeathCause::Starvation => self.starvation += 1,
+            DeathCause::Predation => self.predation += 1,
+            DeathCause::Disease => self.disease += 1,
+            DeathCause::Wound => self.wound += 1,
+            DeathCause::Disaster => self.disaster += 1,
+            DeathCause::Combat => self.combat += 1,
+            DeathCause::Nuclear => self.nuclear += 1,
+            DeathCause::Unknown => self.unknown += 1,
+        }
+    }
+
+    pub fn get(&self, cause: DeathCause) -> u64 {
+        match cause {
+            DeathCause::OldAge => self.old_age,
+            DeathCause::Starvation => self.starvation,
+            DeathCause::Predation => self.predation,
+            DeathCause::Disease => self.disease,
+            DeathCause::Wound => self.wound,
+            DeathCause::Disaster => self.disaster,
+            DeathCause::Combat => self.combat,
+            DeathCause::Nuclear => self.nuclear,
+            DeathCause::Unknown => self.unknown,
+        }
+    }
+
+    pub fn total(&self) -> u64 {
+        self.old_age
+            + self.starvation
+            + self.predation
+            + self.disease
+            + self.wound
+            + self.disaster
+            + self.combat
+            + self.nuclear
+            + self.unknown
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct DeathRecord {
+    pub year: f64,
+    pub name: String,
+    pub cause: DeathCause,
+    pub age_days: f32,
+}
+
+/// Result of one area-damage pulse (industrial accident, battle, nuclear
+/// strike, ...). Killed beings are marked for removal on the next step; the
+/// report lets the caller account for casualties immediately.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct DamageReport {
+    pub exposed: u32,
+    pub injured: u32,
+    pub killed: u32,
+    pub displaced: u32,
+}
+
 #[derive(Clone, Debug)]
 pub struct BeingGenome {
     pub speed_gene: f32,
@@ -144,6 +276,10 @@ pub struct BeingSnapshot {
     pub y: f32,
     pub energy: f32,
     pub max_energy: f32,
+    pub health: f32,
+    pub wounds: f32,
+    pub bleeding: f32,
+    pub pain: f32,
     pub age_days: f32,
     pub sensor_range: f32,
     pub speed_gene: f32,
@@ -388,6 +524,17 @@ pub struct BeingsWorld {
     pub infection_days: Vec<f32>,
     pub recovered_immunity: Vec<f32>,
 
+    // Bounded physical condition. health is 0.0..1.0; wounds/bleeding/pain are
+    // normalized severity, not body-part gore. All four decay or heal in step().
+    pub health: Vec<f32>,
+    pub wounds: Vec<f32>,
+    pub bleeding: Vec<f32>,
+    pub pain: Vec<f32>,
+    /// Set when damage marks a being for death; consumed by the removal pass.
+    pub death_cause: Vec<Option<DeathCause>>,
+    pub death_counts: DeathCounts,
+    pub recent_deaths: VecDeque<DeathRecord>,
+
     // Agency: Materials, Inventories, Economy, Education, Discoveries, Reactions, Homes
     pub carried_mats: Vec<f32>,
     pub food_inv: Vec<f32>,
@@ -506,6 +653,13 @@ impl BeingsWorld {
             infection_strain: Vec::with_capacity(2048),
             infection_days: Vec::with_capacity(2048),
             recovered_immunity: Vec::with_capacity(2048),
+            health: Vec::with_capacity(2048),
+            wounds: Vec::with_capacity(2048),
+            bleeding: Vec::with_capacity(2048),
+            pain: Vec::with_capacity(2048),
+            death_cause: Vec::with_capacity(2048),
+            death_counts: DeathCounts::default(),
+            recent_deaths: VecDeque::with_capacity(32),
             carried_mats: Vec::with_capacity(2048),
             food_inv: Vec::with_capacity(2048),
             wood_inv: Vec::with_capacity(2048),
@@ -714,6 +868,11 @@ impl BeingsWorld {
         self.infection_strain.push(None);
         self.infection_days.push(0.0);
         self.recovered_immunity.push(recovered_imm);
+        self.health.push(1.0);
+        self.wounds.push(0.0);
+        self.bleeding.push(0.0);
+        self.pain.push(0.0);
+        self.death_cause.push(None);
         self.carried_mats.push(0.0);
         self.food_inv.push(0.0);
         self.wood_inv.push(0.0);
@@ -784,6 +943,157 @@ impl BeingsWorld {
         self.inside_building.get(idx).copied().flatten()
     }
 
+    /// Rebuilds per-being health vectors after a legacy world load, where the
+    /// save format predates these fields. Runtime-created beings always match;
+    /// this keeps old saves usable without touching the save format.
+    pub fn ensure_health_arrays(&mut self) {
+        let n = self.ids.len();
+        if self.health.len() != n {
+            self.health.resize(n, 1.0);
+        }
+        if self.wounds.len() != n {
+            self.wounds.resize(n, 0.0);
+        }
+        if self.bleeding.len() != n {
+            self.bleeding.resize(n, 0.0);
+        }
+        if self.pain.len() != n {
+            self.pain.resize(n, 0.0);
+        }
+        if self.death_cause.len() != n {
+            self.death_cause.resize(n, None);
+        }
+    }
+
+    #[inline]
+    pub fn health_at(&self, idx: usize) -> f32 {
+        self.health.get(idx).copied().unwrap_or(1.0)
+    }
+
+    #[inline]
+    pub fn wounds_at(&self, idx: usize) -> f32 {
+        self.wounds.get(idx).copied().unwrap_or(0.0)
+    }
+
+    #[inline]
+    pub fn bleeding_at(&self, idx: usize) -> f32 {
+        self.bleeding.get(idx).copied().unwrap_or(0.0)
+    }
+
+    #[inline]
+    pub fn pain_at(&self, idx: usize) -> f32 {
+        self.pain.get(idx).copied().unwrap_or(0.0)
+    }
+
+    /// Infects up to `count` beings within a radius. Deterministic: nearest
+    /// beings are exposed first, so a lab leak has a local patient cluster
+    /// instead of a global cosmetic outbreak.
+    pub fn infect_near(
+        &mut self,
+        cx: f32,
+        cy: f32,
+        radius: f32,
+        strain_id: u32,
+        duration_days: f32,
+        count: usize,
+    ) -> usize {
+        let mut candidates: Vec<(usize, f32)> = Vec::new();
+        for i in 0..self.ids.len() {
+            if self.infection_strain[i].is_some() {
+                continue;
+            }
+            let dx = SpatialGrid::wrapped_dx(self.x[i], cx);
+            let dy = self.y[i] - cy;
+            let d2 = dx * dx + dy * dy;
+            if d2 <= radius * radius {
+                candidates.push((i, d2));
+            }
+        }
+        candidates.sort_by(|a, b| a.1.total_cmp(&b.1));
+        let mut infected = 0usize;
+        for (i, _) in candidates.into_iter().take(count) {
+            self.infection_strain[i] = Some(strain_id);
+            self.infection_days[i] = duration_days.max(1.0);
+            infected += 1;
+        }
+        infected
+    }
+
+    /// Applies a bounded, deterministic area-damage pulse around a world point.
+    /// Damage falls off with distance; being inside a home gives shelter.
+    /// Survivors with heavy exposure are displaced (refugees), and lethal
+    /// exposure records the supplied cause for the next removal pass.
+    pub fn apply_area_damage(
+        &mut self,
+        cx: f32,
+        cy: f32,
+        radius: f32,
+        severity: f32,
+        cause: DeathCause,
+    ) -> DamageReport {
+        self.ensure_health_arrays();
+        let mut report = DamageReport::default();
+        let radius = radius.max(0.1);
+        let severity = severity.clamp(0.0, 4.0);
+        if severity <= 0.0 {
+            return report;
+        }
+        for i in 0..self.ids.len() {
+            if self.health[i] <= 0.0 {
+                continue;
+            }
+            let dx = SpatialGrid::wrapped_dx(self.x[i], cx);
+            let dy = self.y[i] - cy;
+            let dist = (dx * dx + dy * dy).sqrt();
+            if dist >= radius {
+                continue;
+            }
+            let mut exposure = (1.0 - dist / radius).powf(1.35) * severity;
+            if self.inside_home[i] {
+                exposure *= 0.28;
+            }
+            if exposure <= 0.01 {
+                continue;
+            }
+            report.exposed += 1;
+            self.health[i] = (self.health[i] - exposure * 0.75).clamp(0.0, 1.0);
+            self.wounds[i] = (self.wounds[i] + exposure * 0.55).min(1.0);
+            self.bleeding[i] = (self.bleeding[i] + exposure * 0.40).min(1.0);
+            self.pain[i] = self.pain[i].max((exposure * 1.2).min(1.0));
+            self.energy[i] -= exposure * 42.0;
+
+            if self.health[i] <= 0.0 || self.energy[i] <= 0.0 {
+                self.health[i] = 0.0;
+                self.energy[i] = 0.0;
+                if self.death_cause[i].is_none() {
+                    self.death_cause[i] = Some(cause);
+                }
+                report.killed += 1;
+            } else {
+                report.injured += 1;
+                if exposure > 0.38 {
+                    report.displaced += 1;
+                    self.tribe_id[i] = None;
+                    self.home_id[i] = None;
+                    self.home_x[i] = self.x[i];
+                    self.home_y[i] = self.y[i];
+                    self.inside_home[i] = false;
+                    // Move survivors away from the epicenter so they do not
+                    // instantly re-settle inside the damaged zone.
+                    let push = radius + 6.0;
+                    let (ux, uy) = if dist > 1e-3 {
+                        (dx / dist, dy / dist)
+                    } else {
+                        (1.0, 0.0)
+                    };
+                    self.x[i] = (cx + ux * push).rem_euclid(GRID_W as f32);
+                    self.y[i] = (cy + uy * push).clamp(10.0, (GRID_H - 11) as f32);
+                }
+            }
+        }
+        report
+    }
+
     pub fn step(
         &mut self,
         planet: &mut Planet,
@@ -798,6 +1108,7 @@ impl BeingsWorld {
         self.step_count = self.step_count.wrapping_add(1);
         self.full_think_count = 0;
         self.skipped_think_count = 0;
+        self.ensure_health_arrays();
         let n = self.ids.len();
         if n == 0 {
             if self.nursery_enabled {
@@ -837,6 +1148,8 @@ impl BeingsWorld {
         let angles = &self.angle;
         let energies = &self.energy;
         let max_energies = &self.max_energy;
+        let healths = &self.health;
+        let pains = &self.pain;
         let ages = &self.age_days;
         let genomes = &self.genome;
         let personalities = &self.personality;
@@ -923,6 +1236,8 @@ impl BeingsWorld {
                             cached_angle = wdy.atan2(wdx);
                         }
                     }
+                    let condition = (0.55 + healths[i] * 0.45 - pains[i] * 0.25).clamp(0.35, 1.0);
+                    let speed = speed * condition;
                     return BeingDecision {
                         angle: cached_angle,
                         speed,
@@ -1141,6 +1456,7 @@ impl BeingsWorld {
                     base_speed *= 0.82;
                 }
                 let mut speed = if sprint { base_speed * 1.6 } else { base_speed };
+                speed *= (0.55 + healths[i] * 0.45 - pains[i] * 0.25).clamp(0.35, 1.0);
 
                 let wants_home_rest = home_ids[i].is_some()
                     && ((energies[i] < max_energies[i] * 0.22 && local_food < 0.10)
@@ -1668,6 +1984,11 @@ impl BeingsWorld {
                 let home_shield = if self.inside_home[i] { 0.35 } else { 1.0 };
                 let dmg = dec.hazard_here * 24.0 * home_shield * sim_dt;
                 self.energy[i] -= dmg;
+                self.health[i] = (self.health[i] - dmg * 0.010).clamp(0.0, 1.0);
+                self.pain[i] = self.pain[i].max((dec.hazard_here * 0.55).min(1.0));
+                if self.health[i] <= 0.0 && self.death_cause[i].is_none() {
+                    self.death_cause[i] = Some(DeathCause::Disaster);
+                }
                 reward -= 0.50 * dec.hazard_here;
                 if let Some(hw) = dec.heard_word {
                     self.lexicons[i].reinforce(hw as usize, CommContext::Disaster, 0.12);
@@ -1774,10 +2095,49 @@ impl BeingsWorld {
                 );
                 let group_shield = (1.0 / (1.0 + nearby_kin as f32 * 0.45)).max(0.28);
                 let tool_def = if self.has_tool[i] { 0.65 } else { 1.0 };
-                self.energy[i] -= 24.0 * sim_dt * group_shield * tool_def;
+                let bite = 24.0 * sim_dt * group_shield * tool_def;
+                self.energy[i] -= bite;
+                let trauma = (bite / 70.0).clamp(0.0, 0.45);
+                self.wounds[i] = (self.wounds[i] + trauma).min(1.0);
+                self.bleeding[i] = (self.bleeding[i] + trauma * 0.55).min(1.0);
+                self.pain[i] = self.pain[i].max(trauma * 1.5).min(1.0);
+                if self.energy[i] <= 0.0 && self.death_cause[i].is_none() {
+                    self.death_cause[i] = Some(DeathCause::Predation);
+                }
                 reward -= 0.75;
                 if let Some(hw) = dec.heard_word {
                     self.lexicons[i].reinforce(hw as usize, CommContext::Predator, 0.14);
+                }
+            }
+
+            // Bounded wound/bleeding model. Bleeding drains health slowly;
+            // rest inside a home or with good energy allows clotting and
+            // healing. The brain already reacts to low energy, so pain is
+            // also exposed as a speed penalty in the decision pass.
+            let bleed = self.bleeding[i];
+            let wound = self.wounds[i];
+            if bleed > 0.001 {
+                self.health[i] = (self.health[i] - bleed * 0.050 * sim_dt).clamp(0.0, 1.0);
+                self.energy[i] -= bleed * 9.0 * sim_dt;
+                self.bleeding[i] = (bleed - (0.010 + if self.inside_home[i] { 0.018 } else { 0.0 }) * sim_dt)
+                    .max(0.0);
+                self.pain[i] = self.pain[i].max((bleed * 0.85 + wound * 0.45).min(1.0));
+                if self.health[i] <= 0.0 && self.death_cause[i].is_none() {
+                    self.death_cause[i] = Some(DeathCause::Wound);
+                }
+            } else if wound > 0.001 {
+                let heal = (0.004 + if self.inside_home[i] { 0.020 } else { 0.0 }
+                    + if self.energy[i] > self.max_energy[i] * 0.65 { 0.006 } else { 0.0 })
+                    * sim_dt;
+                self.wounds[i] = (wound - heal).max(0.0);
+                self.pain[i] = (self.wounds[i] * 0.9).min(1.0);
+                if self.health[i] < 1.0 && !self.inside_home[i] {
+                    self.health[i] = (self.health[i] + 0.003 * sim_dt).min(1.0);
+                }
+            } else {
+                self.pain[i] = (self.pain[i] - 0.02 * sim_dt).max(0.0);
+                if self.inside_home[i] && self.energy[i] > self.max_energy[i] * 0.35 {
+                    self.health[i] = (self.health[i] + 0.010 * sim_dt).min(1.0);
                 }
             }
 
@@ -1869,7 +2229,22 @@ impl BeingsWorld {
                 ));
             }
 
-            if self.energy[i] <= 0.0 || self.age_days[i] > 280.0 * self.genome[i].longevity_gene {
+            let old_age = self.age_days[i] > 280.0 * self.genome[i].longevity_gene;
+            if self.health[i] <= 0.0 || self.energy[i] <= 0.0 || old_age {
+                if self.death_cause[i].is_none() {
+                    self.death_cause[i] = Some(if old_age {
+                        DeathCause::OldAge
+                    } else if self.infection_strain[i].is_some() {
+                        DeathCause::Disease
+                    } else if self.health[i] <= 0.0 {
+                        DeathCause::Wound
+                    } else if dec.hazard_here > 0.05 {
+                        DeathCause::Disaster
+                    } else {
+                        DeathCause::Starvation
+                    });
+                }
+                self.health[i] = self.health[i].max(0.0);
                 dead[i] = true;
             }
         }
@@ -1887,6 +2262,17 @@ impl BeingsWorld {
 
         for i in (0..n).rev() {
             if dead[i] {
+                let cause = self.death_cause[i].unwrap_or(DeathCause::Unknown);
+                self.death_counts.add(cause);
+                if self.recent_deaths.len() >= 64 {
+                    self.recent_deaths.pop_front();
+                }
+                self.recent_deaths.push_back(DeathRecord {
+                    year,
+                    name: self.names[i].clone(),
+                    cause,
+                    age_days: self.age_days[i],
+                });
                 self.ids.swap_remove(i);
                 self.names.swap_remove(i);
                 self.personality.swap_remove(i);
@@ -1927,6 +2313,11 @@ impl BeingsWorld {
                 self.infection_strain.swap_remove(i);
                 self.infection_days.swap_remove(i);
                 self.recovered_immunity.swap_remove(i);
+                self.health.swap_remove(i);
+                self.wounds.swap_remove(i);
+                self.bleeding.swap_remove(i);
+                self.pain.swap_remove(i);
+                self.death_cause.swap_remove(i);
                 self.carried_mats.swap_remove(i);
                 self.food_inv.swap_remove(i);
                 self.wood_inv.swap_remove(i);
@@ -2221,6 +2612,10 @@ impl BeingsWorld {
             y: self.y[idx],
             energy: self.energy[idx],
             max_energy: self.max_energy[idx],
+            health: self.health_at(idx),
+            wounds: self.wounds_at(idx),
+            bleeding: self.bleeding_at(idx),
+            pain: self.pain_at(idx),
             age_days: self.age_days[idx],
             sensor_range: self.genome[idx].sensor_range,
             speed_gene: self.genome[idx].speed_gene,
