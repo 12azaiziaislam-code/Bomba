@@ -223,6 +223,7 @@ impl Simulation {
                     residents: 0,
                     construction_left: 1.0,
                     construction_total: 1.0,
+                    footprint_tiles: civilization::BuildingKind::Launchpad.footprint_tiles(),
                 });
             }
         }

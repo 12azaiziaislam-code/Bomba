@@ -146,12 +146,14 @@ pub fn draw_villages_and_buildings(
         );
 
         if zoom >= 2.2 {
-            let b_sz = Vec2::splat((zoom * 2.5).clamp(11.0, 44.0));
             for b in &t.buildings {
                 let bx = map_rect.left() + b.x * zoom;
                 let by = map_rect.top() + b.y * zoom;
                 let bp = Pos2::new(bx, by);
-                if !view_rect.expand(45.0).contains(bp) {
+                let b_sz = Vec2::splat(
+                    (zoom * 2.5 * b.footprint_tiles.max(1.0).powf(0.6)).clamp(11.0, 72.0),
+                );
+                if !view_rect.expand(60.0).contains(bp) {
                     continue;
                 }
                 let tex = atlas.building_tex(b.kind, t.culture);

@@ -176,6 +176,25 @@ impl BuildingKind {
             _ => 0,
         }
     }
+
+    /// Footprint in world tiles. Placement uses this for spacing and the
+    /// renderer uses it for scale; it is the first step toward true
+    /// multi-tile building occupancy.
+    pub fn footprint_tiles(self) -> f32 {
+        match self {
+            BuildingKind::Hearth => 1.0,
+            BuildingKind::Hut => 1.5,
+            BuildingKind::House => 2.0,
+            BuildingKind::Estate => 3.0,
+            BuildingKind::FarmPlot => 3.0,
+            BuildingKind::Clinic => 2.0,
+            BuildingKind::Academy => 3.0,
+            BuildingKind::Workshop => 2.0,
+            BuildingKind::Lab => 2.5,
+            BuildingKind::Launchpad => 4.0,
+            BuildingKind::Market => 2.0,
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -188,6 +207,7 @@ pub struct Building {
     /// Remaining construction days. Zero means the building is complete.
     pub construction_left: f32,
     pub construction_total: f32,
+    pub footprint_tiles: f32,
 }
 
 #[derive(Clone, Debug)]
@@ -770,7 +790,9 @@ impl CivilizationSystem {
                 }
 
                 if let Some(bk) = built_kind {
-                    if let Some((bx, by)) = find_build_spot(planet, t, &mut self.rng) {
+                    if let Some((bx, by)) =
+                        find_build_spot(planet, t, bk.footprint_tiles(), &mut self.rng)
+                    {
                         let bid = self.next_building_id;
                         self.next_building_id += 1;
                         let build_days = match bk {
@@ -791,6 +813,7 @@ impl CivilizationSystem {
                             residents: 0,
                             construction_left: build_days,
                             construction_total: build_days,
+                            footprint_tiles: bk.footprint_tiles(),
                         });
                         beings.trigger_emote(m_idx, ReactionEmote::Build, 3.2);
                         beings.brains[m_idx].apply_reward(0.65);
@@ -1806,6 +1829,7 @@ impl CivilizationSystem {
                     residents: 0,
                     construction_left: 1.0,
                     construction_total: 1.0,
+                    footprint_tiles: BuildingKind::Hearth.footprint_tiles(),
                 });
 
                 let mut init_disc = 0_u16;
@@ -1873,7 +1897,12 @@ impl CivilizationSystem {
     }
 }
 
-fn find_build_spot(planet: &Planet, tribe: &Tribe, rng: &mut StdRng) -> Option<(f32, f32)> {
+fn find_build_spot(
+    planet: &Planet,
+    tribe: &Tribe,
+    new_footprint: f32,
+    rng: &mut StdRng,
+) -> Option<(f32, f32)> {
     for _ in 0..24 {
         let ang = rng.gen_range(0.0..std::f32::consts::TAU);
         let dist = rng.gen_range(8.0..(tribe.territory_radius * 0.82).max(16.0));
@@ -1885,7 +1914,8 @@ fn find_build_spot(planet: &Planet, tribe: &Tribe, rng: &mut StdRng) -> Option<(
         let overlap = tribe.buildings.iter().any(|b| {
             let dx = SpatialGrid::wrapped_dx(bx, b.x);
             let dy = by - b.y;
-            dx * dx + dy * dy < 30.0
+            let min_dist = (new_footprint + b.footprint_tiles) * 0.48;
+            dx * dx + dy * dy < min_dist * min_dist
         });
         if !overlap {
             return Some((bx, by));
