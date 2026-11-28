@@ -686,6 +686,9 @@ struct RoofStyle {
     /// Workshop roofs gain sawtooth monitors and rooftop machinery once the
     /// material family reaches masonry/industrial construction.
     industrial_roof: bool,
+    /// Hide/wattle shelters. The volume shell suppresses glazing, chimneys and
+    /// industrial rooftop details for these.
+    primitive: bool,
 }
 
 fn roof_style_for(
@@ -704,6 +707,8 @@ fn roof_style_for(
     };
 
     let base_pitch = match material {
+        BuildingMaterial::Hide => 0.26,
+        BuildingMaterial::Wattle => 0.48,
         BuildingMaterial::Thatch => 0.50,
         BuildingMaterial::Timber => 0.44,
         BuildingMaterial::Brick => 0.38,
@@ -791,6 +796,14 @@ fn roof_style_for(
         CultureStyle::Highland => [80, 96, 118],
     };
     let (wall_base, roof_base) = match material {
+        BuildingMaterial::Hide => (
+            mix3([198, 170, 132], culture_wall, 0.20),
+            mix3([150, 116, 80], culture_roof, 0.24),
+        ),
+        BuildingMaterial::Wattle => (
+            mix3([158, 118, 76], culture_wall, 0.42),
+            mix3([182, 148, 84], culture_roof, 0.20),
+        ),
         BuildingMaterial::Thatch => (
             mix3(culture_wall, [168, 122, 68], 0.25),
             mix3([178, 146, 84], culture_roof, 0.18),
@@ -844,7 +857,8 @@ fn roof_style_for(
         glass_glint: [196, 230, 238],
         outline: [26, 22, 26],
         industrial_roof: kind == BuildingKind::Workshop
-            && material.index() >= BuildingMaterial::Brick.index(),
+            && material.has_industrial_roof(),
+        primitive: material.is_primitive(),
     }
 }
 
@@ -1292,7 +1306,7 @@ fn draw_building_volume_shell(
     );
     draws += 1;
 
-    if zoom >= BUILDING_WINDOW_ZOOM {
+    if zoom >= BUILDING_WINDOW_ZOOM && !style.primitive {
         let fh = facade.height();
         let ww = (volume.width() * 0.10).clamp(1.6, 4.5);
         let wh = (fh * 0.24).clamp(1.4, 4.0);
@@ -1313,7 +1327,9 @@ fn draw_building_volume_shell(
         }
     }
 
-    if zoom >= BUILDING_CHIMNEY_ZOOM && matches!(kind, BuildingKind::House | BuildingKind::Workshop)
+    if zoom >= BUILDING_CHIMNEY_ZOOM
+        && !style.primitive
+        && matches!(kind, BuildingKind::House | BuildingKind::Workshop)
     {
         let chimney = volume.chimney_rect(seed);
         painter.rect_filled(chimney, 0.0, rgb_color(style.wall_side));
@@ -1578,6 +1594,7 @@ pub fn draw_villages_and_buildings(
                 }
                 let wealth = building_wealth_tier(t, b);
                 let seed = variant_hash(b.id as u64);
+                let material = atlas.building_material(b.kind, t.era, wealth);
                 let frame = atlas.building_variant(b.kind, t.era, t.culture, wealth);
                 let b_rect = Rect::from_center_size(bp, b_sz);
                 painter.rect_filled(
@@ -1603,9 +1620,17 @@ pub fn draw_villages_and_buildings(
                     && zoom >= BUILDING_VOLUME_MIN_ZOOM
                     && (under_construction || zoom < BUILDING_CUTAWAY_ZOOM)
                 {
-                    let material = atlas.building_material(b.kind, t.era, wealth);
-                    let style = roof_style_for(b.kind, material, t.culture, wealth, t.era, seed);
-                    Some(BuildingVolume::new(b_rect, style))
+                    if material.is_primitive() {
+                        // Tents, lean-tos and round huts are their own volume:
+                        // a rectangular wall box with a framed gable would be
+                        // more advanced than the sprite. The stone-age/early
+                        // agriculture art carries the silhouette instead.
+                        None
+                    } else {
+                        let style =
+                            roof_style_for(b.kind, material, t.culture, wealth, t.era, seed);
+                        Some(BuildingVolume::new(b_rect, style))
+                    }
                 } else {
                     None
                 };
@@ -1796,6 +1821,7 @@ pub fn draw_villages_and_buildings(
                     );
                 } else if !under_construction
                     && matches!(b.kind, BuildingKind::House | BuildingKind::Workshop)
+                    && !material.is_primitive()
                     && zoom >= BUILDING_CHIMNEY_ZOOM
                 {
                     if let Some(v) = volume.as_ref() {
