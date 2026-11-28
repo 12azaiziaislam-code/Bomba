@@ -1,3 +1,4 @@
+mod menu;
 pub mod pixel_sprites;
 pub mod render_world;
 
@@ -18,6 +19,7 @@ use eframe::egui::{
     self, Color32, ColorImage, Pos2, Rect, RichText, Stroke, TextureHandle, TextureOptions, Vec2,
 };
 use glam::DVec2;
+use menu::MenuSettings;
 use pixel_sprites::SpriteAtlas;
 use rand::Rng;
 use render_world::{
@@ -52,7 +54,7 @@ enum AppScreen {
 
 pub struct GenesisApp {
     screen: AppScreen,
-    menu_seed: u64,
+    menu_cfg: MenuSettings,
     menu_settings_open: bool,
     pub sim: Simulation,
     pub view_mode: ViewMode,
@@ -98,6 +100,14 @@ pub struct GenesisApp {
 
 impl GenesisApp {
     pub fn new(_cc: &eframe::CreationContext<'_>) -> Self {
+        let menu_cfg = MenuSettings::load();
+        let mut sim = Simulation::new(menu_cfg.seed);
+        sim.max_beings = menu_cfg.max_citizens;
+        sim.time_scale = menu_cfg.initial_speed;
+        let show_day_night = menu_cfg.day_night;
+        let show_signals_and_vision = menu_cfg.signals;
+        let show_tribes = menu_cfg.tribes;
+
         let mut rng = rand::thread_rng();
         let stars = (0..360)
             .map(|_| {
@@ -112,9 +122,9 @@ impl GenesisApp {
 
         Self {
             screen: AppScreen::Menu,
-            menu_seed: 42,
+            menu_cfg,
             menu_settings_open: false,
-            sim: Simulation::new(42),
+            sim,
             view_mode: ViewMode::SolarSystem,
             inspector_tab: InspectorTab::Entity,
             solar_center: DVec2::ZERO,
@@ -131,9 +141,9 @@ impl GenesisApp {
             selected_tile: None,
             follow_selected_being: false,
             overlay: MapOverlay::Biome,
-            show_day_night: true,
-            show_signals_and_vision: true,
-            show_tribes: true,
+            show_day_night,
+            show_signals_and_vision,
+            show_tribes,
             atlas: None,
             earth_texture: None,
             moon_texture: None,
@@ -147,6 +157,47 @@ impl GenesisApp {
             stars,
             fps_smooth: 60.0,
             last_substeps: 0,
+        }
+    }
+
+    fn launch_world(&mut self, fresh: bool) {
+        self.menu_cfg.normalize();
+        let seed = self.menu_cfg.seed;
+        self.sim = if fresh {
+            Simulation::new_fresh(seed)
+        } else {
+            Simulation::new(seed)
+        };
+        self.sim.max_beings = self.menu_cfg.max_citizens;
+        self.sim.time_scale = self.menu_cfg.initial_speed;
+        self.show_day_night = self.menu_cfg.day_night;
+        self.show_signals_and_vision = self.menu_cfg.signals;
+        self.show_tribes = self.menu_cfg.tribes;
+        self.selected_being_id = None;
+        self.selected_fauna_id = None;
+        self.selected_tribe_id = None;
+        self.selected_tile = None;
+        self.follow_selected_being = false;
+        self.inspector_tab = InspectorTab::Entity;
+        self.tex_dirty_timer = 1.0;
+        self.offworld_dirty_timer = 1.0;
+        self.save_timer = 0.0;
+        self.enter_earth_surface();
+        self.screen = AppScreen::Playing;
+        self.persist_menu_settings();
+    }
+
+    fn remember_runtime_settings(&mut self) {
+        self.menu_cfg.seed = self.sim.seed;
+        self.menu_cfg.day_night = self.show_day_night;
+        self.menu_cfg.signals = self.show_signals_and_vision;
+        self.menu_cfg.tribes = self.show_tribes;
+        self.persist_menu_settings();
+    }
+
+    fn persist_menu_settings(&self) {
+        if let Err(err) = self.menu_cfg.save() {
+            eprintln!("Genesis 2D: could not save menu settings: {err}");
         }
     }
 
@@ -314,6 +365,16 @@ impl eframe::App for GenesisApp {
         egui::TopBottomPanel::top("top_bar").show(ctx, |ui| {
             ui.horizontal_wrapped(|ui| {
                 ui.heading("GENESIS 2D");
+                if ui
+                    .button("☰ Menu")
+                    .on_hover_text("Save learning and return to the main menu")
+                    .clicked()
+                {
+                    let _ = self.sim.save_learning();
+                    self.remember_runtime_settings();
+                    self.sim.paused = true;
+                    self.screen = AppScreen::Menu;
+                }
                 ui.separator();
 
                 let pause_label = if self.sim.paused {
@@ -885,12 +946,24 @@ impl eframe::App for GenesisApp {
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         let _ = self.sim.save_learning();
+        if self.screen == AppScreen::Playing {
+            self.remember_runtime_settings();
+        } else {
+            self.persist_menu_settings();
+        }
         std::process::exit(0);
     }
 }
 
 impl GenesisApp {
     fn draw_menu(&mut self, ctx: &egui::Context) {
+        let has_save = crate::sim::persistence::default_path()
+            .metadata()
+            .map(|m| m.is_file() && m.len() > 0)
+            .unwrap_or(false);
+        let mut start_new_world = false;
+        let mut continue_world = false;
+
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE.fill(Color32::from_rgb(6, 10, 18)))
             .show(ctx, |ui| {
@@ -906,88 +979,270 @@ impl GenesisApp {
                         Color32::from_rgba_unmultiplied(190, 205, 255, *a),
                     );
                 }
+
+                // Crisp pixel-art horizon: a flat band with stepped hills.
+                let ground_top = rect.bottom() - 150.0;
                 painter.rect_filled(
                     Rect::from_min_max(
-                        Pos2::new(rect.left(), rect.bottom() - 170.0),
+                        Pos2::new(rect.left(), ground_top),
                         rect.right_bottom(),
                     ),
                     0.0,
-                    Color32::from_rgb(12, 34, 26),
+                    Color32::from_rgb(10, 28, 22),
                 );
-                ui.vertical_centered(|ui| {
-                    ui.add_space(86.0);
-                    ui.label(
-                        RichText::new("GENESIS 2D")
-                            .size(60.0)
-                            .strong()
-                            .color(Color32::from_rgb(255, 211, 105)),
-                    );
-                    ui.label(
-                        RichText::new("حضارة تُولد من الأصوات والذاكرة")
-                            .size(18.0)
-                            .color(Color32::from_rgb(170, 190, 210)),
-                    );
-                    ui.add_space(38.0);
-                    let btn = |ui: &mut egui::Ui, text: &str| {
-                        ui.add_sized(
-                            [330.0, 48.0],
-                            egui::Button::new(RichText::new(text).size(20.0)),
-                        )
-                    };
-                    if btn(ui, "🌍 عالم جديد").clicked() {
-                        let seed = rand::random::<u64>();
-                        self.menu_seed = seed;
-                        self.sim = Simulation::new_fresh(seed);
-                        self.enter_earth_surface();
-                        self.screen = AppScreen::Playing;
+                painter.rect_filled(
+                    Rect::from_min_max(
+                        Pos2::new(rect.left(), ground_top),
+                        Pos2::new(rect.right(), ground_top + 3.0),
+                    ),
+                    0.0,
+                    Color32::from_rgb(28, 70, 52),
+                );
+                for &(fx, height, width) in &[
+                    (0.12_f32, 48.0_f32, 150.0_f32),
+                    (0.27, 74.0, 190.0),
+                    (0.43, 34.0, 120.0),
+                    (0.64, 88.0, 210.0),
+                    (0.83, 56.0, 160.0),
+                ] {
+                    let cx = rect.left() + fx * rect.width();
+                    let steps = 6;
+                    for step in 0..steps {
+                        let t = step as f32 / steps as f32;
+                        let y_lo = ground_top - height * (1.0 - t);
+                        let y_hi =
+                            ground_top - height * (1.0 - (step + 1) as f32 / steps as f32);
+                        let half = width * 0.5 * (0.12 + t * 0.88);
+                        painter.rect_filled(
+                            Rect::from_min_max(
+                                Pos2::new(cx - half, y_hi),
+                                Pos2::new(cx + half, y_lo + 1.0),
+                            ),
+                            0.0,
+                            Color32::from_rgb(13, 34, 27),
+                        );
                     }
-                    let has_save = crate::sim::persistence::default_path().exists();
-                    ui.add_enabled_ui(has_save, |ui| {
-                        if btn(ui, "💾 الاستمرار").clicked() {
-                            self.sim = Simulation::new(self.menu_seed);
-                            self.enter_earth_surface();
-                            self.screen = AppScreen::Playing;
-                        }
-                    });
-                    if !has_save {
-                        ui.small("لا يوجد حفظ سابق بعد.");
-                    }
-                    if btn(ui, "⚙ الإعدادات والتخصيص").clicked() {
-                        self.menu_settings_open = !self.menu_settings_open;
-                    }
-                    if self.menu_settings_open {
-                        egui::Frame::group(ui.style()).show(ui, |ui| {
-                            ui.set_max_width(420.0);
-                            ui.checkbox(&mut self.show_day_night, "دورة الليل والنهار");
-                            ui.checkbox(&mut self.show_signals_and_vision, "إشارات الحوار والرؤية");
-                            ui.checkbox(&mut self.show_tribes, "إظهار القبائل والمستوطنات");
-                            ui.add(
-                                egui::Slider::new(&mut self.sim.max_beings, 100..=5000)
-                                    .text("الحد الأقصى للمواطنين"),
+                }
+
+                egui::ScrollArea::vertical()
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        let dim = Color32::from_rgb(145, 158, 180);
+                        let green = Color32::from_rgb(120, 225, 155);
+                        let gold = Color32::from_rgb(255, 211, 105);
+                        ui.vertical_centered(|ui| {
+                            ui.add_space((rect.height() * 0.075).clamp(34.0, 78.0));
+                            ui.label(RichText::new("GENESIS 2D").size(62.0).strong().color(gold));
+                            ui.add_space(2.0);
+                            ui.label(
+                                RichText::new("A civilization born from voices and memory")
+                                    .size(18.0)
+                                    .italics()
+                                    .color(Color32::from_rgb(175, 195, 220)),
                             );
-                            ui.add(
-                                egui::Slider::new(&mut self.sim.time_scale, 0.2..=1000.0)
-                                    .logarithmic(true)
-                                    .text("سرعة الزمن الابتدائية"),
+                            ui.label(
+                                RichText::new("حضارة تُولد من الأصوات والذاكرة")
+                                    .size(14.0)
+                                    .color(dim),
                             );
-                            ui.horizontal(|ui| {
-                                ui.label("بذرة العالم:");
-                                ui.add(egui::DragValue::new(&mut self.menu_seed).speed(1.0));
-                            });
+                            ui.add_space(26.0);
+
+                            egui::Frame::NONE
+                                .fill(Color32::from_rgba_unmultiplied(10, 16, 28, 238))
+                                .stroke(Stroke::new(1.0, Color32::from_rgb(56, 74, 102)))
+                                .inner_margin(egui::Margin::same(20))
+                                .show(ui, |ui| {
+                                    ui.set_width(360.0);
+                                    ui.label(
+                                        RichText::new("MAIN MENU")
+                                            .size(11.0)
+                                            .strong()
+                                            .color(dim),
+                                    );
+                                    ui.add_space(7.0);
+
+                                    if ui
+                                        .add_sized(
+                                            [360.0, 44.0],
+                                            egui::Button::new(
+                                                RichText::new("🌍  New World").size(19.0).strong(),
+                                            )
+                                            .fill(Color32::from_rgb(28, 58, 44)),
+                                        )
+                                        .clicked()
+                                    {
+                                        start_new_world = true;
+                                    }
+
+                                    let continue_btn = ui
+                                        .add_enabled(
+                                            has_save,
+                                            egui::Button::new(
+                                                RichText::new("💾  Continue").size(19.0),
+                                            )
+                                            .min_size(egui::vec2(360.0, 44.0)),
+                                        )
+                                        .on_disabled_hover_text(
+                                            "No learning checkpoint found — start a New World first.",
+                                        );
+                                    if continue_btn.clicked() {
+                                        continue_world = true;
+                                    }
+                                    if !has_save {
+                                        ui.small(
+                                            RichText::new(
+                                                "No saved learning yet — start a New World to create one.",
+                                            )
+                                            .color(dim),
+                                        );
+                                    }
+
+                                    let settings_label = if self.menu_settings_open {
+                                        "⚙  Settings  ▴"
+                                    } else {
+                                        "⚙  Settings  ▾"
+                                    };
+                                    if ui
+                                        .add_sized(
+                                            [360.0, 40.0],
+                                            egui::Button::new(
+                                                RichText::new(settings_label).size(17.0),
+                                            ),
+                                        )
+                                        .clicked()
+                                    {
+                                        self.menu_settings_open = !self.menu_settings_open;
+                                    }
+                                    if ui
+                                        .add_sized(
+                                            [360.0, 40.0],
+                                            egui::Button::new(
+                                                RichText::new("🚪  Exit").size(17.0),
+                                            ),
+                                        )
+                                        .clicked()
+                                    {
+                                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                                    }
+                                });
+
+                            if self.menu_settings_open {
+                                ui.add_space(12.0);
+                                self.draw_menu_settings(ui);
+                            }
+
+                            ui.add_space(16.0);
+                            if self.sim.learning_loaded > 0 {
+                                ui.label(
+                                    RichText::new(format!(
+                                        "Loaded learned brains for {} citizens from the previous run.",
+                                        self.sim.learning_loaded
+                                    ))
+                                    .size(12.0)
+                                    .color(green),
+                                );
+                            }
+                            ui.label(
+                                RichText::new(format!(
+                                    "v{}  ·  About/Credits: Genesis 2D — Rust + egui · procedural solar system, neural evolution & emergent language.",
+                                    env!("CARGO_PKG_VERSION")
+                                ))
+                                .size(12.0)
+                                .color(dim),
+                            );
+                            ui.add_space(4.0);
+                            ui.label(
+                                RichText::new(
+                                    "Open-ended artificial-life sandbox. Worlds are not saved; evolved minds carry over through learning checkpoints.",
+                                )
+                                .size(11.0)
+                                .color(Color32::from_rgb(108, 122, 145)),
+                            );
+                            ui.add_space(12.0);
                         });
-                    }
-                    if btn(ui, "🚪 خروج").clicked() {
-                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-                    }
-                    ui.add_space(18.0);
-                    if self.sim.learning_loaded > 0 {
-                        ui.label(format!(
-                            "تم تحميل تعلم {} كائناً من الحفظ السابق.",
-                            self.sim.learning_loaded
-                        ));
-                    }
-                });
+                    });
             });
+
+        if start_new_world {
+            self.launch_world(true);
+        }
+        if continue_world {
+            self.launch_world(false);
+        }
+    }
+
+    fn draw_menu_settings(&mut self, ui: &mut egui::Ui) {
+        let dim = Color32::from_rgb(145, 158, 180);
+        let before = self.menu_cfg.clone();
+        egui::Frame::NONE
+            .fill(Color32::from_rgb(14, 21, 34))
+            .stroke(Stroke::new(1.0, Color32::from_rgb(52, 68, 92)))
+            .inner_margin(egui::Margin::same(14))
+            .show(ui, |ui| {
+                ui.set_width(440.0);
+                ui.label(
+                    RichText::new("WORLD SETTINGS")
+                        .size(11.0)
+                        .strong()
+                        .color(dim),
+                );
+                ui.add_space(4.0);
+                ui.checkbox(&mut self.menu_cfg.day_night, "Day/night shadow cycle");
+                ui.checkbox(&mut self.menu_cfg.signals, "Speech signals & vision cones");
+                ui.checkbox(&mut self.menu_cfg.tribes, "Tribes, homes & buildings");
+                ui.add_space(6.0);
+
+                egui::Grid::new("menu_settings_grid")
+                    .num_columns(2)
+                    .spacing([12.0, 6.0])
+                    .show(ui, |ui| {
+                        ui.label("Max citizens");
+                        ui.add(egui::Slider::new(
+                            &mut self.menu_cfg.max_citizens,
+                            menu::MIN_CITIZENS..=menu::MAX_CITIZENS,
+                        ));
+                        ui.end_row();
+
+                        ui.label("Initial speed");
+                        ui.add(
+                            egui::Slider::new(
+                                &mut self.menu_cfg.initial_speed,
+                                menu::MIN_SPEED..=menu::MAX_SPEED,
+                            )
+                            .logarithmic(true)
+                            .show_value(false),
+                        );
+                        ui.end_row();
+
+                        ui.label("World seed");
+                        ui.horizontal(|ui| {
+                            ui.add(egui::DragValue::new(&mut self.menu_cfg.seed).speed(1.0));
+                            if ui
+                                .small_button("🎲")
+                                .on_hover_text("Randomize seed")
+                                .clicked()
+                            {
+                                self.menu_cfg.seed = rand::random();
+                            }
+                        });
+                        ui.end_row();
+                    });
+
+                ui.small(format!(
+                    "≈ {:.0}× speed · {:.2} days/sec",
+                    self.menu_cfg.initial_speed / 0.2,
+                    self.menu_cfg.initial_speed
+                ));
+                ui.add_space(3.0);
+                ui.small(
+                    RichText::new(format!("Auto-saved · {}", MenuSettings::path().display()))
+                        .color(Color32::from_rgb(108, 122, 145)),
+                );
+            });
+        self.menu_cfg.normalize();
+        if self.menu_cfg != before {
+            self.persist_menu_settings();
+        }
     }
 
     fn draw_being_inspector(&mut self, ui: &mut egui::Ui, snap: &BeingSnapshot) {
