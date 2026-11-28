@@ -266,6 +266,9 @@ pub mod sprite_tiles {
     pub const TREE: Vec2 = Vec2::new(1.45, 1.80);
     /// Ground cover (flowers, tufts, rocks) - a fraction of a tile.
     pub const GROUND_DETAIL: Vec2 = Vec2::new(0.55, 0.69);
+    /// Deep-zoom ground cover. Smaller than [`GROUND_DETAIL`] so 1-3 sprites
+    /// per tile mask the 2x2-texel ground grid without carpeting the scene.
+    pub const GROUND_DETAIL_DENSE: Vec2 = Vec2::new(0.30, 0.36);
     /// Standing citizen, ~1.32 tiles tall so doors and paths line up.
     pub const CITIZEN: Vec2 = Vec2::new(0.95, 1.32);
     /// Quadruped/bird silhouette, wider than tall.
@@ -508,8 +511,146 @@ pub fn draw_trees(
     }
 }
 
+/// Zoom at which the 2x2-texel ground texture is magnified enough that a tile
+/// reads as a flat block. From here on ground cover switches from sparse
+/// decoration to a bounded per-tile carpet that masks the texel grid.
+pub const DENSE_GROUND_DETAIL_ZOOM: f32 = 12.0;
+/// Hard cap on ground-detail sprites per visible land tile.
+pub const DENSE_GROUND_DETAIL_MAX: usize = 3;
+
+/// Muted tint for dense cover: the ground must not out-shout citizens and
+/// buildings, so these sprites blend ~22% into the terrain.
+fn dense_detail_tint() -> Color32 {
+    Color32::from_rgba_unmultiplied(210, 218, 202, 198)
+}
+
+#[inline]
+fn detail_hash(tx: usize, ty: usize) -> u64 {
+    (tx as u64).wrapping_mul(83492791) ^ (ty as u64).wrapping_mul(2971215073)
+}
+
+/// Deterministic number of ground-detail sprites for one tile. Sparse mode
+/// keeps the old occasional decoration; dense mode emits 1..=3 per tile.
+#[inline]
+pub fn ground_detail_count(tx: usize, ty: usize, dense: bool) -> usize {
+    let h = detail_hash(tx, ty);
+    if dense {
+        1 + (h % DENSE_GROUND_DETAIL_MAX as u64) as usize
+    } else if h % 100 < 6 {
+        1
+    } else {
+        0
+    }
+}
+
+/// Low, ground-hugging detail kinds for the dense close-zoom layer. Landmarks
+/// (cacti, big shrubs, flowers) stay in the sparse layer so a tile does not
+/// turn into a field of them when zoomed in.
+fn dense_detail_kind(b: Biome, h: u64) -> GroundDetail {
+    match b {
+        Biome::Grassland | Biome::Forest => match h % 6 {
+            0 | 3 => GroundDetail::GrassTuftA,
+            1 | 4 => GroundDetail::GrassTuftB,
+            2 => GroundDetail::GrassLush,
+            _ => GroundDetail::GrassDry,
+        },
+        Biome::Taiga => match h % 3 {
+            0 => GroundDetail::GrassTuftB,
+            1 => GroundDetail::GrassLush,
+            _ => GroundDetail::RockMossy,
+        },
+        Biome::Savanna => match h % 4 {
+            0 | 2 => GroundDetail::GrassDry,
+            1 => GroundDetail::GrassTuftA,
+            _ => GroundDetail::RockSmall,
+        },
+        Biome::Desert => match h % 5 {
+            0 => GroundDetail::DesertShrub,
+            _ => GroundDetail::RockSmall,
+        },
+        Biome::Beach => GroundDetail::RockSmall,
+        Biome::Mountain | Biome::SnowPeak => match h % 3 {
+            0 => GroundDetail::RockMossy,
+            _ => GroundDetail::RockSmall,
+        },
+        Biome::Tundra => match h % 3 {
+            0 => GroundDetail::GrassDry,
+            _ => GroundDetail::RockSmall,
+        },
+        _ => GroundDetail::GrassTuftA,
+    }
+}
+
+/// Kind of detail a sparse (far/mid zoom) tile would show, or `None` where
+/// ground cover should be suppressed (open water).
+fn sparse_detail_kind(planet: &Planet, idx: usize, b: Biome, h: u64) -> Option<GroundDetail> {
+    if b == Biome::DeepOcean || b == Biome::ShallowWater {
+        return None;
+    }
+    if planet.river[idx] || planet.standing_water[idx] > 0.20 {
+        return Some(if planet.soil_moisture[idx] > 0.55 {
+            GroundDetail::LilyPad
+        } else {
+            GroundDetail::Reeds
+        });
+    }
+    Some(match b {
+        Biome::Forest | Biome::Grassland => {
+            if planet.temp[idx] > 5.0 && planet.rainfall[idx] > 0.22 {
+                match h % 4 {
+                    0 => GroundDetail::FlowersRed,
+                    1 => GroundDetail::FlowersBlue,
+                    2 => GroundDetail::FlowersYellow,
+                    _ => GroundDetail::FlowersWhite,
+                }
+            } else if planet.soil_moisture[idx] > 0.35 {
+                if h % 2 == 0 {
+                    GroundDetail::GrassTuftA
+                } else {
+                    GroundDetail::GrassLush
+                }
+            } else {
+                GroundDetail::GrassDry
+            }
+        }
+        Biome::Savanna => {
+            if planet.rainfall[idx] > 0.42 {
+                GroundDetail::FlowersYellow
+            } else {
+                GroundDetail::GrassDry
+            }
+        }
+        Biome::Taiga => {
+            if h % 3 == 0 {
+                GroundDetail::MushroomRed
+            } else if planet.temp[idx] < 2.0 {
+                GroundDetail::GrassDry
+            } else {
+                GroundDetail::GrassTuftB
+            }
+        }
+        Biome::Desert => {
+            if h % 3 == 0 {
+                GroundDetail::Cactus
+            } else {
+                GroundDetail::DesertShrub
+            }
+        }
+        Biome::Mountain | Biome::Tundra | Biome::SnowPeak => {
+            if h % 2 == 0 {
+                GroundDetail::RockSmall
+            } else {
+                GroundDetail::RockMossy
+            }
+        }
+        _ => GroundDetail::GrassTuftA,
+    })
+}
+
 /// Sparse, cheap ground cover. It samples the real biome/moisture/temperature
 /// fields and only emits one tiny quad for a small fraction of visible tiles.
+/// At close zoom it switches to a bounded 1-3 sprites per tile so the 2x2
+/// texel ground reads as ground instead of a checkerboard.
 fn draw_ground_details(
     painter: &egui::Painter,
     atlas: &SpriteAtlas,
@@ -524,8 +665,18 @@ fn draw_ground_details(
     if zoom < 6.0 {
         return;
     }
+    let dense = zoom >= DENSE_GROUND_DETAIL_ZOOM;
     // Ground cover is part of the map, so it scales exactly with the tile.
-    let detail_tiles = sprite_tiles::GROUND_DETAIL;
+    let detail_tiles = if dense {
+        sprite_tiles::GROUND_DETAIL_DENSE
+    } else {
+        sprite_tiles::GROUND_DETAIL
+    };
+    let tint = if dense {
+        dense_detail_tint()
+    } else {
+        Color32::WHITE
+    };
     for ty in min_ty..=max_ty {
         let row = ty * GRID_W;
         for tx in min_tx..=max_tx {
@@ -534,86 +685,36 @@ fn draw_ground_details(
                 continue;
             }
             let b = planet.biome[idx];
-            let h =
-                ((tx as u64).wrapping_mul(83492791) ^ (ty as u64).wrapping_mul(2971215073)) & 127;
-            let threshold = match b {
-                Biome::Grassland | Biome::Forest => 6,
-                Biome::Savanna | Biome::Taiga => 3,
-                Biome::Desert => 2,
-                Biome::Mountain | Biome::Tundra => 3,
-                _ => 0,
-            };
-            if h as u32 % 100 >= threshold {
+            let h = detail_hash(tx, ty);
+            let count = ground_detail_count(tx, ty, dense);
+            if count == 0 {
                 continue;
             }
-            let detail = if planet.river[idx] || planet.standing_water[idx] > 0.20 {
-                if b == Biome::DeepOcean || b == Biome::ShallowWater {
-                    continue;
-                }
-                if planet.soil_moisture[idx] > 0.55 {
-                    GroundDetail::LilyPad
+            // Dense cover stays on dry, open ground: wetlands and rivers keep
+            // their reeds/lilies from the sparse layer only.
+            let wet = planet.river[idx] || planet.standing_water[idx] > 0.20;
+            if dense && (b.is_water() || wet) {
+                continue;
+            }
+            for k in 0..count {
+                let hk = h.wrapping_add((k as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15));
+                let detail = if dense {
+                    dense_detail_kind(b, hk)
                 } else {
-                    GroundDetail::Reeds
-                }
-            } else {
-                match b {
-                    Biome::Forest | Biome::Grassland => {
-                        if planet.temp[idx] > 5.0 && planet.rainfall[idx] > 0.22 {
-                            match h % 4 {
-                                0 => GroundDetail::FlowersRed,
-                                1 => GroundDetail::FlowersBlue,
-                                2 => GroundDetail::FlowersYellow,
-                                _ => GroundDetail::FlowersWhite,
-                            }
-                        } else if planet.soil_moisture[idx] > 0.35 {
-                            if h % 2 == 0 {
-                                GroundDetail::GrassTuftA
-                            } else {
-                                GroundDetail::GrassLush
-                            }
-                        } else {
-                            GroundDetail::GrassDry
-                        }
+                    match sparse_detail_kind(planet, idx, b, hk) {
+                        Some(d) => d,
+                        None => continue,
                     }
-                    Biome::Savanna => {
-                        if planet.rainfall[idx] > 0.42 {
-                            GroundDetail::FlowersYellow
-                        } else {
-                            GroundDetail::GrassDry
-                        }
-                    }
-                    Biome::Taiga => {
-                        if h % 3 == 0 {
-                            GroundDetail::MushroomRed
-                        } else if planet.temp[idx] < 2.0 {
-                            GroundDetail::GrassDry
-                        } else {
-                            GroundDetail::GrassTuftB
-                        }
-                    }
-                    Biome::Desert => {
-                        if h % 3 == 0 {
-                            GroundDetail::Cactus
-                        } else {
-                            GroundDetail::DesertShrub
-                        }
-                    }
-                    Biome::Mountain | Biome::Tundra | Biome::SnowPeak => {
-                        if h % 2 == 0 {
-                            GroundDetail::RockSmall
-                        } else {
-                            GroundDetail::RockMossy
-                        }
-                    }
-                    _ => GroundDetail::GrassTuftA,
-                }
-            };
-            let ox = (((h >> 3) % 3) as f32 - 1.0) * 0.22;
-            let oy = (((h >> 5) % 3) as f32 - 1.0) * 0.18;
-            let ground = Pos2::new(tx as f32 + 0.5 + ox, ty as f32 + 0.72 + oy);
-            let frame = atlas.ground_detail(detail);
-            let rect = tile_sprite_rect(map_rect, ground, detail_tiles, zoom);
-            painter.image(frame.texture.id(), rect, frame.uv, Color32::WHITE);
+                };
+                let spread = if dense { 0.17 } else { 0.11 };
+                let ox = (((hk >> 3) % 5) as f32 - 2.0) * spread;
+                let oy = (((hk >> 6) % 5) as f32 - 2.0) * spread;
+                let base_y = if dense { 0.58 } else { 0.72 };
+                let ground = Pos2::new(tx as f32 + 0.5 + ox, ty as f32 + base_y + oy);
+                let frame = atlas.ground_detail(detail);
+                let rect = tile_sprite_rect(map_rect, ground, detail_tiles, zoom);
+                painter.image(frame.texture.id(), rect, frame.uv, tint);
+            }
         }
     }
 }
@@ -685,10 +786,11 @@ pub fn draw_terrain_25d(
         let cell = Rect::from_min_size(Pos2::new(x0, y0), Vec2::splat(tile_px));
 
         // Top surface: translucent black/white relief tint. The texture keeps
-        // its pixel-art detail; the tint only communicates slope lighting.
+        // its pixel-art detail; the tint only communicates slope lighting and
+        // is capped so ground relief never out-contrasts buildings/citizens.
         let delta = (col.top_light - 1.0).clamp(-0.6, 0.6);
         if delta.abs() > 0.012 {
-            let alpha = (delta.abs() * 78.0).clamp(2.0, 46.0) as u8;
+            let alpha = (delta.abs() * 62.0).clamp(2.0, 32.0) as u8;
             let tint = if delta >= 0.0 {
                 Color32::from_rgba_unmultiplied(255, 250, 232, alpha)
             } else {
@@ -4249,6 +4351,67 @@ mod tests {
                 building_draw_budget(BuildingKind::Workshop, 20.0, true).total()
                     <= MAX_BUILDING_OVERLAY_DRAWS
             );
+        }
+    }
+
+    #[test]
+    fn dense_ground_detail_density_is_bounded_and_deterministic() {
+        for &(tx, ty) in &[(0usize, 0usize), (17, 321), (639, 999), (1234, 555)] {
+            let n = ground_detail_count(tx, ty, true);
+            assert!(
+                (1..=DENSE_GROUND_DETAIL_MAX).contains(&n),
+                "dense ground detail count {n} outside 1..={DENSE_GROUND_DETAIL_MAX}"
+            );
+            assert_eq!(n, ground_detail_count(tx, ty, true));
+        }
+
+        let dense_total: usize = (0..128)
+            .map(|i| ground_detail_count(i * 37, i * 53, true))
+            .sum();
+        let sparse_total: usize = (0..128)
+            .map(|i| ground_detail_count(i * 37, i * 53, false))
+            .sum();
+        assert!(dense_total >= 128, "dense layer misses whole tiles");
+        assert!(
+            dense_total <= 128 * DENSE_GROUND_DETAIL_MAX,
+            "dense layer exceeds its per-tile budget"
+        );
+        assert!(
+            sparse_total < dense_total / 2,
+            "sparse and dense ground-cover budgets must stay distinct"
+        );
+    }
+
+    #[test]
+    fn dense_ground_details_stay_ground_hugging() {
+        let landmarks = [
+            GroundDetail::Cactus,
+            GroundDetail::FlowersRed,
+            GroundDetail::FlowersBlue,
+            GroundDetail::FlowersYellow,
+            GroundDetail::FlowersWhite,
+            GroundDetail::TreeSnowOak,
+            GroundDetail::TreeSnowPine,
+            GroundDetail::TreeSnowPalm,
+        ];
+        for b in [
+            Biome::Grassland,
+            Biome::Forest,
+            Biome::Savanna,
+            Biome::Desert,
+            Biome::Mountain,
+            Biome::Taiga,
+            Biome::Tundra,
+            Biome::Beach,
+        ] {
+            for h in 0..64u64 {
+                let kind = dense_detail_kind(b, h);
+                assert!(
+                    !landmarks.contains(&kind),
+                    "{:?} dense cover must not emit landmark {kind:?}",
+                    b
+                );
+            }
         }
     }
 }
