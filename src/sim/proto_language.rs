@@ -7,10 +7,17 @@
 
 use rand::Rng;
 
+use crate::sim::gpu;
+
 pub const MAX_SEQ: usize = 6;
 pub const PHONEMES: [&str; 12] = ["a", "e", "i", "o", "u", "k", "t", "m", "n", "s", "r", "l"];
 pub const CONTEXT_DIM: usize = 8;
 pub const MAX_ENTRIES: usize = 96;
+
+/// A known context this close to what a creature is experiencing counts as
+/// "the same meaning" for variant competition. Also the per-query gate used by
+/// the batched (GPU or CPU) grounding pass.
+pub const SAME_MEANING_RADIUS: f32 = 0.26;
 
 /// The eight axes a creature samples from its real situation before speaking.
 /// Positive values mean "more of" the axis (full, abundant, close predator,
@@ -224,6 +231,21 @@ pub struct ProtoLexicon {
     pub learned: u64,
 }
 
+/// Precomputed nearest-knowledge result for one listener's grounding step.
+///
+/// The per-being loop used to scan a lexicon twice (sound similarity, then
+/// distance). That scan is now hoisted into one batched pass per tick so an
+/// optional GPU accelerator can evaluate every listener at once; the loop only
+/// applies the resulting learning update.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct GroundingHint {
+    /// First entry whose sound is ≥80% similar, if any. When set, the listener
+    /// already knows the form and no distance matching is needed.
+    pub exact: Option<usize>,
+    /// Nearest entry inside [`SAME_MEANING_RADIUS`], with its exact distance.
+    pub same_meaning: Option<(usize, f32)>,
+}
+
 impl ProtoLexicon {
     pub fn new() -> Self {
         Self::default()
@@ -340,24 +362,67 @@ impl ProtoLexicon {
         profile: SpeakerProfile,
         rng: &mut R,
     ) -> f32 {
+        let hint = self.grounding_hint(sound, context);
+        self.hear_from_prepared(sound, context, reward, profile, hint, rng)
+    }
+
+    /// The two lexicon scans [`hear_from`] needs, without any mutation. Used by
+    /// the batched per-tick grounding pass and by `hear_from` itself.
+    pub fn grounding_hint(&self, sound: SoundSeq, context: ContextVec) -> GroundingHint {
+        let exact = self.exact_sound_index(sound);
+        GroundingHint {
+            exact,
+            same_meaning: if exact.is_none() {
+                self.same_meaning_index(context)
+            } else {
+                None
+            },
+        }
+    }
+
+    /// First stored form that is ≥80% similar to `sound`.
+    pub fn exact_sound_index(&self, sound: SoundSeq) -> Option<usize> {
+        self.entries
+            .iter()
+            .position(|e| e.sound.similarity(sound) >= 80)
+    }
+
+    /// Nearest stored context inside [`SAME_MEANING_RADIUS`]. Strict `<` keeps
+    /// the lowest entry index on ties, matching the GPU kernel.
+    pub fn same_meaning_index(&self, context: ContextVec) -> Option<(usize, f32)> {
+        let mut best: Option<(usize, f32)> = None;
+        for (i, e) in self.entries.iter().enumerate() {
+            let d = e.context.distance(context);
+            if d < SAME_MEANING_RADIUS && best.map(|(_, bd)| d < bd).unwrap_or(true) {
+                best = Some((i, d));
+            }
+        }
+        best
+    }
+
+    /// [`hear_from`] with the lexicon lookups already resolved. Results are
+    /// identical; this only avoids rescanning entries when a batch pass has
+    /// already done it.
+    pub fn hear_from_prepared<R: Rng>(
+        &mut self,
+        sound: SoundSeq,
+        context: ContextVec,
+        reward: f32,
+        profile: SpeakerProfile,
+        hint: GroundingHint,
+        rng: &mut R,
+    ) -> f32 {
         let reward = reward.clamp(-0.5, 1.0);
         let attention = profile.attention();
         let fidelity = profile.fidelity();
 
-        let mut exact: Option<usize> = None;
-        let mut same_meaning: Option<(usize, f32)> = None;
-        for (i, e) in self.entries.iter().enumerate() {
-            if e.sound.similarity(sound) >= 80 {
-                exact = Some(i);
-                break;
-            }
-            let d = e.context.distance(context);
-            if d < 0.26 && same_meaning.map(|(_, bd)| d < bd).unwrap_or(true) {
-                same_meaning = Some((i, d));
-            }
-        }
+        let exact = hint.exact;
+        let same_meaning = hint.same_meaning;
 
         if let Some(i) = exact {
+            if i >= self.entries.len() {
+                return 0.0;
+            }
             let e = &mut self.entries[i];
             e.uses = e.uses.saturating_add(1);
             if reward > 0.0 {
@@ -467,6 +532,89 @@ impl ProtoLexicon {
             .sort_by(|a, b| b.strength.total_cmp(&a.strength));
         self.entries.truncate(MAX_ENTRIES);
     }
+}
+
+/// Batched per-tick grounding pass.
+///
+/// `sounds[i]`/`queries[i]` describe listener `i` (both `None` when the being
+/// is not hearing anyone this tick). Every pending listener's private lexicon
+/// is flattened into one contiguous entry array and matched in a single batch
+/// through [`gpu::Accelerator`], which routes to the GPU only when the batch
+/// clears [`gpu::GPU_MIN_BATCH_PAIRS`] and an adapter is enabled; otherwise the
+/// identical CPU kernel runs.
+///
+/// The returned hints are exactly what [`ProtoLexicon::grounding_hint`] would
+/// return. The winning distance is recomputed on the CPU and the radius gate is
+/// re-applied, so a GPU rounding difference can never flip the
+/// "same meaning" decision; only a near-tie between two entries can change
+/// *which* entry wins, within [`gpu::PARITY_TOLERANCE`].
+pub fn grounding_hints(
+    lexicons: &[ProtoLexicon],
+    sounds: &[Option<SoundSeq>],
+    queries: &[Option<ContextVec>],
+    accel: &mut gpu::Accelerator,
+) -> Vec<GroundingHint> {
+    let n = lexicons.len().min(sounds.len()).min(queries.len());
+    let mut hints = vec![GroundingHint::default(); n];
+
+    // Sound lookups are cheap; do them first so listeners that already know the
+    // form never enter the distance batch.
+    let mut pending: Vec<usize> = Vec::new();
+    for i in 0..n {
+        let (Some(sound), Some(_)) = (sounds[i], queries[i]) else {
+            continue;
+        };
+        let exact = lexicons[i].exact_sound_index(sound);
+        hints[i].exact = exact;
+        if exact.is_none() && !lexicons[i].entries.is_empty() {
+            pending.push(i);
+        }
+    }
+    if pending.is_empty() {
+        return hints;
+    }
+
+    // Without an enabled accelerator, use the per-lexicon CPU scan directly:
+    // zero flattening cost and bit-identical to `hear_from`.
+    if !accel.is_enabled() {
+        for &i in &pending {
+            hints[i].same_meaning = lexicons[i].same_meaning_index(queries[i].unwrap());
+        }
+        return hints;
+    }
+
+    let mut entries: Vec<[i16; CONTEXT_DIM]> = Vec::new();
+    let mut starts: Vec<u32> = Vec::with_capacity(pending.len());
+    let mut lens: Vec<u32> = Vec::with_capacity(pending.len());
+    let mut batch_queries: Vec<[i16; CONTEXT_DIM]> = Vec::with_capacity(pending.len());
+    for &i in &pending {
+        starts.push(entries.len() as u32);
+        lens.push(lexicons[i].entries.len() as u32);
+        entries.extend(lexicons[i].entries.iter().map(|e| e.context.v));
+        batch_queries.push(queries[i].unwrap().v);
+    }
+
+    let matches = accel.nearest_matches_ranged(&batch_queries, &entries, &starts, &lens);
+    for (k, &i) in pending.iter().enumerate() {
+        let Some(m) = matches.get(k) else { continue };
+        let start = starts[k] as usize;
+        let end = start.saturating_add(lens[k] as usize).min(entries.len());
+        let idx = m.index as usize;
+        if idx < start || idx >= end {
+            continue;
+        }
+        let ctx = queries[i].unwrap();
+        // Recompute exactly so the radius gate is decided in CPU precision.
+        let dist = lexicons[i].entries[idx - start].context.distance(ctx);
+        if dist < SAME_MEANING_RADIUS {
+            hints[i].same_meaning = Some((idx - start, dist));
+        } else if accel.last_route == gpu::BatchRoute::Gpu {
+            // Borderline GPU result: redo this one query exactly on the CPU so
+            // an approximate distance cannot suppress a real same-meaning hit.
+            hints[i].same_meaning = lexicons[i].same_meaning_index(ctx);
+        }
+    }
+    hints
 }
 
 #[cfg(test)]

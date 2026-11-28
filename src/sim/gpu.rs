@@ -25,11 +25,30 @@ use crate::sim::proto_language::CONTEXT_DIM;
 /// 65_536 queries * 8 axes * 4 bytes = 2 MiB for the query buffer.
 pub const MAX_GPU_QUERIES: usize = 65_536;
 /// Maximum number of lexicon entries in a single GPU dispatch.
-/// 4_096 entries * 8 axes * 4 bytes = 128 KiB for the entry buffer.
-pub const MAX_GPU_ENTRIES: usize = 4_096;
+/// 262_144 entries * 8 axes * 4 bytes = 8 MiB for the entry buffer. Large
+/// enough for a whole-population grounding batch (`max_beings` 2_200 * the
+/// 96-entry lexicon cap is ~211k rows).
+pub const MAX_GPU_ENTRIES: usize = 262_144;
 /// Absolute tolerance used by the CPU/GPU parity tests. Distances are in the
 /// same 0..~46 range as [`crate::sim::proto_language::ContextVec::distance`].
 pub const PARITY_TOLERANCE: f32 = 1e-3;
+/// Minimum number of `query x entry` distance evaluations before a dispatch is
+/// worth its fixed cost (buffer creation, submit, map/readback).
+///
+/// Below this the deterministic CPU kernel wins by a wide margin; the listener
+/// learning pass normally lands far under it, so typical ticks stay on the CPU
+/// even with the `gpu` feature compiled and enabled. The benchmark
+/// `gpu_bench_language_grounding` measures the real crossover on this machine.
+pub const GPU_MIN_BATCH_PAIRS: usize = 131_072;
+
+/// Which kernel served the most recent [`Accelerator`] request. Diagnostic /
+/// test-facing: the API always returns one result per query regardless.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum BatchRoute {
+    #[default]
+    Cpu,
+    Gpu,
+}
 
 /// Result of one nearest-context query.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -110,46 +129,97 @@ pub fn batch_fits_gpu(queries: usize, entries: usize) -> bool {
     queries <= MAX_GPU_QUERIES && entries <= MAX_GPU_ENTRIES
 }
 
+/// True when the batch is large enough that a GPU dispatch can beat the CPU
+/// kernel. `pairs` is the number of distance evaluations actually requested
+/// (sum of the per-query entry-range lengths).
+pub fn batch_worth_gpu(queries: usize, entries: usize, pairs: usize) -> bool {
+    queries > 0 && entries > 0 && pairs >= GPU_MIN_BATCH_PAIRS && batch_fits_gpu(queries, entries)
+}
+
 /// CPU reference kernel. This is the ground truth for parity tests and the
 /// fallback used whenever the GPU path is disabled or cannot run.
 ///
 /// It deliberately mirrors `ContextVec::distance` exactly: each axis is scaled
 /// by 1/1000, squared, summed in axis order, then square-rooted. The minimum is
 /// chosen with a strict `<` so ties keep the lowest index (same as the shader).
-pub fn nearest_matches_cpu(queries: &[[i16; CONTEXT_DIM]], entries: &[[i16; CONTEXT_DIM]]) -> Vec<NearestMatch> {
+pub fn nearest_matches_cpu(
+    queries: &[[i16; CONTEXT_DIM]],
+    entries: &[[i16; CONTEXT_DIM]],
+) -> Vec<NearestMatch> {
     let mut out = Vec::with_capacity(queries.len());
     for q in queries {
-        if entries.is_empty() {
-            out.push(NearestMatch {
-                distance: f32::INFINITY,
-                index: 0,
-            });
-            continue;
+        out.push(nearest_in_slice(q, entries, 0, entries.len()));
+    }
+    out
+}
+
+/// One query against `entries[start..start + len]`, using
+/// [`crate::sim::proto_language::ContextVec::distance`] so the CPU fallback is
+/// bit-identical to the per-lexicon scan in listener learning.
+fn nearest_in_slice(
+    q: &[i16; CONTEXT_DIM],
+    entries: &[[i16; CONTEXT_DIM]],
+    start: usize,
+    len: usize,
+) -> NearestMatch {
+    if entries.is_empty() || len == 0 {
+        return NearestMatch {
+            distance: f32::INFINITY,
+            index: 0,
+        };
+    }
+    let end = start.saturating_add(len).min(entries.len());
+    if end <= start {
+        return NearestMatch {
+            distance: f32::INFINITY,
+            index: 0,
+        };
+    }
+    let qv = crate::sim::proto_language::ContextVec::new(*q);
+    let mut best = f32::INFINITY;
+    let mut best_idx = 0u32;
+    for (j, e) in entries[start..end].iter().enumerate() {
+        let dist = qv.distance(crate::sim::proto_language::ContextVec::new(*e));
+        if dist < best {
+            best = dist;
+            best_idx = (start + j) as u32;
         }
-        let mut best = f32::INFINITY;
-        let mut best_idx = 0u32;
-        for (j, e) in entries.iter().enumerate() {
-            let mut sum = 0.0f32;
-            for k in 0..CONTEXT_DIM {
-                let d = (q[k] as f32 - e[k] as f32) / 1000.0;
-                sum += d * d;
-            }
-            let dist = sum.sqrt();
-            if dist < best {
-                best = dist;
-                best_idx = j as u32;
-            }
-        }
-        out.push(NearestMatch {
-            distance: best,
-            index: best_idx,
-        });
+    }
+    NearestMatch {
+        distance: best,
+        index: best_idx,
+    }
+}
+
+/// Ranged CPU reference: query `i` only considers
+/// `entries[starts[i]..starts[i] + lens[i]]`.
+///
+/// This is the per-listener grounding shape: every creature's context is
+/// compared only against its *own* lexicon, concatenated into one flat entry
+/// array. Missing ranges default to "all entries"; out-of-bounds ranges clamp.
+pub fn nearest_matches_ranged_cpu(
+    queries: &[[i16; CONTEXT_DIM]],
+    entries: &[[i16; CONTEXT_DIM]],
+    starts: &[u32],
+    lens: &[u32],
+) -> Vec<NearestMatch> {
+    let mut out = Vec::with_capacity(queries.len());
+    for (i, q) in queries.iter().enumerate() {
+        let start = starts.get(i).copied().unwrap_or(0) as usize;
+        let len = lens
+            .get(i)
+            .copied()
+            .unwrap_or(entries.len() as u32) as usize;
+        out.push(nearest_in_slice(q, entries, start, len));
     }
     out
 }
 
 /// Pure CPU entry point, independent of build features.
-pub fn nearest_matches(queries: &[[i16; CONTEXT_DIM]], entries: &[[i16; CONTEXT_DIM]]) -> Vec<NearestMatch> {
+pub fn nearest_matches(
+    queries: &[[i16; CONTEXT_DIM]],
+    entries: &[[i16; CONTEXT_DIM]],
+) -> Vec<NearestMatch> {
     nearest_matches_cpu(queries, entries)
 }
 
@@ -176,8 +246,10 @@ struct Params {
 @group(0) @binding(0) var<uniform> params: Params;
 @group(0) @binding(1) var<storage, read> queries: array<i32>;
 @group(0) @binding(2) var<storage, read> entries: array<i32>;
-@group(0) @binding(3) var<storage, read_write> out_dist: array<f32>;
-@group(0) @binding(4) var<storage, read_write> out_idx: array<u32>;
+@group(0) @binding(3) var<storage, read> starts: array<u32>;
+@group(0) @binding(4) var<storage, read> lens: array<u32>;
+@group(0) @binding(5) var<storage, read_write> out_dist: array<f32>;
+@group(0) @binding(6) var<storage, read_write> out_idx: array<u32>;
 
 @compute @workgroup_size(64)
 fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
@@ -185,12 +257,19 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     if (qi >= params.n_queries) {
         return;
     }
+    let len = lens[qi];
+    if (len == 0u) {
+        out_dist[qi] = bitcast<f32>(0x7f800000u);
+        out_idx[qi] = 0u;
+        return;
+    }
+    let start = starts[qi];
     var best = 3.402823466e+38;
     var best_i = 0u;
     let base = qi * params.dim;
-    for (var j: u32 = 0u; j < params.n_entries; j = j + 1u) {
+    for (var j: u32 = 0u; j < len; j = j + 1u) {
         var sum = 0.0;
-        let ebase = j * params.dim;
+        let ebase = (start + j) * params.dim;
         for (var k: u32 = 0u; k < params.dim; k = k + 1u) {
             let d = (f32(queries[base + k]) - f32(entries[ebase + k])) / 1000.0;
             sum = sum + d * d;
@@ -198,7 +277,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         let dist = sqrt(sum);
         if (dist < best) {
             best = dist;
-            best_i = j;
+            best_i = start + j;
         }
     }
     out_dist[qi] = best;
@@ -364,7 +443,13 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                 &wgpu::DeviceDescriptor {
                     label: Some("genesis-gpu-compute"),
                     required_features: wgpu::Features::empty(),
-                    required_limits: wgpu::Limits::downlevel_defaults(),
+                    // The ranged kernel needs six storage buffers (queries,
+                    // entries, starts, lens, distances, indices); the downlevel
+                    // default only allows four per stage.
+                    required_limits: wgpu::Limits {
+                        max_storage_buffers_per_shader_stage: 8,
+                        ..wgpu::Limits::downlevel_defaults()
+                    },
                     memory_hints: wgpu::MemoryHints::Performance,
                 },
                 None,
@@ -424,11 +509,24 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             entries: &[[i16; CONTEXT_DIM]],
         ) -> Result<Vec<NearestMatch>, GpuError> {
             let n = queries.len();
+            let starts = vec![0u32; n];
+            let lens = vec![entries.len() as u32; n];
+            self.run_ranged(queries, entries, &starts, &lens)
+        }
+
+        pub(super) fn run_ranged(
+            &self,
+            queries: &[[i16; CONTEXT_DIM]],
+            entries: &[[i16; CONTEXT_DIM]],
+            starts: &[u32],
+            lens: &[u32],
+        ) -> Result<Vec<NearestMatch>, GpuError> {
+            let n = queries.len();
             let m = entries.len();
             if n == 0 {
                 return Ok(Vec::new());
             }
-            if m == 0 {
+            if m == 0 || lens.iter().take(n).all(|&l| l == 0) {
                 return Ok(vec![
                     NearestMatch {
                         distance: f32::INFINITY,
@@ -456,9 +554,19 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                     e_bytes.extend_from_slice(&(v as i32).to_le_bytes());
                 }
             }
+            let mut start_bytes = Vec::with_capacity(n * 4);
+            let mut len_bytes = Vec::with_capacity(n * 4);
+            for i in 0..n {
+                let start = starts.get(i).copied().unwrap_or(0);
+                let len = lens.get(i).copied().unwrap_or(m as u32);
+                start_bytes.extend_from_slice(&start.to_le_bytes());
+                len_bytes.extend_from_slice(&len.to_le_bytes());
+            }
 
             let q_buf = self.storage_buffer("queries", &q_bytes);
             let e_buf = self.storage_buffer("entries", &e_bytes);
+            let s_buf = self.storage_buffer("ranges-start", &start_bytes);
+            let l_buf = self.storage_buffer("ranges-len", &len_bytes);
 
             let mut params = Vec::with_capacity(16);
             params.extend_from_slice(&(n as u32).to_le_bytes());
@@ -516,10 +624,18 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                     },
                     wgpu::BindGroupEntry {
                         binding: 3,
-                        resource: d_buf.as_entire_binding(),
+                        resource: s_buf.as_entire_binding(),
                     },
                     wgpu::BindGroupEntry {
                         binding: 4,
+                        resource: l_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 5,
+                        resource: d_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 6,
                         resource: i_buf.as_entire_binding(),
                     },
                 ],
@@ -604,6 +720,10 @@ pub struct Accelerator {
     init_attempted: bool,
     /// Last reason the GPU path was skipped; useful for UI/debug reporting.
     pub last_fallback_reason: Option<String>,
+    /// Which kernel served the most recent batch request.
+    pub last_route: BatchRoute,
+    /// Distance evaluations requested by the most recent batch.
+    pub last_batch_pairs: usize,
 }
 
 impl Accelerator {
@@ -732,21 +852,58 @@ impl Accelerator {
 
     /// Nearest-context kernel with automatic fallback.
     ///
-    /// Uses the GPU only when enabled *and* the batch fits the bounded buffers;
-    /// otherwise it computes on the CPU. This method never panics on GPU
-    /// failure and always returns one result per query.
+    /// Uses the GPU only when enabled, the batch fits the bounded buffers, and
+    /// it is large enough to pay for a dispatch; otherwise it computes on the
+    /// CPU. This method never panics on GPU failure and always returns one
+    /// result per query.
     pub fn nearest_matches(
         &mut self,
         queries: &[[i16; CONTEXT_DIM]],
         entries: &[[i16; CONTEXT_DIM]],
     ) -> Vec<NearestMatch> {
+        let n = queries.len();
+        let full_starts = if n == 0 {
+            Vec::new()
+        } else {
+            vec![0u32; n]
+        };
+        let full_lens = if n == 0 {
+            Vec::new()
+        } else {
+            vec![entries.len() as u32; n]
+        };
+        self.nearest_matches_ranged(queries, entries, &full_starts, &full_lens)
+    }
+
+    /// Ranged nearest-context kernel: query `i` only considers
+    /// `entries[starts[i]..starts[i] + lens[i]]`.
+    ///
+    /// This is the shape the listener grounding pass needs: every creature's
+    /// situation vector is compared only against its own private lexicon, and
+    /// all lexicons are concatenated into one flat entry array so a whole tick
+    /// is a single batch. Returns absolute indices into `entries`.
+    pub fn nearest_matches_ranged(
+        &mut self,
+        queries: &[[i16; CONTEXT_DIM]],
+        entries: &[[i16; CONTEXT_DIM]],
+        starts: &[u32],
+        lens: &[u32],
+    ) -> Vec<NearestMatch> {
+        let n = queries.len();
+        let pairs: usize = (0..n)
+            .map(|i| lens.get(i).copied().unwrap_or(entries.len() as u32) as usize)
+            .sum();
+        self.last_batch_pairs = pairs;
+        self.last_route = BatchRoute::Cpu;
+
         #[cfg(feature = "gpu")]
         {
-            if self.enabled {
+            if self.enabled && batch_worth_gpu(n, entries.len(), pairs) {
                 if let Some(k) = &self.kernel {
-                    match k.run(queries, entries) {
+                    match k.run_ranged(queries, entries, starts, lens) {
                         Ok(v) => {
                             self.last_fallback_reason = None;
+                            self.last_route = BatchRoute::Gpu;
                             return v;
                         }
                         Err(e) => {
@@ -756,10 +913,13 @@ impl Accelerator {
                 }
             }
         }
-        if self.enabled && self.last_fallback_reason.is_none() {
+        if self.enabled
+            && self.last_fallback_reason.is_none()
+            && batch_worth_gpu(n, entries.len(), pairs)
+        {
             self.last_fallback_reason = Some(GpuError::NoAdapter.to_string());
         }
-        nearest_matches_cpu(queries, entries)
+        nearest_matches_ranged_cpu(queries, entries, starts, lens)
     }
 }
 
@@ -867,11 +1027,94 @@ mod tests {
         assert!(!batch_fits_gpu(MAX_GPU_QUERIES + 1, 1));
         assert!(!batch_fits_gpu(1, MAX_GPU_ENTRIES + 1));
 
-        // Worst-case device-side allocation stays in the low single-digit MiB.
+        // Worst-case device-side allocation stays in the low teens of MiB.
         let query_bytes = MAX_GPU_QUERIES * CONTEXT_DIM * 4;
         let entry_bytes = MAX_GPU_ENTRIES * CONTEXT_DIM * 4;
         let output_bytes = MAX_GPU_QUERIES * 4 * 3; // dist + index + readback copy
-        assert!(query_bytes + entry_bytes + output_bytes <= 4 * 1024 * 1024);
+        let range_bytes = MAX_GPU_QUERIES * 4 * 2; // start + len
+        assert!(
+            query_bytes + entry_bytes + output_bytes + range_bytes <= 16 * 1024 * 1024
+        );
+        // And a whole-population grounding batch (~2_200 agents * 96 entries)
+        // fits inside the bounded entry buffer.
+        assert!(batch_fits_gpu(2_200, 2_200 * 96));
+    }
+
+    #[test]
+    fn cpu_ranged_kernel_matches_the_unranged_kernel() {
+        let mut rng = StdRng::seed_from_u64(21);
+        let entries = random_contexts(&mut rng, 300);
+        let queries = random_contexts(&mut rng, 40);
+        let full_starts = vec![0u32; queries.len()];
+        let full_lens = vec![entries.len() as u32; queries.len()];
+        assert_eq!(
+            nearest_matches_ranged_cpu(&queries, &entries, &full_starts, &full_lens),
+            nearest_matches_cpu(&queries, &entries)
+        );
+
+        // Per-listener slices: result must be the min inside that slice with an
+        // absolute index, exactly like the old per-lexicon scan.
+        let starts = vec![0u32, 100, 250];
+        let lens = vec![100u32, 150, 50];
+        let q = random_contexts(&mut rng, 3);
+        let got = nearest_matches_ranged_cpu(&q, &entries, &starts, &lens);
+        for i in 0..3 {
+            let s = starts[i] as usize;
+            let e = s + lens[i] as usize;
+            let local = nearest_matches_cpu(&[q[i]], &entries[s..e]);
+            assert_eq!(got[i].index as usize, s + local[0].index as usize);
+            assert!((got[i].distance - local[0].distance).abs() < 1e-9);
+        }
+    }
+
+    #[test]
+    fn gpu_batch_threshold_keeps_small_batches_on_cpu() {
+        let mut rng = StdRng::seed_from_u64(31);
+        let queries = random_contexts(&mut rng, 128);
+        let entries = random_contexts(&mut rng, 64);
+        let pairs = queries.len() * entries.len();
+        assert!(!batch_worth_gpu(queries.len(), entries.len(), pairs));
+        assert!(!batch_worth_gpu(0, entries.len(), 0));
+
+        let mut acc = Accelerator::new();
+        let _ = acc.enable();
+        let got = acc.nearest_matches(&queries, &entries);
+        assert_eq!(
+            acc.last_route,
+            BatchRoute::Cpu,
+            "small batches must stay on the deterministic CPU kernel"
+        );
+        assert_eq!(acc.last_batch_pairs, pairs);
+        assert_eq!(got, nearest_matches_cpu(&queries, &entries));
+
+        // A batch above the threshold and inside the buffer caps is eligible.
+        assert!(batch_worth_gpu(4_000, 2_000, 8_000_000));
+        assert!(!batch_worth_gpu(MAX_GPU_QUERIES + 1, 8, 8_000_000));
+        assert!(!batch_worth_gpu(8, MAX_GPU_ENTRIES + 1, 8_000_000));
+    }
+
+    #[test]
+    fn gpu_disabled_matches_cpu() {
+        // With the feature off (and before any `enable()`) results must be
+        // bit-identical to the CPU reference and the route must stay CPU.
+        let mut rng = StdRng::seed_from_u64(41);
+        let queries = random_contexts(&mut rng, 256);
+        let entries = random_contexts(&mut rng, 48);
+        let reference = nearest_matches_cpu(&queries, &entries);
+
+        let mut acc = Accelerator::new();
+        assert!(!acc.is_enabled());
+        assert_eq!(acc.nearest_matches(&queries, &entries), reference);
+        assert_eq!(acc.last_route, BatchRoute::Cpu);
+
+        #[cfg(not(feature = "gpu"))]
+        {
+            assert!(!probe().feature_compiled);
+            let info = acc.enable();
+            assert!(!info.enabled && !info.available);
+            assert_eq!(acc.nearest_matches(&queries, &entries), reference);
+            assert_eq!(acc.last_route, BatchRoute::Cpu);
+        }
     }
 
     #[test]
@@ -922,6 +1165,177 @@ mod tests {
         eprintln!(
             "[gpu] parity ok on adapter {:?} (worst delta {:.3e})",
             info.adapter, worst
+        );
+    }
+
+    /// Build `listeners` synthetic private lexicons with `per` entries each.
+    /// Entries cluster around a per-listener base context so the grounding
+    /// radius gate (`SAME_MEANING_RADIUS`) is actually exercised.
+    fn synthetic_lexicons<R: Rng>(
+        rng: &mut R,
+        listeners: usize,
+        per: usize,
+        bases: &mut Vec<[i16; CONTEXT_DIM]>,
+    ) -> Vec<crate::sim::proto_language::ProtoLexicon> {
+        use crate::sim::proto_language::{ContextVec, LexEntry, ProtoLexicon, SoundSeq};
+        let mut out = Vec::with_capacity(listeners);
+        for _ in 0..listeners {
+            let base = random_contexts(rng, 1)[0];
+            bases.push(base);
+            let mut lex = ProtoLexicon::new();
+            for _ in 0..per {
+                let mut v = base;
+                for x in v.iter_mut() {
+                    *x = (*x as i32 + rng.gen_range(-100..=100)).clamp(-1000, 1000) as i16;
+                }
+                lex.entries.push(LexEntry {
+                    sound: SoundSeq::random(rng),
+                    context: ContextVec::new(v),
+                    strength: 0.5,
+                    uses: 0,
+                    confidence: 0.5,
+                });
+            }
+            out.push(lex);
+        }
+        out
+    }
+
+    #[test]
+    fn gpu_parity_language_grounding() {
+        use crate::sim::proto_language::{grounding_hints, ContextVec, GroundingHint, SoundSeq};
+        let mut rng = StdRng::seed_from_u64(2024);
+        // 2_560 listeners * 96 entries ≈ 221k ranges, above the dispatch
+        // threshold, so this is the exact shape of a full-population tick.
+        let listeners = 2_560;
+        let per = 96;
+        let mut bases = Vec::with_capacity(listeners);
+        let lexicons = synthetic_lexicons(&mut rng, listeners, per, &mut bases);
+        let mut sounds = Vec::with_capacity(listeners);
+        let mut queries = Vec::with_capacity(listeners);
+        for i in 0..listeners {
+            // Some listeners hear a sound they already know; the rest hear a
+            // novel form and must fall back to distance matching.
+            let sound = if rng.gen_bool(0.1) {
+                let j = rng.gen_range(0..listeners);
+                let k = rng.gen_range(0..per);
+                lexicons[j].entries[k].sound
+            } else {
+                SoundSeq::random(&mut rng)
+            };
+            sounds.push(Some(sound));
+            queries.push(Some(ContextVec::new(bases[i])));
+        }
+
+        let reference: Vec<GroundingHint> = lexicons
+            .iter()
+            .zip(sounds.iter())
+            .zip(queries.iter())
+            .map(|((lex, sound), ctx)| {
+                let exact = lex.exact_sound_index(sound.unwrap());
+                GroundingHint {
+                    exact,
+                    same_meaning: if exact.is_none() {
+                        lex.same_meaning_index(ctx.unwrap())
+                    } else {
+                        None
+                    },
+                }
+            })
+            .collect();
+
+        let mut acc = Accelerator::new();
+        let info = acc.enable();
+        let got = grounding_hints(&lexicons, &sounds, &queries, &mut acc);
+        assert_eq!(got.len(), reference.len());
+        eprintln!(
+            "[gpu] language grounding: adapter={:?} route={:?} pairs={} available={}",
+            info.adapter, acc.last_route, acc.last_batch_pairs, info.available
+        );
+
+        if !info.available {
+            // No adapter: the batch must still be served exactly by the CPU.
+            eprintln!(
+                "[gpu] gpu_parity_language_grounding skipped GPU compare: {}",
+                info.reason.as_deref().unwrap_or("no adapter")
+            );
+            assert_eq!(got, reference);
+            return;
+        }
+
+        let mut matched = 0usize;
+        for (g, r) in got.iter().zip(reference.iter()) {
+            assert_eq!(g.exact, r.exact, "exact sound index must match CPU");
+            match (g.same_meaning, r.same_meaning) {
+                (Some((gi, gd)), Some((ri, rd))) => {
+                    assert_eq!(gi, ri, "nearest context must match CPU");
+                    assert!(
+                        (gd - rd).abs() <= PARITY_TOLERANCE,
+                        "distance parity failed: gpu={gd} cpu={rd}"
+                    );
+                    matched += 1;
+                }
+                (None, None) => {}
+                (g, r) => panic!("same_meaning mismatch: gpu={g:?} cpu={r:?}"),
+            }
+        }
+        assert!(matched > 0, "test must exercise distance matching");
+    }
+
+    #[test]
+    #[ignore = "benchmark; run with --ignored --nocapture"]
+    fn gpu_bench_language_grounding() {
+        // 4_000 queries x 2_000 entries = 8M distance evaluations.
+        let mut rng = StdRng::seed_from_u64(77);
+        let queries = random_contexts(&mut rng, 4_000);
+        let entries = random_contexts(&mut rng, 2_000);
+        let starts = vec![0u32; queries.len()];
+        let lens = vec![entries.len() as u32; queries.len()];
+
+        let mut acc = Accelerator::new();
+        let info = acc.enable();
+        eprintln!(
+            "[bench-language] adapter={:?} backend={:?} available={}",
+            info.adapter, info.backend, info.available
+        );
+
+        let _ = nearest_matches_cpu(&queries, &entries);
+        let t = Instant::now();
+        let cpu = nearest_matches_cpu(&queries, &entries);
+        let cpu_ms = t.elapsed().as_secs_f64() * 1000.0;
+
+        if !info.available {
+            eprintln!(
+                "[bench-language] queries={} entries={} pairs={} cpu={cpu_ms:.3}ms gpu=unavailable ({})",
+                queries.len(),
+                entries.len(),
+                queries.len() * entries.len(),
+                info.reason.as_deref().unwrap_or("no adapter")
+            );
+            return;
+        }
+
+        let _ = acc.nearest_matches_ranged(&queries, &entries, &starts, &lens);
+        let t = Instant::now();
+        let gpu = acc.nearest_matches_ranged(&queries, &entries, &starts, &lens);
+        let gpu_ms = t.elapsed().as_secs_f64() * 1000.0;
+        assert_eq!(gpu.len(), cpu.len());
+        assert_eq!(
+            acc.last_route,
+            BatchRoute::Gpu,
+            "8M pairs must route to the GPU"
+        );
+        let worst = gpu
+            .iter()
+            .zip(cpu.iter())
+            .map(|(g, c)| (g.distance - c.distance).abs())
+            .fold(0.0f32, f32::max);
+        eprintln!(
+            "[bench-language] queries={} entries={} pairs={} cpu={cpu_ms:.3}ms gpu={gpu_ms:.3}ms speedup={:.2}x worst_delta={worst:.2e}",
+            queries.len(),
+            entries.len(),
+            queries.len() * entries.len(),
+            cpu_ms / gpu_ms.max(1e-9)
         );
     }
 
