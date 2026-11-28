@@ -5791,6 +5791,58 @@ mod tests {
     }
 
     #[test]
+    fn half_built_building_survives_save_load() {
+        let path = temp_path("half_built");
+        let mut sim = sample_sim();
+        let mut tribe = test_tribe();
+
+        let rect = TileRect::new(120, 210, 3, 3);
+        let mut site = Building::new(71, BuildingKind::House, rect, Orientation::East);
+        let mut treasury = 500.0_f32;
+        for _ in 0..2 {
+            site.deliver_materials(&mut treasury, 1.0);
+            site.advance_construction(0.5);
+        }
+        let expected_progress = site.progress01();
+        let expected_left = site.construction_left;
+        let expected_stage = site.stage;
+        let expected_phase = site.phase();
+        assert!(
+            expected_progress > 0.0 && expected_progress < 1.0,
+            "fixture must be half built, got {expected_progress}"
+        );
+        tribe.buildings = vec![site];
+        sim.civ.tribes.push(tribe);
+
+        save_world(&path, &sim).expect("save world");
+        let mut loaded = Simulation::new_fresh(sim.seed);
+        load_world(&path, &mut loaded).expect("load world");
+        // The app entry point re-derives the occupancy layer after loading.
+        loaded.rebuild_building_occupancy();
+
+        let b = &loaded.civ.tribes[0].buildings[0];
+        assert_eq!(b.id, 71);
+        assert_eq!(b.footprint, rect);
+        assert!(!b.is_complete());
+        assert!((b.progress01() - expected_progress).abs() < 1e-5);
+        assert!((b.construction_left - expected_left).abs() < 1e-5);
+        assert_eq!(b.stage, expected_stage);
+        assert_eq!(b.phase(), expected_phase);
+
+        // Occupancy is rebuilt from the persisted footprint, so a loaded
+        // half-built site still owns every tile.
+        for oy in 0..rect.h as i32 {
+            for ox in 0..rect.w as i32 {
+                let idx = (rect.y + oy) as usize * crate::sim::planet::GRID_W
+                    + crate::sim::planet::Planet::wrap_x(rect.x + ox);
+                assert_eq!(loaded.planet.building_id[idx], 71);
+            }
+        }
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
     fn economy_and_institutions_round_trip() {
         let path = temp_path("economy_institutions");
         let mut sim = sample_sim();
