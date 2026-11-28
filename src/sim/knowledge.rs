@@ -64,6 +64,13 @@ pub struct Book {
     /// from. The language snapshot is intentionally preserved, so a stolen
     /// book is still foreign and must be deciphered by its new owner.
     pub stolen_from: Option<u32>,
+    /// 0..1 chance the edition's technical claim is wrong. Low-quality scribes
+    /// and careless copying introduce errors; they are not serialized, so a
+    /// loaded world conservatively re-derives them from edition quality.
+    pub errors: f32,
+    /// 0..1 observational corroboration accumulated by readers who checked
+    /// the claim against the world. Enough evidence cancels the errors.
+    pub verified: f32,
 }
 
 impl Book {
@@ -102,6 +109,8 @@ impl Book {
             decipher: 0.0,
             translated: false,
             stolen_from: None,
+            errors: ((1.0 - quality.clamp(0.0, 1.0)) * 0.12).clamp(0.0, 0.20),
+            verified: 0.0,
         }
     }
 
@@ -166,6 +175,68 @@ impl Book {
         }
     }
 
+    /// Residual chance that this edition's claim is wrong after taking
+    /// corroboration into account.
+    pub fn error_rate(&self) -> f32 {
+        (self.errors * (1.0 - self.verified.clamp(0.0, 1.0))).clamp(0.0, 0.75)
+    }
+
+    /// A copy made by an imperfect scribe accumulates errors. Copies share the
+    /// edition, so a mistake enters the textual tradition and is inherited by
+    /// every later reader until somebody checks it against the world.
+    pub fn copy_error(&mut self, scribe_quality: f32) {
+        let q = scribe_quality.clamp(0.0, 1.0);
+        let risk = ((1.0 - q) * 0.035).clamp(0.0, 0.05);
+        self.errors = (self.errors + risk + self.errors * 0.02).min(0.60);
+        self.verified *= 0.85;
+    }
+
+    /// Grounded corroboration. `evidence` 0..1 is how strongly the reader's own
+    /// observation supports the written claim. Repeated evidence erodes the
+    /// error, so a wrong book can be corrected in place by a later generation.
+    pub fn observe(&mut self, evidence: f32) {
+        let e = evidence.clamp(0.0, 1.0);
+        if e <= 0.0 {
+            return;
+        }
+        self.verified = (self.verified + 0.08 + 0.22 * e).min(1.0);
+        self.errors *= (1.0 - 0.12 * e).clamp(0.55, 1.0);
+        if self.verified > 0.70 {
+            self.errors *= 0.88;
+        }
+    }
+
+    /// Read a volume against the reader's own experience.
+    ///
+    /// A corrupt edition may be rejected outright (a wrong claim the scholar
+    /// refuses to copy). That failed reading is itself evidence and gradually
+    /// corrects the book. On a usable reading the claim is corroborated.
+    pub fn read_checked<R: Rng>(
+        &mut self,
+        language: &TribeLanguage,
+        literacy: f32,
+        observation: f32,
+        rng: &mut R,
+    ) -> Option<u16> {
+        if self.discovery == 0 {
+            return None;
+        }
+        let readability = self.readability(language, literacy);
+        if readability < 0.20 {
+            return None;
+        }
+        let obs = observation.clamp(0.0, 1.0);
+        let rate = self.error_rate();
+        if rate > 0.01 && rng.gen_bool((rate * 0.60) as f64) {
+            // Misread: the claim does not survive contact with reality.
+            self.verified = (self.verified + 0.10 + 0.18 * obs).min(1.0);
+            self.errors *= 0.90;
+            return None;
+        }
+        self.observe(0.02 + 0.06 * obs);
+        Some(self.discovery)
+    }
+
     /// Observer-side approximation. This is deliberately not the book's text:
     /// the creatures never wrote English, the inspector is just translating for
     /// the player after the fact.
@@ -201,6 +272,9 @@ impl Book {
         self.language = language.clone();
         self.decipher = 1.0;
         self.translated = true;
+        // Translation is also an editing pass: many scribal errors are caught.
+        self.errors *= 0.35;
+        self.verified = (self.verified + 0.30).min(1.0);
     }
 }
 
@@ -332,6 +406,7 @@ impl Library {
         }
         book.copies += 1;
         book.quality = ((book.quality * 0.85) + quality * 0.15).clamp(0.10, 1.0);
+        book.copy_error(quality);
         true
     }
 
@@ -843,5 +918,56 @@ mod tests {
         let _ = world.raid(7, 1.0, &mut rng);
         let archive = world.archive_mask(7, &lang);
         assert_eq!(archive, 0);
+    }
+
+    #[test]
+    fn books_preserve_errors_and_observation_corrects_them() {
+        let (mut world, lang, mut rng) = world_with_book(21);
+        // A careless copy injects a transcription error into the edition.
+        for _ in 0..4 {
+            world
+                .copy_book(7, 1, 0.12)
+                .expect("copying should find the edition");
+        }
+        let lib = world.libraries_for(7).next().expect("library");
+        let book = &lib.books[0];
+        assert!(book.error_rate() > 0.0, "bad copies must preserve errors");
+        let before = book.error_rate();
+
+        // A scholar checks the claim against the world several times. Each
+        // observation is evidence, so the edition is corrected in place.
+        let mut misreads = 0;
+        for _ in 0..40 {
+            let lib = world.libraries.get_mut(0).expect("library");
+            if lib.books[0]
+                .read_checked(&lang, 1.0, 0.9, &mut rng)
+                .is_none()
+            {
+                misreads += 1;
+            }
+        }
+        let after = world.libraries[0].books[0].error_rate();
+        assert!(
+            after < before * 0.25,
+            "observation must cancel scribal errors: {before} -> {after}"
+        );
+        assert!(misreads > 0, "a corrupt edition should sometimes mislead");
+        assert!(after <= 0.01);
+    }
+
+    #[test]
+    fn a_corrected_edition_reads_cleanly() {
+        let (mut world, lang, mut rng) = world_with_book(22);
+        world
+            .copy_book(7, 1, 0.05)
+            .expect("copying should find the edition");
+        for _ in 0..80 {
+            let _ = world.libraries[0].books[0].read_checked(&lang, 1.0, 1.0, &mut rng);
+        }
+        let lib = world.libraries_for(7).next().expect("library");
+        let book = &lib.books[0];
+        assert!(book.verified > 0.7);
+        assert!(book.error_rate() < 0.02);
+        assert_eq!(book.read(&lang, 1.0), Some(Discovery::Writing as u16));
     }
 }

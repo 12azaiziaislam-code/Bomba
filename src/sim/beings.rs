@@ -14,7 +14,7 @@ use crate::sim::injury::{
 };
 use crate::sim::language::{quantize_word, CommContext, LanguageTracker, Lexicon, WordEntryStats};
 use crate::sim::planet::{Biome, Planet, GRID_H, GRID_W};
-use crate::sim::proto_language::{ContextVec, ProtoLexicon, SoundSeq};
+use crate::sim::proto_language::{ContextVec, ProtoLexicon, SoundSeq, SpeakerProfile};
 use crate::sim::social::{act_term, concept_term, SocialPolicy, Utterance, NUM_TERMS};
 use crate::ui::pixel_sprites::ReactionEmote;
 use rand::rngs::StdRng;
@@ -2790,7 +2790,30 @@ impl BeingsWorld {
                         let proximity = (1.0 - dist / range).clamp(0.0, 1.0);
                         let agreement = (1.0 - speaker_ctx.distance(my_ctx) * 0.7).clamp(-0.5, 1.0);
                         let reward = (agreement * 0.75 + proximity * 0.25).clamp(-0.5, 1.0);
-                        self.proto_lexicons[i].hear(sound, my_ctx, reward);
+                        // Cultural learning is weighted by who is speaking:
+                        // close, successful, more-skilled models are copied
+                        // faithfully, distant or marginal ones noisily.
+                        let prestige = (self.education_level[spk] * 0.50
+                            + (self.wealth[spk] / 60.0).clamp(0.0, 0.30)
+                            + if self.has_tool[spk] { 0.10 } else { 0.0 })
+                        .clamp(0.0, 1.0);
+                        let closeness =
+                            (proximity * 0.65 + self.affection[i] * 0.25 + 0.10).clamp(0.0, 1.0);
+                        let skill_gap = (self.education_level[spk] - self.education_level[i])
+                            .clamp(-1.0, 1.0);
+                        let profile = SpeakerProfile {
+                            prestige,
+                            skill_gap,
+                            closeness,
+                            child: self.age_days[i] < 10.0,
+                        };
+                        self.proto_lexicons[i].hear_from(
+                            sound,
+                            my_ctx,
+                            reward,
+                            profile,
+                            &mut self.rng,
+                        );
                         heard_sound = Some(sound);
                         heard_sound_context = Some(speaker_ctx);
                         heard_sound_reward = reward;
@@ -3084,7 +3107,10 @@ impl BeingsWorld {
                                 .record(k_idx, Outcome::Taught, autonomy_day, 0.6);
                             // Teachers spread priorities and ambition as well
                             // as facts: culture is transmitted with knowledge.
-                            self.autonomy.transmit(k_idx, i, 0.35);
+                            let rel = (1.0 - dist / 12.0).clamp(0.0, 1.0);
+                            let gap = (self.education_level[k_idx] - self.education_level[i])
+                                .clamp(-1.0, 1.0);
+                            self.autonomy.transmit_with(k_idx, i, 0.35, rel, gap);
                         }
                     }
                 }
@@ -3180,7 +3206,10 @@ impl BeingsWorld {
                             .record(i, Outcome::Traded, autonomy_day, 1.0);
                         self.autonomy
                             .record(k_idx, Outcome::Traded, autonomy_day, 0.8);
-                        self.autonomy.transmit(i, k_idx, 0.12);
+                        let rel = (1.0 - dist / 10.5).clamp(0.0, 1.0);
+                        let gap = (self.education_level[i] - self.education_level[k_idx])
+                            .clamp(-1.0, 1.0);
+                        self.autonomy.transmit_with(i, k_idx, 0.12, rel, gap);
                         self.emote[i] = ReactionEmote::Trade;
                         self.emote_timer[i] = 2.8;
                         self.emote[k_idx] = ReactionEmote::Trade;

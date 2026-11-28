@@ -386,6 +386,7 @@ fn read_proto_lexicon<R: Read>(r: &mut R) -> std::io::Result<ProtoLexicon> {
             context,
             strength,
             uses,
+            confidence: strength * 0.5,
         });
     }
     let mut buf8 = [0u8; 8];

@@ -1216,7 +1216,10 @@ impl BeingMind {
         } else {
             0.45 + self.culture_openness * 0.35
         };
-        let w = (s * cultural * (0.35 + self.culture_openness * 0.65)).clamp(0.0, 0.6);
+        // Transmission is not a clean copy: attention noise makes two learners
+        // of the same teacher diverge slightly instead of cloning goals.
+        let jitter = 1.0 + (self.next_unit() - 0.5) * 0.12;
+        let w = (s * cultural * (0.35 + self.culture_openness * 0.65) * jitter).clamp(0.0, 0.6);
         for g in Goal::ALL {
             let i = g.index();
             self.goals[i] =
@@ -1438,6 +1441,27 @@ impl AutonomySystem {
             (&right[0], &mut left[lo])
         };
         learner.absorb(teacher, strength);
+    }
+
+    /// Imitation with variable fidelity. `relationship` is 0..1 closeness and
+    /// `skill_gap` is the model's advantage (positive when the teacher is much
+    /// better). A close, admired, more-skilled model is copied faithfully; a
+    /// distant or marginal one barely moves the learner.
+    pub fn transmit_with(
+        &mut self,
+        from: usize,
+        to: usize,
+        strength: f32,
+        relationship: f32,
+        skill_gap: f32,
+    ) {
+        if from == to || from >= self.minds.len() || to >= self.minds.len() {
+            return;
+        }
+        let attention = relationship.clamp(0.0, 1.0);
+        let gap = skill_gap.clamp(-1.0, 1.0).max(0.0);
+        let fidelity = (0.18 + 0.52 * attention + 0.22 * gap).clamp(0.05, 1.0);
+        self.transmit(from, to, strength * fidelity);
     }
 
     pub fn observe_society(
@@ -1669,6 +1693,40 @@ mod tests {
         assert!(learner.goals[Goal::Status.index()] > status_before);
         assert!(learner.ambition > ambition_before);
         assert_eq!(learner.aspiration, Aspiration::Leader);
+    }
+
+    #[test]
+    fn imitation_fidelity_scales_with_relationship_and_skill_gap() {
+        let mut system = AutonomySystem::new();
+        for id in 0..3u64 {
+            system.push_being(
+                id,
+                Personality::Industrious,
+                CultureStyle::Timberland,
+                42 + id,
+                None,
+            );
+        }
+        {
+            let teacher = system.mind_mut(0).unwrap();
+            teacher.goals[Goal::Status.index()] = 2.4;
+            teacher.ambition = 0.9;
+        }
+        for learner in 1..3 {
+            let m = system.mind_mut(learner).unwrap();
+            m.goals[Goal::Status.index()] = 0.6;
+            m.ambition = 0.1;
+        }
+        // Distant, unimpressive model vs close, much more skilled model.
+        system.transmit_with(0, 1, 0.6, 0.05, 0.0);
+        system.transmit_with(0, 2, 0.6, 0.95, 0.9);
+        let distant = system.goal_weight(1, Goal::Status);
+        let close = system.goal_weight(2, Goal::Status);
+        assert!(
+            close > distant + 0.25,
+            "close/high-skill imitation must be stronger: {distant} vs {close}"
+        );
+        assert!(system.ambition(2) > system.ambition(1));
     }
 
     #[test]
