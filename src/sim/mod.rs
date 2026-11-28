@@ -13,6 +13,7 @@ pub mod language;
 pub mod media;
 pub mod persistence;
 pub mod planet;
+pub mod prerequisites;
 pub mod proto_language;
 pub mod social;
 pub mod solar_system;
@@ -148,6 +149,22 @@ impl Simulation {
         let seed = world_save::read_world_seed(&path)?;
         let mut sim = Self::new_fresh(seed);
         world_save::load_world(&path, &mut sim)?;
+        // The prerequisite ladder is derived state; restore its position from
+        // the saved government so loading a kingdom does not demote it on the
+        // first tick.
+        let saved_tiers: Vec<(u32, civilization::GovType)> = sim
+            .civ
+            .tribes
+            .iter()
+            .map(|t| (t.id, t.gov_type))
+            .collect();
+        for (tribe_id, gov_type) in saved_tiers {
+            if let Some(tier) = gov_type.tier() {
+                sim.civ
+                    .civ_requirements
+                    .seed_government_tier(tribe_id, tier);
+            }
+        }
         sim.rebuild_building_occupancy();
         sim.beings.ensure_health_arrays();
         // LOD metadata is intentionally not stored; rebuild a coherent
