@@ -1,6 +1,8 @@
+mod arabic;
 mod menu;
 pub mod pixel_sprites;
 pub mod render_world;
+mod theme;
 
 use crate::sim::beings::BeingSnapshot;
 use crate::sim::brain::{
@@ -51,6 +53,14 @@ pub enum InspectorTab {
 enum AppScreen {
     Menu,
     Playing,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MenuIcon {
+    NewWorld,
+    Continue,
+    Settings,
+    Exit,
 }
 
 fn world_checkpoint_path() -> std::path::PathBuf {
@@ -107,19 +117,8 @@ pub struct GenesisApp {
 
 impl GenesisApp {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
-        let mut fonts = egui::FontDefinitions::default();
-        fonts.font_data.insert(
-            "arabic_ui".to_owned(),
-            egui::FontData::from_static(include_bytes!("../../assets/fonts/ArabicUI.ttf")).into(),
-        );
-        for family in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
-            fonts
-                .families
-                .entry(family)
-                .or_default()
-                .push("arabic_ui".to_owned());
-        }
-        cc.egui_ctx.set_fonts(fonts);
+        theme::install_fonts(&cc.egui_ctx);
+        theme::apply_theme(&cc.egui_ctx);
 
         let menu_cfg = MenuSettings::load();
         let mut sim = Simulation::new(menu_cfg.seed);
@@ -427,290 +426,438 @@ impl eframe::App for GenesisApp {
         }
 
         // Top Bar
-        egui::TopBottomPanel::top("top_bar").show(ctx, |ui| {
-            ui.horizontal_wrapped(|ui| {
-                ui.heading("GENESIS 2D");
-                if ui
-                    .button("Menu")
-                    .on_hover_text("Save learning and return to the main menu")
+        egui::TopBottomPanel::top("top_bar")
+            .frame(
+                egui::Frame::NONE
+                    .fill(theme::BG_PANEL)
+                    .inner_margin(egui::Margin::symmetric(12, 7)),
+            )
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    let (accent, _) =
+                        ui.allocate_exact_size(Vec2::new(3.0, 26.0), egui::Sense::hover());
+                    ui.painter().rect_filled(accent, 0.0, theme::GOLD);
+                    ui.vertical(|ui| {
+                        ui.label(
+                            RichText::new("GENESIS 2D")
+                                .font(theme::pixel_font(13.0))
+                                .color(theme::GOLD),
+                        );
+                        ui.label(
+                            RichText::new("NEURAL CIVILIZATION LAB")
+                                .font(theme::pixel_soft_font(6.4))
+                                .color(theme::TEXT_FAINT),
+                        );
+                    });
+                    ui.add_space(8.0);
+                    theme::badge(
+                        ui,
+                        if self.sim.paused { "SIM PAUSED" } else { "SIM LIVE" },
+                        if self.sim.paused {
+                            theme::AMBER
+                        } else {
+                            theme::GREEN
+                        },
+                    );
+
+                    ui.with_layout(
+                        egui::Layout::right_to_left(egui::Align::Center),
+                        |ui| {
+                            theme::badge(
+                                ui,
+                                &format!("{:.0} FPS", self.fps_smooth),
+                                if self.fps_smooth >= 45.0 {
+                                    theme::GREEN
+                                } else if self.fps_smooth >= 25.0 {
+                                    theme::AMBER
+                                } else {
+                                    theme::RED
+                                },
+                            );
+                            if theme::tab(
+                                ui,
+                                self.sim.paused,
+                                if self.sim.paused { "RESUME" } else { "PAUSE" },
+                            )
+                            .on_hover_text("Pause or resume the simulation (Space)")
+                            .clicked()
+                            {
+                                self.sim.paused = !self.sim.paused;
+                            }
+                            if theme::tab(ui, false, "MENU")
+                                .on_hover_text("Save learning and return to the main menu")
+                                .clicked()
+                            {
+                                let _ = self.sim.save_world(world_checkpoint_path());
+                                let _ = self.sim.save_learning();
+                                self.remember_runtime_settings();
+                                self.sim.paused = true;
+                                self.screen = AppScreen::Menu;
+                            }
+                        },
+                    );
+                });
+
+                ui.add_space(5.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
+                    ui.label(
+                        RichText::new("TIME")
+                            .font(theme::pixel_soft_font(6.8))
+                            .color(theme::TEXT_FAINT),
+                    );
+                    let years = self.sim.years();
+                    let day_in_year = self.sim.elapsed_days % 365.25;
+                    ui.label(
+                        RichText::new(format!(
+                            "YR {:04}  |  DAY {:05.1}  |  TICK {}",
+                            years.floor() as u64, day_in_year, self.sim.total_ticks
+                        ))
+                        .font(egui::FontId::monospace(10.2))
+                        .color(theme::TEXT),
+                    );
+                    ui.separator();
+                    ui.label(
+                        RichText::new("VIEW")
+                            .font(theme::pixel_soft_font(6.8))
+                            .color(theme::TEXT_FAINT),
+                    );
+                    if theme::tab(
+                        ui,
+                        self.view_mode == ViewMode::SolarSystem,
+                        "SOLAR",
+                    )
                     .clicked()
-                {
-                    let _ = self.sim.save_world(world_checkpoint_path());
-                    let _ = self.sim.save_learning();
-                    self.remember_runtime_settings();
-                    self.sim.paused = true;
-                    self.screen = AppScreen::Menu;
-                }
-                ui.separator();
-
-                let pause_label = if self.sim.paused {
-                    "▶ Resume"
-                } else {
-                    "⏸ Pause"
-                };
-                if ui.button(pause_label).clicked() {
-                    self.sim.paused = !self.sim.paused;
-                }
-
-                ui.label("Speed:");
-                for &(label, speed) in &[
-                    ("1x", 0.2),
-                    ("10x", 2.0),
-                    ("50x", 10.0),
-                    ("250x", 50.0),
-                    ("1000x", 200.0),
-                    ("5000x", 1000.0),
-                    ("25000x", 5000.0),
-                ] {
-                    let selected = !self.sim.paused && (self.sim.time_scale - speed).abs() < 0.01;
-                    if ui.selectable_label(selected, label).clicked() {
-                        self.sim.paused = false;
-                        self.sim.time_scale = speed;
+                    {
+                        self.enter_solar_system();
                     }
-                }
+                    if theme::tab(ui, self.view_mode == ViewMode::EarthSurface, "EARTH")
+                        .clicked()
+                    {
+                        self.enter_earth_surface();
+                    }
+                    if theme::tab(ui, self.view_mode == ViewMode::MoonSurface, "MOON")
+                        .clicked()
+                    {
+                        self.enter_moon_surface();
+                    }
+                    if theme::tab(ui, self.view_mode == ViewMode::MarsSurface, "MARS")
+                        .clicked()
+                    {
+                        self.enter_mars_surface();
+                    }
+                    ui.separator();
+                    ui.label(
+                        RichText::new("WARP")
+                            .font(theme::pixel_soft_font(6.8))
+                            .color(theme::TEXT_FAINT),
+                    );
+                    for &(label, speed) in &[
+                        ("1x", 0.2),
+                        ("10x", 2.0),
+                        ("50x", 10.0),
+                        ("250x", 50.0),
+                        ("1000x", 200.0),
+                        ("5000x", 1000.0),
+                        ("25000x", 5000.0),
+                    ] {
+                        let selected =
+                            !self.sim.paused && (self.sim.time_scale - speed).abs() < 0.01;
+                        if theme::tab(ui, selected, label).clicked() {
+                            self.sim.paused = false;
+                            self.sim.time_scale = speed;
+                        }
+                    }
+                });
 
-                ui.separator();
-                let years = self.sim.years();
-                let day_in_year = self.sim.elapsed_days % 365.25;
-                ui.monospace(format!(
-                    "Yr {:04} | D {:05.1} | T {}",
-                    years.floor() as u64,
-                    day_in_year,
-                    self.sim.total_ticks
-                ));
-
-                ui.separator();
-                if ui
-                    .selectable_label(self.view_mode == ViewMode::SolarSystem, "☀ Solar")
-                    .clicked()
-                {
-                    self.enter_solar_system();
-                }
-                if ui
-                    .selectable_label(self.view_mode == ViewMode::EarthSurface, "🌍 Earth")
-                    .clicked()
-                {
-                    self.enter_earth_surface();
-                }
-                if ui
-                    .selectable_label(self.view_mode == ViewMode::MoonSurface, "🌙 Moon")
-                    .clicked()
-                {
-                    self.enter_moon_surface();
-                }
-                if ui
-                    .selectable_label(self.view_mode == ViewMode::MarsSurface, "🔴 Mars")
-                    .clicked()
-                {
-                    self.enter_mars_surface();
-                }
+                // Hairline with a gold brand tick, painted after layout so it
+                // spans the real panel width at every DPI.
+                let bottom = ui.min_rect().bottom() + 5.0;
+                let left = ui.max_rect().left();
+                let right = ui.max_rect().right();
+                ui.painter().line_segment(
+                    [Pos2::new(left, bottom), Pos2::new(right, bottom)],
+                    Stroke::new(1.0, theme::STROKE_DIM),
+                );
+                ui.painter().line_segment(
+                    [Pos2::new(left, bottom), Pos2::new(left + 120.0, bottom)],
+                    Stroke::new(1.0, theme::GOLD.gamma_multiply(0.6)),
+                );
             });
-        });
+
+        // Bottom status bar
+        egui::TopBottomPanel::bottom("status_bar")
+            .frame(
+                egui::Frame::NONE
+                    .fill(Color32::from_rgb(7, 11, 19))
+                    .inner_margin(egui::Margin::symmetric(12, 4)),
+            )
+            .show(ctx, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    let mode = match self.view_mode {
+                        ViewMode::SolarSystem => "ORBITAL VIEW",
+                        ViewMode::EarthSurface => "EARTH SURFACE",
+                        ViewMode::MoonSurface => "LUNAR SURFACE",
+                        ViewMode::MarsSurface => "MARS SURFACE",
+                    };
+                    theme::badge(ui, mode, theme::CYAN);
+                    ui.label(
+                        RichText::new("SPACE pause  |  DRAG pan  |  WHEEL zoom  |  CLICK inspect")
+                            .font(theme::pixel_soft_font(6.6))
+                            .color(theme::TEXT_FAINT),
+                    );
+                    ui.with_layout(
+                        egui::Layout::right_to_left(egui::Align::Center),
+                        |ui| {
+                            ui.label(
+                                RichText::new(format!(
+                                    "AUTOSAVE 60s  |  v{}  |  SEED {}",
+                                    env!("CARGO_PKG_VERSION"),
+                                    self.sim.seed
+                                ))
+                                .font(egui::FontId::monospace(9.2))
+                                .color(theme::TEXT_FAINT),
+                            );
+                        },
+                    );
+                });
+            });
 
         // Left Panel
         egui::SidePanel::left("telemetry_panel")
             .default_width(292.0)
+            .frame(theme::panel_frame())
             .show(ctx, |ui| {
                 egui::ScrollArea::vertical().show(ui, |ui| {
-                    ui.heading("System Telemetry");
-                    ui.separator();
+                    menu_panel_header(ui, "SYSTEM TELEMETRY", "LIVE FEED", theme::TEAL);
+                    theme::stat_row(
+                        ui,
+                        "Render FPS / Substeps",
+                        &format!("{:.1} (x{})", self.fps_smooth, self.last_substeps),
+                        theme::GREEN,
+                    );
+                    theme::stat_row(
+                        ui,
+                        "Step (Wild / AI)",
+                        &format!(
+                            "{:.2} / {:.2} ms",
+                            self.sim.fauna.last_step_ms, self.sim.beings.last_step_ms
+                        ),
+                        theme::TEXT,
+                    );
+                    theme::stat_row(
+                        ui,
+                        "Humanoid Citizens",
+                        &format!("{}", self.sim.beings.len()),
+                        theme::GOLD,
+                    );
+                    theme::stat_row(
+                        ui,
+                        "Wildlife (H / P / Sea-Air)",
+                        &format!(
+                            "{} / {} / {}",
+                            self.sim.fauna.herbivore_count,
+                            self.sim.fauna.predator_count,
+                            self.sim.fauna.aquatic_aerial_count
+                        ),
+                        theme::TEXT,
+                    );
+                    let land_pct = (self.sim.planet.land_tiles as f32
+                        / (GRID_W * GRID_H) as f32)
+                        * 100.0;
+                    theme::stat_row(
+                        ui,
+                        "Mean Temp / Land",
+                        &format!(
+                            "{:.1} C / {:.0}%",
+                            self.sim.planet.mean_surface_temp_c, land_pct
+                        ),
+                        theme::CYAN,
+                    );
+                    theme::stat_row(
+                        ui,
+                        "Seed / Biomass",
+                        &format!("{} / {:.0}", self.sim.seed, self.sim.planet.total_biomass),
+                        theme::TEXT,
+                    );
 
-                    egui::Grid::new("perf_grid")
-                        .num_columns(2)
-                        .spacing([10.0, 3.0])
-                        .show(ui, |ui| {
-                            ui.label("Render FPS / Substeps:");
-                            ui.monospace(format!(
-                                "{:.1} (x{})",
-                                self.fps_smooth, self.last_substeps
-                            ));
-                            ui.end_row();
-
-                            ui.label("Step (Wild / AI):");
-                            ui.monospace(format!(
-                                "{:.2} / {:.2} ms",
-                                self.sim.fauna.last_step_ms, self.sim.beings.last_step_ms
-                            ));
-                            ui.end_row();
-
-                            ui.label("Humanoid Citizens:");
-                            ui.colored_label(
-                                Color32::from_rgb(255, 210, 75),
-                                format!("{}", self.sim.beings.len()),
-                            );
-                            ui.end_row();
-
-                            ui.label("Wildlife (H / P / Sea-Air):");
-                            ui.monospace(format!(
-                                "{} / {} / {}",
-                                self.sim.fauna.herbivore_count,
-                                self.sim.fauna.predator_count,
-                                self.sim.fauna.aquatic_aerial_count
-                            ));
-                            ui.end_row();
-
-                            ui.label("Mean Temp / Land:");
-                            let land_pct = (self.sim.planet.land_tiles as f32
-                                / (GRID_W * GRID_H) as f32)
-                                * 100.0;
-                            ui.monospace(format!(
-                                "{:.1}°C / {:.0}%",
-                                self.sim.planet.mean_surface_temp_c, land_pct
-                            ));
-                            ui.end_row();
-
-                            ui.label("Seed / Biomass:");
-                            ui.monospace(format!(
-                                "{} / {:.0}",
-                                self.sim.seed, self.sim.planet.total_biomass
-                            ));
-                            ui.end_row();
-                        });
-
-                    ui.add_space(6.0);
-                    ui.heading("Autonomous Intelligence");
-                    ui.separator();
-
-                    egui::Grid::new("ai_grid")
-                        .num_columns(2)
-                        .spacing([10.0, 3.0])
-                        .show(ui, |ui| {
-                            ui.label("Max Gen / Home Births:");
-                            ui.monospace(format!(
-                                "G{} / {}",
-                                self.sim.beings.max_generation, self.sim.beings.home_births
-                            ));
-                            ui.end_row();
-
-                            ui.label("Hidden / Links / Comp:");
-                            ui.monospace(format!(
-                                "{:.2} / {:.1} / {:.1}",
-                                self.sim.beings.avg_hidden_neurons,
-                                self.sim.beings.avg_connections,
-                                self.sim.beings.avg_complexity
-                            ));
-                            ui.end_row();
-
-                            ui.label("Neural Inventions:");
-                            ui.colored_label(
-                                Color32::from_rgb(255, 220, 95),
-                                format!("{}", self.sim.beings.total_inventions),
-                            );
-                            ui.end_row();
-
-                            ui.label("Language Consens:");
-                            ui.colored_label(
-                                Color32::from_rgb(120, 230, 145),
-                                format!(
-                                    "{:.0}% ({}/16 words)",
-                                    self.sim.beings.language_tracker.consensus_score * 100.0,
-                                    self.sim.beings.language_tracker.established_words
-                                ),
-                            );
-                            ui.end_row();
-
-                            ui.label("Speaking / Sick:");
-                            ui.monospace(format!(
-                                "{:.0}% / {} ({:.0}% imm)",
-                                self.sim.beings.signaling_ratio * 100.0,
-                                self.sim.beings.infected_count,
-                                self.sim.beings.avg_immunity * 100.0
-                            ));
-                            ui.end_row();
-
-                            ui.label("Villages / Best Era:");
-                            ui.colored_label(
-                                Color32::from_rgb(130, 210, 255),
-                                format!(
-                                    "{} ({})",
-                                    self.sim.civ.tribes.len(),
-                                    self.sim.civ.highest_era.name()
-                                ),
-                            );
-                            ui.end_row();
-
-                            ui.label("Homes / Votes / Tools:");
-                            ui.monospace(format!(
-                                "{} / {} / {}",
-                                self.sim.civ.total_homes_built,
-                                self.sim.civ.total_elections_held,
-                                self.sim.civ.total_tools_crafted
-                            ));
-                            ui.end_row();
-
-                            ui.label("Trades / Carav / Craft:");
-                            ui.colored_label(
-                                Color32::from_rgb(245, 200, 95),
-                                format!(
-                                    "{} / {} / {}",
-                                    self.sim.beings.total_p2p_trades,
-                                    self.sim.civ.total_caravan_trades,
-                                    self.sim.civ.total_goods_manufactured
-                                ),
-                            );
-                            ui.end_row();
-
-                            ui.label("Academy Grads:");
-                            ui.monospace(format!("{}", self.sim.beings.total_school_graduations));
-                            ui.end_row();
-
-                            ui.label("Space Colonies / Pop:");
-                            ui.colored_label(
-                                Color32::from_rgb(135, 240, 200),
-                                format!(
-                                    "{} ({} pop | {} 🚀)",
-                                    self.sim.space.colonies.len(),
-                                    self.sim.space.total_space_population(),
-                                    self.sim.space.total_launches
-                                ),
-                            );
-                            ui.end_row();
-                        });
+                    theme::section_header_accent(ui, "AUTONOMOUS INTELLIGENCE", theme::VIOLET);
+                    theme::stat_row(
+                        ui,
+                        "Max Gen / Home Births",
+                        &format!(
+                            "G{} / {}",
+                            self.sim.beings.max_generation, self.sim.beings.home_births
+                        ),
+                        theme::TEXT,
+                    );
+                    theme::stat_row(
+                        ui,
+                        "Hidden / Links / Complexity",
+                        &format!(
+                            "{:.2} / {:.1} / {:.1}",
+                            self.sim.beings.avg_hidden_neurons,
+                            self.sim.beings.avg_connections,
+                            self.sim.beings.avg_complexity
+                        ),
+                        theme::TEXT,
+                    );
+                    theme::stat_row(
+                        ui,
+                        "Neural Inventions",
+                        &format!("{}", self.sim.beings.total_inventions),
+                        theme::GOLD,
+                    );
+                    theme::stat_row(
+                        ui,
+                        "Language Consensus",
+                        &format!(
+                            "{:.0}% ({}/16 words)",
+                            self.sim.beings.language_tracker.consensus_score * 100.0,
+                            self.sim.beings.language_tracker.established_words
+                        ),
+                        theme::GREEN,
+                    );
+                    theme::stat_row(
+                        ui,
+                        "Speaking / Sick",
+                        &format!(
+                            "{:.0}% / {} ({:.0}% imm)",
+                            self.sim.beings.signaling_ratio * 100.0,
+                            self.sim.beings.infected_count,
+                            self.sim.beings.avg_immunity * 100.0
+                        ),
+                        theme::TEXT,
+                    );
+                    theme::stat_row(
+                        ui,
+                        "Villages / Best Era",
+                        &format!(
+                            "{} ({})",
+                            self.sim.civ.tribes.len(),
+                            self.sim.civ.highest_era.name()
+                        ),
+                        theme::BLUE,
+                    );
+                    theme::stat_row(
+                        ui,
+                        "Homes / Votes / Tools",
+                        &format!(
+                            "{} / {} / {}",
+                            self.sim.civ.total_homes_built,
+                            self.sim.civ.total_elections_held,
+                            self.sim.civ.total_tools_crafted
+                        ),
+                        theme::TEXT,
+                    );
+                    theme::stat_row(
+                        ui,
+                        "Trades / Caravans / Craft",
+                        &format!(
+                            "{} / {} / {}",
+                            self.sim.beings.total_p2p_trades,
+                            self.sim.civ.total_caravan_trades,
+                            self.sim.civ.total_goods_manufactured
+                        ),
+                        theme::GOLD,
+                    );
+                    theme::stat_row(
+                        ui,
+                        "Academy Grads",
+                        &format!("{}", self.sim.beings.total_school_graduations),
+                        theme::TEXT,
+                    );
+                    theme::stat_row(
+                        ui,
+                        "Space Colonies / Pop",
+                        &format!(
+                            "{} ({} pop | {} launches)",
+                            self.sim.space.colonies.len(),
+                            self.sim.space.total_space_population(),
+                            self.sim.space.total_launches
+                        ),
+                        theme::GREEN,
+                    );
 
                     ui.add_space(5.0);
                     ui.horizontal(|ui| {
-                        ui.label("History:");
+                        ui.label(
+                            RichText::new("HISTORY")
+                                .font(theme::pixel_soft_font(6.6))
+                                .color(theme::TEXT_FAINT),
+                        );
                         if let Some(last) = self.sim.history.back() {
-                            ui.small(format!("({:.1} yr)", last.year));
+                            ui.label(
+                                RichText::new(format!("{:.1} yr", last.year))
+                                    .font(egui::FontId::monospace(9.4))
+                                    .color(theme::TEXT_FAINT),
+                            );
                         }
                     });
-                    ui.horizontal(|ui| {
-                        ui.colored_label(Color32::from_rgb(255, 210, 75), "■ AI");
-                        ui.colored_label(Color32::from_rgb(195, 135, 255), "■ Brain");
-                        ui.colored_label(Color32::from_rgb(255, 95, 180), "■ Sick");
-                        ui.colored_label(Color32::from_rgb(80, 235, 220), "■ Herb");
-                        ui.colored_label(Color32::from_rgb(255, 105, 80), "■ Pred");
+                    ui.horizontal_wrapped(|ui| {
+                        for (color, text) in [
+                            (theme::GOLD, "AI"),
+                            (theme::VIOLET, "Brain"),
+                            (theme::RED, "Sick"),
+                            (theme::TEAL, "Herb"),
+                            (Color32::from_rgb(255, 105, 80), "Pred"),
+                        ] {
+                            let (dot, _) = ui.allocate_exact_size(
+                                Vec2::splat(5.0),
+                                egui::Sense::hover(),
+                            );
+                            ui.painter().rect_filled(dot, 0.0, color);
+                            ui.label(
+                                RichText::new(text)
+                                    .font(theme::pixel_soft_font(6.4))
+                                    .color(theme::TEXT_DIM),
+                            );
+                        }
                     });
                     self.draw_history_chart(ui);
 
-                    ui.add_space(8.0);
-                    ui.heading("Climate, Soil & Wildfires");
-                    ui.separator();
+                    theme::section_header_accent(ui, "CLIMATE, SOIL & WILDFIRES", theme::AMBER);
                     let weather = &self.sim.weather;
-                    ui.monospace(format!(
-                        "Rain {:.0}% | Soil {:.0}% | Food stress {:.0}%",
-                        weather.mean_rainfall * 100.0,
-                        weather.mean_soil_moisture * 100.0,
-                        weather.global_food_pressure * 100.0
-                    ));
-                    ui.monospace(format!(
-                        "Fires {} | Drought days {:.0} | Flood days {:.0}",
-                        weather.total_fires, weather.total_drought_days, weather.total_flood_days
-                    ));
+                    theme::stat_row(
+                        ui,
+                        "Rain / Soil / Food stress",
+                        &format!(
+                            "{:.0}% / {:.0}% / {:.0}%",
+                            weather.mean_rainfall * 100.0,
+                            weather.mean_soil_moisture * 100.0,
+                            weather.global_food_pressure * 100.0
+                        ),
+                        theme::CYAN,
+                    );
+                    theme::stat_row(
+                        ui,
+                        "Fires / Drought / Flood days",
+                        &format!(
+                            "{} / {:.0} / {:.0}",
+                            weather.total_fires,
+                            weather.total_drought_days,
+                            weather.total_flood_days
+                        ),
+                        theme::TEXT,
+                    );
                     if weather.mean_soil_moisture < 0.30 {
                         ui.colored_label(
-                            Color32::from_rgb(230, 170, 70),
+                            theme::AMBER,
                             "DROUGHT: soil moisture below survival threshold",
                         );
                     }
                     if weather.total_flood_days > 0.0 && weather.mean_rainfall > 0.55 {
                         ui.colored_label(
-                            Color32::from_rgb(90, 170, 240),
+                            theme::BLUE,
                             "FLOOD RISK: heavy rain and saturated ground",
                         );
                     }
                     for event in weather.recent_events(4) {
-                        ui.small(format!("Yr {:.1}: {}", event.year, event.message));
+                        ui.label(
+                            RichText::new(format!("Yr {:.1}: {}", event.year, event.message))
+                                .size(10.4)
+                                .color(theme::TEXT_DIM),
+                        );
                     }
                     ui.add_space(4.0);
                     ui.horizontal_wrapped(|ui| {
@@ -733,9 +880,7 @@ impl eframe::App for GenesisApp {
                         }
                     });
 
-                    ui.add_space(8.0);
-                    ui.heading("Hazard & Epidemic Lab");
-                    ui.separator();
+                    theme::section_header_accent(ui, "HAZARD & EPIDEMIC LAB", theme::RED);
                     let cur_yr = self.sim.years();
                     ui.horizontal_wrapped(|ui| {
                         if ui.button("Volcano").clicked() {
@@ -776,10 +921,7 @@ impl eframe::App for GenesisApp {
                         }
                     });
 
-                    ui.add_space(6.0);
-                    ui.heading("Camera & World Controls");
-                    ui.separator();
-
+                    theme::section_header_accent(ui, "CAMERA & WORLD CONTROLS", theme::BLUE);
                     ui.horizontal(|ui| {
                         if ui.button("Smartest Citizen").clicked() {
                             self.focus_smartest_being();
@@ -860,7 +1002,7 @@ impl eframe::App for GenesisApp {
                     );
                     ui.checkbox(&mut self.show_tribes, "Show Villages, Homes & Buildings");
 
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
                         ui.selectable_value(&mut self.overlay, MapOverlay::Biome, "Biomes");
                         ui.selectable_value(&mut self.overlay, MapOverlay::Temperature, "Temp");
                         ui.selectable_value(&mut self.overlay, MapOverlay::Biomass, "Biomass");
@@ -890,10 +1032,16 @@ impl eframe::App for GenesisApp {
         // Right Panel
         egui::SidePanel::right("inspector_panel")
             .default_width(330.0)
+            .frame(theme::panel_frame())
             .show(ctx, |ui| {
                 egui::ScrollArea::vertical().show(ui, |ui| {
-                    ui.heading("Scientific Inspector");
-                    ui.separator();
+                    let mode_label = match self.view_mode {
+                        ViewMode::SolarSystem => "ORBITAL CONSOLE",
+                        ViewMode::EarthSurface => "PLANETARY LAB",
+                        ViewMode::MoonSurface => "LUNAR LAB",
+                        ViewMode::MarsSurface => "MARS LAB",
+                    };
+                    menu_panel_header(ui, "SCIENTIFIC INSPECTOR", mode_label, theme::CYAN);
 
                     match self.view_mode {
                         ViewMode::SolarSystem => {
@@ -907,7 +1055,7 @@ impl eframe::App for GenesisApp {
 
                             if let Some(idx) = self.selected_body_idx {
                                 if let Some(body) = self.sim.solar.bodies.get(idx) {
-                                    ui.heading(body.name);
+                                    theme::content_heading(ui, body.name);
                                     ui.label(format!("Class: {:?}", body.kind));
                                     ui.label(format!("Orbit Radius: {:.2} units", body.orbit_radius));
                                     ui.label(format!("Orbital Period: {:.1} days", body.orbital_period_days));
@@ -935,7 +1083,7 @@ impl eframe::App for GenesisApp {
                                         .collect();
                                     if !body_cols.is_empty() {
                                         ui.add_space(6.0);
-                                        ui.heading("Off-World Colonies");
+                                        theme::content_heading(ui, "Off-World Colonies");
                                         for c in body_cols {
                                             ui.colored_label(
                                                 Color32::from_rgb(c.color[0], c.color[1], c.color[2]),
@@ -958,7 +1106,7 @@ impl eframe::App for GenesisApp {
                         ViewMode::MoonSurface | ViewMode::MarsSurface => {
                             let is_mars = self.view_mode == ViewMode::MarsSurface;
                             let title = if is_mars { "🔴 Mars Surface" } else { "🌙 Moon Surface" };
-                            ui.heading(title);
+                            theme::content_heading(ui, title);
                             if ui.button("☀ Back to Solar System").clicked() {
                                 self.enter_solar_system();
                             }
@@ -987,12 +1135,22 @@ impl eframe::App for GenesisApp {
                                 }
                             });
                             ui.add_space(4.0);
-                            ui.horizontal_wrapped(|ui| {
-                                ui.selectable_value(&mut self.inspector_tab, InspectorTab::Entity, "Citizen");
-                                ui.selectable_value(&mut self.inspector_tab, InspectorTab::Language, "Dict");
-                                ui.selectable_value(&mut self.inspector_tab, InspectorTab::Civilization, "Civ");
-                                ui.selectable_value(&mut self.inspector_tab, InspectorTab::Space, "Space");
-                                ui.selectable_value(&mut self.inspector_tab, InspectorTab::Events, "Events");
+                            ui.scope(|ui| {
+                                ui.spacing_mut().button_padding = Vec2::new(6.0, 4.0);
+                                ui.spacing_mut().item_spacing.x = 3.0;
+                                ui.horizontal_wrapped(|ui| {
+                                    for (tab, label) in [
+                                        (InspectorTab::Entity, "CITIZEN"),
+                                        (InspectorTab::Language, "LEXICON"),
+                                        (InspectorTab::Civilization, "SOCIETY"),
+                                        (InspectorTab::Space, "SPACE"),
+                                        (InspectorTab::Events, "EVENTS"),
+                                    ] {
+                                        if theme::tab(ui, self.inspector_tab == tab, label).clicked() {
+                                            self.inspector_tab = tab;
+                                        }
+                                    }
+                                });
                             });
                             ui.separator();
 
@@ -1021,7 +1179,7 @@ impl eframe::App for GenesisApp {
                                         }
                                     } else if let Some(fid) = self.selected_fauna_id {
                                         if let Some(snap) = self.sim.fauna.snapshot_by_id(fid) {
-                                            ui.heading(format!("Animal #{}", snap.id));
+                                            theme::content_heading(ui, format!("Animal #{}", snap.id));
                                             ui.label(snap.species.name());
                                             ui.label(format!("Generation: {}", snap.generation));
                                             ui.label(format!("Age: {:.1} days", snap.age_days));
@@ -1042,7 +1200,7 @@ impl eframe::App for GenesisApp {
                                     ui.separator();
                                     if let Some((tx, ty)) = self.selected_tile {
                                         let idx = ty * GRID_W + tx;
-                                        ui.heading(format!("Tile ({}, {})", tx, ty));
+                                        theme::content_heading(ui, format!("Tile ({}, {})", tx, ty));
                                         ui.label(format!(
                                             "Biome: {}{}{}",
                                             self.sim.planet.biome[idx].name(),
@@ -1133,30 +1291,18 @@ impl GenesisApp {
 
     fn draw_menu_backdrop(&self, painter: &egui::Painter, rect: Rect) {
         let t = self.anim_time;
+        let horizon = rect.top() + rect.height() * 0.84;
 
-        // 1. Multi-stop astral twilight gradient sky
-        let bands = 16usize;
+        // 1. Dusk gradient, quantized into wide bands so it reads as pixel art
+        // rather than a smooth CSS gradient.
+        let bands = 28usize;
         for b in 0..bands {
             let k0 = b as f32 / bands as f32;
             let k1 = (b + 1) as f32 / bands as f32;
-            let y0 = rect.top() + k0 * rect.height();
-            let y1 = rect.top() + k1 * rect.height() + 1.0;
+            let y0 = rect.top() + k0 * horizon.min(rect.height());
+            let y1 = (rect.top() + k1 * horizon.min(rect.height()) + 1.0).min(rect.bottom());
             let km = (k0 + k1) * 0.5;
-            let col = if km < 0.55 {
-                let f = km / 0.55;
-                Color32::from_rgb(
-                    (5.0 + 9.0 * f) as u8,
-                    (9.0 + 16.0 * f) as u8,
-                    (20.0 + 28.0 * f) as u8,
-                )
-            } else {
-                let f = (km - 0.55) / 0.45;
-                Color32::from_rgb(
-                    (14.0 + 20.0 * f) as u8,
-                    (25.0 + 34.0 * f) as u8,
-                    (48.0 + 40.0 * f) as u8,
-                )
-            };
+            let col = dusk_color(km);
             painter.rect_filled(
                 Rect::from_min_max(Pos2::new(rect.left(), y0), Pos2::new(rect.right(), y1)),
                 0.0,
@@ -1164,25 +1310,109 @@ impl GenesisApp {
             );
         }
 
-        // Soft drifting upper aurora arcs
-        for i in 0..22 {
-            let fx = (i as f32 + 0.5) / 22.0;
-            let px = rect.left() + fx * rect.width();
-            let wave = (fx * 5.2 + t * 0.35).sin() * 18.0 + (fx * 11.0 - t * 0.22).cos() * 8.0;
-            let py = rect.top() + rect.height() * 0.16 + wave;
-            let r = 34.0 + (i % 3) as f32 * 10.0;
-            let col = if i % 2 == 0 {
-                Color32::from_rgba_unmultiplied(45, 195, 165, 10)
+        // 2. A setting pixel sun with a dithered halo. Its horizontal strips are
+        // deliberately snapped to whole pixels to sell the 16-bit aesthetic.
+        let sun_pos = Pos2::new(
+            rect.left() + rect.width() * 0.755,
+            horizon - rect.height() * 0.105,
+        );
+        let sun_r = (rect.height() * 0.085).clamp(34.0, 72.0);
+        for ring in (1..=7).rev() {
+            let rr = sun_r * (1.0 + ring as f32 * 0.22);
+            let alpha = (15 - ring * 2).max(2) as u8;
+            let tint = if ring % 2 == 0 {
+                Color32::from_rgba_unmultiplied(255, 171, 92, alpha)
             } else {
-                Color32::from_rgba_unmultiplied(85, 145, 240, 10)
+                Color32::from_rgba_unmultiplied(255, 211, 138, alpha)
             };
-            painter.circle_filled(Pos2::new(px, py), r, col);
+            painter.circle_filled(sun_pos, rr, tint);
+        }
+        let strips = 18;
+        for s in 0..strips {
+            let k = (s as f32 + 0.5) / strips as f32 * 2.0 - 1.0;
+            let half = (1.0 - k * k).max(0.0).sqrt() * sun_r;
+            let y = sun_pos.y + k * sun_r;
+            let h = (sun_r * 2.0 / strips as f32).ceil();
+            let wobble = if s % 3 == 1 { 2.0 } else { 0.0 };
+            let col = if s % 5 == 0 {
+                Color32::from_rgb(255, 226, 150)
+            } else if s < strips / 2 {
+                Color32::from_rgb(255, 183, 96)
+            } else {
+                Color32::from_rgb(255, 151, 86)
+            };
+            painter.rect_filled(
+                Rect::from_min_max(
+                    Pos2::new(sun_pos.x - half - wobble, y),
+                    Pos2::new(sun_pos.x + half + wobble, y + h),
+                ),
+                0.0,
+                col,
+            );
+        }
+        // Thin cloud bars crossing the lower half of the sun.
+        for (dy, wmul, alpha) in [
+            (0.22_f32, 1.7_f32, 120u8),
+            (0.44, 2.2, 90),
+            (0.65, 1.5, 145),
+        ] {
+            let cy = sun_pos.y + sun_r * dy;
+            let cw = sun_r * wmul;
+            painter.rect_filled(
+                Rect::from_center_size(
+                    Pos2::new(sun_pos.x - sun_r * 0.15, cy),
+                    Vec2::new(cw, 5.0),
+                ),
+                0.0,
+                Color32::from_rgba_unmultiplied(30, 30, 58, alpha),
+            );
+            painter.rect_filled(
+                Rect::from_center_size(
+                    Pos2::new(sun_pos.x + sun_r * 0.55, cy + 9.0),
+                    Vec2::new(cw * 0.55, 3.0),
+                ),
+                0.0,
+                Color32::from_rgba_unmultiplied(255, 212, 160, alpha / 2),
+            );
         }
 
-        // 2. Twinkling multi-tinted starfield + subtle shooting star
+        // 3. Stars, aurora and a rare meteor.
+        let aurora_cols = 56;
+        for i in 0..aurora_cols {
+            let fx = (i as f32 + 0.5) / aurora_cols as f32;
+            let wave = (fx * 5.2 + t * 0.28).sin() * 22.0
+                + (fx * 11.0 - t * 0.19).cos() * 10.0;
+            let band_y = rect.top() + rect.height() * 0.14 + wave;
+            let col = if i % 2 == 0 {
+                Color32::from_rgba_unmultiplied(48, 196, 168, 13)
+            } else {
+                Color32::from_rgba_unmultiplied(92, 143, 240, 11)
+            };
+            let cw = rect.width() / aurora_cols as f32 + 1.0;
+            for row in 0..3 {
+                let yy = band_y + row as f32 * 5.0;
+                painter.rect_filled(
+                    Rect::from_min_size(
+                        Pos2::new(rect.left() + fx * rect.width(), yy),
+                        Vec2::new(cw, 2.0),
+                    ),
+                    0.0,
+                    Color32::from_rgba_unmultiplied(
+                        col.r(),
+                        col.g(),
+                        col.b(),
+                        col.a().saturating_sub(row as u8 * 3),
+                    ),
+                );
+            }
+        }
+
         for (idx, (x, y, r, a)) in self.stars.iter().enumerate() {
-            let px = rect.left() + x * rect.width();
-            let py = rect.top() + y * rect.height() * 0.84;
+            if rect.top() + y * rect.height() * 0.82 > horizon {
+                continue;
+            }
+            let px = (rect.left() + x * rect.width()).round();
+            let py = (rect.top() + y * rect.height() * 0.82).round();
             let twinkle = (t * 2.1 + idx as f32 * 0.73).sin() * 48.0;
             let alpha = (*a as f32 + twinkle).clamp(35.0, 250.0) as u8;
             let col = match idx % 7 {
@@ -1190,25 +1420,130 @@ impl GenesisApp {
                 1 | 2 => Color32::from_rgba_unmultiplied(165, 215, 255, alpha),
                 _ => Color32::from_rgba_unmultiplied(228, 236, 252, alpha),
             };
-            painter.circle_filled(Pos2::new(px, py), *r * 0.85, col);
+            painter.rect_filled(
+                Rect::from_center_size(Pos2::new(px, py), Vec2::splat(*r * 1.3)),
+                0.0,
+                col,
+            );
         }
 
-        let meteor_cycle = (t * 0.16).fract();
-        if meteor_cycle < 0.22 {
-            let p = meteor_cycle / 0.22;
+        let meteor_cycle = (t * 0.13).fract();
+        if meteor_cycle < 0.16 {
+            let p = meteor_cycle / 0.16;
             let head = Pos2::new(
-                rect.left() + rect.width() * (0.18 + p * 0.36),
-                rect.top() + rect.height() * (0.08 + p * 0.14),
+                rect.left() + rect.width() * (0.22 + p * 0.30),
+                rect.top() + rect.height() * (0.10 + p * 0.12),
             );
-            let tail = head - Vec2::new(58.0, 22.0);
+            let tail = head - Vec2::new(72.0, 26.0);
             painter.line_segment(
                 [tail, head],
-                Stroke::new(1.6, Color32::from_rgba_unmultiplied(185, 230, 255, 140)),
+                Stroke::new(1.2, Color32::from_rgba_unmultiplied(185, 230, 255, 130)),
             );
-            painter.circle_filled(head, 2.2, Color32::from_rgb(245, 250, 255));
+            painter.rect_filled(
+                Rect::from_center_size(head, Vec2::splat(3.0)),
+                0.0,
+                Color32::from_rgb(245, 250, 255),
+            );
         }
 
-        // 3. Celestial Showcase using real pixel-art planets & spacecraft
+        // 4. Drifting pixel cloud banks, layered for depth.
+        for (idx, (fy, speed, width_mul, alpha)) in [
+            (0.20_f32, 0.010_f32, 0.16_f32, 30u8),
+            (0.31, 0.016, 0.22, 24),
+            (0.47, 0.008, 0.30, 20),
+            (0.60, 0.012, 0.20, 18),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let drift = ((t * speed + idx as f32 * 0.31).fract() * 1.4 - 0.2) * rect.width();
+            let bx = rect.left() + drift;
+            let by = rect.top() + rect.height() * fy;
+            let bw = rect.width() * width_mul;
+            let col = Color32::from_rgba_unmultiplied(190, 202, 236, alpha);
+            painter.rect_filled(Rect::from_min_size(Pos2::new(bx, by), Vec2::new(bw, 3.0)), 0.0, col);
+            painter.rect_filled(
+                Rect::from_min_size(Pos2::new(bx + bw * 0.18, by + 3.0), Vec2::new(bw * 0.62, 3.0)),
+                0.0,
+                col.gamma_multiply(0.7),
+            );
+            painter.rect_filled(
+                Rect::from_min_size(Pos2::new(bx + bw * 0.34, by - 3.0), Vec2::new(bw * 0.30, 3.0)),
+                0.0,
+                col.gamma_multiply(0.5),
+            );
+        }
+
+        // 5. Distant city: a low, twinkling skyline tucked between the fog and
+        // the mountain silhouettes.
+        let city_base = horizon - 3.0;
+        for i in 0..46 {
+            let seed = ((i * 73 + 19) % 101) as f32 / 101.0;
+            let seed2 = ((i * 37 + 7) % 61) as f32 / 61.0;
+            let x = rect.left() + rect.width() * (0.035 + i as f32 * 0.0208);
+            let w = 8.0 + seed * 14.0;
+            let h = 12.0 + seed2 * 54.0 + if i % 7 == 0 { 22.0 } else { 0.0 };
+            let b = Rect::from_min_max(
+                Pos2::new(x, city_base - h),
+                Pos2::new(x + w, city_base),
+            );
+            painter.rect_filled(b, 0.0, Color32::from_rgb(13, 21, 38));
+            painter.rect_filled(
+                Rect::from_min_max(b.min, Pos2::new(b.max.x, b.min.y + 2.0)),
+                0.0,
+                Color32::from_rgb(27, 39, 62),
+            );
+            if i % 9 == 3 {
+                painter.rect_filled(
+                    Rect::from_min_size(Pos2::new(x + w * 0.45, b.min.y - 8.0), Vec2::new(2.0, 8.0)),
+                    0.0,
+                    Color32::from_rgb(18, 27, 46),
+                );
+                let bl = ((t * 1.8 + i as f32).sin() * 0.5 + 0.5) * 255.0;
+                painter.rect_filled(
+                    Rect::from_center_size(Pos2::new(x + w * 0.45, b.min.y - 9.0), Vec2::splat(2.0)),
+                    0.0,
+                    Color32::from_rgba_unmultiplied(255, 96, 84, (bl * 0.65) as u8),
+                );
+            }
+            // Lit windows in warm and cool clusters.
+            let cols = (w / 4.0) as usize;
+            let rows = (h / 6.0) as usize;
+            for gy in 0..rows {
+                for gx in 0..cols {
+                    let lit = (i * 17 + gx * 7 + gy * 13) % 11;
+                    if lit < 2 {
+                        continue;
+                    }
+                    let wx = x + 2.0 + gx as f32 * 4.0;
+                    let wy = b.min.y + 4.0 + gy as f32 * 6.0;
+                    let col = if lit % 5 == 0 {
+                        Color32::from_rgba_unmultiplied(124, 211, 238, 185)
+                    } else {
+                        Color32::from_rgba_unmultiplied(255, 201, 112, 165)
+                    };
+                    painter.rect_filled(
+                        Rect::from_min_size(Pos2::new(wx, wy), Vec2::new(1.5, 2.0)),
+                        0.0,
+                        col,
+                    );
+                }
+            }
+        }
+        // Haze that separates the city from the foreground ridges.
+        for band in 0..5 {
+            let y = city_base - 50.0 + band as f32 * 13.0;
+            painter.rect_filled(
+                Rect::from_min_max(
+                    Pos2::new(rect.left(), y),
+                    Pos2::new(rect.right(), y + 7.0),
+                ),
+                0.0,
+                Color32::from_rgba_unmultiplied(75, 104, 148, 8 + band as u8 * 2),
+            );
+        }
+
+        // 6. Celestial Showcase using real pixel-art planets & spacecraft
         let ground_top = rect.bottom() - 92.0;
         let orb_center = Pos2::new(rect.right() - rect.width() * 0.13, rect.top() + 128.0);
         if let Some(at) = &self.atlas {
@@ -1280,54 +1615,117 @@ impl GenesisApp {
             );
         }
 
-        // 4. Layered Mountain Silhouettes & Starlit Sea Horizon
-        let mountain_peaks = [
-            (0.00_f32, 0.0_f32),
-            (0.08, 62.0),
-            (0.17, 28.0),
-            (0.28, 78.0),
-            (0.39, 34.0),
-            (0.51, 56.0),
-            (0.64, 24.0),
-            (0.75, 84.0),
-            (0.87, 42.0),
-            (0.95, 68.0),
-            (1.00, 12.0),
+        // 7. Three mountain ridges with atmospheric haze between them.
+        let ridge_layers: [(f32, Color32); 3] = [
+            (1.00, Color32::from_rgb(25, 37, 64)),
+            (0.72, Color32::from_rgb(15, 25, 43)),
+            (0.48, Color32::from_rgb(8, 15, 27)),
         ];
-        for i in 0..(mountain_peaks.len() - 1) {
-            let (fx0, h0) = mountain_peaks[i];
-            let (fx1, h1) = mountain_peaks[i + 1];
-            let x0 = rect.left() + fx0 * rect.width();
-            let x1 = rect.left() + fx1 * rect.width();
-            let poly = vec![
-                Pos2::new(x0, ground_top + 2.0),
-                Pos2::new(x0, ground_top - h0),
-                Pos2::new(x1, ground_top - h1),
-                Pos2::new(x1, ground_top + 2.0),
-            ];
-            painter.add(egui::Shape::convex_polygon(
-                poly,
-                Color32::from_rgb(13, 25, 44),
-                Stroke::NONE,
-            ));
+        let peaks = [
+            (0.00_f32, 18.0_f32),
+            (0.055, 58.0),
+            (0.11, 34.0),
+            (0.18, 76.0),
+            (0.245, 44.0),
+            (0.31, 88.0),
+            (0.37, 36.0),
+            (0.44, 66.0),
+            (0.51, 42.0),
+            (0.58, 82.0),
+            (0.645, 30.0),
+            (0.71, 62.0),
+            (0.775, 40.0),
+            (0.84, 74.0),
+            (0.905, 32.0),
+            (0.96, 56.0),
+            (1.00, 22.0),
+        ];
+        for (layer, (scale, color)) in ridge_layers.iter().enumerate() {
+            let base = ground_top + 3.0 + layer as f32 * 4.0;
+            for i in 0..(peaks.len() - 1) {
+                let (fx0, h0) = peaks[i];
+                let (fx1, h1) = peaks[i + 1];
+                // Shifted sampling gives each layer its own silhouette while
+                // retaining the same authored rhythm.
+                let s0 = (h0 * scale + (fx0 * 7.3 + layer as f32 * 1.7).sin() * 12.0)
+                    .max(4.0);
+                let s1 = (h1 * scale + (fx1 * 7.3 + layer as f32 * 1.7).sin() * 12.0)
+                    .max(4.0);
+                let x0 = rect.left() + fx0 * rect.width();
+                let x1 = rect.left() + fx1 * rect.width();
+                let poly = vec![
+                    Pos2::new(x0, base),
+                    Pos2::new(x0, base - s0),
+                    Pos2::new(x1, base - s1),
+                    Pos2::new(x1, base),
+                ];
+                painter.add(egui::Shape::convex_polygon(poly, *color, Stroke::NONE));
+            }
+            // Fog bank pooled at the foot of each ridge.
+            let fog_alpha = 13 - layer as u8 * 2;
+            painter.rect_filled(
+                Rect::from_min_max(
+                    Pos2::new(rect.left(), base - 18.0),
+                    Pos2::new(rect.right(), base + 8.0),
+                ),
+                0.0,
+                Color32::from_rgba_unmultiplied(118, 146, 180, fog_alpha),
+            );
+            for band in 0..3 {
+                let y = base - 30.0 + band as f32 * 11.0;
+                painter.rect_filled(
+                    Rect::from_min_max(
+                        Pos2::new(rect.left(), y),
+                        Pos2::new(rect.right(), y + 4.0),
+                    ),
+                    0.0,
+                    Color32::from_rgba_unmultiplied(110, 138, 178, 7 + layer as u8 * 2),
+                );
+            }
         }
 
         // Starlit bay & lower shoreline banks
         painter.rect_filled(
             Rect::from_min_max(Pos2::new(rect.left(), ground_top), rect.right_bottom()),
             0.0,
-            Color32::from_rgb(11, 30, 48),
+            Color32::from_rgb(10, 28, 45),
         );
+        // Warm sun reflection across the water.
+        for r in 0..12 {
+            let w = 70.0 - r as f32 * 4.5;
+            let y = ground_top + 6.0 + r as f32 * 5.0;
+            painter.rect_filled(
+                Rect::from_center_size(
+                    Pos2::new(sun_pos.x + (r as f32 * 1.7).sin() * 7.0, y),
+                    Vec2::new(w.max(8.0), 2.0),
+                ),
+                0.0,
+                Color32::from_rgba_unmultiplied(255, 175, 98, 30 - r as u8 * 2),
+            );
+        }
         // Shimmering ocean wave glints
-        for w in 0..26 {
-            let fx = (w as f32 + 0.3) / 26.0;
+        for w in 0..30 {
+            let fx = (w as f32 + 0.3) / 30.0;
             let shift = (t * 0.8 + w as f32).sin() * 6.0;
             let wx = rect.left() + fx * rect.width() + shift;
-            let wy = ground_top + 14.0 + ((w * 19) % 52) as f32;
+            let wy = ground_top + 14.0 + ((w * 19) % 60) as f32;
             painter.rect_filled(
                 Rect::from_min_size(Pos2::new(wx, wy), Vec2::new(14.0, 2.0)),
                 0.0,
                 Color32::from_rgba_unmultiplied(92, 168, 224, 38),
+            );
+        }
+        // Low drifting fog over the bay.
+        for band in 0..6 {
+            let y = ground_top + 20.0 + band as f32 * 13.0;
+            let drift = ((t * 0.006 + band as f32 * 0.17).fract() - 0.5) * 80.0;
+            painter.rect_filled(
+                Rect::from_min_max(
+                    Pos2::new(rect.left() + drift, y),
+                    Pos2::new(rect.right() + drift, y + 5.0),
+                ),
+                0.0,
+                Color32::from_rgba_unmultiplied(126, 162, 198, 9),
             );
         }
 
@@ -1470,500 +1868,472 @@ impl GenesisApp {
                 .metadata()
                 .map(|m| m.is_file() && m.len() > 0)
                 .unwrap_or(false);
+
         let mut start_new_world = false;
         let mut continue_world = false;
+        let mut exit_app = false;
+        let mut settings_open = self.menu_settings_open;
+
+        // Keyboard-first access. No text fields are focused on this screen, so
+        // plain key presses are safe and discoverable from the card badges.
+        let (enter, c_key, s_key, escape) = ctx.input(|i| {
+            (
+                i.key_pressed(egui::Key::Enter),
+                i.key_pressed(egui::Key::C),
+                i.key_pressed(egui::Key::S),
+                i.key_pressed(egui::Key::Escape),
+            )
+        });
+        let typing = ctx.wants_keyboard_input();
+        if enter && !settings_open && !typing {
+            start_new_world = true;
+        }
+        if c_key && has_save && !settings_open && !typing {
+            continue_world = true;
+        }
+        if s_key && !typing {
+            settings_open = !settings_open;
+        }
+        if escape && settings_open {
+            settings_open = false;
+        }
+
+        let menu_cfg = self.menu_cfg.clone();
+        let learned_n = self.sim.learning_loaded;
+        let preview_seed = self.menu_cfg.seed;
+        let max_cit = self.menu_cfg.max_citizens;
+        let init_speed = self.menu_cfg.initial_speed;
 
         egui::CentralPanel::default()
-            .frame(egui::Frame::NONE.fill(Color32::from_rgb(5, 9, 20)))
+            .frame(egui::Frame::NONE.fill(theme::BG_VOID))
             .show(ctx, |ui| {
                 let rect = ui.max_rect();
                 self.draw_menu_backdrop(ui.painter(), rect);
 
-                let gold = Color32::from_rgb(255, 215, 110);
-                let sky_text = Color32::from_rgb(186, 210, 236);
-                let muted = Color32::from_rgb(142, 160, 188);
-                let green = Color32::from_rgb(112, 228, 158);
-                let panel_fill = Color32::from_rgba_unmultiplied(10, 17, 32, 232);
-                let panel_stroke = Stroke::new(1.2, Color32::from_rgba_unmultiplied(78, 126, 182, 130));
-                let card_radius = egui::CornerRadius::same(12);
-                let btn_radius = egui::CornerRadius::same(8);
+                let avail_w = rect.width();
+                let avail_h = rect.height();
+                let content_w = (avail_w - 36.0).clamp(320.0, 1080.0);
+                let dense = avail_h < 820.0;
+                let top_pad = if dense {
+                    ((avail_h - 560.0) * 0.12).clamp(2.0, 10.0)
+                } else {
+                    ((avail_h - 548.0) * 0.34).clamp(8.0, 48.0)
+                };
+                let two_col = content_w >= 900.0 && avail_h >= 540.0;
+                let single_w = content_w.min(620.0);
 
                 egui::ScrollArea::vertical()
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
                         ui.vertical_centered(|ui| {
-                            let top_pad = ((rect.height() - 560.0) * 0.34).clamp(18.0, 64.0);
                             ui.add_space(top_pad);
-
-                            // Hero Header Badge + Title + Crisp English Subtitle
-                            egui::Frame::NONE
-                                .fill(Color32::from_rgba_unmultiplied(18, 36, 62, 210))
-                                .stroke(Stroke::new(1.0, Color32::from_rgba_unmultiplied(92, 168, 226, 120)))
-                                .corner_radius(egui::CornerRadius::same(14))
-                                .inner_margin(egui::Margin::symmetric(14, 4))
-                                .show(ui, |ui| {
-                                    ui.label(
-                                        RichText::new(format!(
-                                            "NEURAL WORLD SANDBOX  |  v{}",
-                                            env!("CARGO_PKG_VERSION")
-                                        ))
-                                        .size(11.0)
-                                        .strong()
-                                        .color(Color32::from_rgb(138, 210, 248)),
-                                    );
-                                });
-
-                            ui.add_space(6.0);
-                            let title_resp = ui.label(
-                                RichText::new("GENESIS 2D")
-                                    .size(58.0)
-                                    .strong()
-                                    .color(gold),
-                            );
-                            // Crisp subtle golden underline accent under hero title
-                            let ul_y = title_resp.rect.bottom() + 2.0;
-                            ui.painter().line_segment(
-                                [
-                                    Pos2::new(title_resp.rect.center().x - 84.0, ul_y),
-                                    Pos2::new(title_resp.rect.center().x + 84.0, ul_y),
-                                ],
-                                Stroke::new(2.0, Color32::from_rgba_unmultiplied(255, 215, 110, 140)),
-                            );
-
-                            ui.add_space(6.0);
-                            ui.label(
-                                RichText::new(
-                                    "A living civilization shaped by neural minds, emergent language, trade & the stars",
-                                )
-                                .size(15.5)
-                                .color(sky_text),
-                            );
-                            ui.add_space(22.0);
-
-                            let two_col = rect.width() >= 860.0;
-                            let content_w = if two_col { 796.0 } else { 390.0 };
-
                             ui.allocate_ui_with_layout(
                                 Vec2::new(content_w, 0.0),
                                 egui::Layout::top_down(egui::Align::Center),
                                 |ui| {
-                                    let render_nav_card = |ui: &mut egui::Ui,
-                                                           start_new: &mut bool,
-                                                           cont: &mut bool,
-                                                           settings_open: &mut bool,
-                                                           preview_seed: u64,
-                                                           max_cit: usize,
-                                                           init_spd: f64,
-                                                           learned_n: usize| {
-                                        egui::Frame::NONE
-                                            .fill(panel_fill)
-                                            .stroke(panel_stroke)
-                                            .corner_radius(card_radius)
-                                            .inner_margin(egui::Margin::same(20))
-                                            .show(ui, |ui| {
-                                                ui.set_width(316.0);
-                                                ui.label(
-                                                    RichText::new("COMMAND DECK")
-                                                        .size(11.0)
-                                                        .strong()
-                                                        .color(Color32::from_rgb(130, 175, 220)),
-                                                );
-                                                ui.add_space(10.0);
-
-                                                if ui
-                                                    .add_sized(
-                                                        [316.0, 48.0],
-                                                        egui::Button::new(
-                                                            RichText::new(">  New World")
-                                                                .size(18.0)
-                                                                .strong()
-                                                                .color(Color32::from_rgb(238, 252, 244)),
-                                                        )
-                                                        .fill(Color32::from_rgb(24, 92, 68))
-                                                        .stroke(Stroke::new(1.2, Color32::from_rgb(92, 212, 152)))
-                                                        .corner_radius(btn_radius),
-                                                    )
-                                                    .clicked()
-                                                {
-                                                    *start_new = true;
-                                                }
-                                                ui.add_space(8.0);
-
-                                                let cont_fill = if has_save {
-                                                    Color32::from_rgb(26, 48, 82)
-                                                } else {
-                                                    Color32::from_rgb(20, 26, 38)
-                                                };
-                                                let cont_stroke = if has_save {
-                                                    Stroke::new(1.1, Color32::from_rgb(96, 156, 228))
-                                                } else {
-                                                    Stroke::new(1.0, Color32::from_rgb(48, 58, 76))
-                                                };
-                                                let cont_txt = if has_save {
-                                                    Color32::from_rgb(225, 240, 255)
-                                                } else {
-                                                    muted
-                                                };
-                                                let cont_btn = ui
-                                                    .add_enabled(
-                                                        has_save,
-                                                        egui::Button::new(
-                                                            RichText::new(">  Continue Checkpoint")
-                                                                .size(16.5)
-                                                                .color(cont_txt),
-                                                        )
-                                                        .fill(cont_fill)
-                                                        .stroke(cont_stroke)
-                                                        .corner_radius(btn_radius)
-                                                        .min_size(Vec2::new(316.0, 44.0)),
-                                                    )
-                                                    .on_disabled_hover_text(
-                                                        "No saved brain checkpoint yet — start a New World first.",
-                                                    );
-                                                if cont_btn.clicked() {
-                                                    *cont = true;
-                                                }
-                                                if !has_save {
-                                                    ui.small(
-                                                        RichText::new("Start a New World first to create a checkpoint.")
-                                                            .color(muted),
-                                                    );
-                                                }
-                                                ui.add_space(8.0);
-
-                                                let set_lbl = if *settings_open {
-                                                    "[-]  World Settings (Active)"
-                                                } else {
-                                                    "[+]  World Settings"
-                                                };
-                                                let set_stroke = if *settings_open {
-                                                    Stroke::new(1.2, Color32::from_rgb(95, 195, 240))
-                                                } else {
-                                                    Stroke::new(1.0, Color32::from_rgb(66, 86, 118))
-                                                };
-                                                if ui
-                                                    .add_sized(
-                                                        [316.0, 40.0],
-                                                        egui::Button::new(
-                                                            RichText::new(set_lbl)
-                                                                .size(15.5)
-                                                                .color(sky_text),
-                                                        )
-                                                        .fill(Color32::from_rgb(20, 31, 52))
-                                                        .stroke(set_stroke)
-                                                        .corner_radius(btn_radius),
-                                                    )
-                                                    .clicked()
-                                                {
-                                                    *settings_open = !*settings_open;
-                                                }
-                                                ui.add_space(8.0);
-
-                                                if ui
-                                                    .add_sized(
-                                                        [316.0, 36.0],
-                                                        egui::Button::new(
-                                                            RichText::new("Exit")
-                                                                .size(14.5)
-                                                                .color(Color32::from_rgb(210, 178, 178)),
-                                                        )
-                                                        .fill(Color32::from_rgb(28, 22, 32))
-                                                        .stroke(Stroke::new(1.0, Color32::from_rgb(82, 56, 68)))
-                                                        .corner_radius(btn_radius),
-                                                    )
-                                                    .clicked()
-                                                {
-                                                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-                                                }
-
-                                                ui.add_space(12.0);
-                                                ui.separator();
-                                                ui.add_space(6.0);
-                                                ui.small(
-                                                    RichText::new(format!(
-                                                        "Seed #{}  |  Cap {}  |  Start {:.0}x",
-                                                        preview_seed,
-                                                        max_cit,
-                                                        init_spd / 0.2
-                                                    ))
-                                                    .color(muted),
-                                                );
-                                                if learned_n > 0 {
-                                                    ui.small(
-                                                        RichText::new(format!(
-                                                            "Checkpoint ready: {} evolved minds",
-                                                            learned_n
-                                                        ))
-                                                        .color(green),
-                                                    );
-                                                }
-                                            });
-                                    };
+                                    menu_hero(
+                                        ui,
+                                        preview_seed,
+                                        max_cit,
+                                        init_speed,
+                                        learned_n,
+                                        dense,
+                                    );
+                                    ui.add_space(if dense { 9.0 } else { 14.0 });
 
                                     if two_col {
+                                        let gap = 18.0;
+                                        let left_w = (content_w * 0.455).clamp(382.0, 500.0);
+                                        let right_w = (content_w - left_w - gap).max(340.0);
                                         ui.horizontal_top(|ui| {
-                                            render_nav_card(
-                                                ui,
-                                                &mut start_new_world,
-                                                &mut continue_world,
-                                                &mut self.menu_settings_open,
-                                                self.menu_cfg.seed,
-                                                self.menu_cfg.max_citizens,
-                                                self.menu_cfg.initial_speed,
-                                                self.sim.learning_loaded,
+                                            ui.spacing_mut().item_spacing.x = 0.0;
+                                            ui.allocate_ui_with_layout(
+                                                Vec2::new(left_w, 0.0),
+                                                egui::Layout::top_down(egui::Align::Min),
+                                                |ui| {
+                                                    menu_nav_card(
+                                                        ui,
+                                                        left_w,
+                                                        has_save,
+                                                        &mut settings_open,
+                                                        &mut start_new_world,
+                                                        &mut continue_world,
+                                                        &mut exit_app,
+                                                        &menu_cfg,
+                                                        learned_n,
+                                                        dense,
+                                                    );
+                                                },
                                             );
-                                            ui.add_space(16.0);
-                                            if self.menu_settings_open {
-                                                self.draw_menu_settings(ui);
-                                            } else {
-                                                self.draw_menu_world_preview(ui);
-                                            }
+                                            ui.add_space(gap);
+                                            ui.allocate_ui_with_layout(
+                                                Vec2::new(right_w, 0.0),
+                                                egui::Layout::top_down(egui::Align::Min),
+                                                |ui| {
+                                                    if settings_open {
+                                                        self.draw_menu_settings(ui, right_w);
+                                                    } else {
+                                                        self.draw_menu_world_preview(ui, right_w, dense);
+                                                    }
+                                                },
+                                            );
                                         });
                                     } else {
-                                        render_nav_card(
-                                            ui,
-                                            &mut start_new_world,
-                                            &mut continue_world,
-                                            &mut self.menu_settings_open,
-                                            self.menu_cfg.seed,
-                                            self.menu_cfg.max_citizens,
-                                            self.menu_cfg.initial_speed,
-                                            self.sim.learning_loaded,
+                                        ui.allocate_ui_with_layout(
+                                            Vec2::new(single_w, 0.0),
+                                            egui::Layout::top_down(egui::Align::Min),
+                                            |ui| {
+                                                menu_nav_card(
+                                                    ui,
+                                                    single_w,
+                                                    has_save,
+                                                    &mut settings_open,
+                                                    &mut start_new_world,
+                                                    &mut continue_world,
+                                                    &mut exit_app,
+                                                    &menu_cfg,
+                                                    learned_n,
+                                                    dense,
+                                                );
+                                                ui.add_space(12.0);
+                                                if settings_open {
+                                                    self.draw_menu_settings(ui, single_w);
+                                                } else {
+                                                    self.draw_menu_world_preview(ui, single_w, dense);
+                                                }
+                                            },
                                         );
-                                        ui.add_space(12.0);
-                                        if self.menu_settings_open {
-                                            self.draw_menu_settings(ui);
-                                        } else {
-                                            self.draw_menu_world_preview(ui);
-                                        }
                                     }
+
+                                    ui.add_space(10.0);
+                                    menu_footer(ui);
+                                    ui.add_space(16.0);
                                 },
                             );
-
-                            ui.add_space(26.0);
-                            ui.label(
-                                RichText::new(
-                                    "Genesis 2D  |  Rust + egui  |  Procedural Solar System, Hebbian Neural Minds, Emergent Language & Space Colonies",
-                                )
-                                .size(11.0)
-                                .color(Color32::from_rgb(122, 138, 165)),
-                            );
-                            ui.add_space(16.0);
                         });
                     });
             });
 
-        if start_new_world {
-            self.launch_world(true);
+        self.menu_settings_open = settings_open;
+        if exit_app {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
         if continue_world {
             self.launch_world(false);
+        } else if start_new_world {
+            self.launch_world(true);
         }
     }
 
-    fn draw_menu_world_preview(&mut self, ui: &mut egui::Ui) {
-        let panel_fill = Color32::from_rgba_unmultiplied(10, 17, 32, 232);
-        let panel_stroke = Stroke::new(1.2, Color32::from_rgba_unmultiplied(78, 126, 182, 130));
-        let dim = Color32::from_rgb(142, 160, 188);
-
+    fn draw_menu_world_preview(&mut self, ui: &mut egui::Ui, width: f32, dense: bool) {
+        let pad = if dense { 10.0 } else { 14.0 };
+        let inner_w = (width - pad * 2.0).max(300.0);
         egui::Frame::NONE
-            .fill(panel_fill)
-            .stroke(panel_stroke)
-            .corner_radius(egui::CornerRadius::same(12))
-            .inner_margin(egui::Margin::same(18))
+            .fill(Color32::from_rgba_unmultiplied(9, 15, 27, 243))
+            .stroke(Stroke::new(1.1, theme::STROKE))
+            .corner_radius(egui::CornerRadius::same(6))
+            .inner_margin(egui::Margin::same(pad as i8))
             .show(ui, |ui| {
-                ui.set_width(384.0);
+                ui.set_width(inner_w);
+                menu_panel_header(
+                    ui,
+                    "WORLD PREVIEW",
+                    if self.sim.learning_loaded > 0 {
+                        "CHECKPOINT READY"
+                    } else {
+                        "LIVE GENERATION"
+                    },
+                    theme::CYAN,
+                );
+
                 ui.horizontal(|ui| {
                     ui.label(
-                        RichText::new("PROCEDURAL EARTH PREVIEW")
-                            .size(11.0)
-                            .strong()
-                            .color(Color32::from_rgb(130, 175, 220)),
+                        RichText::new(format!("SEED {:06}", self.menu_cfg.seed))
+                            .font(egui::FontId::monospace(10.8))
+                            .color(theme::TEXT_DIM),
                     );
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui
-                            .add(
-                                egui::Button::new(
-                                    RichText::new("Reroll Seed")
-                                        .size(11.5)
-                                        .color(Color32::from_rgb(230, 242, 255)),
-                                )
-                                .fill(Color32::from_rgb(28, 50, 84))
-                                .stroke(Stroke::new(1.0, Color32::from_rgb(88, 146, 214)))
-                                .corner_radius(egui::CornerRadius::same(6)),
-                            )
-                            .clicked()
-                        {
-                            self.menu_cfg.seed = rand::random();
-                            self.persist_menu_settings();
-                        }
-                    });
+                    ui.with_layout(
+                        egui::Layout::right_to_left(egui::Align::Center),
+                        |ui| {
+                            if menu_small_button(ui, "REROLL", theme::CYAN).clicked() {
+                                self.menu_cfg.seed = rand::random();
+                                self.persist_menu_settings();
+                            }
+                        },
+                    );
                 });
-                ui.add_space(6.0);
+                ui.add_space(7.0);
 
-                let map_size = Vec2::new(384.0, 192.0);
-                let (map_rect, _) = ui.allocate_exact_size(map_size, egui::Sense::hover());
-                if let Some(tex) = &self.earth_texture {
-                    ui.painter()
-                        .image(tex.id(), map_rect, UV_NORMAL, Color32::WHITE);
+                let map_w = if dense {
+                    (ui.available_width() - 2.0).clamp(220.0, 330.0)
                 } else {
-                    ui.painter()
-                        .rect_filled(map_rect, 4.0, Color32::from_rgb(14, 28, 48));
-                }
-                ui.painter().rect_stroke(
-                    map_rect,
-                    4.0,
-                    Stroke::new(1.2, Color32::from_rgb(68, 114, 168)),
-                    egui::StrokeKind::Outside,
-                );
+                    (ui.available_width() - 2.0).clamp(240.0, 420.0)
+                };
+                let map_h = if dense {
+                    map_w * 0.47
+                } else {
+                    (map_w * 0.5).clamp(128.0, 210.0)
+                };
+                ui.vertical_centered(|ui| {
+                    let (map_rect, map_resp) =
+                        ui.allocate_exact_size(Vec2::new(map_w, map_h), egui::Sense::hover());
+                    let p = ui.painter();
+                    p.rect_filled(map_rect, 2.0, theme::BG_INSET);
+                    if let Some(tex) = &self.earth_texture {
+                        p.image(tex.id(), map_rect, UV_NORMAL, Color32::WHITE);
+                    }
+                    // Scanline texture keeps the preview tied to the pixel-art
+                    // world rather than looking like a flat UI thumbnail.
+                    for y in (map_rect.top() as i32..map_rect.bottom() as i32).step_by(4) {
+                        p.line_segment(
+                            [
+                                Pos2::new(map_rect.left(), y as f32),
+                                Pos2::new(map_rect.right(), y as f32),
+                            ],
+                            Stroke::new(1.0, Color32::from_rgba_unmultiplied(4, 8, 14, 24)),
+                        );
+                    }
+                    p.rect_stroke(
+                        map_rect,
+                        2.0,
+                        Stroke::new(1.1, theme::STROKE_HI),
+                        egui::StrokeKind::Inside,
+                    );
+                    // Corner ticks.
+                    for (corner, dir) in [
+                        (map_rect.left_top(), Vec2::new(1.0, 1.0)),
+                        (map_rect.right_top(), Vec2::new(-1.0, 1.0)),
+                        (map_rect.left_bottom(), Vec2::new(1.0, -1.0)),
+                        (map_rect.right_bottom(), Vec2::new(-1.0, -1.0)),
+                    ] {
+                        p.line_segment(
+                            [corner, corner + Vec2::new(dir.x * 12.0, 0.0)],
+                            Stroke::new(1.5, theme::CYAN),
+                        );
+                        p.line_segment(
+                            [corner, corner + Vec2::new(0.0, dir.y * 12.0)],
+                            Stroke::new(1.5, theme::CYAN),
+                        );
+                    }
+                    let badge = Rect::from_min_size(
+                        map_rect.left_top() + Vec2::new(6.0, 6.0),
+                        Vec2::new(38.0, 14.0),
+                    );
+                    p.rect_filled(
+                        badge,
+                        2.0,
+                        Color32::from_rgba_unmultiplied(5, 11, 20, 200),
+                    );
+                    p.rect_stroke(
+                        badge,
+                        2.0,
+                        Stroke::new(1.0, theme::CYAN.gamma_multiply(0.6)),
+                        egui::StrokeKind::Inside,
+                    );
+                    p.text(
+                        badge.center(),
+                        egui::Align2::CENTER_CENTER,
+                        "LIVE",
+                        theme::pixel_soft_font(7.0),
+                        theme::CYAN,
+                    );
+                    map_resp.on_hover_text("Procedural terrain generated from the world seed");
+                });
 
                 ui.add_space(6.0);
                 let land_pct =
                     (self.sim.planet.land_tiles as f32 / (GRID_W * GRID_H) as f32) * 100.0;
-                ui.small(
-                    RichText::new(format!(
-                        "Seed #{}  |  {}x{} Tiles  |  Land {:.0}%  |  Mean {:.1} C",
-                        self.menu_preview_seed,
-                        GRID_W,
-                        GRID_H,
-                        land_pct,
-                        self.sim.planet.mean_surface_temp_c
-                    ))
-                    .color(dim),
-                );
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(format!(
+                            "{}x{} TILES",
+                            GRID_W, GRID_H
+                        ))
+                        .font(egui::FontId::monospace(9.8))
+                        .color(theme::TEXT_FAINT),
+                    );
+                    ui.with_layout(
+                        egui::Layout::right_to_left(egui::Align::Center),
+                        |ui| {
+                            ui.label(
+                                RichText::new(format!(
+                                    "LAND {:.0}%  |  MEAN {:.1} C",
+                                    land_pct, self.sim.planet.mean_surface_temp_c
+                                ))
+                                .font(egui::FontId::monospace(9.8))
+                                .color(theme::TEXT_FAINT),
+                            );
+                        },
+                    );
+                });
+                ui.add_space(5.0);
 
-                ui.add_space(8.0);
-                for (title, desc, col) in [
-                    (
+                if dense {
+                    ui.horizontal_wrapped(|ui| {
+                        for (tint, title, desc) in [
+                            (
+                                theme::TEAL,
+                                "NEURAL MINDS",
+                                "20-to-10 Hebbian brains, skills and a 16-syllable language",
+                            ),
+                            (
+                                theme::GOLD,
+                                "SOCIETY & TRADE",
+                                "Markets, caravans, academies and workshops on real roads",
+                            ),
+                            (
+                                theme::BLUE,
+                                "SPACE AGE",
+                                "Launchpads, rockets, Moon and Mars surface biodomes",
+                            ),
+                        ] {
+                            menu_feature_chip(ui, tint, title, desc);
+                        }
+                    });
+                } else {
+                    menu_feature_row(
+                        ui,
+                        theme::TEAL,
                         "Neural Minds & Lexicon",
-                        "20->10 Hebbian brains, personal skills & 16-syllable language",
-                        Color32::from_rgb(122, 224, 168),
-                    ),
-                    (
+                        "20-to-10 Hebbian brains, skills and a 16-syllable language",
+                        dense,
+                    );
+                    menu_feature_row(
+                        ui,
+                        theme::GOLD,
                         "Society, Trade & Schools",
-                        "Markets, caravans along cobblestone roads, academies & workshops",
-                        Color32::from_rgb(248, 206, 108),
-                    ),
-                    (
+                        "Markets, caravans, academies and workshops on real roads",
+                        dense,
+                    );
+                    menu_feature_row(
+                        ui,
+                        theme::BLUE,
                         "Space Age & Terraforming",
-                        "Launchpads, rockets, Moon & Mars surface biodomes",
-                        Color32::from_rgb(132, 206, 250),
-                    ),
-                ] {
-                    egui::Frame::NONE
-                        .fill(Color32::from_rgba_unmultiplied(16, 26, 46, 215))
-                        .corner_radius(egui::CornerRadius::same(6))
-                        .inner_margin(egui::Margin::symmetric(10, 5))
-                        .show(ui, |ui| {
-                            ui.set_width(364.0);
-                            ui.horizontal(|ui| {
-                                ui.colored_label(col, "■");
-                                ui.strong(RichText::new(title).size(12.0).color(col));
-                            });
-                            ui.small(RichText::new(desc).color(dim));
-                        });
-                    ui.add_space(4.0);
+                        "Launchpads, rockets, Moon and Mars surface biodomes",
+                        dense,
+                    );
                 }
+
+                ui.add_space(5.0);
+                theme::hairline(ui);
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(if self.sim.learning_loaded > 0 {
+                            format!("{} evolved minds in checkpoint", self.sim.learning_loaded)
+                        } else {
+                            "Every world is generated locally".to_string()
+                        })
+                        .size(10.3)
+                        .color(if self.sim.learning_loaded > 0 {
+                            theme::GREEN
+                        } else {
+                            theme::TEXT_FAINT
+                        }),
+                    );
+                });
             });
     }
 
-    fn draw_menu_settings(&mut self, ui: &mut egui::Ui) {
-        let dim = Color32::from_rgb(145, 162, 190);
+    fn draw_menu_settings(&mut self, ui: &mut egui::Ui, width: f32) {
         let before = self.menu_cfg.clone();
+        let inner_w = (width - 28.0).max(300.0);
         egui::Frame::NONE
-            .fill(Color32::from_rgba_unmultiplied(10, 17, 32, 236))
-            .stroke(Stroke::new(
-                1.2,
-                Color32::from_rgba_unmultiplied(88, 166, 224, 145),
-            ))
-            .corner_radius(egui::CornerRadius::same(12))
-            .inner_margin(egui::Margin::same(18))
+            .fill(Color32::from_rgba_unmultiplied(9, 15, 27, 243))
+            .stroke(Stroke::new(1.1, theme::STROKE))
+            .corner_radius(egui::CornerRadius::same(6))
+            .inner_margin(egui::Margin::same(14))
             .show(ui, |ui| {
-                ui.set_width(384.0);
-                ui.horizontal(|ui| {
-                    ui.label(
-                        RichText::new("WORLD SETTINGS")
-                            .size(11.0)
-                            .strong()
-                            .color(Color32::from_rgb(130, 195, 240)),
-                    );
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui
-                            .add(
-                                egui::Button::new(RichText::new("Preview Map").size(11.5))
-                                    .fill(Color32::from_rgb(24, 42, 68))
-                                    .corner_radius(egui::CornerRadius::same(6)),
-                            )
-                            .clicked()
-                        {
-                            self.menu_settings_open = false;
-                        }
-                    });
-                });
-                ui.add_space(8.0);
+                ui.set_width(inner_w);
+                menu_panel_header(ui, "WORLD SETTINGS", "AUTO-SAVED", theme::GOLD);
+                ui.spacing_mut().item_spacing.y = 6.0;
+
+                theme::subheading(ui, "Presentation", theme::TEAL);
                 ui.checkbox(&mut self.menu_cfg.day_night, "Day / night shadow cycle");
-                ui.checkbox(&mut self.menu_cfg.signals, "Speech signals & vision cones");
-                ui.checkbox(&mut self.menu_cfg.tribes, "Villages, homes & buildings");
-                ui.add_space(10.0);
-
-                egui::Grid::new("menu_settings_grid")
-                    .num_columns(2)
-                    .spacing([14.0, 8.0])
-                    .show(ui, |ui| {
-                        ui.label("Max citizens");
-                        ui.add(egui::Slider::new(
-                            &mut self.menu_cfg.max_citizens,
-                            menu::MIN_CITIZENS..=menu::MAX_CITIZENS,
-                        ));
-                        ui.end_row();
-
-                        ui.label("Initial speed");
-                        ui.add(
-                            egui::Slider::new(
-                                &mut self.menu_cfg.initial_speed,
-                                menu::MIN_SPEED..=menu::MAX_SPEED,
-                            )
-                            .logarithmic(true)
-                            .show_value(false),
-                        );
-                        ui.end_row();
-
-                        ui.label("World seed");
-                        ui.horizontal(|ui| {
-                            ui.add(egui::DragValue::new(&mut self.menu_cfg.seed).speed(1.0));
-                            if ui
-                                .small_button("Random")
-                                .on_hover_text("Generate a random seed and preview continents")
-                                .clicked()
-                            {
-                                self.menu_cfg.seed = rand::random();
-                            }
-                        });
-                        ui.end_row();
-                    });
-
-                ui.add_space(6.0);
-                ui.horizontal(|ui| {
-                    ui.small(
-                        RichText::new(format!(
-                            "Speed: {:.0}x ({:.2} days/sec)",
-                            self.menu_cfg.initial_speed / 0.2,
-                            self.menu_cfg.initial_speed
-                        ))
-                        .color(Color32::from_rgb(138, 212, 180)),
-                    );
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.small_button("Reset Defaults").clicked() {
-                            self.menu_cfg = MenuSettings::default();
-                        }
-                    });
-                });
-                ui.add_space(6.0);
-                ui.small(
-                    RichText::new(format!("Auto-saved · {}", MenuSettings::path().display()))
-                        .color(dim),
+                ui.checkbox(
+                    &mut self.menu_cfg.signals,
+                    "Speech signals & vision cones",
                 );
+                ui.checkbox(
+                    &mut self.menu_cfg.tribes,
+                    "Villages, homes & buildings",
+                );
+
+                ui.add_space(2.0);
+                theme::subheading(ui, "World Scale", theme::CYAN);
+                ui.style_mut().spacing.slider_width =
+                    (ui.available_width() - 148.0).clamp(120.0, 300.0);
+                ui.label(
+                    RichText::new(format!("Max citizens  {}", self.menu_cfg.max_citizens))
+                        .size(11.2)
+                        .color(theme::TEXT_DIM),
+                );
+                ui.add(
+                    egui::Slider::new(
+                        &mut self.menu_cfg.max_citizens,
+                        menu::MIN_CITIZENS..=menu::MAX_CITIZENS,
+                    )
+                    .show_value(false),
+                );
+                ui.label(
+                    RichText::new(format!(
+                        "Initial speed  {:.0}x  ({:.2} days/sec)",
+                        self.menu_cfg.initial_speed / 0.2,
+                        self.menu_cfg.initial_speed
+                    ))
+                    .size(11.2)
+                    .color(theme::TEXT_DIM),
+                );
+                ui.add(
+                    egui::Slider::new(
+                        &mut self.menu_cfg.initial_speed,
+                        menu::MIN_SPEED..=menu::MAX_SPEED,
+                    )
+                    .logarithmic(true)
+                    .show_value(false),
+                );
+
+                ui.add_space(2.0);
+                theme::subheading(ui, "Procedural Seed", theme::GOLD);
+                ui.horizontal(|ui| {
+                    ui.add(
+                        egui::DragValue::new(&mut self.menu_cfg.seed)
+                            .speed(1.0)
+                            .max_decimals(0),
+                    );
+                    if menu_small_button(ui, "RANDOM", theme::GOLD).clicked() {
+                        self.menu_cfg.seed = rand::random();
+                    }
+                    ui.with_layout(
+                        egui::Layout::right_to_left(egui::Align::Center),
+                        |ui| {
+                            if menu_small_button(ui, "DEFAULTS", theme::TEXT_DIM).clicked() {
+                                self.menu_cfg = MenuSettings::default();
+                            }
+                        },
+                    );
+                });
+                ui.label(
+                    RichText::new("A new seed previews a new planet immediately.")
+                        .size(10.2)
+                        .color(theme::TEXT_FAINT),
+                );
+
+                ui.add_space(4.0);
+                theme::hairline(ui);
+                ui.add_space(3.0);
+                let path = MenuSettings::path().display().to_string();
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(format!("Auto-saved to {path}"))
+                            .size(10.0)
+                            .color(theme::TEXT_FAINT),
+                    )
+                    .wrap(),
+                )
+                .on_hover_text(path);
             });
+
         self.menu_cfg.normalize();
         if self.menu_cfg != before {
             self.persist_menu_settings();
@@ -1976,7 +2346,7 @@ impl GenesisApp {
         t: &crate::sim::civilization::Tribe,
         b: &crate::sim::civilization::Building,
     ) {
-        ui.heading(format!("{:?} #{}", b.kind, b.id));
+        theme::content_heading(ui, format!("{:?} #{}", b.kind, b.id));
         ui.label(format!("Settlement: {}", t.name));
         ui.label(format!("Footprint: {:.1} tiles", b.footprint_tiles));
         ui.label(format!("Position: ({:.1}, {:.1})", b.x, b.y));
@@ -2106,7 +2476,7 @@ impl GenesisApp {
         let skin = Color32::from_rgb(snap.skin_tone[0], snap.skin_tone[1], snap.skin_tone[2]);
         ui.horizontal(|ui| {
             ui.colored_label(skin, "■");
-            ui.heading(format!("{} (#{})", snap.name, snap.id));
+            theme::content_heading(ui, format!("{} (#{})", snap.name, snap.id));
         });
         ui.horizontal(|ui| {
             ui.checkbox(&mut self.follow_selected_being, "Follow");
@@ -2393,7 +2763,7 @@ impl GenesisApp {
         }
 
         ui.add_space(4.0);
-        ui.heading("Live Neural Network (20->10)");
+        theme::content_heading(ui, "Live Neural Network (20->10)");
         ui.small(format!(
             "Hidden: {} | Links: {} | Complex: {:.1} | Spd:{:.2}x Rng:{:.0}",
             snap.brain.hidden_count(),
@@ -2426,7 +2796,7 @@ impl GenesisApp {
             .iter()
             .filter(|lex| lex.is_empty())
             .count();
-        ui.heading("Language");
+        theme::content_heading(ui, "Invented Proto-Language (open sounds)");
         ui.label(format!(
             "Citizens {}  |  Spoken sounds {}  |  Associations {}",
             beings.len(),
@@ -2437,7 +2807,19 @@ impl GenesisApp {
             "{} invented, {} learned by hearing, {} silent lexicons.",
             invented_total, learned_total, silent_lexicons
         ));
-        ui.small("Citizens invent sounds from their own needs, danger and social context; listeners learn what they can ground.");
+        ui.small("Each citizen invents sound sequences from its own energy, food, predator, social, hazard, kin, tech and sickness state. Nearby listeners ground heard sounds against their own situation.");
+        ui.separator();
+        theme::content_heading(ui, "Legacy Diplomacy Tracker (16 Syllables)");
+        ui.label(format!(
+            "Total Utterances: {}",
+            self.sim.beings.language_tracker.total_utterances
+        ));
+        ui.label(format!(
+            "Global Consensus: {:.1}% ({} established words)",
+            self.sim.beings.language_tracker.consensus_score * 100.0,
+            self.sim.beings.language_tracker.established_words
+        ));
+        ui.separator();
 
         ui.collapsing("Legacy 16-syllable tracker", |ui| {
             ui.small(format!(
@@ -2468,7 +2850,7 @@ impl GenesisApp {
     }
 
     fn draw_civilization_tab(&mut self, ui: &mut egui::Ui) {
-        ui.heading("Villages, Cultures & Governments");
+        theme::content_heading(ui, "Villages, Cultures & Governments");
         if self.sim.civ.tribes.is_empty() {
             ui.small(
                 "No villages founded yet. Groups of 8+ humanoids form settlements organically.",
@@ -2506,7 +2888,7 @@ impl GenesisApp {
                 let col = Color32::from_rgb(t.color[0], t.color[1], t.color[2]);
                 ui.horizontal(|ui| {
                     ui.colored_label(col, "■");
-                    ui.heading(format!("{} ({})", t.name, t.culture.name()));
+                    theme::content_heading(ui, format!("{} ({})", t.name, t.culture.name()));
                 });
 
                 egui::Grid::new("tribe_grid")
@@ -2744,7 +3126,7 @@ impl GenesisApp {
 
         if !self.sim.civ.relations.is_empty() || !self.sim.civ.social_log.is_empty() {
             ui.add_space(6.0);
-            ui.heading("Diplomacy, War & Language");
+            theme::content_heading(ui, "Diplomacy, War & Language");
             ui.separator();
             let stats = self.sim.civ.social_stats;
             ui.small(format!(
@@ -2893,7 +3275,7 @@ impl GenesisApp {
 
         if !self.sim.civ.caravans.is_empty() || !self.sim.civ.trade_log.is_empty() {
             ui.add_space(6.0);
-            ui.heading(format!(
+            theme::content_heading(ui, format!(
                 "Economy & Trade Caravans ({} active)",
                 self.sim.civ.caravans.len()
             ));
@@ -2915,7 +3297,7 @@ impl GenesisApp {
 
         if !self.sim.civ.civ_log.is_empty() {
             ui.add_space(6.0);
-            ui.heading("Civilization Chronicle");
+            theme::content_heading(ui, "Civilization Chronicle");
             ui.separator();
             for line in self.sim.civ.civ_log.iter().rev().take(10) {
                 ui.small(line);
@@ -2988,32 +3370,7 @@ impl GenesisApp {
     }
 
     fn draw_events_tab(&self, ui: &mut egui::Ui) {
-        ui.heading("Public Life & Daily Gatherings");
-        ui.label(format!(
-            "Births recorded: {} | active public events: {}",
-            self.sim.beings.total_births,
-            self.sim.civ.active_public_events().count()
-        ));
-        if self.sim.civ.public_events.is_empty() {
-            ui.small("No gathering is active right now. Speeches, festivals and births appear as citizens socialise.");
-        } else {
-            for ev in self.sim.civ.active_public_events().take(10) {
-                ui.small(format!(
-                    "{} {} — {} attendees | {} | {:.1} days left",
-                    ev.kind.icon(),
-                    ev.description,
-                    ev.attendees,
-                    ev.kind.name(),
-                    ev.remaining_days
-                ));
-            }
-        }
-        for line in self.sim.civ.event_log.iter().rev().take(8) {
-            ui.small(line);
-        }
-
-        ui.add_space(6.0);
-        ui.heading("Active Natural Disasters");
+        theme::content_heading(ui, "Active Natural Disasters");
         if self.sim.hazards.disasters.is_empty() {
             ui.small("No active disasters right now.");
         } else {
@@ -3033,7 +3390,7 @@ impl GenesisApp {
         }
 
         ui.add_space(6.0);
-        ui.heading("Pathogen Strains");
+        theme::content_heading(ui, "Pathogen Strains");
         if self.sim.hazards.strains.is_empty() {
             ui.small("No pathogens have emerged yet.");
         } else {
@@ -3046,7 +3403,7 @@ impl GenesisApp {
         }
 
         ui.add_space(6.0);
-        ui.heading("World Chronicle");
+        theme::content_heading(ui, "World Chronicle");
         ui.separator();
         if self.sim.hazards.event_log.is_empty() {
             ui.small("No major events logged yet.");
@@ -3058,7 +3415,7 @@ impl GenesisApp {
     }
 
     fn draw_space_summary(&self, ui: &mut egui::Ui) {
-        ui.heading("Interplanetary Space Program");
+        theme::content_heading(ui, "Interplanetary Space Program");
         ui.label(format!(
             "Launches: {} | Colonies: {} | Off-World Pop: {}",
             self.sim.space.total_launches,
@@ -3913,70 +4270,841 @@ fn suggest_world_name(seed: u64) -> &'static str {
     NAMES[(seed as usize) % NAMES.len()]
 }
 
-fn apply_pro_theme(ctx: &egui::Context) {
-    let mut style = (*ctx.style()).clone();
-    style.spacing.item_spacing = egui::vec2(7.0, 5.0);
-    style.spacing.button_padding = egui::vec2(9.0, 5.0);
-    style.spacing.slider_width = 144.0;
-
-    let mut v = egui::Visuals::dark();
-    v.panel_fill = Color32::from_rgb(10, 15, 27);
-    v.window_fill = Color32::from_rgb(12, 18, 34);
-    v.faint_bg_color = Color32::from_rgb(15, 23, 40);
-    v.extreme_bg_color = Color32::from_rgb(7, 11, 20);
-    v.override_text_color = Some(Color32::from_rgb(218, 228, 244));
-
-    let rad = egui::CornerRadius::same(6);
-    v.widgets.noninteractive.corner_radius = rad;
-    v.widgets.noninteractive.bg_fill = Color32::from_rgb(14, 21, 36);
-    v.widgets.noninteractive.bg_stroke = Stroke::new(1.0, Color32::from_rgb(38, 56, 86));
-    v.widgets.noninteractive.fg_stroke = Stroke::new(1.0, Color32::from_rgb(190, 206, 228));
-
-    v.widgets.inactive.corner_radius = rad;
-    v.widgets.inactive.bg_fill = Color32::from_rgb(20, 30, 50);
-    v.widgets.inactive.weak_bg_fill = Color32::from_rgb(18, 27, 45);
-    v.widgets.inactive.bg_stroke = Stroke::new(1.0, Color32::from_rgb(52, 78, 116));
-    v.widgets.inactive.fg_stroke = Stroke::new(1.0, Color32::from_rgb(214, 226, 245));
-
-    v.widgets.hovered.corner_radius = rad;
-    v.widgets.hovered.bg_fill = Color32::from_rgb(30, 48, 80);
-    v.widgets.hovered.weak_bg_fill = Color32::from_rgb(28, 44, 74);
-    v.widgets.hovered.bg_stroke = Stroke::new(1.2, Color32::from_rgb(92, 168, 236));
-    v.widgets.hovered.fg_stroke = Stroke::new(1.2, Color32::WHITE);
-
-    v.widgets.active.corner_radius = rad;
-    v.widgets.active.bg_fill = Color32::from_rgb(26, 72, 118);
-    v.widgets.active.bg_stroke = Stroke::new(1.4, Color32::from_rgb(112, 202, 255));
-    v.widgets.active.fg_stroke = Stroke::new(1.5, Color32::WHITE);
-
-    v.selection.bg_fill = Color32::from_rgb(28, 78, 128);
-    v.selection.stroke = Stroke::new(1.0, Color32::from_rgb(96, 186, 246));
-    v.window_corner_radius = egui::CornerRadius::same(10);
-    v.window_stroke = Stroke::new(1.0, Color32::from_rgb(54, 84, 128));
-
-    style.visuals = v;
-    ctx.set_style(style);
+fn dusk_color(k: f32) -> Color32 {
+    const STOPS: [(f32, [u8; 3]); 7] = [
+        (0.00, [5, 8, 20]),
+        (0.28, [10, 16, 36]),
+        (0.48, [18, 28, 56]),
+        (0.64, [38, 48, 82]),
+        (0.79, [92, 73, 102]),
+        (0.91, [162, 101, 98]),
+        (1.00, [226, 141, 92]),
+    ];
+    let k = k.clamp(0.0, 1.0);
+    let mut lo = STOPS[0];
+    let mut hi = STOPS[STOPS.len() - 1];
+    for pair in STOPS.windows(2) {
+        if k >= pair[0].0 && k <= pair[1].0 {
+            lo = pair[0];
+            hi = pair[1];
+            break;
+        }
+    }
+    let t = ((k - lo.0) / (hi.0 - lo.0).max(0.0001)).clamp(0.0, 1.0);
+    Color32::from_rgb(
+        (lo.1[0] as f32 + (hi.1[0] as f32 - lo.1[0] as f32) * t) as u8,
+        (lo.1[1] as f32 + (hi.1[1] as f32 - lo.1[1] as f32) * t) as u8,
+        (lo.1[2] as f32 + (hi.1[2] as f32 - lo.1[2] as f32) * t) as u8,
+    )
 }
 
-fn pro_card<R>(
+fn menu_hero(ui: &mut egui::Ui, seed: u64, max_cit: usize, init_speed: f64, learned_n: usize, dense: bool) {
+    let badge_text = format!(
+        "NEURAL WORLD SANDBOX  //  v{}",
+        env!("CARGO_PKG_VERSION")
+    );
+    let badge_font = theme::pixel_soft_font(8.2);
+    let badge_galley = ui
+        .painter()
+        .layout_no_wrap(badge_text, badge_font, theme::CYAN);
+    let badge_w = badge_galley.size().x + 36.0;
+    let (badge_row, _) = ui.allocate_exact_size(
+        Vec2::new(ui.available_width(), 21.0),
+        egui::Sense::hover(),
+    );
+    let badge_rect = Rect::from_center_size(
+        badge_row.center(),
+        Vec2::new(badge_w.min(badge_row.width()), 19.0),
+    );
+    let bp = ui.painter();
+    bp.rect_filled(
+        badge_rect,
+        egui::CornerRadius::same(3),
+        Color32::from_rgba_unmultiplied(11, 22, 39, 224),
+    );
+    bp.rect_stroke(
+        badge_rect,
+        egui::CornerRadius::same(3),
+        Stroke::new(
+            1.0,
+            Color32::from_rgba_unmultiplied(74, 151, 213, 130),
+        ),
+        egui::StrokeKind::Inside,
+    );
+    bp.rect_filled(
+        Rect::from_center_size(
+            Pos2::new(badge_rect.left() + 11.0, badge_rect.center().y),
+            Vec2::splat(4.0),
+        ),
+        0.0,
+        theme::TEAL,
+    );
+    bp.rect_filled(
+        Rect::from_center_size(
+            Pos2::new(badge_rect.right() - 11.0, badge_rect.center().y),
+            Vec2::splat(4.0),
+        ),
+        0.0,
+        theme::GOLD,
+    );
+    bp.galley(
+        Pos2::new(
+            badge_rect.center().x - badge_galley.size().x * 0.5,
+            badge_rect.center().y - badge_galley.size().y * 0.5,
+        ),
+        badge_galley,
+        theme::CYAN,
+    );
+
+    ui.add_space(if dense { 3.0 } else { 6.0 });
+    let title_size = if dense {
+        if ui.available_width() >= 480.0 { 32.0 } else { 27.0 }
+    } else if ui.available_width() >= 760.0 {
+        46.0
+    } else if ui.available_width() >= 480.0 {
+        39.0
+    } else {
+        31.0
+    };
+    let (title_box, _) = ui.allocate_exact_size(
+        Vec2::new(ui.available_width(), title_size * if dense { 1.18 } else { 1.31 }),
+        egui::Sense::hover(),
+    );
+    let center = title_box.center();
+    let p = ui.painter();
+    let shadow_offset = (title_size * 0.045).max(1.0);
+    p.text(
+        center + Vec2::new(shadow_offset, shadow_offset + 2.0),
+        egui::Align2::CENTER_CENTER,
+        "GENESIS 2D",
+        theme::pixel_font(title_size),
+        Color32::from_rgba_unmultiplied(2, 5, 11, 220),
+    );
+    let title_rect = p.text(
+        center,
+        egui::Align2::CENTER_CENTER,
+        "GENESIS 2D",
+        theme::pixel_font(title_size),
+        theme::GOLD,
+    );
+    // Underline with square end-caps and a small center notch.
+    let line_y = title_rect.bottom() + 3.0;
+    let half = title_rect.width() * 0.33;
+    p.line_segment(
+        [
+            Pos2::new(center.x - half, line_y),
+            Pos2::new(center.x + half, line_y),
+        ],
+        Stroke::new(2.0, theme::GOLD.gamma_multiply(0.75)),
+    );
+    for dx in [-half, half] {
+        p.rect_filled(
+            Rect::from_center_size(Pos2::new(center.x + dx, line_y), Vec2::splat(4.0)),
+            0.0,
+            theme::GOLD,
+        );
+    }
+    p.rect_filled(
+        Rect::from_center_size(Pos2::new(center.x, line_y), Vec2::new(8.0, 3.0)),
+        0.0,
+        theme::TEAL,
+    );
+
+    ui.add_space(1.0);
+    ui.label(
+        RichText::new(arabic::ar("عالم حي من العقول المتصلة"))
+            .font(theme::arabic_font(if dense { 13.2 } else { 16.0 }))
+            .color(theme::TEAL),
+    );
+    ui.add_space(if dense { 0.0 } else { 1.0 });
+    ui.add(
+        egui::Label::new(
+            RichText::new(
+                "A living world of neural minds, emergent language and interstellar ambition.",
+            )
+            .size(if dense { 10.8 } else { 12.2 })
+            .color(theme::TEXT_DIM),
+        )
+        .wrap(),
+    );
+
+    ui.add_space(3.0);
+    let label = if learned_n > 0 {
+        format!("WORLD {}  |  {} MINDS ON FILE", seed_display(seed), learned_n)
+    } else {
+        format!(
+            "WORLD {}  |  CAP {}  |  START {:.0}x",
+            seed_display(seed),
+            max_cit,
+            init_speed / 0.2
+        )
+    };
+    let (stat_row, _) = ui.allocate_exact_size(
+        Vec2::new(ui.available_width(), 14.0),
+        egui::Sense::hover(),
+    );
+    ui.painter().text(
+        stat_row.center(),
+        egui::Align2::CENTER_CENTER,
+        label,
+        theme::pixel_soft_font(7.2),
+        theme::TEXT_FAINT,
+    );
+}
+
+fn seed_display(seed: u64) -> String {
+    format!("#{:06}", seed % 1_000_000)
+}
+
+fn menu_panel_header(ui: &mut egui::Ui, title: &str, right: &str, accent: Color32) {
+    let (rect, _) =
+        ui.allocate_exact_size(Vec2::new(ui.available_width(), 20.0), egui::Sense::hover());
+    let p = ui.painter();
+    p.rect_filled(
+        Rect::from_min_size(rect.min + Vec2::new(0.0, 2.0), Vec2::new(3.0, 12.0)),
+        0.0,
+        accent,
+    );
+    p.rect_filled(
+        Rect::from_min_size(rect.min + Vec2::new(4.0, 5.0), Vec2::new(3.0, 3.0)),
+        0.0,
+        accent.gamma_multiply(0.4),
+    );
+    p.text(
+        rect.min + Vec2::new(12.0, 8.0),
+        egui::Align2::LEFT_CENTER,
+        title,
+        theme::pixel_font(8.5),
+        theme::TEXT,
+    );
+    if !right.is_empty() {
+        p.text(
+            Pos2::new(rect.right(), rect.center().y + 0.5),
+            egui::Align2::RIGHT_CENTER,
+            right,
+            theme::pixel_soft_font(6.6),
+            theme::TEXT_FAINT,
+        );
+    }
+    let y = rect.bottom() - 1.0;
+    p.line_segment(
+        [
+            Pos2::new(rect.left(), y),
+            Pos2::new(rect.right(), y),
+        ],
+        Stroke::new(1.0, theme::STROKE_DIM),
+    );
+    p.line_segment(
+        [
+            Pos2::new(rect.left(), y),
+            Pos2::new(rect.left() + 44.0, y),
+        ],
+        Stroke::new(1.0, accent.gamma_multiply(0.65)),
+    );
+    ui.add_space(5.0);
+}
+
+fn menu_small_button(ui: &mut egui::Ui, label: &str, accent: Color32) -> egui::Response {
+    let color = if accent == theme::TEXT_DIM {
+        theme::TEXT_DIM
+    } else {
+        accent
+    };
+    ui.add(
+        egui::Button::new(
+            RichText::new(label)
+                .font(theme::pixel_soft_font(7.3))
+                .color(theme::TEXT),
+        )
+        .fill(theme::BG_CARD_HI)
+        .stroke(Stroke::new(1.0, color.gamma_multiply(0.55)))
+        .corner_radius(egui::CornerRadius::same(3))
+        .min_size(Vec2::new(0.0, 20.0)),
+    )
+    .on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+fn menu_nav_card(
     ui: &mut egui::Ui,
-    title: &str,
-    accent: Color32,
-    add_contents: impl FnOnce(&mut egui::Ui) -> R,
-) -> R {
+    width: f32,
+    has_save: bool,
+    settings_open: &mut bool,
+    start_new: &mut bool,
+    cont: &mut bool,
+    exit_app: &mut bool,
+    cfg: &MenuSettings,
+    learned_n: usize,
+    dense: bool,
+) {
+    let pad = if dense { 8.0 } else { 14.0 };
+    let inner_w = (width - pad * 2.0).max(280.0);
     egui::Frame::NONE
-        .fill(Color32::from_rgb(14, 21, 37))
-        .stroke(Stroke::new(1.0, Color32::from_rgb(44, 68, 102)))
-        .corner_radius(egui::CornerRadius::same(8))
-        .inner_margin(egui::Margin::same(10))
+        .fill(Color32::from_rgba_unmultiplied(9, 15, 27, 243))
+        .stroke(Stroke::new(1.1, theme::STROKE))
+        .corner_radius(egui::CornerRadius::same(6))
+        .inner_margin(egui::Margin::same(pad as i8))
         .show(ui, |ui| {
-            ui.set_min_width(ui.available_width());
-            ui.horizontal(|ui| {
-                ui.colored_label(accent, "■");
-                ui.label(RichText::new(title).size(11.0).strong().color(accent));
-            });
-            ui.add_space(4.0);
-            add_contents(ui)
-        })
-        .inner
+            ui.set_width(inner_w);
+            menu_panel_header(
+                ui,
+                "COMMAND DECK",
+                if has_save { "SAVE DETECTED" } else { "FRESH TIMELINE" },
+                theme::GOLD,
+            );
+            ui.spacing_mut().item_spacing.y = if dense { 5.0 } else { 8.0 };
+            let card_w = ui.available_width();
+            let card_h = if dense { 70.0 } else { 84.0 };
+            let exit_h = if dense { 44.0 } else { 58.0 };
+
+            if menu_action_card(
+                ui,
+                card_w,
+                card_h,
+                MenuIcon::NewWorld,
+                "New World",
+                "عالم جديد",
+                "Boot a fresh timeline from a brand-new seed.",
+                "ENTER",
+                theme::GOLD,
+                true,
+            )
+            .clicked()
+            {
+                *start_new = true;
+            }
+
+            if menu_action_card(
+                ui,
+                card_w,
+                card_h,
+                MenuIcon::Continue,
+                "Continue Checkpoint",
+                "متابعة الرحلة",
+                if has_save {
+                    "Resume the autosaved world and its evolved minds."
+                } else {
+                    "Start a New World first to create a checkpoint."
+                },
+                "C",
+                theme::BLUE,
+                has_save,
+            )
+            .clicked()
+            {
+                *cont = true;
+            }
+
+            let (set_title, set_ar, set_desc) = if *settings_open {
+                (
+                    "Close Settings",
+                    "إغلاق الإعدادات",
+                    "Return to the live world preview.",
+                )
+            } else {
+                (
+                    "World Settings",
+                    "إعدادات العالم",
+                    "Tune population, speed, layers and world seed.",
+                )
+            };
+            if menu_action_card(
+                ui,
+                card_w,
+                card_h,
+                MenuIcon::Settings,
+                set_title,
+                set_ar,
+                set_desc,
+                "S",
+                theme::CYAN,
+                true,
+            )
+            .clicked()
+            {
+                *settings_open = !*settings_open;
+            }
+
+            if menu_action_card(
+                ui,
+                card_w,
+                exit_h,
+                MenuIcon::Exit,
+                "Exit to Desktop",
+                "خروج",
+                "",
+                "",
+                theme::RED,
+                true,
+            )
+            .clicked()
+            {
+                *exit_app = true;
+            }
+
+            if !dense {
+                ui.add_space(4.0);
+                theme::hairline(ui);
+                ui.add_space(3.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        RichText::new(format!("WORLD {}", seed_display(cfg.seed)))
+                            .font(egui::FontId::monospace(10.0))
+                            .color(theme::TEXT_FAINT),
+                    );
+                    ui.label(
+                        RichText::new(format!(
+                            "CAP {}  |  {}x",
+                            cfg.max_citizens,
+                            cfg.initial_speed / 0.2
+                        ))
+                        .font(egui::FontId::monospace(10.0))
+                        .color(theme::TEXT_FAINT),
+                    );
+                });
+                if learned_n > 0 {
+                    ui.label(
+                        RichText::new(format!("Checkpoint ready: {} evolved minds", learned_n))
+                            .size(10.2)
+                            .color(theme::GREEN),
+                    );
+                } else {
+                    ui.label(
+                        RichText::new("Autosave arms after the first launch.")
+                            .size(10.0)
+                            .color(theme::TEXT_FAINT),
+                    );
+                }
+            }
+        });
 }
+
+#[allow(clippy::too_many_arguments)]
+fn menu_action_card(
+    ui: &mut egui::Ui,
+    width: f32,
+    height: f32,
+    icon: MenuIcon,
+    title: &str,
+    arabic_label: &str,
+    description: &str,
+    shortcut: &str,
+    accent: Color32,
+    enabled: bool,
+) -> egui::Response {
+    let sense = if enabled {
+        egui::Sense::click()
+    } else {
+        egui::Sense::hover()
+    };
+    let (rect, response) =
+        ui.allocate_exact_size(Vec2::new(width.max(220.0), height), sense);
+    let hovered = enabled && response.hovered();
+    let pressed = enabled && response.is_pointer_button_down_on();
+    let focused = enabled && response.has_focus();
+
+    let fill = if !enabled {
+        Color32::from_rgb(10, 16, 28)
+    } else if pressed {
+        Color32::from_rgb(15, 28, 48)
+    } else if hovered {
+        theme::BG_CARD_HI
+    } else {
+        theme::BG_CARD
+    };
+
+    let p = ui.painter().with_clip_rect(rect.expand(3.0));
+    p.rect_filled(
+        Rect::from_min_size(rect.min + Vec2::new(2.5, 3.5), rect.size()),
+        egui::CornerRadius::same(4),
+        Color32::from_rgba_unmultiplied(0, 0, 0, 105),
+    );
+    p.rect_filled(rect, egui::CornerRadius::same(4), fill);
+    if enabled {
+        p.rect_filled(
+            rect,
+            egui::CornerRadius::same(4),
+            theme::accent_tint(accent, if hovered { 24 } else { 9 }),
+        );
+    }
+    p.rect_filled(
+        Rect::from_min_size(
+            rect.min + Vec2::new(0.0, 8.0),
+            Vec2::new(3.0, height - 16.0),
+        ),
+        0.0,
+        if enabled { accent } else { theme::STROKE_DIM },
+    );
+    let border = if focused {
+        Stroke::new(1.6, theme::CYAN)
+    } else if hovered {
+        Stroke::new(1.2, accent)
+    } else {
+        Stroke::new(1.0, if enabled { theme::STROKE } else { theme::STROKE_DIM })
+    };
+    p.rect_stroke(
+        rect,
+        egui::CornerRadius::same(4),
+        border,
+        egui::StrokeKind::Inside,
+    );
+    if focused {
+        p.rect_stroke(
+            rect.shrink(3.0),
+            egui::CornerRadius::same(2),
+            Stroke::new(1.0, theme::accent_tint(theme::CYAN, 90)),
+            egui::StrokeKind::Inside,
+        );
+    }
+
+    let icon_size = if height < 54.0 { 34.0 } else { 42.0 };
+    let icon_rect = Rect::from_min_size(
+        rect.left_top() + Vec2::new(14.0, (height - icon_size) * 0.5),
+        Vec2::splat(icon_size),
+    );
+    p.rect_filled(icon_rect, egui::CornerRadius::same(3), theme::BG_INSET);
+    p.rect_stroke(
+        icon_rect,
+        egui::CornerRadius::same(3),
+        Stroke::new(
+            1.0,
+            if enabled {
+                theme::accent_tint(accent, if hovered { 190 } else { 120 })
+            } else {
+                theme::STROKE_DIM
+            },
+        ),
+        egui::StrokeKind::Inside,
+    );
+    paint_menu_icon(
+        &p,
+        icon_rect.shrink(if icon_size < 40.0 { 5.5 } else { 7.0 }),
+        icon,
+        if enabled { accent } else { theme::TEXT_FAINT },
+    );
+
+    let text_x = icon_rect.right() + 12.0;
+    let badge_label = if !enabled {
+        "NO SAVE"
+    } else if shortcut.is_empty() {
+        ""
+    } else {
+        shortcut
+    };
+    let badge_w = if badge_label.is_empty() {
+        0.0
+    } else {
+        (badge_label.chars().count() as f32 * 5.2 + 10.0).max(28.0)
+    };
+    let badge_rect = if badge_label.is_empty() {
+        Rect::NOTHING
+    } else {
+        Rect::from_min_size(
+            Pos2::new(rect.right() - 12.0 - badge_w, rect.top() + 10.0),
+            Vec2::new(badge_w, 15.0),
+        )
+    };
+    if !badge_label.is_empty() {
+        p.rect_filled(badge_rect, egui::CornerRadius::same(2), theme::BG_INSET);
+        p.rect_stroke(
+            badge_rect,
+            egui::CornerRadius::same(2),
+            Stroke::new(
+                1.0,
+                if enabled {
+                    theme::accent_tint(accent, 120)
+                } else {
+                    theme::STROKE_DIM
+                },
+            ),
+            egui::StrokeKind::Inside,
+        );
+        p.text(
+            badge_rect.center(),
+            egui::Align2::CENTER_CENTER,
+            badge_label,
+            theme::pixel_soft_font(6.6),
+            if enabled { accent } else { theme::TEXT_FAINT },
+        );
+    }
+
+    let text_right = if badge_label.is_empty() {
+        rect.right() - 12.0
+    } else {
+        badge_rect.left() - 6.0
+    };
+    let text_clip = Rect::from_min_max(
+        Pos2::new(text_x, rect.top() + 2.0),
+        Pos2::new(text_right.max(text_x + 40.0), rect.bottom() - 2.0),
+    );
+    let tp = p.with_clip_rect(text_clip);
+    let compact = height < 70.0;
+    let title_y = if compact {
+        rect.center().y - 8.0
+    } else {
+        rect.top() + 20.0
+    };
+    tp.text(
+        Pos2::new(text_x, title_y),
+        egui::Align2::LEFT_CENTER,
+        title,
+        egui::FontId::proportional(if compact { 13.6 } else { 15.2 }),
+        if !enabled {
+            theme::TEXT_FAINT
+        } else if hovered {
+            Color32::WHITE
+        } else {
+            theme::TEXT
+        },
+    );
+    let arabic_color = if !enabled {
+        theme::TEXT_FAINT
+    } else {
+        theme::accent_tint(accent, if hovered { 230 } else { 165 })
+    };
+    tp.text(
+        Pos2::new(text_x, if compact { rect.center().y + 10.0 } else { rect.top() + 41.0 }),
+        egui::Align2::LEFT_CENTER,
+        arabic::ar(arabic_label),
+        theme::arabic_font(if compact { 12.2 } else { 12.8 }),
+        arabic_color,
+    );
+    if !description.is_empty() && !compact {
+        tp.text(
+            Pos2::new(text_x, rect.top() + 62.0),
+            egui::Align2::LEFT_CENTER,
+            description,
+            egui::FontId::proportional(10.5),
+            if enabled {
+                theme::TEXT_DIM
+            } else {
+                theme::TEXT_FAINT
+            },
+        );
+    }
+
+    if enabled {
+        response.widget_info(|| {
+            egui::WidgetInfo::labeled(egui::WidgetType::Button, true, title)
+        });
+        response
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
+            .on_hover_text(description)
+    } else {
+        response.on_hover_text("No saved checkpoint yet. Start a New World first.")
+    }
+}
+
+fn paint_menu_icon(
+    p: &egui::Painter,
+    rect: Rect,
+    icon: MenuIcon,
+    color: Color32,
+) {
+    let cell = rect.width().min(rect.height()) / 8.0;
+    let origin = Pos2::new(
+        rect.center().x - cell * 4.0,
+        rect.center().y - cell * 4.0,
+    );
+    let mut cells: &[(u8, u8)] = &[];
+    match icon {
+        MenuIcon::NewWorld => {
+            // Orbit line + a small planet and moon.
+            p.line_segment(
+                [
+                    Pos2::new(rect.left(), origin.y + cell * 4.0),
+                    Pos2::new(rect.right(), origin.y + cell * 4.0),
+                ],
+                Stroke::new(1.0, theme::accent_tint(color, 80)),
+            );
+            cells = &[
+                (2, 1), (3, 1), (4, 1), (5, 1),
+                (1, 2), (2, 2), (3, 2), (4, 2), (5, 2), (6, 2),
+                (1, 3), (2, 3), (3, 3), (4, 3), (5, 3), (6, 3),
+                (1, 4), (2, 4), (3, 4), (4, 4), (5, 4), (6, 4),
+                (1, 5), (2, 5), (3, 5), (4, 5), (5, 5), (6, 5),
+                (2, 6), (3, 6), (4, 6), (5, 6),
+            ];
+        }
+        MenuIcon::Continue => {
+            cells = &[
+                (2, 1),
+                (2, 2), (3, 2),
+                (2, 3), (3, 3), (4, 3),
+                (2, 4), (3, 4), (4, 4), (5, 4),
+                (2, 5), (3, 5), (4, 5),
+                (2, 6), (3, 6),
+                (2, 7),
+            ];
+        }
+        MenuIcon::Settings => {
+            cells = &[
+                (1, 0), (2, 0), (5, 0), (6, 0),
+                (0, 1), (1, 1), (2, 1), (3, 1), (4, 1), (5, 1), (6, 1), (7, 1),
+                (0, 2), (1, 2), (2, 2), (3, 2), (4, 2), (5, 2), (6, 2), (7, 2),
+                (0, 3), (1, 3), (2, 3), (5, 3), (6, 3), (7, 3),
+                (0, 4), (1, 4), (2, 4), (5, 4), (6, 4), (7, 4),
+                (0, 5), (1, 5), (2, 5), (3, 5), (4, 5), (5, 5), (6, 5), (7, 5),
+                (0, 6), (1, 6), (2, 6), (3, 6), (4, 6), (5, 6), (6, 6), (7, 6),
+                (1, 7), (2, 7), (5, 7), (6, 7),
+            ];
+        }
+        MenuIcon::Exit => {
+            cells = &[
+                (5, 0), (6, 0), (7, 0),
+                (0, 1), (1, 1), (5, 1), (7, 1),
+                (0, 2), (1, 2), (2, 2), (5, 2), (7, 2),
+                (0, 3), (1, 3), (2, 3), (3, 3), (5, 3), (7, 3),
+                (0, 4), (1, 4), (2, 4), (5, 4), (7, 4),
+                (0, 5), (1, 5), (5, 5), (7, 5),
+                (5, 6), (6, 6), (7, 6),
+            ];
+        }
+    }
+    for &(x, y) in cells {
+        let r = Rect::from_min_size(
+            Pos2::new(origin.x + x as f32 * cell, origin.y + y as f32 * cell),
+            Vec2::splat(cell + 0.2),
+        );
+        p.rect_filled(r, 0.0, color);
+    }
+    if icon == MenuIcon::NewWorld {
+        // Ocean highlight on the planet.
+        for &(x, y) in &[(2u8, 3u8), (2, 4), (3, 2), (5, 4)] {
+            p.rect_filled(
+                Rect::from_min_size(
+                    Pos2::new(origin.x + x as f32 * cell, origin.y + y as f32 * cell),
+                    Vec2::splat(cell + 0.2),
+                ),
+                0.0,
+                Color32::from_rgba_unmultiplied(225, 246, 255, 190),
+            );
+        }
+        let moon = Rect::from_min_size(
+            Pos2::new(origin.x + 6.4 * cell, origin.y + 1.2 * cell),
+            Vec2::splat(cell * 1.2),
+        );
+        p.rect_filled(moon, 0.0, theme::accent_tint(color, 200));
+    }
+    if icon == MenuIcon::Settings {
+        // Punch the center hole so the gear reads at small sizes.
+        p.rect_filled(
+            Rect::from_min_size(
+                Pos2::new(origin.x + 3.0 * cell, origin.y + 3.0 * cell),
+                Vec2::splat(cell * 2.0),
+            ),
+            0.0,
+            theme::BG_INSET,
+        );
+    }
+}
+
+fn menu_feature_chip(ui: &mut egui::Ui, tint: Color32, title: &str, desc: &str) {
+    egui::Frame::NONE
+        .fill(Color32::from_rgba_unmultiplied(16, 26, 44, 160))
+        .stroke(Stroke::new(1.0, tint.gamma_multiply(0.35)))
+        .corner_radius(egui::CornerRadius::same(3))
+        .inner_margin(egui::Margin::symmetric(7, 3))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                let (marker, _) =
+                    ui.allocate_exact_size(Vec2::splat(6.0), egui::Sense::hover());
+                ui.painter().rect_filled(marker, 0.0, tint);
+                ui.label(
+                    RichText::new(title)
+                        .font(theme::pixel_soft_font(6.4))
+                        .color(tint),
+                );
+            });
+        })
+        .response
+        .on_hover_text(desc);
+}
+
+fn menu_feature_row(
+    ui: &mut egui::Ui,
+    tint: Color32,
+    title: &str,
+    desc: &str,
+    dense: bool,
+) {
+    let response = egui::Frame::NONE
+        .fill(Color32::from_rgba_unmultiplied(16, 26, 44, 150))
+        .corner_radius(egui::CornerRadius::same(3))
+        .inner_margin(egui::Margin::symmetric(8, if dense { 2 } else { 4 }))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                let (marker, _) = ui.allocate_exact_size(
+                    Vec2::splat(if dense { 7.0 } else { 9.0 }),
+                    egui::Sense::hover(),
+                );
+                let p = ui.painter();
+                p.rect_filled(
+                    Rect::from_center_size(marker.center(), Vec2::splat(if dense { 5.0 } else { 7.0 })),
+                    0.0,
+                    theme::accent_tint(tint, 55),
+                );
+                p.rect_filled(
+                    Rect::from_center_size(marker.center(), Vec2::splat(3.0)),
+                    0.0,
+                    tint,
+                );
+                if dense {
+                    ui.label(
+                        RichText::new(title)
+                            .size(10.5)
+                            .strong()
+                            .color(tint),
+                    );
+                } else {
+                    ui.vertical(|ui| {
+                        ui.label(
+                            RichText::new(title)
+                                .size(11.2)
+                                .strong()
+                                .color(tint),
+                        );
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(desc).size(9.9).color(theme::TEXT_DIM),
+                            )
+                            .wrap(),
+                        );
+                    });
+                }
+            });
+        })
+        .response;
+    if dense {
+        response.on_hover_text(desc);
+    }
+    ui.add_space(if dense { 2.0 } else { 3.0 });
+}
+
+fn menu_footer(ui: &mut egui::Ui) {
+    ui.add_space(4.0);
+    egui::Frame::NONE
+        .fill(Color32::from_rgba_unmultiplied(4, 8, 15, 188))
+        .stroke(Stroke::new(1.0, theme::STROKE_DIM))
+        .corner_radius(egui::CornerRadius::same(3))
+        .inner_margin(egui::Margin::symmetric(12, 5))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.vertical_centered(|ui| {
+                ui.label(
+                    RichText::new(format!(
+                        "GENESIS 2D  |  v{}  |  RUST + EGUI  |  BOMBA LABS",
+                        env!("CARGO_PKG_VERSION")
+                    ))
+                    .font(theme::pixel_soft_font(7.4))
+                    .color(theme::TEXT_DIM),
+                );
+                ui.label(
+                    RichText::new(arabic::ar("صنع بالحب للفضوليين"))
+                        .font(theme::arabic_font(12.0))
+                        .color(theme::TEXT_FAINT),
+                );
+            });
+        });
+}
+
