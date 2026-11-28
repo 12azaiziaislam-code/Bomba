@@ -13,6 +13,9 @@ use crate::sim::terrain_25d::{
     plan_columns, sample_column, SunLight, TerrainLayer, TerrainLod, TileView, YSortKey,
 };
 use crate::sim::weather::WeatherSystem;
+use crate::ui::outfit_variants::{
+    ClimateBand, DisasterOverlay, DisasterSample, OutfitVariant, Season,
+};
 use crate::ui::pixel_sprites::{
     variant_hash, BuildingMaterial, BuildingOverlay, GroundDetail, SpriteAtlas, WealthTier,
 };
@@ -680,6 +683,9 @@ struct RoofStyle {
     glass: Rgb,
     glass_glint: Rgb,
     outline: Rgb,
+    /// Workshop roofs gain sawtooth monitors and rooftop machinery once the
+    /// material family reaches masonry/industrial construction.
+    industrial_roof: bool,
 }
 
 fn roof_style_for(
@@ -836,6 +842,8 @@ fn roof_style_for(
         glass,
         glass_glint: [196, 230, 238],
         outline: [26, 22, 26],
+        industrial_roof: kind == BuildingKind::Workshop
+            && material.index() >= BuildingMaterial::Brick.index(),
     }
 }
 
@@ -1066,7 +1074,7 @@ impl BuildingDrawBudget {
     }
 }
 
-fn volume_shell_draw_count(kind: BuildingKind, zoom: f32) -> usize {
+fn volume_shell_draw_count(kind: BuildingKind, zoom: f32, finished: bool) -> usize {
     let mut n = 14; // shadow, 2 walls, plinth, highlight, underlay, 2 roof faces, 2 ridge, 2 eaves
     if zoom >= BUILDING_ROOF_TEXTURE_ZOOM {
         n += 2;
@@ -1077,6 +1085,16 @@ fn volume_shell_draw_count(kind: BuildingKind, zoom: f32) -> usize {
     if zoom >= BUILDING_CHIMNEY_ZOOM && matches!(kind, BuildingKind::House | BuildingKind::Workshop)
     {
         n += 2;
+    }
+    // Industrial rooftop silhouette: glazed sawtooth monitors and a vent/tank
+    // cluster. Only finished workshops pay for it; scaffolding sites stay lean.
+    if finished && kind == BuildingKind::Workshop {
+        if zoom >= BUILDING_ROOF_TEXTURE_ZOOM {
+            n += 3;
+        }
+        if zoom >= BUILDING_CHIMNEY_ZOOM {
+            n += 4;
+        }
     }
     n
 }
@@ -1092,7 +1110,7 @@ fn building_draw_budget(
     {
         return BuildingDrawBudget::default();
     }
-    let shell = volume_shell_draw_count(kind, zoom);
+    let shell = volume_shell_draw_count(kind, zoom, !under_construction);
     if under_construction {
         return BuildingDrawBudget {
             shell,
@@ -1120,6 +1138,7 @@ fn draw_building_volume_shell(
     kind: BuildingKind,
     zoom: f32,
     seed: u32,
+    finished: bool,
 ) -> usize {
     let style = &volume.style;
     let outline = Stroke::new(0.7, rgba_color(style.outline, 210));
@@ -1192,6 +1211,52 @@ fn draw_building_volume_shell(
         }
     }
 
+    if finished && volume.style.industrial_roof && zoom >= BUILDING_ROOF_TEXTURE_ZOOM {
+        // North-light monitors: the sawtooth industrial roof reads clearly
+        // even when the sprite is a single flat workshop icon.
+        for t in [0.28, 0.48, 0.68] {
+            let [a, b] = volume.roof_row(t);
+            let p = lerp_pos(a, b, 0.58);
+            let w = (volume.width() * 0.075).clamp(1.2, 4.5);
+            let h = (volume.rect.height() * 0.035).clamp(1.0, 2.6);
+            painter.rect_filled(
+                Rect::from_center_size(p, Vec2::new(w, h)),
+                0.0,
+                rgb_color(style.glass),
+            );
+            draws += 1;
+        }
+    }
+
+    if finished && volume.style.industrial_roof && zoom >= BUILDING_CHIMNEY_ZOOM {
+        // Rooftop tank and vent stack, offset from the masonry chimney.
+        let [a, b] = volume.roof_row(0.60);
+        let tank_c = lerp_pos(a, b, 0.26);
+        let tw = (volume.width() * 0.10).clamp(2.0, 5.5);
+        let th = (volume.rect.height() * 0.10).clamp(2.0, 5.0);
+        let tank = Rect::from_center_size(tank_c, Vec2::new(tw, th));
+        painter.rect_filled(tank, 0.0, rgb_color(style.wall_side));
+        draws += 1;
+        painter.line_segment(
+            [tank.left_top(), tank.right_top()],
+            Stroke::new(1.0, rgb_color(style.roof_light)),
+        );
+        draws += 1;
+        let vent_c = lerp_pos(a, b, 0.46);
+        let vw = (volume.width() * 0.035).clamp(0.9, 2.2);
+        let vent = Rect::from_min_size(
+            Pos2::new(vent_c.x - vw * 0.5, vent_c.y - volume.rect.height() * 0.08),
+            Vec2::new(vw, volume.rect.height() * 0.08),
+        );
+        painter.rect_filled(vent, 0.0, rgb_color(style.roof_shadow));
+        draws += 1;
+        painter.line_segment(
+            [vent.left_top(), vent.right_top()],
+            Stroke::new(0.8, rgb_color(style.glass_glint)),
+        );
+        draws += 1;
+    }
+
     painter.line_segment(
         [
             Pos2::new(volume.eave_left, volume.eave_y),
@@ -1259,7 +1324,7 @@ fn draw_building_volume_shell(
         draws += 1;
     }
 
-    debug_assert!(draws <= volume_shell_draw_count(kind, zoom));
+    debug_assert!(draws <= volume_shell_draw_count(kind, zoom, finished));
     draws
 }
 
@@ -1583,7 +1648,7 @@ pub fn draw_villages_and_buildings(
                     if let Some(v) = volume.as_ref() {
                         let reveal = bottom_anchored_rect(v.bounds(), visible);
                         let clipped = painter.with_clip_rect(reveal);
-                        draw_building_volume_shell(&clipped, v, b.kind, zoom, seed);
+                        draw_building_volume_shell(&clipped, v, b.kind, zoom, seed, false);
                     }
 
                     let mat_total = b.materials_required().max(0.1);
@@ -1602,7 +1667,7 @@ pub fn draw_villages_and_buildings(
                     painter.image(frame.texture.id(), b_rect, frame.uv, Color32::WHITE);
 
                     if let Some(v) = volume.as_ref() {
-                        draw_building_volume_shell(painter, v, b.kind, zoom, seed);
+                        draw_building_volume_shell(painter, v, b.kind, zoom, seed, true);
                     }
 
                     if zoom >= 3.4 {
@@ -2253,12 +2318,14 @@ pub fn draw_wildlife(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn draw_humanoids(
     painter: &egui::Painter,
     atlas: &SpriteAtlas,
     civ: &CivilizationSystem,
     beings: &BeingsWorld,
     planet: &Planet,
+    season: Season,
     selected_being_id: Option<u64>,
     show_signals_and_vision: bool,
     map_rect: Rect,
@@ -2396,6 +2463,35 @@ pub fn draw_humanoids(
                 let era = beings.era[i];
                 let cult = beings.culture[i];
 
+                // Local environment drives the deterministic outfit choice.
+                // This is read-only: no simulation state is touched.
+                let tile = planet.idx_at(beings.x[i] + 0.5, beings.y[i] + 0.5);
+                let climate = ClimateBand::from_biome(planet.biome[tile]);
+                let disaster = DisasterOverlay::classify(DisasterSample {
+                    fire: planet.fire[tile],
+                    standing_water: planet.standing_water[tile],
+                    temperature_c: planet.temp[tile],
+                    soot: 0.0,
+                });
+                let outfit = OutfitVariant::select(
+                    beings.ids[i],
+                    beings.age_days[i],
+                    climate,
+                    season,
+                    disaster,
+                );
+                // Keep the citizen's feet planted while the age stage changes
+                // the rig's proportions.
+                let draw_sz = Vec2::new(
+                    sz.x * outfit.width_scale,
+                    sz.y * outfit.height_scale,
+                );
+                let rect = Rect::from_center_size(
+                    pos + Vec2::new(0.0, (sz.y - draw_sz.y) * 0.5),
+                    draw_sz,
+                );
+                let layers = atlas.outfit_frames(&outfit);
+
                 // Body/outfit layer (era + culture + role + wealth + walk).
                 let body = atlas.humanoid_body(era, cult, role, wealth, frame);
                 painter.image(
@@ -2405,9 +2501,38 @@ pub fn draw_humanoids(
                     Color32::WHITE,
                 );
 
-                // Skin-tinted head with baked eyes/brows/mouth.
+                // Age proportions/styles and climate/season garment, behind
+                // the head so hoods frame the face instead of hiding it.
+                painter.image(
+                    layers.age.texture.id(),
+                    rect,
+                    oriented_sheet_uv(layers.age.uv, flip_x),
+                    Color32::WHITE,
+                );
+                painter.image(
+                    layers.garment.texture.id(),
+                    rect,
+                    oriented_sheet_uv(layers.garment.uv, flip_x),
+                    Color32::from_rgba_unmultiplied(
+                        outfit.garment_tint[0],
+                        outfit.garment_tint[1],
+                        outfit.garment_tint[2],
+                        outfit.garment_tint[3],
+                    ),
+                );
+
+                // Skin-tinted head with baked eyes/brows/mouth. Facial hair
+                // is deterministic per citizen: older citizens always wear a
+                // full beard, others get a clean face or moustache/stubble.
                 let older = beings.age_days[i] > 170.0;
-                let head_style = (seed as usize & 3) + if older { 4 } else { 0 };
+                let facial = if older {
+                    2
+                } else if ((seed >> 3) & 1) == 1 {
+                    1
+                } else {
+                    0
+                };
+                let head_style = (seed as usize & 3) + facial * 4;
                 let head = atlas.humanoid_head(head_style);
                 let skin = beings.genome[i].skin_tone;
                 painter.image(
@@ -2450,6 +2575,17 @@ pub fn draw_humanoids(
                     oriented_sheet_uv(tool.uv, flip_x),
                     Color32::WHITE,
                 );
+
+                // Disaster residue is last so soot, mud, scorch or snow reads
+                // as sitting on top of the whole figure.
+                if let Some(disaster) = layers.disaster {
+                    painter.image(
+                        disaster.texture.id(),
+                        rect,
+                        oriented_sheet_uv(disaster.uv, flip_x),
+                        Color32::WHITE,
+                    );
+                }
             } else {
                 let tex = atlas.humanoid_tex(beings.era[i], beings.culture[i], frame);
                 painter.image(
@@ -3128,6 +3264,44 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn workshop_volume_adds_bounded_industrial_roof_details() {
+        for material in BuildingMaterial::ALL {
+            let style = roof_style_for(
+                BuildingKind::Workshop,
+                material,
+                CultureStyle::Highland,
+                WealthTier::Wealthy,
+                TechEra::Engineering,
+                777,
+            );
+            let geo = roof_geometry(48.0, 42.0, &style);
+            assert!(geo.roof_rise_px > 0.0);
+
+            let narrow = volume_shell_draw_count(BuildingKind::Workshop, 5.0, true);
+            let detailed = volume_shell_draw_count(BuildingKind::Workshop, 20.0, true);
+            let house = volume_shell_draw_count(BuildingKind::House, 20.0, true);
+            let scaffold = volume_shell_draw_count(BuildingKind::Workshop, 20.0, false);
+            assert!(
+                detailed > house,
+                "workshop should spend draws on industrial rooftop details"
+            );
+            assert!(
+                detailed > scaffold,
+                "scaffolded workshops must skip finished-only roof machinery"
+            );
+            assert!(narrow <= detailed);
+            assert!(
+                detailed <= 30,
+                "industrial workshop shell grows past its budget: {detailed}"
+            );
+            assert!(building_draw_budget(BuildingKind::Workshop, 20.0, false).total()
+                <= MAX_BUILDING_OVERLAY_DRAWS);
+            assert!(building_draw_budget(BuildingKind::Workshop, 20.0, true).total()
+                <= MAX_BUILDING_OVERLAY_DRAWS);
         }
     }
 }

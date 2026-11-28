@@ -1,5 +1,6 @@
 mod arabic;
 mod menu;
+pub mod outfit_variants;
 pub mod pixel_sprites;
 pub mod render_world;
 mod theme;
@@ -23,6 +24,7 @@ use eframe::egui::{
 };
 use glam::DVec2;
 use menu::MenuSettings;
+use outfit_variants::Season;
 use pixel_sprites::SpriteAtlas;
 use rand::Rng;
 use render_world::{
@@ -4050,12 +4052,14 @@ impl GenesisApp {
                 self.earth_zoom,
                 self.anim_time,
             );
+            let season = Season::from_orbit_angle(self.sim.solar.earth_day_angle);
             draw_humanoids(
                 &painter,
                 at,
                 &self.sim.civ,
                 &self.sim.beings,
                 &self.sim.planet,
+                season,
                 self.selected_being_id,
                 self.show_signals_and_vision,
                 map_rect,
