@@ -62,6 +62,10 @@ use crate::sim::social::{
     Concept, SocialPolicy, SocialStats, SpeechAct, TribeLanguage, TribeRelation, Utterance,
     NUM_ACTS, NUM_POLICY_FEATURES, NUM_TERMS,
 };
+use crate::sim::society::{
+    CrimeProfile, LandParcel, MemberStatus, SocialClass, SocietySystem, TribeSociety,
+    MAX_PARCELS_PER_TRIBE, MAX_SOCIETIES, MAX_TRACKED_MEMBERS,
+};
 use crate::sim::space::{
     ColonyStatus, EarthLiftoff, MissionKind, OffworldBldKind, OffworldBuilding, OffworldColonist,
     SpaceColony, SpaceShip, MIN_COLONY_EQUIPMENT, MIN_COLONY_SUPPLIES,
@@ -93,10 +97,11 @@ pub const WORLD_MAGIC: &[u8; 8] = b"GENWRLD1";
 /// and colony equipment/knowledge. v7 adds full climate episodes and the
 /// physical library/book knowledge layer. v8 adds the per-tile road surface
 /// class plus autonomy minds, the infrastructure graph, agriculture and
-/// underground mining state. v1-v7 files remain readable; old roads are
+/// underground mining state. v9 adds social classes, land parcels, migration,
+/// crime and mobility state. v1-v7 files remain readable; old roads are
 /// re-derivable from their wear strength, missing extensions start empty and
 /// old saves re-derive technology conservatively from real institutions.
-pub const WORLD_VERSION: u16 = 8;
+pub const WORLD_VERSION: u16 = 9;
 const MIN_WORLD_VERSION: u16 = 1;
 /// First version whose buildings carry the extended multi-tile block.
 const BUILDING_STATE_VERSION: u16 = 3;
@@ -118,6 +123,8 @@ const ROAD_SURFACE_VERSION: u16 = 8;
 /// the fixed v8 stream order is: road surface, then autonomy, infrastructure,
 /// agriculture and finally the underground mining state.
 const AUTONOMY_INFRA_AGRI_UNDERGROUND_VERSION: u16 = 8;
+/// First version with social classes, land parcels, migration and crime state.
+const SOCIETY_VERSION: u16 = 9;
 const END_MAGIC: &[u8; 4] = b"ENDW";
 
 const MAX_BEINGS: usize = 200_000;
@@ -431,6 +438,9 @@ fn write_world(path: impl AsRef<Path>, sim: &Simulation, version: u16) -> std::i
         write_agriculture(&mut e, &sim.civ.agri)?;
         write_underground(&mut e, sim)?;
     }
+    if version >= SOCIETY_VERSION {
+        write_society(&mut e, &sim.civ.society)?;
+    }
     e.bytes(END_MAGIC)?;
     e.w.flush()
 }
@@ -488,6 +498,9 @@ pub fn load_world(path: impl AsRef<Path>, sim: &mut Simulation) -> std::io::Resu
         read_infrastructure(&mut d, sim)?;
         read_agriculture(&mut d, sim)?;
         read_underground(&mut d, sim)?;
+    }
+    if version >= SOCIETY_VERSION {
+        read_society(&mut d, sim)?;
     }
 
     let mut end = [0u8; 4];
@@ -1607,7 +1620,7 @@ fn write_civ<W: Write>(e: &mut Enc<W>, sim: &Simulation, version: u16) -> std::i
     for r in &c.relations {
         write_relation(e, r)?;
     }
-    write_social_stats(e, &c.social_stats)?;
+    write_social_stats(e, &c.social_stats, version)?;
     e.u32(c.pending_offers.len() as u32)?;
     for o in &c.pending_offers {
         e.u32(o.from_tribe)?;
@@ -1644,7 +1657,7 @@ fn read_civ<R: Read>(d: &mut Dec<R>, sim: &mut Simulation, version: u16) -> std:
     for _ in 0..n {
         relations.push(read_relation(d)?);
     }
-    let social_stats = read_social_stats(d)?;
+    let social_stats = read_social_stats(d, version)?;
     let n = d.count(MAX_LOG)?;
     let mut pending_offers = Vec::with_capacity(n);
     for _ in 0..n {
@@ -2555,7 +2568,11 @@ fn read_relation<R: Read>(d: &mut Dec<R>) -> std::io::Result<TribeRelation> {
     })
 }
 
-fn write_social_stats<W: Write>(e: &mut Enc<W>, s: &SocialStats) -> std::io::Result<()> {
+fn write_social_stats<W: Write>(
+    e: &mut Enc<W>,
+    s: &SocialStats,
+    version: u16,
+) -> std::io::Result<()> {
     e.u64(s.utterances)?;
     e.u64(s.understood)?;
     e.u64(s.wars)?;
@@ -2565,11 +2582,20 @@ fn write_social_stats<W: Write>(e: &mut Enc<W>, s: &SocialStats) -> std::io::Res
     e.u64(s.teachings)?;
     e.u64(s.raids)?;
     e.u64(s.negotiations)?;
-    e.f32(s.shared_terms)
+    e.f32(s.shared_terms)?;
+    if version >= SOCIETY_VERSION {
+        e.u64(s.migrations)?;
+        e.u64(s.crimes)?;
+        e.u64(s.convictions)?;
+        e.u64(s.promotions)?;
+        e.u64(s.demotions)?;
+        e.f32(s.rent_moved)?;
+    }
+    Ok(())
 }
 
-fn read_social_stats<R: Read>(d: &mut Dec<R>) -> std::io::Result<SocialStats> {
-    Ok(SocialStats {
+fn read_social_stats<R: Read>(d: &mut Dec<R>, version: u16) -> std::io::Result<SocialStats> {
+    let mut s = SocialStats {
         utterances: d.u64()?,
         understood: d.u64()?,
         wars: d.u64()?,
@@ -2580,7 +2606,17 @@ fn read_social_stats<R: Read>(d: &mut Dec<R>) -> std::io::Result<SocialStats> {
         raids: d.u64()?,
         negotiations: d.u64()?,
         shared_terms: d.f32()?,
-    })
+        ..SocialStats::default()
+    };
+    if version >= SOCIETY_VERSION {
+        s.migrations = d.u64()?;
+        s.crimes = d.u64()?;
+        s.convictions = d.u64()?;
+        s.promotions = d.u64()?;
+        s.demotions = d.u64()?;
+        s.rent_moved = d.f32()?;
+    }
+    Ok(s)
 }
 
 fn write_log<W: Write>(e: &mut Enc<W>, log: &VecDeque<String>) -> std::io::Result<()> {
@@ -3895,6 +3931,217 @@ fn read_institutions<R: Read>(d: &mut Dec<R>, sim: &mut Simulation) -> std::io::
     ins.total_revolutions = total_revolutions;
     ins.accum_days = accum_days;
     Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// v9 society: classes, land, migration, crime and mobility
+// ---------------------------------------------------------------------------
+
+fn social_class_to_u8(c: SocialClass) -> u8 {
+    c.index() as u8
+}
+
+fn social_class_from_u8(v: u8) -> std::io::Result<SocialClass> {
+    if (v as usize) < crate::sim::society::NUM_CLASSES {
+        Ok(SocialClass::from_index(v as usize))
+    } else {
+        Err(invalid("invalid social class tag"))
+    }
+}
+
+fn write_society<W: Write>(e: &mut Enc<W>, soc: &SocietySystem) -> std::io::Result<()> {
+    let n = soc.tribes.len().min(MAX_SOCIETIES);
+    e.u32(n as u32)?;
+    for (tribe_id, t) in soc.tribes.iter().take(n) {
+        e.u32(*tribe_id)?;
+        for c in t.class_counts {
+            e.u32(c)?;
+        }
+        e.f32(t.gini)?;
+        e.f32(t.mean_wealth)?;
+        e.f32(t.land_value)?;
+        e.f32(t.rent_rate)?;
+        e.f32(t.land_tiles)?;
+        e.u32(t.crime.theft)?;
+        e.u32(t.crime.assault)?;
+        e.u32(t.crime.smuggling)?;
+        e.u32(t.crime.convicted)?;
+        e.u32(t.crime.unpunished)?;
+        e.u32(t.crime.courts_used)?;
+        e.f32(t.crime.pressure)?;
+        e.f32(t.unrest)?;
+        e.u32(t.migrants_in)?;
+        e.u32(t.migrants_out)?;
+        e.u32(t.promotions)?;
+        e.u32(t.demotions)?;
+        e.f32(t.food_security)?;
+        e.f32(t.safety)?;
+        e.f32(t.opportunity)?;
+        e.f32(t.attractiveness)?;
+        let parcels = t.parcels.len().min(MAX_PARCELS_PER_TRIBE);
+        e.u32(parcels as u32)?;
+        for p in t.parcels.iter().take(parcels) {
+            e.u32(p.id)?;
+            write_opt_u64(e, p.owner_id)?;
+            write_opt_u64(e, p.tenant_id)?;
+            e.f32(p.tiles)?;
+            e.f32(p.fertility)?;
+        }
+    }
+
+    let members = soc.members.len().min(MAX_TRACKED_MEMBERS);
+    e.u32(members as u32)?;
+    for m in soc.members.values().take(members) {
+        e.u64(m.id)?;
+        e.u32(m.tribe_id)?;
+        e.u8(social_class_to_u8(m.class))?;
+        e.f32(m.status)?;
+        e.f32(m.grievance)?;
+        e.f32(m.land_tiles)?;
+        e.f32(m.rent_paid)?;
+        e.f32(m.rent_received)?;
+        e.f32(m.mobility)?;
+        e.u32(m.crimes_committed)?;
+        e.u32(m.convictions)?;
+        e.f64(m.last_class_change_day)?;
+        e.f64(m.migrated_day)?;
+    }
+    e.u64(soc.total_migrations)?;
+    e.u64(soc.total_crimes)?;
+    e.u64(soc.total_convictions)?;
+    e.u64(soc.total_promotions)?;
+    e.u64(soc.total_demotions)?;
+    e.f64(soc.total_rent_moved)?;
+    e.f32(soc.accum_days)?;
+    write_log(e, &soc.log)
+}
+
+fn read_society<R: Read>(d: &mut Dec<R>, sim: &mut Simulation) -> std::io::Result<()> {
+    let n = d.count(MAX_SOCIETIES)?;
+    let mut tribes: BTreeMap<u32, TribeSociety> = BTreeMap::new();
+    for _ in 0..n {
+        let tribe_id = d.u32()?;
+        let mut class_counts = [0u32; crate::sim::society::NUM_CLASSES];
+        for c in &mut class_counts {
+            *c = d.u32()?;
+        }
+        let gini = sanitize(d.f32()?, 0.0, 1.0);
+        let mean_wealth = sanitize(d.f32()?, 0.0, 1.0e12);
+        let land_value = sanitize(d.f32()?, 0.0, 1.0e6);
+        let rent_rate = sanitize(d.f32()?, 0.0, 1.0);
+        let land_tiles = sanitize(d.f32()?, 0.0, 1.0e6);
+        let crime = CrimeProfile {
+            theft: d.u32()?,
+            assault: d.u32()?,
+            smuggling: d.u32()?,
+            convicted: d.u32()?,
+            unpunished: d.u32()?,
+            courts_used: d.u32()?,
+            pressure: sanitize(d.f32()?, 0.0, 1.0),
+        };
+        let unrest = sanitize(d.f32()?, 0.0, 1.0);
+        let migrants_in = d.u32()?;
+        let migrants_out = d.u32()?;
+        let promotions = d.u32()?;
+        let demotions = d.u32()?;
+        let food_security = sanitize(d.f32()?, 0.0, 1.0);
+        let safety = sanitize(d.f32()?, 0.0, 1.0);
+        let opportunity = sanitize(d.f32()?, 0.0, 1.0);
+        let attractiveness = sanitize(d.f32()?, 0.0, 1.0);
+        let parcel_count = d.count(MAX_PARCELS_PER_TRIBE)?;
+        let mut parcels = Vec::with_capacity(parcel_count);
+        let mut next_parcel_id = 1u32;
+        for _ in 0..parcel_count {
+            let id = d.u32()?;
+            next_parcel_id = next_parcel_id.max(id.saturating_add(1));
+            parcels.push(LandParcel {
+                id,
+                owner_id: read_opt_u64(d)?,
+                tenant_id: read_opt_u64(d)?,
+                tiles: sanitize(d.f32()?, 0.0, 1.0e4),
+                fertility: sanitize(d.f32()?, 0.0, 1.0),
+            });
+        }
+        tribes.insert(
+            tribe_id,
+            TribeSociety {
+                tribe_id,
+                class_counts,
+                gini,
+                mean_wealth,
+                land_value,
+                rent_rate,
+                land_tiles,
+                parcels,
+                crime,
+                unrest,
+                migrants_in,
+                migrants_out,
+                promotions,
+                demotions,
+                food_security,
+                safety,
+                opportunity,
+                attractiveness,
+                next_parcel_id,
+            },
+        );
+    }
+
+    let member_count = d.count(MAX_TRACKED_MEMBERS)?;
+    let mut members: BTreeMap<u64, MemberStatus> = BTreeMap::new();
+    for _ in 0..member_count {
+        let id = d.u64()?;
+        let tribe_id = d.u32()?;
+        let class = social_class_from_u8(d.u8()?)?;
+        members.insert(
+            id,
+            MemberStatus {
+                id,
+                tribe_id,
+                class,
+                status: sanitize(d.f32()?, 0.0, 1.0),
+                grievance: sanitize(d.f32()?, 0.0, 1.0),
+                land_tiles: sanitize(d.f32()?, 0.0, 1.0e6),
+                rent_paid: sanitize(d.f32()?, 0.0, 1.0e12),
+                rent_received: sanitize(d.f32()?, 0.0, 1.0e12),
+                mobility: sanitize(d.f32()?, -1.0, 1.0),
+                crimes_committed: d.u32()?,
+                convictions: d.u32()?,
+                last_class_change_day: finite_f64(d.f64()?),
+                migrated_day: finite_f64(d.f64()?),
+            },
+        );
+    }
+    let total_migrations = d.u64()?;
+    let total_crimes = d.u64()?;
+    let total_convictions = d.u64()?;
+    let total_promotions = d.u64()?;
+    let total_demotions = d.u64()?;
+    let total_rent_moved = finite_f64(d.f64()?);
+    let accum_days = sanitize(d.f32()?, 0.0, MAX_DAYS);
+    let log = read_log(d)?;
+
+    let soc = &mut sim.civ.society;
+    soc.tribes = tribes;
+    soc.members = members;
+    soc.log = log;
+    soc.total_migrations = total_migrations;
+    soc.total_crimes = total_crimes;
+    soc.total_convictions = total_convictions;
+    soc.total_promotions = total_promotions;
+    soc.total_demotions = total_demotions;
+    soc.total_rent_moved = total_rent_moved;
+    soc.accum_days = accum_days;
+    Ok(())
+}
+
+fn finite_f64(v: f64) -> f64 {
+    if v.is_finite() {
+        v
+    } else {
+        0.0
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -6891,6 +7138,93 @@ mod tests {
         let mut sim2 = Simulation::new_fresh(1);
         assert!(load_world(&missing, &mut sim2).is_err());
 
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn society_state_survives_round_trip() {
+        let path = temp_path("society");
+        let mut sim = sample_sim();
+        sim.civ.society.total_migrations = 7;
+        sim.civ.society.total_crimes = 9;
+        sim.civ.society.total_convictions = 3;
+        sim.civ.society.total_promotions = 4;
+        sim.civ.society.total_demotions = 2;
+        sim.civ.society.total_rent_moved = 12.5;
+        sim.civ.society.tribes.insert(
+            3,
+            TribeSociety {
+                tribe_id: 3,
+                class_counts: [4, 2, 1, 1, 1],
+                gini: 0.42,
+                mean_wealth: 8.5,
+                land_value: 1.2,
+                rent_rate: 0.002,
+                land_tiles: 40.0,
+                parcels: vec![LandParcel {
+                    id: 9,
+                    owner_id: Some(42),
+                    tenant_id: Some(43),
+                    tiles: 4.0,
+                    fertility: 0.6,
+                }],
+                crime: CrimeProfile {
+                    theft: 2,
+                    assault: 1,
+                    smuggling: 1,
+                    convicted: 2,
+                    unpunished: 2,
+                    courts_used: 4,
+                    pressure: 0.3,
+                },
+                unrest: 0.2,
+                migrants_in: 2,
+                migrants_out: 1,
+                promotions: 1,
+                demotions: 1,
+                food_security: 0.7,
+                safety: 0.8,
+                opportunity: 0.5,
+                attractiveness: 0.65,
+                next_parcel_id: 10,
+            },
+        );
+        sim.civ.society.members.insert(
+            42,
+            MemberStatus {
+                id: 42,
+                tribe_id: 3,
+                class: SocialClass::Noble,
+                status: 0.9,
+                grievance: 0.1,
+                land_tiles: 4.0,
+                rent_paid: 0.0,
+                rent_received: 1.5,
+                mobility: 0.25,
+                crimes_committed: 1,
+                convictions: 0,
+                last_class_change_day: 5.0,
+                migrated_day: -1.0,
+            },
+        );
+        sim.civ.social_stats.migrations = 7;
+        sim.civ.social_stats.rent_moved = 12.5;
+
+        save_world(&path, &sim).expect("save world");
+        let mut loaded = Simulation::new_fresh(sim.seed);
+        load_world(&path, &mut loaded).expect("load world");
+        assert_eq!(loaded.civ.society.total_migrations, 7);
+        assert_eq!(loaded.civ.society.total_crimes, 9);
+        assert_eq!(loaded.civ.society.total_convictions, 3);
+        let t = loaded.civ.society.tribe(3).expect("tribe society");
+        assert_eq!(t.class_counts, [4, 2, 1, 1, 1]);
+        assert_eq!(t.parcels.len(), 1);
+        assert_eq!(t.parcels[0].owner_id, Some(42));
+        assert_eq!(t.parcels[0].tenant_id, Some(43));
+        let m = loaded.civ.society.members.get(&42).expect("member");
+        assert_eq!(m.class, SocialClass::Noble);
+        assert!((m.status - 0.9).abs() < 1e-6);
+        assert_eq!(loaded.civ.social_stats.migrations, 7);
         let _ = std::fs::remove_file(&path);
     }
 

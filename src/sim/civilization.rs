@@ -21,8 +21,12 @@ use crate::sim::prerequisites::{
     CivProfile, CivRequirements, CivRequirementsState, GovernmentChange, GovernmentTier, Structure,
 };
 use crate::sim::social::{
-    act_term, concept_term, Concept, SocialStats, SpeechAct, TribeLanguage, TribeRelation,
-    Utterance, NUM_POLICY_FEATURES,
+    act_term, concept_term, social_standing_weight, Concept, SocialStats, SpeechAct, TribeLanguage,
+    TribeRelation, Utterance, NUM_POLICY_FEATURES,
+};
+use crate::sim::society::{
+    CrimeEvent, CrimeKind, MigrationEvent, SocietyMemberInput, SocietyReport, SocietySystem,
+    TribeSocietyInput,
 };
 use crate::sim::tech::{TechContext, TechId, TechState};
 use crate::sim::underground::{self, OreKind, UndergroundWorld, SUPPORT_WOOD_COST};
@@ -1831,6 +1835,8 @@ pub struct CivilizationSystem {
     pub public_events: Vec<PublicEvent>,
     pub event_log: VecDeque<String>,
     pub media: MediaSystem,
+    /// Classes, land and rent, migration, crime and social mobility.
+    pub society: SocietySystem,
     /// Derived government ladder and last profile snapshot per tribe. Profiles
     /// are rebuilt from real buildings/citizens every step; this is not a
     /// second source of truth.
@@ -1875,6 +1881,7 @@ impl CivilizationSystem {
             public_events: Vec::new(),
             event_log: VecDeque::with_capacity(48),
             media: MediaSystem::new(seed),
+            society: SocietySystem::new(seed ^ 0x5C1E_7A9B),
             civ_requirements: CivRequirementsState::default(),
             next_event_id: 1,
             event_cooldown_days: 3.0,
@@ -2065,6 +2072,7 @@ impl CivilizationSystem {
         let mut new_highest = self.highest_era;
         let mut econ_inputs: Vec<TribeEconomyInput> = Vec::with_capacity(self.tribes.len());
         let mut society_inputs: Vec<SocietyInputs> = Vec::with_capacity(self.tribes.len());
+        let mut class_inputs: Vec<TribeSocietyInput> = Vec::with_capacity(self.tribes.len());
         // Elections must not silently overwrite a dictatorship installed by
         // the institutions layer.
         let authoritarian: Vec<u32> = self
@@ -2096,6 +2104,8 @@ impl CivilizationSystem {
             let mut sum_complexity = 0.0_f32;
             let mut sum_education = 0.0_f32;
             let mut living_disc_union = 0_u16;
+            let mut society_members: Vec<SocietyMemberInput> = Vec::new();
+            let mut employed_in_tribe = 0_u32;
 
             for i in 0..n {
                 if beings.tribe_id[i] == Some(t.id) {
@@ -2112,6 +2122,21 @@ impl CivilizationSystem {
                     }
                     sum_complexity += beings.brains[i].complexity_score();
                     sum_education += beings.education_level[i];
+                    society_members.push(SocietyMemberInput {
+                        id: beings.ids[i],
+                        wealth: beings.wealth[i],
+                        education: beings.education_level[i],
+                        role: beings.role[i],
+                        energy_ratio: if beings.max_energy[i] > 0.0 {
+                            beings.energy[i] / beings.max_energy[i]
+                        } else {
+                            0.0
+                        },
+                        homeless: beings.home_id[i].is_none(),
+                    });
+                    if beings.work_id[i].is_some() {
+                        employed_in_tribe += 1;
+                    }
                 }
             }
             if members.is_empty() {
@@ -3256,12 +3281,19 @@ impl CivilizationSystem {
                         hidden: beings.brains[m_idx].hidden_count() as f32,
                     };
                     let w = election_vote_weights(&inputs);
+                    // Social class changes the weight of a vote; office and
+                    // learning are not the only sources of political power.
+                    let vote_power = self
+                        .society
+                        .class_of(beings.ids[m_idx])
+                        .map(|c| c.vote_power())
+                        .unwrap_or(1);
                     if w[0] >= w[1] && w[0] >= w[2] {
-                        v_prov += 1;
+                        v_prov += vote_power;
                     } else if w[1] >= w[0] && w[1] >= w[2] {
-                        v_prot += 1;
+                        v_prot += vote_power;
                     } else {
-                        v_schol += 1;
+                        v_schol += vote_power;
                     }
                 }
 
@@ -3389,6 +3421,50 @@ impl CivilizationSystem {
                 .relations
                 .iter()
                 .any(|r| r.at_war && (r.a == t.id || r.b == t.id));
+
+            let agri_food = agri_outputs
+                .iter()
+                .find(|o| o.tribe_id == t.id)
+                .map(|o| o.food)
+                .unwrap_or(0.0);
+            let food_security = ((t.food_stock + agri_food * 6.0)
+                / (members.len().max(1) as f32 * 3.0))
+                .clamp(0.0, 1.0);
+            let workplace_jobs: u32 = t
+                .buildings
+                .iter()
+                .filter(|b| b.is_operational())
+                .map(|b| b.kind.workplace_capacity() as u32)
+                .sum();
+            let (courts, police, prisons, legitimacy, corruption) = self
+                .institutions
+                .polity(t.id)
+                .map(|p| (p.courts, p.police, p.prisons, p.legitimacy, p.corruption))
+                .unwrap_or((0, 0, 0, 0.5, 0.1));
+
+            class_inputs.push(TribeSocietyInput {
+                tribe_id: t.id,
+                center_x: t.center_x,
+                center_y: t.center_y,
+                era: t.era as usize as u8,
+                population: members.len() as u32,
+                food_security,
+                hunger_ratio: hungry_in_tribe as f32 / members.len().max(1) as f32,
+                safety: if at_war { 0.35 } else { 0.85 },
+                farms: t.farms,
+                markets: t.markets,
+                jobs: workplace_jobs,
+                employed: employed_in_tribe.min(members.len() as u32),
+                courts,
+                police,
+                prisons,
+                legitimacy,
+                corruption,
+                tax_rate: t.tax_rate,
+                at_war,
+                leader_id: t.leader_id,
+                members: society_members,
+            });
 
             society_inputs.push(SocietyInputs {
                 tribe_id: t.id,
@@ -3545,6 +3621,11 @@ impl CivilizationSystem {
         for event in institution_events {
             self.apply_institution_event(event, year, beings);
         }
+
+        // 2b2. Society: classes, land rent, migration, crime and mobility.
+        // Runs after institutions so real court/police capacity is visible.
+        let society_report = self.society.step(&class_inputs, dt_days, year);
+        self.apply_society_report(&society_report, beings, year);
 
         // 2c. Physical knowledge: the books written this tick consume the
         // materials the economy has just produced or procured.
@@ -4272,6 +4353,172 @@ impl CivilizationSystem {
                 );
             }
         }
+    }
+
+    // ------------------------------------------------------------------
+    // Society consequences
+    // ------------------------------------------------------------------
+
+    /// Apply the bounded society report to real beings and treasuries. Rent
+    /// moves wealth, crimes move loot/damage, courts collect fines, and
+    /// migration physically relocates citizens into the destination village.
+    fn apply_society_report(&mut self, report: &SocietyReport, beings: &mut BeingsWorld, year: f64) {
+        // 1. Rent: a real transfer between households.
+        let mut rent_received = 0.0_f32;
+        for transfer in &report.rent {
+            let Some(i) = beings.index_of_id(transfer.member_id) else {
+                continue;
+            };
+            if transfer.delta > 0.0 {
+                beings.wealth[i] = (beings.wealth[i] + transfer.delta).max(0.0);
+                rent_received += transfer.delta;
+            } else {
+                let due = (-transfer.delta).min(beings.wealth[i].max(0.0));
+                beings.wealth[i] -= due;
+            }
+        }
+        self.social_stats.rent_moved += rent_received;
+
+        // 2. Crimes: theft, assault and smuggling have physical consequences.
+        let mut convictions = 0u64;
+        for crime in &report.crimes {
+            self.apply_crime(crime, beings, year);
+            if crime.convicted {
+                convictions += 1;
+            }
+        }
+
+        // 3. Migration: move the citizen, not an abstract population counter.
+        for migration in &report.migrations {
+            self.apply_migration(migration, beings, year);
+        }
+
+        let migrations = report.migrations.len() as u64;
+        let crimes = report.crimes.len() as u64;
+        self.social_stats.migrations = self.social_stats.migrations.saturating_add(migrations);
+        self.social_stats.crimes = self.social_stats.crimes.saturating_add(crimes);
+        self.social_stats.convictions = self.social_stats.convictions.saturating_add(convictions);
+        self.social_stats.promotions = self
+            .social_stats
+            .promotions
+            .saturating_add(report.mobility.iter().filter(|m| m.to > m.from).count() as u64);
+        self.social_stats.demotions = self
+            .social_stats
+            .demotions
+            .saturating_add(report.mobility.iter().filter(|m| m.to < m.from).count() as u64);
+
+        for msg in &report.log {
+            self.push_log(year, msg.clone());
+        }
+        if convictions > 0 {
+            self.push_log(
+                year,
+                format!("⚖ Courts resolved {} crime case(s)", convictions),
+            );
+        }
+    }
+
+    fn apply_crime(&mut self, crime: &CrimeEvent, beings: &mut BeingsWorld, year: f64) {
+        match crime.kind {
+            CrimeKind::Theft => {
+                let Some(vi) = crime.victim_id.and_then(|id| beings.index_of_id(id)) else {
+                    return;
+                };
+                let stolen = crime.amount.min(beings.wealth[vi].max(0.0));
+                if stolen <= 0.0 {
+                    return;
+                }
+                beings.wealth[vi] -= stolen;
+                if let Some(oi) = beings.index_of_id(crime.offender_id) {
+                    beings.wealth[oi] += stolen;
+                }
+            }
+            CrimeKind::Assault => {
+                if let Some(vi) = crime.victim_id.and_then(|id| beings.index_of_id(id)) {
+                    beings.energy[vi] = (beings.energy[vi] - crime.amount).max(0.0);
+                    beings.add_bio(vi, year, "Was assaulted".to_string());
+                }
+            }
+            CrimeKind::Smuggling => {
+                if let Some(t) = self.tribes.iter_mut().find(|t| t.id == crime.tribe_id) {
+                    t.goods_stock = (t.goods_stock - crime.amount).max(0.0);
+                }
+                if let Some(oi) = beings.index_of_id(crime.offender_id) {
+                    beings.wealth[oi] += crime.amount * 0.6;
+                }
+            }
+        }
+        if crime.convicted {
+            if let Some(oi) = beings.index_of_id(crime.offender_id) {
+                let due = crime.fine.min(beings.wealth[oi].max(0.0));
+                beings.wealth[oi] -= due;
+                if due > 0.0 {
+                    let cents = money_from_units(due);
+                    if cents > 0 {
+                        self.economy.credit_treasury(crime.tribe_id, cents);
+                    }
+                }
+                beings.add_bio(
+                    oi,
+                    year,
+                    format!("Convicted of {} in court", crime.kind.name()),
+                );
+            }
+            if let Some(p) = self.institutions.polities.get_mut(&crime.tribe_id) {
+                p.thefts = p.thefts.saturating_add(1);
+            }
+        }
+    }
+
+    fn apply_migration(&mut self, migration: &MigrationEvent, beings: &mut BeingsWorld, year: f64) {
+        let Some(i) = beings.index_of_id(migration.being_id) else {
+            return;
+        };
+        // The person may already have died or been moved by another system.
+        if beings.tribe_id[i] != Some(migration.from_tribe) {
+            return;
+        }
+        let Some(dest) = self
+            .tribes
+            .iter()
+            .find(|t| t.id == migration.to_tribe)
+            .map(|t| {
+                (
+                    t.id,
+                    t.center_x,
+                    t.center_y,
+                    t.culture,
+                    t.language.clone(),
+                    t.name.clone(),
+                )
+            })
+        else {
+            return;
+        };
+        let (dest_id, cx, cy, culture, language, name) = dest;
+        beings.tribe_id[i] = Some(dest_id);
+        beings.culture[i] = culture;
+        beings.adopt_tribe_language(i, &language);
+        beings.home_id[i] = None;
+        beings.work_id[i] = None;
+        beings.mine_entrance[i] = None;
+        beings.leave_building(i);
+        // Deterministic placement in the destination territory.
+        let mut h = migration
+            .being_id
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        h ^= h >> 33;
+        let angle = (h & 0xffff) as f32 / 65_535.0 * std::f32::consts::TAU;
+        let dist = 4.0 + ((h >> 16) & 0xff) as f32 / 255.0 * 8.0;
+        beings.x[i] = (cx + angle.cos() * dist).rem_euclid(GRID_W as f32);
+        beings.y[i] = (cy + angle.sin() * dist).clamp(12.0, (GRID_H - 13) as f32);
+        beings.energy[i] = (beings.energy[i] * 0.85).max(0.0);
+        beings.add_bio(
+            i,
+            year,
+            format!("Migrated from tribe #{} to {}", migration.from_tribe, name),
+        );
     }
 
     // ------------------------------------------------------------------
@@ -5098,7 +5345,15 @@ impl CivilizationSystem {
                         0.2
                     } else {
                         0.0
-                    };
+                    }
+                    // Higher strata are listened to first. This is the social
+                    // layer's class standing, not a personality shortcut.
+                    + self
+                        .society
+                        .class_of(beings.ids[i])
+                        .map(social_standing_weight)
+                        .unwrap_or(0.1)
+                        * 0.4;
                 if best.map(|(_, d)| drive > d).unwrap_or(true) {
                     best = Some((i, drive));
                 }
