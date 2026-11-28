@@ -3233,15 +3233,21 @@ pub fn draw_caravans(
         let pos = Pos2::new(sx, sy);
         let frame = if c.walk_phase.sin() >= 0.0 { 0 } else { 1 };
         let uv = if c.vx < 0.0 { UV_FLIP_X } else { UV_NORMAL };
-        // Wheels/hooves sit on the road point; the label floats above the cart.
+        // Wheels/hooves sit on the road point; the label floats above the
+        // hauler. The sprite depends on the transport stage the tribe has
+        // actually invented (porters/travois/pack animal/cart/truck).
+        let tex_id = match SpriteAtlas::hauler_index(c.mode) {
+            Some(row) => atlas.haulers[row][frame].id(),
+            None => atlas.caravan[frame].id(),
+        };
         let rect = ground_anchored_rect(pos, sprite_tiles::CARAVAN, 0.0, zoom);
         contact_shadow(painter, pos, sprite_tiles::CARAVAN, zoom, 48);
-        painter.image(atlas.caravan[frame].id(), rect, uv, Color32::WHITE);
+        painter.image(tex_id, rect, uv, Color32::WHITE);
         if zoom >= 4.0 {
             painter.text(
                 Pos2::new(rect.center().x, rect.top() - 2.0),
                 egui::Align2::CENTER_BOTTOM,
-                format!("{}->{}", c.cargo.name(), c.to_name),
+                format!("{} {}->{}", c.mode.caravan_label(), c.cargo.name(), c.to_name),
                 egui::FontId::proportional(9.5),
                 Color32::from_rgb(255, 224, 130),
             );

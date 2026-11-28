@@ -25,11 +25,12 @@ use crate::sim::social::{
     Utterance, NUM_POLICY_FEATURES,
 };
 use crate::sim::tech::{TechContext, TechId, TechState};
+use crate::sim::transport_tech::{HaulStage, TransportSystem, TribeSurroundings};
 use crate::sim::underground::{self, OreKind, UndergroundWorld, SUPPORT_WOOD_COST};
 use crate::ui::pixel_sprites::ReactionEmote;
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 
 pub use crate::sim::tech::TechEra;
 
@@ -1674,6 +1675,9 @@ pub struct TradeCaravan {
     pub vy: f32,
     pub walk_phase: f32,
     pub knowledge_bit: u16,
+    /// How this caravan really moves its load. Decided by what the origin
+    /// tribe has worked out, never by the era label.
+    pub mode: HaulStage,
 }
 
 #[derive(Clone, Debug)]
@@ -1822,6 +1826,8 @@ pub struct CivilizationSystem {
     pub economy: Economy,
     /// Roads, utilities, vehicles and physical transport networks.
     pub infrastructure: InfrastructureSystem,
+    /// Emergent, need-driven transport inventions (travois, wheel, cart...).
+    pub transport: TransportSystem,
     /// Persistent crop fields, soils, herds, breeds and barn storage.
     pub agri: Agriculture,
     pub institutions: Institutions,
@@ -1868,6 +1874,7 @@ impl CivilizationSystem {
             knowledge: KnowledgeWorld::new(),
             economy: Economy::new(seed),
             infrastructure: InfrastructureSystem::new(seed ^ 0x1F7A_5EED),
+            transport: TransportSystem::new(seed),
             agri: Agriculture::new(seed ^ 0xA6C1_2026),
             institutions: Institutions::new(seed),
             interiors: Vec::new(),
@@ -3483,6 +3490,8 @@ impl CivilizationSystem {
         // roads and utilities, compute flow and coverage. This runs after the
         // building loop so newly started structures are visible, and before
         // the economy so coverage affects this tick's prices and trade.
+        // Vehicles exist only if the tribe has actually worked them out.
+        self.sync_transport_masks();
         let infra_events =
             self.infrastructure
                 .step(planet, &mut self.tribes, dt_days, year);
@@ -5498,9 +5507,71 @@ impl CivilizationSystem {
         };
     }
 
+    /// Make sure every tribe has transport knowledge and publish the masks the
+    /// infrastructure layer uses to decide which vehicles can exist.
+    fn sync_transport_masks(&mut self) {
+        let live: Vec<u32> = self.tribes.iter().map(|t| t.id).collect();
+        self.transport.forget_missing(&live);
+        for t in &self.tribes {
+            self.transport.ensure(t.id, &t.tech, t.era);
+        }
+        self.infrastructure.transport_unlocked = self.transport.masks();
+    }
+
+    /// What a tribe can see around it: used by the transport model.
+    fn surroundings_of(planet: &Planet, t: &Tribe) -> TribeSurroundings {
+        let reach = (t.territory_radius * 0.8).clamp(6.0, 24.0);
+        let mut water = false;
+        for k in 0..8 {
+            let a = k as f32 * std::f32::consts::TAU / 8.0;
+            let x = (t.center_x + a.cos() * reach).rem_euclid(GRID_W as f32);
+            let y = (t.center_y + a.sin() * reach).clamp(0.0, (GRID_H - 1) as f32);
+            if planet.is_water_at(x, y) {
+                water = true;
+                break;
+            }
+        }
+        TribeSurroundings {
+            population: t.member_count,
+            has_livestock_or_farms: t.farms > 0
+                || t.operational_buildings(BuildingKind::FarmPlot) > 0,
+            has_water_access: water,
+            materials: t.materials,
+            era: Some(t.era),
+        }
+    }
+
+    /// Experimentation with new ways of hauling goods. Driven by the strain
+    /// that caravans put on each tribe, by real materials and by real
+    /// prerequisites. See `transport_tech` for the model.
+    fn step_transport_research(&mut self, planet: &Planet, dt_days: f32, year: f64) {
+        let mut around: BTreeMap<u32, TribeSurroundings> = BTreeMap::new();
+        let mut names: BTreeMap<u32, String> = BTreeMap::new();
+        let mut techs: BTreeMap<u32, TechState> = BTreeMap::new();
+        for t in &self.tribes {
+            around.insert(t.id, Self::surroundings_of(planet, t));
+            names.insert(t.id, t.name.clone());
+            techs.insert(t.id, t.tech.clone());
+        }
+        let spent = self
+            .transport
+            .step(dt_days, year, &around, &names, &techs);
+        for (id, used) in spent {
+            if let Some(t) = self.tribes.iter_mut().find(|t| t.id == id) {
+                t.materials = (t.materials - used).max(0.0);
+            }
+        }
+        let new_logs: Vec<String> = self.transport.log.drain(..).collect();
+        for msg in new_logs {
+            self.push_log(year, msg);
+        }
+    }
+
     fn step_caravans(&mut self, planet: &mut Planet, dt_days: f32, year: f64) {
+        self.step_transport_research(planet, dt_days, year);
         let mut arrived: Vec<TradeCaravan> = Vec::new();
         let mut kept: Vec<TradeCaravan> = Vec::with_capacity(self.caravans.len());
+        let mut strain_events: Vec<(u32, f32, HaulStage)> = Vec::new();
 
         for mut c in self.caravans.drain(..) {
             if let Some(dest) = self.tribes.iter().find(|t| t.id == c.to_tribe) {
@@ -5510,21 +5581,30 @@ impl CivilizationSystem {
                 if dist < 9.0 {
                     arrived.push(c);
                 } else {
-                    let road_speed = self
-                        .infrastructure
-                        .effects_for(c.from_tribe)
-                        .transport_speed
-                        .clamp(0.8, 2.0);
-                    let speed = 13.5 * road_speed * dt_days.min(0.6);
+                    let road_speed = if c.mode.uses_roads() {
+                        self.infrastructure
+                            .effects_for(c.from_tribe)
+                            .transport_speed
+                            .clamp(0.8, 2.0)
+                    } else {
+                        1.0
+                    };
+                    let speed = 13.5 * c.mode.speed_mult() * road_speed * dt_days.min(0.6);
                     c.vx = (dx / dist) * speed;
                     c.vy = (dy / dist) * speed;
                     c.x = (c.x + c.vx).rem_euclid(GRID_W as f32);
                     c.y = (c.y + c.vy).clamp(10.0, (GRID_H - 11) as f32);
                     c.walk_phase = (c.walk_phase + dt_days * 7.5).rem_euclid(std::f32::consts::TAU);
-                    planet.wear_road_at(c.x, c.y);
+                    strain_events.push((c.from_tribe, speed, c.mode));
+                    if c.mode.uses_roads() {
+                        planet.wear_road_at(c.x, c.y);
+                    }
                     kept.push(c);
                 }
             }
+        }
+        for (tribe, moved, mode) in strain_events {
+            self.transport.add_strain(tribe, moved, mode);
         }
         self.caravans = kept;
 
@@ -5539,6 +5619,21 @@ impl CivilizationSystem {
             let mut payment_ore = 0.0_f32;
             let mut payment_goods = 0.0_f32;
             let mut knowledge_note: Option<String> = None;
+            let dest_sur = self
+                .tribes
+                .iter()
+                .find(|t| t.id == c.to_tribe)
+                .map(|t| Self::surroundings_of(planet, t));
+            let mut transport_note: Option<String> = None;
+            if let (Some(sur), Some(dest)) = (
+                dest_sur,
+                self.tribes.iter().find(|t| t.id == c.to_tribe),
+            ) {
+                transport_note = self
+                    .transport
+                    .diffuse(c.from_tribe, c.to_tribe, &dest.tech, &sur)
+                    .map(|n| format!("Caravan: {} - {}", dest.name, n));
+            }
             if let Some(dest) = self.tribes.iter_mut().find(|t| t.id == c.to_tribe) {
                 match c.cargo {
                     TradeCargo::Food => dest.food_stock = (dest.food_stock + c.amount).min(4000.0),
@@ -5573,6 +5668,9 @@ impl CivilizationSystem {
                 }
             }
             if let Some(note) = knowledge_note {
+                self.push_trade_log(year, note);
+            }
+            if let Some(note) = transport_note {
                 self.push_trade_log(year, note);
             }
             if let Some(src) = self.tribes.iter_mut().find(|t| t.id == c.from_tribe) {
@@ -5615,18 +5713,22 @@ impl CivilizationSystem {
                 self.caravan_spawn_cooldown = 4.0;
                 return;
             }
+            // What the load travels on is decided by what this tribe has
+            // actually invented. Porters carry far less than a cart.
+            let mode = self.transport.best_overland(from_id);
+            let cap = mode.capacity_mult();
             let mut chosen: Option<(TradeCargo, f32)> = None;
             {
                 let src = &mut self.tribes[a_idx];
-                if src.goods_stock >= 16.0 {
-                    src.goods_stock -= 10.0;
-                    chosen = Some((TradeCargo::Goods, 12.0));
-                } else if src.ore_stock >= 14.0 {
-                    src.ore_stock -= 9.0;
-                    chosen = Some((TradeCargo::Ore, 11.0));
-                } else if src.food_stock >= 20.0 {
-                    src.food_stock -= 10.0;
-                    chosen = Some((TradeCargo::Food, 12.0));
+                if src.goods_stock >= 16.0 * cap {
+                    src.goods_stock -= 10.0 * cap;
+                    chosen = Some((TradeCargo::Goods, 12.0 * cap));
+                } else if src.ore_stock >= 14.0 * cap {
+                    src.ore_stock -= 9.0 * cap;
+                    chosen = Some((TradeCargo::Ore, 11.0 * cap));
+                } else if src.food_stock >= 20.0 * cap {
+                    src.food_stock -= 10.0 * cap;
+                    chosen = Some((TradeCargo::Food, 12.0 * cap));
                 }
             }
             if let Some((cargo, amount)) = chosen {
@@ -5652,6 +5754,7 @@ impl CivilizationSystem {
                     vy: 0.0,
                     walk_phase: 0.0,
                     knowledge_bit: kbit,
+                    mode,
                 });
             }
         }
@@ -5667,6 +5770,10 @@ impl CivilizationSystem {
             highest = highest.max(t.era);
         }
         self.highest_era = highest;
+        self.sync_transport_masks();
+        for c in &mut self.caravans {
+            c.mode = self.transport.best_overland(c.from_tribe);
+        }
     }
 
     fn try_found_tribe(&mut self, planet: &mut Planet, beings: &mut BeingsWorld, year: f64) {

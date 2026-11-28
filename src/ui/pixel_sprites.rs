@@ -1311,6 +1311,9 @@ pub struct SpriteAtlas {
     pub emotes: [TextureHandle; 8],
     // Trade Caravan Wagon [frame 0..2]
     pub caravan: [TextureHandle; 2],
+    /// Haulers that are not carts: porters, travois, pack animals, trucks.
+    /// Indexed by [`SpriteAtlas::hauler_index`], two walk frames each.
+    pub haulers: [[TextureHandle; 2]; 4],
     // Rockets [0=earth_rocket, 1=space_ship]
     pub rockets: [TextureHandle; 2],
     // Planet pixel-art sprites [body_idx 0..8]
@@ -1326,6 +1329,19 @@ pub struct SpriteAtlas {
 }
 
 impl SpriteAtlas {
+    /// Texture row in `haulers` for a caravan mode, or `None` for a cart,
+    /// which keeps its own sprite.
+    pub fn hauler_index(mode: crate::sim::transport_tech::HaulStage) -> Option<usize> {
+        use crate::sim::transport_tech::HaulStage;
+        match mode {
+            HaulStage::Carry => Some(0),
+            HaulStage::Travois => Some(1),
+            HaulStage::PackAnimal => Some(2),
+            HaulStage::Truck => Some(3),
+            _ => None,
+        }
+    }
+
     pub fn build(ctx: &egui::Context) -> Self {
         debug_assert_eq!(BUILDING_VARIANT_FRAMES, 1056);
         debug_assert!(BUILDING_VARIANT_FRAMES + BUILDING_OVERLAY_FRAMES <= BUILDING_SHEET_FRAMES);
@@ -1436,6 +1452,24 @@ impl SpriteAtlas {
             make_caravan_sprite(0, outline).to_texture(ctx, "caravan_0"),
             make_caravan_sprite(1, outline).to_texture(ctx, "caravan_1"),
         ];
+        let haulers = [
+            [
+                make_hauler_sprite(0, 0, outline).to_texture(ctx, "hauler_porter_0"),
+                make_hauler_sprite(0, 1, outline).to_texture(ctx, "hauler_porter_1"),
+            ],
+            [
+                make_hauler_sprite(1, 0, outline).to_texture(ctx, "hauler_travois_0"),
+                make_hauler_sprite(1, 1, outline).to_texture(ctx, "hauler_travois_1"),
+            ],
+            [
+                make_hauler_sprite(2, 0, outline).to_texture(ctx, "hauler_pack_0"),
+                make_hauler_sprite(2, 1, outline).to_texture(ctx, "hauler_pack_1"),
+            ],
+            [
+                make_hauler_sprite(3, 0, outline).to_texture(ctx, "hauler_truck_0"),
+                make_hauler_sprite(3, 1, outline).to_texture(ctx, "hauler_truck_1"),
+            ],
+        ];
 
         // 7. Rockets 16x24
         let rockets = [
@@ -1465,6 +1499,7 @@ impl SpriteAtlas {
             trees,
             emotes,
             caravan,
+            haulers,
             rockets,
             planets,
             mars_terra_overlay,
@@ -2671,6 +2706,60 @@ fn make_caravan_sprite(frame: usize, outline: [u8; 4]) -> PixelCanvas {
                                               // Wheels
     c.fill_circle(5, 12, 2, [82, 52, 32, 255]);
     c.fill_circle(11, 12, 2, [82, 52, 32, 255]);
+    c.apply_outline(outline);
+    c
+}
+
+/// Non-cart haulers. `kind`: 0 porter with a back load, 1 person dragging a
+/// travois, 2 pack animal with panniers, 3 motor truck.
+fn make_hauler_sprite(kind: usize, frame: usize, outline: [u8; 4]) -> PixelCanvas {
+    let mut c = PixelCanvas::new(20, 16);
+    let step = if frame == 0 { 0 } else { 1 };
+    let skin = [196, 150, 112, 255];
+    let cloth = [96, 120, 78, 255];
+    let wood = [128, 88, 52, 255];
+    let hide = [150, 108, 70, 255];
+    match kind {
+        0 => {
+            // Porter bent under a bundle strapped to the back.
+            c.fill_rect(8, 3 + step, 3, 3, skin);
+            c.fill_rect(8, 6 + step, 3, 5, cloth);
+            c.fill_rect(4, 4 + step, 5, 6, hide);
+            c.set(5, 5 + step, [215, 92, 68, 255]);
+            c.fill_rect(8, 11, 1, 3 - step, skin);
+            c.fill_rect(10, 11, 1, 2 + step, skin);
+        }
+        1 => {
+            // Person leaning forward, two poles trailing behind with a load.
+            c.fill_rect(12, 3 + step, 3, 3, skin);
+            c.fill_rect(12, 6 + step, 3, 5, cloth);
+            c.fill_rect(12, 11, 1, 3 - step, skin);
+            c.fill_rect(14, 11, 1, 2 + step, skin);
+            c.fill_rect(2, 12, 11, 1, wood);
+            c.fill_rect(2, 14, 11, 1, wood);
+            c.fill_rect(4, 10, 6, 3, hide);
+        }
+        2 => {
+            // Led pack animal with two panniers.
+            c.fill_rect(5, 6 + step, 9, 4, hide);
+            c.fill_rect(13, 4 + step, 4, 3, hide);
+            c.set(16, 4 + step, [235, 230, 215, 255]);
+            c.fill_rect(6, 10, 1, 4 - step, [96, 66, 42, 255]);
+            c.fill_rect(12, 10, 1, 3 + step, [96, 66, 42, 255]);
+            c.fill_rect(7, 7 + step, 5, 3, [215, 92, 68, 255]);
+            c.fill_rect(5, 9 + step, 2, 3, wood);
+            c.fill_rect(12, 9 + step, 2, 3, wood);
+        }
+        _ => {
+            // Motor truck: cab, load bed, wheels.
+            c.fill_rect(2, 5, 10, 6, [198, 168, 74, 255]);
+            c.fill_rect(12, 6, 5, 5, [64, 118, 176, 255]);
+            c.fill_rect(14, 7, 2, 2, [190, 226, 244, 255]);
+            c.fill_rect(2, 11, 15, 1, [58, 58, 64, 255]);
+            c.fill_circle(5, 12 + step.min(0), 2, [32, 32, 36, 255]);
+            c.fill_circle(14, 12, 2, [32, 32, 36, 255]);
+        }
+    }
     c.apply_outline(outline);
     c
 }
