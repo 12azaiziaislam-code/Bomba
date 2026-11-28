@@ -1044,6 +1044,10 @@ fn read_fauna<R: Read>(
     f.generation.clear();
     f.state.clear();
     f.carcasses.clear();
+    f.heading.clear();
+    f.facing.clear();
+    f.walk_phase.clear();
+    f.moving.clear();
     let mut max_id = 0u64;
     let ecology = version >= FAUNA_ECOLOGY_VERSION;
     for _ in 0..n {
@@ -1054,8 +1058,14 @@ fn read_fauna<R: Read>(
         f.species.push(sp);
         f.x.push(sanitize(d.f32()?, 0.0, MAX_COORD));
         f.y.push(sanitize(d.f32()?, 0.0, MAX_COORD));
-        f.vx.push(sanitize(d.f32()?, -MAX_COORD, MAX_COORD));
-        f.vy.push(sanitize(d.f32()?, -MAX_COORD, MAX_COORD));
+        let vx = sanitize(d.f32()?, -MAX_COORD, MAX_COORD);
+        let vy = sanitize(d.f32()?, -MAX_COORD, MAX_COORD);
+        f.vx.push(vx);
+        f.vy.push(vy);
+        f.heading.push(vy.atan2(vx));
+        f.facing.push(if vx < 0.0 { -1 } else { 1 });
+        f.walk_phase.push(0.0);
+        f.moving.push(false);
         // Stream order matches write_fauna: energy, then max_energy.
         let energy = sanitize(d.f32()?, 0.0, MAX_COORD);
         let max_e = sanitize(d.f32()?, 0.001, MAX_COORD);
