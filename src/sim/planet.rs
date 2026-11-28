@@ -1,5 +1,5 @@
 use rayon::prelude::*;
-use std::f32::consts::PI;
+use std::f32::consts::{PI, TAU};
 
 pub const GRID_W: usize = 1280;
 pub const GRID_H: usize = 640;
@@ -914,159 +914,1235 @@ impl Planet {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum OffworldKind {
     Moon,
     Mars,
+    Mercury,
+    Venus,
+    Europa,
+    Titan,
+    Io,
 }
 
-/// Explorable 2D surface map for Moon & Mars colonies (with live terraforming!).
+/// Every offworld surface currently supported. Kept in one place so tests and
+/// future mission planners can iterate the whole set without duplicating lists.
+pub const ALL_OFFWORLD_KINDS: [OffworldKind; 7] = [
+    OffworldKind::Moon,
+    OffworldKind::Mars,
+    OffworldKind::Mercury,
+    OffworldKind::Venus,
+    OffworldKind::Europa,
+    OffworldKind::Titan,
+    OffworldKind::Io,
+];
+
+// Per-tile surface feature flags. These are deliberately cheap (one byte per
+// tile) so generation can keep a rich terrain vocabulary without inflating the
+// texture or save budgets.
+pub const FEATURE_CRATER: u8 = 1 << 0;
+pub const FEATURE_CRATER_RIM: u8 = 1 << 1;
+pub const FEATURE_CANYON: u8 = 1 << 2;
+pub const FEATURE_DUNE: u8 = 1 << 3;
+pub const FEATURE_VOLCANO: u8 = 1 << 4;
+pub const FEATURE_SEA: u8 = 1 << 5;
+pub const FEATURE_RIDGE: u8 = 1 << 6;
+pub const FEATURE_MARE: u8 = 1 << 7;
+
+/// Fixed RGBA cost of one rendered offworld surface. The UI texture is always
+/// this exact size, which keeps uploads and memory predictable.
+pub const OFFWORLD_TEX_BYTES: usize = OFFWORLD_TEX_W * OFFWORLD_TEX_H * 4;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct OffworldSite {
+    pub x: f32,
+    pub y: f32,
+    /// 0..1 suitability / richness score.
+    pub quality: f32,
+}
+
+/// Terraforming milestones used by the surface shader. The raw fraction is
+/// still available; the stage gives art (and tests) stable breakpoints.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TerraformStage {
+    Barren,
+    Outpost,
+    Hydrosphere,
+    Biosphere,
+}
+
+impl TerraformStage {
+    pub fn from_fraction(fraction: f32) -> Self {
+        let tf = fraction.clamp(0.0, 1.0);
+        if tf < 0.12 {
+            Self::Barren
+        } else if tf < 0.38 {
+            Self::Outpost
+        } else if tf < 0.72 {
+            Self::Hydrosphere
+        } else {
+            Self::Biosphere
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Barren => "Barren",
+            Self::Outpost => "Outpost",
+            Self::Hydrosphere => "Hydrosphere",
+            Self::Biosphere => "Biosphere",
+        }
+    }
+}
+
+/// Optional cartographic overlays that reuse the same bounded texture budget.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OffworldOverlay {
+    Natural,
+    Resources,
+    LandingSites,
+    Tectonics,
+}
+
+impl OffworldKind {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Moon => "Moon",
+            Self::Mars => "Mars",
+            Self::Mercury => "Mercury",
+            Self::Venus => "Venus",
+            Self::Europa => "Europa",
+            Self::Titan => "Titan",
+            Self::Io => "Io",
+        }
+    }
+
+    /// Relative atmospheric density, 0 (vacuum) .. 1 (crushing).
+    pub fn atmosphere_density(self) -> f32 {
+        match self {
+            Self::Moon => 0.01,
+            Self::Mars => 0.14,
+            Self::Mercury => 0.01,
+            Self::Venus => 1.0,
+            Self::Europa => 0.02,
+            Self::Titan => 0.62,
+            Self::Io => 0.04,
+        }
+    }
+
+    /// Mean surface temperature in Celsius before latitude/elevation effects.
+    pub fn base_temp_c(self) -> f32 {
+        match self {
+            Self::Moon => -20.0,
+            Self::Mars => -63.0,
+            Self::Mercury => 167.0,
+            Self::Venus => 464.0,
+            Self::Europa => -160.0,
+            Self::Titan => -179.0,
+            Self::Io => -143.0,
+        }
+    }
+
+    fn params(self) -> SurfaceParams {
+        match self {
+            Self::Moon => SurfaceParams {
+                salt: 0x1100_4433,
+                base_freq: 2.0,
+                octaves: 4,
+                relief: 0.68,
+                craters: 72,
+                crater_min: 3.0,
+                crater_max: 18.0,
+                crater_depth: 0.16,
+                canyon: 0.0,
+                canyon_lat: 0.50,
+                dune: 0.0,
+                volcanoes: 1,
+                volcano_radius: 7.0,
+                ridges: 0.0,
+                polar_ice: 0.35,
+                mare: 0.16,
+                temp_swing: 70.0,
+                lapse: 16.0,
+                ore_scale: 1.05,
+                liquid_level: 0.0,
+                seed_atmo: 0.0,
+            },
+            Self::Mars => SurfaceParams {
+                salt: 0x4A55_9911,
+                base_freq: 2.2,
+                octaves: 4,
+                relief: 0.55,
+                craters: 34,
+                crater_min: 3.0,
+                crater_max: 13.0,
+                crater_depth: 0.12,
+                canyon: 0.18,
+                canyon_lat: 0.52,
+                dune: 0.9,
+                volcanoes: 4,
+                volcano_radius: 15.0,
+                ridges: 0.0,
+                polar_ice: 1.0,
+                mare: 0.0,
+                temp_swing: 55.0,
+                lapse: 20.0,
+                ore_scale: 0.95,
+                liquid_level: 0.0,
+                seed_atmo: 0.12,
+            },
+            Self::Mercury => SurfaceParams {
+                salt: 0x4D45_5243,
+                base_freq: 2.5,
+                octaves: 4,
+                relief: 0.72,
+                craters: 96,
+                crater_min: 2.5,
+                crater_max: 21.0,
+                crater_depth: 0.18,
+                canyon: 0.06,
+                canyon_lat: 0.36,
+                dune: 0.0,
+                volcanoes: 1,
+                volcano_radius: 6.0,
+                ridges: 0.05,
+                polar_ice: 0.55,
+                mare: 0.0,
+                temp_swing: 125.0,
+                lapse: 18.0,
+                ore_scale: 1.18,
+                liquid_level: 0.0,
+                seed_atmo: 0.0,
+            },
+            Self::Venus => SurfaceParams {
+                salt: 0x5645_4E55,
+                base_freq: 1.7,
+                octaves: 4,
+                relief: 0.34,
+                craters: 9,
+                crater_min: 4.0,
+                crater_max: 14.0,
+                crater_depth: 0.08,
+                canyon: 0.11,
+                canyon_lat: 0.32,
+                dune: 0.25,
+                volcanoes: 9,
+                volcano_radius: 13.0,
+                ridges: 0.0,
+                polar_ice: 0.0,
+                mare: 0.0,
+                temp_swing: 18.0,
+                lapse: 10.0,
+                ore_scale: 0.82,
+                liquid_level: 0.0,
+                seed_atmo: 0.95,
+            },
+            Self::Europa => SurfaceParams {
+                salt: 0x4555_524F,
+                base_freq: 1.9,
+                octaves: 3,
+                relief: 0.24,
+                craters: 8,
+                crater_min: 2.0,
+                crater_max: 7.0,
+                crater_depth: 0.05,
+                canyon: 0.04,
+                canyon_lat: 0.70,
+                dune: 0.0,
+                volcanoes: 1,
+                volcano_radius: 5.0,
+                ridges: 0.55,
+                polar_ice: 0.9,
+                mare: 0.0,
+                temp_swing: 24.0,
+                lapse: 8.0,
+                ore_scale: 0.45,
+                liquid_level: 0.0,
+                seed_atmo: 0.02,
+            },
+            Self::Titan => SurfaceParams {
+                salt: 0x5449_5441,
+                base_freq: 1.5,
+                octaves: 3,
+                relief: 0.28,
+                craters: 6,
+                crater_min: 3.0,
+                crater_max: 10.0,
+                crater_depth: 0.05,
+                canyon: 0.06,
+                canyon_lat: 0.42,
+                dune: 1.0,
+                volcanoes: 2,
+                volcano_radius: 8.0,
+                ridges: 0.0,
+                polar_ice: 0.25,
+                mare: 0.0,
+                temp_swing: 12.0,
+                lapse: 6.0,
+                ore_scale: 0.72,
+                liquid_level: 0.47,
+                seed_atmo: 0.62,
+            },
+            Self::Io => SurfaceParams {
+                salt: 0x494F5F5F,
+                base_freq: 2.3,
+                octaves: 3,
+                relief: 0.50,
+                craters: 2,
+                crater_min: 2.0,
+                crater_max: 6.0,
+                crater_depth: 0.05,
+                canyon: 0.08,
+                canyon_lat: 0.48,
+                dune: 0.0,
+                volcanoes: 14,
+                volcano_radius: 11.0,
+                ridges: 0.0,
+                polar_ice: 0.12,
+                mare: 0.0,
+                temp_swing: 22.0,
+                lapse: 10.0,
+                ore_scale: 1.25,
+                liquid_level: 0.0,
+                seed_atmo: 0.03,
+            },
+        }
+    }
+}
+
+struct SurfaceParams {
+    salt: u64,
+    base_freq: f32,
+    octaves: usize,
+    relief: f32,
+    craters: usize,
+    crater_min: f32,
+    crater_max: f32,
+    crater_depth: f32,
+    canyon: f32,
+    canyon_lat: f32,
+    dune: f32,
+    volcanoes: usize,
+    volcano_radius: f32,
+    ridges: f32,
+    polar_ice: f32,
+    mare: f32,
+    temp_swing: f32,
+    lapse: f32,
+    ore_scale: f32,
+    liquid_level: f32,
+    seed_atmo: f32,
+}
+
+/// Explorable 2D surface map for Moon, Mars and the other landable worlds.
+///
+/// The generator writes a compact set of per-tile fields (elevation, lighting,
+/// climate, ice, ore, lava and a feature bitmask) and the renderer turns them
+/// into a fixed-size RGBA texture with world-specific palettes, atmosphere and
+/// terraforming stages.
 pub struct OffworldMap {
     pub kind: OffworldKind,
     pub elevation: Vec<f32>,
     pub hillshade: Vec<f32>,
+    /// Approximate surface temperature in Celsius.
+    pub temperature: Vec<f32>,
+    /// 0..1 ice/volatile cover.
+    pub ice: Vec<f32>,
+    /// 0..1 extractable resource richness.
+    pub ore: Vec<f32>,
+    /// 0..1 lava / geothermal activity.
+    pub lava: Vec<f32>,
+    /// Bitmask of `FEATURE_*` flags.
+    pub feature: Vec<u8>,
+    pub atmosphere: f32,
+    /// Deterministic, hazard-aware sites suitable for a first landing.
+    pub landing_sites: Vec<OffworldSite>,
+    /// Deterministic resource nodes for cartographic overlays.
+    pub resources: Vec<OffworldSite>,
 }
 
 impl OffworldMap {
     pub fn generate(seed: u64, kind: OffworldKind) -> Self {
         let len = OFFWORLD_W * OFFWORLD_H;
-        let mut elevation = vec![0.5; len];
-        let s = seed
-            ^ if kind == OffworldKind::Moon {
-                0x1100_4433
-            } else {
-                0x4A55_9911
-            };
+        let p = kind.params();
+        let s = seed ^ p.salt;
+
+        let mut elevation = vec![0.5f32; len];
+        let mut temperature = vec![0.0f32; len];
+        let mut ice = vec![0.0f32; len];
+        let mut ore = vec![0.0f32; len];
+        let mut lava = vec![0.0f32; len];
+        let mut feature = vec![0u8; len];
 
         for y in 0..OFFWORLD_H {
             let lat = (y as f32 / (OFFWORLD_H - 1) as f32) * 2.0 - 1.0;
+            let lat_abs = lat.abs();
             for x in 0..OFFWORLD_W {
-                let angle = (x as f32 / OFFWORLD_W as f32) * 2.0 * PI;
+                let angle = (x as f32 / OFFWORLD_W as f32) * TAU;
                 let nx = angle.cos() * 2.2;
                 let nz = angle.sin() * 2.2;
                 let ny = lat * 2.2;
-                let base = fbm3(nx, ny, nz, s, 4);
-                let craters = fbm3(nx * 5.0, ny * 5.0, nz * 5.0, s ^ 0x777, 2);
-                elevation[y * OFFWORLD_W + x] = (base * 0.72 + craters * 0.28).clamp(0.0, 1.0);
+                let idx = y * OFFWORLD_W + x;
+
+                let base =
+                    fbm3(nx * p.base_freq, ny * p.base_freq, nz * p.base_freq, s, p.octaves);
+                let detail = fbm3(nx * 6.0, ny * 6.0, nz * 6.0, s ^ 0x771, 3);
+                let mut e = 0.5 + (base - 0.5) * p.relief + (detail - 0.5) * p.relief * 0.30;
+                let mut f = 0u8;
+                let mut lava_v = 0.0f32;
+                let mut ice_v = 0.0f32;
+
+                match kind {
+                    OffworldKind::Moon => {
+                        // Dark basaltic maria pooled in the low basins.
+                        let mare = fbm3(nx * 1.15, ny * 1.15, nz * 1.15, s ^ 0x11AA, 2);
+                        if mare > 0.54 {
+                            let k = ((mare - 0.54) * 3.4).clamp(0.0, 1.0);
+                            e -= p.mare * k;
+                            f |= FEATURE_MARE;
+                        }
+                        if e > 0.70 {
+                            e += 0.015;
+                        }
+                    }
+                    OffworldKind::Mars => {
+                        // Northern lowlands and the Tharsis bulge.
+                        if lat > 0.28 {
+                            e -= 0.055;
+                        }
+                        let dx = wrap_delta(x as f32, OFFWORLD_W as f32 * 0.68, OFFWORLD_W as f32);
+                        let dy = y as f32 - OFFWORLD_H as f32 * 0.42;
+                        let bulge = (-(dx * dx + dy * dy) / (2.0 * 34.0 * 34.0)).exp();
+                        e += bulge * 0.13;
+                    }
+                    OffworldKind::Mercury => {
+                        // Caloris-like basin and smooth volcanic plains.
+                        let dx = wrap_delta(x as f32, OFFWORLD_W as f32 * 0.57, OFFWORLD_W as f32);
+                        let dy = y as f32 - OFFWORLD_H as f32 * 0.46;
+                        let basin = (-(dx * dx + dy * dy) / (2.0 * 26.0 * 26.0)).exp();
+                        e -= basin * 0.11;
+                        if fbm3(nx * 2.1, ny * 2.1, nz * 2.1, s ^ 0x51A, 2) > 0.58 {
+                            e += 0.03;
+                        }
+                    }
+                    OffworldKind::Venus => {
+                        // Broad volcanic plains punctuated by tesserae highlands.
+                        let tess = fbm3(nx * 1.35, ny * 1.35, nz * 1.35, s ^ 0x7E55, 3);
+                        if tess > 0.58 {
+                            e += (tess - 0.58) * 0.42;
+                            f |= FEATURE_RIDGE;
+                        }
+                        let heat = fbm3(nx * 2.4 + 4.0, ny * 2.4, nz * 2.4, s ^ 0x1A7A, 2);
+                        if heat > 0.60 {
+                            lava_v = (heat - 0.60) * 1.8;
+                            f |= FEATURE_VOLCANO;
+                        }
+                    }
+                    OffworldKind::Europa => {
+                        // Smooth ice shell cut by ridge lineae and chaos cracks.
+                        let rn = fbm3(nx * 3.0, ny * 3.0, nz * 3.0, s ^ 0x51DE, 3);
+                        let line = 1.0 - (2.0 * rn - 1.0).abs();
+                        if line > 0.90 {
+                            e += (line - 0.90) * p.ridges;
+                            f |= FEATURE_RIDGE;
+                        }
+                        let chaos = fbm3(nx * 4.5, ny * 4.5, nz * 4.5, s ^ 0xC4A0, 2);
+                        if chaos > 0.62 {
+                            e -= (chaos - 0.62) * 0.22;
+                        }
+                        ice_v = (0.70 + detail * 0.22).clamp(0.0, 1.0);
+                        if f & FEATURE_RIDGE != 0 {
+                            ice_v = (ice_v - 0.32).max(0.0);
+                        }
+                    }
+                    OffworldKind::Titan => {
+                        // Organic dunes and dark hydrocarbon seas in the lows.
+                        let dune = fbm3(nx * 4.0, ny * 4.0, nz * 4.0, s ^ 0xD00D, 3);
+                        if dune > 0.48 {
+                            let k = ((dune - 0.48) * 2.0).clamp(0.0, 1.0);
+                            e += p.dune * k * 0.055;
+                            f |= FEATURE_DUNE;
+                        }
+                        if e < p.liquid_level + detail * 0.035 {
+                            f |= FEATURE_SEA;
+                        }
+                    }
+                    OffworldKind::Io => {
+                        // Sulfur plains, tectonic mountains and restless hotspots.
+                        let heat = fbm3(nx * 2.6 + 7.0, ny * 2.6, nz * 2.6, s ^ 0x10AA, 3);
+                        if heat > 0.55 {
+                            lava_v = (heat - 0.55) * 1.7;
+                            f |= FEATURE_VOLCANO;
+                            e += (heat - 0.55) * 0.22;
+                        }
+                        let ridge = fbm3(nx * 3.8, ny * 3.8, nz * 3.8, s ^ 0x1D6E, 2);
+                        if ridge > 0.62 {
+                            e += (ridge - 0.62) * 0.28;
+                        }
+                    }
+                }
+
+                // Mars and Titan get wind-driven dune seas outside their basins.
+                if p.dune > 0.0 && kind != OffworldKind::Titan {
+                    let dune = fbm3(nx * 3.6, ny * 3.6, nz * 3.6, s ^ 0xD00D, 3);
+                    if dune > 0.52 {
+                        let k = ((dune - 0.52) * 2.4).clamp(0.0, 1.0);
+                        e += p.dune * k * 0.045;
+                        f |= FEATURE_DUNE;
+                    }
+                }
+
+                if p.ridges > 0.0 && kind != OffworldKind::Europa {
+                    let rn = fbm3(nx * 3.4, ny * 3.4, nz * 3.4, s ^ 0x51DE, 3);
+                    let line = 1.0 - (2.0 * rn - 1.0).abs();
+                    if line > 0.91 {
+                        e += (line - 0.91) * p.ridges;
+                        f |= FEATURE_RIDGE;
+                    }
+                }
+
+                // Polar caps (and the near-global ice shell of Europa).
+                let polar = ((lat_abs - 0.72) / 0.28).clamp(0.0, 1.0);
+                if p.polar_ice > 0.0 {
+                    ice_v = ice_v.max(polar * p.polar_ice * (0.68 + detail * 0.55));
+                }
+                ice_v = ice_v.clamp(0.0, 1.0);
+
+                let temp = kind.base_temp_c() + p.temp_swing * (0.5 - lat_abs)
+                    - (e - 0.5) * p.lapse
+                    + lava_v * 38.0;
+
+                let ore_n = fbm3(nx * 5.4, ny * 5.4, nz * 5.4, s ^ 0x0BEE, 3);
+                let mut ore_v = (ore_n * 0.62 + e * 0.22 + lava_v * 0.20) * p.ore_scale;
+                if kind == OffworldKind::Europa {
+                    ore_v *= 0.55;
+                }
+                if f & FEATURE_CRATER != 0 {
+                    ore_v += 0.03;
+                }
+
+                elevation[idx] = e.clamp(0.0, 1.0);
+                temperature[idx] = temp;
+                ice[idx] = ice_v;
+                lava[idx] = lava_v.clamp(0.0, 1.0);
+                ore[idx] = ore_v.clamp(0.0, 1.0);
+                feature[idx] = f;
             }
         }
 
-        // Stamp circular crater rims
-        for c in 0..28 {
-            let cx = (hash3(c, 1, 2, s) * OFFWORLD_W as f32) as i32;
-            let cy = (15.0 + hash3(c, 3, 4, s) * (OFFWORLD_H - 30) as f32) as i32;
-            let r = (5.0 + hash3(c, 5, 6, s) * 14.0) as i32;
-            for oy in -r..=r {
-                let ty = (cy + oy).clamp(1, OFFWORLD_H as i32 - 2) as usize;
-                for ox in -r..=r {
+        // Impact craters: raised rims, depressed floors and a little ejecta.
+        for c in 0..p.craters {
+            let h1 = hash3(c as i32, 11, 7, s);
+            let h2 = hash3(c as i32, 13, 17, s);
+            let h3 = hash3(c as i32, 19, 23, s);
+            let cx = h1 * OFFWORLD_W as f32;
+            let cy = 12.0 + h2 * (OFFWORLD_H - 24) as f32;
+            let r = p.crater_min + h3 * (p.crater_max - p.crater_min);
+            stamp_crater(&mut elevation, &mut feature, cx, cy, r, p.crater_depth);
+        }
+
+        // Shield volcanoes / calderas, with lava staining the flanks.
+        for v in 0..p.volcanoes {
+            let h1 = hash3(v as i32, 31, 41, s ^ 0x7011);
+            let h2 = hash3(v as i32, 43, 47, s ^ 0x7011);
+            let h3 = hash3(v as i32, 53, 59, s ^ 0x7011);
+            let cx = h1 * OFFWORLD_W as f32;
+            let cy = 14.0 + h2 * (OFFWORLD_H - 28) as f32;
+            let r = p.volcano_radius * (0.45 + h3 * 0.75);
+            stamp_volcano(
+                &mut elevation,
+                &mut lava,
+                &mut feature,
+                cx,
+                cy,
+                r,
+                p.seed_atmo.max(0.25) * 0.12,
+            );
+            // Shield volcanoes often sit on a broad uplift.
+            let lift = 0.035 + h3 * 0.03;
+            for oy in -(r as i32)..=(r as i32) {
+                let ty = cy as i32 + oy;
+                if ty <= 1 || ty >= OFFWORLD_H as i32 - 2 {
+                    continue;
+                }
+                for ox in -(r as i32)..=(r as i32) {
+                    let tx = (cx as i32 + ox).rem_euclid(OFFWORLD_W as i32) as usize;
                     let d = ((ox * ox + oy * oy) as f32).sqrt();
-                    if d <= r as f32 {
-                        let tx = (cx + ox).rem_euclid(OFFWORLD_W as i32) as usize;
-                        let idx = ty * OFFWORLD_W + tx;
-                        let norm_d = d / r as f32;
-                        if norm_d > 0.78 {
-                            elevation[idx] = (elevation[idx] + 0.14).min(1.0);
-                        } else {
-                            elevation[idx] = (elevation[idx] - 0.16 * (1.0 - norm_d)).max(0.0);
-                        }
+                    if d < r * 1.25 {
+                        let k = (1.0 - d / (r * 1.25)).clamp(0.0, 1.0);
+                        let idx = ty as usize * OFFWORLD_W + tx;
+                        elevation[idx] = (elevation[idx] + lift * k * k).min(1.0);
                     }
                 }
             }
         }
 
-        let mut hillshade = vec![1.0_f32; len];
+        // A long sinuous rift / canyon system. It is carved after the craters so
+        // the canyon visibly cuts through older terrain.
+        if p.canyon > 0.0 {
+            for y in 0..OFFWORLD_H {
+                let fy = y as f32;
+                for x in 0..OFFWORLD_W {
+                    let wx = x as f32 / OFFWORLD_W as f32;
+                    let center = OFFWORLD_H as f32 * p.canyon_lat
+                        + (wx * TAU * 1.6).sin() * 7.0
+                        + (wx * TAU * 4.1).cos() * 2.6;
+                    let half_width = 1.4 + 1.3 * ((wx * TAU * 3.0).sin() * 0.5 + 0.5);
+                    let d = (fy - center).abs();
+                    if d < half_width {
+                        let k = 1.0 - d / half_width;
+                        let idx = y * OFFWORLD_W + x;
+                        elevation[idx] = (elevation[idx] - p.canyon * k).max(0.0);
+                        feature[idx] |= FEATURE_CANYON;
+                    }
+                    // A narrower tributary makes the canyon read as a system.
+                    let branch = center - 12.0 - (wx * TAU * 9.0).sin() * 3.0;
+                    let bd = (fy - branch).abs();
+                    if bd < 0.8 && (x / 17 + y / 23) % 3 != 0 {
+                        let idx = y * OFFWORLD_W + x;
+                        elevation[idx] = (elevation[idx] - p.canyon * 0.55).max(0.0);
+                        feature[idx] |= FEATURE_CANYON;
+                    }
+                }
+            }
+        }
+
+        // Liquid seas: Titan's hydrocarbons and any future flooded basins.
+        if p.liquid_level > 0.0 {
+            for idx in 0..len {
+                if elevation[idx] < p.liquid_level {
+                    feature[idx] |= FEATURE_SEA;
+                }
+            }
+        }
+
+        let mut hillshade = vec![1.0f32; len];
         for y in 1..(OFFWORLD_H - 1) {
             for x in 0..OFFWORLD_W {
                 let xl = (x as i32 - 1).rem_euclid(OFFWORLD_W as i32) as usize;
                 let xr = (x as i32 + 1).rem_euclid(OFFWORLD_W as i32) as usize;
                 let dx = elevation[y * OFFWORLD_W + xr] - elevation[y * OFFWORLD_W + xl];
                 let dy = elevation[(y + 1) * OFFWORLD_W + x] - elevation[(y - 1) * OFFWORLD_W + x];
-                hillshade[y * OFFWORLD_W + x] = (1.0 - (dx + dy) * 3.0).clamp(0.62, 1.28);
+                // Light from the upper-left, with a soft ambient floor.
+                let dot = (-dx * 7.0) + (-dy * 5.0);
+                hillshade[y * OFFWORLD_W + x] = (0.86 + dot * 0.55).clamp(0.58, 1.34);
             }
         }
+
+        let landing_sites = pick_landing_sites(&elevation, &ice, &lava, seed ^ p.salt ^ 0x51E);
+        let resources = pick_resources(&ore, seed ^ p.salt ^ 0x0BE);
 
         Self {
             kind,
             elevation,
             hillshade,
+            temperature,
+            ice,
+            ore,
+            lava,
+            feature,
+            atmosphere: (kind.atmosphere_density() + p.seed_atmo * 0.2).clamp(0.0, 1.0),
+            landing_sites,
+            resources,
         }
     }
 
+    /// Renders the natural surface. This is the stable entry point used by the
+    /// UI for both Moon and Mars; the output is always `OFFWORLD_TEX_BYTES`.
     pub fn render_rgba(&self, terraforming: f32) -> Vec<u8> {
-        let mut out = vec![255_u8; OFFWORLD_TEX_W * OFFWORLD_TEX_H * 4];
+        self.render_impl(terraforming, OffworldOverlay::Natural, 0.55)
+    }
+
+    /// Same surface with an explicit sun angle (radians). Useful for day/night
+    /// previews without changing the fixed-size contract.
+    pub fn render_rgba_lit(&self, terraforming: f32, sun_angle: f32) -> Vec<u8> {
+        self.render_impl(terraforming, OffworldOverlay::Natural, sun_angle)
+    }
+
+    /// Renders one of the cartographic overlays over the natural surface.
+    pub fn render_overlay_rgba(&self, terraforming: f32, overlay: OffworldOverlay) -> Vec<u8> {
+        self.render_impl(terraforming, overlay, 0.55)
+    }
+
+    /// Nominal terraforming stage for a fraction, exposed for labels/tests.
+    pub fn terraform_stage(fraction: f32) -> TerraformStage {
+        TerraformStage::from_fraction(fraction)
+    }
+
+    fn render_impl(&self, terraforming: f32, overlay: OffworldOverlay, sun_angle: f32) -> Vec<u8> {
+        let mut out = vec![255u8; OFFWORLD_TEX_BYTES];
         let tf = terraforming.clamp(0.0, 1.0);
 
         for y in 0..OFFWORLD_H {
-            let lat = ((y as f32 / (OFFWORLD_H - 1) as f32) * 2.0 - 1.0).abs();
+            let lat_abs = ((y as f32 / (OFFWORLD_H - 1) as f32) * 2.0 - 1.0).abs();
             for x in 0..OFFWORLD_W {
                 let idx = y * OFFWORLD_W + x;
-                let e = self.elevation[idx];
-                let shade = self.hillshade[idx];
-                let grain = (hash3(x as i32, y as i32, 9, 0x999) - 0.5) * 14.0;
+                let rgb = render_surface_pixel(
+                    self.kind,
+                    self.elevation[idx],
+                    self.hillshade[idx],
+                    self.temperature[idx],
+                    self.ice[idx],
+                    self.lava[idx],
+                    self.ore[idx],
+                    self.feature[idx],
+                    lat_abs,
+                    self.atmosphere,
+                    tf,
+                    sun_angle,
+                    x,
+                    y,
+                    overlay,
+                );
 
-                let mut base = match self.kind {
-                    OffworldKind::Moon => {
-                        let b = if e < 0.36 {
-                            [110, 114, 124]
-                        } else {
-                            [174, 178, 188]
-                        };
-                        if tf > 0.15 && e > 0.38 && e < 0.55 {
-                            let k = ((tf - 0.15) * 0.7).clamp(0.0, 0.65);
-                            [
-                                lerp_u8(b[0], 78, k),
-                                lerp_u8(b[1], 162, k),
-                                lerp_u8(b[2], 96, k),
-                            ]
-                        } else {
-                            b
-                        }
-                    }
-                    OffworldKind::Mars => {
-                        if lat > 0.86 - tf * 0.08 {
-                            [234, 240, 246]
-                        } else if tf > 0.12 && e < 0.34 + tf * 0.14 {
-                            [38, 118, 186]
-                        } else if tf > 0.20 && e < 0.55 + tf * 0.15 {
-                            let g = ((tf - 0.20) * 1.3).clamp(0.0, 1.0);
-                            [lerp_u8(194, 72, g), lerp_u8(94, 162, g), lerp_u8(56, 68, g)]
-                        } else if e > 0.70 {
-                            [146, 72, 48]
-                        } else {
-                            [204, 102, 62]
-                        }
-                    }
-                };
-
-                base[0] = (base[0] as f32 * shade + grain).clamp(0.0, 255.0) as u8;
-                base[1] = (base[1] as f32 * shade + grain).clamp(0.0, 255.0) as u8;
-                base[2] = (base[2] as f32 * shade + grain).clamp(0.0, 255.0) as u8;
-
-                for sy in 0..2_usize {
-                    let py = y * 2 + sy;
-                    for sx in 0..2_usize {
-                        let px = x * 2 + sx;
+                let grain = ((hash3(x as i32, y as i32, 9, 0x999) - 0.5) * 14.0) as i32;
+                for sy in 0..TEX_SCALE {
+                    let py = y * TEX_SCALE + sy;
+                    for sx in 0..TEX_SCALE {
+                        let px = x * TEX_SCALE + sx;
                         let sh = ((px * 29 + py * 41) ^ (px * py)) & 15;
-                        let mut rgb = base;
-                        if sh < 3 {
-                            rgb[0] = rgb[0].saturating_add(7);
-                            rgb[1] = rgb[1].saturating_add(7);
-                            rgb[2] = rgb[2].saturating_add(7);
+                        let nudge = if sh < 3 {
+                            7
                         } else if sh > 12 {
-                            rgb[0] = rgb[0].saturating_sub(7);
-                            rgb[1] = rgb[1].saturating_sub(7);
-                            rgb[2] = rgb[2].saturating_sub(7);
-                        }
+                            -7
+                        } else {
+                            0
+                        };
                         let p = (py * OFFWORLD_TEX_W + px) * 4;
-                        out[p] = rgb[0];
-                        out[p + 1] = rgb[1];
-                        out[p + 2] = rgb[2];
+                        out[p] = (rgb[0] as i32 + grain + nudge).clamp(0, 255) as u8;
+                        out[p + 1] = (rgb[1] as i32 + grain + nudge).clamp(0, 255) as u8;
+                        out[p + 2] = (rgb[2] as i32 + grain + nudge).clamp(0, 255) as u8;
                         out[p + 3] = 255;
                     }
                 }
             }
         }
+
+        if overlay == OffworldOverlay::LandingSites {
+            for site in &self.landing_sites {
+                paint_landing_marker(&mut out, site);
+            }
+        }
+
         out
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Offworld terrain helpers
+// ---------------------------------------------------------------------------
+
+#[inline]
+fn wrap_delta(x: f32, target: f32, width: f32) -> f32 {
+    let mut d = x - target;
+    if d > width * 0.5 {
+        d -= width;
+    } else if d < -width * 0.5 {
+        d += width;
+    }
+    d
+}
+
+fn stamp_crater(
+    elevation: &mut [f32],
+    feature: &mut [u8],
+    cx: f32,
+    cy: f32,
+    radius: f32,
+    depth: f32,
+) {
+    let r = radius.max(1.0);
+    let ri = r.ceil() as i32;
+    for oy in -ri..=ri {
+        let ty = cy as i32 + oy;
+        if ty <= 0 || ty >= OFFWORLD_H as i32 - 1 {
+            continue;
+        }
+        for ox in -ri..=ri {
+            let d = ((ox * ox + oy * oy) as f32).sqrt();
+            if d > r * 1.22 {
+                continue;
+            }
+            let tx = (cx as i32 + ox).rem_euclid(OFFWORLD_W as i32) as usize;
+            let idx = ty as usize * OFFWORLD_W + tx;
+            if d <= r {
+                let k = d / r;
+                if k > 0.74 {
+                    let rim = (k - 0.74) / 0.26;
+                    elevation[idx] = (elevation[idx] + depth * rim * 1.25).min(1.0);
+                    feature[idx] |= FEATURE_CRATER_RIM;
+                } else {
+                    elevation[idx] = (elevation[idx] - depth * (1.0 - k) * 0.85).max(0.0);
+                    feature[idx] |= FEATURE_CRATER;
+                }
+            } else {
+                // Faint radial ejecta blanket around fresh craters.
+                let ray = ((tx as f32 * 0.37 + ty as f32 * 0.61).sin() * 0.5 + 0.5).powi(3);
+                elevation[idx] = (elevation[idx] + depth * 0.05 * ray).min(1.0);
+            }
+        }
+    }
+}
+
+fn stamp_volcano(
+    elevation: &mut [f32],
+    lava: &mut [f32],
+    feature: &mut [u8],
+    cx: f32,
+    cy: f32,
+    radius: f32,
+    height: f32,
+) {
+    let r = radius.max(2.0);
+    let ri = r.ceil() as i32;
+    for oy in -ri..=ri {
+        let ty = cy as i32 + oy;
+        if ty <= 0 || ty >= OFFWORLD_H as i32 - 1 {
+            continue;
+        }
+        for ox in -ri..=ri {
+            let d = ((ox * ox + oy * oy) as f32).sqrt();
+            if d > r {
+                continue;
+            }
+            let tx = (cx as i32 + ox).rem_euclid(OFFWORLD_W as i32) as usize;
+            let idx = ty as usize * OFFWORLD_W + tx;
+            let k = 1.0 - d / r;
+            elevation[idx] = (elevation[idx] + height * k * k).min(1.0);
+            if d < r * 0.20 {
+                elevation[idx] = (elevation[idx] + height * 0.35).min(1.0);
+                feature[idx] |= FEATURE_VOLCANO;
+            } else if d < r * 0.62 {
+                let flow = (1.0 - d / (r * 0.62)).clamp(0.0, 1.0);
+                lava[idx] = lava[idx].max(flow * 0.85);
+                feature[idx] |= FEATURE_VOLCANO;
+            }
+        }
+    }
+}
+
+fn pick_landing_sites(
+    elevation: &[f32],
+    ice: &[f32],
+    lava: &[f32],
+    seed: u64,
+) -> Vec<OffworldSite> {
+    let cols = 20usize;
+    let rows = 10usize;
+    let mut candidates: Vec<(f32, usize, f32, f32)> = Vec::with_capacity(cols * rows);
+    for gy in 0..rows {
+        for gx in 0..cols {
+            let cx = (gx as f32 + 0.5) * OFFWORLD_W as f32 / cols as f32;
+            let cy = (gy as f32 + 0.5) * OFFWORLD_H as f32 / rows as f32;
+            let mut sum = 0.0f32;
+            let mut hazard = 0.0f32;
+            let mut n = 0.0f32;
+            for oy in -5..=5 {
+                let ty = (cy as i32 + oy).clamp(1, OFFWORLD_H as i32 - 2) as usize;
+                for ox in -5..=5 {
+                    let tx = (cx as i32 + ox).rem_euclid(OFFWORLD_W as i32) as usize;
+                    let idx = ty * OFFWORLD_W + tx;
+                    sum += elevation[idx];
+                    hazard += ice[idx] * 0.7 + lava[idx] * 1.2;
+                    n += 1.0;
+                }
+            }
+            let mean = sum / n;
+            let hazard = hazard / n;
+            // Prefer flat mid-elevation ground away from ice and lava.
+            let flat = 1.0 - (mean - 0.46).abs() * 2.2;
+            let score = flat - hazard * 0.9;
+            let jitter = hash3(gx as i32, gy as i32, 3, seed) * 0.10;
+            candidates.push((score + jitter, gy * cols + gx, cx, cy));
+        }
+    }
+    candidates.sort_by(|a, b| {
+        b.0.partial_cmp(&a.0)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then(a.1.cmp(&b.1))
+    });
+
+    let mut sites = Vec::with_capacity(6);
+    for (score, _, cx, cy) in candidates {
+        if sites.len() >= 6 {
+            break;
+        }
+        let spaced = sites.iter().all(|s: &OffworldSite| {
+            let dx = wrap_delta(cx, s.x, OFFWORLD_W as f32);
+            let dy = cy - s.y;
+            dx * dx + dy * dy > 46.0 * 46.0
+        });
+        if spaced {
+            sites.push(OffworldSite {
+                x: cx,
+                y: cy,
+                quality: score.clamp(0.0, 1.0),
+            });
+        }
+    }
+    sites
+}
+
+fn pick_resources(ore: &[f32], seed: u64) -> Vec<OffworldSite> {
+    let cols = 32usize;
+    let rows = 16usize;
+    let mut candidates: Vec<(f32, usize, f32, f32)> = Vec::with_capacity(cols * rows);
+    for gy in 0..rows {
+        for gx in 0..cols {
+            let x = (gx as f32 + 0.5) * OFFWORLD_W as f32 / cols as f32;
+            let y = (gy as f32 + 0.5) * OFFWORLD_H as f32 / rows as f32;
+            let idx = (y as usize).min(OFFWORLD_H - 1) * OFFWORLD_W
+                + (x as usize).min(OFFWORLD_W - 1);
+            let jitter = hash3(gx as i32, gy as i32, 5, seed) * 0.06;
+            candidates.push((ore[idx] + jitter, gy * cols + gx, x, y));
+        }
+    }
+    candidates.sort_by(|a, b| {
+        b.0.partial_cmp(&a.0)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then(a.1.cmp(&b.1))
+    });
+
+    let mut nodes = Vec::with_capacity(24);
+    for (score, _, x, y) in candidates {
+        if nodes.len() >= 24 {
+            break;
+        }
+        if score < 0.42 {
+            continue;
+        }
+        let spaced = nodes.iter().all(|n: &OffworldSite| {
+            let dx = wrap_delta(x, n.x, OFFWORLD_W as f32);
+            let dy = y - n.y;
+            dx * dx + dy * dy > 15.0 * 15.0
+        });
+        if spaced {
+            nodes.push(OffworldSite {
+                x,
+                y,
+                quality: score.clamp(0.0, 1.0),
+            });
+        }
+    }
+    nodes
+}
+
+fn base_surface_color(kind: OffworldKind, e: f32, feature: u8) -> [u8; 3] {
+    match kind {
+        OffworldKind::Moon => {
+            if feature & FEATURE_MARE != 0 {
+                [72, 76, 86]
+            } else if e > 0.68 {
+                [186, 188, 196]
+            } else if e < 0.34 {
+                [98, 102, 114]
+            } else {
+                [150, 154, 164]
+            }
+        }
+        OffworldKind::Mars => {
+            if feature & FEATURE_CANYON != 0 {
+                [104, 52, 38]
+            } else if feature & FEATURE_DUNE != 0 {
+                [122, 76, 52]
+            } else if e > 0.78 {
+                [126, 62, 42]
+            } else if e < 0.34 {
+                [174, 90, 58]
+            } else {
+                [202, 106, 64]
+            }
+        }
+        OffworldKind::Mercury => {
+            if e > 0.72 {
+                [182, 168, 150]
+            } else if e < 0.34 {
+                [84, 78, 72]
+            } else {
+                [132, 124, 112]
+            }
+        }
+        OffworldKind::Venus => {
+            if feature & FEATURE_RIDGE != 0 {
+                [158, 116, 68]
+            } else if e > 0.64 {
+                [214, 170, 102]
+            } else if e < 0.36 {
+                [158, 116, 72]
+            } else {
+                [206, 160, 92]
+            }
+        }
+        OffworldKind::Europa => {
+            if feature & FEATURE_RIDGE != 0 {
+                [128, 164, 196]
+            } else if e > 0.64 {
+                [226, 238, 248]
+            } else {
+                [190, 212, 228]
+            }
+        }
+        OffworldKind::Titan => {
+            if feature & FEATURE_SEA != 0 {
+                [30, 52, 68]
+            } else if feature & FEATURE_DUNE != 0 {
+                [126, 92, 58]
+            } else if e > 0.64 {
+                [188, 148, 92]
+            } else {
+                [156, 118, 72]
+            }
+        }
+        OffworldKind::Io => {
+            if e > 0.68 {
+                [214, 194, 110]
+            } else if e < 0.34 {
+                [138, 118, 56]
+            } else {
+                [190, 172, 82]
+            }
+        }
+    }
+}
+
+fn ice_tint(kind: OffworldKind) -> [u8; 3] {
+    match kind {
+        OffworldKind::Moon => [208, 220, 234],
+        OffworldKind::Mars => [234, 240, 246],
+        OffworldKind::Mercury => [220, 214, 204],
+        OffworldKind::Venus => [246, 230, 196],
+        OffworldKind::Europa => [224, 240, 252],
+        OffworldKind::Titan => [214, 200, 174],
+        OffworldKind::Io => [238, 232, 202],
+    }
+}
+
+fn water_tint(kind: OffworldKind) -> [u8; 3] {
+    match kind {
+        OffworldKind::Moon => [48, 108, 168],
+        OffworldKind::Mars => [36, 104, 164],
+        OffworldKind::Mercury => [52, 96, 148],
+        OffworldKind::Venus => [70, 126, 150],
+        OffworldKind::Europa => [24, 82, 138],
+        OffworldKind::Titan => [36, 66, 88],
+        OffworldKind::Io => [56, 116, 132],
+    }
+}
+
+fn vegetation_tint(kind: OffworldKind) -> [u8; 3] {
+    match kind {
+        OffworldKind::Moon => [92, 146, 82],
+        OffworldKind::Mars => [72, 148, 78],
+        OffworldKind::Mercury => [120, 138, 80],
+        OffworldKind::Venus => [112, 146, 74],
+        OffworldKind::Europa => [64, 132, 108],
+        OffworldKind::Titan => [82, 120, 66],
+        OffworldKind::Io => [104, 146, 66],
+    }
+}
+
+fn haze_tint(kind: OffworldKind) -> [u8; 3] {
+    match kind {
+        OffworldKind::Moon => [40, 46, 58],
+        OffworldKind::Mars => [206, 138, 92],
+        OffworldKind::Mercury => [70, 62, 52],
+        OffworldKind::Venus => [240, 204, 132],
+        OffworldKind::Europa => [112, 148, 182],
+        OffworldKind::Titan => [214, 158, 84],
+        OffworldKind::Io => [206, 162, 62],
+    }
+}
+
+#[inline]
+fn blend3(a: [u8; 3], b: [u8; 3], t: f32) -> [u8; 3] {
+    let t = t.clamp(0.0, 1.0);
+    [
+        (a[0] as f32 + (b[0] as f32 - a[0] as f32) * t).clamp(0.0, 255.0) as u8,
+        (a[1] as f32 + (b[1] as f32 - a[1] as f32) * t).clamp(0.0, 255.0) as u8,
+        (a[2] as f32 + (b[2] as f32 - a[2] as f32) * t).clamp(0.0, 255.0) as u8,
+    ]
+}
+
+#[inline]
+fn scale3(a: [u8; 3], k: f32) -> [u8; 3] {
+    [
+        (a[0] as f32 * k).clamp(0.0, 255.0) as u8,
+        (a[1] as f32 * k).clamp(0.0, 255.0) as u8,
+        (a[2] as f32 * k).clamp(0.0, 255.0) as u8,
+    ]
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_surface_pixel(
+    kind: OffworldKind,
+    e: f32,
+    shade: f32,
+    temp: f32,
+    ice: f32,
+    lava: f32,
+    ore: f32,
+    feature: u8,
+    lat_abs: f32,
+    atmosphere: f32,
+    tf: f32,
+    sun_angle: f32,
+    x: usize,
+    y: usize,
+    overlay: OffworldOverlay,
+) -> [u8; 3] {
+    let mut base = base_surface_color(kind, e, feature);
+
+    // Craters: dark floors, bright rims.
+    if feature & FEATURE_CRATER != 0 {
+        base = scale3(base, 0.78);
+    }
+    if feature & FEATURE_CRATER_RIM != 0 {
+        base = scale3(base, 1.16);
+    }
+
+    // Dune seas show wind-aligned striations.
+    if feature & FEATURE_DUNE != 0 {
+        let stripe = ((x as f32 * 0.92
+            + y as f32 * 0.31
+            + 1.5 * (x as f32 * 0.08).sin())
+        .sin()
+            * 6.0) as i32;
+        base = [
+            (base[0] as i32 + stripe).clamp(0, 255) as u8,
+            (base[1] as i32 + stripe).clamp(0, 255) as u8,
+            (base[2] as i32 + stripe).clamp(0, 255) as u8,
+        ];
+    }
+
+    // Ice shells, caps and volatile-rich crater floors.
+    let ice_eff = (ice * (1.0 - tf * 0.62)).clamp(0.0, 1.0);
+    if ice_eff > 0.02 {
+        base = blend3(base, ice_tint(kind), ice_eff.min(0.92));
+    }
+
+    // Ridge lineae: bright ice ridges and blue exposed ocean on Europa.
+    if feature & FEATURE_RIDGE != 0 {
+        if kind == OffworldKind::Europa && tf > 0.10 {
+            base = blend3(base, water_tint(kind), (0.25 + tf * 0.45).min(0.8));
+        } else {
+            base = blend3(base, ice_tint(kind), 0.42);
+        }
+    }
+
+    // Canyon floors sit in shadow.
+    if feature & FEATURE_CANYON != 0 {
+        base = blend3(base, [58, 34, 30], 0.46);
+    }
+
+    // Titan's hydrocarbon seas.
+    if feature & FEATURE_SEA != 0 {
+        base = blend3(base, [26, 44, 60], 0.78);
+    }
+
+    // Terraforming: water first, then vegetation belts.
+    let water_level = 0.30 + tf * 0.17;
+    let can_flood = matches!(
+        kind,
+        OffworldKind::Moon
+            | OffworldKind::Mars
+            | OffworldKind::Mercury
+            | OffworldKind::Venus
+            | OffworldKind::Io
+    ) && tf > 0.15;
+    if can_flood && e < water_level {
+        let depth = ((water_level - e) * 4.0).clamp(0.0, 1.0);
+        base = blend3(base, water_tint(kind), depth * tf * 0.90);
+    }
+
+    let veg = ((tf - 0.38) / 0.62).clamp(0.0, 1.0);
+    if veg > 0.0 && e > water_level && e < 0.74 && temp > -28.0 {
+        let band = (1.0 - ((e - 0.53).abs() / 0.23)).clamp(0.0, 1.0);
+        let cold = ((temp + 28.0) / 48.0).clamp(0.25, 1.0);
+        base = blend3(
+            base,
+            vegetation_tint(kind),
+            (veg * band * cold * 0.82).clamp(0.0, 0.82),
+        );
+    }
+
+    // Atmospheric haze and limb brightening.
+    let limb = ((lat_abs - 0.48) / 0.52).clamp(0.0, 1.0);
+    let haze = (atmosphere * 0.12 + limb * atmosphere * 0.26).clamp(0.0, 0.55);
+    if haze > 0.0 {
+        base = blend3(base, haze_tint(kind), haze);
+    }
+
+    // Directional lighting with a very soft terminator.
+    let sun = 0.90 + 0.10 * (sun_angle + (x as f32 / OFFWORLD_W as f32) * TAU).cos();
+    let light = (shade * sun).clamp(0.48, 1.38);
+    base = scale3(base, light);
+
+    // Emissive lava/geothermal glow.
+    if lava > 0.08 {
+        let glow = ((lava - 0.08) * 1.5).clamp(0.0, 1.0);
+        base = blend3(base, [255, 118, 40], glow * 0.82);
+    }
+
+    match overlay {
+        OffworldOverlay::Natural => {}
+        OffworldOverlay::Resources => {
+            if ore > 0.52 {
+                let k = ((ore - 0.52) * 2.2).clamp(0.0, 1.0);
+                base = blend3(base, [255, 206, 92], k * 0.75);
+                if (x * 3 + y * 5) % 17 < 2 {
+                    base = blend3(base, [255, 244, 176], 0.85);
+                }
+            }
+        }
+        OffworldOverlay::Tectonics => {
+            if lava > 0.10 {
+                let k = ((lava - 0.10) * 1.6).clamp(0.0, 1.0);
+                base = blend3(base, [255, 72, 36], k * 0.85);
+            }
+            if feature & FEATURE_VOLCANO != 0 {
+                base = blend3(base, [255, 150, 48], 0.35);
+            }
+            if feature & FEATURE_CANYON != 0 {
+                base = blend3(base, [70, 210, 220], 0.45);
+            }
+        }
+        OffworldOverlay::LandingSites => {
+            // Stamped after the main pass; keep the natural surface here.
+        }
+    }
+
+    base
+}
+
+fn paint_landing_marker(out: &mut [u8], site: &OffworldSite) {
+    let cx = site.x * TEX_SCALE as f32;
+    let cy = site.y * TEX_SCALE as f32;
+    let r = 6.0f32;
+    let x0 = (cx - r - 2.0).floor().max(0.0) as usize;
+    let x1 = (cx + r + 2.0).ceil().min((OFFWORLD_TEX_W - 1) as f32) as usize;
+    let y0 = (cy - r - 2.0).floor().max(0.0) as usize;
+    let y1 = (cy + r + 2.0).ceil().min((OFFWORLD_TEX_H - 1) as f32) as usize;
+    for py in y0..=y1 {
+        for px in x0..=x1 {
+            let dx = px as f32 - cx;
+            let dy = py as f32 - cy;
+            let d = (dx * dx + dy * dy).sqrt();
+            let (rgb, alpha) = if d < 1.6 {
+                ([240, 255, 244], 1.0)
+            } else if (d - r).abs() < 1.15 {
+                ([120, 255, 166], 0.95)
+            } else if d < r + 2.5 {
+                ([90, 210, 140], 0.35)
+            } else {
+                continue;
+            };
+            let p = (py * OFFWORLD_TEX_W + px) * 4;
+            let base = [out[p], out[p + 1], out[p + 2]];
+            let mixed = blend3(base, rgb, alpha);
+            out[p] = mixed[0];
+            out[p + 1] = mixed[1];
+            out[p + 2] = mixed[2];
+        }
     }
 }
 
@@ -1206,4 +2282,228 @@ fn hash3(x: i32, y: i32, z: i32, seed: u64) -> f32 {
     h = (h ^ (h >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
     h ^= h >> 31;
     ((h >> 40) as f32) / ((1u64 << 24) as f32)
+}
+
+#[cfg(test)]
+mod offworld_art_tests {
+    use super::*;
+
+    fn mean_abs_diff(a: &[u8], b: &[u8]) -> f32 {
+        assert_eq!(a.len(), b.len());
+        let mut sum = 0.0f64;
+        let mut count = 0usize;
+        for (pa, pb) in a.chunks_exact(4).zip(b.chunks_exact(4)) {
+            sum += (pa[0] as f64 - pb[0] as f64).abs();
+            sum += (pa[1] as f64 - pb[1] as f64).abs();
+            sum += (pa[2] as f64 - pb[2] as f64).abs();
+            count += 3;
+        }
+        (sum / count as f64) as f32
+    }
+
+    fn feature_count(map: &OffworldMap, flag: u8) -> usize {
+        map.feature.iter().filter(|f| *f & flag != 0).count()
+    }
+
+    fn mean(values: &[f32]) -> f32 {
+        values.iter().sum::<f32>() / values.len().max(1) as f32
+    }
+
+    #[test]
+    fn offworld_generation_is_deterministic() {
+        for kind in ALL_OFFWORLD_KINDS {
+            let a = OffworldMap::generate(0xC0FF_EE12, kind);
+            let b = OffworldMap::generate(0xC0FF_EE12, kind);
+            assert_eq!(a.kind, b.kind);
+            assert_eq!(a.elevation, b.elevation, "{} elevation", kind.name());
+            assert_eq!(a.hillshade, b.hillshade, "{} hillshade", kind.name());
+            assert_eq!(a.temperature, b.temperature, "{} temp", kind.name());
+            assert_eq!(a.ice, b.ice, "{} ice", kind.name());
+            assert_eq!(a.ore, b.ore, "{} ore", kind.name());
+            assert_eq!(a.lava, b.lava, "{} lava", kind.name());
+            assert_eq!(a.feature, b.feature, "{} features", kind.name());
+            assert_eq!(a.landing_sites, b.landing_sites, "{} landings", kind.name());
+            assert_eq!(a.resources, b.resources, "{} resources", kind.name());
+            assert_eq!(
+                a.render_rgba(0.3),
+                b.render_rgba(0.3),
+                "{} texture",
+                kind.name()
+            );
+        }
+    }
+
+    #[test]
+    fn offworld_worlds_have_distinct_surfaces() {
+        let mut images = Vec::new();
+        for kind in ALL_OFFWORLD_KINDS {
+            images.push((kind, OffworldMap::generate(1234, kind).render_rgba(0.0)));
+        }
+        for i in 0..images.len() {
+            for j in i + 1..images.len() {
+                let diff = mean_abs_diff(&images[i].1, &images[j].1);
+                assert!(
+                    diff > 8.0,
+                    "{} and {} surfaces look too similar (diff {:.2})",
+                    images[i].0.name(),
+                    images[j].0.name(),
+                    diff
+                );
+            }
+        }
+
+        // Same world, different seed must still produce different terrain art.
+        for kind in ALL_OFFWORLD_KINDS {
+            let a = OffworldMap::generate(1, kind).render_rgba(0.0);
+            let b = OffworldMap::generate(987_654, kind).render_rgba(0.0);
+            let diff = mean_abs_diff(&a, &b);
+            assert!(
+                diff > 1.5,
+                "{} seed variation too small (diff {:.2})",
+                kind.name(),
+                diff
+            );
+        }
+    }
+
+    #[test]
+    fn offworld_features_cover_terrain_vocabulary() {
+        let moon = OffworldMap::generate(7, OffworldKind::Moon);
+        assert!(feature_count(&moon, FEATURE_CRATER) > 500);
+        assert!(feature_count(&moon, FEATURE_CRATER_RIM) > 200);
+        assert!(feature_count(&moon, FEATURE_MARE) > 500);
+
+        let mars = OffworldMap::generate(7, OffworldKind::Mars);
+        assert!(feature_count(&mars, FEATURE_CANYON) > 100);
+        assert!(feature_count(&mars, FEATURE_DUNE) > 500);
+        assert!(feature_count(&mars, FEATURE_VOLCANO) > 100);
+        assert!(feature_count(&mars, FEATURE_CRATER) > 100);
+        assert!(mean(&mars.ice) > 0.005);
+
+        let mercury = OffworldMap::generate(7, OffworldKind::Mercury);
+        assert!(feature_count(&mercury, FEATURE_CRATER) > 1000);
+
+        let venus = OffworldMap::generate(7, OffworldKind::Venus);
+        assert!(feature_count(&venus, FEATURE_VOLCANO) > 100);
+        assert!(feature_count(&venus, FEATURE_RIDGE) > 100);
+
+        let europa = OffworldMap::generate(7, OffworldKind::Europa);
+        assert!(feature_count(&europa, FEATURE_RIDGE) > 200);
+        assert!(mean(&europa.ice) > 0.5);
+
+        let titan = OffworldMap::generate(7, OffworldKind::Titan);
+        assert!(feature_count(&titan, FEATURE_DUNE) > 500);
+        assert!(
+            feature_count(&titan, FEATURE_SEA) > 100,
+            "titan seas {}",
+            feature_count(&titan, FEATURE_SEA)
+        );
+
+        let io = OffworldMap::generate(7, OffworldKind::Io);
+        assert!(feature_count(&io, FEATURE_VOLCANO) > 500);
+        assert!(mean(&io.lava) > 0.02);
+    }
+
+    #[test]
+    fn offworld_texture_budget_is_bounded() {
+        assert_eq!(OFFWORLD_TEX_BYTES, 800 * 400 * 4);
+        assert!(OFFWORLD_TEX_BYTES <= 2 * 1024 * 1024);
+
+        for kind in ALL_OFFWORLD_KINDS {
+            let map = OffworldMap::generate(42, kind);
+            let rgba = map.render_rgba(0.5);
+            assert_eq!(
+                rgba.len(),
+                OFFWORLD_TEX_BYTES,
+                "{} texture must stay at the fixed budget",
+                kind.name()
+            );
+            assert_eq!(rgba.len() % 4, 0);
+            assert!(
+                rgba.chunks_exact(4).all(|p| p[3] == 255),
+                "{} texture must be opaque",
+                kind.name()
+            );
+            assert!(map.landing_sites.len() <= 6);
+            assert!(map.resources.len() <= 24);
+            for site in map.landing_sites.iter().chain(map.resources.iter()) {
+                assert!(site.x >= 0.0 && site.x < OFFWORLD_W as f32);
+                assert!(site.y >= 0.0 && site.y < OFFWORLD_H as f32);
+                assert!((0.0..=1.0).contains(&site.quality));
+            }
+
+            // Compact terrain state, excluding the fixed texture itself.
+            let state_bytes = map.elevation.len() * 4
+                + map.hillshade.len() * 4
+                + map.temperature.len() * 4
+                + map.ice.len() * 4
+                + map.ore.len() * 4
+                + map.lava.len() * 4
+                + map.feature.len()
+                + map.landing_sites.len() * 12
+                + map.resources.len() * 12;
+            assert!(
+                state_bytes <= 3 * 1024 * 1024,
+                "{} terrain state too large: {} bytes",
+                kind.name(),
+                state_bytes
+            );
+        }
+    }
+
+    #[test]
+    fn offworld_terraforming_stages_change_art() {
+        assert_eq!(OffworldMap::terraform_stage(0.0), TerraformStage::Barren);
+        assert_eq!(
+            OffworldMap::terraform_stage(0.25),
+            TerraformStage::Outpost
+        );
+        assert_eq!(
+            OffworldMap::terraform_stage(0.5),
+            TerraformStage::Hydrosphere
+        );
+        assert_eq!(
+            OffworldMap::terraform_stage(0.9),
+            TerraformStage::Biosphere
+        );
+
+        let mars = OffworldMap::generate(9, OffworldKind::Mars);
+        let barren = mars.render_rgba(0.0);
+        let hydro = mars.render_rgba(0.55);
+        let living = mars.render_rgba(1.0);
+        assert!(mean_abs_diff(&barren, &hydro) > 2.0);
+        assert!(mean_abs_diff(&hydro, &living) > 2.0);
+
+        // Lighting is deterministic but can be varied for day/night previews.
+        let lit_a = mars.render_rgba_lit(0.4, 0.2);
+        let lit_b = mars.render_rgba_lit(0.4, 0.2);
+        let lit_c = mars.render_rgba_lit(0.4, 2.4);
+        assert_eq!(lit_a, lit_b);
+        assert!(mean_abs_diff(&lit_a, &lit_c) > 0.2);
+    }
+
+    #[test]
+    fn offworld_overlays_are_deterministic_and_distinct() {
+        let ion = OffworldMap::generate(31, OffworldKind::Io);
+        let natural = ion.render_rgba(0.2);
+        let resources = ion.render_overlay_rgba(0.2, OffworldOverlay::Resources);
+        let landings = ion.render_overlay_rgba(0.2, OffworldOverlay::LandingSites);
+        let tectonics = ion.render_overlay_rgba(0.2, OffworldOverlay::Tectonics);
+
+        assert_eq!(resources.len(), OFFWORLD_TEX_BYTES);
+        assert_eq!(landings.len(), OFFWORLD_TEX_BYTES);
+        assert_eq!(tectonics.len(), OFFWORLD_TEX_BYTES);
+        assert!(mean_abs_diff(&natural, &resources) > 0.5);
+        assert!(mean_abs_diff(&natural, &landings) > 0.05);
+        assert!(mean_abs_diff(&natural, &tectonics) > 0.5);
+
+        assert_eq!(
+            resources,
+            ion.render_overlay_rgba(0.2, OffworldOverlay::Resources)
+        );
+        assert_eq!(
+            landings,
+            ion.render_overlay_rgba(0.2, OffworldOverlay::LandingSites)
+        );
+    }
 }
