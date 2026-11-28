@@ -34,6 +34,9 @@ pub mod weather;
 pub mod world_map;
 pub mod world_save;
 
+#[cfg(test)]
+mod scenario_checks;
+
 use beings::BeingsWorld;
 use civilization::CivilizationSystem;
 use cohorts::CohortSystem;
