@@ -22,9 +22,9 @@ use menu::MenuSettings;
 use pixel_sprites::SpriteAtlas;
 use rand::Rng;
 use render_world::{
-    context_color, draw_caravans, draw_disasters, draw_earth_liftoffs, draw_humanoids,
-    draw_offworld_surface, draw_trees, draw_villages_and_buildings, draw_weather_overlay,
-    draw_wildlife,
+    context_color, draw_building_interiors, draw_caravans, draw_disasters, draw_earth_liftoffs,
+    draw_humanoids, draw_infiltration_agents, draw_offworld_surface, draw_public_life, draw_trees,
+    draw_villages_and_buildings, draw_weather_overlay, draw_wildlife,
 };
 
 const UV_NORMAL: Rect = Rect::from_min_max(Pos2::new(0.0, 0.0), Pos2::new(1.0, 1.0));
@@ -1883,18 +1883,24 @@ impl GenesisApp {
             {
                 ui.separator();
                 ui.label(format!(
-                    "Library #{} — {}/{} shelves used | {} readers",
+                    "Library #{} — {}/{} shelves used | {} readers | {} volumes stolen",
                     lib.id,
                     lib.used_shelves(),
                     lib.shelves,
-                    lib.readers
+                    lib.readers,
+                    lib.stolen_volumes
                 ));
-                for book in lib.books.iter().take(4) {
+                for book in lib.books.iter().take(6) {
+                    let origin = book
+                        .stolen_from
+                        .map(|t| format!(" [taken from T#{}]", t))
+                        .unwrap_or_default();
                     ui.small(format!(
-                        "'{}' {} x{}",
+                        "'{}' {} x{}{}",
                         book.script_text(),
                         book.observer_translation(),
-                        book.copies
+                        book.copies,
+                        origin
                     ));
                 }
                 if lib.books.is_empty() {
@@ -1902,8 +1908,80 @@ impl GenesisApp {
                 }
             }
         }
+
+        if let Some(interior) = self.sim.civ.interior(b.id) {
+            ui.separator();
+            ui.label(format!(
+                "Interior: {} rooms · {} furniture pieces",
+                interior.rooms.len(),
+                interior.furniture.len()
+            ));
+            let occupants = self.sim.civ.interior_occupants(b.id, &self.sim.beings);
+            if occupants.is_empty() {
+                ui.small("Nobody is indoors here right now.");
+            } else {
+                ui.label(format!("Inside now ({}):", occupants.len()));
+                for occ in occupants.iter().take(14) {
+                    let role = occ.role.name();
+                    if occ.covert {
+                        ui.colored_label(
+                            Color32::from_rgb(210, 130, 255),
+                            format!(
+                                "🕵 {} — {} in {} ({})",
+                                occ.name,
+                                occ.activity.name(),
+                                occ.room_kind.name(),
+                                role
+                            ),
+                        );
+                    } else {
+                        ui.small(format!(
+                            "{} — {} in {} ({})",
+                            occ.name,
+                            occ.activity.name(),
+                            occ.room_kind.name(),
+                            role
+                        ));
+                    }
+                }
+            }
+            for room in interior.rooms.iter().take(6) {
+                let furniture = interior.furniture_in(room.id).count();
+                ui.small(format!(
+                    "  · {} — {} seats, {} furniture",
+                    room.kind.name(),
+                    room.kind.capacity(),
+                    furniture
+                ));
+            }
+        }
+
+        let watchers: Vec<_> = self
+            .sim
+            .civ
+            .espionage
+            .agents_at_building(b.id)
+            .collect();
+        if !watchers.is_empty() {
+            ui.separator();
+            ui.colored_label(
+                Color32::from_rgb(215, 135, 255),
+                format!("Covert presence: {} agent(s)", watchers.len()),
+            );
+            for agent in watchers.iter().take(4) {
+                ui.small(format!(
+                    "🕵 {} of T#{} — {} | skill {:.0}% cover {:.0}% suspicion {:.0}%",
+                    agent.name,
+                    agent.origin_tribe,
+                    agent.state.name(),
+                    agent.skill * 100.0,
+                    agent.cover * 100.0,
+                    agent.suspicion * 100.0
+                ));
+            }
+        }
         ui.separator();
-        ui.small("Click a citizen or animal to inspect it. Building interiors are the next layer.");
+        ui.small("Click a citizen or animal to inspect it. Deep zoom draws the cutaway with rooms, furniture and occupants.");
     }
 
     fn draw_being_inspector(&mut self, ui: &mut egui::Ui, snap: &BeingSnapshot) {
@@ -1952,6 +2030,32 @@ impl GenesisApp {
                     None => "No Home".to_string(),
                 };
                 ui.monospace(format!("{} | {:.1} mats", home_txt, snap.carried_mats));
+                ui.end_row();
+
+                ui.label("Affection / Civic Trust:");
+                ui.monospace(format!(
+                    "{:.0}% / {:.0}%",
+                    snap.affection * 100.0,
+                    snap.civic_trust * 100.0
+                ));
+                ui.end_row();
+
+                ui.label("Workplace / School:");
+                let work = snap
+                    .work_building_id
+                    .map(|id| {
+                        format!(
+                            "Work #{}{}",
+                            id,
+                            if snap.working { " (In)" } else { "" }
+                        )
+                    })
+                    .unwrap_or_else(|| "No workplace".to_string());
+                let school = snap
+                    .school_building_id
+                    .map(|id| format!("School #{}", id))
+                    .unwrap_or_else(|| "No school".to_string());
+                ui.monospace(format!("{} | {}", work, school));
                 ui.end_row();
 
                 ui.label("Wealth / Education:");
@@ -2053,6 +2157,32 @@ impl GenesisApp {
                 ));
                 ui.end_row();
             });
+
+        if let Some(agent) = self.sim.civ.espionage.agent_for_being(snap.id) {
+            ui.separator();
+            ui.colored_label(
+                Color32::from_rgb(215, 135, 255),
+                format!("🕵 Covert agent — {}", agent.state.name()),
+            );
+            ui.small(format!(
+                "Target T#{} / building #{} | skill {:.0}% | cover {:.0}% | suspicion {:.0}%",
+                agent.target_tribe,
+                agent.target_building_id,
+                agent.skill * 100.0,
+                agent.cover * 100.0,
+                agent.suspicion * 100.0
+            ));
+            if agent.stolen_discoveries != 0 || agent.books_stolen > 0 {
+                ui.small(format!(
+                    "Stolen: {} discovery bit(s), {} volume(s) | {}",
+                    agent.stolen_discoveries.count_ones(),
+                    agent.books_stolen,
+                    agent.last_note
+                ));
+            } else {
+                ui.small(&agent.last_note);
+            }
+        }
 
         if let Some(heard) = snap.heard_sound {
             match snap.proto_lexicon.nearest(heard) {
@@ -2403,6 +2533,51 @@ impl GenesisApp {
                     ));
                 }
 
+                let local_events: Vec<_> = self.sim.civ.public_events_for(t.id).collect();
+                if !local_events.is_empty() {
+                    ui.add_space(4.0);
+                    ui.label("Public life right now:");
+                    for ev in local_events.iter().take(5) {
+                        ui.small(format!(
+                            "{} {} — {} attendees for {:.1} more days ({})",
+                            ev.kind.icon(),
+                            ev.description,
+                            ev.attendees,
+                            ev.remaining_days,
+                            ev.kind.name()
+                        ));
+                    }
+                }
+
+                let local_agents: Vec<_> = self
+                    .sim
+                    .civ
+                    .espionage
+                    .agents
+                    .iter()
+                    .filter(|a| a.origin_tribe == t.id || a.target_tribe == t.id)
+                    .collect();
+                if !local_agents.is_empty() {
+                    ui.add_space(4.0);
+                    ui.label("Covert networks:");
+                    for a in local_agents.iter().take(5) {
+                        let direction = if a.origin_tribe == t.id {
+                            format!("-> T#{}", a.target_tribe)
+                        } else {
+                            format!("<- T#{}", a.origin_tribe)
+                        };
+                        ui.small(format!(
+                            "🕵 {} {} | {} | skill {:.0}% cover {:.0}% suspicion {:.0}%",
+                            a.name,
+                            direction,
+                            a.state.name(),
+                            a.skill * 100.0,
+                            a.cover * 100.0,
+                            a.suspicion * 100.0
+                        ));
+                    }
+                }
+
                 if let Some(el) = &t.last_election {
                     ui.add_space(4.0);
                     ui.label(format!(
@@ -2496,6 +2671,80 @@ impl GenesisApp {
             }
         }
 
+        let esp = &self.sim.civ.espionage;
+        if !esp.agents.is_empty() || !esp.incidents.is_empty() {
+            ui.add_space(6.0);
+            ui.heading("Espionage & Accusations");
+            ui.separator();
+            ui.small(format!(
+                "Agents {} | caught {} | books taken {} | techniques copied {} | accusations {} | wars from scandals {}",
+                esp.active_agents().count(),
+                esp.total_detections,
+                esp.total_books_stolen,
+                esp.total_knowledge_stolen,
+                esp.total_accusations,
+                esp.total_wars_from_spying
+            ));
+            for agent in esp.active_agents().take(6) {
+                ui.small(format!(
+                    "🕵 {} (T#{} -> T#{}) — {} | suspicion {:.0}% | {:.0}d",
+                    agent.name,
+                    agent.origin_tribe,
+                    agent.target_tribe,
+                    agent.state.name(),
+                    agent.suspicion * 100.0,
+                    agent.days_active
+                ));
+            }
+            for incident in esp.recent_incidents(6) {
+                let col = match incident.kind {
+                    crate::sim::espionage::SpyIncidentKind::Accused
+                    | crate::sim::espionage::SpyIncidentKind::Caught
+                    | crate::sim::espionage::SpyIncidentKind::WarDeclared => {
+                        Color32::from_rgb(255, 145, 145)
+                    }
+                    _ => Color32::from_rgb(205, 175, 235),
+                };
+                ui.colored_label(
+                    col,
+                    format!(
+                        "[Yr {:.1}] {} — {} (trust {:+.2})",
+                        incident.day / 365.25,
+                        incident.kind.name(),
+                        incident.detail,
+                        incident.trust_delta
+                    ),
+                );
+            }
+            for line in esp.log.iter().rev().take(6) {
+                ui.small(line);
+            }
+        }
+
+        if !self.sim.civ.public_events.is_empty() || !self.sim.civ.event_log.is_empty() {
+            ui.add_space(6.0);
+            ui.heading("Daily Public Life");
+            ui.separator();
+            ui.small(format!(
+                "Active events {} | recorded {}",
+                self.sim.civ.active_public_events().count(),
+                self.sim.civ.event_log.len()
+            ));
+            for ev in self.sim.civ.active_public_events().take(6) {
+                ui.small(format!(
+                    "{} {} — {} attendees | joy {:.0}% | {}",
+                    ev.kind.icon(),
+                    ev.description,
+                    ev.attendees,
+                    ev.joy * 100.0,
+                    ev.kind.name()
+                ));
+            }
+            for line in self.sim.civ.event_log.iter().rev().take(8) {
+                ui.small(line);
+            }
+        }
+
         if !self.sim.civ.caravans.is_empty() || !self.sim.civ.trade_log.is_empty() {
             ui.add_space(6.0);
             ui.heading(format!(
@@ -2529,6 +2778,31 @@ impl GenesisApp {
     }
 
     fn draw_events_tab(&self, ui: &mut egui::Ui) {
+        ui.heading("Public Life & Daily Gatherings");
+        ui.label(format!(
+            "Births recorded: {} | active public events: {}",
+            self.sim.beings.total_births,
+            self.sim.civ.active_public_events().count()
+        ));
+        if self.sim.civ.public_events.is_empty() {
+            ui.small("No gathering is active right now. Speeches, festivals and births appear as citizens socialise.");
+        } else {
+            for ev in self.sim.civ.active_public_events().take(10) {
+                ui.small(format!(
+                    "{} {} — {} attendees | {} | {:.1} days left",
+                    ev.kind.icon(),
+                    ev.description,
+                    ev.attendees,
+                    ev.kind.name(),
+                    ev.remaining_days
+                ));
+            }
+        }
+        for line in self.sim.civ.event_log.iter().rev().take(8) {
+            ui.small(line);
+        }
+
+        ui.add_space(6.0);
         ui.heading("Active Natural Disasters");
         if self.sim.hazards.disasters.is_empty() {
             ui.small("No active disasters right now.");
@@ -3128,6 +3402,24 @@ impl GenesisApp {
         }
 
         if let Some(at) = &self.atlas {
+            draw_building_interiors(
+                &painter,
+                &self.sim.civ,
+                &self.sim.beings,
+                self.selected_building_id,
+                map_rect,
+                rect,
+                self.earth_zoom,
+                self.anim_time,
+            );
+            draw_public_life(
+                &painter,
+                &self.sim.civ,
+                map_rect,
+                rect,
+                self.earth_zoom,
+                self.anim_time,
+            );
             draw_wildlife(
                 &painter,
                 at,
@@ -3139,9 +3431,18 @@ impl GenesisApp {
                 self.anim_time,
             );
             draw_caravans(&painter, at, &self.sim.civ, map_rect, rect, self.earth_zoom);
+            draw_infiltration_agents(
+                &painter,
+                &self.sim.civ,
+                map_rect,
+                rect,
+                self.earth_zoom,
+                self.anim_time,
+            );
             draw_humanoids(
                 &painter,
                 at,
+                &self.sim.civ,
                 &self.sim.beings,
                 self.selected_being_id,
                 self.show_signals_and_vision,

@@ -1,7 +1,9 @@
 use crate::sim::beings::BeingsWorld;
 use crate::sim::civilization::{
-    Building, BuildingKind, CitizenRole, CivilizationSystem, CultureStyle, TechEra, Tribe,
+    Building, BuildingKind, CitizenRole, CivilizationSystem, CultureStyle, FurnitureKind,
+    IndoorActivity, PublicEventKind, TechEra, Tribe,
 };
+use crate::sim::espionage::SpyState;
 use crate::sim::fauna::{FaunaState, FaunaWorld, Species};
 use crate::sim::hazards::HazardsSystem;
 use crate::sim::language::CommContext;
@@ -544,6 +546,365 @@ pub fn draw_villages_and_buildings(
     }
 }
 
+fn room_color(kind: crate::sim::civilization::RoomKind) -> Color32 {
+    use crate::sim::civilization::RoomKind;
+    match kind {
+        RoomKind::Sleeping => Color32::from_rgba_unmultiplied(92, 78, 128, 115),
+        RoomKind::Kitchen => Color32::from_rgba_unmultiplied(155, 92, 58, 115),
+        RoomKind::Classroom | RoomKind::Scriptorium => {
+            Color32::from_rgba_unmultiplied(76, 112, 154, 125)
+        }
+        RoomKind::Study => Color32::from_rgba_unmultiplied(92, 128, 150, 120),
+        RoomKind::WorkshopFloor => Color32::from_rgba_unmultiplied(135, 106, 64, 130),
+        RoomKind::Ward | RoomKind::Apothecary => {
+            Color32::from_rgba_unmultiplied(92, 142, 112, 120)
+        }
+        RoomKind::Meeting | RoomKind::Common | RoomKind::HearthRoom => {
+            Color32::from_rgba_unmultiplied(145, 118, 84, 105)
+        }
+        RoomKind::Stall => Color32::from_rgba_unmultiplied(168, 142, 72, 120),
+        RoomKind::LaunchPad => Color32::from_rgba_unmultiplied(90, 106, 128, 125),
+        RoomKind::ControlRoom => Color32::from_rgba_unmultiplied(70, 134, 142, 120),
+        RoomKind::Field => Color32::from_rgba_unmultiplied(78, 130, 66, 120),
+        RoomKind::Storage => Color32::from_rgba_unmultiplied(110, 102, 88, 115),
+    }
+}
+
+fn activity_color(activity: IndoorActivity) -> Color32 {
+    match activity {
+        IndoorActivity::Sleeping | IndoorActivity::Resting => Color32::from_rgb(150, 170, 230),
+        IndoorActivity::Cooking => Color32::from_rgb(240, 160, 80),
+        IndoorActivity::Studying | IndoorActivity::Reading => Color32::from_rgb(120, 205, 255),
+        IndoorActivity::Researching => Color32::from_rgb(140, 225, 230),
+        IndoorActivity::Working | IndoorActivity::Crafting => Color32::from_rgb(235, 184, 92),
+        IndoorActivity::Healing => Color32::from_rgb(110, 225, 150),
+        IndoorActivity::Shopping | IndoorActivity::Socializing => {
+            Color32::from_rgb(245, 200, 120)
+        }
+        IndoorActivity::Farming => Color32::from_rgb(150, 210, 90),
+        IndoorActivity::LaunchPrep => Color32::from_rgb(180, 160, 245),
+        IndoorActivity::Observing | IndoorActivity::Stealing => Color32::from_rgb(205, 120, 245),
+    }
+}
+
+fn furniture_color(kind: FurnitureKind) -> Color32 {
+    match kind {
+        FurnitureKind::Bed | FurnitureKind::Cot => Color32::from_rgb(170, 145, 200),
+        FurnitureKind::Shelf => Color32::from_rgb(180, 140, 92),
+        FurnitureKind::Hearth | FurnitureKind::Firepit | FurnitureKind::CookingPot => {
+            Color32::from_rgb(235, 128, 62)
+        }
+        FurnitureKind::Anvil | FurnitureKind::Workbench | FurnitureKind::Loom => {
+            Color32::from_rgb(150, 165, 180)
+        }
+        FurnitureKind::Desk | FurnitureKind::Table | FurnitureKind::Counter => {
+            Color32::from_rgb(190, 154, 104)
+        }
+        FurnitureKind::Blackboard => Color32::from_rgb(60, 88, 84),
+        FurnitureKind::HerbRack => Color32::from_rgb(112, 200, 120),
+        FurnitureKind::Crate => Color32::from_rgb(146, 118, 78),
+        FurnitureKind::RocketCradle => Color32::from_rgb(190, 205, 230),
+        FurnitureKind::Plow => Color32::from_rgb(130, 115, 95),
+        FurnitureKind::Bench | FurnitureKind::Stage => Color32::from_rgb(168, 136, 92),
+    }
+}
+
+/// Cutaway interiors at deep zoom. Every room, piece of furniture and
+/// occupant is read from the same simulation API the inspector uses.
+pub fn draw_building_interiors(
+    painter: &egui::Painter,
+    civ: &CivilizationSystem,
+    beings: &BeingsWorld,
+    selected_building_id: Option<u32>,
+    map_rect: Rect,
+    view_rect: Rect,
+    zoom: f32,
+    anim_time: f32,
+) {
+    if zoom < 8.5 {
+        return;
+    }
+    let draw_all = zoom >= 13.5;
+    let mut drawn = 0usize;
+    for t in &civ.tribes {
+        for b in &t.buildings {
+            if b.construction_left > 0.0 {
+                continue;
+            }
+            if !draw_all && selected_building_id != Some(b.id) {
+                continue;
+            }
+            let Some(interior) = civ.interior(b.id) else {
+                continue;
+            };
+            let pos = Pos2::new(
+                map_rect.left() + b.x * zoom,
+                map_rect.top() + b.y * zoom,
+            );
+            if !view_rect.expand(140.0).contains(pos) {
+                continue;
+            }
+            let size = (zoom * b.footprint_tiles.max(1.0) * 2.15).clamp(34.0, 230.0);
+            let rect = Rect::from_center_size(
+                pos + Vec2::new(0.0, -size * 0.04),
+                Vec2::splat(size),
+            );
+
+            painter.rect_filled(
+                rect.expand(3.0),
+                5.0,
+                Color32::from_rgba_unmultiplied(24, 22, 28, 225),
+            );
+            painter.rect_filled(
+                rect,
+                3.0,
+                Color32::from_rgba_unmultiplied(76, 66, 55, 245),
+            );
+
+            for room in &interior.rooms {
+                let rr = Rect::from_min_size(
+                    Pos2::new(
+                        rect.left() + room.x * rect.width(),
+                        rect.top() + room.y * rect.height(),
+                    ),
+                    Vec2::new(room.w * rect.width(), room.h * rect.height()),
+                );
+                painter.rect_filled(rr, 1.5, room_color(room.kind));
+                painter.rect_stroke(
+                    rr,
+                    1.5,
+                    Stroke::new(1.0, Color32::from_rgba_unmultiplied(235, 220, 196, 95)),
+                    egui::StrokeKind::Inside,
+                );
+            }
+
+            let f_size = (size * 0.034).clamp(1.2, 4.2);
+            for f in &interior.furniture {
+                let fp = Pos2::new(
+                    rect.left() + f.x * rect.width(),
+                    rect.top() + f.y * rect.height(),
+                );
+                let col = furniture_color(f.kind);
+                match f.kind {
+                    FurnitureKind::Bed | FurnitureKind::Cot => {
+                        painter.rect_filled(
+                            Rect::from_center_size(fp, Vec2::new(f_size * 2.2, f_size * 1.25)),
+                            0.8,
+                            col,
+                        );
+                    }
+                    FurnitureKind::Bench | FurnitureKind::Shelf | FurnitureKind::Counter => {
+                        painter.rect_filled(
+                            Rect::from_center_size(fp, Vec2::new(f_size * 2.4, f_size * 0.8)),
+                            0.4,
+                            col,
+                        );
+                    }
+                    FurnitureKind::Blackboard | FurnitureKind::Stage => {
+                        painter.rect_filled(
+                            Rect::from_center_size(fp, Vec2::new(f_size * 2.8, f_size * 1.5)),
+                            0.5,
+                            col,
+                        );
+                    }
+                    _ => {
+                        painter.circle_filled(fp, f_size * 0.85, col);
+                    }
+                }
+            }
+
+            // Library shelves get visible book spines on the cutaway.
+            if let Some(lib) = civ.knowledge.library_at_building(b.id) {
+                let book_count = lib.used_shelves().min(18);
+                let shelf = interior
+                    .rooms
+                    .iter()
+                    .find(|r| {
+                        matches!(
+                            r.kind,
+                            crate::sim::civilization::RoomKind::Scriptorium
+                                | crate::sim::civilization::RoomKind::Study
+                        )
+                    })
+                    .or_else(|| interior.rooms.first());
+                if let Some(room) = shelf {
+                    for i in 0..book_count {
+                        let bx = rect.left() + (room.x + 0.12 + (i % 6) as f32 * 0.12) * rect.width();
+                        let by = rect.top() + (room.y + 0.18 + (i / 6) as f32 * 0.08) * rect.height();
+                        painter.rect_filled(
+                            Rect::from_center_size(
+                                Pos2::new(bx, by),
+                                Vec2::new((size * 0.012).max(1.0), (size * 0.030).max(1.5)),
+                            ),
+                            0.3,
+                            Color32::from_rgb(216, 180, 110),
+                        );
+                    }
+                }
+            }
+
+            let occupants = civ.interior_occupants(b.id, beings);
+            for (i, occ) in occupants.iter().enumerate() {
+                let bob = (anim_time * 2.4 + i as f32 * 0.7).sin() * 0.5;
+                let op = Pos2::new(
+                    rect.left() + occ.local_x * rect.width() + bob,
+                    rect.top() + occ.local_y * rect.height(),
+                );
+                let r = (size * 0.018).clamp(1.6, 4.4);
+                painter.circle_filled(op, r, activity_color(occ.activity));
+                if occ.covert {
+                    painter.circle_stroke(
+                        op,
+                        r + 1.6,
+                        Stroke::new(1.2, Color32::from_rgb(210, 120, 255)),
+                    );
+                }
+            }
+
+            if selected_building_id == Some(b.id) {
+                painter.rect_stroke(
+                    rect.expand(4.0),
+                    5.0,
+                    Stroke::new(1.6, Color32::from_rgb(255, 238, 190)),
+                    egui::StrokeKind::Outside,
+                );
+            }
+            if zoom >= 12.0 {
+                painter.text(
+                    rect.left_top() + Vec2::new(3.0, -11.0),
+                    egui::Align2::LEFT_BOTTOM,
+                    format!(
+                        "{:?} · {} inside",
+                        b.kind,
+                        occupants.len()
+                    ),
+                    egui::FontId::proportional(9.0),
+                    Color32::from_rgb(238, 224, 198),
+                );
+            }
+            drawn += 1;
+            if drawn >= 10 {
+                return;
+            }
+        }
+    }
+}
+
+pub fn draw_public_life(
+    painter: &egui::Painter,
+    civ: &CivilizationSystem,
+    map_rect: Rect,
+    view_rect: Rect,
+    zoom: f32,
+    anim_time: f32,
+) {
+    for event in civ.active_public_events() {
+        let pos = Pos2::new(
+            map_rect.left() + event.x * zoom,
+            map_rect.top() + event.y * zoom,
+        );
+        if !view_rect.expand(50.0).contains(pos) {
+            continue;
+        }
+        let pulse = (anim_time * 2.2 + event.id as f32 * 0.9).sin() * 0.5 + 0.5;
+        let radius = ((6.0 + event.attendees as f32 * 0.35) * zoom.sqrt()).clamp(7.0, 48.0);
+        let col = match event.kind {
+            PublicEventKind::Birth => Color32::from_rgb(255, 190, 210),
+            PublicEventKind::Celebration => Color32::from_rgb(255, 212, 105),
+            PublicEventKind::Gathering => Color32::from_rgb(140, 220, 255),
+            PublicEventKind::Speech => Color32::from_rgb(210, 180, 255),
+            PublicEventKind::Festival => Color32::from_rgb(255, 165, 90),
+        };
+        painter.circle_filled(
+            pos,
+            radius * (0.82 + pulse * 0.18),
+            Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), 28),
+        );
+        painter.circle_stroke(
+            pos,
+            radius,
+            Stroke::new(1.3, Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), 180)),
+        );
+        if zoom >= 3.0 {
+            painter.text(
+                pos - Vec2::new(0.0, radius + 3.0),
+                egui::Align2::CENTER_BOTTOM,
+                format!(
+                    "{} {} ({}·{:.0}%)",
+                    event.kind.icon(),
+                    event.kind.name(),
+                    event.attendees,
+                    event.joy * 100.0
+                ),
+                egui::FontId::proportional(9.5),
+                col,
+            );
+        }
+    }
+}
+
+pub fn draw_infiltration_agents(
+    painter: &egui::Painter,
+    civ: &CivilizationSystem,
+    map_rect: Rect,
+    view_rect: Rect,
+    zoom: f32,
+    anim_time: f32,
+) {
+    for agent in civ.espionage.active_agents() {
+        let pos = Pos2::new(
+            map_rect.left() + agent.x * zoom,
+            map_rect.top() + agent.y * zoom,
+        );
+        if !view_rect.expand(30.0).contains(pos) {
+            continue;
+        }
+        let pulse = (anim_time * 4.0 + agent.id as f32).sin() * 0.5 + 0.5;
+        let col = match agent.state {
+            SpyState::Traveling => Color32::from_rgb(170, 190, 225),
+            SpyState::Observing => Color32::from_rgb(205, 135, 255),
+            SpyState::Stealing => Color32::from_rgb(255, 120, 205),
+            SpyState::Exfiltrating => Color32::from_rgb(150, 235, 210),
+            SpyState::Detected => Color32::from_rgb(255, 90, 90),
+        };
+        let r = (zoom * 0.55).clamp(2.4, 7.0);
+        painter.circle_filled(
+            pos,
+            r * (0.9 + pulse * 0.2),
+            Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), 115),
+        );
+        painter.circle_stroke(pos, r + 1.0, Stroke::new(1.4, col));
+        painter.line_segment(
+            [pos + Vec2::new(-r, -r), pos + Vec2::new(r, r)],
+            Stroke::new(1.0, Color32::from_rgba_unmultiplied(20, 12, 26, 160)),
+        );
+        if zoom >= 5.0 {
+            painter.text(
+                pos - Vec2::new(0.0, r + 3.0),
+                egui::Align2::CENTER_BOTTOM,
+                format!("🕵 {}", agent.name),
+                egui::FontId::proportional(9.0),
+                col,
+            );
+        }
+        if zoom >= 7.0 {
+            let bar = Rect::from_min_size(
+                pos + Vec2::new(-r, r + 3.0),
+                Vec2::new(r * 2.0, 2.0),
+            );
+            painter.rect_filled(bar, 0.0, Color32::from_rgb(30, 24, 32));
+            painter.rect_filled(
+                Rect::from_min_size(
+                    bar.min,
+                    Vec2::new(bar.width() * agent.suspicion.clamp(0.0, 1.0), 2.0),
+                ),
+                0.0,
+                Color32::from_rgb(240, 110, 130),
+            );
+        }
+    }
+}
+
 pub fn draw_earth_liftoffs(
     painter: &egui::Painter,
     atlas: &SpriteAtlas,
@@ -676,6 +1037,7 @@ pub fn draw_wildlife(
 pub fn draw_humanoids(
     painter: &egui::Painter,
     atlas: &SpriteAtlas,
+    civ: &CivilizationSystem,
     beings: &BeingsWorld,
     selected_being_id: Option<u64>,
     show_signals_and_vision: bool,
@@ -697,6 +1059,11 @@ pub fn draw_humanoids(
     for i in 0..beings.len() {
         // Citizens who have entered a home are indoors now.
         if beings.inside_home[i] {
+            continue;
+        }
+        // A citizen on a covert itinerary is drawn at the target settlement
+        // by draw_infiltration_agents, not twice at home.
+        if civ.espionage.agent_for_being(beings.ids[i]).is_some() {
             continue;
         }
         let sx = map_rect.left() + beings.x[i] * zoom;

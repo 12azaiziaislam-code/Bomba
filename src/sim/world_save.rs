@@ -700,6 +700,7 @@ fn read_beings<R: Read>(
 ) -> std::io::Result<usize> {
     let n = d.count(MAX_BEINGS)?;
     let b = &mut sim.beings;
+    b.recent_births.clear();
     b.ids.clear();
     b.names.clear();
     b.personality.clear();
@@ -749,9 +750,15 @@ fn read_beings<R: Read>(
     b.education_level.clear();
     b.school_x.clear();
     b.school_y.clear();
+    b.school_building_id.clear();
     b.has_school_target.clear();
     b.studying_at_school.clear();
     b.school_archive_mask.clear();
+    b.work_id.clear();
+    b.work_x.clear();
+    b.work_y.clear();
+    b.has_work_target.clear();
+    b.working.clear();
     b.discoveries.clear();
     b.build_intent.clear();
     b.has_will.clear();
@@ -762,6 +769,8 @@ fn read_beings<R: Read>(
     b.home_x.clear();
     b.home_y.clear();
     b.inside_home.clear();
+    b.affection.clear();
+    b.civic_trust.clear();
     b.role.clear();
     b.has_tool.clear();
     b.bios.clear();
@@ -847,9 +856,15 @@ fn read_beings<R: Read>(
         b.education_level.push(d.f32()?);
         b.school_x.push(d.f32()?);
         b.school_y.push(d.f32()?);
+        b.school_building_id.push(None);
         b.has_school_target.push(d.bool()?);
         b.studying_at_school.push(d.bool()?);
         b.school_archive_mask.push(d.u16()?);
+        b.work_id.push(None);
+        b.work_x.push(0.0);
+        b.work_y.push(0.0);
+        b.has_work_target.push(false);
+        b.working.push(false);
         b.discoveries.push(d.u16()?);
         b.build_intent.push(d.bool()?);
         b.has_will.push(d.bool()?);
@@ -860,6 +875,8 @@ fn read_beings<R: Read>(
         b.home_x.push(d.f32()?);
         b.home_y.push(d.f32()?);
         b.inside_home.push(d.bool()?);
+        b.affection.push(0.28);
+        b.civic_trust.push(0.45);
         b.role.push(role_from_u8(d.u8()?)?);
         b.has_tool.push(d.bool()?);
         let bio_n = d.count(MAX_BIOS)?;
