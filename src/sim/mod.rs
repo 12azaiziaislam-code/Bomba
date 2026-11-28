@@ -125,7 +125,20 @@ impl Simulation {
         let seed = world_save::read_world_seed(&path)?;
         let mut sim = Self::new_fresh(seed);
         world_save::load_world(&path, &mut sim)?;
+        sim.rebuild_building_occupancy();
         Ok(sim)
+    }
+
+    /// Re-derive the tile occupancy grid from loaded buildings, so a saved
+    /// civilization cannot build on top of its own restored structures.
+    pub fn rebuild_building_occupancy(&mut self) {
+        self.planet.building_id.fill(0);
+        for t in &self.civ.tribes {
+            for b in &t.buildings {
+                self.planet
+                    .occupy_footprint(b.x, b.y, b.footprint_tiles, b.id);
+            }
+        }
     }
 
     pub fn reset(&mut self, new_seed: u64) {
