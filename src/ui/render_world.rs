@@ -17,7 +17,8 @@ use crate::ui::outfit_variants::{
     ClimateBand, DisasterOverlay, DisasterSample, OutfitVariant, Season,
 };
 use crate::ui::pixel_sprites::{
-    variant_hash, BuildingMaterial, BuildingOverlay, GroundDetail, SpriteAtlas, WealthTier,
+    variant_hash, BuildingMaterial, BuildingOverlay, BuildingStage, GroundDetail, SpriteAtlas,
+    WealthTier,
 };
 use eframe::egui::{self, Color32, Pos2, Rect, Stroke, Vec2};
 use std::collections::HashMap;
@@ -161,6 +162,15 @@ pub fn context_color(ctx: CommContext) -> Color32 {
 
 /// Read-only prosperity sampling. It never mutates tribe state; it only turns
 /// existing stockpiles, era and building status into a visual wealth band.
+fn culture_index(c: CultureStyle) -> usize {
+    match c {
+        CultureStyle::Timberland => 0,
+        CultureStyle::Sunstone => 1,
+        CultureStyle::Verdant => 2,
+        CultureStyle::Highland => 3,
+    }
+}
+
 fn building_wealth_tier(t: &Tribe, b: &Building) -> WealthTier {
     let pop = t.member_count.max(1) as f32;
     let stock = (t.food_stock * 0.55
@@ -1918,19 +1928,19 @@ fn draw_building(
         // The finished roof therefore only appears once construction reaches
         // it, and the lot around the emerging shell stays visible.
         draw_construction_plot(painter, ground, progress, seed);
-        let visible = construction_reveal(progress);
-        painter.image(
-            frame.texture.id(),
-            bottom_anchored_rect(b_rect, visible),
-            bottom_crop(frame.uv, visible),
-            Color32::WHITE,
+        // Dedicated construction-stage art (plot/foundation/frame/walls/roof)
+        // so the building visibly rises inside its reserved footprint instead
+        // of showing a clipped copy of the finished sprite.
+        let stage = BuildingStage::from_progress(progress);
+        let culture_idx = culture_index(t.culture);
+        let stage_frame = atlas.construction_frame(
+            b.kind,
+            material,
+            culture_idx,
+            wealth.index(),
+            stage,
         );
-
-        if let Some(v) = volume.as_ref() {
-            let reveal = bottom_anchored_rect(v.bounds(), visible);
-            let clipped = painter.with_clip_rect(reveal);
-            draw_building_volume_shell(&clipped, v, b.kind, zoom, seed, false);
-        }
+        painter.image(stage_frame.texture.id(), b_rect, stage_frame.uv, Color32::WHITE);
 
         let mat_total = b.materials_required().max(0.1);
         let mat_progress = (b.delivered_materials() / mat_total).clamp(0.0, 1.0);
