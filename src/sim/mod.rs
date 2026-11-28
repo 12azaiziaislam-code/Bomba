@@ -17,6 +17,7 @@ pub mod proto_language;
 pub mod social;
 pub mod solar_system;
 pub mod space;
+pub mod terrain_25d;
 pub mod weather;
 pub mod world_map;
 pub mod world_save;

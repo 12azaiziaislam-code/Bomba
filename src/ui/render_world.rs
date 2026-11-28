@@ -9,6 +9,9 @@ use crate::sim::hazards::HazardsSystem;
 use crate::sim::language::CommContext;
 use crate::sim::planet::{Biome, Planet, GRID_H, GRID_W};
 use crate::sim::space::{OffworldBldKind, SpaceProgram};
+use crate::sim::terrain_25d::{
+    plan_columns, sample_column, SunLight, TerrainLayer, TerrainLod, TileView, YSortKey,
+};
 use crate::sim::weather::WeatherSystem;
 use crate::ui::pixel_sprites::{
     variant_hash, BuildingOverlay, GroundDetail, SpriteAtlas, WealthTier,
@@ -297,6 +300,155 @@ fn draw_ground_details(
     }
 }
 
+/// Result of one 2.5D terrain pass; useful for the HUD and for regression
+/// tests that assert the renderer never exceeds its LOD budget.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Terrain25dStats {
+    pub lod: Option<TerrainLod>,
+    pub columns: usize,
+    pub walls: usize,
+    pub stride: usize,
+    pub skipped: usize,
+}
+
+#[inline]
+fn shade_rgb(rgb: [u8; 3], light: f32) -> Color32 {
+    Color32::from_rgb(
+        (rgb[0] as f32 * light).clamp(0.0, 255.0) as u8,
+        (rgb[1] as f32 * light).clamp(0.0, 255.0) as u8,
+        (rgb[2] as f32 * light).clamp(0.0, 255.0) as u8,
+    )
+}
+
+/// 2.5D terrain pass: top-surface light/shadow plus extruded south/east walls.
+///
+/// The base map texture already paints ground and water. This pass adds the
+/// column geometry on top at settlement scale and closer. Work is bounded by
+/// [`TerrainLod::max_columns`] and the visible tile rectangle, so draw calls do
+/// not grow when the camera zooms in or a large window is resized.
+pub fn draw_terrain_25d(
+    painter: &egui::Painter,
+    planet: &Planet,
+    map_rect: Rect,
+    view_rect: Rect,
+    zoom: f32,
+    sun: SunLight,
+) -> Terrain25dStats {
+    let lod = TerrainLod::from_zoom(zoom);
+    let mut stats = Terrain25dStats {
+        lod: Some(lod),
+        ..Default::default()
+    };
+    if !lod.draws_top_tint() {
+        return stats;
+    }
+    let Some(tiles) = TileView::from_screen(
+        map_rect.left(),
+        map_rect.top(),
+        zoom,
+        view_rect.left(),
+        view_rect.top(),
+        view_rect.right(),
+        view_rect.bottom(),
+    ) else {
+        return stats;
+    };
+    let plan = plan_columns(tiles, lod);
+    stats.skipped = plan.skipped;
+    stats.stride = plan.stride;
+    let tile_px = zoom.max(0.0001);
+    let draw_walls = lod.draws_side_walls() && tile_px >= 4.0;
+    let wall_scale = 4.0;
+
+    for &(tx, ty) in &plan.tiles {
+        let col = sample_column(planet, tx, ty, sun);
+        let x0 = map_rect.left() + tx as f32 * tile_px;
+        let y0 = map_rect.top() + ty as f32 * tile_px;
+        let cell = Rect::from_min_size(Pos2::new(x0, y0), Vec2::splat(tile_px));
+
+        // Top surface: translucent black/white relief tint. The texture keeps
+        // its pixel-art detail; the tint only communicates slope lighting.
+        let delta = (col.top_light - 1.0).clamp(-0.6, 0.6);
+        if delta.abs() > 0.012 {
+            let alpha = (delta.abs() * 78.0).clamp(2.0, 46.0) as u8;
+            let tint = if delta >= 0.0 {
+                Color32::from_rgba_unmultiplied(255, 250, 232, alpha)
+            } else {
+                Color32::from_rgba_unmultiplied(4, 8, 16, alpha)
+            };
+            painter.rect_filled(cell, 0.0, tint);
+            stats.columns += 1;
+        }
+
+        if draw_walls {
+            let base = planet.biome[ty * GRID_W + tx].base_color();
+            if col.south.exposed {
+                let h = (col.south.drop * zoom * wall_scale).clamp(1.0, tile_px * 0.42);
+                let wall = Rect::from_min_size(
+                    Pos2::new(x0, y0 + tile_px - h),
+                    Vec2::new(tile_px, h),
+                );
+                let colour = if col.south.kind == crate::sim::terrain_25d::SideKind::Shoreline {
+                    Color32::from_rgb(
+                        (base[0] as f32 * 0.55 + 18.0) as u8,
+                        (base[1] as f32 * 0.62 + 34.0) as u8,
+                        (base[2] as f32 * 0.72 + 58.0) as u8,
+                    )
+                } else {
+                    shade_rgb(base, col.south.light * 0.86)
+                };
+                painter.rect_filled(wall, 0.0, colour);
+                stats.walls += 1;
+            }
+            if col.east.exposed {
+                let w = (col.east.drop * zoom * wall_scale).clamp(1.0, tile_px * 0.30);
+                let wall = Rect::from_min_size(
+                    Pos2::new(x0 + tile_px - w, y0),
+                    Vec2::new(w, tile_px),
+                );
+                let colour = if col.east.kind == crate::sim::terrain_25d::SideKind::Shoreline {
+                    Color32::from_rgb(
+                        (base[0] as f32 * 0.50 + 14.0) as u8,
+                        (base[1] as f32 * 0.58 + 30.0) as u8,
+                        (base[2] as f32 * 0.70 + 52.0) as u8,
+                    )
+                } else {
+                    shade_rgb(base, col.east.light * 0.78)
+                };
+                painter.rect_filled(wall, 0.0, colour);
+                stats.walls += 1;
+            }
+        }
+    }
+
+    stats.columns = stats.columns.max(plan.tiles.len());
+    stats
+}
+
+/// Deterministic depth keys for buildings in one tribe. Used by
+/// `draw_villages_and_buildings` to keep occlusion stable frame to frame.
+pub fn building_depth_keys(
+    planet: &Planet,
+    buildings: &[Building],
+) -> Vec<(YSortKey, usize)> {
+    buildings
+        .iter()
+        .enumerate()
+        .map(|(i, b)| {
+            let h = planet.elevation[planet.idx_at(b.x, b.y)];
+            (
+                crate::sim::terrain_25d::y_sort_key(
+                    TerrainLayer::Buildings,
+                    b.y + b.footprint_tiles * 0.5,
+                    h,
+                    b.id as u64,
+                ),
+                i,
+            )
+        })
+        .collect()
+}
+
 pub fn draw_disasters(painter: &egui::Painter, hazards: &HazardsSystem, map_rect: Rect, zoom: f32) {
     for d in &hazards.disasters {
         let dx = map_rect.left() + d.x * zoom;
@@ -427,6 +579,7 @@ pub fn draw_villages_and_buildings(
     atlas: &SpriteAtlas,
     civ: &CivilizationSystem,
     beings: &BeingsWorld,
+    planet: &Planet,
     selected_tribe_id: Option<u32>,
     map_rect: Rect,
     view_rect: Rect,
@@ -491,7 +644,12 @@ pub fn draw_villages_and_buildings(
         }
 
         if zoom >= 2.2 {
-            for b in &t.buildings {
+            // Back-to-front within the tribe. Height participates in the key,
+            // so a house on a hill is drawn after low ground in front of it.
+            let mut order = building_depth_keys(planet, &t.buildings);
+            order.sort_by(|a, b| a.0.cmp(&b.0));
+            for (_, b_idx) in order {
+                let b = &t.buildings[b_idx];
                 let bx = map_rect.left() + b.x * zoom;
                 let by = map_rect.top() + b.y * zoom;
                 let bp = Pos2::new(bx, by);
@@ -1260,6 +1418,7 @@ pub fn draw_humanoids(
     atlas: &SpriteAtlas,
     civ: &CivilizationSystem,
     beings: &BeingsWorld,
+    planet: &Planet,
     selected_being_id: Option<u64>,
     show_signals_and_vision: bool,
     map_rect: Rect,
@@ -1280,7 +1439,20 @@ pub fn draw_humanoids(
     );
     let mut word_labels_drawn = 0usize;
 
-    for i in 0..beings.len() {
+    // Deterministic depth order: agents share the building layer, and their
+    // elevation shifts them slightly further back so hills occlude correctly.
+    let mut order: Vec<usize> = (0..beings.len()).collect();
+    order.sort_by_key(|&i| {
+        let height = planet.elevation[planet.idx_at(beings.x[i], beings.y[i])];
+        crate::sim::terrain_25d::y_sort_key(
+            TerrainLayer::actor_layer(),
+            beings.y[i],
+            height,
+            beings.ids[i],
+        )
+    });
+
+    for i in order {
         // Citizens who have entered a building are drawn inside its cutaway
         // interior by `draw_villages_and_buildings`.
         if beings.inside_building_id(i).is_some() || beings.inside_home[i] {

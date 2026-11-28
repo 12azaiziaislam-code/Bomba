@@ -13,6 +13,7 @@ use crate::sim::planet::{
     TEX_W,
 };
 use crate::sim::solar_system::BodyKind;
+use crate::sim::terrain_25d::{sample_column, SunLight};
 use crate::sim::world_map::{ZoomTier, MAX_DEEP_ZOOM};
 use crate::sim::Simulation;
 use eframe::egui::{
@@ -25,7 +26,7 @@ use rand::Rng;
 use render_world::{
     context_color, draw_building_interiors, draw_caravans, draw_disasters, draw_earth_liftoffs,
     draw_humanoids, draw_infiltration_agents, draw_offworld_surface, draw_public_life, draw_trees,
-    draw_villages_and_buildings, draw_weather_overlay, draw_wildlife,
+    draw_terrain_25d, draw_villages_and_buildings, draw_weather_overlay, draw_wildlife,
 };
 
 const UV_NORMAL: Rect = Rect::from_min_max(Pos2::new(0.0, 0.0), Pos2::new(1.0, 1.0));
@@ -89,6 +90,8 @@ pub struct GenesisApp {
     show_day_night: bool,
     show_signals_and_vision: bool,
     show_tribes: bool,
+    show_terrain_25d: bool,
+    last_terrain_stats: render_world::Terrain25dStats,
     atlas: Option<SpriteAtlas>,
     earth_texture: Option<TextureHandle>,
     moon_texture: Option<TextureHandle>,
@@ -168,6 +171,8 @@ impl GenesisApp {
             show_day_night,
             show_signals_and_vision,
             show_tribes,
+            show_terrain_25d: true,
+            last_terrain_stats: render_world::Terrain25dStats::default(),
             atlas: None,
             earth_texture: None,
             moon_texture: None,
@@ -859,6 +864,7 @@ impl eframe::App for GenesisApp {
                         "Show Words, Signals & Vision",
                     );
                     ui.checkbox(&mut self.show_tribes, "Show Villages, Homes & Buildings");
+                    ui.checkbox(&mut self.show_terrain_25d, "2.5D Terrain Relief");
 
                     ui.horizontal(|ui| {
                         ui.selectable_value(&mut self.overlay, MapOverlay::Biome, "Biomes");
@@ -1051,6 +1057,19 @@ impl eframe::App for GenesisApp {
                                         ));
                                         ui.label(format!("Temp: {:.1} °C | Ore: {:.2}", self.sim.planet.temp[idx], self.sim.planet.ore[idx]));
                                         ui.label(format!("Elev: {:.2} | Moist: {:.2} | Bio: {:.2}", self.sim.planet.elevation[idx], self.sim.planet.moisture[idx], self.sim.planet.biomass[idx]));
+                                        let col = sample_column(
+                                            &self.sim.planet,
+                                            tx,
+                                            ty,
+                                            SunLight::DEFAULT,
+                                        );
+                                        ui.label(format!(
+                                            "2.5D: {} / {} | south {} | east {}",
+                                            col.height_class.label(),
+                                            col.relief.label(),
+                                            col.south.kind.label(),
+                                            col.east.kind.label(),
+                                        ));
                                     }
                                 }
                                 InspectorTab::Language => self.draw_language_tab(ui),
@@ -3548,6 +3567,21 @@ impl GenesisApp {
         if let Some(tex) = &self.earth_texture {
             painter.image(tex.id(), map_rect, UV_NORMAL, Color32::WHITE);
         }
+        if self.show_terrain_25d {
+            // Layer 0/1: ground + water relief. The base texture paints the
+            // ground/water; this pass adds column light and south/east walls.
+            let day = if self.show_day_night {
+                let solar = (self.sim.solar.earth_day_angle as f32).cos();
+                (0.45 + 0.55 * (solar * 0.5 + 0.5)).clamp(0.45, 1.0)
+            } else {
+                1.0
+            };
+            let sun = crate::sim::terrain_25d::SunLight::DEFAULT.with_intensity(day);
+            self.last_terrain_stats =
+                draw_terrain_25d(&painter, &self.sim.planet, map_rect, rect, self.earth_zoom, sun);
+        } else {
+            self.last_terrain_stats = render_world::Terrain25dStats::default();
+        }
         painter.rect_stroke(
             map_rect,
             0.0,
@@ -3571,6 +3605,7 @@ impl GenesisApp {
                     at,
                     &self.sim.civ,
                     &self.sim.beings,
+                    &self.sim.planet,
                     self.selected_tribe_id,
                     map_rect,
                     rect,
@@ -3678,6 +3713,7 @@ impl GenesisApp {
                 at,
                 &self.sim.civ,
                 &self.sim.beings,
+                &self.sim.planet,
                 self.selected_being_id,
                 self.show_signals_and_vision,
                 map_rect,
@@ -3719,13 +3755,28 @@ impl GenesisApp {
             egui::FontId::monospace(11.0),
             Color32::from_rgb(190, 224, 255),
         );
+        if let Some(lod) = self.last_terrain_stats.lod {
+            painter.text(
+                rect.left_bottom() + Vec2::new(8.0, -24.0),
+                egui::Align2::LEFT_BOTTOM,
+                format!(
+                    "2.5D {} \u{2022} {} cols / {} walls \u{2022} stride {}",
+                    lod.label(),
+                    self.last_terrain_stats.columns,
+                    self.last_terrain_stats.walls,
+                    self.last_terrain_stats.stride
+                ),
+                egui::FontId::monospace(10.0),
+                Color32::from_rgb(180, 212, 196),
+            );
+        }
         if tier == ZoomTier::Interior {
             let layout = self
                 .sim
                 .world_map
                 .interior_at(self.sim.world_map.camera().focus);
             painter.text(
-                rect.left_bottom() + Vec2::new(8.0, -24.0),
+                rect.left_bottom() + Vec2::new(8.0, -40.0),
                 egui::Align2::LEFT_BOTTOM,
                 format!(
                     "interior layout: {} rooms · {} entrances",
