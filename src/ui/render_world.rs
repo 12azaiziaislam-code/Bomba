@@ -46,6 +46,98 @@ const VOLUME_BUILDING_KINDS: [BuildingKind; 8] = [
 /// legacy single-texture composite keeps the draw-call count flat.
 const LAYERED_HUMANOID_MIN_ZOOM: f32 = 6.0;
 
+// --- Agent level of detail -------------------------------------------------
+//
+// The map has thousands of citizens and fauna. Drawing each one as a dark
+// blob at every zoom turns the far view into visual noise, so agents switch
+// through three tiers:
+//
+// * `Aggregate` (< 2.6 px/tile): no individual agents at all; one soft cluster
+//   marker per settlement. Villages/buildings stay visible via their own pass.
+// * `Markers`   (2.6 .. 4.0 px/tile): simplified 1-2 px dots, deterministically
+//   subsampled so a region never draws more than `AGENT_DOT_CAP`.
+// * `Sprites`   (>= 4.0 px/tile): the existing full sprite pipeline, still
+//   hard-capped at `AGENT_HARD_CAP` per frame.
+//
+// The selected being/fauna bypasses the cap so the inspector target is never
+// hidden.
+pub const AGENT_LOD_AGGREGATE_ZOOM: f32 = 2.6;
+pub const AGENT_LOD_SPRITE_ZOOM: f32 = 4.0;
+pub const AGENT_DOT_CAP: usize = 180;
+pub const AGENT_HARD_CAP: usize = 320;
+pub const FAUNA_DOT_CAP: usize = 90;
+pub const FAUNA_HARD_CAP: usize = 160;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AgentLod {
+    Aggregate,
+    Markers,
+    Sprites,
+}
+
+impl AgentLod {
+    pub fn from_zoom(zoom: f32) -> Self {
+        if zoom < AGENT_LOD_AGGREGATE_ZOOM {
+            Self::Aggregate
+        } else if zoom < AGENT_LOD_SPRITE_ZOOM {
+            Self::Markers
+        } else {
+            Self::Sprites
+        }
+    }
+
+    pub fn draws_individuals(self) -> bool {
+        self != Self::Aggregate
+    }
+}
+
+/// Per-frame individual draw budget for the current zoom tier.
+pub fn agent_draw_cap(zoom: f32, fauna: bool) -> usize {
+    match AgentLod::from_zoom(zoom) {
+        AgentLod::Aggregate => 0,
+        AgentLod::Markers => {
+            if fauna {
+                FAUNA_DOT_CAP
+            } else {
+                AGENT_DOT_CAP
+            }
+        }
+        AgentLod::Sprites => {
+            if fauna {
+                FAUNA_HARD_CAP
+            } else {
+                AGENT_HARD_CAP
+            }
+        }
+    }
+}
+
+/// Deterministic stride that selects at most `cap` of `total` entries while
+/// spreading them evenly through the (depth-sorted) list.
+pub fn subsample_stride(total: usize, cap: usize) -> usize {
+    if cap == 0 {
+        return usize::MAX;
+    }
+    if total <= cap {
+        1
+    } else {
+        total.div_ceil(cap)
+    }
+}
+
+/// Number of individuals actually drawn for `total` candidates at `zoom`.
+/// Pure and deterministic so tests can assert the LOD budget without a painter.
+pub fn agent_visible_count(total: usize, zoom: f32, fauna: bool) -> usize {
+    let cap = agent_draw_cap(zoom, fauna);
+    if cap == 0 || total == 0 {
+        0
+    } else if total <= cap {
+        total
+    } else {
+        total.div_ceil(subsample_stride(total, cap))
+    }
+}
+
 /// Mirror a packed-sheet sub-rect in place. Layered sprites share one texture,
 /// so the full-texture `UV_FLIP_X` rect would sample the whole atlas instead
 /// of the citizen's own cell.
@@ -2235,13 +2327,22 @@ pub fn draw_wildlife(
     zoom: f32,
     anim_time: f32,
 ) {
-    let sprite_mode = zoom >= 3.2;
+    let lod = AgentLod::from_zoom(zoom);
+    let sprite_mode = lod == AgentLod::Sprites;
+    let cap = agent_draw_cap(zoom, true);
+    let stride = subsample_stride(fauna.active_len(), cap);
     let sz = Vec2::new(
         (zoom * 1.45).clamp(7.0, 24.0),
         (zoom * 1.3).clamp(6.5, 21.0),
     );
 
     for i in 0..fauna.active_len() {
+        let is_selected = selected_fauna_id == Some(fauna.ids[i]);
+        // Far zoom draws no individual fauna; the settlement cluster markers
+        // from `draw_humanoids` carry the "life" read instead.
+        if !is_selected && (!lod.draws_individuals() || i % stride != 0) {
+            continue;
+        }
         let sx = map_rect.left() + fauna.x[i] * zoom;
         let sy = map_rect.top() + fauna.y[i] * zoom;
         if sx < view_rect.left() - 20.0
@@ -2253,6 +2354,12 @@ pub fn draw_wildlife(
         }
         let pos = Pos2::new(sx, sy);
         let sp = fauna.species[i];
+        if lod == AgentLod::Aggregate {
+            // Selected fauna stay findable when zoomed all the way out.
+            painter.circle_filled(pos, 3.0, Color32::from_rgb(255, 238, 170));
+            painter.circle_stroke(pos, 5.0, Stroke::new(1.5, Color32::WHITE));
+            continue;
+        }
         // Juveniles read as visibly smaller without a second sprite set.
         let growth = (fauna.age_days[i] / 24.0).clamp(0.0, 1.0);
         let age_scale = 0.62 + 0.38 * growth;
@@ -2333,7 +2440,8 @@ pub fn draw_humanoids(
     view_rect: Rect,
     zoom: f32,
 ) {
-    let sprite_mode = zoom >= 2.8;
+    let lod = AgentLod::from_zoom(zoom);
+    let sprite_mode = lod == AgentLod::Sprites;
     // Above this zoom the three/four-layer humanoid is legible and worth the
     // extra quads. Below it the legacy single composite keeps draw calls flat.
     let layered_mode = zoom >= LAYERED_HUMANOID_MIN_ZOOM;
@@ -2343,6 +2451,63 @@ pub fn draw_humanoids(
         (zoom * 1.45).clamp(9.0, 26.0),
     );
     let mut word_labels_drawn = 0usize;
+
+    if lod == AgentLod::Aggregate {
+        // Far zoom: a settlement reads as one soft cluster of dots sized by
+        // population, never as hundreds of individual black blobs.
+        for t in &civ.tribes {
+            let pos = Pos2::new(
+                map_rect.left() + t.center_x * zoom,
+                map_rect.top() + t.center_y * zoom,
+            );
+            if !view_rect.expand(32.0).contains(pos) {
+                continue;
+            }
+            let col = Color32::from_rgb(t.color[0], t.color[1], t.color[2]);
+            let pop = t.member_count.max(1) as f32;
+            let r = (pop.sqrt() * 0.62).clamp(1.1, 3.2) + (zoom * 0.55).clamp(0.6, 2.2);
+            painter.circle_filled(pos, r * 2.7, Color32::from_rgba_unmultiplied(
+                t.color[0], t.color[1], t.color[2], 26,
+            ));
+            // A few satellite dots hint at the built-up cluster without
+            // enumerating every citizen.
+            let n = t.buildings.len().min(6);
+            for k in 0..n {
+                let a = (k as f32 * 2.399_963) + t.id as f32;
+                let rad = r * (1.35 + ((k * 37) % 11) as f32 * 0.09);
+                let p = pos + Vec2::new(a.cos(), a.sin()) * rad;
+                let dot = (r * 0.34).clamp(0.8, 1.6);
+                painter.circle_filled(p, dot, Color32::from_rgba_unmultiplied(
+                    t.color[0], t.color[1], t.color[2], 190,
+                ));
+            }
+            painter.circle_filled(pos, r, col);
+            painter.circle_stroke(
+                pos,
+                r * 1.25,
+                Stroke::new(0.9, Color32::from_rgba_unmultiplied(255, 255, 255, 110)),
+            );
+        }
+        // The selected citizen is always findable, even at planet zoom.
+        if let Some(id) = selected_being_id {
+            for i in 0..beings.len() {
+                if beings.ids[i] != id {
+                    continue;
+                }
+                let pos = Pos2::new(
+                    map_rect.left() + beings.x[i] * zoom,
+                    map_rect.top() + beings.y[i] * zoom,
+                );
+                painter.circle_filled(pos, 3.2, Color32::from_rgb(255, 232, 140));
+                painter.circle_stroke(pos, 5.5, Stroke::new(1.6, Color32::WHITE));
+                break;
+            }
+        }
+        return;
+    }
+
+    let cap = agent_draw_cap(zoom, false);
+    let stride = subsample_stride(beings.len(), cap);
 
     // Deterministic depth order: agents share the building layer, and their
     // elevation shifts them slightly further back so hills occlude correctly.
@@ -2357,7 +2522,7 @@ pub fn draw_humanoids(
         )
     });
 
-    for i in order {
+    for (order_pos, i) in order.into_iter().enumerate() {
         // Citizens who have entered a building are drawn inside its cutaway
         // interior by `draw_villages_and_buildings`.
         if beings.inside_building_id(i).is_some() || beings.inside_home[i] {
@@ -2380,6 +2545,12 @@ pub fn draw_humanoids(
             || sy < view_rect.top() - 25.0
             || sy > view_rect.bottom() + 25.0
         {
+            continue;
+        }
+        // Deterministic subsampling keeps the frame bounded at medium zoom;
+        // the selected citizen always bypasses the budget.
+        let is_selected = selected_being_id == Some(beings.ids[i]);
+        if !is_selected && order_pos % stride != 0 {
             continue;
         }
         let pos = Pos2::new(sx, sy);
@@ -2967,6 +3138,44 @@ mod tests {
             LAYERED_HUMANOID_MIN_ZOOM >= 2.8,
             "layering should only take over once sprites are on screen"
         );
+    }
+
+    #[test]
+    fn agent_lod_aggregates_far_and_caps_close_zoom() {
+        let total = 2_000usize;
+
+        // Far zoom: no individual agents at all; settlement markers only.
+        assert_eq!(AgentLod::from_zoom(1.0), AgentLod::Aggregate);
+        assert_eq!(agent_visible_count(total, 1.0, false), 0);
+        assert_eq!(agent_visible_count(total, 1.0, true), 0);
+
+        // Medium zoom: subsampled dots, never above the dot budget.
+        assert_eq!(AgentLod::from_zoom(3.0), AgentLod::Markers);
+        let humans = agent_visible_count(total, 3.0, false);
+        let fauna = agent_visible_count(total, 3.0, true);
+        assert!(humans > 0 && humans <= AGENT_DOT_CAP);
+        assert!(fauna > 0 && fauna <= FAUNA_DOT_CAP);
+        assert_eq!(
+            humans,
+            agent_visible_count(total, 3.0, false),
+            "subsampling must be deterministic"
+        );
+
+        // Close zoom: full sprites, still hard-capped for very large worlds.
+        assert_eq!(AgentLod::from_zoom(8.0), AgentLod::Sprites);
+        assert!(agent_visible_count(total, 8.0, false) <= AGENT_HARD_CAP);
+        assert!(agent_visible_count(total, 8.0, true) <= FAUNA_HARD_CAP);
+
+        // Small populations are never dropped.
+        assert_eq!(agent_visible_count(25, 8.0, false), 25);
+        assert_eq!(agent_visible_count(25, 3.0, false), 25);
+
+        // The cap holds for every size, and the stride never over-draws.
+        for n in [1usize, 179, 180, 181, 999, 5_000, 50_000] {
+            assert!(agent_visible_count(n, 3.0, false) <= AGENT_DOT_CAP);
+            assert!(agent_visible_count(n, 8.0, false) <= AGENT_HARD_CAP);
+            assert!(subsample_stride(n, AGENT_HARD_CAP) >= 1);
+        }
     }
 
     #[test]
