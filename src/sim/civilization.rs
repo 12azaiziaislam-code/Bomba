@@ -1,6 +1,7 @@
 use crate::sim::beings::{BeingsWorld, Personality};
 use crate::sim::brain::Discovery;
 use crate::sim::fauna::SpatialGrid;
+use crate::sim::knowledge::{KnowledgeWorld, LIBRARY_WORK_RADIUS, ORAL_TRADITION_MASK};
 use crate::sim::planet::{Biome, Planet, GRID_H, GRID_W};
 use crate::sim::social::{
     act_term, concept_term, Concept, SocialStats, SpeechAct, TribeLanguage, TribeRelation,
@@ -336,6 +337,9 @@ pub struct CivilizationSystem {
     pub pending_offers: Vec<PendingOffer>,
     social_cooldown: f32,
     last_utterance: Option<Utterance>,
+    /// Physical books, shelves and scribes. Knowledge survives only if it is
+    /// written into a library and that library survives.
+    pub knowledge: KnowledgeWorld,
 }
 
 impl CivilizationSystem {
@@ -363,6 +367,7 @@ impl CivilizationSystem {
             pending_offers: Vec::new(),
             social_cooldown: 2.0,
             last_utterance: None,
+            knowledge: KnowledgeWorld::new(),
         }
     }
 
@@ -391,6 +396,12 @@ impl CivilizationSystem {
         if self.check_cooldown_days <= 0.0 && self.tribes.len() < 22 {
             self.check_cooldown_days = 14.0;
             self.try_found_tribe(planet, beings, year);
+        }
+
+        // Every completed Academy/Lab gets a physical shelf. Libraries vanish
+        // with their building; books do not float in an abstract tech counter.
+        for t in &self.tribes {
+            self.knowledge.sync_libraries(t.id, &t.buildings);
         }
 
         // 2. Sync membership & assign Homes inside villages
@@ -468,6 +479,8 @@ impl CivilizationSystem {
         }
 
         self.tribes.retain(|t| t.member_count > 0);
+        let live_tribe_ids: Vec<u32> = self.tribes.iter().map(|t| t.id).collect();
+        self.knowledge.retain_tribes(&live_tribe_ids);
 
         let mut logs: Vec<String> = Vec::new();
         let mut new_highest = self.highest_era;
@@ -504,10 +517,15 @@ impl CivilizationSystem {
             }
             let avg_comp = sum_complexity / members.len() as f32;
 
-            // Real Cultural Knowledge: if Academies exist, preserve discoveries permanently in books!
-            if t.schools > 0 {
-                t.archived_discoveries |= living_disc_union;
-            }
+            // Real Cultural Knowledge: books are the long-term archive. An
+            // Academy preserves only oral basics without physical copies.
+            let book_archive = self.knowledge.archive_mask(t.id, &t.language);
+            let oral_archive = if t.schools > 0 {
+                living_disc_union & ORAL_TRADITION_MASK
+            } else {
+                0
+            };
+            t.archived_discoveries = book_archive | oral_archive;
             let prev_era = t.era;
             t.known_discoveries = living_disc_union | t.archived_discoveries;
             t.era = TechEra::from_discoveries(t.known_discoveries);
@@ -528,6 +546,7 @@ impl CivilizationSystem {
                 .buildings
                 .iter()
                 .find(|b| b.kind == BuildingKind::Academy)
+                .or_else(|| t.buildings.iter().find(|b| b.kind == BuildingKind::Lab))
                 .map(|b| (b.x, b.y));
             for &m_idx in &members {
                 beings.era[m_idx] = t.era;
@@ -548,6 +567,8 @@ impl CivilizationSystem {
                         CitizenRole::Healer
                     } else if beings.studying_at_school[m_idx]
                         || beings.education_level[m_idx] > 0.45
+                        || (t.labs > 0 && beings.education_level[m_idx] > 0.30)
+                        || (t.schools > 0 && beings.education_level[m_idx] > 0.36)
                         || disc.count_ones() >= 3
                         || beings.personality[m_idx] == Personality::Curious
                     {
@@ -982,6 +1003,8 @@ impl CivilizationSystem {
             }
         }
 
+        self.step_knowledge(planet, beings, dt_days, year, &mut logs);
+
         self.highest_era = new_highest;
         for msg in logs {
             self.push_log(year, msg);
@@ -992,6 +1015,325 @@ impl CivilizationSystem {
 
         // 4. Inter-Village Trade Caravans traveling across Earth roads!
         self.step_caravans(planet, dt_days, year);
+    }
+
+    /// Physical knowledge layer: decay, fire, reading, writing, copying and
+    /// decipherment. Runs after the settlement economy so scholars and
+    /// materials used here are the ones produced this tick.
+    fn step_knowledge(
+        &mut self,
+        planet: &Planet,
+        beings: &mut BeingsWorld,
+        dt_days: f32,
+        year: f64,
+        logs: &mut Vec<String>,
+    ) {
+        if dt_days <= 0.0 {
+            return;
+        }
+
+        let decayed = self.knowledge.tick(dt_days);
+        if decayed > 0 {
+            logs.push(format!("📚 {} volumes crumbled from damp and age", decayed));
+        }
+
+        // Fire on the library tile consumes paper, not an abstract flag.
+        let mut fire_losses: Vec<(u32, u32)> = Vec::new();
+        for lib in &mut self.knowledge.libraries {
+            let fire = planet.fire[planet.idx_at(lib.x, lib.y)];
+            if fire > 0.03 {
+                let severity = (fire * (dt_days * 0.9).clamp(0.08, 1.0)).clamp(0.03, 1.0);
+                let lost = lib.burn(severity, &mut self.rng);
+                if lost > 0 {
+                    fire_losses.push((lib.tribe_id, lost));
+                }
+            }
+        }
+        for (tid, lost) in fire_losses {
+            self.knowledge.total_books_lost =
+                self.knowledge.total_books_lost.saturating_add(lost as u64);
+            if let Some(t) = self.tribes.iter().find(|t| t.id == tid) {
+                logs.push(format!(
+                    "🔥 Fire destroyed {} volumes in {}'s library",
+                    lost, t.name
+                ));
+            }
+        }
+
+        // Reading: a scholar standing at a shelf can pull archived knowledge
+        // back into living memory. Literacy and script familiarity determine
+        // whether the page means anything.
+        let n = beings.len();
+        let mut read_events: Vec<String> = Vec::new();
+        for li in 0..self.knowledge.libraries.len() {
+            let (tid, lx, ly) = {
+                let lib = &self.knowledge.libraries[li];
+                (lib.tribe_id, lib.x, lib.y)
+            };
+            let Some(tidx) = self.tribes.iter().position(|t| t.id == tid) else {
+                continue;
+            };
+            let language = self.tribes[tidx].language.clone();
+            let mut candidates: Vec<(usize, f32)> = (0..n)
+                .filter_map(|i| {
+                    if beings.tribe_id[i] != Some(tid) {
+                        return None;
+                    }
+                    if beings.role[i] != CitizenRole::Scholar && beings.education_level[i] < 0.35 {
+                        return None;
+                    }
+                    let dx = SpatialGrid::wrapped_dx(beings.x[i], lx);
+                    let dy = beings.y[i] - ly;
+                    let d2 = dx * dx + dy * dy;
+                    if d2 <= LIBRARY_WORK_RADIUS * LIBRARY_WORK_RADIUS {
+                        Some((i, d2))
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            candidates.sort_by(|a, b| a.1.total_cmp(&b.1));
+            self.knowledge.libraries[li].readers = candidates.len();
+            let Some((si, _)) = candidates.first().copied() else {
+                continue;
+            };
+            let literacy = (0.40 + beings.education_level[si] * 0.60).clamp(0.0, 1.0);
+            let missing = {
+                let lib = &self.knowledge.libraries[li];
+                lib.archive_mask(&language) & !beings.discoveries[si]
+            };
+            if missing == 0 {
+                continue;
+            }
+            let mut choice: Option<(usize, u16)> = None;
+            for d in Discovery::ALL {
+                let bit = d as u16;
+                if (missing & bit) == 0
+                    || (beings.discoveries[si] & d.prereq_mask()) != d.prereq_mask()
+                {
+                    continue;
+                }
+                if let Some(bi) =
+                    self.knowledge.libraries[li].best_book_for(bit, &language, literacy)
+                {
+                    choice = Some((bi, bit));
+                    break;
+                }
+            }
+            let Some((bi, bit)) = choice else { continue };
+            let readability =
+                self.knowledge.libraries[li].books[bi].readability(&language, literacy);
+            let chance = (readability * 0.75 * dt_days).clamp(0.0, 1.0);
+            if !self.rng.gen_bool(chance as f64) {
+                continue;
+            }
+            beings.discoveries[si] |= bit;
+            beings.education_level[si] = (beings.education_level[si] + 0.10).min(1.0);
+            let dname = Discovery::ALL
+                .iter()
+                .find(|&&d| (d as u16) == bit)
+                .map(|d| d.name())
+                .unwrap_or("knowledge");
+            let title = self.knowledge.libraries[li].books[bi].spoken_title();
+            beings.add_bio(si, year, format!("Read {} from a library volume", dname));
+            beings.trigger_emote(si, ReactionEmote::Study, 3.2);
+            self.knowledge.libraries[li].total_reads += 1;
+            self.knowledge.total_reads += 1;
+            read_events.push(format!(
+                "📖 {} scholar #{} read '{}' ({})",
+                self.tribes[tidx].name, beings.ids[si], title, dname
+            ));
+        }
+        for msg in read_events {
+            logs.push(msg);
+        }
+
+        // Writing, copying and translation. One scholarly action per village
+        // per tick keeps the physical economy legible and cheap.
+        let mut book_events: Vec<String> = Vec::new();
+        for ti in 0..self.tribes.len() {
+            let tid = self.tribes[ti].id;
+            let lib_indices: Vec<usize> = (0..self.knowledge.libraries.len())
+                .filter(|&li| self.knowledge.libraries[li].tribe_id == tid)
+                .collect();
+            if lib_indices.is_empty() {
+                continue;
+            }
+            let language = self.tribes[ti].language.clone();
+            let mut members: Vec<usize> = Vec::new();
+            for i in 0..n {
+                if beings.tribe_id[i] == Some(tid) {
+                    members.push(i);
+                }
+            }
+            if members.is_empty() {
+                continue;
+            }
+            let Some(scholar) = members
+                .iter()
+                .copied()
+                .filter(|&i| {
+                    beings.role[i] == CitizenRole::Scholar || beings.education_level[i] > 0.45
+                })
+                .max_by(|&a, &b| beings.education_level[a].total_cmp(&beings.education_level[b]))
+            else {
+                continue;
+            };
+            let living = members.iter().fold(0u16, |m, &i| m | beings.discoveries[i]);
+            let skill = (0.25
+                + beings.education_level[scholar] * 0.55
+                + (beings.brains[scholar].complexity_score() / 40.0).min(0.20))
+            .clamp(0.15, 1.0);
+            let physical = self.knowledge.documented_mask(tid);
+            let usable = self.knowledge.archive_mask(tid, &language);
+            let undeciphered = physical & !usable;
+
+            // First restore an illegible edition. This is real translation
+            // work, not a free tech unlock.
+            if undeciphered != 0 {
+                let mut target: Option<(usize, usize)> = None;
+                for &li in &lib_indices {
+                    if let Some(bi) = self.knowledge.libraries[li]
+                        .books
+                        .iter()
+                        .position(|b| (b.discovery & undeciphered) != 0)
+                    {
+                        target = Some((li, bi));
+                        break;
+                    }
+                }
+                if let Some((li, bi)) = target {
+                    let done = self.knowledge.libraries[li].decipher(bi, &language, skill, dt_days);
+                    if done {
+                        self.knowledge.total_deciphered += 1;
+                        let title = self.knowledge.libraries[li].books[bi].spoken_title();
+                        book_events.push(format!(
+                            "🔤 {} scholar translated an old volume: '{}'",
+                            self.tribes[ti].name, title
+                        ));
+                    }
+                    continue;
+                }
+            }
+
+            let missing = living & !usable;
+            if missing != 0 {
+                let bit = 1u16 << missing.trailing_zeros();
+                let li = lib_indices
+                    .iter()
+                    .copied()
+                    .find(|&li| self.knowledge.libraries[li].has_room());
+                let Some(li) = li else { continue };
+                if self.knowledge.libraries[li].write_cooldown > 0.0
+                    || self.tribes[ti].materials < 5.0
+                {
+                    continue;
+                }
+                let quality =
+                    (0.30 + beings.education_level[scholar] * 0.45 + skill * 0.25).clamp(0.15, 1.0);
+                let author_name = beings.names[scholar].clone();
+                let author_id = beings.ids[scholar];
+                if let Some(id) = self.knowledge.write_book(
+                    tid,
+                    author_id,
+                    author_name,
+                    Concept::Knowledge,
+                    bit,
+                    &language,
+                    quality,
+                    year * 365.25,
+                ) {
+                    self.tribes[ti].materials = (self.tribes[ti].materials - 5.0).max(0.0);
+                    self.knowledge.libraries[li].write_cooldown = 18.0;
+                    let title = self
+                        .knowledge
+                        .book(tid, id)
+                        .map(|b| b.spoken_title())
+                        .unwrap_or_else(|| "…".to_string());
+                    book_events.push(format!(
+                        "📖 {} scholar #{} wrote '{}'",
+                        self.tribes[ti].name, author_id, title
+                    ));
+                }
+                continue;
+            }
+
+            // Copy a rare edition so one fire cannot erase the whole archive.
+            if self.tribes[ti].materials >= 3.0 {
+                let candidate = lib_indices.iter().copied().find_map(|li| {
+                    let lib = &self.knowledge.libraries[li];
+                    if lib.write_cooldown > 0.0 || !lib.has_room() {
+                        return None;
+                    }
+                    lib.books
+                        .iter()
+                        .find(|b| b.copies < 2 && b.condition > 0.35)
+                        .map(|b| (li, b.id))
+                });
+                if let Some((li, book_id)) = candidate {
+                    if self.knowledge.copy_book(tid, book_id, skill).is_some() {
+                        self.tribes[ti].materials = (self.tribes[ti].materials - 3.0).max(0.0);
+                        self.knowledge.libraries[li].write_cooldown = 12.0;
+                        book_events.push(format!(
+                            "✍ {} copied a library volume (#{})",
+                            self.tribes[ti].name, book_id
+                        ));
+                        continue;
+                    }
+                }
+            }
+
+            // With no technical gap to fill, a philosopher may still write a
+            // general treatise. It preserves no tech bit, but it is a real
+            // volume that can be read, copied, burned or translated.
+            if self.tribes[ti].materials >= 2.0
+                && self.rng.gen_bool((0.06 * dt_days).min(0.4) as f64)
+            {
+                let candidate = lib_indices.iter().copied().find(|&li| {
+                    let lib = &self.knowledge.libraries[li];
+                    lib.write_cooldown <= 0.0
+                        && lib.has_room()
+                        && lib.books.iter().filter(|b| b.discovery == 0).count() < 2
+                });
+                if let Some(li) = candidate {
+                    let topic = Concept::from_index(
+                        ((year as usize)
+                            .wrapping_add(tid as usize * 5)
+                            .wrapping_add(self.knowledge.libraries[li].used_shelves()))
+                            % Concept::ALL.len(),
+                    );
+                    let quality = (0.25 + beings.education_level[scholar] * 0.40 + skill * 0.20)
+                        .clamp(0.15, 1.0);
+                    let author_name = beings.names[scholar].clone();
+                    let author_id = beings.ids[scholar];
+                    if let Some(id) = self.knowledge.write_book(
+                        tid,
+                        author_id,
+                        author_name,
+                        topic,
+                        0,
+                        &language,
+                        quality,
+                        year * 365.25,
+                    ) {
+                        self.tribes[ti].materials = (self.tribes[ti].materials - 2.0).max(0.0);
+                        self.knowledge.libraries[li].write_cooldown = 26.0;
+                        let title = self
+                            .knowledge
+                            .book(tid, id)
+                            .map(|b| b.spoken_title())
+                            .unwrap_or_else(|| "…".to_string());
+                        book_events.push(format!(
+                            "🕯 {} philosopher #{} wrote '{}'",
+                            self.tribes[ti].name, author_id, title
+                        ));
+                    }
+                }
+            }
+        }
+        for msg in book_events {
+            logs.push(msg);
+        }
     }
 
     fn relation_index(&self, a: u32, b: u32) -> Option<usize> {
@@ -1192,6 +1534,18 @@ impl CivilizationSystem {
                     year,
                     format!("⚔ {} raided {} and seized supplies", name_a, name_b),
                 );
+                // Raids also loot or burn the target's physical library.
+                let severity = 0.25 + self.rng.gen_range(0.0..0.35);
+                let burned = self.knowledge.raid(dst, severity, &mut self.rng);
+                if burned > 0 {
+                    self.push_social(
+                        year,
+                        format!(
+                            "📚 {} volumes were lost from {}'s library in the raid",
+                            burned, name_b
+                        ),
+                    );
+                }
             }
             if let Some(pos) = self
                 .relations
@@ -1687,9 +2041,21 @@ impl CivilizationSystem {
                     {
                         if (dest.known_discoveries & d.prereq_mask()) == d.prereq_mask() {
                             dest.known_discoveries |= c.knowledge_bit;
-                            if dest.schools > 0 {
-                                dest.archived_discoveries |= c.knowledge_bit;
-                            }
+                            // If the destination has a shelf, the caravan's
+                            // knowledge is copied into a physical volume
+                            // instead of remaining an abstract bit.
+                            let lang = dest.language.clone();
+                            let tid = dest.id;
+                            self.knowledge.write_book(
+                                tid,
+                                0,
+                                "traveling scribe".to_string(),
+                                Concept::Knowledge,
+                                c.knowledge_bit,
+                                &lang,
+                                0.45,
+                                year * 365.25,
+                            );
                         }
                     }
                 }

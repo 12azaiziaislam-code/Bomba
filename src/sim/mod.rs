@@ -3,6 +3,7 @@ pub mod brain;
 pub mod civilization;
 pub mod fauna;
 pub mod hazards;
+pub mod knowledge;
 pub mod language;
 pub mod persistence;
 pub mod planet;

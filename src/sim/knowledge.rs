@@ -1,0 +1,758 @@
+//! Physical knowledge: books, libraries, scholars and the fragility of
+//! writing.
+//!
+//! A book is not a boolean tech flag. It is an object written by a named
+//! scholar in the tribe's invented sound language, stored on a shelf inside a
+//! real Academy or Lab building. Its words are a snapshot of the language at
+//! the moment of writing, so language drift makes old books opaque. Scholars
+//! must copy, decipher or translate them before the knowledge can be used
+//! again. Fire, raids and simple decay destroy the physical copies; when the
+//! last copy is gone and no living citizen remembers the discovery, the
+//! tribe's era can fall.
+use crate::sim::brain::Discovery;
+use crate::sim::civilization::{Building, BuildingKind};
+use crate::sim::proto_language::SoundSeq;
+use crate::sim::social::{
+    act_term, concept_term, word_text, Concept, SpeechAct, TribeLanguage, NUM_TERMS,
+};
+use rand::Rng;
+
+/// Bookshelves an Academy can hold (counted in physical volumes).
+pub const ACADEMY_SHELVES: usize = 28;
+/// Bookshelves a Lab can hold. Labs are smaller but more specialized.
+pub const LAB_SHELVES: usize = 18;
+/// Below this condition a volume is too damaged to be consulted.
+pub const MIN_LEGIBLE_CONDITION: f32 = 0.16;
+/// How close a scholar must be to a library to read or write there.
+pub const LIBRARY_WORK_RADIUS: f32 = 13.0;
+/// Oral tradition can preserve these basics without any physical book.
+/// Everything above Writing needs a library copy to survive a generation.
+pub const ORAL_TRADITION_MASK: u16 = (Discovery::Fire as u16)
+    | (Discovery::FlintTools as u16)
+    | (Discovery::ShelterCraft as u16)
+    | (Discovery::Agriculture as u16)
+    | (Discovery::Herbalism as u16)
+    | (Discovery::Masonry as u16)
+    | (Discovery::Writing as u16);
+
+/// One physical volume. `copies` counts identical volumes on the shelves;
+/// every copy shares the same edition, language snapshot and condition.
+#[derive(Clone, Debug)]
+pub struct Book {
+    pub id: u32,
+    pub tribe_id: u32,
+    pub author_id: u64,
+    pub author_name: String,
+    pub topic: Concept,
+    /// A single `Discovery` bit, or 0 for a general treatise.
+    pub discovery: u16,
+    pub quality: f32,
+    pub condition: f32,
+    pub copies: u16,
+    pub written_day: f64,
+    /// Invented-language surface words (social vocabulary ids).
+    pub words: Vec<u16>,
+    /// Language snapshot used when the edition was written.
+    pub language: TribeLanguage,
+    /// Phonetic sound-symbol sequence shown to the observer.
+    pub script: Vec<SoundSeq>,
+    /// 0..1 progress of a scholar deciphering this edition.
+    pub decipher: f32,
+    /// True once a translation into a newer dialect was completed in place.
+    pub translated: bool,
+}
+
+impl Book {
+    /// Write a new edition. No English text is stored: `words` are drawn from
+    /// `language`, and `script` is the corresponding phonetic sequence.
+    pub fn new(
+        id: u32,
+        tribe_id: u32,
+        author_id: u64,
+        author_name: String,
+        topic: Concept,
+        discovery: u16,
+        language: &TribeLanguage,
+        quality: f32,
+        written_day: f64,
+    ) -> Self {
+        let words = encode_words(language, topic, discovery, author_id, id);
+        let script = words
+            .iter()
+            .map(|w| SoundSeq::from_word(*w))
+            .collect::<Vec<_>>();
+        Self {
+            id,
+            tribe_id,
+            author_id,
+            author_name,
+            topic,
+            discovery,
+            quality: quality.clamp(0.10, 1.0),
+            condition: 1.0,
+            copies: 1,
+            written_day,
+            words,
+            language: language.clone(),
+            script,
+            decipher: 0.0,
+            translated: false,
+        }
+    }
+
+    /// The written surface using the social syllable inventory.
+    pub fn spoken_title(&self) -> String {
+        self.words
+            .iter()
+            .map(|w| word_text(*w))
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+
+    /// The phonetic sound-symbol sequence (proto-language inventory).
+    pub fn script_text(&self) -> String {
+        self.script
+            .iter()
+            .map(|s| s.text())
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+
+    /// Fraction of the edition's vocabulary that still means the same thing
+    /// in the reader's dialect. This is the source of language opacity.
+    pub fn language_match(&self, language: &TribeLanguage) -> f32 {
+        self.language.comprehension(language)
+    }
+
+    /// Can this edition be used at all by a reader of `language`?
+    pub fn is_legible(&self, language: &TribeLanguage) -> bool {
+        self.copies > 0
+            && self.condition > MIN_LEGIBLE_CONDITION
+            && (self.language_match(language) >= 0.42 || self.decipher >= 0.60)
+    }
+
+    /// Practical comprehension in 0..1, combining script familiarity, physical
+    /// condition, edition quality and the reader's literacy.
+    pub fn readability(&self, language: &TribeLanguage, literacy: f32) -> f32 {
+        if self.copies == 0 || self.condition <= MIN_LEGIBLE_CONDITION {
+            return 0.0;
+        }
+        let matched = self.language_match(language).clamp(0.0, 1.0);
+        // A completed/partial deciphering bridges the dialect gap.
+        let access = (matched + self.decipher * (1.0 - matched)).clamp(0.0, 1.0);
+        let reader = (0.25 + 0.75 * literacy.clamp(0.0, 1.0)).clamp(0.0, 1.0);
+        let wear = self.condition.clamp(0.0, 1.0).sqrt();
+        let edition = (0.60 + 0.40 * self.quality).clamp(0.0, 1.0);
+        (access * reader * wear * edition).clamp(0.0, 1.0)
+    }
+
+    pub fn can_teach(&self, discovery_bit: u16) -> bool {
+        discovery_bit != 0 && (self.discovery & discovery_bit) != 0
+    }
+
+    /// Read this volume. Returns the discovery it transmits, or `None` when
+    /// the script is opaque, the copy is too damaged, or it is a general
+    /// treatise with no technical content.
+    pub fn read(&self, language: &TribeLanguage, literacy: f32) -> Option<u16> {
+        if self.discovery == 0 || self.readability(language, literacy) < 0.20 {
+            None
+        } else {
+            Some(self.discovery)
+        }
+    }
+
+    /// Observer-side approximation. This is deliberately not the book's text:
+    /// the creatures never wrote English, the inspector is just translating for
+    /// the player after the fact.
+    pub fn observer_translation(&self) -> String {
+        let subject = Discovery::ALL
+            .iter()
+            .find(|&&d| (self.discovery & (d as u16)) != 0)
+            .map(|d| d.name())
+            .unwrap_or_else(|| self.topic.name());
+        let fidelity = if self.translated {
+            "translated edition"
+        } else {
+            "observer approximation"
+        };
+        format!(
+            "≈ On {} — {} (quality {:.0}%, condition {:.0}%)",
+            subject,
+            fidelity,
+            self.quality * 100.0,
+            self.condition * 100.0
+        )
+    }
+
+    fn retranslate(&mut self, language: &TribeLanguage) {
+        self.words = encode_words(
+            language,
+            self.topic,
+            self.discovery,
+            self.author_id,
+            self.id,
+        );
+        self.script = self.words.iter().map(|w| SoundSeq::from_word(*w)).collect();
+        self.language = language.clone();
+        self.decipher = 1.0;
+        self.translated = true;
+    }
+}
+
+fn encode_words(
+    language: &TribeLanguage,
+    topic: Concept,
+    discovery: u16,
+    author_id: u64,
+    book_id: u32,
+) -> Vec<u16> {
+    let mut words = Vec::with_capacity(4);
+    words.push(language.term_word(concept_term(Concept::Knowledge)));
+    words.push(language.term_word(concept_term(topic)));
+    if discovery != 0 {
+        // The technical subject is encoded as a derived word in the same
+        // syllable system rather than an English enum label.
+        let base = language.term_word(concept_term(Concept::Tools)) as u32;
+        words.push(((base + discovery as u32 * 37) & 0xff) as u16);
+    } else {
+        words.push(language.term_word(act_term(SpeechAct::Discuss)));
+    }
+    let seal_idx = ((author_id as usize).wrapping_mul(7) + book_id as usize * 13) % NUM_TERMS;
+    words.push(language.term_word(seal_idx));
+    words
+}
+
+/// A shelf inside one Academy or Lab. Libraries are building-bound: when the
+/// building disappears, the shelf and its books disappear with it.
+#[derive(Clone, Debug)]
+pub struct Library {
+    pub id: u32,
+    pub tribe_id: u32,
+    pub building_id: u32,
+    pub x: f32,
+    pub y: f32,
+    pub shelves: usize,
+    pub books: Vec<Book>,
+    pub readers: usize,
+    pub total_reads: u64,
+    pub write_cooldown: f32,
+    pub lost_books: u32,
+}
+
+impl Library {
+    pub fn from_building(id: u32, tribe_id: u32, building: &Building) -> Option<Self> {
+        let shelves = match building.kind {
+            BuildingKind::Academy => ACADEMY_SHELVES,
+            BuildingKind::Lab => LAB_SHELVES,
+            _ => return None,
+        };
+        Some(Self {
+            id,
+            tribe_id,
+            building_id: building.id,
+            x: building.x,
+            y: building.y,
+            shelves,
+            books: Vec::new(),
+            readers: 0,
+            total_reads: 0,
+            write_cooldown: 0.0,
+            lost_books: 0,
+        })
+    }
+
+    pub fn used_shelves(&self) -> usize {
+        self.books.iter().map(|b| b.copies as usize).sum()
+    }
+
+    pub fn has_room(&self) -> bool {
+        self.used_shelves() < self.shelves
+    }
+
+    /// Any physical copy, even one currently unreadable.
+    pub fn documented_mask(&self) -> u16 {
+        self.books
+            .iter()
+            .filter(|b| b.copies > 0 && b.condition > MIN_LEGIBLE_CONDITION)
+            .fold(0, |m, b| m | b.discovery)
+    }
+
+    /// Knowledge that can actually be consulted by a reader of `language`.
+    /// An opaque foreign-language book is paper, not usable tech.
+    pub fn archive_mask(&self, language: &TribeLanguage) -> u16 {
+        self.books
+            .iter()
+            .filter(|b| b.copies > 0 && b.is_legible(language))
+            .fold(0, |m, b| m | b.discovery)
+    }
+
+    pub fn best_book_for(
+        &self,
+        discovery_bit: u16,
+        language: &TribeLanguage,
+        literacy: f32,
+    ) -> Option<usize> {
+        self.books
+            .iter()
+            .enumerate()
+            .filter(|(_, b)| b.can_teach(discovery_bit) && b.readability(language, literacy) > 0.20)
+            .max_by(|(_, a), (_, b)| {
+                a.readability(language, literacy)
+                    .total_cmp(&b.readability(language, literacy))
+            })
+            .map(|(i, _)| i)
+    }
+
+    pub fn add_book(&mut self, book: Book) -> bool {
+        if !self.has_room() {
+            return false;
+        }
+        self.books.push(book);
+        true
+    }
+
+    /// Add one copied volume of an existing edition.
+    pub fn copy_book(&mut self, index: usize, quality: f32) -> bool {
+        if !self.has_room() {
+            return false;
+        }
+        let Some(book) = self.books.get_mut(index) else {
+            return false;
+        };
+        if book.copies >= 24 {
+            return false;
+        }
+        book.copies += 1;
+        book.quality = ((book.quality * 0.85) + quality * 0.15).clamp(0.10, 1.0);
+        true
+    }
+
+    /// Work on a drifted dialect. Returns true only when the edition has been
+    /// fully translated and its language snapshot moved to the current one.
+    pub fn decipher(
+        &mut self,
+        index: usize,
+        language: &TribeLanguage,
+        skill: f32,
+        dt_days: f32,
+    ) -> bool {
+        let Some(book) = self.books.get_mut(index) else {
+            return false;
+        };
+        if book.copies == 0 || book.translated {
+            return false;
+        }
+        if book.language_match(language) >= 0.98 {
+            book.decipher = 1.0;
+            return false;
+        }
+        let rate = (0.006 + skill.clamp(0.0, 1.0) * 0.034) * dt_days.max(0.0);
+        book.decipher = (book.decipher + rate * (1.0 - book.decipher * 0.5)).min(1.0);
+        if book.decipher >= 1.0 {
+            book.retranslate(language);
+            return true;
+        }
+        false
+    }
+
+    /// General wear, damp and insects. Returns the number of volumes lost.
+    pub fn decay(&mut self, dt_days: f32) -> u32 {
+        let mut lost = 0u32;
+        for book in &mut self.books {
+            if book.copies == 0 {
+                continue;
+            }
+            book.condition = (book.condition - dt_days.max(0.0) * 0.00045).max(0.0);
+            if book.condition <= 0.0 {
+                lost += book.copies as u32;
+                book.copies = 0;
+            }
+        }
+        self.books.retain(|b| b.copies > 0);
+        self.lost_books = self.lost_books.saturating_add(lost);
+        lost
+    }
+
+    /// Fire. A severity of 1.0 consumes every volume on the shelves.
+    pub fn burn<R: Rng>(&mut self, severity: f32, rng: &mut R) -> u32 {
+        let sev = severity.clamp(0.0, 1.0);
+        if sev <= 0.0 {
+            return 0;
+        }
+        let mut lost = 0u32;
+        for book in &mut self.books {
+            if book.copies == 0 {
+                continue;
+            }
+            let destroyed = if sev >= 1.0 {
+                book.copies as u32
+            } else {
+                let chance = (sev * 1.15).clamp(0.0, 1.0) as f64;
+                let mut n = 0u32;
+                for _ in 0..book.copies {
+                    if rng.gen_bool(chance) {
+                        n += 1;
+                    }
+                }
+                if n == 0 && sev > 0.45 {
+                    book.condition = (book.condition - sev * 0.5).max(0.0);
+                }
+                n
+            };
+            if destroyed > 0 {
+                book.copies = book.copies.saturating_sub(destroyed as u16);
+                lost += destroyed;
+            }
+        }
+        self.books.retain(|b| b.copies > 0);
+        self.lost_books = self.lost_books.saturating_add(lost);
+        lost
+    }
+}
+
+/// All physical knowledge in the world, keyed by tribe through its libraries.
+#[derive(Clone, Debug)]
+pub struct KnowledgeWorld {
+    pub libraries: Vec<Library>,
+    next_library_id: u32,
+    next_book_id: u32,
+    pub total_books_written: u64,
+    pub total_books_copied: u64,
+    pub total_books_lost: u64,
+    pub total_deciphered: u64,
+    pub total_reads: u64,
+}
+
+impl KnowledgeWorld {
+    pub fn new() -> Self {
+        Self {
+            libraries: Vec::new(),
+            next_library_id: 1,
+            next_book_id: 1,
+            total_books_written: 0,
+            total_books_copied: 0,
+            total_books_lost: 0,
+            total_deciphered: 0,
+            total_reads: 0,
+        }
+    }
+
+    /// Create/remove shelves so they exactly match completed Academy and Lab
+    /// buildings. A library cannot exist without its building.
+    pub fn sync_libraries(&mut self, tribe_id: u32, buildings: &[Building]) {
+        self.libraries.retain(|lib| {
+            lib.tribe_id != tribe_id
+                || buildings.iter().any(|b| {
+                    b.id == lib.building_id
+                        && matches!(b.kind, BuildingKind::Academy | BuildingKind::Lab)
+                        && b.construction_left <= 0.0
+                })
+        });
+        for b in buildings {
+            if b.construction_left > 0.0 {
+                continue;
+            }
+            if !matches!(b.kind, BuildingKind::Academy | BuildingKind::Lab) {
+                continue;
+            }
+            if self
+                .libraries
+                .iter()
+                .any(|l| l.tribe_id == tribe_id && l.building_id == b.id)
+            {
+                continue;
+            }
+            let id = self.next_library_id;
+            self.next_library_id += 1;
+            if let Some(lib) = Library::from_building(id, tribe_id, b) {
+                self.libraries.push(lib);
+            }
+        }
+    }
+
+    /// Drop shelves belonging to villages that no longer exist. Their volumes
+    /// are lost with the settlement rather than leaking into a later library.
+    pub fn retain_tribes(&mut self, alive: &[u32]) {
+        self.libraries.retain(|l| alive.contains(&l.tribe_id));
+    }
+
+    pub fn libraries_for(&self, tribe_id: u32) -> impl Iterator<Item = &Library> {
+        self.libraries
+            .iter()
+            .filter(move |l| l.tribe_id == tribe_id)
+    }
+
+    pub fn library_count(&self, tribe_id: u32) -> usize {
+        self.libraries_for(tribe_id).count()
+    }
+
+    /// Knowledge encoded in physical books that this dialect can actually read.
+    pub fn archive_mask(&self, tribe_id: u32, language: &TribeLanguage) -> u16 {
+        self.libraries_for(tribe_id)
+            .fold(0, |m, lib| m | lib.archive_mask(language))
+    }
+
+    /// Knowledge present on paper, readable or not.
+    pub fn documented_mask(&self, tribe_id: u32) -> u16 {
+        self.libraries_for(tribe_id)
+            .fold(0, |m, lib| m | lib.documented_mask())
+    }
+
+    pub fn volumes(&self, tribe_id: u32) -> usize {
+        self.libraries_for(tribe_id).map(|l| l.used_shelves()).sum()
+    }
+
+    pub fn write_book(
+        &mut self,
+        tribe_id: u32,
+        author_id: u64,
+        author_name: String,
+        topic: Concept,
+        discovery: u16,
+        language: &TribeLanguage,
+        quality: f32,
+        written_day: f64,
+    ) -> Option<u32> {
+        let lib = self
+            .libraries
+            .iter_mut()
+            .filter(|l| l.tribe_id == tribe_id && l.has_room())
+            .min_by_key(|l| l.used_shelves())?;
+        let id = self.next_book_id;
+        self.next_book_id += 1;
+        let book = Book::new(
+            id,
+            tribe_id,
+            author_id,
+            author_name,
+            topic,
+            discovery,
+            language,
+            quality,
+            written_day,
+        );
+        if lib.add_book(book) {
+            self.total_books_written += 1;
+            Some(id)
+        } else {
+            None
+        }
+    }
+
+    pub fn book(&self, tribe_id: u32, book_id: u32) -> Option<&Book> {
+        self.libraries_for(tribe_id)
+            .flat_map(|l| l.books.iter())
+            .find(|b| b.id == book_id && b.tribe_id == tribe_id)
+    }
+
+    /// Copy an existing edition. Returns the number of copies made (0 or 1).
+    pub fn copy_book(&mut self, tribe_id: u32, book_id: u32, quality: f32) -> Option<usize> {
+        for lib in self.libraries.iter_mut().filter(|l| l.tribe_id == tribe_id) {
+            if let Some(i) = lib.books.iter().position(|b| b.id == book_id) {
+                if lib.copy_book(i, quality) {
+                    self.total_books_copied += 1;
+                    return Some(i);
+                }
+            }
+        }
+        None
+    }
+
+    /// A war raid burns or loots part of the target's library.
+    pub fn raid<R: Rng>(&mut self, tribe_id: u32, severity: f32, rng: &mut R) -> u32 {
+        let mut lost = 0u32;
+        for lib in self.libraries.iter_mut().filter(|l| l.tribe_id == tribe_id) {
+            lost += lib.burn(severity, rng);
+        }
+        self.total_books_lost = self.total_books_lost.saturating_add(lost as u64);
+        lost
+    }
+
+    /// Age every shelf and forget books whose condition reaches zero.
+    pub fn tick(&mut self, dt_days: f32) -> u32 {
+        let mut lost = 0u32;
+        for lib in &mut self.libraries {
+            lib.write_cooldown = (lib.write_cooldown - dt_days.max(0.0)).max(0.0);
+            lost += lib.decay(dt_days);
+        }
+        self.total_books_lost = self.total_books_lost.saturating_add(lost as u64);
+        lost
+    }
+}
+
+impl Default for KnowledgeWorld {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sim::civilization::BuildingKind;
+    use rand::rngs::StdRng;
+    use rand::{Rng, SeedableRng};
+
+    fn academy(id: u32, x: f32, y: f32) -> Building {
+        Building {
+            id,
+            kind: BuildingKind::Academy,
+            x,
+            y,
+            residents: 0,
+            construction_left: 0.0,
+            construction_total: 3.0,
+            footprint_tiles: 3.0,
+        }
+    }
+
+    fn language(seed: u64) -> TribeLanguage {
+        let mut rng = StdRng::seed_from_u64(seed);
+        TribeLanguage::new(&mut rng)
+    }
+
+    fn world_with_book(seed: u64) -> (KnowledgeWorld, TribeLanguage, StdRng) {
+        let mut rng = StdRng::seed_from_u64(seed);
+        let lang = TribeLanguage::new(&mut rng);
+        let mut world = KnowledgeWorld::new();
+        world.sync_libraries(7, &[academy(40, 100.0, 120.0)]);
+        let id = world
+            .write_book(
+                7,
+                501,
+                "Arin".to_string(),
+                Concept::Knowledge,
+                Discovery::Writing as u16,
+                &lang,
+                0.9,
+                12.0,
+            )
+            .expect("academy shelf should accept a book");
+        assert!(id > 0);
+        (world, lang, rng)
+    }
+
+    #[test]
+    fn book_writing_and_reading_use_invented_language() {
+        let (world, lang, _rng) = world_with_book(11);
+        let book = world.book(7, 1).expect("book exists");
+        assert_eq!(book.copies, 1);
+        assert!(!book.spoken_title().is_empty());
+        assert!(!book.script_text().is_empty());
+        assert!(!book.spoken_title().contains("Writing"));
+        assert!(!book.script_text().contains("Writing"));
+        assert!(book.language_match(&lang) > 0.99);
+        assert!(book.readability(&lang, 1.0) > 0.55);
+        assert_eq!(
+            world.archive_mask(7, &lang) & (Discovery::Writing as u16),
+            Discovery::Writing as u16
+        );
+        let lib = world.libraries_for(7).next().expect("library");
+        let idx = lib
+            .best_book_for(Discovery::Writing as u16, &lang, 1.0)
+            .expect("scholar can find the volume");
+        assert!(lib.books[idx].can_teach(Discovery::Writing as u16));
+        assert_eq!(
+            lib.books[idx].read(&lang, 1.0),
+            Some(Discovery::Writing as u16)
+        );
+    }
+
+    #[test]
+    fn syncing_one_tribe_does_not_erase_another_tribes_shelves() {
+        let (mut world, _lang, _rng) = world_with_book(16);
+        world.sync_libraries(8, &[academy(41, 300.0, 220.0)]);
+        assert_eq!(world.volumes(7), 1);
+        world.sync_libraries(7, &[academy(40, 100.0, 120.0)]);
+        world.sync_libraries(8, &[academy(41, 300.0, 220.0)]);
+        assert_eq!(world.volumes(7), 1, "tribe 7's volume must survive");
+        assert_eq!(world.library_count(7), 1);
+        assert_eq!(world.library_count(8), 1);
+    }
+
+    #[test]
+    fn books_are_opaque_to_another_language_until_deciphered() {
+        let (mut world, _writer_lang, mut rng) = world_with_book(12);
+        let other = language(999);
+        let book = world.book(7, 1).expect("book exists");
+        assert!(book.language_match(&other) < 0.42);
+        assert!(book.readability(&other, 1.0) < 0.25);
+        assert_eq!(world.archive_mask(7, &other), 0);
+
+        let lib = world.libraries_for(7).next().expect("library");
+        assert_eq!(lib.documented_mask(), Discovery::Writing as u16);
+        assert!(lib.archive_mask(&other) == 0);
+
+        let mut done = false;
+        for _ in 0..40 {
+            let lib = world.libraries.get_mut(0).expect("library");
+            if lib.decipher(0, &other, 1.0, 30.0) {
+                done = true;
+                break;
+            }
+        }
+        assert!(done, "scholar should finish a translation");
+        let book = world.book(7, 1).expect("translated book exists");
+        assert!(book.translated);
+        assert!(book.language_match(&other) > 0.99);
+        assert!(book.readability(&other, 1.0) > 0.5);
+        assert_eq!(
+            world.archive_mask(7, &other) & (Discovery::Writing as u16),
+            Discovery::Writing as u16
+        );
+        // Keep the rng live for the raid test signature style, but this path
+        // intentionally does not destroy anything.
+        assert!(rng.gen_bool(1.0));
+    }
+
+    #[test]
+    fn library_loss_destroys_archived_knowledge() {
+        let (mut world, lang, mut rng) = world_with_book(13);
+        assert_eq!(world.volumes(7), 1);
+        assert_ne!(world.archive_mask(7, &lang), 0);
+
+        let lost = world.raid(7, 1.0, &mut rng);
+        assert_eq!(lost, 1);
+        assert_eq!(world.volumes(7), 0);
+        assert_eq!(world.archive_mask(7, &lang), 0);
+        assert!(world.book(7, 1).is_none());
+        assert!(world.total_books_lost >= 1);
+    }
+
+    #[test]
+    fn copying_preserves_language_but_adds_physical_volumes() {
+        let (mut world, lang, _rng) = world_with_book(14);
+        world
+            .copy_book(7, 1, 0.8)
+            .expect("copying should find the edition");
+        assert_eq!(world.volumes(7), 2);
+        let book = world.book(7, 1).expect("book exists");
+        assert_eq!(book.copies, 2);
+        assert!(book.language_match(&lang) > 0.99);
+        assert_eq!(world.total_books_copied, 1);
+    }
+
+    #[test]
+    fn tech_and_era_depend_on_readable_books() {
+        let (mut world, lang, mut rng) = world_with_book(15);
+        let archive = world.archive_mask(7, &lang);
+        assert_eq!(
+            archive & (Discovery::Writing as u16),
+            Discovery::Writing as u16
+        );
+        assert_eq!(
+            crate::sim::civilization::TechEra::from_discoveries(archive),
+            crate::sim::civilization::TechEra::WritingAndSchools
+        );
+
+        // With no living inventor left, the book is the only archive. Losing
+        // it is a real dark age, not a cosmetic counter.
+        let _ = world.raid(7, 1.0, &mut rng);
+        let archive = world.archive_mask(7, &lang);
+        assert_eq!(archive, 0);
+        assert_eq!(
+            crate::sim::civilization::TechEra::from_discoveries(archive),
+            crate::sim::civilization::TechEra::StoneAndFire
+        );
+    }
+}

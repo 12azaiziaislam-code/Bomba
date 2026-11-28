@@ -1869,6 +1869,40 @@ impl GenesisApp {
         } else {
             ui.colored_label(Color32::from_rgb(120, 225, 155), "Complete");
         }
+        if matches!(
+            b.kind,
+            crate::sim::civilization::BuildingKind::Academy
+                | crate::sim::civilization::BuildingKind::Lab
+        ) {
+            if let Some(lib) = self
+                .sim
+                .civ
+                .knowledge
+                .libraries
+                .iter()
+                .find(|l| l.building_id == b.id)
+            {
+                ui.separator();
+                ui.label(format!(
+                    "Library #{} — {}/{} shelves used | {} readers",
+                    lib.id,
+                    lib.used_shelves(),
+                    lib.shelves,
+                    lib.readers
+                ));
+                for book in lib.books.iter().take(4) {
+                    ui.small(format!(
+                        "'{}' {} x{}",
+                        book.script_text(),
+                        book.observer_translation(),
+                        book.copies
+                    ));
+                }
+                if lib.books.is_empty() {
+                    ui.small("No volumes yet. Scholars write here once knowledge exists.");
+                }
+            }
+        }
         ui.separator();
         ui.small("Click a citizen or animal to inspect it. Building interiors are the next layer.");
     }
@@ -2260,6 +2294,50 @@ impl GenesisApp {
                     t.labs,
                     if t.has_launchpad { " [Launchpad]" } else { "" }
                 ));
+
+                let libraries: Vec<&crate::sim::knowledge::Library> =
+                    self.sim.civ.knowledge.libraries_for(t.id).collect();
+                let volumes = self.sim.civ.knowledge.volumes(t.id);
+                if !libraries.is_empty() {
+                    ui.add_space(4.0);
+                    ui.label(format!(
+                        "Libraries: {} | Volumes: {} | Scholars reading: {}",
+                        self.sim.civ.knowledge.library_count(t.id),
+                        volumes,
+                        libraries.iter().map(|l| l.readers).sum::<usize>()
+                    ));
+                    for lib in libraries.iter().take(3) {
+                        ui.small(format!(
+                            "📚 Library #{} at ({:.0},{:.0}) — shelves {}/{} | reads {}",
+                            lib.id,
+                            lib.x,
+                            lib.y,
+                            lib.used_shelves(),
+                            lib.shelves,
+                            lib.total_reads
+                        ));
+                        for book in lib.books.iter().take(3) {
+                            let readable = book.readability(&t.language, 0.8);
+                            ui.small(format!(
+                                "   · '{}' by {} (Yr {:.1}) {} | readable {:.0}% | x{}",
+                                book.script_text(),
+                                book.author_name,
+                                book.written_day / 365.25,
+                                book.observer_translation(),
+                                readable * 100.0,
+                                book.copies
+                            ));
+                        }
+                    }
+                    ui.small(format!(
+                        "Knowledge: written {} | copied {} | lost {} | translated {} | reads {}",
+                        self.sim.civ.knowledge.total_books_written,
+                        self.sim.civ.knowledge.total_books_copied,
+                        self.sim.civ.knowledge.total_books_lost,
+                        self.sim.civ.knowledge.total_deciphered,
+                        self.sim.civ.knowledge.total_reads
+                    ));
+                }
 
                 if let Some(el) = &t.last_election {
                     ui.add_space(4.0);
@@ -3193,4 +3271,90 @@ fn draw_neural_graph(ui: &mut egui::Ui, brain: &NeuralBrain) {
             NodeKind::Hidden => {}
         }
     }
+}
+
+fn suggest_world_name(seed: u64) -> &'static str {
+    const NAMES: &[&str] = &[
+        "Terra Nova",
+        "Aurelia",
+        "Elysium",
+        "Kepler Prime",
+        "Solara",
+        "Valhalla",
+        "Odyssey",
+        "Hyperion",
+        "New Eden",
+        "Valkyrie",
+        "Celestia",
+        "Avalon",
+    ];
+    NAMES[(seed as usize) % NAMES.len()]
+}
+
+fn apply_pro_theme(ctx: &egui::Context) {
+    let mut style = (*ctx.style()).clone();
+    style.spacing.item_spacing = egui::vec2(7.0, 5.0);
+    style.spacing.button_padding = egui::vec2(9.0, 5.0);
+    style.spacing.slider_width = 144.0;
+
+    let mut v = egui::Visuals::dark();
+    v.panel_fill = Color32::from_rgb(10, 15, 27);
+    v.window_fill = Color32::from_rgb(12, 18, 34);
+    v.faint_bg_color = Color32::from_rgb(15, 23, 40);
+    v.extreme_bg_color = Color32::from_rgb(7, 11, 20);
+    v.override_text_color = Some(Color32::from_rgb(218, 228, 244));
+
+    let rad = egui::CornerRadius::same(6);
+    v.widgets.noninteractive.corner_radius = rad;
+    v.widgets.noninteractive.bg_fill = Color32::from_rgb(14, 21, 36);
+    v.widgets.noninteractive.bg_stroke = Stroke::new(1.0, Color32::from_rgb(38, 56, 86));
+    v.widgets.noninteractive.fg_stroke = Stroke::new(1.0, Color32::from_rgb(190, 206, 228));
+
+    v.widgets.inactive.corner_radius = rad;
+    v.widgets.inactive.bg_fill = Color32::from_rgb(20, 30, 50);
+    v.widgets.inactive.weak_bg_fill = Color32::from_rgb(18, 27, 45);
+    v.widgets.inactive.bg_stroke = Stroke::new(1.0, Color32::from_rgb(52, 78, 116));
+    v.widgets.inactive.fg_stroke = Stroke::new(1.0, Color32::from_rgb(214, 226, 245));
+
+    v.widgets.hovered.corner_radius = rad;
+    v.widgets.hovered.bg_fill = Color32::from_rgb(30, 48, 80);
+    v.widgets.hovered.weak_bg_fill = Color32::from_rgb(28, 44, 74);
+    v.widgets.hovered.bg_stroke = Stroke::new(1.2, Color32::from_rgb(92, 168, 236));
+    v.widgets.hovered.fg_stroke = Stroke::new(1.2, Color32::WHITE);
+
+    v.widgets.active.corner_radius = rad;
+    v.widgets.active.bg_fill = Color32::from_rgb(26, 72, 118);
+    v.widgets.active.bg_stroke = Stroke::new(1.4, Color32::from_rgb(112, 202, 255));
+    v.widgets.active.fg_stroke = Stroke::new(1.5, Color32::WHITE);
+
+    v.selection.bg_fill = Color32::from_rgb(28, 78, 128);
+    v.selection.stroke = Stroke::new(1.0, Color32::from_rgb(96, 186, 246));
+    v.window_corner_radius = egui::CornerRadius::same(10);
+    v.window_stroke = Stroke::new(1.0, Color32::from_rgb(54, 84, 128));
+
+    style.visuals = v;
+    ctx.set_style(style);
+}
+
+fn pro_card<R>(
+    ui: &mut egui::Ui,
+    title: &str,
+    accent: Color32,
+    add_contents: impl FnOnce(&mut egui::Ui) -> R,
+) -> R {
+    egui::Frame::NONE
+        .fill(Color32::from_rgb(14, 21, 37))
+        .stroke(Stroke::new(1.0, Color32::from_rgb(44, 68, 102)))
+        .corner_radius(egui::CornerRadius::same(8))
+        .inner_margin(egui::Margin::same(10))
+        .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.colored_label(accent, "■");
+                ui.label(RichText::new(title).size(11.0).strong().color(accent));
+            });
+            ui.add_space(4.0);
+            add_contents(ui)
+        })
+        .inner
 }

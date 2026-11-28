@@ -35,6 +35,16 @@ impl SoundSeq {
             .collect()
     }
 
+    /// Derive a pronounceable sound sequence from an invented-language word.
+    /// Nibbles are folded into the phoneme inventory, so every written symbol
+    /// stays inside the creatures' own sound system.
+    pub fn from_word(word: u16) -> Self {
+        let mut phones = [0u8; MAX_SEQ];
+        phones[0] = (((word >> 4) & 0x0f) as usize % PHONEMES.len()) as u8;
+        phones[1] = ((word & 0x0f) as usize % PHONEMES.len()) as u8;
+        Self { len: 2, phones }
+    }
+
     pub fn similarity(self, other: Self) -> u8 {
         let n = self.len.min(other.len) as usize;
         let same = (0..n)
@@ -201,6 +211,15 @@ mod tests {
         listener.hear(word, ctx, 1.0);
         assert_eq!(listener.len(), 1);
         assert!(listener.nearest(word).is_some());
+    }
+
+    #[test]
+    fn written_sound_symbols_stay_inside_the_phoneme_inventory() {
+        let seq = SoundSeq::from_word(0xAB);
+        assert_eq!(seq.len, 2);
+        assert!(seq.phones[0] < PHONEMES.len() as u8);
+        assert!(seq.phones[1] < PHONEMES.len() as u8);
+        assert!(!seq.text().is_empty());
     }
 
     #[test]
