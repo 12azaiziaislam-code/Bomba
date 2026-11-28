@@ -1112,6 +1112,7 @@ impl BeingsWorld {
             Option<u32>,
             Option<u32>,
             String,
+            SocialPolicy,
         )> = Vec::new();
 
         for i in 0..n {
@@ -1556,6 +1557,8 @@ impl BeingsWorld {
                         .push_back(format!("[Yr {:.1}] Had child {} at home", year, child_name));
                 }
 
+                let parent_policy = self.social_policies[i].clone();
+                let child_policy = parent_policy.mutated(&mut self.rng);
                 newborns.push((
                     child_name,
                     child_pers,
@@ -1575,6 +1578,7 @@ impl BeingsWorld {
                     self.tribe_id[i],
                     self.home_id[i],
                     birth_msg,
+                    child_policy,
                 ));
             }
 
@@ -1682,12 +1686,15 @@ impl BeingsWorld {
             tid,
             hid,
             bmsg,
+            policy,
         ) in newborns
         {
             self.push_being(
                 nm, pers, cult, er, px, py, ang, e, max_e, gen, g, b, lex, rec_imm, disc, tid, hid,
                 bmsg,
             );
+            let last = self.ids.len() - 1;
+            self.social_policies[last] = policy;
             self.total_births += 1;
         }
 
