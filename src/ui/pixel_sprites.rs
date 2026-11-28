@@ -466,27 +466,44 @@ impl SpriteSheet {
     }
 
     pub fn frame(&self, index: usize) -> SpriteFrame<'_> {
-        let index = index.min(self.capacity().saturating_sub(1));
-        let col = index % self.cols;
-        let row = index / self.cols;
-        let width = (self.cols * self.cell_w) as f32;
-        let height = (self.rows * self.cell_h) as f32;
-        // Half-a-texel inset protects against linear/nearest edge sampling.
-        let inset = 0.02;
-        let x0 = (col * self.cell_w) as f32;
-        let y0 = (row * self.cell_h) as f32;
-        let uv = egui::Rect::from_min_max(
-            egui::pos2((x0 + inset) / width, (y0 + inset) / height),
-            egui::pos2(
-                (x0 + self.cell_w as f32 - inset) / width,
-                (y0 + self.cell_h as f32 - inset) / height,
-            ),
-        );
         SpriteFrame {
             texture: &self.texture,
-            uv,
+            uv: packed_frame_uv(
+                self.cols,
+                self.rows,
+                self.cell_w,
+                self.cell_h,
+                index,
+            ),
         }
     }
+}
+
+/// UV rect of one cell in a regular packed grid. Kept public to the crate so
+/// tests can prove a layer samples its own cell instead of the whole atlas.
+pub(crate) fn packed_frame_uv(
+    cols: usize,
+    rows: usize,
+    cell_w: usize,
+    cell_h: usize,
+    index: usize,
+) -> egui::Rect {
+    let index = index.min(cols.saturating_mul(rows).saturating_sub(1));
+    let col = index % cols;
+    let row = index / cols;
+    let width = (cols * cell_w) as f32;
+    let height = (rows * cell_h) as f32;
+    // Sub-texel inset protects against linear/nearest edge sampling.
+    let inset = 0.02;
+    let x0 = (col * cell_w) as f32;
+    let y0 = (row * cell_h) as f32;
+    egui::Rect::from_min_max(
+        egui::pos2((x0 + inset) / width, (y0 + inset) / height),
+        egui::pos2(
+            (x0 + cell_w as f32 - inset) / width,
+            (y0 + cell_h as f32 - inset) / height,
+        ),
+    )
 }
 
 // --- Packed sheet budget ----------------------------------------------------
@@ -1922,7 +1939,7 @@ fn build_building_variant_sheet(ctx: &egui::Context, outline: [u8; 4]) -> Sprite
     )
 }
 
-fn build_humanoid_part_sheet(ctx: &egui::Context, outline: [u8; 4]) -> SpriteSheet {
+fn build_humanoid_part_data(outline: [u8; 4]) -> (Vec<u8>, usize, usize) {
     let width = HUMAN_SHEET_COLS * HUMAN_CELL_W;
     let height = HUMAN_SHEET_ROWS * HUMAN_CELL_H;
     let mut data = vec![0_u8; width * height * 4];
@@ -2014,7 +2031,11 @@ fn build_humanoid_part_sheet(ctx: &egui::Context, outline: [u8; 4]) -> SpriteShe
             &canvas,
         );
     }
+    (data, width, height)
+}
 
+fn build_humanoid_part_sheet(ctx: &egui::Context, outline: [u8; 4]) -> SpriteSheet {
+    let (data, width, height) = build_humanoid_part_data(outline);
     let texture = ctx.load_texture(
         "packed_humanoid_parts",
         ColorImage::from_rgba_unmultiplied([width, height], &data),
@@ -4041,6 +4062,420 @@ mod tests {
             [0; 4],
         );
         assert!(canvas_diff(&forager, &scholar) > 30);
+    }
+
+    fn sheet_cell_pixel(
+        data: &[u8],
+        sheet_w: usize,
+        cols: usize,
+        cell_w: usize,
+        cell_h: usize,
+        index: usize,
+        x: usize,
+        y: usize,
+    ) -> [u8; 4] {
+        let cx = (index % cols) * cell_w;
+        let cy = (index / cols) * cell_h;
+        let i = ((cy + y) * sheet_w + cx + x) * 4;
+        [data[i], data[i + 1], data[i + 2], data[i + 3]]
+    }
+
+    fn sheet_cell_bbox(
+        data: &[u8],
+        sheet_w: usize,
+        index: usize,
+        cell_w: usize,
+        cell_h: usize,
+    ) -> Option<[usize; 4]> {
+        let mut bbox = [usize::MAX, usize::MAX, 0, 0];
+        for y in 0..cell_h {
+            for x in 0..cell_w {
+                let p = sheet_cell_pixel(
+                    data,
+                    sheet_w,
+                    HUMAN_SHEET_COLS,
+                    cell_w,
+                    cell_h,
+                    index,
+                    x,
+                    y,
+                );
+                if p[3] > 0 {
+                    bbox[0] = bbox[0].min(x);
+                    bbox[1] = bbox[1].min(y);
+                    bbox[2] = bbox[2].max(x);
+                    bbox[3] = bbox[3].max(y);
+                }
+            }
+        }
+        (bbox[0] != usize::MAX).then_some(bbox)
+    }
+
+    fn assert_packed_cell_matches(
+        data: &[u8],
+        sheet_w: usize,
+        index: usize,
+        canvas: &PixelCanvas,
+        cell_w: usize,
+        cell_h: usize,
+    ) {
+        let cx = (index % HUMAN_SHEET_COLS) * cell_w;
+        let cy = (index / HUMAN_SHEET_COLS) * cell_h;
+        let ox = cx + (cell_w.saturating_sub(canvas.w)) / 2;
+        let oy = cy + (cell_h.saturating_sub(canvas.h)) / 2;
+        for y in 0..canvas.h {
+            for x in 0..canvas.w {
+                let di = ((oy + y) * sheet_w + ox + x) * 4;
+                let si = (y * canvas.w + x) * 4;
+                assert_eq!(
+                    &data[di..di + 4],
+                    &canvas.data[si..si + 4],
+                    "packed frame {index} diverges from its source canvas at {x},{y}"
+                );
+            }
+        }
+    }
+
+    fn blend_packed_layer(
+        cell: &mut [[u8; 4]; HUMAN_CELL_W * HUMAN_CELL_H],
+        data: &[u8],
+        sheet_w: usize,
+        index: usize,
+        tint: [u8; 3],
+    ) {
+        for y in 0..HUMAN_CELL_H {
+            for x in 0..HUMAN_CELL_W {
+                let src = sheet_cell_pixel(
+                    data,
+                    sheet_w,
+                    HUMAN_SHEET_COLS,
+                    HUMAN_CELL_W,
+                    HUMAN_CELL_H,
+                    index,
+                    x,
+                    y,
+                );
+                let sa = src[3] as u32;
+                if sa == 0 {
+                    continue;
+                }
+                let dst = &mut cell[y * HUMAN_CELL_W + x];
+                let da = dst[3] as u32;
+                let out_a = sa + da * (255 - sa) / 255;
+                if out_a == 0 {
+                    continue;
+                }
+                for k in 0..3 {
+                    let s = (src[k] as u32 * tint[k] as u32 / 255) as u32;
+                    let d = dst[k] as u32;
+                    dst[k] = ((s * sa + d * da * (255 - sa) / 255) / out_a) as u8;
+                }
+                dst[3] = out_a as u8;
+            }
+        }
+    }
+
+    #[test]
+    fn packed_frame_uv_covers_one_cell_not_the_whole_sheet() {
+        let width = HUMAN_SHEET_COLS * HUMAN_CELL_W;
+        let height = HUMAN_SHEET_ROWS * HUMAN_CELL_H;
+        for index in 0..HUMAN_SHEET_FRAMES {
+            let uv = packed_frame_uv(
+                HUMAN_SHEET_COLS,
+                HUMAN_SHEET_ROWS,
+                HUMAN_CELL_W,
+                HUMAN_CELL_H,
+                index,
+            );
+            let expected_col = index % HUMAN_SHEET_COLS;
+            let expected_row = index / HUMAN_SHEET_COLS;
+            let px_min_x = uv.min.x * width as f32;
+            let px_min_y = uv.min.y * height as f32;
+            let px_w = uv.width() * width as f32;
+            let px_h = uv.height() * height as f32;
+            assert!(
+                (px_min_x - (expected_col * HUMAN_CELL_W) as f32).abs() < 0.05,
+                "frame {index} samples the wrong column"
+            );
+            assert!(
+                (px_min_y - (expected_row * HUMAN_CELL_H) as f32).abs() < 0.05,
+                "frame {index} samples the wrong row"
+            );
+            assert!((px_w - (HUMAN_CELL_W as f32 - 0.04)).abs() < 0.05);
+            assert!((px_h - (HUMAN_CELL_H as f32 - 0.04)).abs() < 0.05);
+            assert!(uv.min.x >= 0.0 && uv.max.x <= 1.0);
+            assert!(uv.min.y >= 0.0 && uv.max.y <= 1.0);
+        }
+    }
+
+    #[test]
+    fn packed_humanoid_frames_match_source_canvases() {
+        let outline = [18, 16, 22, 255];
+        let (data, width, height) = build_humanoid_part_data(outline);
+        assert_eq!(width, HUMAN_SHEET_COLS * HUMAN_CELL_W);
+        assert_eq!(height, HUMAN_SHEET_ROWS * HUMAN_CELL_H);
+
+        for tier in 0..4 {
+            for &cult in &ALL_CULTURES {
+                for role in [
+                    CitizenRole::Forager,
+                    CitizenRole::Builder,
+                    CitizenRole::Scholar,
+                    CitizenRole::Healer,
+                ] {
+                    for &wealth in &WealthTier::ALL {
+                        for frame in 0..2 {
+                            let index = humanoid_body_index(tier, cult, role, wealth, frame);
+                            let canvas =
+                                make_humanoid_body_layer(
+                                    tier, cult, role, wealth, frame, outline,
+                                );
+                            assert_packed_cell_matches(
+                                &data,
+                                width,
+                                index,
+                                &canvas,
+                                HUMAN_CELL_W,
+                                HUMAN_CELL_H,
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        for style in 0..HUMAN_HEAD_FRAMES {
+            assert_packed_cell_matches(
+                &data,
+                width,
+                HUMAN_HEAD_BASE + style,
+                &make_humanoid_head_layer(style, outline),
+                HUMAN_CELL_W,
+                HUMAN_CELL_H,
+            );
+        }
+        for style in 0..HUMAN_HAIR_FRAMES {
+            assert_packed_cell_matches(
+                &data,
+                width,
+                HUMAN_HAIR_BASE + style,
+                &make_humanoid_hair_layer(style),
+                HUMAN_CELL_W,
+                HUMAN_CELL_H,
+            );
+        }
+        for tier in 0..4 {
+            for role in [
+                CitizenRole::Forager,
+                CitizenRole::Builder,
+                CitizenRole::Scholar,
+                CitizenRole::Healer,
+            ] {
+                for has_tool in [false, true] {
+                    for frame in 0..2 {
+                        let index =
+                            HUMAN_TOOL_BASE + humanoid_tool_index(tier, role, has_tool, frame);
+                        assert_packed_cell_matches(
+                            &data,
+                            width,
+                            index,
+                            &make_humanoid_tool_layer(tier, role, has_tool, frame, outline),
+                            HUMAN_CELL_W,
+                            HUMAN_CELL_H,
+                        );
+                    }
+                }
+            }
+        }
+        for hat in 0..HUMAN_HAT_FRAMES {
+            assert_packed_cell_matches(
+                &data,
+                width,
+                HUMAN_HAT_BASE + hat,
+                &make_humanoid_hat_layer(hat, outline),
+                HUMAN_CELL_W,
+                HUMAN_CELL_H,
+            );
+        }
+
+        // Unused tail cells must stay empty, otherwise frame() can silently
+        // sample unrelated art.
+        for index in HUMAN_SHEET_FRAMES..HUMAN_SHEET_COLS * HUMAN_SHEET_ROWS {
+            assert!(sheet_cell_bbox(&data, width, index, HUMAN_CELL_W, HUMAN_CELL_H).is_none());
+        }
+    }
+
+    #[test]
+    fn packed_humanoid_silhouettes_have_padding_and_are_not_white_boxes() {
+        let outline = [18, 16, 22, 255];
+        let (data, width, _height) = build_humanoid_part_data(outline);
+        let frames = HUMAN_SHEET_FRAMES;
+        for index in 0..frames {
+            let bbox = sheet_cell_bbox(&data, width, index, HUMAN_CELL_W, HUMAN_CELL_H)
+                .unwrap_or_else(|| panic!("frame {index} is empty in the packed sheet"));
+            // One transparent texel of padding on every side stops NEAREST
+            // sampling from bleeding a neighbouring layer into the sprite.
+            assert!(bbox[0] >= 1, "frame {index} touches the left cell edge");
+            assert!(bbox[1] >= 1, "frame {index} touches the top cell edge");
+            assert!(
+                bbox[2] + 1 < HUMAN_CELL_W,
+                "frame {index} touches the right cell edge"
+            );
+            assert!(
+                bbox[3] + 1 < HUMAN_CELL_H,
+                "frame {index} touches the bottom cell edge"
+            );
+        }
+
+        let skins = [
+            [218, 174, 140],
+            [238, 204, 182],
+            [182, 126, 86],
+            [204, 152, 114],
+        ];
+        let hair_cols = [[74, 46, 30], [135, 92, 52], [34, 24, 20]];
+        let mut checked = 0usize;
+        for tier in 0..4 {
+            for (ci, &cult) in ALL_CULTURES.iter().enumerate() {
+                for role in [
+                    CitizenRole::Forager,
+                    CitizenRole::Builder,
+                    CitizenRole::Scholar,
+                    CitizenRole::Healer,
+                ] {
+                    for &wealth in &WealthTier::ALL {
+                        for frame in 0..2 {
+                            for head_style in 0..HUMAN_HEAD_FRAMES {
+                                let body_idx = humanoid_body_index(tier, cult, role, wealth, frame);
+                                let body_bbox =
+                                    sheet_cell_bbox(
+                                        &data,
+                                        width,
+                                        body_idx,
+                                        HUMAN_CELL_W,
+                                        HUMAN_CELL_H,
+                                    )
+                                    .unwrap();
+                                let head_idx = HUMAN_HEAD_BASE + head_style;
+                                let head_bbox =
+                                    sheet_cell_bbox(
+                                        &data,
+                                        width,
+                                        head_idx,
+                                        HUMAN_CELL_W,
+                                        HUMAN_CELL_H,
+                                    )
+                                    .unwrap();
+
+                                // Head sits on the body's neck, horizontally
+                                // centred over the torso.
+                                assert!(
+                                    head_bbox[3] <= body_bbox[1] + 2,
+                                    "head floats below the neck ({head_bbox:?} vs {body_bbox:?})"
+                                );
+                                let body_cx = (body_bbox[0] + body_bbox[2]) / 2;
+                                let head_cx = (head_bbox[0] + head_bbox[2]) / 2;
+                                assert!(
+                                    body_cx.abs_diff(head_cx) <= 2,
+                                    "head is not centred over the body"
+                                );
+
+                                let mut cell = [[0u8; 4]; HUMAN_CELL_W * HUMAN_CELL_H];
+                                blend_packed_layer(
+                                    &mut cell,
+                                    &data,
+                                    width,
+                                    body_idx,
+                                    [255, 255, 255],
+                                );
+                                blend_packed_layer(
+                                    &mut cell,
+                                    &data,
+                                    width,
+                                    head_idx,
+                                    skins[(ci + tier) % skins.len()],
+                                );
+                                let hat = humanoid_hat_index(
+                                    [
+                                        TechEra::StoneAndFire,
+                                        TechEra::Agriculture,
+                                        TechEra::Metallurgy,
+                                        TechEra::Engineering,
+                                    ][tier],
+                                    role,
+                                    wealth,
+                                );
+                                if let Some(hat) = hat {
+                                    blend_packed_layer(
+                                        &mut cell,
+                                        &data,
+                                        width,
+                                        HUMAN_HAT_BASE + hat,
+                                        [255, 255, 255],
+                                    );
+                                } else {
+                                    let hair_idx =
+                                        HUMAN_HAIR_BASE + ((head_style + ci) % HUMAN_HAIR_FRAMES);
+                                    blend_packed_layer(
+                                        &mut cell,
+                                        &data,
+                                        width,
+                                        hair_idx,
+                                        hair_cols[(tier + ci) % hair_cols.len()],
+                                    );
+                                }
+                                let tool_idx = HUMAN_TOOL_BASE
+                                    + humanoid_tool_index(tier, role, true, frame);
+                                blend_packed_layer(
+                                    &mut cell,
+                                    &data,
+                                    width,
+                                    tool_idx,
+                                    [255, 255, 255],
+                                );
+
+                                let mut opaque = 0usize;
+                                let mut colored = 0usize;
+                                let mut near_white = 0usize;
+                                let mut max_y = 0usize;
+                                for (pi, p) in cell.iter().enumerate() {
+                                    if p[3] < 128 {
+                                        continue;
+                                    }
+                                    opaque += 1;
+                                    max_y = max_y.max(pi / HUMAN_CELL_W);
+                                    let hi = p[0].max(p[1]).max(p[2]);
+                                    let lo = p[0].min(p[1]).min(p[2]);
+                                    if hi - lo >= 12 {
+                                        colored += 1;
+                                    }
+                                    if p[0] > 245 && p[1] > 245 && p[2] > 245 {
+                                        near_white += 1;
+                                    }
+                                }
+                                assert!(
+                                    opaque > 80,
+                                    "composite {tier}/{cult:?}/{role:?}/{wealth:?} lost its silhouette"
+                                );
+                                assert!(
+                                    colored > 30,
+                                    "composite {tier}/{cult:?}/{role:?}/{wealth:?} has no coloured pixels"
+                                );
+                                assert!(
+                                    near_white < 40,
+                                    "composite {tier}/{cult:?}/{role:?}/{wealth:?} is a white box"
+                                );
+                                assert!(
+                                    max_y + 1 >= HUMAN_CELL_H - 3,
+                                    "composite does not reach the feet row"
+                                );
+                                checked += 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(checked >= 4 * 4 * 4 * 3 * 2 * 8);
     }
 
     #[test]
