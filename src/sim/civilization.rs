@@ -2820,6 +2820,50 @@ impl CivilizationSystem {
                     }
                 }
             }
+            // Bottom-up organic knowledge. A skill that living citizens
+            // actually discovered and demonstrated can push the matching
+            // *organic* node forward without a school. This list deliberately
+            // contains no institutional node: writing, metallurgy, physics,
+            // computing and rocketry can only be reached through the DAG, and
+            // `add_research` still enforces prerequisites, era gates,
+            // institutions, literacy and materials for everything it touches.
+            const ORGANIC_LINKS: [(Discovery, TechId); 6] = [
+                (Discovery::Fire, TechId::Fire),
+                (Discovery::FlintTools, TechId::Tools),
+                (Discovery::ShelterCraft, TechId::Shelter),
+                (Discovery::Agriculture, TechId::Agriculture),
+                (Discovery::Herbalism, TechId::Herbalism),
+                (Discovery::Masonry, TechId::Masonry),
+            ];
+            for (disc, tech_id) in ORGANIC_LINKS {
+                if t.tech.is_complete(tech_id) {
+                    continue;
+                }
+                let knowers = members
+                    .iter()
+                    .filter(|&&m| (beings.discoveries[m] & disc as u16) != 0)
+                    .count();
+                if knowers == 0 {
+                    continue;
+                }
+                let pressure = (knowers as f32 * 0.025 * dt_days).min(2.0);
+                if pressure <= 0.0 {
+                    continue;
+                }
+                if let Some(done) = t.tech.add_research(tech_id, pressure, &research_ctx) {
+                    let legacy_bit = done.legacy_bit();
+                    if legacy_bit != 0 {
+                        t.known_discoveries |= legacy_bit;
+                        t.archived_discoveries |= legacy_bit;
+                    }
+                    logs.push(format!(
+                        "💡 {} made {} from lived experience",
+                        t.name,
+                        done.name()
+                    ));
+                }
+            }
+
             let tech_ctx = t.tech_context(literacy);
             let era_after_research = t.tech.era(&tech_ctx);
             if era_after_research > t.era {
