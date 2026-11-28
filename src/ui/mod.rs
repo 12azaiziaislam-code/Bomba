@@ -2921,6 +2921,7 @@ impl GenesisApp {
                     &painter,
                     at,
                     &self.sim.civ,
+                    &self.sim.beings,
                     self.selected_tribe_id,
                     map_rect,
                     rect,

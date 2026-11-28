@@ -1,5 +1,5 @@
 use crate::sim::beings::BeingsWorld;
-use crate::sim::civilization::{BuildingKind, CivilizationSystem};
+use crate::sim::civilization::{Building, BuildingKind, CivilizationSystem, Room, TileRect};
 use crate::sim::fauna::{FaunaState, FaunaWorld, Species};
 use crate::sim::hazards::HazardsSystem;
 use crate::sim::language::{CommContext, SYLLABLES};
@@ -8,6 +8,7 @@ use crate::sim::space::{OffworldBldKind, SpaceProgram};
 use crate::sim::weather::WeatherSystem;
 use crate::ui::pixel_sprites::SpriteAtlas;
 use eframe::egui::{self, Color32, Pos2, Rect, Stroke, Vec2};
+use std::collections::HashMap;
 
 const UV_NORMAL: Rect = Rect::from_min_max(Pos2::new(0.0, 0.0), Pos2::new(1.0, 1.0));
 const UV_FLIP_X: Rect = Rect::from_min_max(Pos2::new(1.0, 0.0), Pos2::new(0.0, 1.0));
@@ -107,16 +108,119 @@ pub fn draw_disasters(painter: &egui::Painter, hazards: &HazardsSystem, map_rect
     }
 }
 
+fn room_screen_rect(body: Rect, footprint: TileRect, room: &Room) -> Rect {
+    let fw = footprint.w.max(1) as f32;
+    let fh = footprint.h.max(1) as f32;
+    let rel_x = (room.rect.x - footprint.x) as f32 / fw;
+    let rel_y = (room.rect.y - footprint.y) as f32 / fh;
+    let rel_w = room.rect.w.max(1) as f32 / fw;
+    let rel_h = room.rect.h.max(1) as f32 / fh;
+    Rect::from_min_max(
+        Pos2::new(
+            body.left() + body.width() * rel_x.clamp(0.0, 1.0),
+            body.top() + body.height() * rel_y.clamp(0.0, 1.0),
+        ),
+        Pos2::new(
+            body.left() + body.width() * (rel_x + rel_w).clamp(0.0, 1.0),
+            body.top() + body.height() * (rel_y + rel_h).clamp(0.0, 1.0),
+        ),
+    )
+}
+
+fn draw_building_interior(
+    painter: &egui::Painter,
+    atlas: &SpriteAtlas,
+    b: &Building,
+    beings: &BeingsWorld,
+    occupants: Option<&Vec<usize>>,
+    bp: Pos2,
+    b_sz: Vec2,
+    zoom: f32,
+) {
+    let body = Rect::from_center_size(bp, b_sz * 0.80);
+    painter.rect_filled(body, 1.5, Color32::from_rgb(68, 52, 40));
+    painter.rect_stroke(
+        body,
+        1.5,
+        Stroke::new(1.2, Color32::from_rgb(44, 32, 24)),
+        egui::StrokeKind::Inside,
+    );
+
+    for room in &b.rooms {
+        let rr = room_screen_rect(body, b.footprint, room);
+        let floor = match room.kind {
+            crate::sim::civilization::RoomKind::Living => Color32::from_rgb(126, 94, 68),
+            crate::sim::civilization::RoomKind::Storage => Color32::from_rgb(88, 76, 62),
+            crate::sim::civilization::RoomKind::Study
+            | crate::sim::civilization::RoomKind::Research => Color32::from_rgb(92, 104, 120),
+            crate::sim::civilization::RoomKind::Healing => Color32::from_rgb(110, 132, 118),
+            crate::sim::civilization::RoomKind::Trade => Color32::from_rgb(138, 112, 70),
+            crate::sim::civilization::RoomKind::Launch => Color32::from_rgb(96, 96, 106),
+            _ => Color32::from_rgb(116, 92, 70),
+        };
+        painter.rect_filled(rr.shrink(0.8), 0.0, floor);
+        painter.rect_stroke(
+            rr,
+            0.0,
+            Stroke::new(0.8, Color32::from_rgb(50, 38, 30)),
+            egui::StrokeKind::Inside,
+        );
+    }
+
+    if zoom >= 6.0 {
+        if let Some(list) = occupants {
+            let mut room_counts = vec![0usize; b.rooms.len().max(1)];
+            for &idx in list {
+                if idx >= beings.len() {
+                    continue;
+                }
+                let ri = (beings.interior_room[idx] as usize).min(b.rooms.len().saturating_sub(1));
+                if b.rooms.is_empty() {
+                    break;
+                }
+                let slot = room_counts[ri];
+                room_counts[ri] += 1;
+                let rr = room_screen_rect(body, b.footprint, &b.rooms[ri]);
+                let col = slot % 3;
+                let row = slot / 3;
+                let p = Pos2::new(
+                    rr.left() + rr.width() * (col as f32 + 0.5) / 3.0,
+                    rr.top() + rr.height() * (row as f32 + 0.5) / 2.0,
+                );
+                let o_sz = Vec2::new(
+                    (zoom * 0.72).clamp(3.5, 10.0),
+                    (zoom * 1.0).clamp(5.0, 14.0),
+                );
+                let tex = atlas.humanoid_tex(beings.era[idx], beings.culture[idx], 0);
+                painter.image(
+                    tex.id(),
+                    Rect::from_center_size(p, o_sz),
+                    UV_NORMAL,
+                    Color32::from_white_alpha(235),
+                );
+            }
+        }
+    }
+}
+
 pub fn draw_villages_and_buildings(
     painter: &egui::Painter,
     atlas: &SpriteAtlas,
     civ: &CivilizationSystem,
+    beings: &BeingsWorld,
     selected_tribe_id: Option<u32>,
     map_rect: Rect,
     view_rect: Rect,
     zoom: f32,
     anim_time: f32,
 ) {
+    let mut interior_occupants: HashMap<u32, Vec<usize>> = HashMap::new();
+    for i in 0..beings.len() {
+        if let Some(bid) = beings.inside_building_id(i) {
+            interior_occupants.entry(bid).or_default().push(i);
+        }
+    }
+
     for t in &civ.tribes {
         let tx = map_rect.left() + t.center_x * zoom;
         let ty = map_rect.top() + t.center_y * zoom;
@@ -192,12 +296,63 @@ pub fn draw_villages_and_buildings(
                     );
                 }
 
-                // South-facing entrance: the door is a real meeting point for
-                // home-bound citizens, not the building's center.
-                let door = Rect::from_center_size(
-                    bp + Vec2::new(0.0, b_sz.y * 0.33),
-                    Vec2::new((b_sz.x * 0.20).max(2.0), (b_sz.y * 0.24).max(3.0)),
+                // Real reserved footprint. This is the tile rectangle that
+                // the simulation uses for placement and demolition.
+                if zoom >= 9.0 {
+                    let fp_rect = Rect::from_min_size(
+                        Pos2::new(
+                            map_rect.left() + b.footprint.x as f32 * zoom,
+                            map_rect.top() + b.footprint.y as f32 * zoom,
+                        ),
+                        Vec2::new(b.footprint.w as f32 * zoom, b.footprint.h as f32 * zoom),
+                    );
+                    painter.rect_filled(
+                        fp_rect,
+                        0.0,
+                        Color32::from_rgba_unmultiplied(255, 220, 130, 10),
+                    );
+                    painter.rect_stroke(
+                        fp_rect,
+                        0.0,
+                        Stroke::new(0.8, Color32::from_rgba_unmultiplied(255, 220, 130, 90)),
+                        egui::StrokeKind::Inside,
+                    );
+                }
+
+                // A completed building is rendered as a cutaway: rooms and
+                // the citizens currently occupying them are visible indoors.
+                if b.is_operational() && zoom >= 4.5 {
+                    draw_building_interior(
+                        painter,
+                        atlas,
+                        b,
+                        beings,
+                        interior_occupants.get(&b.id),
+                        bp,
+                        b_sz,
+                        zoom,
+                    );
+                }
+
+                // Actual door tile from the building footprint/orientation.
+                let door_rel =
+                    Vec2::new(
+                        (b.door.0 - b.footprint.x) as f32 + 0.5,
+                        (b.door.1 - b.footprint.y) as f32 + 0.5,
+                    ) / Vec2::new(b.footprint.w.max(1) as f32, b.footprint.h.max(1) as f32);
+                let door_center =
+                    bp + Vec2::new((door_rel.x - 0.5) * b_sz.x, (door_rel.y - 0.5) * b_sz.y);
+                let vertical_door = matches!(
+                    b.orientation,
+                    crate::sim::civilization::Orientation::North
+                        | crate::sim::civilization::Orientation::South
                 );
+                let door_sz = if vertical_door {
+                    Vec2::new((b_sz.x * 0.22).max(2.0), (b_sz.y * 0.14).max(2.0))
+                } else {
+                    Vec2::new((b_sz.x * 0.14).max(2.0), (b_sz.y * 0.22).max(2.0))
+                };
+                let door = Rect::from_center_size(door_center, door_sz);
                 painter.rect_filled(door, 0.0, Color32::from_rgb(52, 32, 18));
                 painter.rect_filled(
                     Rect::from_center_size(
@@ -242,6 +397,22 @@ pub fn draw_villages_and_buildings(
                         Rect::from_min_size(bar.min, Vec2::new(bar.width() * progress, 2.0)),
                         0.0,
                         Color32::from_rgb(120, 220, 120),
+                    );
+                    // Second bar: material deliveries already on site.
+                    let mat_total = b.materials_required().max(0.1);
+                    let mat_progress = (b.delivered_materials() / mat_total).clamp(0.0, 1.0);
+                    let mat_bar = Rect::from_min_size(
+                        Pos2::new(r.left(), r.bottom() + 5.0),
+                        Vec2::new(r.width(), 2.0),
+                    );
+                    painter.rect_filled(mat_bar, 0.0, Color32::from_rgb(26, 30, 38));
+                    painter.rect_filled(
+                        Rect::from_min_size(
+                            mat_bar.min,
+                            Vec2::new(mat_bar.width() * mat_progress, 2.0),
+                        ),
+                        0.0,
+                        Color32::from_rgb(105, 170, 235),
                     );
                     for k in 0..3 {
                         let phase =
@@ -456,8 +627,9 @@ pub fn draw_humanoids(
     let mut word_labels_drawn = 0usize;
 
     for i in 0..beings.len() {
-        // Citizens who have entered a home are indoors now.
-        if beings.inside_home[i] {
+        // Citizens who have entered a building are drawn inside its cutaway
+        // interior by `draw_villages_and_buildings`.
+        if beings.inside_building_id(i).is_some() || beings.inside_home[i] {
             continue;
         }
         let sx = map_rect.left() + beings.x[i] * zoom;
@@ -523,12 +695,11 @@ pub fn draw_humanoids(
             } else {
                 UV_NORMAL
             };
-            let alpha = if beings.inside_home[i] { 150 } else { 255 };
             painter.image(
                 tex.id(),
                 Rect::from_center_size(pos, sz),
                 uv,
-                Color32::from_rgba_unmultiplied(255, 255, 255, alpha),
+                Color32::WHITE,
             );
 
             // Smart Reaction Emotes (!, 💡, ♥, ⚒, 🤒, 🌾) above head!

@@ -135,8 +135,7 @@ impl Simulation {
         self.planet.building_id.fill(0);
         for t in &self.civ.tribes {
             for b in &t.buildings {
-                self.planet
-                    .occupy_footprint(b.x, b.y, b.footprint_tiles, b.id);
+                self.planet.occupy_rect(b.footprint, b.id);
             }
         }
     }
@@ -266,16 +265,20 @@ impl Simulation {
             if !t.has_launchpad && (t.known_discoveries & (Discovery::Rocketry as u16)) != 0 {
                 // Ensure a rocket launchpad can be built immediately on next tick or directly
                 t.has_launchpad = true;
-                t.buildings.push(civilization::Building {
-                    id: 999_000 + tid,
-                    kind: civilization::BuildingKind::Launchpad,
-                    x: t.center_x + 10.0,
-                    y: t.center_y - 8.0,
-                    residents: 0,
-                    construction_left: 1.0,
-                    construction_total: 1.0,
-                    footprint_tiles: civilization::BuildingKind::Launchpad.footprint_tiles(),
-                });
+                let kind = civilization::BuildingKind::Launchpad;
+                let rect = civilization::TileRect::from_center_size(
+                    t.center_x + 10.0,
+                    t.center_y - 8.0,
+                    kind.footprint_tiles(),
+                );
+                let id = 999_000 + tid;
+                t.buildings.push(civilization::Building::completed(
+                    id,
+                    kind,
+                    rect,
+                    civilization::Orientation::South,
+                ));
+                self.planet.occupy_rect(rect, id);
             }
         }
     }

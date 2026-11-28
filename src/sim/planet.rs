@@ -407,18 +407,50 @@ impl Planet {
         gy * GRID_W + gx
     }
 
+    /// Small deterministic world used by unit tests that only need valid
+    /// arrays (no terrain generation cost).
+    #[cfg(test)]
+    pub(crate) fn flat_test() -> Self {
+        let len = GRID_W * GRID_H;
+        Self {
+            elevation: vec![0.5; len],
+            moisture: vec![0.5; len],
+            base_temp: vec![15.0; len],
+            temp: vec![15.0; len],
+            biomass: vec![0.5; len],
+            ore: vec![0.0; len],
+            rainfall: vec![0.0; len],
+            soil_moisture: vec![0.5; len],
+            soil_fertility: vec![0.8; len],
+            standing_water: vec![0.0; len],
+            fire: vec![0.0; len],
+            road: vec![0; len],
+            biome: vec![Biome::Grassland; len],
+            river: vec![false; len],
+            hillshade: vec![1.0; len],
+            building_id: vec![0; len],
+            land_tiles: len,
+            total_biomass: len as f64 * 0.5,
+            mean_surface_temp_c: 15.0,
+        }
+    }
+
     pub fn is_water_at(&self, x: f32, y: f32) -> bool {
         self.biome[self.idx_at(x, y)].is_water()
     }
 
     pub fn footprint_blocked(&self, cx: f32, cy: f32, size: f32) -> bool {
-        let half = (size * 0.5).max(0.5) as i32;
-        let bx = cx.floor() as i32;
-        let by = cy.floor() as i32;
-        for oy in -half..=half {
-            let ty = Self::clamp_y(by + oy);
-            for ox in -half..=half {
-                let tx = Self::wrap_x(bx + ox);
+        self.footprint_blocked_rect(crate::sim::civilization::TileRect::from_center_size(
+            cx, cy, size,
+        ))
+    }
+
+    /// True when any tile in `rect` already belongs to a building.
+    pub fn footprint_blocked_rect(&self, rect: crate::sim::civilization::TileRect) -> bool {
+        for oy in 0..rect.h as i32 {
+            let ty = Self::clamp_y(rect.y + oy);
+            for ox in 0..rect.w as i32 {
+                let tx = Self::wrap_x(rect.x + ox);
                 if self.building_id[ty * GRID_W + tx] != 0 {
                     return true;
                 }
@@ -427,15 +459,65 @@ impl Planet {
         false
     }
 
+    /// Placement check: inside the map, on land, and free of other buildings.
+    pub fn rect_is_buildable(&self, rect: crate::sim::civilization::TileRect) -> bool {
+        if rect.y < 0 || rect.bottom() > GRID_H as i32 {
+            return false;
+        }
+        for oy in 0..rect.h as i32 {
+            let ty = Self::clamp_y(rect.y + oy);
+            for ox in 0..rect.w as i32 {
+                let tx = Self::wrap_x(rect.x + ox);
+                let idx = ty * GRID_W + tx;
+                if self.biome[idx].is_water() || self.building_id[idx] != 0 {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
     pub fn occupy_footprint(&mut self, cx: f32, cy: f32, size: f32, id: u32) {
-        let half = (size * 0.5).max(0.5) as i32;
-        let bx = cx.floor() as i32;
-        let by = cy.floor() as i32;
-        for oy in -half..=half {
-            let ty = Self::clamp_y(by + oy);
-            for ox in -half..=half {
-                let tx = Self::wrap_x(bx + ox);
+        self.occupy_rect(
+            crate::sim::civilization::TileRect::from_center_size(cx, cy, size),
+            id,
+        );
+    }
+
+    /// Reserve every tile of `rect` for `id`.
+    pub fn occupy_rect(&mut self, rect: crate::sim::civilization::TileRect, id: u32) {
+        for oy in 0..rect.h as i32 {
+            let ty = Self::clamp_y(rect.y + oy);
+            for ox in 0..rect.w as i32 {
+                let tx = Self::wrap_x(rect.x + ox);
                 self.building_id[ty * GRID_W + tx] = id;
+            }
+        }
+    }
+
+    /// Release all tiles of `rect` (demolition). Prefer
+    /// [`Self::clear_footprint_for`] so that a stale rectangle cannot erase a
+    /// neighbouring building.
+    pub fn clear_footprint(&mut self, rect: crate::sim::civilization::TileRect) {
+        for oy in 0..rect.h as i32 {
+            let ty = Self::clamp_y(rect.y + oy);
+            for ox in 0..rect.w as i32 {
+                let tx = Self::wrap_x(rect.x + ox);
+                self.building_id[ty * GRID_W + tx] = 0;
+            }
+        }
+    }
+
+    /// Release only the tiles owned by `id`.
+    pub fn clear_footprint_for(&mut self, rect: crate::sim::civilization::TileRect, id: u32) {
+        for oy in 0..rect.h as i32 {
+            let ty = Self::clamp_y(rect.y + oy);
+            for ox in 0..rect.w as i32 {
+                let tx = Self::wrap_x(rect.x + ox);
+                let idx = ty * GRID_W + tx;
+                if self.building_id[idx] == id {
+                    self.building_id[idx] = 0;
+                }
             }
         }
     }
