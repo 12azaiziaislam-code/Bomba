@@ -4700,20 +4700,14 @@ fn menu_hero(
         theme::TEAL,
     );
 
-    ui.add_space(1.0);
-    ui.label(
-        RichText::new(arabic::ar("عالم حي من العقول المتصلة"))
-            .font(theme::arabic_font(if dense { 13.2 } else { 16.0 }))
-            .color(theme::TEAL),
-    );
-    ui.add_space(if dense { 0.0 } else { 1.0 });
+    ui.add_space(if dense { 4.0 } else { 7.0 });
     ui.add(
         egui::Label::new(
             RichText::new(
                 "A living world of neural minds, emergent language and interstellar ambition.",
             )
-            .size(if dense { 10.8 } else { 12.2 })
-            .color(theme::TEXT_DIM),
+            .size(if dense { 11.2 } else { 12.8 })
+            .color(theme::TEAL),
         )
         .wrap(),
     );
@@ -4852,7 +4846,6 @@ fn menu_nav_card(
                 card_h,
                 MenuIcon::NewWorld,
                 "New World",
-                "عالم جديد",
                 "Boot a fresh timeline from a brand-new seed.",
                 "ENTER",
                 theme::GOLD,
@@ -4869,7 +4862,6 @@ fn menu_nav_card(
                 card_h,
                 MenuIcon::Continue,
                 "Continue Checkpoint",
-                "متابعة الرحلة",
                 if has_save {
                     "Resume the autosaved world and its evolved minds."
                 } else {
@@ -4884,18 +4876,10 @@ fn menu_nav_card(
                 *cont = true;
             }
 
-            let (set_title, set_ar, set_desc) = if *settings_open {
-                (
-                    "Close Settings",
-                    "إغلاق الإعدادات",
-                    "Return to the live world preview.",
-                )
+            let (set_title, set_desc) = if *settings_open {
+                ("Close Settings", "Return to the live world preview.")
             } else {
-                (
-                    "World Settings",
-                    "إعدادات العالم",
-                    "Tune population, speed, layers and world seed.",
-                )
+                ("World Settings", "Tune population, speed, layers and world seed.")
             };
             if menu_action_card(
                 ui,
@@ -4903,7 +4887,6 @@ fn menu_nav_card(
                 card_h,
                 MenuIcon::Settings,
                 set_title,
-                set_ar,
                 set_desc,
                 "S",
                 theme::CYAN,
@@ -4920,7 +4903,6 @@ fn menu_nav_card(
                 exit_h,
                 MenuIcon::Exit,
                 "Exit to Desktop",
-                "خروج",
                 "",
                 "",
                 theme::RED,
@@ -4975,7 +4957,6 @@ fn menu_action_card(
     height: f32,
     icon: MenuIcon,
     title: &str,
-    arabic_label: &str,
     description: &str,
     shortcut: &str,
     accent: Color32,
@@ -5152,25 +5133,19 @@ fn menu_action_card(
             theme::TEXT
         },
     );
-    let arabic_color = if !enabled {
-        theme::TEXT_FAINT
-    } else {
-        theme::accent_tint(accent, if hovered { 230 } else { 165 })
-    };
-    tp.text(
-        Pos2::new(
-            text_x,
-            if compact {
-                rect.center().y + 10.0
+    if !description.is_empty() && compact {
+        tp.text(
+            Pos2::new(text_x, rect.center().y + 10.0),
+            egui::Align2::LEFT_CENTER,
+            description,
+            egui::FontId::proportional(10.0),
+            if enabled {
+                theme::TEXT_DIM
             } else {
-                rect.top() + 41.0
+                theme::TEXT_FAINT
             },
-        ),
-        egui::Align2::LEFT_CENTER,
-        arabic::ar(arabic_label),
-        theme::arabic_font(if compact { 12.2 } else { 12.8 }),
-        arabic_color,
-    );
+        );
+    }
     if !description.is_empty() && !compact {
         tp.text(
             Pos2::new(text_x, rect.top() + 62.0),
@@ -5479,8 +5454,8 @@ fn menu_footer(ui: &mut egui::Ui) {
                     .color(theme::TEXT_DIM),
                 );
                 ui.label(
-                    RichText::new(arabic::ar("صنع بالحب للفضوليين"))
-                        .font(theme::arabic_font(12.0))
+                    RichText::new("Made with care for the curious.")
+                        .size(10.0)
                         .color(theme::TEXT_FAINT),
                 );
             });
