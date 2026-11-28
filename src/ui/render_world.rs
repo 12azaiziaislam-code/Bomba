@@ -2930,16 +2930,33 @@ pub fn draw_wildlife(
             let r = (radius_tiles * zoom).max(MIN_MARKER_PX);
             painter.circle_filled(pos, r * age_scale, col);
         } else {
-            let frame = ((anim_time * 7.0 + fauna.ids[i] as f32 * 0.37) as usize) % 2;
+            // Gait phase is simulation-owned and only advances with actual
+            // displacement, so a standing animal holds a neutral pose instead
+            // of marching in place.
+            let moving = fauna.moving[i];
+            let frame = if moving && fauna.walk_phase[i].sin() < 0.0 {
+                1
+            } else {
+                0
+            };
             let tex = atlas.wildlife_tex(sp, frame);
-            let uv = if fauna.vx[i] < 0.0 {
+            // Facing comes from the simulation's smoothed heading with
+            // hysteresis, never from a per-frame velocity sign test.
+            let uv = if fauna.facing[i] < 0 {
                 UV_FLIP_X
             } else {
                 UV_NORMAL
             };
+            // Resting animals bob very slightly instead of rotating.
+            let bob = if moving {
+                0.0
+            } else {
+                let phase = anim_time * 1.7 + fauna.ids[i] as f32 * 0.61;
+                (phase.sin() * 0.03).clamp(-0.03, 0.03)
+            };
             // Feet sit on the animal's ground point; the shadow marks contact
             // so a light-furred animal never looks like it hovers.
-            let rect = ground_anchored_rect(pos, draw_tiles, 0.0, zoom);
+            let rect = ground_anchored_rect(pos, draw_tiles, bob, zoom);
             contact_shadow(painter, pos, draw_tiles, zoom, 42);
             painter.image(tex.id(), rect, uv, Color32::WHITE);
 

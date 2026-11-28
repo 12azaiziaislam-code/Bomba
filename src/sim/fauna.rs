@@ -5,7 +5,85 @@ use crate::sim::planet::{Biome, Planet, GRID_H, GRID_W};
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
 use rayon::prelude::*;
+use std::f32::consts::{PI, TAU};
 use std::time::Instant;
+
+/// Maximum smoothed steering turn, in radians per simulated day.  At the
+/// fastest sub-step (0.45 days) this still caps a single tick at ~1.1 rad, so
+/// an animal arcs into a new direction instead of snapping to it.
+pub const MAX_TURN_RATE: f32 = 2.4;
+
+/// `cos(heading)` must clear this deadband before the sprite mirror flips.
+/// Heading jitter near straight up/down therefore cannot flip the sprite every
+/// frame.
+const FACING_DEADBAND: f32 = 0.20;
+
+/// Distance (tiles) at which same-species herbivores feel herd cohesion.
+const HERD_RADIUS: f32 = 12.0;
+/// Weights that blend neighbour separation / cohesion into the desired walk
+/// direction. Separation dominates so a herd never collapses into a stack.
+const SEPARATION_WEIGHT: f32 = 1.7;
+const COHESION_WEIGHT: f32 = 0.42;
+
+/// Herbivores alternate between roaming and short grazing/resting windows.
+/// The window is a pure function of age, so it is deterministic and survives
+/// saves without extra state.
+const REST_PERIOD_DAYS: f32 = 14.0;
+const REST_WINDOW_DAYS: f32 = 3.0;
+
+/// Hard overlap resolution: minimum centre distance as a fraction of the
+/// species' personal-space radius, and the maximum correction per tick.
+const HARD_SEPARATION_FRACTION: f32 = 0.7;
+const PUSH_QUERY_RADIUS: f32 = 4.0;
+const MAX_PUSH_PER_TICK: f32 = 1.6;
+
+/// Difference between two headings, wrapped into `[-PI, PI]`.
+#[inline]
+pub fn wrap_angle(a: f32) -> f32 {
+    (a + PI).rem_euclid(TAU) - PI
+}
+
+#[inline]
+fn ground_living(sp: Species) -> bool {
+    !sp.is_aerial() && !sp.is_aquatic()
+}
+
+#[inline]
+fn share_domain(a: Species, b: Species) -> bool {
+    (ground_living(a) && ground_living(b))
+        || (a.is_aquatic() && b.is_aquatic())
+        || (a.is_aerial() && b.is_aerial())
+}
+
+#[inline]
+fn position_valid(planet: &Planet, sp: Species, x: f32, y: f32) -> bool {
+    if sp.is_aerial() {
+        true
+    } else if sp.is_aquatic() {
+        planet.is_water_at(x, y)
+    } else {
+        !planet.is_water_at(x, y)
+    }
+}
+
+/// Deterministic rest phase derived from id, so herd members do not all stop
+/// at the same instant.
+#[inline]
+fn resting_phase(age_days: f32, id: u64) -> bool {
+    let offset = ((id.wrapping_mul(0x9E37_79B1) >> 8) & 0xFFFF) as f32 / 65_536.0
+        * REST_PERIOD_DAYS;
+    (age_days + offset).rem_euclid(REST_PERIOD_DAYS) < REST_WINDOW_DAYS
+}
+
+/// Stable direction used when two animals occupy the exact same point.
+#[inline]
+fn pair_angle(a: u64, b: u64) -> f32 {
+    let h = a
+        .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+        .rotate_left(17)
+        ^ b.wrapping_mul(0xC2B2_AE3D_27D4_EB4F);
+    ((h >> 11) & 0xFFFF) as f32 / 65_536.0 * TAU
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Species {
@@ -45,6 +123,18 @@ impl Species {
 
     pub fn is_aerial(self) -> bool {
         matches!(self, Species::Eagle)
+    }
+
+    /// Personal-space radius in tiles. Used both for soft separation steering
+    /// and, scaled down, for hard overlap resolution.
+    pub fn personal_space(self) -> f32 {
+        match self {
+            Species::Bison | Species::Bear => 3.2,
+            Species::Wolf => 2.4,
+            Species::Eagle => 2.0,
+            Species::Fish => 1.6,
+            _ => 2.2,
+        }
     }
 }
 
@@ -174,6 +264,53 @@ impl SpatialGrid {
         }
         best
     }
+
+    /// Visit every cached neighbour within `radius` of `(qx, qy)`.
+    ///
+    /// The callback receives `(index, dx, dy, d2)` with world-wrapped `dx`.
+    /// Iteration order is the deterministic grid/cell/chain order used by
+    /// `rebuild`, so steering sums are reproducible frame to frame.
+    pub fn for_each_neighbor<F>(
+        &self,
+        self_idx: usize,
+        qx: f32,
+        qy: f32,
+        radius: f32,
+        xs: &[f32],
+        ys: &[f32],
+        mut visit: F,
+    ) where
+        F: FnMut(usize, f32, f32, f32),
+    {
+        let cell_r = (radius / self.cell_size).ceil() as i32;
+        let cx0 = (qx / self.cell_size).floor() as i32;
+        let cy0 = (qy / self.cell_size).floor() as i32;
+        let r2 = radius * radius;
+        let cols = self.cols as i32;
+        for dy in -cell_r..=cell_r {
+            let cy = cy0 + dy;
+            if cy < 0 || cy >= self.rows as i32 {
+                continue;
+            }
+            for dx in -cell_r..=cell_r {
+                let cx = (cx0 + dx).rem_euclid(cols) as usize;
+                let mut cur = self.heads[(cy as usize) * self.cols + cx];
+                while cur >= 0 {
+                    let idx = cur as usize;
+                    cur = self.next[idx];
+                    if idx == self_idx {
+                        continue;
+                    }
+                    let ddx = Self::wrapped_dx(qx, xs[idx]);
+                    let ddy = ys[idx] - qy;
+                    let d2 = ddx * ddx + ddy * ddy;
+                    if d2 <= r2 {
+                        visit(idx, ddx, ddy, d2);
+                    }
+                }
+            }
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -190,10 +327,13 @@ pub struct FaunaSnapshot {
 }
 
 struct AgentDecision {
-    vx: f32,
-    vy: f32,
+    /// Desired unit direction after terrain avoidance, before smoothing.
+    dir_x: f32,
+    dir_y: f32,
     state: FaunaState,
     prey_target: Option<usize>,
+    /// Grazing/resting: hold heading and speed, do not advance the gait.
+    idle: bool,
 }
 
 macro_rules! fauna_rows_swap {
@@ -209,6 +349,10 @@ macro_rules! fauna_rows_swap {
         $s.age_days.swap($a, $b);
         $s.generation.swap($a, $b);
         $s.state.swap($a, $b);
+        $s.heading.swap($a, $b);
+        $s.facing.swap($a, $b);
+        $s.walk_phase.swap($a, $b);
+        $s.moving.swap($a, $b);
         $s.cohort_region.swap($a, $b);
     }};
 }
@@ -226,6 +370,10 @@ macro_rules! fauna_rows_pop {
         let _ = $s.age_days.pop();
         let _ = $s.generation.pop();
         let _ = $s.state.pop();
+        let _ = $s.heading.pop();
+        let _ = $s.facing.pop();
+        let _ = $s.walk_phase.pop();
+        let _ = $s.moving.pop();
         let _ = $s.cohort_region.pop();
     }};
 }
@@ -242,6 +390,16 @@ pub struct FaunaWorld {
     pub age_days: Vec<f32>,
     pub generation: Vec<u32>,
     pub state: Vec<FaunaState>,
+
+    /// Smoothed heading (radians). Only updated while the animal is actually
+    /// steering; idle animals keep the last heading instead of jittering.
+    pub heading: Vec<f32>,
+    /// Sprite mirror with hysteresis: `-1` faces left, `+1` faces right.
+    pub facing: Vec<i8>,
+    /// Gait phase; advances only with real displacement.
+    pub walk_phase: Vec<f32>,
+    /// True when the animal displaced this tick (drives the gait / bob).
+    pub moving: Vec<bool>,
 
     pub spatial: SpatialGrid,
     decisions: Vec<AgentDecision>,
@@ -287,6 +445,10 @@ impl FaunaWorld {
             age_days: Vec::with_capacity(12000),
             generation: Vec::with_capacity(12000),
             state: Vec::with_capacity(12000),
+            heading: Vec::with_capacity(12000),
+            facing: Vec::with_capacity(12000),
+            walk_phase: Vec::with_capacity(12000),
+            moving: Vec::with_capacity(12000),
             spatial: SpatialGrid::new(GRID_W, GRID_H, 16.0),
             decisions: Vec::with_capacity(12000),
             next_id: 1,
@@ -389,6 +551,10 @@ impl FaunaWorld {
         self.max_energy.push(max_energy);
         self.age_days.push(0.0);
         self.generation.push(generation);
+        self.heading.push(vy.atan2(vx));
+        self.facing.push(if vx < 0.0 { -1 } else { 1 });
+        self.walk_phase.push(0.0);
+        self.moving.push(false);
         let init_state = if sp.is_aerial() {
             FaunaState::Soaring
         } else if sp.is_aquatic() {
@@ -767,6 +933,7 @@ impl FaunaWorld {
         let energies = &self.energy;
         let max_energies = &self.max_energy;
         let ids = &self.ids;
+        let ages = &self.age_days;
         let planet_ref: &Planet = planet;
 
         self.decisions.clear();
@@ -838,10 +1005,14 @@ impl FaunaWorld {
                     }
                 }
 
-                let jitter_hash =
-                    (ids[i].wrapping_mul(2654435761) ^ (energies[i].to_bits() as u64)) & 1023;
-                let j_angle = ((jitter_hash as f32 / 1024.0) - 0.5)
-                    * if sp.is_aerial() { 0.35 } else { 0.50 };
+                // Slowly varying wander noise.  It depends on age (a smooth
+                // clock) rather than on energy bits, so the desired direction
+                // never changes discontinuously tick to tick.
+                let phase = ((ids[i].wrapping_mul(2_654_435_761) >> 8) & 1023) as f32
+                    / 1024.0
+                    * TAU;
+                let j_angle = (ages[i] * 0.9 + phase).sin()
+                    * if sp.is_aerial() { 0.30 } else { 0.42 };
                 let (sin_a, cos_a) = j_angle.sin_cos();
                 let mut rx = dvx * cos_a - dvy * sin_a;
                 let mut ry = dvx * sin_a + dvy * cos_a;
@@ -881,12 +1052,84 @@ impl FaunaWorld {
                     }
                 }
 
-                let rlen = (rx * rx + ry * ry).sqrt().max(0.001);
+                // Personal space / herd steering from the spatial grid.  The
+                // sums are normalised so cost and influence stay bounded even
+                // inside a dense herd.
+                let mut sep_x = 0.0f32;
+                let mut sep_y = 0.0f32;
+                let mut coh_x = 0.0f32;
+                let mut coh_y = 0.0f32;
+                let mut crowding = false;
+                if ground_living(sp) {
+                    let personal = sp.personal_space();
+                    let personal2 = personal * personal;
+                    spatial.for_each_neighbor(
+                        i,
+                        qx,
+                        qy,
+                        HERD_RADIUS,
+                        xs,
+                        ys,
+                        |j, ndx, ndy, nd2| {
+                            if !ground_living(sps[j]) {
+                                return;
+                            }
+                            let d = nd2.sqrt().max(1e-3);
+                            let ux = ndx / d;
+                            let uy = ndy / d;
+                            if nd2 < personal2 {
+                                let w = 1.0 - d / personal;
+                                sep_x -= ux * w;
+                                sep_y -= uy * w;
+                                crowding = true;
+                            }
+                            if sps[j] == sp && !sp.is_predator() {
+                                // Pull toward same-species herd mates, with
+                                // distance weighting so close animals are held
+                                // apart by separation instead of stacking.
+                                let w = (d / HERD_RADIUS).clamp(0.0, 1.0);
+                                coh_x += ux * w;
+                                coh_y += uy * w;
+                            }
+                        },
+                    );
+                    let sl = (sep_x * sep_x + sep_y * sep_y).sqrt();
+                    if sl > 1e-3 {
+                        sep_x /= sl;
+                        sep_y /= sl;
+                    }
+                    let cl = (coh_x * coh_x + coh_y * coh_y).sqrt();
+                    if cl > 1e-3 {
+                        coh_x /= cl;
+                        coh_y /= cl;
+                    }
+                }
+
+                let jlen = (rx * rx + ry * ry).sqrt().max(0.001);
+                let mut steer_x = rx / jlen + sep_x * SEPARATION_WEIGHT + coh_x * COHESION_WEIGHT;
+                let mut steer_y = ry / jlen + sep_y * SEPARATION_WEIGHT + coh_y * COHESION_WEIGHT;
+                if qy < 10.0 {
+                    steer_y = steer_y.abs() + 0.45;
+                } else if qy > (GRID_H as f32 - 11.0) {
+                    steer_y = -steer_y.abs() - 0.45;
+                }
+                let slen = (steer_x * steer_x + steer_y * steer_y).sqrt().max(0.001);
+                steer_x /= slen;
+                steer_y /= slen;
+
+                // Grazing / resting herbivores hold their heading and gait.
+                // Crowding wakes them so personal space is still enforced.
+                let idle = sp.is_herbivore_prey()
+                    && state == FaunaState::Wandering
+                    && !crowding
+                    && resting_phase(ages[i], ids[i]);
+
                 AgentDecision {
-                    vx: rx / rlen,
-                    vy: ry / rlen,
+                    dir_x: steer_x,
+                    dir_y: steer_y,
                     state,
                     prey_target,
+                    idle,
                 }
             })
             .collect_into_vec(&mut self.decisions);
@@ -905,8 +1148,6 @@ impl FaunaWorld {
                 continue;
             }
             let dec = &self.decisions[i];
-            self.vx[i] = dec.vx;
-            self.vy[i] = dec.vy;
             self.state[i] = dec.state;
 
             let sp = self.species[i];
@@ -925,23 +1166,58 @@ impl FaunaWorld {
                 (Species::Bear, _) => 7.0,
             };
 
-            let nx = (self.x[i] + self.vx[i] * speed * sim_dt).rem_euclid(GRID_W as f32);
-            let ny = (self.y[i] + self.vy[i] * speed * sim_dt).clamp(6.0, (GRID_H - 7) as f32);
+            // Turn the stored heading toward the desired direction at a
+            // bounded rate.  The old code derived velocity straight from the
+            // (jittering) target and could flip 180 degrees in one tick.
+            let mut moved = 0.0f32;
+            if !dec.idle {
+                let desired = dec.dir_y.atan2(dec.dir_x);
+                let max_turn = MAX_TURN_RATE * sim_dt;
+                let turn = wrap_angle(desired - self.heading[i]).clamp(-max_turn, max_turn);
+                self.heading[i] = wrap_angle(self.heading[i] + turn);
+                let hx = self.heading[i].cos();
+                let hy = self.heading[i].sin();
+                self.vx[i] = hx;
+                self.vy[i] = hy;
 
-            let valid_pos = if sp.is_aerial() {
-                true
-            } else if sp.is_aquatic() {
-                planet.is_water_at(nx, ny)
-            } else {
-                !planet.is_water_at(nx, ny)
-            };
+                let step = speed * sim_dt;
+                let nx = (self.x[i] + hx * step).rem_euclid(GRID_W as f32);
+                let ny = (self.y[i] + hy * step).clamp(6.0, (GRID_H - 7) as f32);
+                if position_valid(planet, sp, nx, ny) {
+                    self.x[i] = nx;
+                    self.y[i] = ny;
+                    moved = step;
+                } else {
+                    // Slide along whichever axis keeps the animal on legal
+                    // ground.  Never reflect the heading; the steering probe
+                    // will turn it away over the next few ticks instead.
+                    let sx = (self.x[i] + hx * step).rem_euclid(GRID_W as f32);
+                    if position_valid(planet, sp, sx, self.y[i]) {
+                        self.x[i] = sx;
+                        moved = (hx * step).abs();
+                    }
+                    let sy = (self.y[i] + hy * step).clamp(6.0, (GRID_H - 7) as f32);
+                    if position_valid(planet, sp, self.x[i], sy) {
+                        self.y[i] = sy;
+                        moved = moved.max((hy * step).abs());
+                    }
+                }
+            }
 
-            if valid_pos {
-                self.x[i] = nx;
-                self.y[i] = ny;
+            if moved > 1e-4 {
+                self.walk_phase[i] = (self.walk_phase[i] + moved * 1.1).rem_euclid(TAU);
+                self.moving[i] = true;
             } else {
-                self.vx[i] = -self.vx[i];
-                self.vy[i] = -self.vy[i];
+                self.moving[i] = false;
+            }
+
+            // Sprite mirror hysteresis: only flip once the smoothed heading
+            // clearly points the other way.
+            let hx = self.heading[i].cos();
+            if hx > FACING_DEADBAND {
+                self.facing[i] = 1;
+            } else if hx < -FACING_DEADBAND {
+                self.facing[i] = -1;
             }
 
             self.age_days[i] += sim_dt;
@@ -1063,6 +1339,11 @@ impl FaunaWorld {
             self.total_births += 1;
         }
 
+        // Deterministic one-pass overlap resolution over the existing grid:
+        // two animals may never occupy the same point.
+        let active_now = self.active_len();
+        self.resolve_overlaps(active_now, planet);
+
         self.recount();
         if self.herbivore_count < 160 && self.len() + 120 < max_population {
             self.spawn_batch(planet, Species::Deer, 60);
@@ -1076,6 +1357,84 @@ impl FaunaWorld {
         }
 
         self.last_step_ms = t0.elapsed().as_secs_f32() * 1000.0;
+    }
+
+    /// One deterministic push-apart pass for exact overlaps.
+    ///
+    /// Neighbour pairs are found through the (rebuilt) spatial grid, so the
+    /// cost stays O(n) in the number of active agents.  Corrections are
+    /// symmetric, capped per tick, and terrain-checked: an animal is never
+    /// pushed into water it cannot inhabit.
+    fn resolve_overlaps(&mut self, n: usize, planet: &Planet) {
+        if n < 2 {
+            return;
+        }
+        self.spatial.rebuild(&self.x[..n], &self.y[..n]);
+        let mut push_x = vec![0.0f32; n];
+        let mut push_y = vec![0.0f32; n];
+        {
+            let spatial = &self.spatial;
+            let xs = &self.x;
+            let ys = &self.y;
+            let ids = &self.ids;
+            let sps = &self.species;
+            for i in 0..n {
+                let min_i = sps[i].personal_space() * HARD_SEPARATION_FRACTION;
+                spatial.for_each_neighbor(
+                    i,
+                    xs[i],
+                    ys[i],
+                    PUSH_QUERY_RADIUS,
+                    xs,
+                    ys,
+                    |j, dx, dy, d2| {
+                        if j <= i || !share_domain(sps[i], sps[j]) {
+                            return;
+                        }
+                        let min_sep =
+                            (min_i + sps[j].personal_space() * HARD_SEPARATION_FRACTION) * 0.5;
+                        if d2 >= min_sep * min_sep {
+                            return;
+                        }
+                        let d = d2.sqrt();
+                        let (ux, uy) = if d > 1e-3 {
+                            (dx / d, dy / d)
+                        } else {
+                            // Identical points: deterministic pair direction.
+                            let a = pair_angle(ids[i], ids[j]);
+                            (a.cos(), a.sin())
+                        };
+                        let half = (min_sep - d).max(0.0) * 0.5;
+                        push_x[i] -= ux * half;
+                        push_y[i] -= uy * half;
+                        push_x[j] += ux * half;
+                        push_y[j] += uy * half;
+                    },
+                );
+            }
+        }
+        for i in 0..n {
+            let px = push_x[i];
+            let py = push_y[i];
+            if px.abs() < 1e-5 && py.abs() < 1e-5 {
+                continue;
+            }
+            let len = (px * px + py * py).sqrt();
+            let scale = if len > MAX_PUSH_PER_TICK {
+                MAX_PUSH_PER_TICK / len
+            } else {
+                1.0
+            };
+            let nx = (self.x[i] + px * scale).rem_euclid(GRID_W as f32);
+            let ny = (self.y[i] + py * scale).clamp(6.0, (GRID_H - 7) as f32);
+            if position_valid(planet, self.species[i], nx, ny) {
+                self.x[i] = nx;
+                self.y[i] = ny;
+                self.walk_phase[i] =
+                    (self.walk_phase[i] + len * scale * 1.1).rem_euclid(TAU);
+                self.moving[i] = true;
+            }
+        }
     }
 
     pub fn remove_at(&mut self, i: usize) {
@@ -1200,4 +1559,169 @@ fn fauna_spawn_position(
         y += 4;
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn empty_world(seed: u64) -> (Planet, FaunaWorld) {
+        let planet = Planet::generate(seed);
+        let mut fauna = FaunaWorld::new(seed, &planet, 0, 0);
+        fauna.ids.clear();
+        fauna.species.clear();
+        fauna.x.clear();
+        fauna.y.clear();
+        fauna.vx.clear();
+        fauna.vy.clear();
+        fauna.energy.clear();
+        fauna.max_energy.clear();
+        fauna.age_days.clear();
+        fauna.generation.clear();
+        fauna.state.clear();
+        fauna.heading.clear();
+        fauna.facing.clear();
+        fauna.walk_phase.clear();
+        fauna.moving.clear();
+        fauna.cohort_region.clear();
+        fauna.active_count = 0;
+        fauna.recount();
+        (planet, fauna)
+    }
+
+    /// An interior land tile with an open ring around it, so push-apart and
+    /// steering never hit water in the test.
+    fn open_land(planet: &Planet) -> (f32, f32) {
+        for y in (24..GRID_H - 24).step_by(9) {
+            for x in (24..GRID_W - 24).step_by(9) {
+                let px = x as f32 + 0.5;
+                let py = y as f32 + 0.5;
+                let clear = (0..8).all(|k| {
+                    let a = k as f32 / 8.0 * TAU;
+                    !planet.is_water_at(px + a.cos() * 8.0, py + a.sin() * 8.0)
+                });
+                if clear && !planet.is_water_at(px, py) {
+                    return (px, py);
+                }
+            }
+        }
+        panic!("no open land tile in generated planet");
+    }
+
+    fn rest_offset(id: u64) -> f32 {
+        ((id.wrapping_mul(0x9E37_79B1) >> 8) & 0xFFFF) as f32 / 65_536.0 * REST_PERIOD_DAYS
+    }
+
+    fn force_rest(f: &mut FaunaWorld, i: usize) {
+        f.age_days[i] = (0.01 - rest_offset(f.ids[i])).rem_euclid(REST_PERIOD_DAYS);
+    }
+
+    fn force_roam(f: &mut FaunaWorld, i: usize) {
+        f.age_days[i] = (REST_WINDOW_DAYS + 1.0 - rest_offset(f.ids[i]))
+            .rem_euclid(REST_PERIOD_DAYS);
+    }
+
+    fn dist(f: &FaunaWorld, a: usize, b: usize) -> f32 {
+        let dx = SpatialGrid::wrapped_dx(f.x[a], f.x[b]);
+        let dy = f.y[b] - f.y[a];
+        (dx * dx + dy * dy).sqrt()
+    }
+
+    #[test]
+    fn fauna_idle_heading_is_stable_and_gait_freezes() {
+        let (mut planet, mut fauna) = empty_world(7);
+        let (x, y) = open_land(&planet);
+        fauna.push_agent(Species::Deer, x, y, 1.0, 0.0, 100.0, 105.0, 1);
+        force_rest(&mut fauna, 0);
+        let heading = fauna.heading[0];
+        let facing = fauna.facing[0];
+        let phase = fauna.walk_phase[0];
+        let px = fauna.x[0];
+        let py = fauna.y[0];
+
+        for _ in 0..60 {
+            fauna.step(&mut planet, 0.03, 1);
+            assert_eq!(fauna.heading[0].to_bits(), heading.to_bits());
+            assert_eq!(fauna.facing[0], facing);
+            assert_eq!(fauna.walk_phase[0].to_bits(), phase.to_bits());
+            assert!(!fauna.moving[0], "idle animal must not walk");
+            assert_eq!(fauna.x[0].to_bits(), px.to_bits());
+            assert_eq!(fauna.y[0].to_bits(), py.to_bits());
+        }
+    }
+
+    #[test]
+    fn fauna_walk_phase_freezes_and_resumes_with_movement() {
+        let (mut planet, mut fauna) = empty_world(13);
+        let (x, y) = open_land(&planet);
+        fauna.push_agent(Species::Deer, x, y, 1.0, 0.0, 100.0, 105.0, 1);
+
+        force_rest(&mut fauna, 0);
+        let frozen = fauna.walk_phase[0];
+        for _ in 0..25 {
+            fauna.step(&mut planet, 0.03, 1);
+        }
+        assert!(
+            (fauna.walk_phase[0] - frozen).abs() < 1e-6,
+            "gait phase must not advance while idle"
+        );
+
+        force_roam(&mut fauna, 0);
+        let start = fauna.walk_phase[0];
+        for _ in 0..20 {
+            fauna.step(&mut planet, 0.03, 1);
+        }
+        assert!(
+            (fauna.walk_phase[0] - start).abs() > 1e-3 || fauna.moving[0],
+            "gait must advance once the animal moves"
+        );
+    }
+
+    #[test]
+    fn fauna_identical_positions_push_apart_deterministically() {
+        let (mut planet, mut fauna) = empty_world(21);
+        let (x, y) = open_land(&planet);
+        fauna.push_agent(Species::Deer, x, y, 1.0, 0.0, 100.0, 105.0, 1);
+        fauna.push_agent(Species::Deer, x, y, 1.0, 0.0, 100.0, 105.0, 1);
+        force_rest(&mut fauna, 0);
+        force_rest(&mut fauna, 1);
+
+        assert!(dist(&fauna, 0, 1) < 1e-4);
+        for _ in 0..6 {
+            fauna.step(&mut planet, 0.05, 1);
+        }
+        assert!(
+            dist(&fauna, 0, 1) > 1.0,
+            "overlapping animals must be separated, got {}",
+            dist(&fauna, 0, 1)
+        );
+        assert!(fauna.x.iter().all(|v| v.is_finite()));
+        assert!(fauna.y.iter().all(|v| v.is_finite()));
+    }
+
+    #[test]
+    fn fauna_turn_rate_is_bounded_every_tick() {
+        let (mut planet, mut fauna) = empty_world(29);
+        let (x, y) = open_land(&planet);
+        // Heading starts opposite to the desired walk direction, forcing the
+        // maximum turn for several ticks.
+        fauna.push_agent(Species::Deer, x, y, -1.0, 0.0, 100.0, 105.0, 1);
+        force_roam(&mut fauna, 0);
+
+        let dt = 0.05f32;
+        let bound = MAX_TURN_RATE * dt + 1e-4;
+        let mut previous = fauna.heading[0];
+        let mut turned = 0.0f32;
+        for _ in 0..80 {
+            fauna.step(&mut planet, dt, 1);
+            let delta = wrap_angle(fauna.heading[0] - previous).abs();
+            assert!(
+                delta <= bound,
+                "heading turned {delta} rad in one tick (bound {bound})"
+            );
+            turned += delta;
+            previous = fauna.heading[0];
+        }
+        assert!(turned > 0.2, "the animal should actually steer");
+    }
 }

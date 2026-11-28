@@ -790,13 +790,23 @@ fn read_fauna<R: Read>(d: &mut Dec<R>, sim: &mut Simulation) -> std::io::Result<
     f.age_days.clear();
     f.generation.clear();
     f.state.clear();
+    f.heading.clear();
+    f.facing.clear();
+    f.walk_phase.clear();
+    f.moving.clear();
     for _ in 0..n {
         f.ids.push(d.u64()?);
         f.species.push(species_from_u8(d.u8()?)?);
         f.x.push(d.f32()?);
         f.y.push(d.f32()?);
-        f.vx.push(d.f32()?);
-        f.vy.push(d.f32()?);
+        let vx = d.f32()?;
+        let vy = d.f32()?;
+        f.vx.push(vx);
+        f.vy.push(vy);
+        f.heading.push(vy.atan2(vx));
+        f.facing.push(if vx < 0.0 { -1 } else { 1 });
+        f.walk_phase.push(0.0);
+        f.moving.push(false);
         f.energy.push(d.f32()?);
         f.max_energy.push(d.f32()?);
         f.age_days.push(d.f32()?);
