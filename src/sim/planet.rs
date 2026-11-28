@@ -88,11 +88,24 @@ impl Biome {
 
 pub struct Planet {
     pub elevation: Vec<f32>,
+    /// Climatological baseline moisture from terrain generation. This is the
+    /// static "where the world is normally wet" field; it is NOT daily weather.
     pub moisture: Vec<f32>,
     pub base_temp: Vec<f32>,
     pub temp: Vec<f32>,
     pub biomass: Vec<f32>,
     pub ore: Vec<f32>,
+    /// Dynamic daily rainfall intensity (0..~1), rewritten by WeatherSystem.
+    pub rainfall: Vec<f32>,
+    /// Plant-available water in the top soil (0..soil capacity).
+    pub soil_moisture: Vec<f32>,
+    /// Slow-moving soil fertility (0.02..1). Fire, erosion, overgrazing and
+    /// prolonged drought reduce it; recovery is intentionally very slow.
+    pub soil_fertility: Vec<f32>,
+    /// Local flood water depth proxy (0..1), from rainfall/runoff excess.
+    pub standing_water: Vec<f32>,
+    /// Active fire intensity per tile (0..1). 0 means no fire.
+    pub fire: Vec<f32>,
     pub road: Vec<u8>,
     pub biome: Vec<Biome>,
     pub river: Vec<bool>,
@@ -248,6 +261,33 @@ impl Planet {
             }
         }
 
+        // Initial soil state: moist lowlands start wetter, deserts start dry.
+        // These are approximations; WeatherSystem integrates the real balance.
+        let mut rainfall = vec![0.0_f32; len];
+        let mut soil_moisture = vec![0.0_f32; len];
+        let mut soil_fertility = vec![0.0_f32; len];
+        let standing_water = vec![0.0_f32; len];
+        let fire = vec![0.0_f32; len];
+        for i in 0..len {
+            let cap = soil_capacity(biome[i], river[i]);
+            rainfall[i] = if biome[i].is_water() {
+                0.0
+            } else {
+                (moisture[i] * 0.35).clamp(0.0, 1.0)
+            };
+            soil_moisture[i] = if biome[i].is_water() {
+                1.0
+            } else {
+                (moisture[i] * 0.80 * cap).clamp(0.0, cap)
+            };
+            soil_fertility[i] = if biome[i].is_water() {
+                0.0
+            } else {
+                (0.55 + 0.40 * biome[i].carrying_capacity() + if river[i] { 0.05 } else { 0.0 })
+                    .clamp(0.35, 0.98)
+            };
+        }
+
         let mut planet = Self {
             elevation,
             moisture,
@@ -255,6 +295,11 @@ impl Planet {
             temp,
             biomass,
             ore,
+            rainfall,
+            soil_moisture,
+            soil_fertility,
+            standing_water,
+            fire,
             road,
             biome,
             river,
@@ -275,6 +320,8 @@ impl Planet {
         let base_temp = &self.base_temp;
         let biome = &self.biome;
         let river = &self.river;
+        let soil = &self.soil_moisture;
+        let fertility = &self.soil_fertility;
 
         let stats: (f64, f64) = self
             .temp
@@ -296,16 +343,23 @@ impl Planet {
 
                     let b = biome[idx];
                     if !b.is_water() {
-                        let mut cap = b.carrying_capacity();
+                        // Fertility is the slow "can this land still support
+                        // plants" term. Drought/fire/overgrazing lower it.
+                        let mut cap = b.carrying_capacity() * (0.32 + 0.68 * fertility[idx]);
                         if river[idx] {
                             cap = (cap + 0.25).min(1.0);
                         }
                         let temp_factor = ((t + 4.0) / 22.0).clamp(0.05, 1.15);
+                        // Soil moisture controls how fast the remaining
+                        // vegetation can regrow. This is a bulk approximation,
+                        // not a per-species water model.
+                        let water_factor = (0.18 + 0.95 * soil[idx]).clamp(0.06, 1.10);
                         let cur = b_row[x];
                         if cur < cap {
                             let regen = 0.045
                                 * cap
                                 * temp_factor
+                                * water_factor
                                 * growth_dt
                                 * (1.0 - cur / cap.max(0.001));
                             b_row[x] = (cur + regen).min(cap);
@@ -358,6 +412,15 @@ impl Planet {
         let avail = self.biomass[idx];
         let eaten = avail.min(amount);
         self.biomass[idx] = avail - eaten;
+        // Overgrazing pressure is concentrated when the soil is already dry.
+        // This is a coarse stocking-pressure proxy, not a herd model, but it
+        // gives a slow feedback from heavy foraging to desertification.
+        let dryness = ((0.35 - self.soil_moisture[idx]) / 0.35).clamp(0.0, 1.0);
+        if dryness > 0.0 {
+            self.soil_fertility[idx] =
+                (self.soil_fertility[idx] - eaten * 0.0014 * dryness).max(0.02);
+            self.soil_moisture[idx] = (self.soil_moisture[idx] - eaten * 0.0005 * dryness).max(0.0);
+        }
         eaten
     }
 
@@ -731,6 +794,27 @@ impl OffworldMap {
             }
         }
         out
+    }
+}
+
+/// Approximate water-holding capacity of the top soil for a tile.
+/// Rivers and forests hold more; deserts, rock and snow hold less.
+pub fn soil_capacity(biome: Biome, river: bool) -> f32 {
+    let base: f32 = match biome {
+        Biome::DeepOcean | Biome::ShallowWater | Biome::SnowPeak => 0.0,
+        Biome::Mountain => 0.30,
+        Biome::Desert => 0.34,
+        Biome::Beach => 0.40,
+        Biome::Tundra => 0.52,
+        Biome::Savanna => 0.58,
+        Biome::Taiga => 0.76,
+        Biome::Grassland => 0.72,
+        Biome::Forest => 0.88,
+    };
+    if river {
+        (base + 0.14).min(1.0)
+    } else {
+        base
     }
 }
 

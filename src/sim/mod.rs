@@ -10,6 +10,8 @@ pub mod proto_language;
 pub mod social;
 pub mod solar_system;
 pub mod space;
+pub mod weather;
+pub mod world_save;
 
 use beings::BeingsWorld;
 use brain::Discovery;
@@ -21,6 +23,7 @@ use solar_system::SolarSystem;
 use space::SpaceProgram;
 use std::collections::VecDeque;
 use std::time::Instant;
+use weather::WeatherSystem;
 
 #[derive(Clone, Copy, Debug)]
 pub struct TelemetrySample {
@@ -40,6 +43,7 @@ pub struct Simulation {
     pub fauna: FaunaWorld,
     pub beings: BeingsWorld,
     pub hazards: HazardsSystem,
+    pub weather: WeatherSystem,
     pub civ: CivilizationSystem,
     pub space: SpaceProgram,
 
@@ -74,6 +78,7 @@ impl Simulation {
         let fauna = FaunaWorld::new(seed, &planet, 2200, 520);
         let beings = BeingsWorld::new(seed, &planet, 380);
         let hazards = HazardsSystem::new(seed);
+        let weather = WeatherSystem::new(seed, &planet);
         let civ = CivilizationSystem::new(seed);
         let space = SpaceProgram::new(seed);
 
@@ -84,6 +89,7 @@ impl Simulation {
             fauna,
             beings,
             hazards,
+            weather,
             civ,
             space,
             elapsed_days: 0.0,
@@ -109,6 +115,17 @@ impl Simulation {
 
     pub fn save_learning(&self) -> std::io::Result<()> {
         persistence::save(&persistence::default_path(), &self.beings)
+    }
+
+    pub fn save_world(&self, path: impl AsRef<std::path::Path>) -> std::io::Result<()> {
+        world_save::save_world(path, self)
+    }
+
+    pub fn load_world(path: impl AsRef<std::path::Path>) -> std::io::Result<Self> {
+        let seed = world_save::read_world_seed(&path)?;
+        let mut sim = Self::new_fresh(seed);
+        world_save::load_world(&path, &mut sim)?;
+        Ok(sim)
     }
 
     pub fn reset(&mut self, new_seed: u64) {
@@ -140,6 +157,14 @@ impl Simulation {
         self.solar.step(target_days);
         self.planet
             .update(target_days as f32, self.solar.earth_season_factor);
+        // Climate runs after the temperature/growth baseline and before the
+        // subsystems that consume biomass. Its effects are written into Planet.
+        self.weather.step(
+            &mut self.planet,
+            target_days as f32,
+            year,
+            self.solar.earth_season_factor,
+        );
         self.hazards.step(
             &mut self.planet,
             target_days as f32,

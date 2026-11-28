@@ -229,16 +229,30 @@ impl HazardsSystem {
                             planet.temp[idx] += 36.0 * falloff * d.intensity;
                             planet.biomass[idx] =
                                 (planet.biomass[idx] - 0.30 * falloff * dt_days).max(0.0);
+                            // Scorched ground loses soil fertility as well.
+                            planet.soil_fertility[idx] =
+                                (planet.soil_fertility[idx] - 0.0015 * falloff * dt_days).max(0.02);
                         }
                         DisasterKind::Drought => {
                             planet.temp[idx] += 14.0 * falloff * d.intensity;
                             planet.biomass[idx] =
                                 (planet.biomass[idx] - 0.07 * falloff * dt_days).max(0.0);
+                            // Keep the disaster system consistent with the
+                            // climate layer: drought removes soil water.
+                            planet.soil_moisture[idx] = (planet.soil_moisture[idx]
+                                - 0.020 * falloff * d.intensity * dt_days)
+                                .max(0.0);
+                            planet.soil_fertility[idx] =
+                                (planet.soil_fertility[idx] - 0.0004 * falloff * dt_days).max(0.02);
                         }
                         DisasterKind::Blizzard => {
                             planet.temp[idx] -= 26.0 * falloff * d.intensity;
                             planet.biomass[idx] =
                                 (planet.biomass[idx] - 0.03 * falloff * dt_days).max(0.0);
+                            // Snowmelt/saturation is represented by a small
+                            // moisture gain, not a separate snow model.
+                            planet.soil_moisture[idx] =
+                                (planet.soil_moisture[idx] + 0.004 * falloff * dt_days).min(1.0);
                         }
                     }
                 }
