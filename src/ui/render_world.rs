@@ -11,13 +11,35 @@ use crate::sim::planet::{Biome, Planet, GRID_H, GRID_W};
 use crate::sim::space::{OffworldBldKind, SpaceProgram};
 use crate::sim::weather::WeatherSystem;
 use crate::ui::pixel_sprites::{
-    variant_hash, BuildingOverlay, GroundDetail, SpriteAtlas, WealthTier,
+    variant_hash, BuildingMaterial, BuildingOverlay, GroundDetail, SpriteAtlas, WealthTier,
 };
 use eframe::egui::{self, Color32, Pos2, Rect, Stroke, Vec2};
 use std::collections::HashMap;
 
 const UV_NORMAL: Rect = Rect::from_min_max(Pos2::new(0.0, 0.0), Pos2::new(1.0, 1.0));
 const UV_FLIP_X: Rect = Rect::from_min_max(Pos2::new(1.0, 0.0), Pos2::new(0.0, 1.0));
+
+/// Below this zoom the sprite is left as a readable map icon. Above it the
+/// renderer paints a real roof/facade volume over the flat sprite.
+const BUILDING_VOLUME_MIN_ZOOM: f32 = 4.5;
+/// The cutaway interior is still reserved for true close-up inspection.
+const BUILDING_CUTAWAY_ZOOM: f32 = 12.0;
+const BUILDING_ROOF_TEXTURE_ZOOM: f32 = 5.6;
+const BUILDING_CHIMNEY_ZOOM: f32 = 6.0;
+const BUILDING_WINDOW_ZOOM: f32 = 7.5;
+/// Hard per-building bound for painter calls made by the 2.5D layer. The
+/// helper tests below walk every building/material/culture/wealth/zoom case.
+const MAX_BUILDING_OVERLAY_DRAWS: usize = 38;
+const VOLUME_BUILDING_KINDS: [BuildingKind; 8] = [
+    BuildingKind::Hut,
+    BuildingKind::House,
+    BuildingKind::Estate,
+    BuildingKind::Clinic,
+    BuildingKind::Academy,
+    BuildingKind::Workshop,
+    BuildingKind::Lab,
+    BuildingKind::Market,
+];
 
 pub fn context_color(ctx: CommContext) -> Color32 {
     match ctx {
@@ -422,6 +444,807 @@ fn draw_building_interior(
     }
 }
 
+// --- 2.5D building volumes --------------------------------------------------
+// The packed sprite is still the silhouette/outline layer. These helpers add a
+// deterministic roof + south/east facade on top of it so a building reads as a
+// solid volume at medium zoom instead of a top-down billboard. All geometry is
+// derived from the same rect/style, which keeps doors, banners, chimneys,
+// smoke and scaffolding attached to the visible surfaces.
+
+type Rgb = [u8; 3];
+
+fn mix3(a: Rgb, b: Rgb, t: f32) -> Rgb {
+    let t = t.clamp(0.0, 1.0);
+    [
+        (a[0] as f32 + (b[0] as f32 - a[0] as f32) * t) as u8,
+        (a[1] as f32 + (b[1] as f32 - a[1] as f32) * t) as u8,
+        (a[2] as f32 + (b[2] as f32 - a[2] as f32) * t) as u8,
+    ]
+}
+
+fn rgb_color(c: Rgb) -> Color32 {
+    Color32::from_rgb(c[0], c[1], c[2])
+}
+
+fn rgba_color(c: Rgb, a: u8) -> Color32 {
+    Color32::from_rgba_unmultiplied(c[0], c[1], c[2], a)
+}
+
+fn lerp_pos(a: Pos2, b: Pos2, t: f32) -> Pos2 {
+    let t = t.clamp(0.0, 1.0);
+    Pos2::new(a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t)
+}
+
+#[inline]
+fn building_has_volume(kind: BuildingKind) -> bool {
+    VOLUME_BUILDING_KINDS.contains(&kind)
+}
+
+/// Per-building visual size. Footprint aspect is compensated so a long
+/// multi-tile estate/market keeps the same apparent tile scale instead of being
+/// squeezed into the old square billboard and clipped by its neighbours.
+fn building_visual_size(zoom: f32, b: &Building) -> Vec2 {
+    let fw = b.footprint.w.max(1) as f32;
+    let fh = b.footprint.h.max(1) as f32;
+    let long = fw.max(fh);
+    let span = b.footprint_tiles.max(long).max(1.0);
+    let base = (zoom * 2.5 * span.powf(0.6)).clamp(11.0, 72.0);
+    Vec2::new(
+        (base * (0.84 + 0.16 * (fw / long))).clamp(10.0, 84.0),
+        (base * (0.84 + 0.16 * (fh / long))).clamp(10.0, 84.0),
+    )
+}
+
+/// Roof pitch/eave/palette for the visible volume. Material drives the base
+/// silhouette, culture and era bend it, wealth adds trim/height, and a stable
+/// per-building jitter prevents rows of identical roofs.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct RoofStyle {
+    pitch: f32,
+    eave_overhang: f32,
+    facade_depth: f32,
+    side_depth: f32,
+    side_lift: f32,
+    ridge_inset: f32,
+    wall: Rgb,
+    wall_side: Rgb,
+    wall_light: Rgb,
+    roof: Rgb,
+    roof_side: Rgb,
+    roof_shadow: Rgb,
+    roof_light: Rgb,
+    trim: Rgb,
+    door: Rgb,
+    glass: Rgb,
+    glass_glint: Rgb,
+    outline: Rgb,
+}
+
+fn roof_style_for(
+    kind: BuildingKind,
+    material: BuildingMaterial,
+    culture: CultureStyle,
+    wealth: WealthTier,
+    era: TechEra,
+    seed: u32,
+) -> RoofStyle {
+    let wealth_i = wealth.index() as f32;
+    let era_i = era as u8 as f32;
+    let jitter = |salt: u32| -> f32 {
+        let h = variant_hash((seed as u64).wrapping_mul(0x9E37_79B9) ^ salt as u64);
+        (h & 0xffff) as f32 / 65535.0 - 0.5
+    };
+
+    let base_pitch = match material {
+        BuildingMaterial::Thatch => 0.50,
+        BuildingMaterial::Timber => 0.44,
+        BuildingMaterial::Brick => 0.38,
+        BuildingMaterial::Stone => 0.33,
+        BuildingMaterial::Concrete => 0.24,
+        BuildingMaterial::SteelGlass => 0.18,
+    };
+    let culture_pitch = match culture {
+        CultureStyle::Timberland => 0.012,
+        CultureStyle::Sunstone => -0.045,
+        CultureStyle::Verdant => 0.0,
+        CultureStyle::Highland => 0.045,
+    };
+    let kind_pitch = match kind {
+        BuildingKind::Estate => 0.02,
+        BuildingKind::Market => 0.015,
+        BuildingKind::Workshop => 0.01,
+        BuildingKind::Academy => -0.01,
+        BuildingKind::Lab => -0.03,
+        _ => 0.0,
+    };
+    let pitch = (base_pitch + culture_pitch + kind_pitch - era_i * 0.0025
+        + wealth_i * 0.006
+        + jitter(0x11) * 0.02)
+        .clamp(0.14, 0.58);
+
+    let kind_depth = match kind {
+        BuildingKind::Hut => 0.22,
+        BuildingKind::House => 0.26,
+        BuildingKind::Estate => 0.32,
+        BuildingKind::Clinic => 0.28,
+        BuildingKind::Academy => 0.31,
+        BuildingKind::Workshop => 0.27,
+        BuildingKind::Lab => 0.33,
+        BuildingKind::Market => 0.25,
+        BuildingKind::Launchpad => 0.16,
+        BuildingKind::FarmPlot => 0.10,
+        BuildingKind::Hearth => 0.12,
+    };
+    let facade_depth =
+        (kind_depth + era_i * 0.004 + wealth_i * 0.012 + jitter(0x22) * 0.012).clamp(0.16, 0.38);
+
+    let eave_overhang = (0.035
+        + wealth_i * 0.008
+        + match culture {
+            CultureStyle::Timberland => 0.010,
+            CultureStyle::Sunstone => 0.016,
+            CultureStyle::Verdant => 0.012,
+            CultureStyle::Highland => 0.006,
+        }
+        + match kind {
+            BuildingKind::Market | BuildingKind::Estate => 0.008,
+            _ => 0.0,
+        })
+    .clamp(0.03, 0.085);
+
+    let side_depth = (0.11
+        + wealth_i * 0.018
+        + match culture {
+            CultureStyle::Timberland => 0.0,
+            CultureStyle::Sunstone => -0.012,
+            CultureStyle::Verdant => 0.008,
+            CultureStyle::Highland => 0.022,
+        }
+        + match kind {
+            BuildingKind::Estate | BuildingKind::Market => 0.025,
+            BuildingKind::Lab => 0.015,
+            _ => 0.0,
+        })
+    .clamp(0.07, 0.22);
+    let side_lift = (0.035 + side_depth * 0.4).clamp(0.035, 0.11);
+    let ridge_inset = (0.13 + (1.0 - pitch) * 0.24 + wealth_i * 0.008).clamp(0.12, 0.34);
+
+    let culture_wall = match culture {
+        CultureStyle::Timberland => [150, 106, 64],
+        CultureStyle::Sunstone => [222, 190, 136],
+        CultureStyle::Verdant => [172, 142, 94],
+        CultureStyle::Highland => [146, 148, 152],
+    };
+    let culture_roof = match culture {
+        CultureStyle::Timberland => [92, 64, 42],
+        CultureStyle::Sunstone => [196, 136, 76],
+        CultureStyle::Verdant => [128, 138, 62],
+        CultureStyle::Highland => [80, 96, 118],
+    };
+    let (wall_base, roof_base) = match material {
+        BuildingMaterial::Thatch => (
+            mix3(culture_wall, [168, 122, 68], 0.25),
+            mix3([178, 146, 84], culture_roof, 0.18),
+        ),
+        BuildingMaterial::Timber => ([224, 208, 176], mix3(culture_roof, [92, 64, 42], 0.35)),
+        BuildingMaterial::Brick => (
+            mix3([158, 84, 60], culture_wall, 0.12),
+            mix3(culture_roof, [164, 84, 60], 0.48),
+        ),
+        BuildingMaterial::Stone => (
+            mix3([136, 138, 142], culture_wall, 0.13),
+            mix3(culture_roof, [102, 106, 114], 0.38),
+        ),
+        BuildingMaterial::Concrete => (mix3([176, 178, 180], culture_wall, 0.10), [150, 152, 156]),
+        BuildingMaterial::SteelGlass => (mix3([92, 106, 120], culture_wall, 0.08), [74, 90, 108]),
+    };
+    let wall = mix3(wall_base, [242, 232, 212], wealth_i * 0.018);
+    let roof = mix3(roof_base, [240, 232, 212], wealth_i * 0.022);
+    let trim = if material == BuildingMaterial::SteelGlass {
+        [128, 180, 198]
+    } else {
+        match wealth {
+            WealthTier::Humble => [104, 68, 42],
+            WealthTier::Comfortable => [214, 180, 92],
+            WealthTier::Wealthy => [248, 214, 108],
+        }
+    };
+    let glass = if material.index() >= BuildingMaterial::Concrete.index() {
+        [84, 134, 154]
+    } else {
+        [66, 84, 96]
+    };
+
+    RoofStyle {
+        pitch,
+        eave_overhang,
+        facade_depth,
+        side_depth,
+        side_lift,
+        ridge_inset,
+        wall,
+        wall_side: mix3(wall, [32, 34, 42], 0.30),
+        wall_light: mix3(wall, [250, 244, 226], 0.20),
+        roof,
+        roof_side: mix3(roof, [24, 28, 36], 0.32),
+        roof_shadow: mix3(roof, [18, 20, 26], 0.55),
+        roof_light: mix3(roof, [246, 240, 224], 0.28 + wealth_i * 0.05),
+        trim,
+        door: [52, 32, 18],
+        glass,
+        glass_glint: [196, 230, 238],
+        outline: [26, 22, 26],
+    }
+}
+
+/// Pixel-space roof measurements. Kept separate from drawing so geometry can
+/// be tested across the whole material/culture/wealth matrix.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct RoofGeometry {
+    facade_depth_px: f32,
+    eave_overhang_px: f32,
+    roof_rise_px: f32,
+    side_depth_px: f32,
+    side_lift_px: f32,
+    ridge_inset_px: f32,
+}
+
+fn roof_geometry(width: f32, height: f32, style: &RoofStyle) -> RoofGeometry {
+    let width = width.max(1.0);
+    let height = height.max(1.0);
+    RoofGeometry {
+        facade_depth_px: (height * style.facade_depth).clamp(3.0, (height * 0.45).max(3.0)),
+        eave_overhang_px: (width * style.eave_overhang).max(0.5),
+        roof_rise_px: (width * style.pitch).clamp(2.0, (height * 0.58).max(2.0)),
+        side_depth_px: (width * style.side_depth).max(0.5),
+        side_lift_px: (height * style.side_lift).clamp(1.0, (height * 0.14).max(1.0)),
+        ridge_inset_px: (width * style.ridge_inset).clamp(1.0, (width * 0.42).max(1.0)),
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct BuildingVolume {
+    style: RoofStyle,
+    geom: RoofGeometry,
+    rect: Rect,
+    left: f32,
+    right: f32,
+    base_y: f32,
+    eave_y: f32,
+    ridge_y: f32,
+    eave_left: f32,
+    eave_right: f32,
+    ridge_l: Pos2,
+    ridge_r: Pos2,
+}
+
+impl BuildingVolume {
+    fn new(rect: Rect, style: RoofStyle) -> Self {
+        let geom = roof_geometry(rect.width(), rect.height(), &style);
+        let left = rect.left() + rect.width() * 0.055;
+        let right = rect.right() - rect.width() * 0.055;
+        let base_y = rect.bottom() - rect.height() * 0.035;
+        let eave_y = base_y - geom.facade_depth_px;
+        let ridge_y = eave_y - geom.roof_rise_px;
+        let eave_left = left - geom.eave_overhang_px;
+        let eave_right = right + geom.eave_overhang_px;
+        let shift = geom.side_depth_px * 0.45;
+        let mut ridge_lx = left + geom.ridge_inset_px + shift;
+        let mut ridge_rx = right - geom.ridge_inset_px + shift;
+        if ridge_lx >= ridge_rx - 1.0 {
+            let mid = (left + right) * 0.5 + shift;
+            ridge_lx = mid - 1.0;
+            ridge_rx = mid + 1.0;
+        }
+        Self {
+            style,
+            geom,
+            rect,
+            left,
+            right,
+            base_y,
+            eave_y,
+            ridge_y,
+            eave_left,
+            eave_right,
+            ridge_l: Pos2::new(ridge_lx, ridge_y),
+            ridge_r: Pos2::new(ridge_rx, ridge_y),
+        }
+    }
+
+    fn width(&self) -> f32 {
+        self.right - self.left
+    }
+
+    fn facade(&self) -> Rect {
+        Rect::from_min_max(
+            Pos2::new(self.left, self.eave_y),
+            Pos2::new(self.right, self.base_y),
+        )
+    }
+
+    fn foundation_shadow(&self) -> Rect {
+        let pad = (self.width() * 0.04).max(1.0);
+        Rect::from_min_max(
+            Pos2::new(
+                self.eave_left - pad,
+                self.base_y - self.rect.height() * 0.005,
+            ),
+            Pos2::new(
+                self.eave_right + self.geom.side_depth_px + pad,
+                self.base_y + self.rect.height() * 0.055,
+            ),
+        )
+    }
+
+    /// Dark rear roof/attic plane. It also masks the old flat sprite roof, so
+    /// low-pitch material variants never leak a second silhouette above the
+    /// new ridge.
+    fn roof_underlay(&self) -> [Pos2; 4] {
+        let top = self.rect.top() + self.rect.height() * 0.025;
+        [
+            Pos2::new(self.eave_left, self.eave_y),
+            Pos2::new(self.left, top),
+            Pos2::new(self.right + self.geom.side_depth_px, top),
+            Pos2::new(self.eave_right, self.eave_y),
+        ]
+    }
+
+    fn south_roof(&self) -> [Pos2; 4] {
+        [
+            Pos2::new(self.eave_left, self.eave_y),
+            Pos2::new(self.eave_right, self.eave_y),
+            self.ridge_r,
+            self.ridge_l,
+        ]
+    }
+
+    fn east_roof(&self) -> [Pos2; 3] {
+        [
+            Pos2::new(self.eave_right, self.eave_y),
+            Pos2::new(
+                self.eave_right + self.geom.side_depth_px,
+                self.eave_y - self.geom.side_lift_px,
+            ),
+            self.ridge_r,
+        ]
+    }
+
+    fn east_facade(&self) -> [Pos2; 4] {
+        [
+            Pos2::new(self.right, self.base_y),
+            Pos2::new(
+                self.right + self.geom.side_depth_px,
+                self.base_y - self.geom.side_lift_px,
+            ),
+            Pos2::new(
+                self.right + self.geom.side_depth_px,
+                self.eave_y - self.geom.side_lift_px,
+            ),
+            Pos2::new(self.right, self.eave_y),
+        ]
+    }
+
+    fn roof_row(&self, t: f32) -> [Pos2; 2] {
+        [
+            lerp_pos(Pos2::new(self.eave_left, self.eave_y), self.ridge_l, t),
+            lerp_pos(Pos2::new(self.eave_right, self.eave_y), self.ridge_r, t),
+        ]
+    }
+
+    /// Door stays on the camera-facing south wall even when the simulation
+    /// entrance is on the hidden north/west side. Its horizontal tile position
+    /// is preserved and clamped inside the facade so it can never clip.
+    fn door_rect(&self, b: &Building) -> Rect {
+        let fw = b.footprint.w.max(1) as f32;
+        let rel = ((b.door.0 - b.footprint.x) as f32 + 0.5) / fw;
+        let width = (self.width() / fw * 0.65).clamp(2.0, self.width() * 0.18);
+        let height = (self.facade().height() * 0.58).clamp(2.5, self.rect.height() * 0.20);
+        let anchor = self.left + rel.clamp(0.0, 1.0) * self.width();
+        let cx = anchor.clamp(self.left + width * 0.6, self.right - width * 0.6);
+        let bottom = self.base_y - self.rect.height() * 0.012;
+        Rect::from_min_max(
+            Pos2::new(cx - width * 0.5, bottom - height),
+            Pos2::new(cx + width * 0.5, bottom),
+        )
+    }
+
+    fn banner_rect(&self, seed: u32) -> Rect {
+        let fh = self.facade().height();
+        let bw = (self.width() * 0.11).clamp(2.0, 6.0);
+        let bh = (fh * 0.52).clamp(2.0, self.rect.height() * 0.16);
+        let x = if seed & 1 == 0 {
+            self.left + self.width() * 0.12
+        } else {
+            self.right - self.width() * 0.12 - bw
+        };
+        let top = self.eave_y + fh * 0.10;
+        let bottom = (top + bh).min(self.base_y - 1.0).max(top + 1.0);
+        Rect::from_min_max(Pos2::new(x, top), Pos2::new(x + bw, bottom))
+    }
+
+    fn chimney_rect(&self, seed: u32) -> Rect {
+        let t = 0.58 + ((seed >> 3) & 3) as f32 * 0.06;
+        let x = self.ridge_l.x + (self.ridge_r.x - self.ridge_l.x) * t;
+        let w = (self.width() * 0.10).clamp(2.0, 5.0);
+        let top = self.ridge_y - self.rect.height() * 0.12;
+        let bottom = self.ridge_y + self.rect.height() * 0.03;
+        Rect::from_min_max(Pos2::new(x - w * 0.5, top), Pos2::new(x + w * 0.5, bottom))
+    }
+
+    fn chimney_top(&self, seed: u32) -> Pos2 {
+        let r = self.chimney_rect(seed);
+        Pos2::new(r.center().x, r.top())
+    }
+
+    fn bounds(&self) -> Rect {
+        Rect::from_min_max(
+            Pos2::new(self.eave_left, self.ridge_y - self.rect.height() * 0.10),
+            Pos2::new(
+                self.eave_right + self.geom.side_depth_px,
+                self.base_y + self.rect.height() * 0.05,
+            ),
+        )
+    }
+}
+
+/// Draw-count model used by the tests. Keeping the arithmetic beside the
+/// renderer makes accidental shape explosions visible in review.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct BuildingDrawBudget {
+    shell: usize,
+    finish: usize,
+    construction: usize,
+    images: usize,
+}
+
+impl BuildingDrawBudget {
+    fn total(self) -> usize {
+        self.shell + self.finish + self.construction + self.images
+    }
+}
+
+fn volume_shell_draw_count(kind: BuildingKind, zoom: f32) -> usize {
+    let mut n = 14; // shadow, 2 walls, plinth, highlight, underlay, 2 roof faces, 2 ridge, 2 eaves
+    if zoom >= BUILDING_ROOF_TEXTURE_ZOOM {
+        n += 2;
+    }
+    if zoom >= BUILDING_WINDOW_ZOOM {
+        n += 4;
+    }
+    if zoom >= BUILDING_CHIMNEY_ZOOM && matches!(kind, BuildingKind::House | BuildingKind::Workshop)
+    {
+        n += 2;
+    }
+    n
+}
+
+fn building_draw_budget(
+    kind: BuildingKind,
+    zoom: f32,
+    under_construction: bool,
+) -> BuildingDrawBudget {
+    if !building_has_volume(kind)
+        || zoom < BUILDING_VOLUME_MIN_ZOOM
+        || (!under_construction && zoom >= BUILDING_CUTAWAY_ZOOM)
+    {
+        return BuildingDrawBudget::default();
+    }
+    let shell = volume_shell_draw_count(kind, zoom);
+    if under_construction {
+        return BuildingDrawBudget {
+            shell,
+            finish: 0,
+            construction: 14,
+            images: 1,
+        };
+    }
+    let mut finish = 5; // door (3) + faction banner (2)
+    if zoom >= BUILDING_CHIMNEY_ZOOM && matches!(kind, BuildingKind::House | BuildingKind::Workshop)
+    {
+        finish += 2; // two smoke puffs
+    }
+    BuildingDrawBudget {
+        shell,
+        finish,
+        construction: 0,
+        images: 2, // damage/climate overlays, at most soot + cracks
+    }
+}
+
+fn draw_building_volume_shell(
+    painter: &egui::Painter,
+    volume: &BuildingVolume,
+    kind: BuildingKind,
+    zoom: f32,
+    seed: u32,
+) -> usize {
+    let style = &volume.style;
+    let outline = Stroke::new(0.7, rgba_color(style.outline, 210));
+    let rect = volume.rect;
+    let mut draws = 0usize;
+
+    painter.rect_filled(
+        volume.foundation_shadow(),
+        (rect.width() * 0.10).max(1.0),
+        Color32::from_black_alpha(64),
+    );
+    draws += 1;
+
+    painter.add(egui::Shape::convex_polygon(
+        volume.east_facade().to_vec(),
+        rgb_color(style.wall_side),
+        outline,
+    ));
+    draws += 1;
+
+    let facade = volume.facade();
+    painter.rect_filled(facade, 0.0, rgb_color(style.wall));
+    painter.rect_stroke(facade, 0.0, outline, egui::StrokeKind::Inside);
+    draws += 1;
+
+    let plinth_h = (rect.height() * 0.035).max(1.0);
+    painter.rect_filled(
+        Rect::from_min_max(
+            Pos2::new(volume.left, volume.base_y - plinth_h),
+            Pos2::new(volume.right + volume.geom.side_depth_px, volume.base_y),
+        ),
+        0.0,
+        rgb_color(style.roof_shadow),
+    );
+    draws += 1;
+    painter.line_segment(
+        [
+            Pos2::new(volume.left + 0.7, volume.eave_y + 0.7),
+            Pos2::new(volume.left + 0.7, volume.base_y - plinth_h),
+        ],
+        Stroke::new(0.8, rgba_color(style.wall_light, 210)),
+    );
+    draws += 1;
+
+    painter.add(egui::Shape::convex_polygon(
+        volume.roof_underlay().to_vec(),
+        rgb_color(style.roof_shadow),
+        outline,
+    ));
+    draws += 1;
+
+    painter.add(egui::Shape::convex_polygon(
+        volume.south_roof().to_vec(),
+        rgb_color(style.roof),
+        outline,
+    ));
+    draws += 1;
+    painter.add(egui::Shape::convex_polygon(
+        volume.east_roof().to_vec(),
+        rgb_color(style.roof_side),
+        outline,
+    ));
+    draws += 1;
+
+    if zoom >= BUILDING_ROOF_TEXTURE_ZOOM {
+        for t in [0.34, 0.68] {
+            let [a, b] = volume.roof_row(t);
+            painter.line_segment([a, b], Stroke::new(0.7, rgba_color(style.roof_shadow, 115)));
+            draws += 1;
+        }
+    }
+
+    painter.line_segment(
+        [
+            Pos2::new(volume.eave_left, volume.eave_y),
+            Pos2::new(volume.eave_right, volume.eave_y),
+        ],
+        Stroke::new(1.2, rgb_color(mix3(style.trim, style.roof_light, 0.35))),
+    );
+    draws += 1;
+    painter.line_segment(
+        [
+            Pos2::new(volume.eave_right, volume.eave_y),
+            Pos2::new(
+                volume.eave_right + volume.geom.side_depth_px,
+                volume.eave_y - volume.geom.side_lift_px,
+            ),
+        ],
+        Stroke::new(1.0, rgb_color(style.roof_shadow)),
+    );
+    draws += 1;
+
+    painter.line_segment(
+        [
+            volume.ridge_l + Vec2::new(0.0, 1.0),
+            volume.ridge_r + Vec2::new(0.0, 1.0),
+        ],
+        Stroke::new(1.8, rgb_color(style.roof_shadow)),
+    );
+    draws += 1;
+    painter.line_segment(
+        [volume.ridge_l, volume.ridge_r],
+        Stroke::new(1.0, rgb_color(style.roof_light)),
+    );
+    draws += 1;
+
+    if zoom >= BUILDING_WINDOW_ZOOM {
+        let fh = facade.height();
+        let ww = (volume.width() * 0.10).clamp(1.6, 4.5);
+        let wh = (fh * 0.24).clamp(1.4, 4.0);
+        let top = volume.eave_y + fh * 0.12;
+        for side in [0.22_f32, 0.78_f32] {
+            let cx = volume.left + volume.width() * side;
+            let win = Rect::from_min_size(Pos2::new(cx - ww * 0.5, top), Vec2::new(ww, wh));
+            painter.rect_filled(win, 0.0, rgb_color(style.glass));
+            draws += 1;
+            painter.line_segment(
+                [
+                    Pos2::new(win.left() + 0.5, win.top() + 0.5),
+                    Pos2::new(win.right() - 0.5, win.top() + 0.5),
+                ],
+                Stroke::new(0.7, rgb_color(style.glass_glint)),
+            );
+            draws += 1;
+        }
+    }
+
+    if zoom >= BUILDING_CHIMNEY_ZOOM && matches!(kind, BuildingKind::House | BuildingKind::Workshop)
+    {
+        let chimney = volume.chimney_rect(seed);
+        painter.rect_filled(chimney, 0.0, rgb_color(style.wall_side));
+        draws += 1;
+        painter.line_segment(
+            [chimney.left_top(), chimney.right_top()],
+            Stroke::new(1.0, rgb_color(style.roof_light)),
+        );
+        draws += 1;
+    }
+
+    debug_assert!(draws <= volume_shell_draw_count(kind, zoom));
+    draws
+}
+
+fn draw_volume_door(painter: &egui::Painter, volume: &BuildingVolume, b: &Building) -> usize {
+    let door = volume.door_rect(b);
+    let style = &volume.style;
+    painter.rect_filled(door, 0.0, rgba_color(style.outline, 235));
+    painter.rect_filled(door.shrink(0.55), 0.0, rgb_color(style.door));
+    painter.circle_filled(
+        Pos2::new(door.right() - door.width() * 0.25, door.center().y),
+        (door.width() * 0.08).clamp(0.6, 1.2),
+        rgb_color([230, 196, 96]),
+    );
+    3
+}
+
+fn draw_volume_banner(
+    painter: &egui::Painter,
+    volume: &BuildingVolume,
+    seed: u32,
+    faction: Color32,
+) -> usize {
+    let banner = volume.banner_rect(seed);
+    let pole_x = banner.left() - 0.8;
+    painter.line_segment(
+        [
+            Pos2::new(pole_x, banner.top() - 1.5),
+            Pos2::new(pole_x, banner.bottom() + 1.0),
+        ],
+        Stroke::new(1.0, rgb_color(volume.style.door)),
+    );
+    painter.rect_filled(banner, 0.0, faction);
+    2
+}
+
+fn draw_chimney_smoke(
+    painter: &egui::Painter,
+    volume: &BuildingVolume,
+    b: &Building,
+    anim_time: f32,
+    seed: u32,
+) -> usize {
+    let anchor = volume.chimney_top(seed);
+    for k in 0..2 {
+        let phase = (anim_time * 0.85 + b.id as f32 * 0.37 + k as f32 * 0.5).fract();
+        let p = anchor
+            + Vec2::new(
+                phase * 3.0 + k as f32 * 1.2,
+                -phase * volume.rect.height() * 0.32 - k as f32 * 2.0,
+            );
+        let a = ((1.0 - phase) * 105.0) as u8;
+        painter.circle_filled(
+            p,
+            (1.3 + phase * 2.0).min(4.0),
+            Color32::from_rgba_unmultiplied(215, 220, 230, a),
+        );
+    }
+    2
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_construction_site(
+    painter: &egui::Painter,
+    atlas: &SpriteAtlas,
+    b: &Building,
+    b_rect: Rect,
+    volume: Option<&BuildingVolume>,
+    progress: f32,
+    mat_progress: f32,
+    anim_time: f32,
+) {
+    let frame = volume.map(|v| v.bounds()).unwrap_or(b_rect);
+    let scaffold = Color32::from_rgb(190, 146, 82);
+    painter.rect_stroke(
+        frame,
+        0.0,
+        Stroke::new(1.2, scaffold),
+        egui::StrokeKind::Outside,
+    );
+    let overlay = atlas.construction_overlay(progress);
+    painter.image(overlay.texture.id(), frame, overlay.uv, Color32::WHITE);
+
+    if let Some(v) = volume {
+        let top = v.ridge_y - v.rect.height() * 0.04;
+        for x in [v.eave_left + 1.0, v.eave_right - 1.0, v.ridge_l.x] {
+            painter.line_segment(
+                [Pos2::new(x, v.base_y), Pos2::new(x, top)],
+                Stroke::new(1.0, Color32::from_rgb(146, 102, 58)),
+            );
+        }
+        for y in [v.base_y - (v.base_y - top) * 0.35, v.eave_y] {
+            painter.line_segment(
+                [
+                    Pos2::new(v.eave_left, y),
+                    Pos2::new(v.eave_right + v.geom.side_depth_px, y),
+                ],
+                Stroke::new(0.9, Color32::from_rgb(112, 78, 44)),
+            );
+        }
+        painter.line_segment(
+            [
+                Pos2::new(v.eave_left, v.base_y),
+                Pos2::new(v.eave_right, top + (v.base_y - top) * 0.25),
+            ],
+            Stroke::new(0.7, Color32::from_rgb(188, 142, 86)),
+        );
+    }
+
+    let bar = Rect::from_min_size(
+        Pos2::new(frame.left(), frame.bottom() + 2.0),
+        Vec2::new(frame.width(), 2.0),
+    );
+    painter.rect_filled(bar, 0.0, Color32::from_rgb(30, 26, 22));
+    painter.rect_filled(
+        Rect::from_min_size(bar.min, Vec2::new(bar.width() * progress, 2.0)),
+        0.0,
+        Color32::from_rgb(120, 220, 120),
+    );
+    let mat_bar = Rect::from_min_size(
+        Pos2::new(frame.left(), frame.bottom() + 5.0),
+        Vec2::new(frame.width(), 2.0),
+    );
+    painter.rect_filled(mat_bar, 0.0, Color32::from_rgb(26, 30, 38));
+    painter.rect_filled(
+        Rect::from_min_size(mat_bar.min, Vec2::new(mat_bar.width() * mat_progress, 2.0)),
+        0.0,
+        Color32::from_rgb(105, 170, 235),
+    );
+    let dust_base = volume
+        .map(|v| Pos2::new(v.left + v.width() * 0.5, v.base_y))
+        .unwrap_or(b_rect.center());
+    let dust_w = volume.map(|v| v.width()).unwrap_or(b_rect.width());
+    for k in 0..3 {
+        let phase = (anim_time * 1.7 + k as f32 * 0.37 + b.id as f32 * 0.11).fract();
+        let dust = dust_base
+            + Vec2::new(
+                (k as f32 - 1.0) * dust_w * 0.18,
+                b_rect.height() * 0.36 - phase * b_rect.height() * 0.32,
+            );
+        painter.circle_filled(
+            dust,
+            (1.0 + phase * 2.2).max(1.0),
+            Color32::from_rgba_unmultiplied(196, 178, 148, ((1.0 - phase) * 80.0) as u8),
+        );
+    }
+}
+
 pub fn draw_villages_and_buildings(
     painter: &egui::Painter,
     atlas: &SpriteAtlas,
@@ -495,13 +1318,17 @@ pub fn draw_villages_and_buildings(
                 let bx = map_rect.left() + b.x * zoom;
                 let by = map_rect.top() + b.y * zoom;
                 let bp = Pos2::new(bx, by);
-                let b_sz = Vec2::splat(
-                    (zoom * 2.5 * b.footprint_tiles.max(1.0).powf(0.6)).clamp(11.0, 72.0),
-                );
-                if !view_rect.expand(60.0).contains(bp) {
+                let b_sz = building_visual_size(zoom, b);
+                // Volumes grow upward/right by eaves, side depth and smoke, so
+                // cull with the visible envelope instead of the old point.
+                if !view_rect
+                    .expand(b_sz.x.max(b_sz.y) * 0.5 + 32.0)
+                    .contains(bp)
+                {
                     continue;
                 }
                 let wealth = building_wealth_tier(t, b);
+                let seed = variant_hash(b.id as u64);
                 let frame = atlas.building_variant(b.kind, t.era, t.culture, wealth);
                 let b_rect = Rect::from_center_size(bp, b_sz);
                 painter.rect_filled(
@@ -518,6 +1345,20 @@ pub fn draw_villages_and_buildings(
                     (1.0 - b.construction_left / b.construction_total.max(0.1)).clamp(0.0, 1.0)
                 } else {
                     1.0
+                };
+
+                // Medium zoom gets a real volume. The cutaway keeps priority for
+                // finished buildings at close range, but unfinished sites still
+                // use the volume so scaffolding can wrap the emerging shell.
+                let volume = if building_has_volume(b.kind)
+                    && zoom >= BUILDING_VOLUME_MIN_ZOOM
+                    && (under_construction || zoom < BUILDING_CUTAWAY_ZOOM)
+                {
+                    let material = atlas.building_material(b.kind, t.era, wealth);
+                    let style = roof_style_for(b.kind, material, t.culture, wealth, t.era, seed);
+                    Some(BuildingVolume::new(b_rect, style))
+                } else {
+                    None
                 };
 
                 // Real reserved footprint. This is the tile rectangle that
@@ -545,7 +1386,9 @@ pub fn draw_villages_and_buildings(
 
                 if under_construction {
                     // Grow the composite upward from its foundation instead of
-                    // showing a finished roof over a dirt lot.
+                    // showing a finished roof over a dirt lot. The 2.5D shell is
+                    // clipped to the same bottom-anchored reveal, so the roof
+                    // only appears once construction actually reaches it.
                     let visible = 0.28 + 0.72 * progress;
                     painter.image(
                         frame.texture.id(),
@@ -554,69 +1397,32 @@ pub fn draw_villages_and_buildings(
                         Color32::WHITE,
                     );
 
-                    // Settlement scaffolding: outline, scaffold overlay, build
-                    // progress, delivered-material progress and dust.
-                    let r = Rect::from_center_size(bp, b_sz);
-                    let scaffold = Color32::from_rgb(190, 146, 82);
-                    painter.rect_stroke(
-                        r,
-                        0.0,
-                        Stroke::new(1.2, scaffold),
-                        egui::StrokeKind::Outside,
-                    );
-                    let scaffold = atlas.construction_overlay(progress);
-                    painter.image(scaffold.texture.id(), b_rect, scaffold.uv, Color32::WHITE);
+                    if let Some(v) = volume.as_ref() {
+                        let reveal = bottom_anchored_rect(v.bounds(), visible);
+                        let clipped = painter.with_clip_rect(reveal);
+                        draw_building_volume_shell(&clipped, v, b.kind, zoom, seed);
+                    }
 
-                    let bar = Rect::from_min_size(
-                        Pos2::new(b_rect.left(), b_rect.bottom() + 2.0),
-                        Vec2::new(b_rect.width(), 2.0),
-                    );
-                    painter.rect_filled(bar, 0.0, Color32::from_rgb(30, 26, 22));
-                    painter.rect_filled(
-                        Rect::from_min_size(bar.min, Vec2::new(bar.width() * progress, 2.0)),
-                        0.0,
-                        Color32::from_rgb(120, 220, 120),
-                    );
-                    // Second bar: material deliveries already on site.
                     let mat_total = b.materials_required().max(0.1);
                     let mat_progress = (b.delivered_materials() / mat_total).clamp(0.0, 1.0);
-                    let mat_bar = Rect::from_min_size(
-                        Pos2::new(r.left(), r.bottom() + 5.0),
-                        Vec2::new(r.width(), 2.0),
+                    draw_construction_site(
+                        painter,
+                        atlas,
+                        b,
+                        b_rect,
+                        volume.as_ref(),
+                        progress,
+                        mat_progress,
+                        anim_time,
                     );
-                    painter.rect_filled(mat_bar, 0.0, Color32::from_rgb(26, 30, 38));
-                    painter.rect_filled(
-                        Rect::from_min_size(
-                            mat_bar.min,
-                            Vec2::new(mat_bar.width() * mat_progress, 2.0),
-                        ),
-                        0.0,
-                        Color32::from_rgb(105, 170, 235),
-                    );
-                    for k in 0..3 {
-                        let phase =
-                            (anim_time * 1.7 + k as f32 * 0.37 + b.id as f32 * 0.11).fract();
-                        let dust = bp
-                            + Vec2::new(
-                                (k as f32 - 1.0) * b_sz.x * 0.18,
-                                b_sz.y * 0.36 - phase * b_sz.y * 0.32,
-                            );
-                        painter.circle_filled(
-                            dust,
-                            (1.0 + phase * 2.2).max(1.0),
-                            Color32::from_rgba_unmultiplied(
-                                196,
-                                178,
-                                148,
-                                ((1.0 - phase) * 80.0) as u8,
-                            ),
-                        );
-                    }
                 } else {
                     painter.image(frame.texture.id(), b_rect, frame.uv, Color32::WHITE);
 
+                    if let Some(v) = volume.as_ref() {
+                        draw_building_volume_shell(painter, v, b.kind, zoom, seed);
+                    }
+
                     if zoom >= 3.4 {
-                        let seed = variant_hash(b.id as u64);
                         if tribe_at_war(civ, t.id) {
                             // Real wars leave a deterministic subset of the
                             // settlement visibly scorched and cracked.
@@ -656,7 +1462,7 @@ pub fn draw_villages_and_buildings(
                     // the citizens currently occupying them are visible indoors.
                     // Only reveal the interior at true close-up; at medium zoom
                     // the facade/roof must remain intact instead of a flat box.
-                    if b.is_operational() && zoom >= 1000.0 {
+                    if b.is_operational() && zoom >= BUILDING_CUTAWAY_ZOOM {
                         draw_building_interior(
                             painter,
                             atlas,
@@ -669,53 +1475,66 @@ pub fn draw_villages_and_buildings(
                         );
                     }
 
-                    // Actual door tile from the building footprint/orientation.
-                    let door_rel =
-                        Vec2::new(
-                            (b.door.0 - b.footprint.x) as f32 + 0.5,
-                            (b.door.1 - b.footprint.y) as f32 + 0.5,
-                        ) / Vec2::new(b.footprint.w.max(1) as f32, b.footprint.h.max(1) as f32);
-                    let door_center =
-                        bp + Vec2::new((door_rel.x - 0.5) * b_sz.x, (door_rel.y - 0.5) * b_sz.y);
-                    let vertical_door = matches!(
-                        b.orientation,
-                        crate::sim::civilization::Orientation::North
-                            | crate::sim::civilization::Orientation::South
-                    );
-                    let door_sz = if vertical_door {
-                        Vec2::new((b_sz.x * 0.22).max(2.0), (b_sz.y * 0.14).max(2.0))
-                    } else {
-                        Vec2::new((b_sz.x * 0.14).max(2.0), (b_sz.y * 0.22).max(2.0))
-                    };
-                    let door = Rect::from_center_size(door_center, door_sz);
-                    painter.rect_filled(door, 0.0, Color32::from_rgb(52, 32, 18));
-                    painter.rect_filled(
-                        Rect::from_center_size(
-                            door.center() + Vec2::new(door.width() * 0.28, 0.0),
-                            Vec2::splat((door.width() * 0.16).max(1.0)),
-                        ),
-                        0.0,
-                        Color32::from_rgb(230, 196, 96),
-                    );
+                    if let Some(v) = volume.as_ref() {
+                        draw_volume_door(painter, v, b);
+                    } else if !matches!(
+                        b.kind,
+                        BuildingKind::Hearth | BuildingKind::FarmPlot | BuildingKind::Launchpad
+                    ) {
+                        // Legacy top-down door, kept for the close-up cutaway and
+                        // the far-out icon zooms. The medium-zoom volume path
+                        // above projects it onto the facade instead.
+                        let door_rel =
+                            Vec2::new(
+                                (b.door.0 - b.footprint.x) as f32 + 0.5,
+                                (b.door.1 - b.footprint.y) as f32 + 0.5,
+                            ) / Vec2::new(b.footprint.w.max(1) as f32, b.footprint.h.max(1) as f32);
+                        let door_center = bp
+                            + Vec2::new((door_rel.x - 0.5) * b_sz.x, (door_rel.y - 0.5) * b_sz.y);
+                        let vertical_door = matches!(
+                            b.orientation,
+                            crate::sim::civilization::Orientation::North
+                                | crate::sim::civilization::Orientation::South
+                        );
+                        let door_sz = if vertical_door {
+                            Vec2::new((b_sz.x * 0.22).max(2.0), (b_sz.y * 0.14).max(2.0))
+                        } else {
+                            Vec2::new((b_sz.x * 0.14).max(2.0), (b_sz.y * 0.22).max(2.0))
+                        };
+                        let door = Rect::from_center_size(door_center, door_sz);
+                        painter.rect_filled(door, 0.0, Color32::from_rgb(52, 32, 18));
+                        painter.rect_filled(
+                            Rect::from_center_size(
+                                door.center() + Vec2::new(door.width() * 0.28, 0.0),
+                                Vec2::splat((door.width() * 0.16).max(1.0)),
+                            ),
+                            0.0,
+                            Color32::from_rgb(230, 196, 96),
+                        );
+                    }
                 }
 
                 // Faction banner: the same architecture, visibly owned by a
                 // different civilization. Hidden while the scaffold is up.
                 if !under_construction && zoom >= 3.6 {
-                    let pole = bp + Vec2::new(b_sz.x * 0.40, -b_sz.y * 0.48);
-                    let pole_base = pole + Vec2::new(0.0, b_sz.y * 0.24);
-                    painter.line_segment(
-                        [pole, pole_base],
-                        Stroke::new(1.2, Color32::from_rgb(74, 62, 48)),
-                    );
-                    painter.rect_filled(
-                        Rect::from_min_size(
-                            pole + Vec2::new(0.0, 1.0),
-                            Vec2::new((b_sz.x * 0.22).max(3.0), (b_sz.y * 0.12).max(2.0)),
-                        ),
-                        0.0,
-                        col,
-                    );
+                    if let Some(v) = volume.as_ref() {
+                        draw_volume_banner(painter, v, seed, col);
+                    } else {
+                        let pole = bp + Vec2::new(b_sz.x * 0.40, -b_sz.y * 0.48);
+                        let pole_base = pole + Vec2::new(0.0, b_sz.y * 0.24);
+                        painter.line_segment(
+                            [pole, pole_base],
+                            Stroke::new(1.2, Color32::from_rgb(74, 62, 48)),
+                        );
+                        painter.rect_filled(
+                            Rect::from_min_size(
+                                pole + Vec2::new(0.0, 1.0),
+                                Vec2::new((b_sz.x * 0.22).max(3.0), (b_sz.y * 0.12).max(2.0)),
+                            ),
+                            0.0,
+                            col,
+                        );
+                    }
                 }
 
                 // Animated warm firelight on Hearths & drifting chimney smoke on Houses/Workshops!
@@ -728,18 +1547,27 @@ pub fn draw_villages_and_buildings(
                     );
                 } else if !under_construction
                     && matches!(b.kind, BuildingKind::House | BuildingKind::Workshop)
-                    && zoom >= 6.0
+                    && zoom >= BUILDING_CHIMNEY_ZOOM
                 {
-                    let phase = (anim_time * 0.9 + b.id as f32 * 0.7).fract();
-                    let smoke_p =
-                        bp + Vec2::new(b_sz.x * 0.18 + phase * 5.0, -b_sz.y * 0.42 - phase * 12.0);
-                    let a = ((1.0 - phase) * 110.0) as u8;
-                    painter.circle_filled(
-                        smoke_p,
-                        (2.2 + phase * 3.0).min(6.0),
-                        Color32::from_rgba_unmultiplied(215, 220, 230, a),
-                    );
+                    if let Some(v) = volume.as_ref() {
+                        draw_chimney_smoke(painter, v, b, anim_time, seed);
+                    } else {
+                        let phase = (anim_time * 0.9 + b.id as f32 * 0.7).fract();
+                        let smoke_p = bp
+                            + Vec2::new(b_sz.x * 0.18 + phase * 5.0, -b_sz.y * 0.42 - phase * 12.0);
+                        let a = ((1.0 - phase) * 110.0) as u8;
+                        painter.circle_filled(
+                            smoke_p,
+                            (2.2 + phase * 3.0).min(6.0),
+                            Color32::from_rgba_unmultiplied(215, 220, 230, a),
+                        );
+                    }
                 }
+
+                debug_assert!(
+                    building_draw_budget(b.kind, zoom, under_construction).total()
+                        <= MAX_BUILDING_OVERLAY_DRAWS
+                );
             }
         } else {
             let sz = (zoom * 1.6).clamp(5.0, 10.0);
@@ -1723,5 +2551,295 @@ mod tests {
         let c = mix_rgb([20, 30, 40], [210, 210, 220], 0.5);
         assert!((c.r() as i32 - 115).abs() <= 1);
         assert!(mix_rgb([255, 255, 255], [0, 0, 0], 2.0) == Color32::BLACK);
+    }
+
+    #[test]
+    fn roof_geometry_is_deterministic() {
+        let style_a = roof_style_for(
+            BuildingKind::House,
+            BuildingMaterial::Timber,
+            CultureStyle::Timberland,
+            WealthTier::Comfortable,
+            TechEra::Agriculture,
+            77,
+        );
+        let style_b = roof_style_for(
+            BuildingKind::House,
+            BuildingMaterial::Timber,
+            CultureStyle::Timberland,
+            WealthTier::Comfortable,
+            TechEra::Agriculture,
+            77,
+        );
+        assert_eq!(style_a, style_b);
+
+        let a = roof_geometry(32.0, 32.0, &style_a);
+        let b = roof_geometry(32.0, 32.0, &style_b);
+        assert_eq!(a, b);
+        assert!(a.facade_depth_px >= 3.0);
+        assert!(a.eave_overhang_px > 0.0);
+        assert!(a.roof_rise_px > 0.0);
+        assert!(a.ridge_inset_px > 0.0);
+        assert!(a.side_depth_px > 0.0);
+        assert!(a.side_lift_px > 0.0);
+    }
+
+    #[test]
+    fn roof_pitch_and_colours_vary_with_material_culture_wealth() {
+        let thatch = roof_style_for(
+            BuildingKind::House,
+            BuildingMaterial::Thatch,
+            CultureStyle::Timberland,
+            WealthTier::Humble,
+            TechEra::StoneAndFire,
+            1,
+        );
+        let glass = roof_style_for(
+            BuildingKind::House,
+            BuildingMaterial::SteelGlass,
+            CultureStyle::Timberland,
+            WealthTier::Humble,
+            TechEra::Aerospace,
+            1,
+        );
+        assert!(thatch.pitch > glass.pitch + 0.15);
+        assert_ne!(thatch.roof, glass.roof);
+
+        let highland = roof_style_for(
+            BuildingKind::House,
+            BuildingMaterial::Timber,
+            CultureStyle::Highland,
+            WealthTier::Humble,
+            TechEra::Agriculture,
+            1,
+        );
+        let sunstone = roof_style_for(
+            BuildingKind::House,
+            BuildingMaterial::Timber,
+            CultureStyle::Sunstone,
+            WealthTier::Humble,
+            TechEra::Agriculture,
+            1,
+        );
+        assert!(highland.pitch > sunstone.pitch);
+        assert_ne!(highland.roof, sunstone.roof);
+
+        let poor = roof_style_for(
+            BuildingKind::House,
+            BuildingMaterial::Brick,
+            CultureStyle::Verdant,
+            WealthTier::Humble,
+            TechEra::Metallurgy,
+            3,
+        );
+        let rich = roof_style_for(
+            BuildingKind::House,
+            BuildingMaterial::Brick,
+            CultureStyle::Verdant,
+            WealthTier::Wealthy,
+            TechEra::Metallurgy,
+            3,
+        );
+        assert!(rich.facade_depth > poor.facade_depth);
+        assert_ne!(rich.trim, poor.trim);
+
+        let thatch_geo = roof_geometry(32.0, 32.0, &thatch);
+        let glass_geo = roof_geometry(32.0, 32.0, &glass);
+        assert!(thatch_geo.roof_rise_px > glass_geo.roof_rise_px);
+    }
+
+    #[test]
+    fn volume_keeps_door_banner_and_roof_inside_visual_bounds() {
+        let b = Building::completed(
+            7,
+            BuildingKind::Estate,
+            TileRect::new(10, 10, 3, 3),
+            crate::sim::civilization::Orientation::South,
+        );
+        let style = roof_style_for(
+            b.kind,
+            BuildingMaterial::Timber,
+            CultureStyle::Highland,
+            WealthTier::Wealthy,
+            TechEra::WritingAndSchools,
+            19,
+        );
+        let rect = Rect::from_center_size(Pos2::new(100.0, 100.0), Vec2::splat(48.0));
+        let volume = BuildingVolume::new(rect, style);
+
+        assert!(volume.eave_y < volume.base_y);
+        assert!(volume.ridge_y < volume.eave_y);
+        assert!(volume.ridge_l.x < volume.ridge_r.x);
+        assert!(volume.geom.facade_depth_px >= 3.0);
+        assert!(volume.geom.facade_depth_px <= rect.height() * 0.45 + 0.01);
+        assert!(volume.geom.roof_rise_px >= 2.0);
+        assert!(volume.geom.roof_rise_px <= rect.height() * 0.58 + 0.01);
+
+        let facade = volume.facade();
+        let door = volume.door_rect(&b);
+        assert!(door.left() >= facade.left() - 0.01);
+        assert!(door.right() <= facade.right() + 0.01);
+        assert!(door.top() >= facade.top() - 0.01);
+        assert!(door.bottom() <= facade.bottom() + 0.01);
+
+        let banner = volume.banner_rect(variant_hash(b.id as u64));
+        assert!(banner.left() >= facade.left() - 0.01);
+        assert!(banner.right() <= facade.right() + 0.01);
+        assert!(banner.top() >= facade.top() - 0.01);
+        assert!(banner.bottom() <= facade.bottom() + 0.01);
+
+        let chimney = volume.chimney_rect(variant_hash(b.id as u64));
+        assert!(chimney.top() < volume.ridge_y);
+        assert!(chimney.center().x >= volume.ridge_l.x);
+        assert!(chimney.center().x <= volume.ridge_r.x);
+
+        let expanded = rect.expand2(Vec2::new(rect.width() * 0.22, rect.height() * 0.10));
+        for p in volume
+            .roof_underlay()
+            .iter()
+            .chain(volume.south_roof().iter())
+            .chain(volume.east_roof().iter())
+            .chain(volume.east_facade().iter())
+        {
+            assert!(
+                expanded.contains(*p),
+                "roof/facade point escaped bounds: {p:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn door_and_banner_stay_inside_every_footprint_and_orientation() {
+        let orientations = [
+            crate::sim::civilization::Orientation::North,
+            crate::sim::civilization::Orientation::South,
+            crate::sim::civilization::Orientation::East,
+            crate::sim::civilization::Orientation::West,
+        ];
+        let footprints = [(1, 1), (2, 1), (1, 2), (3, 2), (4, 1), (1, 4), (4, 4)];
+        let style = roof_style_for(
+            BuildingKind::House,
+            BuildingMaterial::Timber,
+            CultureStyle::Timberland,
+            WealthTier::Comfortable,
+            TechEra::Agriculture,
+            41,
+        );
+        for (w, h) in footprints {
+            for orientation in orientations {
+                let b = Building::completed(
+                    9,
+                    BuildingKind::House,
+                    TileRect::new(5, 5, w, h),
+                    orientation,
+                );
+                let rect = Rect::from_center_size(Pos2::new(64.0, 64.0), Vec2::new(24.0, 30.0));
+                let volume = BuildingVolume::new(rect, style);
+                let facade = volume.facade();
+                let door = volume.door_rect(&b);
+                assert!(door.left() >= facade.left() - 0.01);
+                assert!(door.right() <= facade.right() + 0.01);
+                assert!(door.top() >= facade.top() - 0.01);
+                assert!(door.bottom() <= facade.bottom() + 0.01);
+                assert!(door.width() >= 2.0);
+                assert!(door.height() >= 2.5);
+
+                let banner = volume.banner_rect(variant_hash(b.id as u64));
+                assert!(banner.left() >= facade.left() - 0.01);
+                assert!(banner.right() <= facade.right() + 0.01);
+                assert!(banner.bottom() <= facade.bottom() + 0.01);
+                assert!(banner.top() >= facade.top() - 0.01);
+            }
+        }
+    }
+
+    #[test]
+    fn multi_tile_visual_size_follows_footprint_aspect() {
+        let wide = Building::completed(
+            1,
+            BuildingKind::Market,
+            TileRect::new(4, 4, 4, 1),
+            crate::sim::civilization::Orientation::South,
+        );
+        let tall = Building::completed(
+            2,
+            BuildingKind::Market,
+            TileRect::new(4, 4, 1, 4),
+            crate::sim::civilization::Orientation::South,
+        );
+        let wide_sz = building_visual_size(6.0, &wide);
+        let tall_sz = building_visual_size(6.0, &tall);
+        assert!(wide_sz.x > tall_sz.x);
+        assert!(tall_sz.y > wide_sz.y);
+    }
+
+    #[test]
+    fn overlay_draw_counts_are_bounded_and_lod_aware() {
+        let kinds = [
+            BuildingKind::Hearth,
+            BuildingKind::Hut,
+            BuildingKind::House,
+            BuildingKind::Estate,
+            BuildingKind::FarmPlot,
+            BuildingKind::Clinic,
+            BuildingKind::Academy,
+            BuildingKind::Workshop,
+            BuildingKind::Lab,
+            BuildingKind::Launchpad,
+            BuildingKind::Market,
+        ];
+        let cultures = [
+            CultureStyle::Timberland,
+            CultureStyle::Sunstone,
+            CultureStyle::Verdant,
+            CultureStyle::Highland,
+        ];
+        let zooms = [0.0, 2.2, 4.4, 4.5, 5.6, 6.0, 7.5, 11.9, 12.0, 20.0];
+
+        for kind in kinds {
+            for material in BuildingMaterial::ALL {
+                for culture in cultures {
+                    for wealth in WealthTier::ALL {
+                        let style = roof_style_for(
+                            kind,
+                            material,
+                            culture,
+                            wealth,
+                            TechEra::Engineering,
+                            12345,
+                        );
+                        let geo = roof_geometry(48.0, 42.0, &style);
+                        assert!(geo.facade_depth_px > 0.0);
+                        assert!(geo.roof_rise_px > 0.0);
+
+                        for zoom in zooms {
+                            for under_construction in [false, true] {
+                                let budget = building_draw_budget(kind, zoom, under_construction);
+                                assert!(
+                                    budget.total() <= MAX_BUILDING_OVERLAY_DRAWS,
+                                    "{kind:?} z={zoom} construction={under_construction} -> {} draws",
+                                    budget.total()
+                                );
+                                if !building_has_volume(kind) || zoom < BUILDING_VOLUME_MIN_ZOOM {
+                                    assert_eq!(budget.total(), 0);
+                                }
+                                if building_has_volume(kind)
+                                    && zoom >= BUILDING_VOLUME_MIN_ZOOM
+                                    && under_construction
+                                {
+                                    assert!(budget.total() > 0);
+                                }
+                                if building_has_volume(kind)
+                                    && !under_construction
+                                    && zoom >= BUILDING_CUTAWAY_ZOOM
+                                {
+                                    assert_eq!(budget.total(), 0);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 }
