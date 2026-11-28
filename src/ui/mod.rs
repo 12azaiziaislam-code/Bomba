@@ -90,6 +90,7 @@ pub struct GenesisApp {
     // Planet surface camera
     earth_center: Vec2,
     earth_zoom: f32,
+    earth_fit_pending: bool,
     surface_body_idx: usize,
     offworld_center: Vec2,
     offworld_zoom: f32,
@@ -164,6 +165,7 @@ impl GenesisApp {
             selected_body_idx: Some(3),
             earth_center: Vec2::new(GRID_W as f32 * 0.5, GRID_H as f32 * 0.5),
             earth_zoom: 0.95,
+            earth_fit_pending: true,
             surface_body_idx: 4,
             offworld_center: Vec2::new(PLANETARY_W as f32 * 0.5, PLANETARY_H as f32 * 0.5),
             offworld_zoom: 2.8,
@@ -245,6 +247,7 @@ impl GenesisApp {
         self.view_mode = ViewMode::EarthSurface;
         self.earth_center = Vec2::new(GRID_W as f32 * 0.5, GRID_H as f32 * 0.5);
         self.earth_zoom = 0.95;
+        self.earth_fit_pending = true;
         self.tex_dirty_timer = 1.0;
     }
 
@@ -627,7 +630,8 @@ impl eframe::App for GenesisApp {
 
         // Left Panel
         egui::SidePanel::left("telemetry_panel")
-            .default_width(292.0)
+            .default_width(260.0)
+            .width_range(220.0..=360.0)
             .frame(theme::panel_frame())
             .show(ctx, |ui| {
                 egui::ScrollArea::vertical().show(ui, |ui| {
@@ -1046,7 +1050,8 @@ impl eframe::App for GenesisApp {
 
         // Right Panel
         egui::SidePanel::right("inspector_panel")
-            .default_width(330.0)
+            .default_width(300.0)
+            .width_range(260.0..=420.0)
             .frame(theme::panel_frame())
             .show(ctx, |ui| {
                 egui::ScrollArea::vertical().show(ui, |ui| {
@@ -4105,6 +4110,16 @@ impl GenesisApp {
             }
         }
 
+        // On first entry, fit the map to cover the viewport so the world fills
+        // the panel instead of floating between empty black bands.
+        if self.earth_fit_pending && rect.width() > 80.0 && rect.height() > 80.0 {
+            let cover = (rect.width() / GRID_W as f32)
+                .max(rect.height() / GRID_H as f32)
+                * 1.02;
+            self.earth_zoom = self.earth_zoom.max(cover).clamp(0.55, MAX_DEEP_ZOOM);
+            self.earth_fit_pending = false;
+        }
+
         let painter = ui.painter_at(rect);
         let center_screen = rect.center();
         let map_w_px = GRID_W as f32 * self.earth_zoom;
@@ -4305,36 +4320,34 @@ impl GenesisApp {
         }
 
         let tier = ZoomTier::from_zoom(self.earth_zoom);
-        let stats = self.sim.world_map.streaming_stats();
         let hud = format!(
-            "{} LOD · {}/{} chunks · {} charted",
-            tier.label(),
-            stats.active,
-            crate::sim::world_map::MAX_ACTIVE_CHUNKS,
+            "{}   \u{2022}   {} CHUNKS CHARTED",
+            tier.label().to_uppercase(),
             self.sim.world_map.discovered_chunk_count()
         );
-        painter.text(
-            rect.left_bottom() + Vec2::new(8.0, -8.0),
-            egui::Align2::LEFT_BOTTOM,
-            hud,
-            egui::FontId::monospace(11.0),
-            Color32::from_rgb(190, 224, 255),
+        let chip_font = egui::FontId::monospace(10.5);
+        let chip_galley = painter.layout_no_wrap(
+            hud.clone(),
+            chip_font,
+            Color32::from_rgb(198, 226, 255),
         );
-        if let Some(lod) = self.last_terrain_stats.lod {
-            painter.text(
-                rect.left_bottom() + Vec2::new(8.0, -24.0),
-                egui::Align2::LEFT_BOTTOM,
-                format!(
-                    "2.5D {} \u{2022} {} cols / {} walls \u{2022} stride {}",
-                    lod.label(),
-                    self.last_terrain_stats.columns,
-                    self.last_terrain_stats.walls,
-                    self.last_terrain_stats.stride
-                ),
-                egui::FontId::monospace(10.0),
-                Color32::from_rgb(180, 212, 196),
-            );
-        }
+        let chip_size = chip_galley.size() + Vec2::new(18.0, 8.0);
+        let chip_rect = Rect::from_min_size(
+            rect.left_bottom() + Vec2::new(10.0, -10.0 - chip_size.y),
+            chip_size,
+        );
+        painter.rect_filled(
+            chip_rect,
+            egui::CornerRadius::same(4),
+            Color32::from_rgba_unmultiplied(6, 12, 22, 205),
+        );
+        painter.rect_stroke(
+            chip_rect,
+            egui::CornerRadius::same(4),
+            Stroke::new(1.0, Color32::from_rgba_unmultiplied(90, 140, 200, 120)),
+            egui::StrokeKind::Inside,
+        );
+        painter.galley(chip_rect.min + Vec2::new(9.0, 4.0), chip_galley, Color32::WHITE);
         if tier == ZoomTier::Interior {
             let layout = self
                 .sim

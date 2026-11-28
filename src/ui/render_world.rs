@@ -2755,12 +2755,18 @@ pub fn draw_weather_overlay(
     zoom: f32,
     anim_time: f32,
 ) {
+    // Only sample the part of the viewport that actually shows the map, so
+    // weather dots never spill into the black margins outside the world.
+    let sample = view_rect.intersect(map_rect);
+    if sample.width() <= 1.0 || sample.height() <= 1.0 {
+        return;
+    }
     let cols = 34;
     let rows = 20;
     for gy in 0..rows {
         for gx in 0..cols {
-            let sx = view_rect.left() + (gx as f32 + 0.5) / cols as f32 * view_rect.width();
-            let sy = view_rect.top() + (gy as f32 + 0.5) / rows as f32 * view_rect.height();
+            let sx = sample.left() + (gx as f32 + 0.5) / cols as f32 * sample.width();
+            let sy = sample.top() + (gy as f32 + 0.5) / rows as f32 * sample.height();
             let wx = ((sx - map_rect.left()) / zoom).rem_euclid(GRID_W as f32);
             let wy = ((sy - map_rect.top()) / zoom).clamp(0.0, (GRID_H - 1) as f32);
             let idx = planet.idx_at(wx, wy);
