@@ -10,29 +10,37 @@
 //!   "GENWRLD1" | u16 version | header | history | solar | planet | fauna |
 //!   beings | civilization | world-extensions (v4+) | space | hazards |
 //!   weather | knowledge | autonomy | infrastructure | agriculture |
-//!   underground | "ENDW"
+//!   underground | innovation (v9+) | "ENDW"
 //! (v4-v6 omit the weather/knowledge tail; v1-v7 omit the v8 systems tail.)
 //!
 //! Every collection is bounded on read. A corrupt, truncated or future-version
 //! file returns `io::Error` instead of panicking.
+//!
+//! v9 adds the per-being health block (immediately after `beings`), the cached
+//! autonomy intent inside each mind row, and the innovation-learning tail.
+//! Health/injury rows are aligned one-to-one with the being list: a length
+//! mismatch is treated as corruption instead of being silently padded.
 //!
 //! v8 size bounds (hard caps, real saves are far smaller):
 //!   autonomy  20_000 minds x ~0.75 KB  ~= 15 MB
 //!   infra      8_192 nodes + 32_768 links ~= 2.5 MB
 //!   agri      50_000 fields + 50_000 herds ~= 8.5 MB
 //!   caves     48 regions x 6_912 sparse cell diffs ~= 5.3 MB
+//!   health   200_000 beings x (37 B + up to 6 x 11 B) ~= 7.4 MB typical
+//!   innov     20_000 minds x ~115 B ~= 2.3 MB
 //! Underground stores only cells that differ from the deterministic generated
 //! baseline; pristine regions cost a fixed ~150-byte header.
 
-use crate::sim::beings::{BeingGenome, BeingsWorld, Personality};
+use crate::sim::beings::{BeingGenome, BeingsWorld, DeathCause, Personality};
 use crate::sim::brain::{ConnectionGene, NeuralBrain, NodeGene, NodeKind as BrainNodeKind};
 use crate::sim::agriculture::{
     AgricultureStats, Barn, CropKind, Field, GrowthStage, Herd, LivestockProducts, SoilNutrients,
 };
 use crate::sim::autonomy::{
-    Action as AutonomyAction, Aspiration, AutonomySystem, BeingMind, EventMemory, Goal, Memory,
-    MindRestore, NeedState, Outcome as AutonomyOutcome, PersonMemory, PlaceKind, PlaceMemory,
-    PlanStep, GOAL_COUNT, MAX_EVENTS, MAX_PLACES, MAX_PEOPLE, MAX_PLAN_STEPS, ROLE_COUNT,
+    Action as AutonomyAction, Aspiration, AutonomySystem, BeingMind, EventMemory, Goal,
+    Intent as AutonomyIntent, Memory, MindRestore, NeedState, Outcome as AutonomyOutcome,
+    PersonMemory, PlaceKind, PlaceMemory, PlanStep, GOAL_COUNT, MAX_EVENTS, MAX_PLACES,
+    MAX_PEOPLE, MAX_PLAN_STEPS, ROLE_COUNT,
 };
 use crate::sim::civilization::{
     Building, BuildingKind, BuildingRoom, BuildingRoomKind, CitizenRole, ConstructionStage,
@@ -52,6 +60,10 @@ use crate::sim::infrastructure::{
     InfraLink, InfraNode, LinkKind, NetworkKind, NodeKind as InfraNodeKind, VehicleFleet, NET_COUNT,
 };
 use crate::sim::institutions::{Institutions, Laws, Polity, Regime};
+use crate::sim::injury::{
+    BodyLocation, Injury, InjurySet, InjuryType, MAX_ACTIVE_INJURIES,
+};
+use crate::sim::innovation::{InnovationRestore, InnovationSystem, N_ACTIVITIES};
 use crate::sim::knowledge::{Book, KnowledgeWorld, Library, ACADEMY_SHELVES};
 use crate::sim::language::{CommContext, LanguageTracker, Lexicon, WordEntryStats, SYLLABLES};
 use crate::sim::planet::{GRID_H, GRID_W};
@@ -93,10 +105,12 @@ pub const WORLD_MAGIC: &[u8; 8] = b"GENWRLD1";
 /// and colony equipment/knowledge. v7 adds full climate episodes and the
 /// physical library/book knowledge layer. v8 adds the per-tile road surface
 /// class plus autonomy minds, the infrastructure graph, agriculture and
-/// underground mining state. v1-v7 files remain readable; old roads are
-/// re-derivable from their wear strength, missing extensions start empty and
-/// old saves re-derive technology conservatively from real institutions.
-pub const WORLD_VERSION: u16 = 8;
+/// underground mining state. v9 persists per-being health, wounds, injuries,
+/// shock/morale, pending death cause and innovation competence, and the cached
+/// autonomy intent. v1-v8 files remain readable; old roads are re-derivable
+/// from their wear strength, missing extensions start empty and old saves
+/// re-derive technology conservatively from real institutions.
+pub const WORLD_VERSION: u16 = 9;
 const MIN_WORLD_VERSION: u16 = 1;
 /// First version whose buildings carry the extended multi-tile block.
 const BUILDING_STATE_VERSION: u16 = 3;
@@ -118,6 +132,9 @@ const ROAD_SURFACE_VERSION: u16 = 8;
 /// the fixed v8 stream order is: road surface, then autonomy, infrastructure,
 /// agriculture and finally the underground mining state.
 const AUTONOMY_INFRA_AGRI_UNDERGROUND_VERSION: u16 = 8;
+/// First version with the per-being health block, cached autonomy intent and
+/// the innovation-learning tail.
+const HEALTH_INNOVATION_VERSION: u16 = 9;
 const END_MAGIC: &[u8; 4] = b"ENDW";
 
 const MAX_BEINGS: usize = 200_000;
@@ -149,6 +166,9 @@ const MAX_COLONISTS: usize = 10_000;
 // v8 sections. These mirror each system's own hard capacity; they only guard
 // against a corrupt length prefix.
 const MAX_AUTONOMY_MINDS: usize = 20_000;
+/// v9 innovation learning. Bounded like the autonomy table so the checkpoint
+/// stays compact even for very large populations.
+const MAX_INNOVATION_MINDS: usize = 20_000;
 const MAX_INFRA_NODES: usize = 8_192;
 const MAX_INFRA_LINKS: usize = 32_768;
 const MAX_INFRA_FLEETS: usize = 4_096;
@@ -413,6 +433,9 @@ fn write_world(path: impl AsRef<Path>, sim: &Simulation, version: u16) -> std::i
     write_planet(&mut e, sim, version)?;
     write_fauna(&mut e, &sim.fauna)?;
     write_beings(&mut e, &sim.beings)?;
+    if version >= HEALTH_INNOVATION_VERSION {
+        write_being_health(&mut e, &sim.beings)?;
+    }
     write_civ(&mut e, sim, version)?;
     if version >= WORLD_EXTENSION_VERSION {
         write_world_extensions(&mut e, sim)?;
@@ -426,10 +449,13 @@ fn write_world(path: impl AsRef<Path>, sim: &Simulation, version: u16) -> std::i
         write_institutions(&mut e, &sim.civ.institutions)?;
     }
     if version >= AUTONOMY_INFRA_AGRI_UNDERGROUND_VERSION {
-        write_autonomy(&mut e, &sim.beings.autonomy)?;
+        write_autonomy(&mut e, &sim.beings.autonomy, version)?;
         write_infrastructure(&mut e, &sim.civ.infrastructure)?;
         write_agriculture(&mut e, &sim.civ.agri)?;
         write_underground(&mut e, sim)?;
+    }
+    if version >= HEALTH_INNOVATION_VERSION {
+        write_innovation(&mut e, &sim.beings.innovation)?;
     }
     e.bytes(END_MAGIC)?;
     e.w.flush()
@@ -471,6 +497,9 @@ pub fn load_world(path: impl AsRef<Path>, sim: &mut Simulation) -> std::io::Resu
     read_planet(&mut d, sim, version)?;
     read_fauna(&mut d, sim)?;
     let beings = read_beings(&mut d, sim, version)?;
+    if version >= HEALTH_INNOVATION_VERSION {
+        read_being_health(&mut d, sim)?;
+    }
     read_civ(&mut d, sim, version)?;
     if version >= WORLD_EXTENSION_VERSION {
         read_world_extensions(&mut d, sim, version)?;
@@ -484,10 +513,13 @@ pub fn load_world(path: impl AsRef<Path>, sim: &mut Simulation) -> std::io::Resu
         read_institutions(&mut d, sim)?;
     }
     if version >= AUTONOMY_INFRA_AGRI_UNDERGROUND_VERSION {
-        read_autonomy(&mut d, sim)?;
+        read_autonomy(&mut d, sim, version)?;
         read_infrastructure(&mut d, sim)?;
         read_agriculture(&mut d, sim)?;
         read_underground(&mut d, sim)?;
+    }
+    if version >= HEALTH_INNOVATION_VERSION {
+        read_innovation(&mut d, sim)?;
     }
 
     let mut end = [0u8; 4];
@@ -507,8 +539,8 @@ pub fn load_world(path: impl AsRef<Path>, sim: &mut Simulation) -> std::io::Resu
         &sim.beings.culture,
         sim.seed,
     );
-    // Innovation skill/experiment state is not persisted; rebuild it by
-    // stable citizen id so per-being rows line up again after a load.
+    // v9 restores learned innovation rows above; older files have none. In
+    // both cases reconcile by stable citizen id so per-being rows line up.
     sim.beings.ensure_innovation_sync();
 
     sim.beings.spatial.rebuild(&sim.beings.x, &sim.beings.y);
@@ -1186,6 +1218,113 @@ fn read_beings<R: Read>(
     // the integration owner may add setters in beings.rs if id reuse matters.
     let _ = last_id;
     Ok(n)
+}
+
+fn death_cause_to_u8(cause: Option<DeathCause>) -> u8 {
+    match cause {
+        None => 0,
+        Some(c) => 1 + DeathCause::ALL.iter().position(|x| *x == c).unwrap_or(11) as u8,
+    }
+}
+
+fn death_cause_from_u8(v: u8) -> std::io::Result<Option<DeathCause>> {
+    match v {
+        0 => Ok(None),
+        1..=12 => Ok(Some(DeathCause::ALL[(v - 1) as usize])),
+        _ => Err(invalid("invalid death cause")),
+    }
+}
+
+fn injury_type_to_u8(v: InjuryType) -> u8 {
+    InjuryType::ALL.iter().position(|x| *x == v).unwrap_or(0) as u8
+}
+
+fn injury_type_from_u8(v: u8) -> std::io::Result<InjuryType> {
+    InjuryType::ALL
+        .get(v as usize)
+        .copied()
+        .ok_or_else(|| invalid("invalid injury type"))
+}
+
+fn body_location_to_u8(v: BodyLocation) -> u8 {
+    BodyLocation::ALL.iter().position(|x| *x == v).unwrap_or(0) as u8
+}
+
+fn body_location_from_u8(v: u8) -> std::io::Result<BodyLocation> {
+    BodyLocation::ALL
+        .get(v as usize)
+        .copied()
+        .ok_or_else(|| invalid("invalid injury location"))
+}
+
+/// v9 per-being health block. Rows are strictly aligned with the being list;
+/// `read_being_health` rejects a mismatched count instead of padding.
+fn write_being_health<W: Write>(e: &mut Enc<W>, b: &BeingsWorld) -> std::io::Result<()> {
+    let n = b.ids.len();
+    e.u32(n as u32)?;
+    for i in 0..n {
+        e.f32(b.health[i])?;
+        e.f32(b.wounds[i])?;
+        e.f32(b.bleeding[i])?;
+        e.f32(b.pain[i])?;
+        e.f32(b.shock[i])?;
+        e.f32(b.morale[i])?;
+        e.u8(death_cause_to_u8(b.death_cause[i]))?;
+        let injuries = &b.injuries[i];
+        let count = injuries.len().min(MAX_ACTIVE_INJURIES);
+        e.u8(count as u8)?;
+        for inj in injuries.iter().take(MAX_ACTIVE_INJURIES) {
+            e.u8(injury_type_to_u8(inj.kind))?;
+            e.u8(body_location_to_u8(inj.location))?;
+            e.f32(inj.severity)?;
+            e.f32(inj.age_days)?;
+            e.bool(inj.treated)?;
+        }
+    }
+    Ok(())
+}
+
+fn read_being_health<R: Read>(d: &mut Dec<R>, sim: &mut Simulation) -> std::io::Result<()> {
+    let n = d.count(MAX_BEINGS)?;
+    let b = &mut sim.beings;
+    if n != b.ids.len() {
+        return Err(invalid("health rows do not match being rows"));
+    }
+    b.health.clear();
+    b.wounds.clear();
+    b.bleeding.clear();
+    b.pain.clear();
+    b.shock.clear();
+    b.morale.clear();
+    b.injuries.clear();
+    b.death_cause.clear();
+    for _ in 0..n {
+        b.health.push(sanitize(d.f32()?, 0.0, 1.0));
+        b.wounds.push(sanitize(d.f32()?, 0.0, 1.0));
+        b.bleeding.push(sanitize(d.f32()?, 0.0, 1.0));
+        b.pain.push(sanitize(d.f32()?, 0.0, 1.0));
+        b.shock.push(sanitize(d.f32()?, 0.0, 1.0));
+        b.morale.push(sanitize(d.f32()?, 0.0, 1.0));
+        b.death_cause.push(death_cause_from_u8(d.u8()?)?);
+        let count = d.u8()? as usize;
+        if count > MAX_ACTIVE_INJURIES {
+            return Err(invalid("too many injuries for one being"));
+        }
+        let mut set = InjurySet::default();
+        for _ in 0..count {
+            let kind = injury_type_from_u8(d.u8()?)?;
+            let location = body_location_from_u8(d.u8()?)?;
+            let severity = sanitize(d.f32()?, 0.01, 1.0);
+            let age_days = sanitize(d.f32()?, 0.0, MAX_DAYS);
+            let treated = d.bool()?;
+            let mut injury = Injury::new(kind, location, severity);
+            injury.age_days = age_days;
+            injury.treated = treated;
+            set.add(injury);
+        }
+        b.injuries.push(set);
+    }
+    Ok(())
 }
 
 fn write_genome<W: Write>(e: &mut Enc<W>, g: &BeingGenome) -> std::io::Result<()> {
@@ -4547,7 +4686,11 @@ fn read_opt_outcome<R: Read>(d: &mut Dec<R>) -> std::io::Result<Option<AutonomyO
     }
 }
 
-fn write_autonomy<W: Write>(e: &mut Enc<W>, a: &AutonomySystem) -> std::io::Result<()> {
+fn write_autonomy<W: Write>(
+    e: &mut Enc<W>,
+    a: &AutonomySystem,
+    version: u16,
+) -> std::io::Result<()> {
     let n = a.len().min(MAX_AUTONOMY_MINDS);
     e.u32(n as u32)?;
     for i in 0..n {
@@ -4579,6 +4722,14 @@ fn write_autonomy<W: Write>(e: &mut Enc<W>, a: &AutonomySystem) -> std::io::Resu
         e.u32(m.replans)?;
         write_opt_pos(e, m.explore_target)?;
         write_opt_outcome(e, m.last_outcome)?;
+        if version >= HEALTH_INNOVATION_VERSION {
+            let intent = m.cached_intent();
+            e.u8(goal_to_u8(intent.goal))?;
+            e.u8(autonomy_action_to_u8(intent.action))?;
+            write_opt_pos(e, intent.target)?;
+            e.f32(intent.urgency)?;
+            e.u8(aspiration_to_u8(intent.aspiration))?;
+        }
 
         let place_count = m.memory.places.len().min(MAX_PLACES);
         e.u32(place_count as u32)?;
@@ -4626,7 +4777,11 @@ fn write_autonomy<W: Write>(e: &mut Enc<W>, a: &AutonomySystem) -> std::io::Resu
     Ok(())
 }
 
-fn read_autonomy<R: Read>(d: &mut Dec<R>, sim: &mut Simulation) -> std::io::Result<()> {
+fn read_autonomy<R: Read>(
+    d: &mut Dec<R>,
+    sim: &mut Simulation,
+    version: u16,
+) -> std::io::Result<()> {
     let n = d.count(MAX_AUTONOMY_MINDS)?;
     sim.beings.autonomy.clear();
     for i in 0..n {
@@ -4656,6 +4811,17 @@ fn read_autonomy<R: Read>(d: &mut Dec<R>, sim: &mut Simulation) -> std::io::Resu
         let replans = d.u32()?;
         let explore_target = read_opt_pos(d)?;
         let last_outcome = read_opt_outcome(d)?;
+        let intent = if version >= HEALTH_INNOVATION_VERSION {
+            Some(AutonomyIntent {
+                goal: goal_from_u8(d.u8()?)?,
+                action: autonomy_action_from_u8(d.u8()?)?,
+                target: read_opt_pos(d)?,
+                urgency: d.f32()?,
+                aspiration: aspiration_from_u8(d.u8()?)?,
+            })
+        } else {
+            None
+        };
 
         let place_count = d.count(MAX_PLACES)?;
         let mut places = Vec::with_capacity(place_count);
@@ -4752,6 +4918,7 @@ fn read_autonomy<R: Read>(d: &mut Dec<R>, sim: &mut Simulation) -> std::io::Resu
                 replans,
                 explore_target,
                 last_outcome,
+                intent,
             },
         );
         sim.beings.autonomy.push_restored(mind);
@@ -5346,6 +5513,85 @@ fn read_cell<R: Read>(d: &mut Dec<R>) -> std::io::Result<Cell> {
         natural: flags & 2 != 0,
         stress,
     })
+}
+
+fn write_innovation<W: Write>(
+    e: &mut Enc<W>,
+    s: &InnovationSystem,
+) -> std::io::Result<()> {
+    let n = s.len().min(MAX_INNOVATION_MINDS);
+    e.u32(n as u32)?;
+    for i in 0..n {
+        let Some(m) = s.mind(i) else {
+            return Err(invalid("innovation rows out of sync"));
+        };
+        e.u64(s.ids()[i])?;
+        for v in &m.propensity {
+            e.f32(*v)?;
+        }
+        for v in &m.competence {
+            e.f32(*v)?;
+        }
+        for v in &m.futility {
+            e.f32(*v)?;
+        }
+        e.bytes(&m.variant)?;
+        e.f32(m.cooldown_days)?;
+        e.u32(m.attempts)?;
+        e.u32(m.failures)?;
+        e.u32(m.discoveries)?;
+    }
+    e.u64(s.total_attempts)?;
+    e.u64(s.total_failures)?;
+    e.u64(s.total_discoveries)?;
+    e.u64(s.total_demonstrations)?;
+    e.u64(s.total_reachable_successes)
+}
+
+fn read_innovation<R: Read>(d: &mut Dec<R>, sim: &mut Simulation) -> std::io::Result<()> {
+    let n = d.count(MAX_INNOVATION_MINDS)?;
+    let innovation = &mut sim.beings.innovation;
+    innovation.clear();
+    for _ in 0..n {
+        let id = d.u64()?;
+        let mut propensity = [0.0f32; N_ACTIVITIES];
+        for v in &mut propensity {
+            *v = d.f32()?;
+        }
+        let mut competence = [0.0f32; N_ACTIVITIES];
+        for v in &mut competence {
+            *v = d.f32()?;
+        }
+        let mut futility = [0.0f32; N_ACTIVITIES];
+        for v in &mut futility {
+            *v = d.f32()?;
+        }
+        let mut variant = [0u8; N_ACTIVITIES];
+        d.r.read_exact(&mut variant)?;
+        let cooldown_days = d.f32()?;
+        let attempts = d.u32()?;
+        let failures = d.u32()?;
+        let discoveries = d.u32()?;
+        innovation.push_restored(
+            id,
+            InnovationRestore {
+                propensity,
+                competence,
+                futility,
+                variant,
+                cooldown_days,
+                attempts,
+                failures,
+                discoveries,
+            },
+        );
+    }
+    innovation.total_attempts = d.u64()?;
+    innovation.total_failures = d.u64()?;
+    innovation.total_discoveries = d.u64()?;
+    innovation.total_demonstrations = d.u64()?;
+    innovation.total_reachable_successes = d.u64()?;
+    Ok(())
 }
 
 fn write_underground<W: Write>(e: &mut Enc<W>, sim: &Simulation) -> std::io::Result<()> {
@@ -6302,6 +6548,162 @@ mod tests {
         let _ = std::fs::remove_file(&path);
     }
 
+    #[test]
+    fn health_and_injuries_round_trip() {
+        let path = temp_path("health_v9");
+        let mut sim = sample_sim();
+
+        sim.beings.health[0] = 0.37;
+        sim.beings.wounds[0] = 0.42;
+        sim.beings.bleeding[0] = 0.18;
+        sim.beings.pain[0] = 0.63;
+        sim.beings.shock[0] = 0.21;
+        sim.beings.morale[0] = 0.29;
+        sim.beings.death_cause[0] = Some(DeathCause::Bleeding);
+        let mut burn = Injury::new(InjuryType::Burn, BodyLocation::Arm, 0.42);
+        burn.age_days = 0.8;
+        burn.treated = true;
+        sim.beings.injuries[0].add(burn);
+        let mut stab = Injury::new(InjuryType::Stab, BodyLocation::Torso, 0.31);
+        stab.age_days = 1.25;
+        sim.beings.injuries[0].add(stab);
+
+        sim.beings.health[1] = 0.91;
+        sim.beings.morale[1] = 0.77;
+        let mut cut = Injury::new(InjuryType::Cut, BodyLocation::Leg, 0.12);
+        cut.age_days = 0.2;
+        sim.beings.injuries[1].add(cut);
+
+        save_world(&path, &sim).expect("save world");
+        let mut loaded = Simulation::new_fresh(sim.seed);
+        let n = load_world(&path, &mut loaded).expect("load world");
+        assert_eq!(n, sim.beings.len());
+
+        assert_eq!(loaded.beings.health[0], 0.37);
+        assert_eq!(loaded.beings.wounds[0], 0.42);
+        assert_eq!(loaded.beings.bleeding[0], 0.18);
+        assert_eq!(loaded.beings.pain[0], 0.63);
+        assert_eq!(loaded.beings.shock[0], 0.21);
+        assert_eq!(loaded.beings.morale[0], 0.29);
+        assert_eq!(loaded.beings.death_cause[0], Some(DeathCause::Bleeding));
+        assert_eq!(loaded.beings.health[1], 0.91);
+        assert_eq!(loaded.beings.morale[1], 0.77);
+
+        assert_eq!(loaded.beings.injuries[0].len(), 2);
+        let burned = loaded.beings.injuries[0]
+            .iter()
+            .find(|i| i.kind == InjuryType::Burn)
+            .expect("burn survived");
+        assert_eq!(burned.location, BodyLocation::Arm);
+        assert!((burned.severity - 0.42).abs() < 1e-6);
+        assert!((burned.age_days - 0.8).abs() < 1e-6);
+        assert!(burned.treated);
+        let stabbed = loaded.beings.injuries[0]
+            .iter()
+            .find(|i| i.kind == InjuryType::Stab)
+            .expect("stab survived");
+        assert_eq!(stabbed.location, BodyLocation::Torso);
+        assert!(!stabbed.treated);
+        assert_eq!(loaded.beings.injuries[1].len(), 1);
+
+        // Strict row alignment: every health row matches the being count.
+        assert_eq!(loaded.beings.health.len(), n);
+        assert_eq!(loaded.beings.injuries.len(), n);
+        assert_eq!(loaded.beings.death_cause.len(), n);
+
+        advance_frames(&mut loaded, 25);
+        assert_eq!(loaded.beings.health.len(), loaded.beings.ids.len());
+        assert_eq!(loaded.beings.injuries.len(), loaded.beings.ids.len());
+        for v in &loaded.beings.health {
+            assert!(v.is_finite() && (0.0..=1.0).contains(v));
+        }
+        for v in &loaded.beings.morale {
+            assert!(v.is_finite() && (0.0..=1.0).contains(v));
+        }
+        for set in &loaded.beings.injuries {
+            assert!(set.len() <= crate::sim::injury::MAX_ACTIVE_INJURIES);
+        }
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn innovation_learning_round_trip() {
+        let path = temp_path("innovation_v9");
+        let mut sim = sample_sim();
+        let id0 = sim.beings.ids[0];
+        {
+            let m = sim.beings.innovation.mind_mut(0).expect("innovation mind");
+            m.competence[0] = 0.73;
+            m.competence[3] = 0.21;
+            m.propensity[1] = 1.42;
+            m.futility[2] = 2.5;
+            m.variant[0] = 2;
+            m.variant[3] = 1;
+            m.cooldown_days = 0.75;
+            m.attempts = 9;
+            m.failures = 3;
+            m.discoveries = 2;
+        }
+        sim.beings.innovation.total_attempts = 9;
+        sim.beings.innovation.total_failures = 3;
+        sim.beings.innovation.total_discoveries = 2;
+        sim.beings.innovation.total_demonstrations = 4;
+        sim.beings.innovation.total_reachable_successes = 5;
+
+        // The cached autonomy decision is part of the same v9 tail.
+        let intent = sim
+            .beings
+            .autonomy
+            .tick(0, &crate::sim::autonomy::Situation::default(), 0.5, 5.0);
+
+        save_world(&path, &sim).expect("save world");
+        let mut loaded = Simulation::new_fresh(sim.seed);
+        let n = load_world(&path, &mut loaded).expect("load world");
+        assert_eq!(n, sim.beings.len());
+
+        assert_eq!(loaded.beings.innovation.ids()[0], id0);
+        let m = loaded.beings.innovation.mind(0).expect("restored mind");
+        assert!((m.competence[0] - 0.73).abs() < 1e-6);
+        assert!((m.competence[3] - 0.21).abs() < 1e-6);
+        assert!((m.propensity[1] - 1.42).abs() < 1e-6);
+        assert!((m.futility[2] - 2.5).abs() < 1e-6);
+        assert_eq!(m.variant[0], 2);
+        assert_eq!(m.variant[3], 1);
+        assert!((m.cooldown_days - 0.75).abs() < 1e-6);
+        assert_eq!((m.attempts, m.failures, m.discoveries), (9, 3, 2));
+        assert_eq!(loaded.beings.innovation.total_attempts, 9);
+        assert_eq!(loaded.beings.innovation.total_failures, 3);
+        assert_eq!(loaded.beings.innovation.total_discoveries, 2);
+        assert_eq!(loaded.beings.innovation.total_demonstrations, 4);
+        assert_eq!(loaded.beings.innovation.total_reachable_successes, 5);
+
+        let cached = loaded
+            .beings
+            .autonomy
+            .cached_intent(0)
+            .expect("cached intent");
+        assert_eq!(cached.goal, intent.goal);
+        assert_eq!(cached.action, intent.action);
+        assert_eq!(cached.aspiration, intent.aspiration);
+
+        assert_eq!(loaded.beings.innovation.len(), n);
+        advance_frames(&mut loaded, 25);
+        assert_eq!(
+            loaded.beings.innovation.len(),
+            loaded.beings.ids.len(),
+            "innovation rows drifted after advance"
+        );
+        for m in 0..loaded.beings.innovation.len() {
+            let mind = loaded.beings.innovation.mind(m).unwrap();
+            assert!(mind.competence.iter().all(|c| c.is_finite()));
+            assert!(mind.propensity.iter().all(|p| p.is_finite()));
+            assert!(mind.futility.iter().all(|f| f.is_finite()));
+        }
+
+        let _ = std::fs::remove_file(&path);
+    }
+
     fn advance_frames(sim: &mut Simulation, frames: usize) {
         sim.time_scale = 1_000.0;
         sim.paused = false;
@@ -6782,8 +7184,44 @@ mod tests {
             assert_eq!(len, n, "{name} row length drifted after load");
         }
         assert_eq!(loaded.beings.autonomy.len(), n);
+        assert_eq!(loaded.beings.innovation.len(), n);
+        assert_eq!(loaded.beings.innovation.ids(), loaded.beings.ids.as_slice());
 
         advance_frames(&mut loaded, 5);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn v8_files_load_without_v9_tail() {
+        let path = temp_path("legacy_v8");
+        let mut sim = sample_sim();
+        sim.beings.health[0] = 0.2;
+        sim.beings.morale[0] = 0.3;
+        sim.beings.death_cause[0] = Some(DeathCause::Wound);
+        sim.beings.injuries[0].add(Injury::new(
+            InjuryType::Crush,
+            BodyLocation::Torso,
+            0.6,
+        ));
+        if let Some(m) = sim.beings.innovation.mind_mut(0) {
+            m.competence[0] = 0.8;
+        }
+        write_world(&path, &sim, 8).expect("save v8 world");
+
+        let mut loaded = Simulation::new_fresh(sim.seed);
+        let n = load_world(&path, &mut loaded).expect("load v8 world");
+        assert_eq!(n, sim.beings.len());
+        // v8 never stored health: the conservative reset stays in place.
+        assert_eq!(loaded.beings.health[0], 1.0);
+        assert_eq!(loaded.beings.morale[0], 0.55);
+        assert_eq!(loaded.beings.death_cause[0], None);
+        assert!(loaded.beings.injuries[0].is_empty());
+        // v8 never stored innovation: rows are rebuilt by stable citizen id.
+        assert_eq!(loaded.beings.innovation.len(), n);
+        let fresh = loaded.beings.innovation.mind(0).expect("fresh mind");
+        assert_eq!(fresh.competence[0], 0.0);
+
+        advance_frames(&mut loaded, 10);
         let _ = std::fs::remove_file(&path);
     }
 
