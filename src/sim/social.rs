@@ -208,6 +208,25 @@ pub fn word_text(word: u16) -> String {
     format!("{}{}", a, b)
 }
 
+/// How readily customs (and therefore beliefs) can pass from one tribe to
+/// another. Shared words make a practice intelligible, trust makes it
+/// acceptable, and an active war closes the channel completely. Trade pacts
+/// are stronger contact than a shared border. This is deliberately a pure
+/// function so the culture layer can use the same rule everywhere.
+pub fn cultural_pressure(
+    comprehension: f32,
+    trust: f32,
+    trade_pact: bool,
+    at_war: bool,
+) -> f32 {
+    if at_war {
+        return 0.0;
+    }
+    let contact = if trade_pact { 1.0 } else { 0.45 };
+    ((comprehension.clamp(0.0, 1.0) * 0.55 + trust.clamp(0.0, 1.0) * 0.45) * contact)
+        .clamp(0.0, 1.0)
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct Utterance {
     pub speaker_tribe: u32,
@@ -356,5 +375,20 @@ impl SocialPolicy {
             }
         }
         child
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::cultural_pressure;
+
+    #[test]
+    fn cultural_pressure_needs_comprehension_trust_and_peace() {
+        let low = cultural_pressure(0.0, 0.0, false, false);
+        let shared = cultural_pressure(0.9, 0.8, true, false);
+        let war = cultural_pressure(1.0, 1.0, true, true);
+        assert!(low < 0.05);
+        assert!(shared > 0.7);
+        assert_eq!(war, 0.0, "war closes cultural contact");
     }
 }

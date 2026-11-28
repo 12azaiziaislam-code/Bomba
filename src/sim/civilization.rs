@@ -9,6 +9,7 @@ use crate::sim::defs;
 use crate::sim::economy::{
     money_from_units, money_to_units, Economy, TribeEconomyInput, ITEM_FOOD,
 };
+use crate::sim::culture::{CultureEventKind, CultureSystem};
 use crate::sim::espionage::EspionageSystem;
 use crate::sim::fauna::SpatialGrid;
 use crate::sim::infrastructure::{InfraEffects, InfrastructureSystem};
@@ -1838,6 +1839,9 @@ pub struct CivilizationSystem {
     pub public_events: Vec<PublicEvent>,
     pub event_log: VecDeque<String>,
     pub media: MediaSystem,
+    /// Beliefs, rites, festivals, art and sacred sites. Real environment and
+    /// event pressures drive every belief; nothing is scripted.
+    pub culture: CultureSystem,
     /// Derived government ladder and last profile snapshot per tribe. Profiles
     /// are rebuilt from real buildings/citizens every step; this is not a
     /// second source of truth.
@@ -1883,6 +1887,7 @@ impl CivilizationSystem {
             public_events: Vec::new(),
             event_log: VecDeque::with_capacity(48),
             media: MediaSystem::new(seed),
+            culture: CultureSystem::new(seed ^ 0xC0DE_C01E),
             civ_requirements: CivRequirementsState::default(),
             next_event_id: 1,
             event_cooldown_days: 3.0,
@@ -3230,7 +3235,14 @@ impl CivilizationSystem {
             // Elections (driven by citizen Personality + crisis + neural traits!)
             let hunger_ratio = hungry_in_tribe as f32 / members.len() as f32;
             let sick_ratio = sick_in_tribe as f32 / members.len() as f32;
-            let target_approval = (0.92 - hunger_ratio * 0.6 - sick_ratio * 0.5).clamp(0.15, 0.98);
+            // Shared culture is a real input to political legitimacy: ritual
+            // participation and sacred places raise approval, while a
+            // fragmented community lowers it. The value comes from the culture
+            // layer, not from a fixed government bonus.
+            let culture_cohesion = self.culture.cohesion(t.id);
+            let target_approval = (0.92 - hunger_ratio * 0.6 - sick_ratio * 0.5
+                + (culture_cohesion - 0.45) * 0.18)
+                .clamp(0.15, 0.98);
             t.approval = t.approval * 0.96 + target_approval * 0.04;
             for &m_idx in &members {
                 beings.autonomy.observe_society(
@@ -3629,6 +3641,33 @@ impl CivilizationSystem {
         );
         for msg in media_events {
             self.push_log(year, msg);
+        }
+
+        // 6. Culture: beliefs emerge from the real environment and from this
+        // tick's harvests/losses/war state; priests, rites, festivals and art
+        // then feed approval, cohesion and citizen morale. Sacred sites are
+        // real reserved footprints funded from the tribe's materials.
+        let harvests: Vec<(u32, f32)> = agri_outputs
+            .iter()
+            .map(|o| (o.tribe_id, o.harvest))
+            .collect();
+        let culture_events = self.culture.step(
+            planet,
+            &mut self.tribes,
+            beings,
+            &self.relations,
+            &harvests,
+            dt_days,
+            year,
+        );
+        for event in culture_events {
+            if event.kind == CultureEventKind::Festival
+                || event.kind == CultureEventKind::SiteCompleted
+                || event.kind == CultureEventKind::PriestOrdained
+            {
+                self.push_event_log(year, event.message.clone());
+            }
+            self.push_log(year, event.message);
         }
     }
 

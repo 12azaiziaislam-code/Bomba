@@ -1,4 +1,4 @@
-﻿//! Versioned full-world checkpoint.
+//! Versioned full-world checkpoint.
 //!
 //! Unlike `persistence` (which stores only learned being state), this module
 //! stores the dynamic world: time, planet layers, beings, fauna, civilization,
@@ -10,8 +10,9 @@
 //!   "GENWRLD1" | u16 version | header | history | solar | planet | fauna |
 //!   beings | civilization | world-extensions (v4+) | space | hazards |
 //!   weather | knowledge | autonomy | infrastructure | agriculture |
-//!   underground | "ENDW"
-//! (v4-v6 omit the weather/knowledge tail; v1-v7 omit the v8 systems tail.)
+//!   underground | culture | "ENDW"
+//! (v4-v6 omit the weather/knowledge tail; v1-v7 omit the v8 systems tail;
+//! v1-v8 omit the culture tail added in v9.)
 //!
 //! Every collection is bounded on read. A corrupt, truncated or future-version
 //! file returns `io::Error` instead of panicking.
@@ -36,7 +37,8 @@ use crate::sim::autonomy::{
     PlanStep, GOAL_COUNT, MAX_EVENTS, MAX_PLACES, MAX_PEOPLE, MAX_PLAN_STEPS, ROLE_COUNT,
 };
 use crate::sim::beliefs::{
-    Belief, BeliefBook, BeliefSource, BeliefSystem, BeliefTopic, MAX_BELIEFS, MAX_EVIDENCE,
+    Belief as CitizenBelief, BeliefBook, BeliefSource, BeliefSystem, BeliefTopic, MAX_BELIEFS,
+    MAX_EVIDENCE,
 };
 use crate::sim::civilization::{
     Building, BuildingKind, BuildingRoom, BuildingRoomKind, CitizenRole, ConstructionStage,
@@ -44,6 +46,10 @@ use crate::sim::civilization::{
     TradeCargo, Tribe, TribePolicy,
 };
 use crate::sim::conflict::{CasusBelli, ConflictSystem, Treaty, TreatyKind, TribeWarState, War};
+use crate::sim::culture::{
+    ArtForm, ArtSubject, Artwork, Belief, BeliefKind, BeliefOrigin, CultureSystem, FestivalKind,
+    FestivalRecord, Priest, Rite, SacredSite, SacredSiteKind, TribeCulture,
+};
 use crate::sim::economy::{
     AccountId, Economy, EconomyStats, Firm, FirmKind, Inventory, ItemId, Ledger, Market, Money,
     PriceBook, TaxPolicy, TradeRoute, TribeEconomy,
@@ -104,14 +110,15 @@ pub const WORLD_MAGIC: &[u8; 8] = b"GENWRLD1";
 /// underground mining state. v9 adds persisted lexicon evidence/confidence,
 /// learned per-tribe grammar (word classes, word order, morphology), the
 /// grammatical phrase stamped into each book, per-citizen belief books
-/// (food, danger, trust, efficacy and disease attribution) and the real
-/// kinship registry (partners, parents, children, lineage), so language,
-/// misinformation and families survive a checkpoint. v1-v8 files remain
-/// readable; old roads are re-derivable from their wear strength, missing
-/// extensions start empty and old saves re-derive technology conservatively
-/// from real institutions. A pre-v9 save has no kinship links, so it loads
-/// with link-free records for its living citizens rather than invented family
-/// members.
+/// (food, danger, trust, efficacy and disease attribution), the real kinship
+/// registry (partners, parents, children, lineage) and the culture tail
+/// (beliefs, rites, festivals, artworks, priests and sacred sites), so
+/// language, misinformation, families and culture survive a checkpoint. v1-v8
+/// files remain readable; old roads are re-derivable from their wear strength,
+/// missing extensions start empty and old saves re-derive technology
+/// conservatively from real institutions. A pre-v9 save has no kinship links,
+/// so it loads with link-free records for its living citizens rather than
+/// invented family members.
 pub const WORLD_VERSION: u16 = 9;
 const MIN_WORLD_VERSION: u16 = 1;
 /// First version whose buildings carry the extended multi-tile block.
@@ -141,6 +148,8 @@ const GRAMMAR_LEXICON_VERSION: u16 = 9;
 const BELIEFS_VERSION: u16 = 9;
 /// First version with the real kinship registry tail.
 const FAMILY_VERSION: u16 = 9;
+/// First version with the emergent culture tail.
+const CULTURE_VERSION: u16 = 9;
 const END_MAGIC: &[u8; 4] = b"ENDW";
 
 const MAX_BEINGS: usize = 200_000;
@@ -183,6 +192,15 @@ const MAX_AGRI_BARNS: usize = 4_096;
 const MAX_UG_REGIONS: usize = MAX_REGIONS;
 const MAX_UG_CELL_DIFFS: usize = REGION_W * REGION_H * LEVELS;
 const MAX_UG_ENTRANCES: usize = MAX_ENTRANCES;
+
+// v9 culture tail. These mirror the module's own hard caps.
+const MAX_CULTURE_TRIBES: usize = 64;
+const MAX_CULTURE_BELIEFS: usize = 8;
+const MAX_CULTURE_RITES: usize = 8;
+const MAX_CULTURE_ARTWORKS: usize = 16;
+const MAX_CULTURE_SITES: usize = 8;
+const MAX_CULTURE_PRIESTS: usize = 4;
+const MAX_CULTURE_FESTIVALS: usize = 16;
 
 // v3 sections. Caps are deliberately small relative to any real world; they
 // exist so a corrupt length prefix cannot trigger a giant allocation.
@@ -479,6 +497,9 @@ fn write_world(path: impl AsRef<Path>, sim: &Simulation, version: u16) -> std::i
     if version >= FAMILY_VERSION {
         write_family(&mut e, &sim.beings.family)?;
     }
+    if version >= CULTURE_VERSION {
+        write_culture(&mut e, &sim.civ.culture)?;
+    }
     e.bytes(END_MAGIC)?;
     e.w.flush()
 }
@@ -547,6 +568,9 @@ pub fn load_world(path: impl AsRef<Path>, sim: &mut Simulation) -> std::io::Resu
     }
     if version >= FAMILY_VERSION {
         read_family(&mut d, sim)?;
+    }
+    if version >= CULTURE_VERSION {
+        read_culture(&mut d, sim)?;
     }
 
     let mut end = [0u8; 4];
@@ -5171,7 +5195,7 @@ fn read_beliefs<R: Read>(d: &mut Dec<R>, sim: &mut Simulation) -> std::io::Resul
             let source_id = d.u64()?;
             let evidence = d.f32()?;
             let last_update = d.f64()?;
-            beliefs.push(Belief::new(
+            beliefs.push(CitizenBelief::new(
                 topic,
                 proposition,
                 sanitize(confidence, 0.0, 1.0),
@@ -6052,6 +6076,277 @@ fn read_underground<R: Read>(d: &mut Dec<R>, sim: &mut Simulation) -> std::io::R
     sim.underground.total_water_released = total_water_released;
     sim.underground.total_gas_released = total_gas_released;
     sim.underground.total_collapses = total_collapses;
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// v9: emergent culture
+// ---------------------------------------------------------------------------
+
+fn write_culture<W: Write>(e: &mut Enc<W>, c: &CultureSystem) -> std::io::Result<()> {
+    let tribe_n = c.tribes.len().min(MAX_CULTURE_TRIBES);
+    e.u32(tribe_n as u32)?;
+    for tc in c.tribes.iter().take(MAX_CULTURE_TRIBES) {
+        e.u32(tc.tribe_id)?;
+        e.f32(tc.cohesion)?;
+        e.f32(tc.morale_bonus)?;
+        e.u32(tc.festivals_held)?;
+        e.u32(tc.rites_performed)?;
+        e.u32(tc.conversions)?;
+        e.f64(tc.last_calendar_day)?;
+        e.f64(tc.last_festival_day)?;
+        e.f64(tc.last_harvest_day)?;
+        e.f64(tc.last_rite_day)?;
+        e.u32(tc.last_member_count.min(u32::MAX as usize) as u32)?;
+        match tc.last_leader_id {
+            Some(id) => {
+                e.u8(1)?;
+                e.u64(id)?;
+            }
+            None => e.u8(0)?,
+        }
+        e.bool(tc.war_active)?;
+        e.f64(tc.war_start_day)?;
+        e.f64(tc.ordination_day)?;
+        e.u32(tc.next_art_id)?;
+
+        let belief_n = tc.beliefs.len().min(MAX_CULTURE_BELIEFS);
+        e.u32(belief_n as u32)?;
+        for b in tc.beliefs.iter().take(MAX_CULTURE_BELIEFS) {
+            e.u8(b.kind.code())?;
+            e.f32(b.strength)?;
+            e.f64(b.founded_year)?;
+            e.u8(b.origin.code())?;
+            e.u32(b.observances)?;
+        }
+
+        let rite_n = tc.rites.len().min(MAX_CULTURE_RITES);
+        e.u32(rite_n as u32)?;
+        for r in tc.rites.iter().take(MAX_CULTURE_RITES) {
+            e.u8(r.belief.code())?;
+            e.f32(r.period_days)?;
+            e.f64(r.next_day)?;
+            e.f64(r.last_day)?;
+            e.u32(r.performances)?;
+        }
+
+        let art_n = tc.artworks.len().min(MAX_CULTURE_ARTWORKS);
+        e.u32(art_n as u32)?;
+        for a in tc.artworks.iter().take(MAX_CULTURE_ARTWORKS) {
+            e.u32(a.id)?;
+            e.u8(a.form.code())?;
+            e.u8(a.subject.code())?;
+            e.str(&a.title)?;
+            e.str(&a.description)?;
+            e.f64(a.year)?;
+            e.f32(a.quality)?;
+            match a.belief {
+                Some(kind) => {
+                    e.u8(1)?;
+                    e.u8(kind.code())?;
+                }
+                None => e.u8(0)?,
+            }
+        }
+
+        let site_n = tc.sites.len().min(MAX_CULTURE_SITES);
+        e.u32(site_n as u32)?;
+        for s in tc.sites.iter().take(MAX_CULTURE_SITES) {
+            e.u32(s.id)?;
+            e.u8(s.kind.code())?;
+            e.u8(s.belief.code())?;
+            e.u32(s.rect.x as u32)?;
+            e.u32(s.rect.y as u32)?;
+            e.u32(s.rect.w)?;
+            e.u32(s.rect.h)?;
+            e.f32(s.progress)?;
+            e.bool(s.complete)?;
+            e.bool(s.celebrated)?;
+            e.f64(s.built_year)?;
+        }
+
+        let priest_n = tc.priests.len().min(MAX_CULTURE_PRIESTS);
+        e.u32(priest_n as u32)?;
+        for p in tc.priests.iter().take(MAX_CULTURE_PRIESTS) {
+            e.u64(p.being_id)?;
+            e.str(&p.name)?;
+            e.u8(p.belief.code())?;
+            e.f32(p.devotion)?;
+            e.f64(p.ordained_year)?;
+        }
+
+        let festival_n = tc.festivals.len().min(MAX_CULTURE_FESTIVALS);
+        e.u32(festival_n as u32)?;
+        for f in tc.festivals.iter().take(MAX_CULTURE_FESTIVALS) {
+            e.u8(f.kind.code())?;
+            e.f64(f.year)?;
+            e.f64(f.day)?;
+            e.u8(f.belief.code())?;
+            e.u32(f.attendance)?;
+            e.str(&f.description)?;
+        }
+    }
+    e.u32(c.next_site_id)?;
+    write_log(e, &c.chronicle)?;
+    e.u64(c.total_beliefs_founded)?;
+    e.u64(c.total_conversions)?;
+    e.u64(c.total_festivals)?;
+    Ok(())
+}
+
+fn read_culture<R: Read>(d: &mut Dec<R>, sim: &mut Simulation) -> std::io::Result<()> {
+    let tribe_n = d.count(MAX_CULTURE_TRIBES)?;
+    let mut cultures = Vec::with_capacity(tribe_n);
+    for _ in 0..tribe_n {
+        let tribe_id = d.u32()?;
+        let mut tc = TribeCulture::new(tribe_id);
+        tc.cohesion = sanitize(d.f32()?, 0.0, 1.0);
+        tc.morale_bonus = sanitize(d.f32()?, -1.0, 1.0);
+        tc.festivals_held = d.u32()?;
+        tc.rites_performed = d.u32()?;
+        tc.conversions = d.u32()?;
+        tc.last_calendar_day = sanitize(d.f64()? as f32, -MAX_DAYS, MAX_DAYS) as f64;
+        tc.last_festival_day = sanitize(d.f64()? as f32, -MAX_DAYS, MAX_DAYS) as f64;
+        tc.last_harvest_day = sanitize(d.f64()? as f32, -MAX_DAYS, MAX_DAYS) as f64;
+        tc.last_rite_day = sanitize(d.f64()? as f32, -MAX_DAYS, MAX_DAYS) as f64;
+        tc.last_member_count = d.u32()? as usize;
+        match d.u8()? {
+            0 => tc.last_leader_id = None,
+            1 => tc.last_leader_id = Some(d.u64()?),
+            _ => return Err(invalid("invalid culture leader tag")),
+        }
+        tc.war_active = d.bool()?;
+        tc.war_start_day = sanitize(d.f64()? as f32, -MAX_DAYS, MAX_DAYS) as f64;
+        tc.ordination_day = sanitize(d.f64()? as f32, -MAX_DAYS, MAX_DAYS) as f64;
+        tc.next_art_id = d.u32()?;
+
+        let belief_n = d.count(MAX_CULTURE_BELIEFS)?;
+        for _ in 0..belief_n {
+            let kind = BeliefKind::from_code(d.u8()?)
+                .ok_or_else(|| invalid("invalid culture belief kind"))?;
+            let strength = sanitize(d.f32()?, 0.0, 1.0);
+            let founded_year = sanitize(d.f64()? as f32, -MAX_DAYS, MAX_DAYS) as f64;
+            let origin = BeliefOrigin::from_code(d.u8()?)
+                .ok_or_else(|| invalid("invalid culture belief origin"))?;
+            let observances = d.u32()?;
+            tc.beliefs.push(Belief {
+                kind,
+                strength,
+                founded_year,
+                origin,
+                observances,
+            });
+        }
+
+        let rite_n = d.count(MAX_CULTURE_RITES)?;
+        for _ in 0..rite_n {
+            let belief = BeliefKind::from_code(d.u8()?)
+                .ok_or_else(|| invalid("invalid culture rite belief"))?;
+            tc.rites.push(Rite {
+                belief,
+                period_days: sanitize(d.f32()?, 1.0, MAX_DAYS),
+                next_day: sanitize(d.f64()? as f32, -MAX_DAYS, MAX_DAYS) as f64,
+                last_day: sanitize(d.f64()? as f32, -MAX_DAYS, MAX_DAYS) as f64,
+                performances: d.u32()?,
+            });
+        }
+
+        let art_n = d.count(MAX_CULTURE_ARTWORKS)?;
+        for _ in 0..art_n {
+            let id = d.u32()?;
+            let form = ArtForm::from_code(d.u8()?)
+                .ok_or_else(|| invalid("invalid culture art form"))?;
+            let subject = ArtSubject::from_code(d.u8()?)
+                .ok_or_else(|| invalid("invalid culture art subject"))?;
+            let title = d.str()?;
+            let description = d.str()?;
+            let year = sanitize(d.f64()? as f32, -MAX_DAYS, MAX_DAYS) as f64;
+            let quality = sanitize(d.f32()?, 0.0, 1.0);
+            let belief = match d.u8()? {
+                0 => None,
+                1 => Some(
+                    BeliefKind::from_code(d.u8()?)
+                        .ok_or_else(|| invalid("invalid culture art belief"))?,
+                ),
+                _ => return Err(invalid("invalid culture art belief tag")),
+            };
+            tc.artworks.push(Artwork {
+                id,
+                form,
+                subject,
+                title,
+                description,
+                year,
+                quality,
+                belief,
+            });
+        }
+
+        let site_n = d.count(MAX_CULTURE_SITES)?;
+        for _ in 0..site_n {
+            let id = d.u32()?;
+            let kind = SacredSiteKind::from_code(d.u8()?)
+                .ok_or_else(|| invalid("invalid sacred site kind"))?;
+            let belief = BeliefKind::from_code(d.u8()?)
+                .ok_or_else(|| invalid("invalid sacred site belief"))?;
+            let rect = TileRect::new(
+                d.u32()? as i32,
+                d.u32()? as i32,
+                d.u32()?,
+                d.u32()?,
+            );
+            tc.sites.push(SacredSite {
+                id,
+                tribe_id,
+                kind,
+                belief,
+                rect,
+                progress: sanitize(d.f32()?, 0.0, 1.0),
+                complete: d.bool()?,
+                celebrated: d.bool()?,
+                built_year: sanitize(d.f64()? as f32, -MAX_DAYS, MAX_DAYS) as f64,
+            });
+        }
+
+        let priest_n = d.count(MAX_CULTURE_PRIESTS)?;
+        for _ in 0..priest_n {
+            tc.priests.push(Priest {
+                being_id: d.u64()?,
+                name: d.str()?,
+                belief: BeliefKind::from_code(d.u8()?)
+                    .ok_or_else(|| invalid("invalid priest belief"))?,
+                devotion: sanitize(d.f32()?, 0.0, 1.0),
+                ordained_year: sanitize(d.f64()? as f32, -MAX_DAYS, MAX_DAYS) as f64,
+            });
+        }
+
+        let festival_n = d.count(MAX_CULTURE_FESTIVALS)?;
+        for _ in 0..festival_n {
+            tc.festivals.push(FestivalRecord {
+                kind: FestivalKind::from_code(d.u8()?)
+                    .ok_or_else(|| invalid("invalid festival kind"))?,
+                year: sanitize(d.f64()? as f32, -MAX_DAYS, MAX_DAYS) as f64,
+                day: sanitize(d.f64()? as f32, -MAX_DAYS, MAX_DAYS) as f64,
+                belief: BeliefKind::from_code(d.u8()?)
+                    .ok_or_else(|| invalid("invalid festival belief"))?,
+                attendance: d.u32()?,
+                description: d.str()?,
+            });
+        }
+        cultures.push(tc);
+    }
+    let next_site_id = d.u32()?;
+    let chronicle = read_log(d)?;
+    let total_beliefs_founded = d.u64()?;
+    let total_conversions = d.u64()?;
+    let total_festivals = d.u64()?;
+    let c = &mut sim.civ.culture;
+    c.tribes = cultures;
+    c.next_site_id = next_site_id.max(1);
+    c.chronicle = chronicle;
+    c.total_beliefs_founded = total_beliefs_founded;
+    c.total_conversions = total_conversions;
+    c.total_festivals = total_festivals;
     Ok(())
 }
 
@@ -7421,6 +7716,98 @@ mod tests {
         );
 
         advance_frames(&mut loaded, 10);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn v9_culture_round_trip_keeps_beliefs_art_and_sites() {
+        let path = temp_path("v9_culture");
+        let mut sim = sample_sim();
+        sim.civ.tribes.push(test_tribe());
+        let mut tc = TribeCulture::new(7);
+        tc.cohesion = 0.73;
+        tc.beliefs.push(Belief {
+            kind: BeliefKind::Sea,
+            strength: 0.81,
+            founded_year: 2.5,
+            origin: BeliefOrigin::Land,
+            observances: 9,
+        });
+        tc.rites.push(Rite {
+            belief: BeliefKind::Sea,
+            period_days: 60.0,
+            next_day: 510.0,
+            last_day: 450.0,
+            performances: 4,
+        });
+        tc.artworks.push(Artwork {
+            id: 3,
+            form: ArtForm::Epic,
+            subject: ArtSubject::Victory,
+            title: "Epic of the Victory festival".to_string(),
+            description: "Auria celebrates the end of war".to_string(),
+            year: 4.25,
+            quality: 0.88,
+            belief: Some(BeliefKind::Sea),
+        });
+        tc.sites.push(SacredSite {
+            id: 5,
+            tribe_id: 7,
+            kind: SacredSiteKind::Temple,
+            belief: BeliefKind::Sea,
+            rect: TileRect::new(104, 204, 3, 3),
+            progress: 0.6,
+            complete: false,
+            celebrated: false,
+            built_year: 0.0,
+        });
+        tc.priests.push(Priest {
+            being_id: 42,
+            name: "Mira".to_string(),
+            belief: BeliefKind::Sea,
+            devotion: 0.67,
+            ordained_year: 3.0,
+        });
+        tc.festivals.push(FestivalRecord {
+            kind: FestivalKind::Victory,
+            year: 4.25,
+            day: 1552.0,
+            belief: BeliefKind::Sea,
+            attendance: 12,
+            description: "Auria celebrates the end of war".to_string(),
+        });
+        tc.festivals_held = 2;
+        tc.conversions = 1;
+        tc.next_art_id = 4;
+        sim.civ.culture.tribes.push(tc);
+        sim.civ.culture.next_site_id = 6;
+        sim.civ.culture.total_beliefs_founded = 2;
+        sim.civ.culture.total_conversions = 1;
+        sim.civ.culture.total_festivals = 2;
+        sim.civ
+            .culture
+            .chronicle
+            .push_back("[Day 1552] Auria celebrates the end of war".to_string());
+
+        save_world(&path, &sim).expect("save world");
+        let mut loaded = Simulation::new_fresh(sim.seed);
+        load_world(&path, &mut loaded).expect("load world");
+
+        let restored = loaded.civ.culture.culture(7).expect("culture");
+        assert!((restored.cohesion - 0.73).abs() < 1e-5);
+        assert_eq!(restored.beliefs.len(), 1);
+        assert_eq!(restored.beliefs[0].kind, BeliefKind::Sea);
+        assert!((restored.beliefs[0].strength - 0.81).abs() < 1e-5);
+        assert_eq!(restored.artworks.len(), 1);
+        assert_eq!(restored.artworks[0].subject, ArtSubject::Victory);
+        assert_eq!(restored.sites.len(), 1);
+        assert_eq!(restored.sites[0].kind, SacredSiteKind::Temple);
+        assert!(!restored.sites[0].complete);
+        assert_eq!(restored.priests[0].name, "Mira");
+        assert_eq!(restored.festivals[0].kind, FestivalKind::Victory);
+        assert_eq!(loaded.civ.culture.next_site_id, 6);
+        assert_eq!(loaded.civ.culture.total_conversions, 1);
+        assert_eq!(loaded.civ.culture.chronicle.len(), 1);
         let _ = std::fs::remove_file(&path);
     }
 
