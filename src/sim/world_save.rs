@@ -34,6 +34,9 @@ use crate::sim::autonomy::{
     MindRestore, NeedState, Outcome as AutonomyOutcome, PersonMemory, PlaceKind, PlaceMemory,
     PlanStep, GOAL_COUNT, MAX_EVENTS, MAX_PLACES, MAX_PEOPLE, MAX_PLAN_STEPS, ROLE_COUNT,
 };
+use crate::sim::beliefs::{
+    Belief, BeliefBook, BeliefSource, BeliefSystem, BeliefTopic, MAX_BELIEFS, MAX_EVIDENCE,
+};
 use crate::sim::civilization::{
     Building, BuildingKind, BuildingRoom, BuildingRoomKind, CitizenRole, ConstructionStage,
     CultureStyle, GovType, MaterialStockpile, Orientation, TechEra, TileRect, TradeCaravan,
@@ -93,10 +96,11 @@ pub const WORLD_MAGIC: &[u8; 8] = b"GENWRLD1";
 /// and colony equipment/knowledge. v7 adds full climate episodes and the
 /// physical library/book knowledge layer. v8 adds the per-tile road surface
 /// class plus autonomy minds, the infrastructure graph, agriculture and
-/// underground mining state. v1-v7 files remain readable; old roads are
-/// re-derivable from their wear strength, missing extensions start empty and
-/// old saves re-derive technology conservatively from real institutions.
-pub const WORLD_VERSION: u16 = 8;
+/// underground mining state. v9 adds per-citizen belief books (food, danger,
+/// trust, efficacy and disease attribution), so misinformation survives a
+/// checkpoint. v1-v8 files remain readable; missing belief books start empty
+/// (nothing is invented about a citizen the checkpoint never recorded).
+pub const WORLD_VERSION: u16 = 9;
 const MIN_WORLD_VERSION: u16 = 1;
 /// First version whose buildings carry the extended multi-tile block.
 const BUILDING_STATE_VERSION: u16 = 3;
@@ -118,6 +122,8 @@ const ROAD_SURFACE_VERSION: u16 = 8;
 /// the fixed v8 stream order is: road surface, then autonomy, infrastructure,
 /// agriculture and finally the underground mining state.
 const AUTONOMY_INFRA_AGRI_UNDERGROUND_VERSION: u16 = 8;
+/// First version with per-citizen belief books.
+const BELIEFS_VERSION: u16 = 9;
 const END_MAGIC: &[u8; 4] = b"ENDW";
 
 const MAX_BEINGS: usize = 200_000;
@@ -149,6 +155,8 @@ const MAX_COLONISTS: usize = 10_000;
 // v8 sections. These mirror each system's own hard capacity; they only guard
 // against a corrupt length prefix.
 const MAX_AUTONOMY_MINDS: usize = 20_000;
+/// Belief books are one per living being; the cap mirrors `MAX_BEINGS`.
+const MAX_BELIEF_BOOKS: usize = MAX_BEINGS;
 const MAX_INFRA_NODES: usize = 8_192;
 const MAX_INFRA_LINKS: usize = 32_768;
 const MAX_INFRA_FLEETS: usize = 4_096;
@@ -431,6 +439,9 @@ fn write_world(path: impl AsRef<Path>, sim: &Simulation, version: u16) -> std::i
         write_agriculture(&mut e, &sim.civ.agri)?;
         write_underground(&mut e, sim)?;
     }
+    if version >= BELIEFS_VERSION {
+        write_beliefs(&mut e, &sim.beings.beliefs)?;
+    }
     e.bytes(END_MAGIC)?;
     e.w.flush()
 }
@@ -488,6 +499,14 @@ pub fn load_world(path: impl AsRef<Path>, sim: &mut Simulation) -> std::io::Resu
         read_infrastructure(&mut d, sim)?;
         read_agriculture(&mut d, sim)?;
         read_underground(&mut d, sim)?;
+    }
+    if version >= BELIEFS_VERSION {
+        read_beliefs(&mut d, sim)?;
+    } else {
+        // A save from before v9 has no belief books. Drop the empty books of
+        // the freshly built world so no accidental convictions are attributed
+        // to restored citizens.
+        sim.beings.beliefs.clear();
     }
 
     let mut end = [0u8; 4];
@@ -4759,6 +4778,68 @@ fn read_autonomy<R: Read>(d: &mut Dec<R>, sim: &mut Simulation) -> std::io::Resu
     Ok(())
 }
 
+fn write_beliefs<W: Write>(e: &mut Enc<W>, b: &BeliefSystem) -> std::io::Result<()> {
+    let n = b.len().min(MAX_BELIEF_BOOKS);
+    e.u32(n as u32)?;
+    for i in 0..n {
+        let id = b.ids()[i];
+        let book = b
+            .book(i)
+            .ok_or_else(|| invalid("belief rows out of sync"))?;
+        e.u64(id)?;
+        let count = book.len().min(MAX_BELIEFS);
+        e.u32(count as u32)?;
+        for bel in book.beliefs().iter().take(MAX_BELIEFS) {
+            e.u8(bel.topic.code())?;
+            e.i64(bel.proposition)?;
+            e.f32(bel.confidence)?;
+            e.u8(bel.source.code())?;
+            e.u64(bel.source_id)?;
+            e.f32(bel.evidence)?;
+            e.f64(bel.last_update)?;
+        }
+    }
+    Ok(())
+}
+
+fn read_beliefs<R: Read>(d: &mut Dec<R>, sim: &mut Simulation) -> std::io::Result<()> {
+    let n = d.count(MAX_BELIEF_BOOKS)?;
+    sim.beings.beliefs.clear();
+    for _ in 0..n {
+        let id = d.u64()?;
+        let count = d.count(MAX_BELIEFS)?;
+        let mut beliefs = Vec::with_capacity(count);
+        for _ in 0..count {
+            let topic = BeliefTopic::from_code(d.u8()?)
+                .ok_or_else(|| invalid("invalid belief topic"))?;
+            let proposition = d.i64()?;
+            let confidence = d.f32()?;
+            let source =
+                BeliefSource::from_code(d.u8()?).ok_or_else(|| invalid("invalid belief source"))?;
+            let source_id = d.u64()?;
+            let evidence = d.f32()?;
+            let last_update = d.f64()?;
+            beliefs.push(Belief::new(
+                topic,
+                proposition,
+                sanitize(confidence, 0.0, 1.0),
+                source,
+                source_id,
+                sanitize(evidence, 0.0, MAX_EVIDENCE),
+                if last_update.is_finite() && last_update >= 0.0 {
+                    last_update
+                } else {
+                    0.0
+                },
+            ));
+        }
+        sim.beings
+            .beliefs
+            .push_restored(id, BeliefBook::from_restored(beliefs));
+    }
+    Ok(())
+}
+
 fn infra_node_kind_to_u8(v: InfraNodeKind) -> u8 {
     match v {
         InfraNodeKind::Settlement => 0,
@@ -5725,6 +5806,30 @@ mod tests {
         });
         sim.conflict.event_log.push_back("test war".to_string());
 
+        // Per-citizen beliefs are part of the checkpoint and are matched by
+        // stable citizen id, including a wrong claim that should survive a
+        // save/load unchanged.
+        let first_id = sim.beings.ids[0];
+        let second_id = sim.beings.ids[1];
+        sim.beings.beliefs.set_belief(
+            0,
+            BeliefTopic::Food,
+            4242,
+            -1.0,
+            0.80,
+            BeliefSource::Gossip,
+            9.0,
+        );
+        sim.beings.beliefs.set_belief(
+            1,
+            BeliefTopic::Trust,
+            first_id as i64,
+            -1.0,
+            0.70,
+            BeliefSource::Teaching,
+            9.0,
+        );
+
         save_world(&path, &sim).expect("save world");
         assert_eq!(read_world_seed(&path).unwrap(), sim.seed);
 
@@ -5786,6 +5891,24 @@ mod tests {
             3
         );
         assert_eq!(loaded.conflict.event_log.back().unwrap(), "test war");
+        assert_eq!(loaded.beings.beliefs.len(), loaded.beings.len());
+        let b0 = loaded
+            .beings
+            .ids
+            .iter()
+            .position(|id| *id == first_id)
+            .map(|i| loaded.beings.beliefs.book(i).expect("book for citizen"))
+            .expect("first citizen survived");
+        assert!(b0.confidence_in(BeliefTopic::Food, 4242, false) > 0.7);
+        let b1 = loaded
+            .beings
+            .ids
+            .iter()
+            .position(|id| *id == second_id)
+            .map(|i| loaded.beings.beliefs.book(i).expect("book for citizen"))
+            .expect("second citizen survived");
+        assert!(b1.confidence_in(BeliefTopic::Trust, first_id as i64, false) > 0.6);
+        assert_eq!(loaded.beings.beliefs.total_beliefs(), 2);
 
         let _ = std::fs::remove_file(&path);
     }
