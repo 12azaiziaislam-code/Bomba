@@ -841,15 +841,61 @@ impl Planet {
         );
     }
 
-    /// Reserve every tile of `rect` for `id`.
+    /// True when a real road tile (`road >= ROAD_TILE_MIN`) sits inside `rect`
+    /// or within `margin` tiles of its edge. Placement uses this to leave a
+    /// little clearance between buildings and the road network.
+    pub fn road_within_rect(&self, rect: crate::sim::civilization::TileRect, margin: i32) -> bool {
+        let m = margin.max(0);
+        let y0 = (rect.y - m).max(0);
+        let y1 = (rect.bottom() + m).min(GRID_H as i32);
+        if y1 <= y0 {
+            return false;
+        }
+        for ty in y0..y1 {
+            let row = ty as usize * GRID_W;
+            for ox in -m..(rect.w as i32 + m) {
+                let tx = Self::wrap_x(rect.x + ox);
+                if self.road[row + tx] >= ROAD_TILE_MIN {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// Reserve every tile of `rect` for `id` and strip the site.
+    ///
+    /// A building owns its whole footprint from the moment it is placed, not
+    /// only when it is finished. Reserving therefore also clears the things a
+    /// construction site cannot contain: road wear/pavement, vegetation
+    /// (biomass), fire and standing flood water. The renderer derives ground
+    /// details from `building_id`, so the reservation is the single source of
+    /// truth for what is inside the footprint.
     pub fn occupy_rect(&mut self, rect: crate::sim::civilization::TileRect, id: u32) {
+        let mut cleared_biomass = 0.0_f64;
         for oy in 0..rect.h as i32 {
             let ty = Self::clamp_y(rect.y + oy);
             for ox in 0..rect.w as i32 {
                 let tx = Self::wrap_x(rect.x + ox);
-                self.building_id[ty * GRID_W + tx] = id;
+                let idx = ty * GRID_W + tx;
+                self.building_id[idx] = id;
+                self.road[idx] = 0;
+                self.road_surface[idx] = 0;
+                self.fire[idx] = 0.0;
+                self.standing_water[idx] = 0.0;
+                cleared_biomass += self.biomass[idx] as f64;
+                self.biomass[idx] = 0.0;
+                self.mark_chunk_dirty_at(tx as f32 + 0.5, ty as f32 + 0.5);
             }
         }
+        self.total_biomass = (self.total_biomass - cleared_biomass).max(0.0);
+    }
+
+    /// Placement-facing name for [`Self::occupy_rect`]: reserve the entire
+    /// footprint immediately and clear the site so the reserved rectangle can
+    /// never be shared with another building, road or tree.
+    pub fn reserve_building_site(&mut self, rect: crate::sim::civilization::TileRect, id: u32) {
+        self.occupy_rect(rect, id);
     }
 
     /// Release all tiles of `rect` (demolition). Prefer

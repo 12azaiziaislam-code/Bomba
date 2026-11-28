@@ -385,8 +385,12 @@ pub enum ConstructionStage {
 }
 
 impl ConstructionStage {
+    /// Coarse persisted stage. Thresholds: foundation starts above 0 %,
+    /// framing at 30 %, roofing at 65 % and the building is finished at 100 %.
+    /// The finer [`BuildPhase`] view splits frame/walls/roof separately; this
+    /// enum keeps the stable version-8 save codes.
     pub fn from_progress(progress: f32) -> Self {
-        if progress >= 0.999 {
+        if progress >= 1.0 {
             ConstructionStage::Finished
         } else if progress >= 0.65 {
             ConstructionStage::Roofing
@@ -406,6 +410,69 @@ impl ConstructionStage {
             ConstructionStage::Framing => "Framing",
             ConstructionStage::Roofing => "Roofing",
             ConstructionStage::Finished => "Finished",
+        }
+    }
+}
+
+/// Human-facing construction phase for a partially built structure.
+///
+/// This is a finer-grained, purely derived view of `Building::progress01()`
+/// and is not persisted: the save format keeps the stable
+/// [`ConstructionStage`] codes so version-8 worlds stay readable. Progress is
+/// monotonic while a single build task runs, so the phase can only advance.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum BuildPhase {
+    /// Site staked out, nothing built yet.
+    Plot,
+    /// Footings and ground slab.
+    Foundation,
+    /// Posts, beams and the primary frame.
+    Frame,
+    /// Wall panels and enclosure.
+    Walls,
+    /// Roof and finishing works.
+    Roof,
+    /// Operational structure.
+    Complete,
+}
+
+/// Progress at which the foundation phase ends and the frame begins.
+pub const BUILD_PHASE_FRAME_AT: f32 = 0.25;
+/// Progress at which walls start going up.
+pub const BUILD_PHASE_WALLS_AT: f32 = 0.50;
+/// Progress at which the roof phase starts.
+pub const BUILD_PHASE_ROOF_AT: f32 = 0.75;
+
+impl BuildPhase {
+    pub fn from_progress(progress: f32) -> Self {
+        let p = if progress.is_finite() {
+            progress.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        if p >= 1.0 {
+            BuildPhase::Complete
+        } else if p >= BUILD_PHASE_ROOF_AT {
+            BuildPhase::Roof
+        } else if p >= BUILD_PHASE_WALLS_AT {
+            BuildPhase::Walls
+        } else if p >= BUILD_PHASE_FRAME_AT {
+            BuildPhase::Frame
+        } else if p > 0.0 {
+            BuildPhase::Foundation
+        } else {
+            BuildPhase::Plot
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            BuildPhase::Plot => "Plot",
+            BuildPhase::Foundation => "Foundation",
+            BuildPhase::Frame => "Frame",
+            BuildPhase::Walls => "Walls",
+            BuildPhase::Roof => "Roof",
+            BuildPhase::Complete => "Complete",
         }
     }
 }
@@ -642,10 +709,31 @@ impl Building {
     }
 
     pub fn progress(&self) -> f32 {
-        if self.construction_total <= 0.0 {
+        if !self.construction_total.is_finite() || self.construction_total <= 0.0 {
             return 1.0;
         }
         (1.0 - self.construction_left / self.construction_total).clamp(0.0, 1.0)
+    }
+
+    /// Renderer/inspector-facing construction progress in `0..=1`.
+    ///
+    /// This is the authoritative `build_progress`: it comes from elapsed build
+    /// days (`construction_total - construction_left`), never from screen
+    /// space, and it is monotonic while one build task runs. The value is
+    /// persisted through `construction_left`/`construction_total`, so a
+    /// half-built site resumes at the same fraction after a save/load.
+    pub fn progress01(&self) -> f32 {
+        self.progress()
+    }
+
+    /// Derived six-phase view of [`Self::progress01`].
+    pub fn phase(&self) -> BuildPhase {
+        BuildPhase::from_progress(self.progress01())
+    }
+
+    /// Re-derive the persisted coarse stage from the authoritative progress.
+    fn refresh_stage(&mut self) {
+        self.stage = ConstructionStage::from_progress(self.progress());
     }
 
     pub fn delivered_materials(&self) -> f32 {
@@ -703,7 +791,7 @@ impl Building {
             (available / needed).clamp(0.0, 1.0)
         };
         if ratio <= 0.0 {
-            self.stage = ConstructionStage::from_progress(self.progress());
+            self.refresh_stage();
             return 0.0;
         }
         let work_done = work * ratio;
@@ -712,7 +800,7 @@ impl Building {
         if self.construction_left <= 1e-4 {
             self.finish_construction();
         } else {
-            self.stage = ConstructionStage::from_progress(self.progress());
+            self.refresh_stage();
         }
         work_done
     }
@@ -725,7 +813,7 @@ impl Building {
         self.stockpile.add_required(cost);
         self.construction_total = days.max(0.5);
         self.construction_left = self.construction_total;
-        self.stage = ConstructionStage::Foundation;
+        self.refresh_stage();
         true
     }
 
@@ -2945,7 +3033,7 @@ impl CivilizationSystem {
                         let bid = self.next_building_id;
                         self.next_building_id += 1;
                         t.buildings.push(Building::new(bid, bk, rect, orientation));
-                        planet.occupy_rect(rect, bid);
+                        planet.reserve_building_site(rect, bid);
                         beings.trigger_emote(m_idx, ReactionEmote::Build, 3.2);
                         beings.brains[m_idx].apply_reward(0.65);
                         if bk == BuildingKind::Launchpad {
@@ -5618,6 +5706,12 @@ impl CivilizationSystem {
             }
 
             if cluster.len() >= 8 {
+                let Some(hearth_rect) =
+                    find_settlement_rect(planet, cx, cy, BuildingKind::Hearth)
+                else {
+                    // No dry, unoccupied ground here; try another founder.
+                    continue;
+                };
                 let tid = self.next_tribe_id;
                 self.next_tribe_id += 1;
                 let p = TRIBE_PREFIXES[self.rng.gen_range(0..TRIBE_PREFIXES.len())];
@@ -5630,15 +5724,13 @@ impl CivilizationSystem {
                 let mut buildings = Vec::new();
                 let hearth_id = self.next_building_id;
                 self.next_building_id += 1;
-                let hearth_rect =
-                    TileRect::from_center_size(cx, cy, BuildingKind::Hearth.footprint_tiles());
                 buildings.push(Building::new(
                     hearth_id,
                     BuildingKind::Hearth,
                     hearth_rect,
                     Orientation::South,
                 ));
-                planet.occupy_rect(hearth_rect, hearth_id);
+                planet.reserve_building_site(hearth_rect, hearth_id);
 
                 let mut init_disc = 0_u16;
                 for idx in cluster {
@@ -5858,11 +5950,25 @@ fn facing_orientation(rect: TileRect, target_x: f32, target_y: f32) -> Orientati
     }
 }
 
+/// Choose a build site. The first pass prefers a one-tile clearance from real
+/// roads; if a dense village leaves no such spot we fall back to the previous
+/// policy (fit on land, no overlap) so construction is never dead-locked.
 fn find_build_spot(
     planet: &Planet,
     tribe: &Tribe,
     kind: BuildingKind,
     rng: &mut StdRng,
+) -> Option<(TileRect, Orientation)> {
+    find_build_spot_pass(planet, tribe, kind, rng, true)
+        .or_else(|| find_build_spot_pass(planet, tribe, kind, rng, false))
+}
+
+fn find_build_spot_pass(
+    planet: &Planet,
+    tribe: &Tribe,
+    kind: BuildingKind,
+    rng: &mut StdRng,
+    avoid_roads: bool,
 ) -> Option<(TileRect, Orientation)> {
     let new_footprint = kind.footprint_tiles();
     for _ in 0..32 {
@@ -5880,6 +5986,9 @@ fn find_build_spot(
         if !planet.rect_is_buildable(rect) {
             continue;
         }
+        if avoid_roads && planet.road_within_rect(rect, 1) {
+            continue;
+        }
         let overlap = tribe.buildings.iter().any(|b| {
             let dx = SpatialGrid::wrapped_dx(bx, b.x);
             let dy = by - b.y;
@@ -5889,6 +5998,33 @@ fn find_build_spot(
         if !overlap {
             let orientation = facing_orientation(rect, tribe.center_x, tribe.center_y);
             return Some((rect, orientation));
+        }
+    }
+    None
+}
+
+/// Find a buildable rectangle for a new settlement hearth. The chosen point
+/// can sit on a shoreline or a narrow spit, so probe a small deterministic
+/// ring around it before giving up; a tribe must never reserve water tiles.
+fn find_settlement_rect(planet: &Planet, cx: f32, cy: f32, kind: BuildingKind) -> Option<TileRect> {
+    let base = TileRect::from_center_size(cx, cy, kind.footprint_tiles());
+    if planet.rect_is_buildable(base) {
+        return Some(base);
+    }
+    for radius in 1i32..=6 {
+        for dy in -radius..=radius {
+            for dx in -radius..=radius {
+                if dx.abs() != radius && dy.abs() != radius {
+                    continue;
+                }
+                let rect = TileRect::new(base.x + dx, base.y + dy, base.w, base.h);
+                if rect.y < 1 || rect.bottom() >= GRID_H as i32 - 1 {
+                    continue;
+                }
+                if planet.rect_is_buildable(rect) {
+                    return Some(rect);
+                }
+            }
         }
     }
     None
@@ -5950,6 +6086,134 @@ mod tests {
         planet.clear_footprint_for(rect, 77);
         assert!(!planet.footprint_blocked_rect(rect));
         assert!(planet.rect_is_buildable(rect));
+    }
+
+    #[test]
+    fn placed_site_reserves_whole_footprint_and_rejects_overlap() {
+        let mut planet = Planet::flat_test();
+        let rect = TileRect::new(320, 320, 3, 2);
+        let site = Building::new(41, BuildingKind::Workshop, rect, Orientation::South);
+        assert_eq!(site.progress01(), 0.0);
+        assert_eq!(site.phase(), BuildPhase::Plot);
+        assert!(!site.is_complete());
+
+        planet.reserve_building_site(rect, site.id);
+        for oy in 0..rect.h as i32 {
+            for ox in 0..rect.w as i32 {
+                let idx = (rect.y + oy) as usize * GRID_W + Planet::wrap_x(rect.x + ox);
+                assert_eq!(
+                    planet.building_id[idx], site.id,
+                    "unfinished site must reserve every tile"
+                );
+            }
+        }
+
+        // Sharing even a single tile must be impossible.
+        let overlap = TileRect::new(rect.right() - 1, rect.y, 3, 2);
+        assert!(planet.footprint_blocked_rect(overlap));
+        assert!(!planet.rect_is_buildable(overlap));
+
+        // A second building can still be placed flush against the first.
+        let adjacent = TileRect::new(rect.right(), rect.y, 3, 2);
+        assert!(planet.rect_is_buildable(adjacent));
+        planet.reserve_building_site(adjacent, 42);
+        for oy in 0..rect.h as i32 {
+            for ox in 0..rect.w as i32 {
+                let first = (rect.y + oy) as usize * GRID_W + Planet::wrap_x(rect.x + ox);
+                let second =
+                    (adjacent.y + oy) as usize * GRID_W + Planet::wrap_x(adjacent.x + ox);
+                assert_eq!(planet.building_id[first], 41);
+                assert_eq!(planet.building_id[second], 42);
+            }
+        }
+    }
+
+    #[test]
+    fn reserved_site_clears_roads_water_and_vegetation() {
+        let mut planet = Planet::flat_test();
+        let rect = TileRect::new(500, 300, 2, 3);
+        let mut touched = Vec::new();
+        for oy in 0..rect.h as i32 {
+            for ox in 0..rect.w as i32 {
+                let idx = (rect.y + oy) as usize * GRID_W + Planet::wrap_x(rect.x + ox);
+                planet.road[idx] = 200;
+                planet.road_surface[idx] = 3;
+                planet.biomass[idx] = 0.9;
+                planet.fire[idx] = 0.4;
+                planet.standing_water[idx] = 0.3;
+                touched.push(idx);
+            }
+        }
+        let biomass_before = planet.total_biomass;
+        planet.reserve_building_site(rect, 9);
+
+        for idx in touched {
+            assert_eq!(planet.building_id[idx], 9);
+            assert_eq!(planet.road[idx], 0, "road inside the site must be cleared");
+            assert_eq!(planet.road_surface[idx], 0);
+            assert_eq!(planet.biomass[idx], 0.0);
+            assert_eq!(planet.fire[idx], 0.0);
+            assert_eq!(planet.standing_water[idx], 0.0);
+        }
+        assert!(planet.total_biomass < biomass_before);
+        assert!(!planet.road_within_rect(rect, 0));
+
+        // A road just outside the footprint is still detected by the clearance
+        // query used during placement.
+        let outside = (rect.bottom() as usize) * GRID_W + Planet::wrap_x(rect.x);
+        planet.road[outside] = 200;
+        assert!(planet.road_within_rect(rect, 1));
+        assert!(!planet.road_within_rect(TileRect::new(rect.x + 10, rect.y, 1, 1), 1));
+    }
+
+    #[test]
+    fn construction_progress_is_monotonic_and_reaches_one() {
+        let rect = TileRect::new(60, 60, 2, 2);
+        let mut b = Building::new(7, BuildingKind::Barn, rect, Orientation::North);
+        assert_eq!(b.progress01(), 0.0);
+        assert_eq!(b.stage, ConstructionStage::Planned);
+
+        let mut treasury = 500.0_f32;
+        let mut last = b.progress01();
+        for _ in 0..2_000 {
+            b.deliver_materials(&mut treasury, 0.5);
+            b.advance_construction(0.5);
+            let p = b.progress01();
+            assert!((0.0..=1.0).contains(&p), "progress escaped 0..=1: {p}");
+            assert!(p + 1e-6 >= last, "progress regressed from {last} to {p}");
+            last = p;
+            if b.is_complete() {
+                break;
+            }
+        }
+        assert!(b.is_complete(), "construction never completed");
+        assert_eq!(b.progress01(), 1.0);
+        assert_eq!(b.phase(), BuildPhase::Complete);
+        assert_eq!(b.stage, ConstructionStage::Finished);
+        assert!(b.is_operational());
+    }
+
+    #[test]
+    fn build_phase_thresholds_are_ordered() {
+        assert_eq!(BuildPhase::from_progress(0.0), BuildPhase::Plot);
+        assert_eq!(
+            BuildPhase::from_progress(BUILD_PHASE_FRAME_AT * 0.5),
+            BuildPhase::Foundation
+        );
+        assert_eq!(
+            BuildPhase::from_progress(BUILD_PHASE_FRAME_AT),
+            BuildPhase::Frame
+        );
+        assert_eq!(
+            BuildPhase::from_progress(BUILD_PHASE_WALLS_AT),
+            BuildPhase::Walls
+        );
+        assert_eq!(
+            BuildPhase::from_progress(BUILD_PHASE_ROOF_AT),
+            BuildPhase::Roof
+        );
+        assert_eq!(BuildPhase::from_progress(1.0), BuildPhase::Complete);
+        assert_eq!(BuildPhase::from_progress(f32::NAN), BuildPhase::Plot);
     }
 
     #[test]
