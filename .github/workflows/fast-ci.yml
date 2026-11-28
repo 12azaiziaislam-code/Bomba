@@ -1,0 +1,98 @@
+name: fast-ci
+
+# CPU-only continuous integration. GPU is never required here.
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: fast-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+  actions: write # sccache's GitHub Actions cache backend
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: "1"
+  # Avoid rebuilding the same crate through sccache while debugging CI.
+  SCCACHE_IDLE_TIMEOUT: "0"
+
+jobs:
+  cpu:
+    name: cpu
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+
+      # eframe/winit/wgpu mostly dlopen their system libraries, but a few
+      # dev-time pkg-config probes are cheaper to satisfy than to diagnose.
+      - name: System libraries (best effort)
+        continue-on-error: true
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libxkbcommon-dev libwayland-dev libx11-xcb-dev libxcb1-dev \
+            libxrandr-dev libxi-dev libxcursor-dev libgl1-mesa-dev
+
+      - name: Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache cargo registry and git checkouts
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: ${{ runner.os }}-cargo-
+
+      # Compiler cache. If the action cannot install sccache we fall back to
+      # plain cargo + the registry cache above; nothing below depends on it.
+      - name: Install sccache (optional)
+        continue-on-error: true
+        uses: mozilla-actions/sccache-action@v0.0.9
+
+      - name: Enable sccache when present
+        run: |
+          if command -v sccache >/dev/null 2>&1; then
+            echo "RUSTC_WRAPPER=sccache" >> "$GITHUB_ENV"
+            echo "SCCACHE_GHA_ENABLED=true" >> "$GITHUB_ENV"
+            echo "sccache enabled"
+          else
+            echo "sccache unavailable; continuing without a compiler cache"
+          fi
+        shell: bash
+
+      - name: Check (default features, no GPU)
+        run: cargo check --release --locked
+
+      # Compile-only validation of the optional backend: no adapter is probed
+      # and no GPU is required.
+      - name: Check (gpu feature compiles)
+        run: cargo check --release --locked --features gpu
+
+      - name: Install cargo-nextest (optional)
+        continue-on-error: true
+        uses: taiki-e/install-action@nextest
+
+      - name: Test suite
+        shell: bash
+        run: |
+          if cargo nextest --version >/dev/null 2>&1; then
+            cargo nextest run --release --no-fail-fast
+          else
+            cargo test --release --locked
+          fi
+
+      - name: Benchmark target compiles
+        run: cargo bench --no-run --locked
+
+      - name: sccache stats
+        if: always()
+        continue-on-error: true
+        run: sccache --show-stats
