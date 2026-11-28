@@ -333,9 +333,9 @@ pub enum AccountId {
 /// mint/burn operations change the issued supply.
 #[derive(Clone, Debug, Default)]
 pub struct Ledger {
-    accounts: BTreeMap<AccountId, Money>,
-    minted: Money,
-    burned: Money,
+    pub(crate) accounts: BTreeMap<AccountId, Money>,
+    pub(crate) minted: Money,
+    pub(crate) burned: Money,
 }
 
 impl Ledger {
@@ -693,7 +693,7 @@ pub struct TribeEconomy {
     pub food_security: f32,
     pub last_tax: Money,
     pub route_cooldown: f32,
-    last_price_move: Option<(ItemId, f32, f32)>,
+    pub(crate) last_price_move: Option<(ItemId, f32, f32)>,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -727,8 +727,8 @@ pub struct Economy {
     pub log: VecDeque<String>,
     pub stats: EconomyStats,
     pub tax_policy: TaxPolicy,
-    next_firm_id: u32,
-    next_route_id: u32,
+    pub(crate) next_firm_id: u32,
+    pub(crate) next_route_id: u32,
     rng: StdRng,
 }
 
