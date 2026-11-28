@@ -634,6 +634,56 @@ impl eframe::App for GenesisApp {
                     self.draw_history_chart(ui);
 
                     ui.add_space(8.0);
+                    ui.heading("Climate, Soil & Wildfires");
+                    ui.separator();
+                    let weather = &self.sim.weather;
+                    ui.monospace(format!(
+                        "Rain {:.0}% | Soil {:.0}% | Food stress {:.0}%",
+                        weather.mean_rainfall * 100.0,
+                        weather.mean_soil_moisture * 100.0,
+                        weather.global_food_pressure * 100.0
+                    ));
+                    ui.monospace(format!(
+                        "Fires {} | Drought days {:.0} | Flood days {:.0}",
+                        weather.total_fires, weather.total_drought_days, weather.total_flood_days
+                    ));
+                    if weather.mean_soil_moisture < 0.30 {
+                        ui.colored_label(
+                            Color32::from_rgb(230, 170, 70),
+                            "DROUGHT: soil moisture below survival threshold",
+                        );
+                    }
+                    if weather.total_flood_days > 0.0 && weather.mean_rainfall > 0.55 {
+                        ui.colored_label(
+                            Color32::from_rgb(90, 170, 240),
+                            "FLOOD RISK: heavy rain and saturated ground",
+                        );
+                    }
+                    for event in weather.recent_events(4) {
+                        ui.small(format!("Yr {:.1}: {}", event.year, event.message));
+                    }
+                    ui.add_space(4.0);
+                    ui.horizontal_wrapped(|ui| {
+                        if ui.button("Rain Storm").clicked() {
+                            let x = GRID_W as f32 * 0.5;
+                            let y = GRID_H as f32 * 0.5;
+                            self.sim.weather.spawn_storm(x, y, 110.0, 0.9, 60.0, 0.0);
+                        }
+                        if ui.button("Drought").clicked() {
+                            let x = GRID_W as f32 * 0.5;
+                            let y = GRID_H as f32 * 0.5;
+                            self.sim.weather.spawn_drought(
+                                x,
+                                y,
+                                100.0,
+                                0.9,
+                                90.0,
+                                self.sim.years(),
+                            );
+                        }
+                    });
+
+                    ui.add_space(8.0);
                     ui.heading("Hazard & Epidemic Lab");
                     ui.separator();
                     let cur_yr = self.sim.years();
