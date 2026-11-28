@@ -60,6 +60,10 @@ pub struct Book {
     pub decipher: f32,
     /// True once a translation into a newer dialect was completed in place.
     pub translated: bool,
+    /// If this physical volume was taken by a spy, the tribe it was taken
+    /// from. The language snapshot is intentionally preserved, so a stolen
+    /// book is still foreign and must be deciphered by its new owner.
+    pub stolen_from: Option<u32>,
 }
 
 impl Book {
@@ -97,6 +101,7 @@ impl Book {
             script,
             decipher: 0.0,
             translated: false,
+            stolen_from: None,
         }
     }
 
@@ -237,6 +242,8 @@ pub struct Library {
     pub total_reads: u64,
     pub write_cooldown: f32,
     pub lost_books: u32,
+    /// Volumes removed by infiltration rather than fire or decay.
+    pub stolen_volumes: u32,
 }
 
 impl Library {
@@ -258,6 +265,7 @@ impl Library {
             total_reads: 0,
             write_cooldown: 0.0,
             lost_books: 0,
+            stolen_volumes: 0,
         })
     }
 
@@ -419,6 +427,7 @@ pub struct KnowledgeWorld {
     pub total_books_written: u64,
     pub total_books_copied: u64,
     pub total_books_lost: u64,
+    pub total_books_stolen: u64,
     pub total_deciphered: u64,
     pub total_reads: u64,
 }
@@ -432,6 +441,7 @@ impl KnowledgeWorld {
             total_books_written: 0,
             total_books_copied: 0,
             total_books_lost: 0,
+            total_books_stolen: 0,
             total_deciphered: 0,
             total_reads: 0,
         }
@@ -480,6 +490,82 @@ impl KnowledgeWorld {
         self.libraries
             .iter()
             .filter(move |l| l.tribe_id == tribe_id)
+    }
+
+    /// Shelf attached to a physical building, if it is an Academy or Lab.
+    pub fn library_at_building(&self, building_id: u32) -> Option<&Library> {
+        self.libraries.iter().find(|l| l.building_id == building_id)
+    }
+
+    pub fn library_at_building_mut(&mut self, building_id: u32) -> Option<&mut Library> {
+        self.libraries
+            .iter_mut()
+            .find(|l| l.building_id == building_id)
+    }
+
+    /// A book anywhere in a tribe's libraries, regardless of shelf.
+    pub fn book_in_tribe(&self, tribe_id: u32, book_id: u32) -> Option<&Book> {
+        self.libraries_for(tribe_id)
+            .flat_map(|l| l.books.iter())
+            .find(|b| b.id == book_id && b.copies > 0)
+    }
+
+    /// One physical volume is moved from the owner's shelf to the thief's
+    /// shelf. The edition keeps its original authored language snapshot, so
+    /// stealing a book is not the same as understanding it. Returns the new
+    /// book id owned by `thief_tribe`.
+    ///
+    /// Both a source building and a destination shelf with room are required:
+    /// books are physical objects, not abstract tech bits.
+    pub fn steal_volume(
+        &mut self,
+        owner_tribe: u32,
+        building_id: u32,
+        book_id: u32,
+        thief_tribe: u32,
+        day: f64,
+    ) -> Option<u32> {
+        if owner_tribe == thief_tribe {
+            return None;
+        }
+        let src_idx = self.libraries.iter().position(|l| {
+            l.tribe_id == owner_tribe && l.building_id == building_id && l.books.iter().any(|b| b.id == book_id && b.copies > 0)
+        })?;
+        let dst_idx = self
+            .libraries
+            .iter()
+            .enumerate()
+            .filter(|(_, l)| l.tribe_id == thief_tribe && l.has_room())
+            .min_by_key(|(_, l)| l.used_shelves())
+            .map(|(i, _)| i)?;
+
+        let src_book_idx = self.libraries[src_idx]
+            .books
+            .iter()
+            .position(|b| b.id == book_id && b.copies > 0)?;
+        let mut stolen = self.libraries[src_idx].books[src_book_idx].clone();
+        self.libraries[src_idx].books[src_book_idx].copies -= 1;
+        if self.libraries[src_idx].books[src_book_idx].copies == 0 {
+            self.libraries[src_idx].books.remove(src_book_idx);
+        }
+        self.libraries[src_idx].stolen_volumes =
+            self.libraries[src_idx].stolen_volumes.saturating_add(1);
+
+        let id = self.next_book_id;
+        self.next_book_id += 1;
+        stolen.id = id;
+        stolen.tribe_id = thief_tribe;
+        // The author and the authored language survive the theft; only the
+        // owning shelf changes.
+        stolen.copies = 1;
+        stolen.condition = (stolen.condition * 0.94).clamp(0.05, 1.0);
+        stolen.decipher = 0.0;
+        stolen.translated = false;
+        stolen.written_day = stolen.written_day.min(day);
+        stolen.stolen_from = Some(owner_tribe);
+        self.libraries[dst_idx].add_book(stolen);
+        self.total_books_stolen = self.total_books_stolen.saturating_add(1);
+        Some(id)
     }
 
     pub fn library_count(&self, tribe_id: u32) -> usize {

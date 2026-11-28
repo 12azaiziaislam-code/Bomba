@@ -2,6 +2,7 @@ pub mod beings;
 pub mod brain;
 pub mod civilization;
 pub mod economy;
+pub mod espionage;
 pub mod fauna;
 pub mod hazards;
 pub mod institutions;

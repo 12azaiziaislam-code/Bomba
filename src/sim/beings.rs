@@ -170,6 +170,11 @@ pub struct BeingSnapshot {
     pub inside_building: Option<u32>,
     pub interior_room: u8,
     pub interior_activity: InteriorActivity,
+    pub school_building_id: Option<u32>,
+    pub work_building_id: Option<u32>,
+    pub working: bool,
+    pub affection: f32,
+    pub civic_trust: f32,
     pub role: CitizenRole,
     pub has_tool: bool,
     pub carried_mats: f32,
@@ -196,6 +201,22 @@ pub struct BeingSnapshot {
     pub heard_sound_context: Option<ContextVec>,
     pub heard_sound_reward: f32,
     pub last_outputs: [f32; NUM_OUTPUTS],
+}
+
+/// A birth is consumed by the civilization layer to stage a public event.
+/// The child itself is inserted into the world after the per-being loop, so
+/// this record deliberately carries parent/place data instead of an index.
+#[derive(Clone, Debug)]
+pub struct BirthRecord {
+    pub child_name: String,
+    pub parent_id: u64,
+    pub parent_name: String,
+    pub tribe_id: Option<u32>,
+    pub home_id: Option<u32>,
+    pub x: f32,
+    pub y: f32,
+    pub year: f64,
+    pub at_home: bool,
 }
 
 struct BeingDecision {
@@ -398,9 +419,17 @@ pub struct BeingsWorld {
     pub education_level: Vec<f32>,
     pub school_x: Vec<f32>,
     pub school_y: Vec<f32>,
+    pub school_building_id: Vec<Option<u32>>,
     pub has_school_target: Vec<bool>,
     pub studying_at_school: Vec<bool>,
     pub school_archive_mask: Vec<u16>,
+    /// Workplaces are physical buildings. A worker walks there during the day
+    /// and is visible inside the Workshop, Lab, Farm or Clinic at deep zoom.
+    pub work_id: Vec<Option<u32>>,
+    pub work_x: Vec<f32>,
+    pub work_y: Vec<f32>,
+    pub has_work_target: Vec<bool>,
+    pub working: Vec<bool>,
     pub discoveries: Vec<u16>,
     pub build_intent: Vec<bool>,
     pub has_will: Vec<bool>,
@@ -416,9 +445,11 @@ pub struct BeingsWorld {
     pub inside_building: Vec<Option<u32>>,
     pub interior_room: Vec<u8>,
     pub interior_activity: Vec<InteriorActivity>,
-    pub work_id: Vec<Option<u32>>,
-    pub work_x: Vec<f32>,
-    pub work_y: Vec<f32>,
+    /// Warmth toward neighbours and confidence in shared institutions. Both
+    /// grow through public life and are strongest in cultures with schools,
+    /// markets and regular assemblies.
+    pub affection: Vec<f32>,
+    pub civic_trust: Vec<f32>,
     pub role: Vec<CitizenRole>,
     pub has_tool: Vec<bool>,
     pub bios: Vec<VecDeque<String>>,
@@ -440,6 +471,7 @@ pub struct BeingsWorld {
     pub total_births: u64,
     pub total_deaths: u64,
     pub home_births: u64,
+    pub recent_births: VecDeque<BirthRecord>,
     pub total_inventions: u64,
     pub total_p2p_trades: u64,
     pub total_school_graduations: u64,
@@ -515,9 +547,15 @@ impl BeingsWorld {
             education_level: Vec::with_capacity(2048),
             school_x: Vec::with_capacity(2048),
             school_y: Vec::with_capacity(2048),
+            school_building_id: Vec::with_capacity(2048),
             has_school_target: Vec::with_capacity(2048),
             studying_at_school: Vec::with_capacity(2048),
             school_archive_mask: Vec::with_capacity(2048),
+            work_id: Vec::with_capacity(2048),
+            work_x: Vec::with_capacity(2048),
+            work_y: Vec::with_capacity(2048),
+            has_work_target: Vec::with_capacity(2048),
+            working: Vec::with_capacity(2048),
             discoveries: Vec::with_capacity(2048),
             build_intent: Vec::with_capacity(2048),
             has_will: Vec::with_capacity(2048),
@@ -531,9 +569,8 @@ impl BeingsWorld {
             inside_building: Vec::with_capacity(2048),
             interior_room: Vec::with_capacity(2048),
             interior_activity: Vec::with_capacity(2048),
-            work_id: Vec::with_capacity(2048),
-            work_x: Vec::with_capacity(2048),
-            work_y: Vec::with_capacity(2048),
+            affection: Vec::with_capacity(2048),
+            civic_trust: Vec::with_capacity(2048),
             role: Vec::with_capacity(2048),
             has_tool: Vec::with_capacity(2048),
             bios: Vec::with_capacity(2048),
@@ -550,6 +587,7 @@ impl BeingsWorld {
             total_births: 0,
             total_deaths: 0,
             home_births: 0,
+            recent_births: VecDeque::with_capacity(64),
             total_inventions: 0,
             total_p2p_trades: 0,
             total_school_graduations: 0,
@@ -587,6 +625,12 @@ impl BeingsWorld {
             }
             bio.push_back(format!("[Yr {:.1}] {}", year, event));
         }
+    }
+
+    /// Drain births recorded during the most recent movement tick. The
+    /// civilization layer turns these into public celebrations.
+    pub fn take_births(&mut self) -> Vec<BirthRecord> {
+        self.recent_births.drain(..).collect()
     }
 
     pub fn trigger_emote(&mut self, idx: usize, em: ReactionEmote, dur_days: f32) {
@@ -723,9 +767,15 @@ impl BeingsWorld {
         self.education_level.push(0.0);
         self.school_x.push(px);
         self.school_y.push(py);
+        self.school_building_id.push(None);
         self.has_school_target.push(false);
         self.studying_at_school.push(false);
         self.school_archive_mask.push(0);
+        self.work_id.push(None);
+        self.work_x.push(px);
+        self.work_y.push(py);
+        self.has_work_target.push(false);
+        self.working.push(false);
         self.discoveries.push(discoveries);
         self.build_intent.push(false);
         self.has_will.push(false);
@@ -739,9 +789,12 @@ impl BeingsWorld {
         self.inside_building.push(None);
         self.interior_room.push(0);
         self.interior_activity.push(InteriorActivity::Idle);
-        self.work_id.push(None);
-        self.work_x.push(px);
-        self.work_y.push(py);
+        self.affection.push(if personality == Personality::Social {
+            0.42
+        } else {
+            0.28
+        });
+        self.civic_trust.push(0.45);
         self.role.push(CitizenRole::Forager);
         self.has_tool.push(false);
         self.bios.push(bio);
@@ -843,9 +896,6 @@ impl BeingsWorld {
         let home_ids = &self.home_id;
         let hxs = &self.home_x;
         let hys = &self.home_y;
-        let work_ids = &self.work_id;
-        let work_xs = &self.work_x;
-        let work_ys = &self.work_y;
         let lexicons = &self.lexicons;
         let speaking = &self.speaking;
         let spoken_word = &self.spoken_word;
@@ -859,6 +909,10 @@ impl BeingsWorld {
         let school_xs = &self.school_x;
         let school_ys = &self.school_y;
         let school_masks = &self.school_archive_mask;
+        let has_work = &self.has_work_target;
+        let work_xs = &self.work_x;
+        let work_ys = &self.work_y;
+        let work_ids = &self.work_id;
         let b_spatial = &self.spatial;
         let f_spatial = &fauna.spatial;
         let fx = &fauna.x;
@@ -1188,10 +1242,16 @@ impl BeingsWorld {
                     && energies[i] > max_energies[i] * 0.35
                     && hazard_here < 0.20
                 {
-                    let wdx = SpatialGrid::wrapped_dx(qx, work_xs[i]);
-                    let wdy = work_ys[i] - qy;
+                    // Daily commute: artisans, scholars and healers actually
+                    // walk to their Workshop / Lab / Clinic / Farm and can be
+                    // watched working inside at deep zoom.
+                    let station = (ids[i] % 10) as f32 * (TAU / 10.0);
+                    let wx_target = work_xs[i] + station.cos() * 1.7;
+                    let wy_target = work_ys[i] + station.sin() * 1.7;
+                    let wdx = SpatialGrid::wrapped_dx(qx, wx_target);
+                    let wdy = wy_target - qy;
                     let wd2 = wdx * wdx + wdy * wdy;
-                    if wd2 > 1.8 * 1.8 {
+                    if wd2 > 2.4 * 2.4 {
                         new_ang = wdy.atan2(wdx);
                     } else {
                         speed *= 0.18;
@@ -1367,6 +1427,10 @@ impl BeingsWorld {
                 0.018 * sim_dt
             };
             self.social_need[i] = (self.social_need[i] + social_delta).clamp(0.0, 1.0);
+            // Attachment cools slowly when nobody gathers. Public life in the
+            // civilization layer is the counter-force.
+            self.affection[i] = (self.affection[i] - 0.0007 * sim_dt).max(0.0);
+            self.civic_trust[i] = (self.civic_trust[i] - 0.00035 * sim_dt).clamp(0.0, 1.0);
 
             if self.emote_timer[i] > 0.0 {
                 self.emote_timer[i] -= sim_dt;
@@ -1499,6 +1563,18 @@ impl BeingsWorld {
                             self.total_school_graduations += 1;
                         }
                     }
+                }
+            }
+
+            // Factory / clinic / farm work is a real located state. Occupancy
+            // and deep-zoom interiors read `working` together with `work_id`.
+            self.working[i] = false;
+            if dec.going_to_work && self.work_id[i].is_some() {
+                let wdx = SpatialGrid::wrapped_dx(self.x[i], self.work_x[i]);
+                let wdy = self.work_y[i] - self.y[i];
+                if wdx * wdx + wdy * wdy <= 4.2 * 4.2 {
+                    self.working[i] = true;
+                    reward += 0.005;
                 }
             }
 
@@ -1838,6 +1914,20 @@ impl BeingsWorld {
                 } else {
                     format!("[Yr {:.1}] Born (Gen {})", year, child_gen)
                 };
+                self.recent_births.push_back(BirthRecord {
+                    child_name: child_name.clone(),
+                    parent_id: self.ids[i],
+                    parent_name: self.names[i].clone(),
+                    tribe_id: self.tribe_id[i],
+                    home_id: self.home_id[i],
+                    x: bx,
+                    y: by,
+                    year,
+                    at_home: self.inside_home[i],
+                });
+                if self.recent_births.len() > 64 {
+                    self.recent_births.pop_front();
+                }
                 if self.inside_home[i] && self.bios[i].len() < 8 {
                     self.bios[i]
                         .push_back(format!("[Yr {:.1}] Had child {} at home", year, child_name));
@@ -1936,9 +2026,15 @@ impl BeingsWorld {
                 self.education_level.swap_remove(i);
                 self.school_x.swap_remove(i);
                 self.school_y.swap_remove(i);
+                self.school_building_id.swap_remove(i);
                 self.has_school_target.swap_remove(i);
                 self.studying_at_school.swap_remove(i);
                 self.school_archive_mask.swap_remove(i);
+                self.work_id.swap_remove(i);
+                self.work_x.swap_remove(i);
+                self.work_y.swap_remove(i);
+                self.has_work_target.swap_remove(i);
+                self.working.swap_remove(i);
                 self.discoveries.swap_remove(i);
                 self.build_intent.swap_remove(i);
                 self.has_will.swap_remove(i);
@@ -1952,9 +2048,8 @@ impl BeingsWorld {
                 self.inside_building.swap_remove(i);
                 self.interior_room.swap_remove(i);
                 self.interior_activity.swap_remove(i);
-                self.work_id.swap_remove(i);
-                self.work_x.swap_remove(i);
-                self.work_y.swap_remove(i);
+                self.affection.swap_remove(i);
+                self.civic_trust.swap_remove(i);
                 self.role.swap_remove(i);
                 self.has_tool.swap_remove(i);
                 self.bios.swap_remove(i);
@@ -2247,6 +2342,11 @@ impl BeingsWorld {
             inside_building: self.inside_building[idx],
             interior_room: self.interior_room[idx],
             interior_activity: self.interior_activity[idx],
+            school_building_id: self.school_building_id[idx],
+            work_building_id: self.work_id[idx],
+            working: self.working[idx],
+            affection: self.affection[idx],
+            civic_trust: self.civic_trust[idx],
             role: self.role[idx],
             has_tool: self.has_tool[idx],
             carried_mats: self.carried_mats[idx],
