@@ -220,6 +220,29 @@ impl Default for Memory {
 }
 
 impl Memory {
+    /// Rebuild a memory table from a save. Every collection is clamped to its
+    /// existing hard capacity so a corrupt file cannot grow it without bound.
+    pub(crate) fn from_parts(
+        mut places: Vec<PlaceMemory>,
+        mut people: Vec<PersonMemory>,
+        mut events: Vec<EventMemory>,
+        last_decay_day: f64,
+    ) -> Self {
+        places.truncate(MAX_PLACES);
+        people.truncate(MAX_PEOPLE);
+        events.truncate(MAX_EVENTS);
+        Self {
+            places,
+            people,
+            events,
+            last_decay_day,
+        }
+    }
+
+    pub(crate) fn last_decay_day(&self) -> f64 {
+        self.last_decay_day
+    }
+
     pub fn place(&self, kind: PlaceKind) -> Option<(f32, f32)> {
         self.places
             .iter()
@@ -530,6 +553,26 @@ pub struct MindSeed {
     pub conviction: f32,
 }
 
+/// Serialized subset of a mind. Kept separate from `BeingMind` so the live
+/// struct can keep private derived fields (`rng`, cached intent).
+pub(crate) struct MindRestore {
+    pub goals: [f32; GOAL_COUNT],
+    pub current_goal: Goal,
+    pub needs: NeedState,
+    pub memory: Memory,
+    pub plan: Vec<PlanStep>,
+    pub plan_step: usize,
+    pub replan_in: f32,
+    pub ambition: f32,
+    pub aspiration: Aspiration,
+    pub culture_openness: f32,
+    pub conviction: f32,
+    pub last_day: f64,
+    pub replans: u32,
+    pub explore_target: Option<(f32, f32)>,
+    pub last_outcome: Option<Outcome>,
+}
+
 /// One person's autonomous mind.
 #[derive(Clone, Debug)]
 pub struct BeingMind {
@@ -638,6 +681,66 @@ impl BeingMind {
             .into_iter()
             .max_by(|a, b| self.goals[a.index()].total_cmp(&self.goals[b.index()]))
             .unwrap_or(Goal::Survive)
+    }
+
+    /// Rebuild a mind from a save file. Serialized state is the learned,
+    /// slow-changing part; fresh planning fields fall back to sensible values
+    /// when the file is older or truncated.
+    pub(crate) fn restore(
+        owner_id: u64,
+        personality: Personality,
+        culture: CultureStyle,
+        seed: u64,
+        state: MindRestore,
+    ) -> Self {
+        Self {
+            owner_id,
+            personality,
+            culture,
+            goals: state.goals.map(|g| g.clamp(GOAL_MIN, GOAL_MAX)),
+            current_goal: state.current_goal,
+            needs: state.needs,
+            memory: state.memory,
+            plan: state.plan.into_iter().take(MAX_PLAN_STEPS).collect(),
+            plan_step: state.plan_step.min(MAX_PLAN_STEPS),
+            replan_in: if state.replan_in.is_finite() {
+                state.replan_in.clamp(0.0, 4.0)
+            } else {
+                0.0
+            },
+            ambition: if state.ambition.is_finite() {
+                state.ambition.clamp(0.0, 1.0)
+            } else {
+                0.10
+            },
+            aspiration: state.aspiration,
+            culture_openness: if state.culture_openness.is_finite() {
+                state.culture_openness.clamp(0.05, 1.0)
+            } else {
+                0.5
+            },
+            conviction: if state.conviction.is_finite() {
+                state.conviction.clamp(0.0, 1.0)
+            } else {
+                0.0
+            },
+            last_day: if state.last_day.is_finite() {
+                state.last_day
+            } else {
+                0.0
+            },
+            replans: state.replans,
+            explore_target: state.explore_target,
+            last_outcome: state.last_outcome,
+            last_intent: Intent {
+                goal: state.current_goal,
+                action: Action::Forage,
+                target: None,
+                urgency: 0.25,
+                aspiration: state.aspiration,
+            },
+            rng: (seed ^ owner_id.wrapping_mul(0x9E37_79B9_7F4A_7C15)) | 1,
+        }
     }
 
     pub fn goal_weight(&self, goal: Goal) -> f32 {
@@ -1321,6 +1424,18 @@ impl AutonomySystem {
         };
         self.ids.push(id);
         self.minds.push(mind);
+    }
+
+    /// Install a mind loaded from a save. Rows are reconciled with the living
+    /// being list by `ensure_synced` immediately afterwards.
+    pub(crate) fn push_restored(&mut self, mind: BeingMind) {
+        self.ids.push(mind.owner_id);
+        self.minds.push(mind);
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.ids.clear();
+        self.minds.clear();
     }
 
     pub fn remove(&mut self, idx: usize) {
