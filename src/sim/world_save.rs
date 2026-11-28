@@ -8,8 +8,8 @@
 //!
 //! Format (little endian):
 //!   "GENWRLD1" | u16 version | header | history | solar | planet | fauna |
-//!   beings | civilization | world-extensions (v4+) | space | hazards |
-//!   weather | knowledge | autonomy | infrastructure | agriculture |
+//!   beings | health (v9+) | civilization | world-extensions (v4+) | space |
+//!   hazards | weather | knowledge | autonomy | infrastructure | agriculture |
 //!   underground | innovation (v9+) | "ENDW"
 //! (v4-v6 omit the weather/knowledge tail; v1-v7 omit the v8 systems tail.)
 //!
