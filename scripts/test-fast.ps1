@@ -1,15 +1,19 @@
 # Genesis 2D - fast test runner (Windows PowerShell)
 #
-# Uses cargo-nextest when available, otherwise falls back to cargo test.
-# Reuses a shared target dir + sccache when present.
+# Default: `testfast` cargo profile (release optimisations, no thin LTO) which
+# links far faster and avoids LLVM OOM on this machine.
+# Use -Full for the real `release` profile (final verification only).
 #
 # Usage:
 #   powershell -ExecutionPolicy Bypass -File scripts\test-fast.ps1
 #   powershell -ExecutionPolicy Bypass -File scripts\test-fast.ps1 -Filter transport
+#   powershell -ExecutionPolicy Bypass -File scripts\test-fast.ps1 -Full
+#   powershell -ExecutionPolicy Bypass -File scripts\test-fast.ps1 -Ignored
 
 param(
     [string]$Filter = "",
     [switch]$Ignored,
+    [switch]$Full,
     [switch]$NoCapture
 )
 
@@ -28,17 +32,19 @@ if (-not $env:CARGO_TARGET_DIR) {
 }
 
 $hasNextest = [bool](Get-Command cargo-nextest -ErrorAction SilentlyContinue)
-$args = @('run', '--release')
+$cargoProfileArgs = if ($Full) { @('--release') } else { @('--cargo-profile', 'testfast') }
+
 if ($hasNextest) {
+    $args = @('run') + $cargoProfileArgs
     if ($Filter -ne "") { $args += @('-E', "test(/$Filter/)") }
     if ($Ignored) { $args += '--run-ignored' }
     Write-Host "cargo nextest $($args -join ' ')" -ForegroundColor Cyan
     & cargo nextest @args
 } else {
-    $args = @('test', '--release')
+    $args = @('test')
+    if ($Full) { $args += '--release' } else { $args += @('--profile', 'testfast') }
     if ($Filter -ne "") { $args += $Filter }
-    if ($Ignored) { $args += '--' } else { $args += @('--', '--test-threads=1') }
-    if ($Ignored) { $args += '--ignored' }
+    if ($Ignored) { $args += @('--', '--ignored') } else { $args += @('--', '--test-threads=1') }
     if ($NoCapture) { $args += '--nocapture' }
     Write-Host "cargo $($args -join ' ')" -ForegroundColor Cyan
     & cargo @args
