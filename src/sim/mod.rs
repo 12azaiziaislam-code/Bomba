@@ -2,6 +2,7 @@ pub mod beings;
 pub mod brain;
 pub mod civilization;
 pub mod cohorts;
+pub mod defs;
 pub mod conflict;
 pub mod economy;
 pub mod espionage;

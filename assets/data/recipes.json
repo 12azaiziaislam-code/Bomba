@@ -1,0 +1,48 @@
+[
+  {
+    "key": "grow_food",
+    "name": "Grow food",
+    "output": "food",
+    "output_qty": 4.0,
+    "inputs": [],
+    "labor_days": 3.6
+  },
+  {
+    "key": "cut_wood",
+    "name": "Cut wood",
+    "output": "wood",
+    "output_qty": 3.0,
+    "inputs": [],
+    "labor_days": 2.0
+  },
+  {
+    "key": "mine_ore",
+    "name": "Mine ore",
+    "output": "ore",
+    "output_qty": 2.0,
+    "inputs": [],
+    "labor_days": 2.4
+  },
+  {
+    "key": "craft_goods",
+    "name": "Craft goods",
+    "output": "goods",
+    "output_qty": 3.0,
+    "inputs": [
+      { "good": "wood", "qty": 2.0 },
+      { "good": "ore", "qty": 1.0 }
+    ],
+    "labor_days": 1.0
+  },
+  {
+    "key": "make_tools",
+    "name": "Make tools",
+    "output": "tools",
+    "output_qty": 1.0,
+    "inputs": [
+      { "good": "wood", "qty": 1.0 },
+      { "good": "ore", "qty": 2.0 }
+    ],
+    "labor_days": 1.4
+  }
+]

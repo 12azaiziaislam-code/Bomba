@@ -22,6 +22,7 @@ pub const CHUNK_COUNT: usize = CHUNK_COLS * CHUNK_ROWS;
 const CHUNK_WORDS: usize = (CHUNK_COUNT + 63) / 64;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
 pub enum Biome {
     DeepOcean,
     ShallowWater,
@@ -44,54 +45,26 @@ pub enum MapOverlay {
 }
 
 impl Biome {
+    fn content_def(self) -> &'static crate::sim::defs::BiomeDef {
+        crate::sim::defs::content()
+            .biome(self as usize)
+            .expect("Biome order must match the validated content pack")
+    }
+
     pub fn name(self) -> &'static str {
-        match self {
-            Biome::DeepOcean => "Deep Ocean",
-            Biome::ShallowWater => "Shallow Water",
-            Biome::Beach => "Beach",
-            Biome::Desert => "Desert",
-            Biome::Savanna => "Savanna",
-            Biome::Grassland => "Grassland",
-            Biome::Forest => "Forest",
-            Biome::Taiga => "Taiga",
-            Biome::Tundra => "Tundra",
-            Biome::Mountain => "Mountain",
-            Biome::SnowPeak => "Snow Peak",
-        }
+        self.content_def().name.as_str()
     }
 
     pub fn is_water(self) -> bool {
-        matches!(self, Biome::DeepOcean | Biome::ShallowWater)
+        self.content_def().water
     }
 
     pub fn carrying_capacity(self) -> f32 {
-        match self {
-            Biome::DeepOcean | Biome::ShallowWater | Biome::SnowPeak => 0.0,
-            Biome::Desert => 0.10,
-            Biome::Mountain => 0.16,
-            Biome::Tundra => 0.22,
-            Biome::Beach => 0.25,
-            Biome::Taiga => 0.58,
-            Biome::Savanna => 0.68,
-            Biome::Grassland => 0.88,
-            Biome::Forest => 1.00,
-        }
+        self.content_def().carrying_capacity
     }
 
     pub fn base_color(self) -> [u8; 3] {
-        match self {
-            Biome::DeepOcean => [16, 48, 102],
-            Biome::ShallowWater => [36, 108, 174],
-            Biome::Beach => [222, 206, 150],
-            Biome::Desert => [218, 180, 110],
-            Biome::Savanna => [166, 174, 78],
-            Biome::Grassland => [86, 162, 66],
-            Biome::Forest => [40, 116, 48],
-            Biome::Taiga => [54, 106, 78],
-            Biome::Tundra => [146, 162, 148],
-            Biome::Mountain => [118, 112, 106],
-            Biome::SnowPeak => [238, 244, 250],
-        }
+        self.content_def().color
     }
 }
 
@@ -1206,4 +1179,24 @@ fn hash3(x: i32, y: i32, z: i32, seed: u64) -> f32 {
     h = (h ^ (h >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
     h ^= h >> 31;
     ((h >> 40) as f32) / ((1u64 << 24) as f32)
+}
+
+#[cfg(test)]
+mod content_tests {
+    use super::*;
+
+    #[test]
+    fn biome_tables_come_from_the_content_pack() {
+        let content = crate::sim::defs::content();
+        assert_eq!(content.biomes.len(), 11);
+        for (ordinal, expected) in crate::sim::defs::REQUIRED_BIOMES.iter().enumerate() {
+            let def = content.biome(ordinal).expect("biome entry");
+            assert_eq!(def.key, *expected);
+        }
+        assert_eq!(Biome::Forest.carrying_capacity(), 1.0);
+        assert_eq!(Biome::Forest.base_color(), [40, 116, 48]);
+        assert_eq!(Biome::DeepOcean.name(), "Deep Ocean");
+        assert!(Biome::ShallowWater.is_water());
+        assert!(!Biome::Beach.is_water());
+    }
 }

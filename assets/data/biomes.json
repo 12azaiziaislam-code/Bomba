@@ -1,0 +1,79 @@
+[
+  {
+    "key": "deep_ocean",
+    "name": "Deep Ocean",
+    "carrying_capacity": 0.0,
+    "color": [16, 48, 102],
+    "water": true
+  },
+  {
+    "key": "shallow_water",
+    "name": "Shallow Water",
+    "carrying_capacity": 0.0,
+    "color": [36, 108, 174],
+    "water": true
+  },
+  {
+    "key": "beach",
+    "name": "Beach",
+    "carrying_capacity": 0.25,
+    "color": [222, 206, 150],
+    "water": false
+  },
+  {
+    "key": "desert",
+    "name": "Desert",
+    "carrying_capacity": 0.1,
+    "color": [218, 180, 110],
+    "water": false
+  },
+  {
+    "key": "savanna",
+    "name": "Savanna",
+    "carrying_capacity": 0.68,
+    "color": [166, 174, 78],
+    "water": false
+  },
+  {
+    "key": "grassland",
+    "name": "Grassland",
+    "carrying_capacity": 0.88,
+    "color": [86, 162, 66],
+    "water": false
+  },
+  {
+    "key": "forest",
+    "name": "Forest",
+    "carrying_capacity": 1.0,
+    "color": [40, 116, 48],
+    "water": false
+  },
+  {
+    "key": "taiga",
+    "name": "Taiga",
+    "carrying_capacity": 0.58,
+    "color": [54, 106, 78],
+    "water": false
+  },
+  {
+    "key": "tundra",
+    "name": "Tundra",
+    "carrying_capacity": 0.22,
+    "color": [146, 162, 148],
+    "water": false
+  },
+  {
+    "key": "mountain",
+    "name": "Mountain",
+    "carrying_capacity": 0.16,
+    "color": [118, 112, 106],
+    "water": false
+  },
+  {
+    "key": "snow_peak",
+    "name": "Snow Peak",
+    "carrying_capacity": 0.0,
+    "color": [238, 244, 250],
+    "water": false
+  }
+]
