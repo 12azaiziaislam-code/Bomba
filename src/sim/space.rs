@@ -1,4 +1,5 @@
 use crate::sim::civilization::{BuildingKind, CivilizationSystem, CultureStyle, TechEra};
+use crate::sim::conflict::ConflictSystem;
 use crate::sim::planet::{OffworldKind, OffworldMap, OFFWORLD_H, OFFWORLD_W};
 use crate::sim::solar_system::SolarSystem;
 use glam::DVec2;
@@ -174,6 +175,7 @@ impl SpaceProgram {
         &mut self,
         solar: &mut SolarSystem,
         civ: &mut CivilizationSystem,
+        conflict: &ConflictSystem,
         dt_days: f32,
         year: f64,
     ) {
@@ -192,6 +194,7 @@ impl SpaceProgram {
             for tribe in &mut civ.tribes {
                 if tribe.era == TechEra::Aerospace
                     && tribe.has_launchpad
+                    && conflict.space_launch_allowed(tribe.id)
                     && tribe.goods_stock >= 40.0
                     && tribe.materials >= 60.0
                     && tribe.member_count >= 14
@@ -508,6 +511,30 @@ impl SpaceProgram {
                 color,
             });
         }
+    }
+
+    /// A nuclear strike on a tribe severs its launch pipeline. Ships already in
+    /// transit are lost and any launchpad-related ambition is set back.
+    pub fn on_nuclear_catastrophe(&mut self, tribe_name: &str, year: f64) -> usize {
+        let before = self.ships_in_transit.len();
+        self.ships_in_transit
+            .retain(|s| s.origin_tribe != tribe_name);
+        let lost = before - self.ships_in_transit.len();
+        if lost > 0 {
+            self.push_log(
+                year,
+                format!(
+                    "☢ {} supply ships lost in the nuclear catastrophe",
+                    lost
+                ),
+            );
+        } else {
+            self.push_log(
+                year,
+                format!("☢ {} space program thrown into crisis", tribe_name),
+            );
+        }
+        lost
     }
 
     pub fn total_space_population(&self) -> usize {

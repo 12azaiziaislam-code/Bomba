@@ -1,6 +1,8 @@
 pub mod beings;
 pub mod brain;
 pub mod civilization;
+pub mod cohorts;
+pub mod conflict;
 pub mod economy;
 pub mod fauna;
 pub mod hazards;
@@ -19,6 +21,8 @@ pub mod world_save;
 use beings::BeingsWorld;
 use brain::Discovery;
 use civilization::CivilizationSystem;
+use cohorts::CohortSystem;
+use conflict::ConflictSystem;
 use fauna::FaunaWorld;
 use hazards::HazardsSystem;
 use planet::Planet;
@@ -45,9 +49,11 @@ pub struct Simulation {
     pub planet: Planet,
     pub fauna: FaunaWorld,
     pub beings: BeingsWorld,
+    pub cohorts: CohortSystem,
     pub hazards: HazardsSystem,
     pub weather: WeatherSystem,
     pub civ: CivilizationSystem,
+    pub conflict: ConflictSystem,
     pub space: SpaceProgram,
 
     pub elapsed_days: f64,
@@ -80,9 +86,11 @@ impl Simulation {
         // habitat loss push them back over time.
         let fauna = FaunaWorld::new(seed, &planet, 2200, 520);
         let beings = BeingsWorld::new(seed, &planet, 380);
+        let cohorts = CohortSystem::new();
         let hazards = HazardsSystem::new(seed);
         let weather = WeatherSystem::new(seed, &planet);
         let civ = CivilizationSystem::new(seed);
+        let conflict = ConflictSystem::new(seed);
         let space = SpaceProgram::new(seed);
 
         let mut sim = Self {
@@ -91,9 +99,11 @@ impl Simulation {
             planet,
             fauna,
             beings,
+            cohorts,
             hazards,
             weather,
             civ,
+            conflict,
             space,
             elapsed_days: 0.0,
             total_ticks: 0,
@@ -129,6 +139,11 @@ impl Simulation {
         let mut sim = Self::new_fresh(seed);
         world_save::load_world(&path, &mut sim)?;
         sim.rebuild_building_occupancy();
+        sim.beings.ensure_health_arrays();
+        // LOD metadata is intentionally not stored; rebuild a coherent
+        // active/dormant partition from the restored agent rows.
+        sim.beings.ensure_lod_layout();
+        sim.fauna.ensure_lod_layout();
         Ok(sim)
     }
 
@@ -168,6 +183,35 @@ impl Simulation {
             target_days = target_days.min(max_substeps as f64 * 0.45);
         }
 
+        // Cohort LOD budgets are adaptive too: under pressure we refresh only
+        // a few coarse regions per frame and defer the rest. Each region
+        // integrates the full elapsed time when it is eventually visited, so
+        // long-run rates stay correct.
+        let cohort_budget = if pressure > 0.5 {
+            4
+        } else if pressure > 0.2 {
+            8
+        } else {
+            16
+        };
+        self.cohorts.set_region_budget(cohort_budget);
+        self.beings.cohort_transition_budget = if pressure > 0.5 { 96 } else { 384 };
+        self.beings.cohort_reconcile_budget = if pressure > 0.5 { 256 } else { 1_024 };
+        self.fauna.cohort_transition_budget = self.beings.cohort_transition_budget;
+        self.fauna.cohort_reconcile_budget = self.beings.cohort_reconcile_budget;
+
+        let being_cohort_cap = self.max_beings.saturating_sub(self.beings.active_len());
+        let fauna_cohort_cap = self
+            .max_population
+            .saturating_sub(self.fauna.active_len());
+        self.cohorts.step(
+            &self.planet,
+            self.elapsed_days,
+            target_days,
+            being_cohort_cap,
+            fauna_cohort_cap,
+        );
+
         let year = self.years();
         self.solar.step(target_days);
         self.planet
@@ -180,8 +224,9 @@ impl Simulation {
             year,
             self.solar.earth_season_factor,
         );
-        self.hazards.step(
+        self.hazards.step_with_weather(
             &mut self.planet,
+            Some(&self.weather),
             target_days as f32,
             year,
             self.beings.len(),
@@ -189,10 +234,18 @@ impl Simulation {
 
         let sub_steps = (target_days / 0.45).ceil().clamp(1.0, max_substeps as f64) as usize;
         let dt_day = target_days / (sub_steps as f64);
+        let focus = self.beings.cognition_focus;
+        let transition_budget = self.beings.cohort_transition_budget;
 
         for _ in 0..sub_steps {
-            self.fauna
-                .step(&mut self.planet, dt_day as f32, self.max_population);
+            self.fauna.step_lod(
+                &mut self.planet,
+                dt_day as f32,
+                self.max_population,
+                &mut self.cohorts,
+                focus,
+                transition_budget,
+            );
             self.beings.step(
                 &mut self.planet,
                 &mut self.fauna,
@@ -201,6 +254,7 @@ impl Simulation {
                 year,
                 (self.elapsed_days % 1.0) as f32,
                 self.max_beings,
+                &mut self.cohorts,
             );
             self.elapsed_days += dt_day;
             self.total_ticks += 1;
@@ -208,8 +262,33 @@ impl Simulation {
 
         self.civ
             .step(&mut self.planet, &mut self.beings, target_days as f32, year);
+        self.conflict.step(
+            &mut self.planet,
+            &mut self.civ,
+            &mut self.beings,
+            &mut self.hazards,
+            &mut self.weather,
+            &mut self.space,
+            target_days as f32,
+            year,
+        );
         self.space
-            .step(&mut self.solar, &mut self.civ, target_days as f32, year);
+            .step(&mut self.solar, &mut self.civ, &self.conflict, target_days as f32, year);
+
+        // Buildings are only observed for coarse off-camera telemetry; the
+        // civilization itself remains the owner of construction/economy state.
+        let buildings: Vec<(f32, f32, usize, bool)> = self
+            .civ
+            .tribes
+            .iter()
+            .flat_map(|t| {
+                t.buildings
+                    .iter()
+                    .map(|b| (b.x, b.y, b.residents, b.construction_left <= 0.0))
+            })
+            .collect();
+        self.cohorts
+            .sync_buildings(self.elapsed_days, buildings.into_iter());
 
         if self.elapsed_days - self.last_history_day >= 2.0 {
             self.record_history();

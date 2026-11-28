@@ -411,6 +411,21 @@ impl Ledger {
     pub fn accounts(&self) -> impl Iterator<Item = (AccountId, Money)> + '_ {
         self.accounts.iter().map(|(k, v)| (*k, *v))
     }
+
+    /// Restore persisted account balances exactly. Used by world save; the
+    /// resulting ledger still satisfies `total() == issued()`.
+    pub(crate) fn import_accounts(&mut self, balances: &[(AccountId, Money)]) {
+        self.accounts.clear();
+        self.minted = 0;
+        self.burned = 0;
+        for &(account, balance) in balances {
+            if balance > 0 {
+                self.mint(account, balance);
+            } else {
+                self.open(account);
+            }
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------

@@ -1,5 +1,8 @@
 use crate::sim::brain::{Discovery, NeuralBrain, NUM_INPUTS, NUM_OUTPUTS};
 use crate::sim::civilization::{CitizenRole, CultureStyle, TechEra};
+use crate::sim::cohorts::{
+    cohort_region_at, cohort_region_center, CohortSystem, ACTIVE_REGION, COHORT_REGIONS,
+};
 use crate::sim::fauna::{FaunaWorld, SpatialGrid};
 use crate::sim::hazards::HazardsSystem;
 use crate::sim::language::{quantize_word, CommContext, LanguageTracker, Lexicon, WordEntryStats};
@@ -49,6 +52,138 @@ impl Personality {
             _ => Personality::Cautious,
         }
     }
+}
+
+/// Why a being died. Causes are assigned from state that already exists in the
+/// simulation (age, infection, wounds, hazard exposure, combat damage), so this
+/// adds bookkeeping rather than new scripted mortality.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DeathCause {
+    OldAge,
+    Starvation,
+    Predation,
+    Disease,
+    Wound,
+    Disaster,
+    Combat,
+    Nuclear,
+    Unknown,
+}
+
+impl DeathCause {
+    pub const ALL: [DeathCause; 9] = [
+        DeathCause::OldAge,
+        DeathCause::Starvation,
+        DeathCause::Predation,
+        DeathCause::Disease,
+        DeathCause::Wound,
+        DeathCause::Disaster,
+        DeathCause::Combat,
+        DeathCause::Nuclear,
+        DeathCause::Unknown,
+    ];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            DeathCause::OldAge => "old age",
+            DeathCause::Starvation => "starvation",
+            DeathCause::Predation => "predation",
+            DeathCause::Disease => "disease",
+            DeathCause::Wound => "wounds",
+            DeathCause::Disaster => "disaster",
+            DeathCause::Combat => "combat",
+            DeathCause::Nuclear => "nuclear blast/fallout",
+            DeathCause::Unknown => "unknown",
+        }
+    }
+
+    fn index(self) -> usize {
+        match self {
+            DeathCause::OldAge => 0,
+            DeathCause::Starvation => 1,
+            DeathCause::Predation => 2,
+            DeathCause::Disease => 3,
+            DeathCause::Wound => 4,
+            DeathCause::Disaster => 5,
+            DeathCause::Combat => 6,
+            DeathCause::Nuclear => 7,
+            DeathCause::Unknown => 8,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct DeathCounts {
+    pub old_age: u64,
+    pub starvation: u64,
+    pub predation: u64,
+    pub disease: u64,
+    pub wound: u64,
+    pub disaster: u64,
+    pub combat: u64,
+    pub nuclear: u64,
+    pub unknown: u64,
+}
+
+impl DeathCounts {
+    pub fn add(&mut self, cause: DeathCause) {
+        match cause {
+            DeathCause::OldAge => self.old_age += 1,
+            DeathCause::Starvation => self.starvation += 1,
+            DeathCause::Predation => self.predation += 1,
+            DeathCause::Disease => self.disease += 1,
+            DeathCause::Wound => self.wound += 1,
+            DeathCause::Disaster => self.disaster += 1,
+            DeathCause::Combat => self.combat += 1,
+            DeathCause::Nuclear => self.nuclear += 1,
+            DeathCause::Unknown => self.unknown += 1,
+        }
+    }
+
+    pub fn get(&self, cause: DeathCause) -> u64 {
+        match cause {
+            DeathCause::OldAge => self.old_age,
+            DeathCause::Starvation => self.starvation,
+            DeathCause::Predation => self.predation,
+            DeathCause::Disease => self.disease,
+            DeathCause::Wound => self.wound,
+            DeathCause::Disaster => self.disaster,
+            DeathCause::Combat => self.combat,
+            DeathCause::Nuclear => self.nuclear,
+            DeathCause::Unknown => self.unknown,
+        }
+    }
+
+    pub fn total(&self) -> u64 {
+        self.old_age
+            + self.starvation
+            + self.predation
+            + self.disease
+            + self.wound
+            + self.disaster
+            + self.combat
+            + self.nuclear
+            + self.unknown
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct DeathRecord {
+    pub year: f64,
+    pub name: String,
+    pub cause: DeathCause,
+    pub age_days: f32,
+}
+
+/// Result of one area-damage pulse (industrial accident, battle, nuclear
+/// strike, ...). Killed beings are marked for removal on the next step; the
+/// report lets the caller account for casualties immediately.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct DamageReport {
+    pub exposed: u32,
+    pub injured: u32,
+    pub killed: u32,
+    pub displaced: u32,
 }
 
 #[derive(Clone, Debug)]
@@ -144,6 +279,10 @@ pub struct BeingSnapshot {
     pub y: f32,
     pub energy: f32,
     pub max_energy: f32,
+    pub health: f32,
+    pub wounds: f32,
+    pub bleeding: f32,
+    pub pain: f32,
     pub age_days: f32,
     pub sensor_range: f32,
     pub speed_gene: f32,
@@ -231,6 +370,147 @@ struct BeingDecision {
     rest_drive: f32,
     freshly_thought: bool,
     outputs: [f32; NUM_OUTPUTS],
+}
+
+/// Swap two complete being rows across every parallel array.  Keeping this in
+/// one place makes the active/dormant LOD partition much harder to corrupt.
+macro_rules! being_rows_swap {
+    ($s:expr, $a:expr, $b:expr) => {{
+        $s.ids.swap($a, $b);
+        $s.names.swap($a, $b);
+        $s.personality.swap($a, $b);
+        $s.culture.swap($a, $b);
+        $s.era.swap($a, $b);
+        $s.x.swap($a, $b);
+        $s.y.swap($a, $b);
+        $s.angle.swap($a, $b);
+        $s.walk_phase.swap($a, $b);
+        $s.energy.swap($a, $b);
+        $s.max_energy.swap($a, $b);
+        $s.age_days.swap($a, $b);
+        $s.generation.swap($a, $b);
+        $s.genome.swap($a, $b);
+        $s.brains.swap($a, $b);
+        $s.lexicons.swap($a, $b);
+        $s.speaking.swap($a, $b);
+        $s.spoken_word.swap($a, $b);
+        $s.spoken_ctx.swap($a, $b);
+        $s.heard_word.swap($a, $b);
+        $s.heard_meaning.swap($a, $b);
+        $s.heard_trust.swap($a, $b);
+        $s.social_need.swap($a, $b);
+        $s.social_words.swap($a, $b);
+        $s.social_conf.swap($a, $b);
+        $s.last_spoken.swap($a, $b);
+        $s.heard_utterance.swap($a, $b);
+        $s.social_policies.swap($a, $b);
+        $s.mem_food_x.swap($a, $b);
+        $s.mem_food_y.swap($a, $b);
+        $s.mem_food_str.swap($a, $b);
+        $s.infection_strain.swap($a, $b);
+        $s.infection_days.swap($a, $b);
+        $s.recovered_immunity.swap($a, $b);
+        $s.carried_mats.swap($a, $b);
+        $s.food_inv.swap($a, $b);
+        $s.wood_inv.swap($a, $b);
+        $s.ore_inv.swap($a, $b);
+        $s.goods_inv.swap($a, $b);
+        $s.wealth.swap($a, $b);
+        $s.education_level.swap($a, $b);
+        $s.school_x.swap($a, $b);
+        $s.school_y.swap($a, $b);
+        $s.has_school_target.swap($a, $b);
+        $s.studying_at_school.swap($a, $b);
+        $s.school_archive_mask.swap($a, $b);
+        $s.discoveries.swap($a, $b);
+        $s.build_intent.swap($a, $b);
+        $s.has_will.swap($a, $b);
+        $s.emote.swap($a, $b);
+        $s.emote_timer.swap($a, $b);
+        $s.tribe_id.swap($a, $b);
+        $s.home_id.swap($a, $b);
+        $s.home_x.swap($a, $b);
+        $s.home_y.swap($a, $b);
+        $s.inside_home.swap($a, $b);
+        $s.role.swap($a, $b);
+        $s.has_tool.swap($a, $b);
+        $s.bios.swap($a, $b);
+        $s.food_eaten.swap($a, $b);
+        $s.prey_hunted.swap($a, $b);
+        $s.offspring_count.swap($a, $b);
+        $s.last_outputs.swap($a, $b);
+        $s.cohort_region.swap($a, $b);
+    }};
+}
+
+/// Pop the last complete being row.
+macro_rules! being_rows_pop {
+    ($s:expr) => {{
+        let _ = $s.ids.pop();
+        let _ = $s.names.pop();
+        let _ = $s.personality.pop();
+        let _ = $s.culture.pop();
+        let _ = $s.era.pop();
+        let _ = $s.x.pop();
+        let _ = $s.y.pop();
+        let _ = $s.angle.pop();
+        let _ = $s.walk_phase.pop();
+        let _ = $s.energy.pop();
+        let _ = $s.max_energy.pop();
+        let _ = $s.age_days.pop();
+        let _ = $s.generation.pop();
+        let _ = $s.genome.pop();
+        let _ = $s.brains.pop();
+        let _ = $s.lexicons.pop();
+        let _ = $s.speaking.pop();
+        let _ = $s.spoken_word.pop();
+        let _ = $s.spoken_ctx.pop();
+        let _ = $s.heard_word.pop();
+        let _ = $s.heard_meaning.pop();
+        let _ = $s.heard_trust.pop();
+        let _ = $s.social_need.pop();
+        let _ = $s.social_words.pop();
+        let _ = $s.social_conf.pop();
+        let _ = $s.last_spoken.pop();
+        let _ = $s.heard_utterance.pop();
+        let _ = $s.social_policies.pop();
+        let _ = $s.mem_food_x.pop();
+        let _ = $s.mem_food_y.pop();
+        let _ = $s.mem_food_str.pop();
+        let _ = $s.infection_strain.pop();
+        let _ = $s.infection_days.pop();
+        let _ = $s.recovered_immunity.pop();
+        let _ = $s.carried_mats.pop();
+        let _ = $s.food_inv.pop();
+        let _ = $s.wood_inv.pop();
+        let _ = $s.ore_inv.pop();
+        let _ = $s.goods_inv.pop();
+        let _ = $s.wealth.pop();
+        let _ = $s.education_level.pop();
+        let _ = $s.school_x.pop();
+        let _ = $s.school_y.pop();
+        let _ = $s.has_school_target.pop();
+        let _ = $s.studying_at_school.pop();
+        let _ = $s.school_archive_mask.pop();
+        let _ = $s.discoveries.pop();
+        let _ = $s.build_intent.pop();
+        let _ = $s.has_will.pop();
+        let _ = $s.emote.pop();
+        let _ = $s.emote_timer.pop();
+        let _ = $s.tribe_id.pop();
+        let _ = $s.home_id.pop();
+        let _ = $s.home_x.pop();
+        let _ = $s.home_y.pop();
+        let _ = $s.inside_home.pop();
+        let _ = $s.role.pop();
+        let _ = $s.has_tool.pop();
+        let _ = $s.bios.pop();
+        let _ = $s.food_eaten.pop();
+        let _ = $s.prey_hunted.pop();
+        let _ = $s.offspring_count.pop();
+        let _ = $s.last_outputs.pop();
+        let _ = $s.cohort_region.pop();
+    }};
 }
 
 pub struct BeingSpatialGrid {
@@ -388,6 +668,17 @@ pub struct BeingsWorld {
     pub infection_days: Vec<f32>,
     pub recovered_immunity: Vec<f32>,
 
+    // Bounded physical condition. health is 0.0..1.0; wounds/bleeding/pain are
+    // normalized severity, not body-part gore. All four decay or heal in step().
+    pub health: Vec<f32>,
+    pub wounds: Vec<f32>,
+    pub bleeding: Vec<f32>,
+    pub pain: Vec<f32>,
+    /// Set when damage marks a being for death; consumed by the removal pass.
+    pub death_cause: Vec<Option<DeathCause>>,
+    pub death_counts: DeathCounts,
+    pub recent_deaths: VecDeque<DeathRecord>,
+
     // Agency: Materials, Inventories, Economy, Education, Discoveries, Reactions, Homes
     pub carried_mats: Vec<f32>,
     pub food_inv: Vec<f32>,
@@ -456,6 +747,25 @@ pub struct BeingsWorld {
     pub nursery_enabled: bool,
     /// Camera focus used for cognition LOD: (x, y, radius in tiles).
     pub cognition_focus: (f32, f32, f32),
+    /// LOD state for every being: `ACTIVE_REGION` for a fully simulated row,
+    /// otherwise the coarse region it is parked in.
+    pub cohort_region: Vec<u16>,
+    /// Number of fully simulated rows. Rows `[0..active_count)` are active;
+    /// rows `[active_count..len)` are dormant cohort members.
+    pub active_count: usize,
+    /// Maximum number of near/far transitions applied in one tick.  This
+    /// bounds the cost of a fast camera pan.
+    pub cohort_transition_budget: usize,
+    /// Maximum number of cohort spawns/removals applied in one tick, so a
+    /// long catch-up interval cannot stall a frame.
+    pub cohort_reconcile_budget: usize,
+    /// Revision of the cohort demography last reconciled into the dormant set.
+    pub cohort_revision_seen: u64,
+    /// Statistical births/deaths applied while off-camera.
+    pub cohort_births: u64,
+    pub cohort_deaths: u64,
+    /// Allows tests and the UI to temporarily disable spatial LOD.
+    pub cohort_lod_enabled: bool,
     pub step_count: u64,
     pub full_think_count: usize,
     pub skipped_think_count: usize,
@@ -506,6 +816,13 @@ impl BeingsWorld {
             infection_strain: Vec::with_capacity(2048),
             infection_days: Vec::with_capacity(2048),
             recovered_immunity: Vec::with_capacity(2048),
+            health: Vec::with_capacity(2048),
+            wounds: Vec::with_capacity(2048),
+            bleeding: Vec::with_capacity(2048),
+            pain: Vec::with_capacity(2048),
+            death_cause: Vec::with_capacity(2048),
+            death_counts: DeathCounts::default(),
+            recent_deaths: VecDeque::with_capacity(32),
             carried_mats: Vec::with_capacity(2048),
             food_inv: Vec::with_capacity(2048),
             wood_inv: Vec::with_capacity(2048),
@@ -565,6 +882,14 @@ impl BeingsWorld {
             last_step_ms: 0.0,
             nursery_enabled: true,
             cognition_focus: (GRID_W as f32 * 0.5, GRID_H as f32 * 0.5, 1_000_000.0),
+            cohort_region: Vec::with_capacity(2048),
+            active_count: 0,
+            cohort_transition_budget: 256,
+            cohort_reconcile_budget: 2_048,
+            cohort_revision_seen: 0,
+            cohort_births: 0,
+            cohort_deaths: 0,
+            cohort_lod_enabled: true,
             step_count: 0,
             full_think_count: 0,
             skipped_think_count: 0,
@@ -595,6 +920,7 @@ impl BeingsWorld {
     }
 
     pub fn spawn_proto_beings(&mut self, planet: &Planet, count: usize) {
+        self.ensure_lod_layout();
         let mut spawned = 0;
         let mut attempts = 0;
         let max_attempts = count * 40 + 600;
@@ -639,6 +965,360 @@ impl BeingsWorld {
             }
         }
         self.recompute_stats();
+    }
+
+    /// Number of fully simulated (near-camera) beings.
+    #[inline]
+    pub fn active_len(&self) -> usize {
+        self.active_count.min(self.ids.len())
+    }
+
+    /// Number of parked, statistically simulated beings.
+    #[inline]
+    pub fn cohort_len(&self) -> usize {
+        self.ids.len().saturating_sub(self.active_len())
+    }
+
+    /// Repartition all rows so every `ACTIVE_REGION` row is before every
+    /// dormant row.  Returns `true` when LOD metadata was missing and had to be
+    /// rebuilt (for example after loading an older world save).
+    pub fn ensure_lod_layout(&mut self) -> bool {
+        let n = self.ids.len();
+        if n == 0 {
+            self.cohort_region.clear();
+            self.active_count = 0;
+            return false;
+        }
+        let rebuilt = self.cohort_region.len() != n;
+        if rebuilt {
+            self.cohort_region = vec![ACTIVE_REGION; n];
+        }
+        let mut a = 0usize;
+        let mut b = n;
+        while a < b {
+            if self.cohort_region[a] == ACTIVE_REGION {
+                a += 1;
+            } else if self.cohort_region[b - 1] != ACTIVE_REGION {
+                b -= 1;
+            } else {
+                being_rows_swap!(self, a, b - 1);
+                a += 1;
+                b -= 1;
+            }
+        }
+        self.active_count = a;
+        rebuilt
+    }
+
+    #[inline]
+    fn swap_rows(&mut self, a: usize, b: usize) {
+        if a != b {
+            being_rows_swap!(self, a, b);
+        }
+    }
+
+    /// Remove one active row without disturbing the dormant suffix.
+    fn remove_active_being(&mut self, i: usize) {
+        let active = self.active_len();
+        debug_assert!(i < active);
+        let last = self.ids.len() - 1;
+        self.swap_rows(i, active - 1);
+        if active - 1 != last {
+            self.swap_rows(active - 1, last);
+        }
+        being_rows_pop!(self);
+        self.active_count = active - 1;
+        self.total_deaths += 1;
+    }
+
+    /// Remove one dormant row.  Used when the regional cohort reports deaths.
+    fn remove_dormant_being(&mut self, i: usize) {
+        let active = self.active_len();
+        debug_assert!(i >= active);
+        let last = self.ids.len() - 1;
+        if i != last {
+            self.swap_rows(i, last);
+        }
+        being_rows_pop!(self);
+    }
+
+    /// Park an active being.  The row is moved to the dormant suffix and its
+    /// energy/age are folded into the regional aggregate.  It is not a death.
+    fn retire_being(&mut self, i: usize, cohorts: &mut CohortSystem) {
+        let region = cohort_region_at(self.x[i], self.y[i]);
+        let energy = (self.energy[i] / self.max_energy[i].max(0.001)).clamp(0.0, 1.0);
+        let age = self.age_days[i];
+        let active = self.active_len();
+        let target = active - 1;
+        self.swap_rows(i, target);
+        self.cohort_region[target] = region as u16;
+        self.active_count = active - 1;
+        cohorts.admit_being(region, energy, age);
+        self.speaking[target] = false;
+        self.inside_home[target] = false;
+        self.studying_at_school[target] = false;
+    }
+
+    /// Wake a dormant being using its regional cohort aggregate.  The row is
+    /// moved back into the active prefix and is not counted twice.
+    fn activate_being(
+        &mut self,
+        i: usize,
+        planet: &Planet,
+        cohorts: &mut CohortSystem,
+    ) {
+        let region = self.cohort_region[i] as usize;
+        if region >= COHORT_REGIONS {
+            return;
+        }
+        let cell = cohorts.beings.cells[region].clone();
+        cohorts.release_being(region);
+        let active = self.active_len();
+        if i != active {
+            self.swap_rows(i, active);
+        }
+        self.cohort_region[active] = ACTIVE_REGION;
+        self.active_count = active + 1;
+
+        if let Some((sx, sy)) = spawn_position_in_region(planet, region, &mut self.rng) {
+            self.x[active] = sx;
+            self.y[active] = sy;
+            self.angle[active] = self.rng.gen_range(0.0..TAU);
+        }
+        let frac = (0.30 + 0.55 * cell.energy).clamp(0.30, 0.90);
+        self.energy[active] = (self.max_energy[active] * frac)
+            .max(self.energy[active].min(self.max_energy[active]));
+        self.age_days[active] = self.age_days[active].max(cell.age).min(600.0);
+        self.speaking[active] = false;
+        self.inside_home[active] = false;
+        self.studying_at_school[active] = false;
+        self.build_intent[active] = false;
+    }
+
+    /// Move beings between full simulation and regional cohorts according to
+    /// the camera focus.  This is called every tick but only performs a
+    /// bounded number of transitions, so a fast camera pan cannot stall the
+    /// frame.
+    pub fn sync_cohort_lod(
+        &mut self,
+        planet: &Planet,
+        cohorts: &mut CohortSystem,
+        focus: (f32, f32, f32),
+        budget: usize,
+    ) -> usize {
+        let rebuilt = self.ensure_lod_layout();
+        if rebuilt {
+            cohorts.reset_beings();
+            self.cohort_revision_seen = cohorts.beings.demography_revision;
+        }
+        if !self.cohort_lod_enabled || !focus.0.is_finite() || !focus.1.is_finite() {
+            return 0;
+        }
+        let (fx, fy, radius) = focus;
+        let budget = budget.max(1);
+        let mut converted = 0usize;
+
+        // Near -> far. Park agents a comfortable margin beyond the visible
+        // focus; `radius + 160` keeps the hysteresis band wide enough that a
+        // region cannot flicker between full and cohort simulation.
+        let far_radius = (radius.max(0.0) + 160.0).max(48.0);
+        let far_r2 = far_radius * far_radius;
+        if radius < 100_000.0 {
+            let mut i = 0usize;
+            while i < self.active_len() && converted < budget {
+                let dx = SpatialGrid::wrapped_dx(self.x[i], fx);
+                let dy = self.y[i] - fy;
+                if dx * dx + dy * dy > far_r2 {
+                    self.retire_being(i, cohorts);
+                    converted += 1;
+                } else {
+                    i += 1;
+                }
+            }
+        }
+
+        // Far -> near.  Region centres give a stable hysteresis band so a
+        // parked row does not flicker across the focus boundary.
+        let near_radius = if radius <= 0.0 {
+            0.0
+        } else {
+            (radius + 32.0).max(24.0)
+        };
+        let near_r2 = near_radius * near_radius;
+        let wake_all = radius >= 100_000.0;
+        let mut i = self.active_len();
+        while i < self.ids.len() && converted < budget {
+            let region = self.cohort_region[i] as usize;
+            if region >= COHORT_REGIONS {
+                // Defensive: malformed row, make it active again.
+                self.activate_being(i, planet, cohorts);
+                converted += 1;
+                i = i.max(self.active_len());
+                continue;
+            }
+            let (rx, ry) = cohort_region_center(region);
+            let dx = SpatialGrid::wrapped_dx(rx, fx);
+            let dy = ry - fy;
+            if wake_all || dx * dx + dy * dy <= near_r2 {
+                self.activate_being(i, planet, cohorts);
+                converted += 1;
+                i = i.max(self.active_len());
+            } else {
+                i += 1;
+            }
+        }
+        converted
+    }
+
+    /// Reconcile dormant rows with the authoritative cohort targets.  Births
+    /// create parked rows, deaths remove them; migration simply moves the
+    /// target between regions.  Because every dormant row belongs to exactly
+    /// one cohort cell, active + dormant population is always conserved.
+    pub fn reconcile_cohorts(
+        &mut self,
+        planet: &Planet,
+        cohorts: &mut CohortSystem,
+        max_beings: usize,
+    ) -> (usize, usize) {
+        self.ensure_lod_layout();
+        if cohorts.beings.demography_revision == self.cohort_revision_seen {
+            return (0, 0);
+        }
+
+        let mut actual = [0u32; COHORT_REGIONS];
+        for i in self.active_len()..self.ids.len() {
+            let region = self.cohort_region[i] as usize;
+            if region < COHORT_REGIONS {
+                actual[region] += 1;
+            }
+        }
+
+        // Remove rows beyond the cohort target (deaths/emigration).  Work is
+        // capped; a partially reconciled update simply leaves the revision
+        // dirty and continues next tick.
+        let budget = self.cohort_reconcile_budget.max(1);
+        let mut ops = 0usize;
+        let mut complete = true;
+        let mut removed = 0usize;
+        let mut i = self.active_len();
+        while i < self.ids.len() {
+            if ops >= budget {
+                complete = false;
+                break;
+            }
+            let region = self.cohort_region[i] as usize;
+            let target = cohorts
+                .beings
+                .cells
+                .get(region)
+                .map(|c| c.population)
+                .unwrap_or(0);
+            if region < COHORT_REGIONS && actual[region] > target {
+                actual[region] -= 1;
+                self.remove_dormant_being(i);
+                removed += 1;
+                ops += 1;
+            } else {
+                i += 1;
+            }
+        }
+
+        // Spawn rows for statistical births/immigration, respecting the hard
+        // total cap.
+        let mut spawned = 0usize;
+        if complete {
+            for region in 0..COHORT_REGIONS {
+                let target = cohorts.beings.cells[region].population;
+                while actual[region] < target {
+                    if ops >= budget {
+                        complete = false;
+                        break;
+                    }
+                    if self.ids.len() >= max_beings {
+                        cohorts.beings.align_population(region, actual[region]);
+                        break;
+                    }
+                    if self.spawn_cohort_newborn(planet, region, cohorts) {
+                        actual[region] += 1;
+                        spawned += 1;
+                        ops += 1;
+                    } else {
+                        cohorts.beings.align_population(region, actual[region]);
+                        break;
+                    }
+                }
+                if !complete {
+                    break;
+                }
+            }
+        }
+
+        self.cohort_births = self.cohort_births.saturating_add(spawned as u64);
+        self.cohort_deaths = self.cohort_deaths.saturating_add(removed as u64);
+        self.total_births = self.total_births.saturating_add(spawned as u64);
+        self.total_deaths = self.total_deaths.saturating_add(removed as u64);
+        if complete {
+            self.cohort_revision_seen = cohorts.beings.demography_revision;
+        }
+        (spawned, removed)
+    }
+
+    /// Create one dormant newborn in a region without calling `admit` (the
+    /// cohort target already contains this birth).
+    fn spawn_cohort_newborn(
+        &mut self,
+        planet: &Planet,
+        region: usize,
+        cohorts: &CohortSystem,
+    ) -> bool {
+        let Some((px, py)) = spawn_position_in_region(planet, region, &mut self.rng) else {
+            return false;
+        };
+        let biome = planet.biome[planet.idx_at(px, py)];
+        if biome.is_water() {
+            return false;
+        }
+        let lin = self.next_lineage;
+        self.next_lineage += 1;
+        let genome = BeingGenome::random_for_biome(&mut self.rng, lin, biome);
+        let personality = Personality::random(&mut self.rng);
+        let culture = CultureStyle::from_biome(biome);
+        let brain = NeuralBrain::new_minimal(&mut self.rng);
+        let lex = Lexicon::new(&mut self.rng);
+        let name = FIRST_NAMES[self.rng.gen_range(0..FIRST_NAMES.len())].to_string();
+        let energy = self.rng.gen_range(70.0..105.0);
+        let angle = self.rng.gen_range(0.0..TAU);
+        self.push_being(
+            name,
+            personality,
+            culture,
+            TechEra::StoneAndFire,
+            px,
+            py,
+            angle,
+            energy,
+            125.0,
+            1,
+            genome,
+            brain,
+            lex,
+            ProtoLexicon::new(),
+            0.0,
+            0,
+            None,
+            None,
+            "Born in regional cohort".to_string(),
+        );
+        // `push_being` inserted at the active boundary. Park the row again.
+        let idx = self.active_len() - 1;
+        self.cohort_region[idx] = region as u16;
+        self.active_count = idx;
+        let cell = &cohorts.beings.cells[region];
+        self.age_days[idx] = cell.age.max(0.0);
+        self.speaking[idx] = false;
+        self.inside_home[idx] = false;
+        self.studying_at_school[idx] = false;
+        true
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -714,6 +1394,11 @@ impl BeingsWorld {
         self.infection_strain.push(None);
         self.infection_days.push(0.0);
         self.recovered_immunity.push(recovered_imm);
+        self.health.push(1.0);
+        self.wounds.push(0.0);
+        self.bleeding.push(0.0);
+        self.pain.push(0.0);
+        self.death_cause.push(None);
         self.carried_mats.push(0.0);
         self.food_inv.push(0.0);
         self.wood_inv.push(0.0);
@@ -749,6 +1434,13 @@ impl BeingsWorld {
         self.prey_hunted.push(0);
         self.offspring_count.push(0);
         self.last_outputs.push([0.0; NUM_OUTPUTS]);
+        self.cohort_region.push(ACTIVE_REGION);
+        let new_idx = self.ids.len() - 1;
+        let active = self.active_count.min(new_idx);
+        if new_idx != active {
+            being_rows_swap!(self, new_idx, active);
+        }
+        self.active_count = active + 1;
     }
 
     /// Transition a citizen through the door into a building interior. The
@@ -784,6 +1476,157 @@ impl BeingsWorld {
         self.inside_building.get(idx).copied().flatten()
     }
 
+    /// Rebuilds per-being health vectors after a legacy world load, where the
+    /// save format predates these fields. Runtime-created beings always match;
+    /// this keeps old saves usable without touching the save format.
+    pub fn ensure_health_arrays(&mut self) {
+        let n = self.ids.len();
+        if self.health.len() != n {
+            self.health.resize(n, 1.0);
+        }
+        if self.wounds.len() != n {
+            self.wounds.resize(n, 0.0);
+        }
+        if self.bleeding.len() != n {
+            self.bleeding.resize(n, 0.0);
+        }
+        if self.pain.len() != n {
+            self.pain.resize(n, 0.0);
+        }
+        if self.death_cause.len() != n {
+            self.death_cause.resize(n, None);
+        }
+    }
+
+    #[inline]
+    pub fn health_at(&self, idx: usize) -> f32 {
+        self.health.get(idx).copied().unwrap_or(1.0)
+    }
+
+    #[inline]
+    pub fn wounds_at(&self, idx: usize) -> f32 {
+        self.wounds.get(idx).copied().unwrap_or(0.0)
+    }
+
+    #[inline]
+    pub fn bleeding_at(&self, idx: usize) -> f32 {
+        self.bleeding.get(idx).copied().unwrap_or(0.0)
+    }
+
+    #[inline]
+    pub fn pain_at(&self, idx: usize) -> f32 {
+        self.pain.get(idx).copied().unwrap_or(0.0)
+    }
+
+    /// Infects up to `count` beings within a radius. Deterministic: nearest
+    /// beings are exposed first, so a lab leak has a local patient cluster
+    /// instead of a global cosmetic outbreak.
+    pub fn infect_near(
+        &mut self,
+        cx: f32,
+        cy: f32,
+        radius: f32,
+        strain_id: u32,
+        duration_days: f32,
+        count: usize,
+    ) -> usize {
+        let mut candidates: Vec<(usize, f32)> = Vec::new();
+        for i in 0..self.ids.len() {
+            if self.infection_strain[i].is_some() {
+                continue;
+            }
+            let dx = SpatialGrid::wrapped_dx(self.x[i], cx);
+            let dy = self.y[i] - cy;
+            let d2 = dx * dx + dy * dy;
+            if d2 <= radius * radius {
+                candidates.push((i, d2));
+            }
+        }
+        candidates.sort_by(|a, b| a.1.total_cmp(&b.1));
+        let mut infected = 0usize;
+        for (i, _) in candidates.into_iter().take(count) {
+            self.infection_strain[i] = Some(strain_id);
+            self.infection_days[i] = duration_days.max(1.0);
+            infected += 1;
+        }
+        infected
+    }
+
+    /// Applies a bounded, deterministic area-damage pulse around a world point.
+    /// Damage falls off with distance; being inside a home gives shelter.
+    /// Survivors with heavy exposure are displaced (refugees), and lethal
+    /// exposure records the supplied cause for the next removal pass.
+    pub fn apply_area_damage(
+        &mut self,
+        cx: f32,
+        cy: f32,
+        radius: f32,
+        severity: f32,
+        cause: DeathCause,
+    ) -> DamageReport {
+        self.ensure_health_arrays();
+        let mut report = DamageReport::default();
+        let radius = radius.max(0.1);
+        let severity = severity.clamp(0.0, 4.0);
+        if severity <= 0.0 {
+            return report;
+        }
+        for i in 0..self.ids.len() {
+            if self.health[i] <= 0.0 {
+                continue;
+            }
+            let dx = SpatialGrid::wrapped_dx(self.x[i], cx);
+            let dy = self.y[i] - cy;
+            let dist = (dx * dx + dy * dy).sqrt();
+            if dist >= radius {
+                continue;
+            }
+            let mut exposure = (1.0 - dist / radius).powf(1.35) * severity;
+            if self.inside_home[i] {
+                exposure *= 0.28;
+            }
+            if exposure <= 0.01 {
+                continue;
+            }
+            report.exposed += 1;
+            self.health[i] = (self.health[i] - exposure * 0.75).clamp(0.0, 1.0);
+            self.wounds[i] = (self.wounds[i] + exposure * 0.55).min(1.0);
+            self.bleeding[i] = (self.bleeding[i] + exposure * 0.40).min(1.0);
+            self.pain[i] = self.pain[i].max((exposure * 1.2).min(1.0));
+            self.energy[i] -= exposure * 42.0;
+
+            if self.health[i] <= 0.0 || self.energy[i] <= 0.0 {
+                self.health[i] = 0.0;
+                self.energy[i] = 0.0;
+                if self.death_cause[i].is_none() {
+                    self.death_cause[i] = Some(cause);
+                }
+                report.killed += 1;
+            } else {
+                report.injured += 1;
+                if exposure > 0.38 {
+                    report.displaced += 1;
+                    self.tribe_id[i] = None;
+                    self.home_id[i] = None;
+                    self.home_x[i] = self.x[i];
+                    self.home_y[i] = self.y[i];
+                    self.inside_home[i] = false;
+                    // Move survivors away from the epicenter so they do not
+                    // instantly re-settle inside the damaged zone.
+                    let push = radius + 6.0;
+                    let (ux, uy) = if dist > 1e-3 {
+                        (dx / dist, dy / dist)
+                    } else {
+                        (1.0, 0.0)
+                    };
+                    self.x[i] = (cx + ux * push).rem_euclid(GRID_W as f32);
+                    self.y[i] = (cy + uy * push).clamp(10.0, (GRID_H - 11) as f32);
+                }
+            }
+        }
+        report
+    }
+
     pub fn step(
         &mut self,
         planet: &mut Planet,
@@ -793,13 +1636,23 @@ impl BeingsWorld {
         year: f64,
         day_phase: f32,
         max_beings: usize,
+        cohorts: &mut CohortSystem,
     ) {
         let t0 = Instant::now();
         self.step_count = self.step_count.wrapping_add(1);
         self.full_think_count = 0;
         self.skipped_think_count = 0;
-        let n = self.ids.len();
-        if n == 0 {
+        self.ensure_health_arrays();
+        self.ensure_lod_layout();
+        self.sync_cohort_lod(
+            planet,
+            cohorts,
+            self.cognition_focus,
+            self.cohort_transition_budget,
+        );
+        self.reconcile_cohorts(planet, cohorts, max_beings);
+        let n = self.active_len();
+        if self.ids.is_empty() {
             if self.nursery_enabled {
                 self.extinction_reboots += 1;
                 self.spawn_proto_beings(planet, 160);
@@ -807,16 +1660,16 @@ impl BeingsWorld {
             self.last_step_ms = 0.0;
             return;
         }
-        if dt_days <= 0.0 {
+        if dt_days <= 0.0 || n == 0 {
             self.last_step_ms = 0.0;
             return;
         }
 
         for strain in &mut hazards.strains {
-            if strain.total_cases == 0 && !self.ids.is_empty() {
-                let seeds = 4.min(self.ids.len());
+            if strain.total_cases == 0 && n > 0 {
+                let seeds = 4.min(n);
                 for _ in 0..seeds {
-                    let idx = self.rng.gen_range(0..self.ids.len());
+                    let idx = self.rng.gen_range(0..n);
                     if self.infection_strain[idx].is_none() {
                         self.infection_strain[idx] = Some(strain.id);
                         self.infection_days[idx] = strain.duration_days;
@@ -828,8 +1681,11 @@ impl BeingsWorld {
         }
 
         let sim_dt = dt_days.min(0.45);
-        self.spatial.rebuild(&self.x, &self.y);
-        fauna.spatial.rebuild(&fauna.x, &fauna.y);
+        self.spatial.rebuild(&self.x[..n], &self.y[..n]);
+        let fauna_active = fauna.active_len();
+        fauna
+            .spatial
+            .rebuild(&fauna.x[..fauna_active], &fauna.y[..fauna_active]);
 
         let ids = &self.ids;
         let xs = &self.x;
@@ -837,6 +1693,8 @@ impl BeingsWorld {
         let angles = &self.angle;
         let energies = &self.energy;
         let max_energies = &self.max_energy;
+        let healths = &self.health;
+        let pains = &self.pain;
         let ages = &self.age_days;
         let genomes = &self.genome;
         let personalities = &self.personality;
@@ -876,7 +1734,7 @@ impl BeingsWorld {
         let tick = self.step_count;
 
         let mut decisions: Vec<BeingDecision> = Vec::with_capacity(n);
-        self.brains
+        self.brains[..n]
             .par_iter_mut()
             .enumerate()
             .map(|(i, brain)| {
@@ -923,6 +1781,8 @@ impl BeingsWorld {
                             cached_angle = wdy.atan2(wdx);
                         }
                     }
+                    let condition = (0.55 + healths[i] * 0.45 - pains[i] * 0.25).clamp(0.35, 1.0);
+                    let speed = speed * condition;
                     return BeingDecision {
                         angle: cached_angle,
                         speed,
@@ -1141,6 +2001,7 @@ impl BeingsWorld {
                     base_speed *= 0.82;
                 }
                 let mut speed = if sprint { base_speed * 1.6 } else { base_speed };
+                speed *= (0.55 + healths[i] * 0.45 - pains[i] * 0.25).clamp(0.35, 1.0);
 
                 let wants_home_rest = home_ids[i].is_some()
                     && ((energies[i] < max_energies[i] * 0.22 && local_food < 0.10)
@@ -1668,6 +2529,11 @@ impl BeingsWorld {
                 let home_shield = if self.inside_home[i] { 0.35 } else { 1.0 };
                 let dmg = dec.hazard_here * 24.0 * home_shield * sim_dt;
                 self.energy[i] -= dmg;
+                self.health[i] = (self.health[i] - dmg * 0.010).clamp(0.0, 1.0);
+                self.pain[i] = self.pain[i].max((dec.hazard_here * 0.55).min(1.0));
+                if self.health[i] <= 0.0 && self.death_cause[i].is_none() {
+                    self.death_cause[i] = Some(DeathCause::Disaster);
+                }
                 reward -= 0.50 * dec.hazard_here;
                 if let Some(hw) = dec.heard_word {
                     self.lexicons[i].reinforce(hw as usize, CommContext::Disaster, 0.12);
@@ -1774,10 +2640,49 @@ impl BeingsWorld {
                 );
                 let group_shield = (1.0 / (1.0 + nearby_kin as f32 * 0.45)).max(0.28);
                 let tool_def = if self.has_tool[i] { 0.65 } else { 1.0 };
-                self.energy[i] -= 24.0 * sim_dt * group_shield * tool_def;
+                let bite = 24.0 * sim_dt * group_shield * tool_def;
+                self.energy[i] -= bite;
+                let trauma = (bite / 70.0).clamp(0.0, 0.45);
+                self.wounds[i] = (self.wounds[i] + trauma).min(1.0);
+                self.bleeding[i] = (self.bleeding[i] + trauma * 0.55).min(1.0);
+                self.pain[i] = self.pain[i].max(trauma * 1.5).min(1.0);
+                if self.energy[i] <= 0.0 && self.death_cause[i].is_none() {
+                    self.death_cause[i] = Some(DeathCause::Predation);
+                }
                 reward -= 0.75;
                 if let Some(hw) = dec.heard_word {
                     self.lexicons[i].reinforce(hw as usize, CommContext::Predator, 0.14);
+                }
+            }
+
+            // Bounded wound/bleeding model. Bleeding drains health slowly;
+            // rest inside a home or with good energy allows clotting and
+            // healing. The brain already reacts to low energy, so pain is
+            // also exposed as a speed penalty in the decision pass.
+            let bleed = self.bleeding[i];
+            let wound = self.wounds[i];
+            if bleed > 0.001 {
+                self.health[i] = (self.health[i] - bleed * 0.050 * sim_dt).clamp(0.0, 1.0);
+                self.energy[i] -= bleed * 9.0 * sim_dt;
+                self.bleeding[i] = (bleed - (0.010 + if self.inside_home[i] { 0.018 } else { 0.0 }) * sim_dt)
+                    .max(0.0);
+                self.pain[i] = self.pain[i].max((bleed * 0.85 + wound * 0.45).min(1.0));
+                if self.health[i] <= 0.0 && self.death_cause[i].is_none() {
+                    self.death_cause[i] = Some(DeathCause::Wound);
+                }
+            } else if wound > 0.001 {
+                let heal = (0.004 + if self.inside_home[i] { 0.020 } else { 0.0 }
+                    + if self.energy[i] > self.max_energy[i] * 0.65 { 0.006 } else { 0.0 })
+                    * sim_dt;
+                self.wounds[i] = (wound - heal).max(0.0);
+                self.pain[i] = (self.wounds[i] * 0.9).min(1.0);
+                if self.health[i] < 1.0 && !self.inside_home[i] {
+                    self.health[i] = (self.health[i] + 0.003 * sim_dt).min(1.0);
+                }
+            } else {
+                self.pain[i] = (self.pain[i] - 0.02 * sim_dt).max(0.0);
+                if self.inside_home[i] && self.energy[i] > self.max_energy[i] * 0.35 {
+                    self.health[i] = (self.health[i] + 0.010 * sim_dt).min(1.0);
                 }
             }
 
@@ -1790,7 +2695,7 @@ impl BeingsWorld {
                 && can_reproduce_here
                 && self.energy[i] > self.max_energy[i] * 0.76
                 && self.age_days[i] > 10.0
-                && n + newborns.len() < max_beings
+                && self.ids.len() + newborns.len() < max_beings
             {
                 self.energy[i] *= 0.50;
                 self.offspring_count[i] += 1;
@@ -1869,7 +2774,22 @@ impl BeingsWorld {
                 ));
             }
 
-            if self.energy[i] <= 0.0 || self.age_days[i] > 280.0 * self.genome[i].longevity_gene {
+            let old_age = self.age_days[i] > 280.0 * self.genome[i].longevity_gene;
+            if self.health[i] <= 0.0 || self.energy[i] <= 0.0 || old_age {
+                if self.death_cause[i].is_none() {
+                    self.death_cause[i] = Some(if old_age {
+                        DeathCause::OldAge
+                    } else if self.infection_strain[i].is_some() {
+                        DeathCause::Disease
+                    } else if self.health[i] <= 0.0 {
+                        DeathCause::Wound
+                    } else if dec.hazard_here > 0.05 {
+                        DeathCause::Disaster
+                    } else {
+                        DeathCause::Starvation
+                    });
+                }
+                self.health[i] = self.health[i].max(0.0);
                 dead[i] = true;
             }
         }
@@ -1886,83 +2806,19 @@ impl BeingsWorld {
         }
 
         for i in (0..n).rev() {
-            if dead[i] {
-                self.ids.swap_remove(i);
-                self.names.swap_remove(i);
-                self.personality.swap_remove(i);
-                self.culture.swap_remove(i);
-                self.era.swap_remove(i);
-                self.x.swap_remove(i);
-                self.y.swap_remove(i);
-                self.angle.swap_remove(i);
-                self.walk_phase.swap_remove(i);
-                self.energy.swap_remove(i);
-                self.max_energy.swap_remove(i);
-                self.age_days.swap_remove(i);
-                self.generation.swap_remove(i);
-                self.genome.swap_remove(i);
-                self.brains.swap_remove(i);
-                self.lexicons.swap_remove(i);
-                self.proto_lexicons.swap_remove(i);
-                self.last_sound.swap_remove(i);
-                self.last_sound_context.swap_remove(i);
-                self.heard_sound.swap_remove(i);
-                self.heard_sound_context.swap_remove(i);
-                self.heard_sound_reward.swap_remove(i);
-                self.speaking.swap_remove(i);
-                self.spoken_word.swap_remove(i);
-                self.spoken_ctx.swap_remove(i);
-                self.heard_word.swap_remove(i);
-                self.heard_meaning.swap_remove(i);
-                self.heard_trust.swap_remove(i);
-                self.social_need.swap_remove(i);
-                self.social_words.swap_remove(i);
-                self.social_conf.swap_remove(i);
-                self.last_spoken.swap_remove(i);
-                self.heard_utterance.swap_remove(i);
-                self.social_policies.swap_remove(i);
-                self.mem_food_x.swap_remove(i);
-                self.mem_food_y.swap_remove(i);
-                self.mem_food_str.swap_remove(i);
-                self.infection_strain.swap_remove(i);
-                self.infection_days.swap_remove(i);
-                self.recovered_immunity.swap_remove(i);
-                self.carried_mats.swap_remove(i);
-                self.food_inv.swap_remove(i);
-                self.wood_inv.swap_remove(i);
-                self.ore_inv.swap_remove(i);
-                self.goods_inv.swap_remove(i);
-                self.wealth.swap_remove(i);
-                self.education_level.swap_remove(i);
-                self.school_x.swap_remove(i);
-                self.school_y.swap_remove(i);
-                self.has_school_target.swap_remove(i);
-                self.studying_at_school.swap_remove(i);
-                self.school_archive_mask.swap_remove(i);
-                self.discoveries.swap_remove(i);
-                self.build_intent.swap_remove(i);
-                self.has_will.swap_remove(i);
-                self.emote.swap_remove(i);
-                self.emote_timer.swap_remove(i);
-                self.tribe_id.swap_remove(i);
-                self.home_id.swap_remove(i);
-                self.home_x.swap_remove(i);
-                self.home_y.swap_remove(i);
-                self.inside_home.swap_remove(i);
-                self.inside_building.swap_remove(i);
-                self.interior_room.swap_remove(i);
-                self.interior_activity.swap_remove(i);
-                self.work_id.swap_remove(i);
-                self.work_x.swap_remove(i);
-                self.work_y.swap_remove(i);
-                self.role.swap_remove(i);
-                self.has_tool.swap_remove(i);
-                self.bios.swap_remove(i);
-                self.food_eaten.swap_remove(i);
-                self.prey_hunted.swap_remove(i);
-                self.offspring_count.swap_remove(i);
-                self.last_outputs.swap_remove(i);
-                self.total_deaths += 1;
+            if dead[i] && i < self.active_len() {
+                let cause = self.death_cause[i].unwrap_or(DeathCause::Unknown);
+                self.death_counts.add(cause);
+                if self.recent_deaths.len() >= 64 {
+                    self.recent_deaths.pop_front();
+                }
+                self.recent_deaths.push_back(DeathRecord {
+                    year,
+                    name: self.names[i].clone(),
+                    cause,
+                    age_days: self.age_days[i],
+                });
+                self.remove_active_being(i);
             }
         }
 
@@ -1993,7 +2849,7 @@ impl BeingsWorld {
                 nm, pers, cult, er, px, py, ang, e, max_e, gen, g, b, lex, proto_lex, rec_imm,
                 disc, tid, hid, bmsg,
             );
-            let last = self.ids.len() - 1;
+            let last = self.active_len() - 1;
             self.social_policies[last] = policy;
             self.total_births += 1;
         }
@@ -2221,6 +3077,10 @@ impl BeingsWorld {
             y: self.y[idx],
             energy: self.energy[idx],
             max_energy: self.max_energy[idx],
+            health: self.health_at(idx),
+            wounds: self.wounds_at(idx),
+            bleeding: self.bleeding_at(idx),
+            pain: self.pain_at(idx),
             age_days: self.age_days[idx],
             sensor_range: self.genome[idx].sensor_range,
             speed_gene: self.genome[idx].speed_gene,
@@ -2304,6 +3164,43 @@ fn proto_context_from_state(
 }
 
 #[inline]
+fn spawn_position_in_region(
+    planet: &Planet,
+    region: usize,
+    rng: &mut StdRng,
+) -> Option<(f32, f32)> {
+    let cx = region % crate::sim::cohorts::COHORT_COLS;
+    let cy = (region / crate::sim::cohorts::COHORT_COLS)
+        .min(crate::sim::cohorts::COHORT_ROWS - 1);
+    let x0 = (cx * crate::sim::cohorts::REGION_TILE_W) as f32;
+    let y0 = (cy * crate::sim::cohorts::REGION_TILE_H) as f32;
+    let w = crate::sim::cohorts::REGION_TILE_W as f32;
+    let h = crate::sim::cohorts::REGION_TILE_H as f32;
+    for _ in 0..32 {
+        let px = rng.gen_range(x0..(x0 + w)).rem_euclid(GRID_W as f32);
+        let py = rng.gen_range(y0..(y0 + h)).clamp(10.0, (GRID_H - 11) as f32);
+        let idx = planet.idx_at(px, py);
+        if !planet.biome[idx].is_water() && planet.biomass[idx] > 0.04 {
+            return Some((px, py));
+        }
+    }
+    // Deterministic fallback: sweep by a coarse stride so a newborn still
+    // lands on a valid tile even in a very sparse region.
+    let mut y = y0 as usize;
+    while y < (y0 as usize + crate::sim::cohorts::REGION_TILE_H).min(GRID_H) {
+        let mut x = x0 as usize;
+        while x < (x0 as usize + crate::sim::cohorts::REGION_TILE_W).min(GRID_W) {
+            let idx = y * GRID_W + x;
+            if !planet.biome[idx].is_water() {
+                return Some((x as f32 + 0.5, y as f32 + 0.5));
+            }
+            x += 4;
+        }
+        y += 4;
+    }
+    None
+}
+
 fn wrap_angle(a: f32) -> f32 {
     (a + std::f32::consts::PI).rem_euclid(TAU) - std::f32::consts::PI
 }

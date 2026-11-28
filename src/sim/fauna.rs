@@ -1,3 +1,6 @@
+use crate::sim::cohorts::{
+    cohort_region_at, cohort_region_center, CohortSystem, FaunaTier, ACTIVE_REGION, COHORT_REGIONS,
+};
 use crate::sim::planet::{Biome, Planet, GRID_H, GRID_W};
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
@@ -193,6 +196,40 @@ struct AgentDecision {
     prey_target: Option<usize>,
 }
 
+macro_rules! fauna_rows_swap {
+    ($s:expr, $a:expr, $b:expr) => {{
+        $s.ids.swap($a, $b);
+        $s.species.swap($a, $b);
+        $s.x.swap($a, $b);
+        $s.y.swap($a, $b);
+        $s.vx.swap($a, $b);
+        $s.vy.swap($a, $b);
+        $s.energy.swap($a, $b);
+        $s.max_energy.swap($a, $b);
+        $s.age_days.swap($a, $b);
+        $s.generation.swap($a, $b);
+        $s.state.swap($a, $b);
+        $s.cohort_region.swap($a, $b);
+    }};
+}
+
+macro_rules! fauna_rows_pop {
+    ($s:expr) => {{
+        let _ = $s.ids.pop();
+        let _ = $s.species.pop();
+        let _ = $s.x.pop();
+        let _ = $s.y.pop();
+        let _ = $s.vx.pop();
+        let _ = $s.vy.pop();
+        let _ = $s.energy.pop();
+        let _ = $s.max_energy.pop();
+        let _ = $s.age_days.pop();
+        let _ = $s.generation.pop();
+        let _ = $s.state.pop();
+        let _ = $s.cohort_region.pop();
+    }};
+}
+
 pub struct FaunaWorld {
     pub ids: Vec<u64>,
     pub species: Vec<Species>,
@@ -218,6 +255,17 @@ pub struct FaunaWorld {
     pub total_births: u64,
     pub total_deaths: u64,
     pub last_step_ms: f32,
+
+    /// LOD state per agent: `ACTIVE_REGION` for a fully simulated row,
+    /// otherwise the coarse region it is parked in.
+    pub cohort_region: Vec<u16>,
+    pub active_count: usize,
+    pub cohort_transition_budget: usize,
+    pub cohort_reconcile_budget: usize,
+    pub cohort_revision_seen: u64,
+    pub cohort_births: u64,
+    pub cohort_deaths: u64,
+    pub cohort_lod_enabled: bool,
 }
 
 impl FaunaWorld {
@@ -249,6 +297,14 @@ impl FaunaWorld {
             total_births: 0,
             total_deaths: 0,
             last_step_ms: 0.0,
+            cohort_region: Vec::with_capacity(12000),
+            active_count: 0,
+            cohort_transition_budget: 256,
+            cohort_reconcile_budget: 1_024,
+            cohort_revision_seen: 0,
+            cohort_births: 0,
+            cohort_deaths: 0,
+            cohort_lod_enabled: true,
         };
 
         world.spawn_batch(planet, Species::Deer, initial_herbivores / 2);
@@ -341,22 +397,366 @@ impl FaunaWorld {
             FaunaState::Wandering
         };
         self.state.push(init_state);
+        self.cohort_region.push(ACTIVE_REGION);
+        let new_idx = self.ids.len() - 1;
+        let active = self.active_count.min(new_idx);
+        if new_idx != active {
+            fauna_rows_swap!(self, new_idx, active);
+        }
+        self.active_count = active + 1;
     }
 
     pub fn len(&self) -> usize {
         self.ids.len()
     }
 
-    pub fn step(&mut self, planet: &mut Planet, dt_days: f32, max_population: usize) {
-        let t0 = Instant::now();
+    #[inline]
+    pub fn active_len(&self) -> usize {
+        self.active_count.min(self.ids.len())
+    }
+
+    #[inline]
+    pub fn cohort_len(&self) -> usize {
+        self.ids.len().saturating_sub(self.active_len())
+    }
+
+    /// Repartition rows so every fully simulated agent precedes every parked
+    /// agent. Returns `true` when LOD metadata had to be rebuilt (a loaded
+    /// save has no cohort metadata, so every animal simply becomes active).
+    pub fn ensure_lod_layout(&mut self) -> bool {
         let n = self.ids.len();
+        if n == 0 {
+            self.cohort_region.clear();
+            self.active_count = 0;
+            return false;
+        }
+        let rebuilt = self.cohort_region.len() != n;
+        if rebuilt {
+            self.cohort_region = vec![ACTIVE_REGION; n];
+        }
+        let mut a = 0usize;
+        let mut b = n;
+        while a < b {
+            if self.cohort_region[a] == ACTIVE_REGION {
+                a += 1;
+            } else if self.cohort_region[b - 1] != ACTIVE_REGION {
+                b -= 1;
+            } else {
+                fauna_rows_swap!(self, a, b - 1);
+                a += 1;
+                b -= 1;
+            }
+        }
+        self.active_count = a;
+        rebuilt
+    }
+
+    #[inline]
+    fn swap_rows(&mut self, a: usize, b: usize) {
+        if a != b {
+            fauna_rows_swap!(self, a, b);
+        }
+    }
+
+    fn tier_of(&self, i: usize) -> FaunaTier {
+        let sp = self.species[i];
+        if sp.is_herbivore_prey() {
+            FaunaTier::Herbivore
+        } else if sp.is_predator() {
+            FaunaTier::Predator
+        } else {
+            FaunaTier::Other
+        }
+    }
+
+    fn retire_agent(&mut self, i: usize, cohorts: &mut CohortSystem) {
+        let region = cohort_region_at(self.x[i], self.y[i]);
+        let tier = self.tier_of(i);
+        let energy = (self.energy[i] / self.max_energy[i].max(0.001)).clamp(0.0, 1.0);
+        let age = self.age_days[i];
+        let active = self.active_len();
+        let target = active - 1;
+        self.swap_rows(i, target);
+        self.cohort_region[target] = region as u16;
+        self.active_count = active - 1;
+        cohorts.admit_fauna(tier, region, energy, age);
+    }
+
+    fn activate_agent(&mut self, i: usize, planet: &Planet, cohorts: &mut CohortSystem) {
+        let region = self.cohort_region[i] as usize;
+        if region >= COHORT_REGIONS {
+            return;
+        }
+        let tier = self.tier_of(i);
+        let cell = cohorts.fauna_layer(tier).cells[region].clone();
+        cohorts.release_fauna(tier, region);
+        let active = self.active_len();
+        if i != active {
+            self.swap_rows(i, active);
+        }
+        self.cohort_region[active] = ACTIVE_REGION;
+        self.active_count = active + 1;
+
+        let sp = self.species[active];
+        if let Some((sx, sy)) = fauna_spawn_position(planet, region, sp, &mut self.rng) {
+            self.x[active] = sx;
+            self.y[active] = sy;
+        }
+        let frac = (0.30 + 0.55 * cell.energy).clamp(0.30, 0.90);
+        self.energy[active] = (self.max_energy[active] * frac)
+            .max(self.energy[active].min(self.max_energy[active]));
+        self.age_days[active] = self.age_days[active].max(cell.age).min(500.0);
+    }
+
+    /// Switch agents between the full spatial simulation and regional
+    /// statistical cohorts.  Bounded by `budget` transitions per call.
+    pub fn sync_cohort_lod(
+        &mut self,
+        planet: &Planet,
+        cohorts: &mut CohortSystem,
+        focus: (f32, f32, f32),
+        budget: usize,
+    ) -> usize {
+        let rebuilt = self.ensure_lod_layout();
+        if rebuilt {
+            cohorts.fauna_herbivores.clear();
+            cohorts.fauna_predators.clear();
+            cohorts.fauna_other.clear();
+            self.cohort_revision_seen = cohorts
+                .fauna_herbivores
+                .demography_revision
+                .wrapping_add(cohorts.fauna_predators.demography_revision)
+                .wrapping_add(cohorts.fauna_other.demography_revision);
+        }
+        if !self.cohort_lod_enabled || !focus.0.is_finite() || !focus.1.is_finite() {
+            return 0;
+        }
+        let (fx, fy, radius) = focus;
+        let budget = budget.max(1);
+        let mut converted = 0usize;
+
+        let far_radius = (radius.max(0.0) + 160.0).max(48.0);
+        let far_r2 = far_radius * far_radius;
+        if radius < 100_000.0 {
+            let mut i = 0usize;
+            while i < self.active_len() && converted < budget {
+                let dx = SpatialGrid::wrapped_dx(self.x[i], fx);
+                let dy = self.y[i] - fy;
+                if dx * dx + dy * dy > far_r2 {
+                    self.retire_agent(i, cohorts);
+                    converted += 1;
+                } else {
+                    i += 1;
+                }
+            }
+        }
+
+        let near_radius = if radius <= 0.0 {
+            0.0
+        } else {
+            (radius + 32.0).max(24.0)
+        };
+        let near_r2 = near_radius * near_radius;
+        let wake_all = radius >= 100_000.0;
+        let mut i = self.active_len();
+        while i < self.ids.len() && converted < budget {
+            let region = self.cohort_region[i] as usize;
+            if region >= COHORT_REGIONS {
+                self.activate_agent(i, planet, cohorts);
+                converted += 1;
+                i = i.max(self.active_len());
+                continue;
+            }
+            let (rx, ry) = cohort_region_center(region);
+            let dx = SpatialGrid::wrapped_dx(rx, fx);
+            let dy = ry - fy;
+            if wake_all || dx * dx + dy * dy <= near_r2 {
+                self.activate_agent(i, planet, cohorts);
+                converted += 1;
+                i = i.max(self.active_len());
+            } else {
+                i += 1;
+            }
+        }
+        converted
+    }
+
+    /// Reconcile dormant fauna rows with the authoritative cohort targets.
+    pub fn reconcile_cohorts(
+        &mut self,
+        planet: &Planet,
+        cohorts: &mut CohortSystem,
+        max_population: usize,
+    ) -> (usize, usize) {
+        self.ensure_lod_layout();
+        let revision = cohorts
+            .fauna_herbivores
+            .demography_revision
+            .wrapping_add(cohorts.fauna_predators.demography_revision)
+            .wrapping_add(cohorts.fauna_other.demography_revision);
+        if revision == self.cohort_revision_seen {
+            return (0, 0);
+        }
+
+        let mut actual = [[0u32; COHORT_REGIONS]; 3];
+        for i in self.active_len()..self.ids.len() {
+            let region = self.cohort_region[i] as usize;
+            if region < COHORT_REGIONS {
+                actual[tier_index(self.tier_of(i))][region] += 1;
+            }
+        }
+
+        let mut removed = 0usize;
+        let budget = self.cohort_reconcile_budget.max(1);
+        let mut ops = 0usize;
+        let mut complete = true;
+        let mut i = self.active_len();
+        while i < self.ids.len() {
+            if ops >= budget {
+                complete = false;
+                break;
+            }
+            let region = self.cohort_region[i] as usize;
+            let tier = self.tier_of(i);
+            let ti = tier_index(tier);
+            let target = cohorts
+                .fauna_layer(tier)
+                .cells
+                .get(region)
+                .map(|c| c.population)
+                .unwrap_or(0);
+            if region < COHORT_REGIONS && actual[ti][region] > target {
+                actual[ti][region] -= 1;
+                self.remove_at(i);
+                removed += 1;
+                ops += 1;
+            } else {
+                i += 1;
+            }
+        }
+
+        let mut spawned = 0usize;
+        if complete {
+            'tiers: for tier in [FaunaTier::Herbivore, FaunaTier::Predator, FaunaTier::Other] {
+                let ti = tier_index(tier);
+                for region in 0..COHORT_REGIONS {
+                    let target = cohorts.fauna_layer(tier).cells[region].population;
+                    while actual[ti][region] < target {
+                        if ops >= budget {
+                            complete = false;
+                            break 'tiers;
+                        }
+                        if self.ids.len() >= max_population {
+                            cohorts
+                                .fauna_layer_mut(tier)
+                                .align_population(region, actual[ti][region]);
+                            break;
+                        }
+                        if self.spawn_cohort_newborn(planet, tier, region, cohorts) {
+                            actual[ti][region] += 1;
+                            spawned += 1;
+                            ops += 1;
+                        } else {
+                            cohorts
+                                .fauna_layer_mut(tier)
+                                .align_population(region, actual[ti][region]);
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
+        self.cohort_births = self.cohort_births.saturating_add(spawned as u64);
+        self.cohort_deaths = self.cohort_deaths.saturating_add(removed as u64);
+        self.total_births = self.total_births.saturating_add(spawned as u64);
+        self.total_deaths = self.total_deaths.saturating_add(removed as u64);
+        if complete {
+            self.cohort_revision_seen = revision;
+        }
+        (spawned, removed)
+    }
+
+    fn spawn_cohort_newborn(
+        &mut self,
+        planet: &Planet,
+        tier: FaunaTier,
+        region: usize,
+        cohorts: &CohortSystem,
+    ) -> bool {
+        let (cx, cy) = cohort_region_center(region);
+        let water = planet.is_water_at(cx, cy);
+        let sp = match tier {
+            FaunaTier::Herbivore => match self.next_id % 3 {
+                0 => Species::Deer,
+                1 => Species::Bison,
+                _ => Species::Boar,
+            },
+            FaunaTier::Predator => {
+                if self.next_id % 4 == 0 {
+                    Species::Bear
+                } else {
+                    Species::Wolf
+                }
+            }
+            FaunaTier::Other => {
+                if water {
+                    Species::Fish
+                } else {
+                    Species::Eagle
+                }
+            }
+        };
+        let Some((px, py)) = fauna_spawn_position(planet, region, sp, &mut self.rng) else {
+            return false;
+        };
+        let max_e = match sp {
+            Species::Bison | Species::Bear => 170.0,
+            Species::Wolf => 140.0,
+            Species::Fish | Species::Eagle => 110.0,
+            _ => 105.0,
+        };
+        let energy = max_e * 0.55;
+        let gen = 1;
+        self.push_agent(sp, px, py, -1.0, 0.0, energy, max_e, gen);
+        let idx = self.active_len() - 1;
+        self.cohort_region[idx] = region as u16;
+        self.active_count = idx;
+        let cell = &cohorts.fauna_layer(tier).cells[region];
+        self.age_days[idx] = cell.age.max(0.0);
+        true
+    }
+
+    pub fn step(&mut self, planet: &mut Planet, dt_days: f32, max_population: usize) {
+        self.step_internal(planet, dt_days, max_population);
+    }
+
+    /// Cohort-aware fauna tick used by `Simulation::advance`.
+    pub fn step_lod(
+        &mut self,
+        planet: &mut Planet,
+        dt_days: f32,
+        max_population: usize,
+        cohorts: &mut CohortSystem,
+        focus: (f32, f32, f32),
+        transition_budget: usize,
+    ) {
+        self.sync_cohort_lod(planet, cohorts, focus, transition_budget);
+        self.reconcile_cohorts(planet, cohorts, max_population);
+        self.step_internal(planet, dt_days, max_population);
+    }
+
+    fn step_internal(&mut self, planet: &mut Planet, dt_days: f32, max_population: usize) {
+        self.ensure_lod_layout();
+        let t0 = Instant::now();
+        let n = self.active_len();
         if n == 0 || dt_days <= 0.0 {
             self.last_step_ms = 0.0;
             return;
         }
 
         let sim_dt = dt_days.min(0.6);
-        self.spatial.rebuild(&self.x, &self.y);
+        self.spatial.rebuild(&self.x[..n], &self.y[..n]);
 
         let spatial = &self.spatial;
         let xs = &self.x;
@@ -561,7 +961,7 @@ impl FaunaWorld {
                 }
                 if self.energy[i] > self.max_energy[i] * 0.84
                     && cur_herb < herbivore_cap
-                    && n + newborns.len() < max_population
+                    && self.ids.len() + newborns.len() < max_population
                     && self.age_days[i] > 6.0
                 {
                     self.energy[i] *= 0.52;
@@ -597,7 +997,7 @@ impl FaunaWorld {
                 }
                 if self.energy[i] > self.max_energy[i] * 0.82
                     && cur_pred < predator_cap
-                    && n + newborns.len() < max_population
+                    && self.ids.len() + newborns.len() < max_population
                     && self.age_days[i] > 9.0
                 {
                     self.energy[i] *= 0.50;
@@ -626,7 +1026,7 @@ impl FaunaWorld {
                 self.energy[i] = (self.energy[i] + 2.2 * sim_dt).min(self.max_energy[i]);
                 if self.energy[i] > self.max_energy[i] * 0.90
                     && cur_other < other_cap
-                    && n + newborns.len() < max_population
+                    && self.ids.len() + newborns.len() < max_population
                     && self.age_days[i] > 20.0
                     && self.rng.gen_bool(0.08)
                 {
@@ -652,7 +1052,7 @@ impl FaunaWorld {
         }
 
         for i in (0..n).rev() {
-            if killed[i] {
+            if killed[i] && i < self.active_len() {
                 self.remove_at(i);
                 self.total_deaths += 1;
             }
@@ -679,17 +1079,25 @@ impl FaunaWorld {
     }
 
     pub fn remove_at(&mut self, i: usize) {
-        self.ids.swap_remove(i);
-        self.species.swap_remove(i);
-        self.x.swap_remove(i);
-        self.y.swap_remove(i);
-        self.vx.swap_remove(i);
-        self.vy.swap_remove(i);
-        self.energy.swap_remove(i);
-        self.max_energy.swap_remove(i);
-        self.age_days.swap_remove(i);
-        self.generation.swap_remove(i);
-        self.state.swap_remove(i);
+        if i >= self.ids.len() {
+            return;
+        }
+        let active = self.active_len();
+        if i < active {
+            let last = self.ids.len() - 1;
+            self.swap_rows(i, active - 1);
+            if active - 1 != last {
+                self.swap_rows(active - 1, last);
+            }
+            fauna_rows_pop!(self);
+            self.active_count = active - 1;
+        } else {
+            let last = self.ids.len() - 1;
+            if i != last {
+                self.swap_rows(i, last);
+            }
+            fauna_rows_pop!(self);
+        }
     }
 
     pub fn recount(&mut self) {
@@ -739,4 +1147,58 @@ impl FaunaWorld {
             state: self.state[idx],
         })
     }
+}
+
+fn tier_index(tier: FaunaTier) -> usize {
+    match tier {
+        FaunaTier::Herbivore => 0,
+        FaunaTier::Predator => 1,
+        FaunaTier::Other => 2,
+    }
+}
+
+fn fauna_spawn_position(
+    planet: &Planet,
+    region: usize,
+    species: Species,
+    rng: &mut StdRng,
+) -> Option<(f32, f32)> {
+    let cx = region % crate::sim::cohorts::COHORT_COLS;
+    let cy = (region / crate::sim::cohorts::COHORT_COLS)
+        .min(crate::sim::cohorts::COHORT_ROWS - 1);
+    let x0 = (cx * crate::sim::cohorts::REGION_TILE_W) as f32;
+    let y0 = (cy * crate::sim::cohorts::REGION_TILE_H) as f32;
+    let w = crate::sim::cohorts::REGION_TILE_W as f32;
+    let h = crate::sim::cohorts::REGION_TILE_H as f32;
+    let valid = |px: f32, py: f32| -> bool {
+        let water = planet.is_water_at(px, py);
+        if species.is_aquatic() {
+            water
+        } else if species.is_aerial() {
+            true
+        } else {
+            !water
+        }
+    };
+    for _ in 0..32 {
+        let px = rng.gen_range(x0..(x0 + w)).rem_euclid(GRID_W as f32);
+        let py = rng.gen_range(y0..(y0 + h)).clamp(6.0, (GRID_H - 7) as f32);
+        if valid(px, py) {
+            return Some((px, py));
+        }
+    }
+    let mut y = y0 as usize;
+    while y < (y0 as usize + crate::sim::cohorts::REGION_TILE_H).min(GRID_H) {
+        let mut x = x0 as usize;
+        while x < (x0 as usize + crate::sim::cohorts::REGION_TILE_W).min(GRID_W) {
+            let px = x as f32 + 0.5;
+            let py = y as f32 + 0.5;
+            if valid(px, py) {
+                return Some((px, py));
+            }
+            x += 4;
+        }
+        y += 4;
+    }
+    None
 }
