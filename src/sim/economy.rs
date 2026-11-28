@@ -1761,6 +1761,7 @@ mod tests {
             goods_stock: 5.0,
             materials: 10.0,
             at_war: false,
+            ..TribeEconomyInput::default()
         };
         economy.step(std::slice::from_ref(&input), 1.0, 0.0);
         let before = economy.price(1, ITEM_FOOD);

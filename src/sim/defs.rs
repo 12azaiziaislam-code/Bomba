@@ -1201,6 +1201,9 @@ mod tests {
 
     fn sources_with(file: &'static str, needle: &str, replacement: &str) -> DataSources<'static> {
         fn replace<'a>(source: &'a str, needle: &str, replacement: &str) -> String {
+            // Fixtures are written with LF; checkouts on Windows may hand us
+            // CRLF. Normalize so the assertions are line-ending independent.
+            let source = source.replace("\r\n", "\n");
             assert!(
                 source.contains(needle),
                 "fixture does not contain {needle:?}"
@@ -1251,7 +1254,7 @@ mod tests {
         let db = ContentDb::load_embedded().expect("embedded content is valid");
         assert_eq!(db.goods.len(), 5);
         assert_eq!(db.recipes.len(), 5);
-        assert_eq!(db.buildings.len(), 11);
+        assert_eq!(db.buildings.len(), 12);
         assert_eq!(db.tech.len(), 14);
         assert_eq!(db.crops.len(), 5);
         assert_eq!(db.animals.len(), 7);
