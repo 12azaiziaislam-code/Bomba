@@ -108,6 +108,26 @@ impl BeingGenome {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum InteriorActivity {
+    #[default]
+    Idle,
+    Resting,
+    Working,
+    Studying,
+}
+
+impl InteriorActivity {
+    pub fn name(self) -> &'static str {
+        match self {
+            InteriorActivity::Idle => "Idle",
+            InteriorActivity::Resting => "Resting",
+            InteriorActivity::Working => "Working",
+            InteriorActivity::Studying => "Studying",
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct BeingSnapshot {
     pub id: u64,
@@ -145,7 +165,11 @@ pub struct BeingSnapshot {
     pub offspring_count: u32,
     pub tribe_id: Option<u32>,
     pub home_id: Option<u32>,
+    pub work_id: Option<u32>,
     pub inside_home: bool,
+    pub inside_building: Option<u32>,
+    pub interior_room: u8,
+    pub interior_activity: InteriorActivity,
     pub role: CitizenRole,
     pub has_tool: bool,
     pub carried_mats: f32,
@@ -196,6 +220,7 @@ struct BeingDecision {
     hazard_here: f32,
     going_home: bool,
     going_to_school: bool,
+    going_to_work: bool,
     harvest_drive: f32,
     invent_teach_drive: f32,
     dialogue_drive: f32,
@@ -387,6 +412,13 @@ pub struct BeingsWorld {
     pub home_x: Vec<f32>,
     pub home_y: Vec<f32>,
     pub inside_home: Vec<bool>,
+    /// General interior state (home or workplace).
+    pub inside_building: Vec<Option<u32>>,
+    pub interior_room: Vec<u8>,
+    pub interior_activity: Vec<InteriorActivity>,
+    pub work_id: Vec<Option<u32>>,
+    pub work_x: Vec<f32>,
+    pub work_y: Vec<f32>,
     pub role: Vec<CitizenRole>,
     pub has_tool: Vec<bool>,
     pub bios: Vec<VecDeque<String>>,
@@ -496,6 +528,12 @@ impl BeingsWorld {
             home_x: Vec::with_capacity(2048),
             home_y: Vec::with_capacity(2048),
             inside_home: Vec::with_capacity(2048),
+            inside_building: Vec::with_capacity(2048),
+            interior_room: Vec::with_capacity(2048),
+            interior_activity: Vec::with_capacity(2048),
+            work_id: Vec::with_capacity(2048),
+            work_x: Vec::with_capacity(2048),
+            work_y: Vec::with_capacity(2048),
             role: Vec::with_capacity(2048),
             has_tool: Vec::with_capacity(2048),
             bios: Vec::with_capacity(2048),
@@ -698,6 +736,12 @@ impl BeingsWorld {
         self.home_x.push(px);
         self.home_y.push(py);
         self.inside_home.push(false);
+        self.inside_building.push(None);
+        self.interior_room.push(0);
+        self.interior_activity.push(InteriorActivity::Idle);
+        self.work_id.push(None);
+        self.work_x.push(px);
+        self.work_y.push(py);
         self.role.push(CitizenRole::Forager);
         self.has_tool.push(false);
         self.bios.push(bio);
@@ -705,6 +749,39 @@ impl BeingsWorld {
         self.prey_hunted.push(0);
         self.offspring_count.push(0);
         self.last_outputs.push([0.0; NUM_OUTPUTS]);
+    }
+
+    /// Transition a citizen through the door into a building interior. The
+    /// caller is responsible for choosing an existing room index.
+    pub fn enter_building(
+        &mut self,
+        idx: usize,
+        building_id: u32,
+        room: u8,
+        activity: InteriorActivity,
+    ) {
+        if idx >= self.ids.len() {
+            return;
+        }
+        self.inside_building[idx] = Some(building_id);
+        self.interior_room[idx] = room;
+        self.interior_activity[idx] = activity;
+        self.inside_home[idx] = self.home_id[idx] == Some(building_id);
+    }
+
+    /// Leave the current interior and return to the exterior representation.
+    pub fn leave_building(&mut self, idx: usize) {
+        if idx >= self.ids.len() {
+            return;
+        }
+        self.inside_building[idx] = None;
+        self.interior_room[idx] = 0;
+        self.interior_activity[idx] = InteriorActivity::Idle;
+        self.inside_home[idx] = false;
+    }
+
+    pub fn inside_building_id(&self, idx: usize) -> Option<u32> {
+        self.inside_building.get(idx).copied().flatten()
     }
 
     pub fn step(
@@ -766,6 +843,9 @@ impl BeingsWorld {
         let home_ids = &self.home_id;
         let hxs = &self.home_x;
         let hys = &self.home_y;
+        let work_ids = &self.work_id;
+        let work_xs = &self.work_x;
+        let work_ys = &self.work_y;
         let lexicons = &self.lexicons;
         let speaking = &self.speaking;
         let spoken_word = &self.spoken_word;
@@ -831,8 +911,20 @@ impl BeingsWorld {
                         base_speed *= 0.82;
                     }
                     let speed = if sprint { base_speed * 1.6 } else { base_speed };
+                    let mut cached_angle = wrap_angle(ang + out[0] * 2.8 * sim_dt);
+                    let going_to_work = work_ids[i].is_some()
+                        && day_phase > 0.20
+                        && day_phase < 0.82
+                        && energies[i] > max_energies[i] * 0.35;
+                    if going_to_work {
+                        let wdx = SpatialGrid::wrapped_dx(qx, work_xs[i]);
+                        let wdy = work_ys[i] - qy;
+                        if wdx * wdx + wdy * wdy > 1.8 * 1.8 {
+                            cached_angle = wdy.atan2(wdx);
+                        }
+                    }
                     return BeingDecision {
-                        angle: wrap_angle(ang + out[0] * 2.8 * sim_dt),
+                        angle: cached_angle,
                         speed,
                         eat_hunt: out[2],
                         sprint,
@@ -852,6 +944,7 @@ impl BeingsWorld {
                         hazard_here: 0.0,
                         going_home: false,
                         going_to_school: false,
+                        going_to_work,
                         harvest_drive: out[8],
                         invent_teach_drive: out[9],
                         dialogue_drive: out[10],
@@ -1056,14 +1149,15 @@ impl BeingsWorld {
 
                 let mut going_home = false;
                 let mut going_to_school = false;
+                let mut going_to_work = false;
                 if wants_home_rest {
                     let pa = (ids[i] % 8) as f32 * (TAU / 8.0);
-                    let hx = hxs[i] + pa.cos() * 1.4;
-                    let hy = hys[i] + pa.sin() * 1.4;
+                    let hx = hxs[i] + pa.cos() * 0.45;
+                    let hy = hys[i] + pa.sin() * 0.45;
                     let hdx = SpatialGrid::wrapped_dx(qx, hx);
                     let hdy = hy - qy;
                     let hd2 = hdx * hdx + hdy * hdy;
-                    if hd2 > 2.2 * 2.2 {
+                    if hd2 > 1.8 * 1.8 {
                         new_ang = hdy.atan2(hdx);
                     } else {
                         speed *= 0.15;
@@ -1088,6 +1182,21 @@ impl BeingsWorld {
                         speed *= 0.20;
                     }
                     going_to_school = true;
+                } else if work_ids[i].is_some()
+                    && day_phase > 0.20
+                    && day_phase < 0.82
+                    && energies[i] > max_energies[i] * 0.35
+                    && hazard_here < 0.20
+                {
+                    let wdx = SpatialGrid::wrapped_dx(qx, work_xs[i]);
+                    let wdy = work_ys[i] - qy;
+                    let wd2 = wdx * wdx + wdy * wdy;
+                    if wd2 > 1.8 * 1.8 {
+                        new_ang = wdy.atan2(wdx);
+                    } else {
+                        speed *= 0.18;
+                    }
+                    going_to_work = true;
                 } else if let Some((k_idx, kd)) = nearest_kin_idx {
                     // Natural personal spacing prevents citizen blobbing on roads & plazas!
                     if kd < 2.2 {
@@ -1137,6 +1246,7 @@ impl BeingsWorld {
                     hazard_here,
                     going_home,
                     going_to_school,
+                    going_to_work,
                     harvest_drive: out[8],
                     invent_teach_drive: out[9],
                     dialogue_drive: out[10],
@@ -1280,32 +1390,85 @@ impl BeingsWorld {
             }
             self.mem_food_str[i] = (self.mem_food_str[i] - 0.015 * sim_dt).max(0.0);
 
-            let (sin_a, cos_a) = dec.angle.sin_cos();
-            let nx = (self.x[i] + cos_a * dec.speed * sim_dt).rem_euclid(GRID_W as f32);
-            let ny = (self.y[i] + sin_a * dec.speed * sim_dt).clamp(10.0, (GRID_H - 11) as f32);
-
-            let mut reward = 0.0_f32;
-            if !planet.is_water_at(nx, ny) {
-                self.x[i] = nx;
-                self.y[i] = ny;
-                self.walk_phase[i] =
-                    (self.walk_phase[i] + dec.speed * sim_dt * 1.1).rem_euclid(TAU);
-                // Citizens near a village gradually wear dirt/cobblestone roads!
-                if self.tribe_id[i].is_some() && self.rng.gen_bool(0.14) {
-                    planet.wear_road_at(nx, ny);
+            // Interior state. A citizen that has entered a building stays
+            // there while resting or during the work window, then exits
+            // through the door back to the exterior representation.
+            self.inside_home[i] = self.inside_building[i]
+                .map(|bid| self.home_id[i] == Some(bid))
+                .unwrap_or(false);
+            if let Some(bid) = self.inside_building[i] {
+                let is_home = self.home_id[i] == Some(bid);
+                let stay = if is_home {
+                    self.energy[i] < self.max_energy[i] * 0.92 || dec.going_home
+                } else if self.work_id[i] == Some(bid) {
+                    day_phase > 0.20
+                        && day_phase < 0.82
+                        && self.energy[i] > self.max_energy[i] * 0.20
+                } else {
+                    false
+                };
+                if !stay {
+                    self.leave_building(i);
+                    if is_home {
+                        self.x[i] = self.home_x[i];
+                        self.y[i] = self.home_y[i];
+                    } else {
+                        self.x[i] = self.work_x[i];
+                        self.y[i] = self.work_y[i];
+                    }
                 }
-            } else {
-                self.angle[i] = wrap_angle(self.angle[i] + std::f32::consts::PI * 0.75);
-                reward -= 0.15;
             }
 
-            self.inside_home[i] = false;
-            if dec.going_home && self.home_id[i].is_some() {
-                let hdx = SpatialGrid::wrapped_dx(self.x[i], self.home_x[i]);
-                let hdy = self.home_y[i] - self.y[i];
-                if hdx * hdx + hdy * hdy <= 4.0 * 4.0 {
-                    self.inside_home[i] = true;
+            let mut reward = 0.0_f32;
+            let inside_now = self.inside_building[i].is_some();
+            if inside_now {
+                self.inside_home[i] = self.home_id[i] == self.inside_building[i];
+                self.interior_activity[i] = if self.inside_home[i] {
+                    InteriorActivity::Resting
+                } else {
+                    InteriorActivity::Working
+                };
+                if self.inside_home[i] {
                     self.energy[i] = (self.energy[i] + 2.4 * sim_dt).min(self.max_energy[i]);
+                }
+                self.walk_phase[i] = (self.walk_phase[i] + sim_dt * 1.1).rem_euclid(TAU);
+            } else {
+                let (sin_a, cos_a) = dec.angle.sin_cos();
+                let nx = (self.x[i] + cos_a * dec.speed * sim_dt).rem_euclid(GRID_W as f32);
+                let ny = (self.y[i] + sin_a * dec.speed * sim_dt).clamp(10.0, (GRID_H - 11) as f32);
+
+                if !planet.is_water_at(nx, ny) {
+                    self.x[i] = nx;
+                    self.y[i] = ny;
+                    self.walk_phase[i] =
+                        (self.walk_phase[i] + dec.speed * sim_dt * 1.1).rem_euclid(TAU);
+                    // Citizens near a village gradually wear dirt/cobblestone roads!
+                    if self.tribe_id[i].is_some() && self.rng.gen_bool(0.14) {
+                        planet.wear_road_at(nx, ny);
+                    }
+                } else {
+                    self.angle[i] = wrap_angle(self.angle[i] + std::f32::consts::PI * 0.75);
+                    reward -= 0.15;
+                }
+
+                self.inside_home[i] = false;
+                if dec.going_home {
+                    if let Some(hid) = self.home_id[i] {
+                        let hdx = SpatialGrid::wrapped_dx(self.x[i], self.home_x[i]);
+                        let hdy = self.home_y[i] - self.y[i];
+                        if hdx * hdx + hdy * hdy <= 2.0 * 2.0 {
+                            self.enter_building(i, hid, 0, InteriorActivity::Resting);
+                        }
+                    }
+                }
+                if self.inside_building[i].is_none() && dec.going_to_work {
+                    if let Some(wid) = self.work_id[i] {
+                        let wdx = SpatialGrid::wrapped_dx(self.x[i], self.work_x[i]);
+                        let wdy = self.work_y[i] - self.y[i];
+                        if wdx * wdx + wdy * wdy <= 2.0 * 2.0 {
+                            self.enter_building(i, wid, 0, InteriorActivity::Working);
+                        }
+                    }
                 }
             }
 
@@ -1353,7 +1516,10 @@ impl BeingsWorld {
             }
 
             // Neural Agency: Harvest raw materials OR Build structures!
-            if dec.harvest_drive < -0.15 && self.carried_mats[i] < 16.0 {
+            if self.inside_building[i].is_none()
+                && dec.harvest_drive < -0.15
+                && self.carried_mats[i] < 16.0
+            {
                 let pidx = planet.idx_at(self.x[i], self.y[i]);
                 let b = planet.biome[pidx];
                 let yield_mat = if matches!(b, Biome::Forest | Biome::Taiga) {
@@ -1383,7 +1549,10 @@ impl BeingsWorld {
                         self.emote_timer[i] = 2.0;
                     }
                 }
-            } else if dec.harvest_drive > 0.32 && self.carried_mats[i] >= 5.0 {
+            } else if self.inside_building[i].is_none()
+                && dec.harvest_drive > 0.32
+                && self.carried_mats[i] >= 5.0
+            {
                 self.build_intent[i] = true;
             }
 
@@ -1780,6 +1949,12 @@ impl BeingsWorld {
                 self.home_x.swap_remove(i);
                 self.home_y.swap_remove(i);
                 self.inside_home.swap_remove(i);
+                self.inside_building.swap_remove(i);
+                self.interior_room.swap_remove(i);
+                self.interior_activity.swap_remove(i);
+                self.work_id.swap_remove(i);
+                self.work_x.swap_remove(i);
+                self.work_y.swap_remove(i);
                 self.role.swap_remove(i);
                 self.has_tool.swap_remove(i);
                 self.bios.swap_remove(i);
@@ -2042,7 +2217,11 @@ impl BeingsWorld {
             offspring_count: self.offspring_count[idx],
             tribe_id: self.tribe_id[idx],
             home_id: self.home_id[idx],
+            work_id: self.work_id[idx],
             inside_home: self.inside_home[idx],
+            inside_building: self.inside_building[idx],
+            interior_room: self.interior_room[idx],
+            interior_activity: self.interior_activity[idx],
             role: self.role[idx],
             has_tool: self.has_tool[idx],
             carried_mats: self.carried_mats[idx],

@@ -16,7 +16,8 @@
 use crate::sim::beings::{BeingGenome, BeingsWorld, Personality};
 use crate::sim::brain::{ConnectionGene, NeuralBrain, NodeGene, NodeKind};
 use crate::sim::civilization::{
-    Building, BuildingKind, CitizenRole, CultureStyle, GovType, TechEra, TradeCaravan, TradeCargo,
+    Building, BuildingKind, CitizenRole, ConstructionStage, CultureStyle, GovType,
+    MaterialStockpile, Orientation, Room, RoomKind, TechEra, TileRect, TradeCaravan, TradeCargo,
     Tribe, TribePolicy,
 };
 use crate::sim::fauna::{FaunaState, Species};
@@ -47,8 +48,8 @@ use std::io::{BufReader, BufWriter, ErrorKind, Read, Write};
 use std::path::Path;
 
 pub const WORLD_MAGIC: &[u8; 8] = b"GENWRLD1";
-/// v2 adds per-being proto-language lexicons and last heard/spoken sounds.
-/// v1 files remain readable: their beings simply start with empty lexicons.
+/// v2 adds per-being proto-language lexicons and last heard/spoken sounds,
+/// plus real multi-tile building state. v1 files remain readable.
 pub const WORLD_VERSION: u16 = 2;
 const MIN_WORLD_VERSION: u16 = 1;
 const END_MAGIC: &[u8; 4] = b"ENDW";
@@ -57,6 +58,8 @@ const MAX_BEINGS: usize = 200_000;
 const MAX_FAUNA: usize = 400_000;
 const MAX_TRIBES: usize = 4_096;
 const MAX_BUILDINGS: usize = 100_000;
+const MAX_ROOMS: usize = 64;
+const MAX_DELIVERY_QUEUE: usize = 4_096;
 const MAX_CARAVANS: usize = 100_000;
 const MAX_RELATIONS: usize = 1_000_000;
 const MAX_LOG: usize = 100_000;
@@ -321,7 +324,7 @@ pub fn load_world(path: impl AsRef<Path>, sim: &mut Simulation) -> std::io::Resu
     read_planet(&mut d, sim)?;
     read_fauna(&mut d, sim)?;
     let beings = read_beings(&mut d, sim, version)?;
-    read_civ(&mut d, sim)?;
+    read_civ(&mut d, sim, version)?;
     read_space(&mut d, sim)?;
     read_hazards(&mut d, sim)?;
 
@@ -762,6 +765,12 @@ fn read_beings<R: Read>(
     b.home_x.clear();
     b.home_y.clear();
     b.inside_home.clear();
+    b.inside_building.clear();
+    b.interior_room.clear();
+    b.interior_activity.clear();
+    b.work_id.clear();
+    b.work_x.clear();
+    b.work_y.clear();
     b.role.clear();
     b.has_tool.clear();
     b.bios.clear();
@@ -877,6 +886,17 @@ fn read_beings<R: Read>(
         }
         b.last_outputs.push(outs);
     }
+    // Interior/workplace assignments are derived from the restored
+    // civilization on the next sync, so they start empty after a load.
+    let len = b.ids.len();
+    b.inside_home.fill(false);
+    b.inside_building.resize(len, None);
+    b.interior_room.resize(len, 0);
+    b.interior_activity
+        .resize(len, crate::sim::beings::InteriorActivity::Idle);
+    b.work_id.resize(len, None);
+    b.work_x.resize(len, 0.0);
+    b.work_y.resize(len, 0.0);
     b.language_tracker = read_language_tracker(d)?;
     let dict_n = d.count(MAX_DICTIONARY)?;
     b.dictionary.clear();
@@ -1329,11 +1349,11 @@ fn write_civ<W: Write>(e: &mut Enc<W>, sim: &Simulation) -> std::io::Result<()> 
     Ok(())
 }
 
-fn read_civ<R: Read>(d: &mut Dec<R>, sim: &mut Simulation) -> std::io::Result<()> {
+fn read_civ<R: Read>(d: &mut Dec<R>, sim: &mut Simulation, version: u16) -> std::io::Result<()> {
     let n = d.count(MAX_TRIBES)?;
     let mut tribes = Vec::with_capacity(n);
     for _ in 0..n {
-        tribes.push(read_tribe(d)?);
+        tribes.push(read_tribe(d, version)?);
     }
     let n = d.count(MAX_CARAVANS)?;
     let mut caravans = Vec::with_capacity(n);
@@ -1450,6 +1470,41 @@ fn write_tribe<W: Write>(e: &mut Enc<W>, t: &Tribe) -> std::io::Result<()> {
         e.f32(b.construction_left)?;
         e.f32(b.construction_total)?;
         e.f32(b.footprint_tiles)?;
+        // Version 2: real multi-tile building state.
+        e.u32(b.footprint.x as u32)?;
+        e.u32(b.footprint.y as u32)?;
+        e.u32(b.footprint.w)?;
+        e.u32(b.footprint.h)?;
+        e.u8(orientation_to_u8(b.orientation))?;
+        e.u32(b.door.0 as u32)?;
+        e.u32(b.door.1 as u32)?;
+        e.u32(b.rooms.len() as u32)?;
+        for room in &b.rooms {
+            e.u8(room_kind_to_u8(room.kind))?;
+            e.u32(room.rect.x as u32)?;
+            e.u32(room.rect.y as u32)?;
+            e.u32(room.rect.w)?;
+            e.u32(room.rect.h)?;
+            e.u8(room.capacity)?;
+            e.u16(room.occupants)?;
+        }
+        e.u8(construction_stage_to_u8(b.stage))?;
+        e.f32(b.stockpile.required)?;
+        e.f32(b.stockpile.delivered_total)?;
+        e.f32(b.stockpile.used)?;
+        e.u32(b.stockpile.queue.len() as u32)?;
+        for amount in &b.stockpile.queue {
+            e.f32(*amount)?;
+        }
+        e.f32(b.condition)?;
+        e.usize64(b.workers)?;
+        match b.upgrade_to {
+            Some(kind) => {
+                e.u8(1)?;
+                e.u8(building_kind_to_u8(kind))?;
+            }
+            None => e.u8(0)?,
+        }
     }
     e.u16(t.farms)?;
     e.u16(t.clinics)?;
@@ -1467,7 +1522,7 @@ fn write_tribe<W: Write>(e: &mut Enc<W>, t: &Tribe) -> std::io::Result<()> {
     Ok(())
 }
 
-fn read_tribe<R: Read>(d: &mut Dec<R>) -> std::io::Result<Tribe> {
+fn read_tribe<R: Read>(d: &mut Dec<R>, version: u16) -> std::io::Result<Tribe> {
     let id = d.u32()?;
     let name = d.str()?;
     let culture = culture_from_u8(d.u8()?)?;
@@ -1523,15 +1578,79 @@ fn read_tribe<R: Read>(d: &mut Dec<R>) -> std::io::Result<Tribe> {
     let bn = d.count(MAX_BUILDINGS)?;
     let mut buildings = Vec::with_capacity(bn);
     for _ in 0..bn {
+        let id = d.u32()?;
+        let kind = building_kind_from_u8(d.u8()?)?;
+        let x = d.f32()?;
+        let y = d.f32()?;
+        let residents = d.u64()? as usize;
+        let construction_left = d.f32()?;
+        let construction_total = d.f32()?;
+        let footprint_tiles = d.f32()?;
+        if version < 2 {
+            buildings.push(Building::from_legacy(
+                id,
+                kind,
+                x,
+                y,
+                residents,
+                construction_left,
+                construction_total,
+                footprint_tiles,
+            ));
+            continue;
+        }
+        let footprint = TileRect::new(d.u32()? as i32, d.u32()? as i32, d.u32()?, d.u32()?);
+        let orientation = orientation_from_u8(d.u8()?)?;
+        let door = (d.u32()? as i32, d.u32()? as i32);
+        let room_n = d.count(MAX_ROOMS)?;
+        let mut rooms = Vec::with_capacity(room_n);
+        for _ in 0..room_n {
+            rooms.push(Room {
+                kind: room_kind_from_u8(d.u8()?)?,
+                rect: TileRect::new(d.u32()? as i32, d.u32()? as i32, d.u32()?, d.u32()?),
+                capacity: d.u8()?,
+                occupants: d.u16()?,
+            });
+        }
+        let stage = construction_stage_from_u8(d.u8()?)?;
+        let required = d.f32()?;
+        let delivered_total = d.f32()?;
+        let used = d.f32()?;
+        let queue_n = d.count(MAX_DELIVERY_QUEUE)?;
+        let mut queue = VecDeque::with_capacity(queue_n);
+        for _ in 0..queue_n {
+            queue.push_back(d.f32()?);
+        }
+        let condition = d.f32()?;
+        let workers = d.u64()? as usize;
+        let upgrade_to = match d.u8()? {
+            0 => None,
+            1 => Some(building_kind_from_u8(d.u8()?)?),
+            _ => return Err(invalid("invalid building upgrade tag")),
+        };
         buildings.push(Building {
-            id: d.u32()?,
-            kind: building_kind_from_u8(d.u8()?)?,
-            x: d.f32()?,
-            y: d.f32()?,
-            residents: d.u64()? as usize,
-            construction_left: d.f32()?,
-            construction_total: d.f32()?,
-            footprint_tiles: d.f32()?,
+            id,
+            kind,
+            x,
+            y,
+            residents,
+            workers,
+            construction_left,
+            construction_total,
+            footprint_tiles,
+            footprint,
+            orientation,
+            door,
+            rooms,
+            stage,
+            stockpile: MaterialStockpile {
+                required,
+                queue,
+                delivered_total,
+                used,
+            },
+            condition,
+            upgrade_to,
         });
     }
     let farms = d.u16()?;
@@ -2160,6 +2279,69 @@ fn building_kind_from_u8(v: u8) -> std::io::Result<BuildingKind> {
         _ => return Err(invalid("invalid building kind")),
     })
 }
+fn orientation_to_u8(v: Orientation) -> u8 {
+    match v {
+        Orientation::North => 0,
+        Orientation::South => 1,
+        Orientation::East => 2,
+        Orientation::West => 3,
+    }
+}
+fn orientation_from_u8(v: u8) -> std::io::Result<Orientation> {
+    Ok(match v {
+        0 => Orientation::North,
+        1 => Orientation::South,
+        2 => Orientation::East,
+        3 => Orientation::West,
+        _ => return Err(invalid("invalid building orientation")),
+    })
+}
+fn construction_stage_to_u8(v: ConstructionStage) -> u8 {
+    match v {
+        ConstructionStage::Planned => 0,
+        ConstructionStage::Foundation => 1,
+        ConstructionStage::Framing => 2,
+        ConstructionStage::Roofing => 3,
+        ConstructionStage::Finished => 4,
+    }
+}
+fn construction_stage_from_u8(v: u8) -> std::io::Result<ConstructionStage> {
+    Ok(match v {
+        0 => ConstructionStage::Planned,
+        1 => ConstructionStage::Foundation,
+        2 => ConstructionStage::Framing,
+        3 => ConstructionStage::Roofing,
+        4 => ConstructionStage::Finished,
+        _ => return Err(invalid("invalid construction stage")),
+    })
+}
+fn room_kind_to_u8(v: RoomKind) -> u8 {
+    match v {
+        RoomKind::Living => 0,
+        RoomKind::Work => 1,
+        RoomKind::Study => 2,
+        RoomKind::Healing => 3,
+        RoomKind::Trade => 4,
+        RoomKind::Research => 5,
+        RoomKind::Launch => 6,
+        RoomKind::Commons => 7,
+        RoomKind::Storage => 8,
+    }
+}
+fn room_kind_from_u8(v: u8) -> std::io::Result<RoomKind> {
+    Ok(match v {
+        0 => RoomKind::Living,
+        1 => RoomKind::Work,
+        2 => RoomKind::Study,
+        3 => RoomKind::Healing,
+        4 => RoomKind::Trade,
+        5 => RoomKind::Research,
+        6 => RoomKind::Launch,
+        7 => RoomKind::Commons,
+        8 => RoomKind::Storage,
+        _ => return Err(invalid("invalid room kind")),
+    })
+}
 fn cargo_to_u8(v: TradeCargo) -> u8 {
     match v {
         TradeCargo::Food => 0,
@@ -2400,16 +2582,12 @@ mod tests {
             archived_discoveries: 1,
             era: TechEra::Agriculture,
             tools_crafted: 2,
-            buildings: vec![Building {
-                id: 70,
-                kind: BuildingKind::Hearth,
-                x: 100.0,
-                y: 200.0,
-                residents: 3,
-                construction_left: 0.0,
-                construction_total: 1.0,
-                footprint_tiles: 1.0,
-            }],
+            buildings: vec![Building::completed(
+                70,
+                BuildingKind::Hearth,
+                TileRect::new(100, 200, 1, 1),
+                Orientation::South,
+            )],
             farms: 2,
             clinics: 0,
             schools: 1,
@@ -2478,6 +2656,11 @@ mod tests {
         assert_eq!(loaded.civ.tribes.len(), 1);
         assert_eq!(loaded.civ.tribes[0].name, "Auria");
         assert_eq!(loaded.civ.tribes[0].buildings[0].id, 70);
+        let b = &loaded.civ.tribes[0].buildings[0];
+        assert_eq!(b.footprint, TileRect::new(100, 200, 1, 1));
+        assert_eq!(b.orientation, Orientation::South);
+        assert!(b.is_complete());
+        assert!(!b.rooms.is_empty());
         assert_eq!(loaded.civ.relations.len(), 1);
         assert!(loaded.civ.relations[0].trade_pact);
 

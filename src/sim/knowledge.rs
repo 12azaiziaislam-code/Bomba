@@ -589,21 +589,13 @@ impl Default for KnowledgeWorld {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::sim::civilization::BuildingKind;
+    use crate::sim::civilization::{BuildingKind, Orientation, TileRect};
     use rand::rngs::StdRng;
     use rand::{Rng, SeedableRng};
 
     fn academy(id: u32, x: f32, y: f32) -> Building {
-        Building {
-            id,
-            kind: BuildingKind::Academy,
-            x,
-            y,
-            residents: 0,
-            construction_left: 0.0,
-            construction_total: 3.0,
-            footprint_tiles: 3.0,
-        }
+        let kind = BuildingKind::Academy;
+        Building::completed(id, kind, TileRect::new(x as i32, y as i32, 3, 3), Orientation::South)
     }
 
     fn language(seed: u64) -> TribeLanguage {

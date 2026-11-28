@@ -179,22 +179,343 @@ impl BuildingKind {
     }
 
     /// Footprint in world tiles. Placement uses this for spacing and the
-    /// renderer uses it for scale; it is the first step toward true
-    /// multi-tile building occupancy.
+    /// renderer uses it for scale. The authoritative shape is stored on the
+    /// building as a [`TileRect`].
     pub fn footprint_tiles(self) -> f32 {
         match self {
             BuildingKind::Hearth => 1.0,
-            BuildingKind::Hut => 1.5,
+            BuildingKind::Hut => 2.0,
             BuildingKind::House => 2.0,
             BuildingKind::Estate => 3.0,
             BuildingKind::FarmPlot => 3.0,
             BuildingKind::Clinic => 2.0,
             BuildingKind::Academy => 3.0,
             BuildingKind::Workshop => 2.0,
-            BuildingKind::Lab => 2.5,
+            BuildingKind::Lab => 3.0,
             BuildingKind::Launchpad => 4.0,
             BuildingKind::Market => 2.0,
         }
+    }
+
+    /// Materials that must be physically delivered to the construction site.
+    pub fn material_cost(self) -> f32 {
+        match self {
+            BuildingKind::Hearth => 0.0,
+            BuildingKind::Hut | BuildingKind::House | BuildingKind::Estate => 12.0,
+            BuildingKind::FarmPlot => 16.0,
+            BuildingKind::Clinic => 20.0,
+            BuildingKind::Academy => 24.0,
+            BuildingKind::Workshop => 26.0,
+            BuildingKind::Market => 18.0,
+            BuildingKind::Lab => 35.0,
+            BuildingKind::Launchpad => 80.0,
+        }
+    }
+
+    /// Extra materials required to upgrade an existing structure.
+    pub fn upgrade_cost(self, next: BuildingKind) -> Option<f32> {
+        match (self, next) {
+            (BuildingKind::Hut, BuildingKind::House) => Some(10.0),
+            (BuildingKind::House, BuildingKind::Estate) => Some(16.0),
+            _ => None,
+        }
+    }
+
+    pub fn build_days(self) -> f32 {
+        match self {
+            BuildingKind::Hearth => 1.0,
+            BuildingKind::Launchpad => 8.0,
+            BuildingKind::Academy | BuildingKind::Lab | BuildingKind::Estate => 4.0,
+            BuildingKind::House | BuildingKind::Workshop | BuildingKind::Clinic => 3.0,
+            BuildingKind::Market => 2.5,
+            BuildingKind::FarmPlot => 1.5,
+            _ => 2.0,
+        }
+    }
+
+    /// How many citizens can work in this building when it is operational.
+    pub fn workplace_capacity(self) -> usize {
+        match self {
+            BuildingKind::FarmPlot => 4,
+            BuildingKind::Clinic => 2,
+            BuildingKind::Academy => 4,
+            BuildingKind::Workshop => 4,
+            BuildingKind::Lab => 2,
+            BuildingKind::Market => 3,
+            BuildingKind::Launchpad => 5,
+            _ => 0,
+        }
+    }
+
+    pub fn is_workplace(self) -> bool {
+        self.workplace_capacity() > 0
+    }
+
+    pub fn primary_room(self) -> RoomKind {
+        match self {
+            BuildingKind::Hearth => RoomKind::Commons,
+            BuildingKind::Hut | BuildingKind::House | BuildingKind::Estate => RoomKind::Living,
+            BuildingKind::FarmPlot | BuildingKind::Workshop => RoomKind::Work,
+            BuildingKind::Clinic => RoomKind::Healing,
+            BuildingKind::Academy => RoomKind::Study,
+            BuildingKind::Lab => RoomKind::Research,
+            BuildingKind::Market => RoomKind::Trade,
+            BuildingKind::Launchpad => RoomKind::Launch,
+        }
+    }
+
+    pub fn primary_capacity(self) -> usize {
+        self.home_capacity()
+            .max(self.workplace_capacity())
+            .max(if self == BuildingKind::Hearth { 4 } else { 1 })
+    }
+}
+
+/// Axis-aligned rectangle of world tiles. The x coordinate wraps around the
+/// planet; y is clamped by `Planet`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TileRect {
+    pub x: i32,
+    pub y: i32,
+    pub w: u32,
+    pub h: u32,
+}
+
+impl TileRect {
+    pub fn new(x: i32, y: i32, w: u32, h: u32) -> Self {
+        Self {
+            x,
+            y,
+            w: w.max(1),
+            h: h.max(1),
+        }
+    }
+
+    /// Build a tile rectangle centred on a world position. The world-space
+    /// footprint size is rounded up to whole tiles.
+    pub fn from_center_size(cx: f32, cy: f32, size: f32) -> Self {
+        let w = size.ceil().max(1.0) as i32;
+        let h = w;
+        Self {
+            x: cx.floor() as i32 - w / 2,
+            y: cy.floor() as i32 - h / 2,
+            w: w as u32,
+            h: h as u32,
+        }
+    }
+
+    pub fn right(&self) -> i32 {
+        self.x + self.w as i32
+    }
+
+    pub fn bottom(&self) -> i32 {
+        self.y + self.h as i32
+    }
+
+    pub fn center(&self) -> (f32, f32) {
+        (
+            self.x as f32 + self.w as f32 * 0.5,
+            self.y as f32 + self.h as f32 * 0.5,
+        )
+    }
+
+    pub fn contains(&self, tx: i32, ty: i32) -> bool {
+        let wrapped = (tx - self.x).rem_euclid(GRID_W as i32);
+        wrapped < self.w as i32 && ty >= self.y && ty < self.bottom()
+    }
+
+    pub fn tile_count(&self) -> usize {
+        self.w as usize * self.h as usize
+    }
+
+    /// The tile at the centre of the requested edge.
+    pub fn edge_tile(&self, orientation: Orientation) -> (i32, i32) {
+        let cx = self.x + self.w as i32 / 2;
+        let cy = self.y + self.h as i32 / 2;
+        match orientation {
+            Orientation::North => (cx, self.y),
+            Orientation::South => (cx, self.bottom() - 1),
+            Orientation::East => (self.right() - 1, cy),
+            Orientation::West => (self.x, cy),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Orientation {
+    North,
+    South,
+    East,
+    West,
+}
+
+impl Orientation {
+    pub fn outward(self) -> (i32, i32) {
+        match self {
+            Orientation::North => (0, -1),
+            Orientation::South => (0, 1),
+            Orientation::East => (1, 0),
+            Orientation::West => (-1, 0),
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Orientation::North => "North",
+            Orientation::South => "South",
+            Orientation::East => "East",
+            Orientation::West => "West",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ConstructionStage {
+    Planned,
+    Foundation,
+    Framing,
+    Roofing,
+    Finished,
+}
+
+impl ConstructionStage {
+    pub fn from_progress(progress: f32) -> Self {
+        if progress >= 0.999 {
+            ConstructionStage::Finished
+        } else if progress >= 0.65 {
+            ConstructionStage::Roofing
+        } else if progress >= 0.30 {
+            ConstructionStage::Framing
+        } else if progress > 0.0 {
+            ConstructionStage::Foundation
+        } else {
+            ConstructionStage::Planned
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            ConstructionStage::Planned => "Planned",
+            ConstructionStage::Foundation => "Foundation",
+            ConstructionStage::Framing => "Framing",
+            ConstructionStage::Roofing => "Roofing",
+            ConstructionStage::Finished => "Finished",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RoomKind {
+    Living,
+    Work,
+    Study,
+    Healing,
+    Trade,
+    Research,
+    Launch,
+    Commons,
+    Storage,
+}
+
+impl RoomKind {
+    pub fn name(self) -> &'static str {
+        match self {
+            RoomKind::Living => "Living",
+            RoomKind::Work => "Workshop",
+            RoomKind::Study => "Classroom",
+            RoomKind::Healing => "Ward",
+            RoomKind::Trade => "Market floor",
+            RoomKind::Research => "Laboratory",
+            RoomKind::Launch => "Launch control",
+            RoomKind::Commons => "Commons",
+            RoomKind::Storage => "Storage",
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct Room {
+    pub kind: RoomKind,
+    pub rect: TileRect,
+    pub capacity: u8,
+    pub occupants: u16,
+}
+
+/// Material deliveries move through this queue over time. Materials are only
+/// removed from the tribe treasury when a load actually arrives on site.
+#[derive(Clone, Debug)]
+pub struct MaterialStockpile {
+    pub required: f32,
+    pub queue: VecDeque<f32>,
+    pub delivered_total: f32,
+    pub used: f32,
+}
+
+impl MaterialStockpile {
+    pub const LOAD_SIZE: f32 = 8.0;
+
+    pub fn new(required: f32) -> Self {
+        let mut s = Self {
+            required: required.max(0.0),
+            queue: VecDeque::new(),
+            delivered_total: 0.0,
+            used: 0.0,
+        };
+        s.enqueue_loads(s.required);
+        s
+    }
+
+    pub fn add_required(&mut self, extra: f32) {
+        let extra = extra.max(0.0);
+        self.required += extra;
+        self.enqueue_loads(extra);
+    }
+
+    fn enqueue_loads(&mut self, mut amount: f32) {
+        while amount > 1e-4 {
+            let load = amount.min(Self::LOAD_SIZE);
+            self.queue.push_back(load);
+            amount -= load;
+        }
+    }
+
+    pub fn pending(&self) -> f32 {
+        self.queue.iter().sum()
+    }
+
+    pub fn on_site(&self) -> f32 {
+        (self.delivered_total - self.used).max(0.0)
+    }
+
+    pub fn delivered_materials(&self) -> f32 {
+        self.delivered_total
+    }
+
+    /// Move material from the delivery queue into the on-site stockpile.
+    pub fn receive(&mut self, amount: f32) -> f32 {
+        let mut remaining = amount.max(0.0);
+        let mut received = 0.0;
+        while remaining > 1e-5 {
+            let Some(front) = self.queue.front_mut() else {
+                break;
+            };
+            let take = remaining.min(*front);
+            *front -= take;
+            remaining -= take;
+            received += take;
+            if *front <= 1e-5 {
+                self.queue.pop_front();
+            }
+        }
+        self.delivered_total += received;
+        received
+    }
+
+    /// Consume on-site materials into the structure. Returns the amount used.
+    pub fn consume(&mut self, amount: f32) -> f32 {
+        let take = amount.max(0.0).min(self.on_site());
+        self.used += take;
+        take
     }
 }
 
@@ -202,13 +523,265 @@ impl BuildingKind {
 pub struct Building {
     pub id: u32,
     pub kind: BuildingKind,
+    /// Centre of the footprint in world tiles. Kept for old call-sites.
     pub x: f32,
     pub y: f32,
     pub residents: usize,
-    /// Remaining construction days. Zero means the building is complete.
+    pub workers: usize,
+    /// Remaining construction days. Zero means the current construction task
+    /// is complete.
     pub construction_left: f32,
     pub construction_total: f32,
+    /// Largest side of the footprint. Retained for renderer / inspector
+    /// compatibility; the authoritative shape is `footprint`.
     pub footprint_tiles: f32,
+
+    /// Reserved rectangle on the planet occupancy grid.
+    pub footprint: TileRect,
+    pub orientation: Orientation,
+    /// Entrance tile on the footprint edge.
+    pub door: (i32, i32),
+    pub rooms: Vec<Room>,
+    pub stage: ConstructionStage,
+    pub stockpile: MaterialStockpile,
+    /// Structural health, 1.0 when freshly completed.
+    pub condition: f32,
+    /// Target kind for an in-progress upgrade.
+    pub upgrade_to: Option<BuildingKind>,
+}
+
+impl Building {
+    pub fn new(id: u32, kind: BuildingKind, footprint: TileRect, orientation: Orientation) -> Self {
+        let (x, y) = footprint.center();
+        let door = footprint.edge_tile(orientation);
+        let rooms = layout_rooms(kind, footprint);
+        let build_days = kind.build_days();
+        Self {
+            id,
+            kind,
+            x,
+            y,
+            residents: 0,
+            workers: 0,
+            construction_left: build_days,
+            construction_total: build_days,
+            footprint_tiles: footprint.w.max(footprint.h) as f32,
+            footprint,
+            orientation,
+            door,
+            rooms,
+            stage: ConstructionStage::Planned,
+            stockpile: MaterialStockpile::new(kind.material_cost()),
+            condition: 0.35,
+            upgrade_to: None,
+        }
+    }
+
+    /// Create a finished building. Useful for tests, restored legacy saves
+    /// and scripted/sandbox structures.
+    pub fn completed(
+        id: u32,
+        kind: BuildingKind,
+        footprint: TileRect,
+        orientation: Orientation,
+    ) -> Self {
+        let mut b = Self::new(id, kind, footprint, orientation);
+        b.stockpile.delivered_total = b.stockpile.required;
+        b.stockpile.used = b.stockpile.required;
+        b.stockpile.queue.clear();
+        b.construction_left = 0.0;
+        b.stage = ConstructionStage::Finished;
+        b.condition = 1.0;
+        b
+    }
+
+    /// Reconstruct a building from the version-1 save layout, which only kept
+    /// a point and a float footprint size.
+    pub fn from_legacy(
+        id: u32,
+        kind: BuildingKind,
+        x: f32,
+        y: f32,
+        residents: usize,
+        construction_left: f32,
+        construction_total: f32,
+        footprint_tiles: f32,
+    ) -> Self {
+        let footprint = TileRect::from_center_size(x, y, footprint_tiles.max(1.0));
+        let mut b = Self::new(id, kind, footprint, Orientation::South);
+        b.x = x;
+        b.y = y;
+        b.residents = residents;
+        b.construction_total = construction_total.max(0.1);
+        b.construction_left = construction_left.clamp(0.0, b.construction_total);
+        let progress = 1.0 - b.construction_left / b.construction_total;
+        b.stage = ConstructionStage::from_progress(progress);
+        // Legacy sites already paid for their materials up front, so mark
+        // those materials as delivered/consumed instead of charging twice.
+        b.stockpile.delivered_total = b.stockpile.required;
+        b.stockpile.used = b.stockpile.required * progress.clamp(0.0, 1.0);
+        b.stockpile.queue.clear();
+        b.condition = if b.construction_left <= 0.0 { 1.0 } else { 0.5 };
+        b
+    }
+
+    pub fn is_complete(&self) -> bool {
+        self.construction_left <= 0.0 && self.upgrade_to.is_none()
+    }
+
+    /// Complete enough to house or employ citizens. A building remains usable
+    /// while an upgrade is being built.
+    pub fn is_operational(&self) -> bool {
+        self.condition > 0.05 && (self.construction_left <= 0.0 || self.upgrade_to.is_some())
+    }
+
+    pub fn progress(&self) -> f32 {
+        if self.construction_total <= 0.0 {
+            return 1.0;
+        }
+        (1.0 - self.construction_left / self.construction_total).clamp(0.0, 1.0)
+    }
+
+    pub fn delivered_materials(&self) -> f32 {
+        self.stockpile.delivered_total
+    }
+
+    pub fn materials_required(&self) -> f32 {
+        self.stockpile.required
+    }
+
+    /// A point just outside the door. Citizens path to this point and then
+    /// transition into the interior state.
+    pub fn entry_point(&self) -> (f32, f32) {
+        let (ox, oy) = self.orientation.outward();
+        (
+            (self.door.0 as f32 + 0.5 + ox as f32 * 0.9).rem_euclid(GRID_W as f32),
+            (self.door.1 as f32 + 0.5 + oy as f32 * 0.9).clamp(0.0, (GRID_H - 1) as f32),
+        )
+    }
+
+    pub fn room_center(&self, room_idx: usize) -> Option<(f32, f32)> {
+        self.rooms.get(room_idx).map(|r| r.rect.center())
+    }
+
+    /// Pull one delivery load from the tribe treasury into this site.
+    pub fn deliver_materials(&mut self, tribe_materials: &mut f32, dt_days: f32) -> f32 {
+        if self.construction_left <= 0.0 || self.stockpile.pending() <= 1e-4 {
+            return 0.0;
+        }
+        let want = (MATERIAL_DELIVERY_PER_DAY * dt_days.max(0.0))
+            .min(self.stockpile.pending())
+            .min(tribe_materials.max(0.0));
+        if want <= 0.0 {
+            return 0.0;
+        }
+        let received = self.stockpile.receive(want);
+        *tribe_materials -= received;
+        received
+    }
+
+    /// Spend builder labour and on-site material. No progress is possible
+    /// before the corresponding material has been delivered.
+    pub fn advance_construction(&mut self, labour_days: f32) -> f32 {
+        if self.construction_left <= 0.0 || labour_days <= 0.0 {
+            return 0.0;
+        }
+        let left = self.construction_left;
+        let work = labour_days.min(left);
+        let remaining_material = (self.stockpile.required - self.stockpile.used).max(0.0);
+        let needed = remaining_material * (work / left.max(1e-4));
+        let available = self.stockpile.on_site();
+        let ratio = if needed <= 1e-5 {
+            1.0
+        } else {
+            (available / needed).clamp(0.0, 1.0)
+        };
+        if ratio <= 0.0 {
+            self.stage = ConstructionStage::from_progress(self.progress());
+            return 0.0;
+        }
+        let work_done = work * ratio;
+        self.stockpile.consume(needed * ratio);
+        self.construction_left = (left - work_done).max(0.0);
+        if self.construction_left <= 1e-4 {
+            self.finish_construction();
+        } else {
+            self.stage = ConstructionStage::from_progress(self.progress());
+        }
+        work_done
+    }
+
+    pub fn begin_upgrade(&mut self, next: BuildingKind, cost: f32, days: f32) -> bool {
+        if self.upgrade_to.is_some() || self.construction_left > 0.0 || self.condition <= 0.05 {
+            return false;
+        }
+        self.upgrade_to = Some(next);
+        self.stockpile.add_required(cost);
+        self.construction_total = days.max(0.5);
+        self.construction_left = self.construction_total;
+        self.stage = ConstructionStage::Foundation;
+        true
+    }
+
+    fn finish_construction(&mut self) {
+        self.construction_left = 0.0;
+        if let Some(next) = self.upgrade_to.take() {
+            self.kind = next;
+            self.rooms = layout_rooms(self.kind, self.footprint);
+            self.footprint_tiles = self.footprint.w.max(self.footprint.h) as f32;
+        }
+        // A tiny rounding residue should not leave an unusable stockpile.
+        let residue = self.stockpile.on_site();
+        if residue > 0.0 && residue < 0.01 {
+            self.stockpile.consume(residue);
+        }
+        self.stage = ConstructionStage::Finished;
+        self.condition = 1.0;
+    }
+
+    /// Slow structural wear. Weather/hazards can call this; it is deliberately
+    /// gentle so that a normal game does not constantly destroy buildings.
+    pub fn decay(&mut self, dt_days: f32) {
+        self.condition = (self.condition - dt_days * 0.00002).max(0.0);
+    }
+}
+
+pub const MATERIAL_DELIVERY_PER_DAY: f32 = 14.0;
+
+fn layout_rooms(kind: BuildingKind, footprint: TileRect) -> Vec<Room> {
+    let primary_kind = kind.primary_room();
+    let capacity = kind.primary_capacity().min(u8::MAX as usize) as u8;
+    let split = footprint.w >= 2 && footprint.h >= 2;
+    if !split {
+        return vec![Room {
+            kind: primary_kind,
+            rect: footprint,
+            capacity,
+            occupants: 0,
+        }];
+    }
+    let main_w = (footprint.w / 2).max(1);
+    let main = TileRect::new(footprint.x, footprint.y, main_w, footprint.h);
+    let storage = TileRect::new(
+        footprint.x + main_w as i32,
+        footprint.y,
+        footprint.w - main_w,
+        footprint.h,
+    );
+    vec![
+        Room {
+            kind: primary_kind,
+            rect: main,
+            capacity,
+            occupants: 0,
+        },
+        Room {
+            kind: RoomKind::Storage,
+            rect: storage,
+            capacity: 0,
+            occupants: 0,
+        },
+    ]
 }
 
 #[derive(Clone, Debug)]
@@ -304,6 +877,23 @@ pub struct Tribe {
     pub markets: u16,
     pub has_launchpad: bool,
     pub language: TribeLanguage,
+}
+
+impl Tribe {
+    /// Materials already promised to construction queues but not yet
+    /// physically delivered. These are still in the treasury.
+    pub fn materials_committed(&self) -> f32 {
+        self.buildings
+            .iter()
+            .filter(|b| b.construction_left > 0.0 || b.upgrade_to.is_some())
+            .map(|b| b.stockpile.pending())
+            .sum()
+    }
+
+    /// Treasury materials that are not already earmarked for a site queue.
+    pub fn materials_available(&self) -> f32 {
+        (self.materials - self.materials_committed()).max(0.0)
+    }
 }
 
 const TRIBE_PREFIXES: [&str; 16] = [
@@ -409,6 +999,10 @@ impl CivilizationSystem {
             t.member_count = 0;
             for b in &mut t.buildings {
                 b.residents = 0;
+                b.workers = 0;
+                for room in &mut b.rooms {
+                    room.occupants = 0;
+                }
             }
         }
 
@@ -423,12 +1017,14 @@ impl CivilizationSystem {
                     } else {
                         beings.tribe_id[i] = None;
                         beings.home_id[i] = None;
-                        beings.inside_home[i] = false;
+                        beings.work_id[i] = None;
+                        beings.leave_building(i);
                     }
                 } else {
                     beings.tribe_id[i] = None;
                     beings.home_id[i] = None;
-                    beings.inside_home[i] = false;
+                    beings.work_id[i] = None;
+                    beings.leave_building(i);
                 }
             }
 
@@ -454,31 +1050,44 @@ impl CivilizationSystem {
                         if let Some(b) = t
                             .buildings
                             .iter_mut()
-                            .find(|bld| bld.id == hid && bld.kind.is_home())
+                            .find(|bld| bld.id == hid && bld.kind.is_home() && bld.is_operational())
                         {
                             b.residents += 1;
                             valid_home = true;
-                            beings.home_x[i] = b.x;
-                            beings.home_y[i] = b.y + b.footprint_tiles * 0.45;
+                            let (hx, hy) = b.entry_point();
+                            beings.home_x[i] = hx;
+                            beings.home_y[i] = hy;
                         }
                     }
                     if !valid_home {
                         beings.home_id[i] = None;
                         if let Some(b) = t.buildings.iter_mut().find(|bld| {
-                            bld.kind.is_home() && bld.residents < bld.kind.home_capacity()
+                            bld.kind.is_home()
+                                && bld.is_operational()
+                                && bld.residents < bld.kind.home_capacity()
                         }) {
                             b.residents += 1;
                             beings.home_id[i] = Some(b.id);
-                            // The door is on the south edge, not the center.
-                            beings.home_x[i] = b.x;
-                            beings.home_y[i] = b.y + b.footprint_tiles * 0.45;
+                            // Citizens path to the door, then transition inside.
+                            let (hx, hy) = b.entry_point();
+                            beings.home_x[i] = hx;
+                            beings.home_y[i] = hy;
                         }
                     }
                 }
             }
         }
 
-        self.tribes.retain(|t| t.member_count > 0);
+        self.tribes.retain(|t| {
+            if t.member_count > 0 {
+                return true;
+            }
+            // A vanished tribe must not leave phantom building reservations.
+            for b in &t.buildings {
+                planet.clear_footprint_for(b.footprint, b.id);
+            }
+            false
+        });
         let live_tribe_ids: Vec<u32> = self.tribes.iter().map(|t| t.id).collect();
         self.knowledge.retain_tribes(&live_tribe_ids);
 
@@ -578,21 +1187,114 @@ impl CivilizationSystem {
                     };
             }
 
-            // Construction advances only when people actually work on it.
+            // Assign real workplaces in non-home buildings. Assignments are
+            // stable while the building exists and has a free slot.
+            let work_slots: Vec<(u32, f32, f32, usize, BuildingKind)> = t
+                .buildings
+                .iter()
+                .filter(|b| b.kind.is_workplace() && b.is_operational())
+                .map(|b| {
+                    let (wx, wy) = b.entry_point();
+                    (b.id, wx, wy, b.kind.workplace_capacity(), b.kind)
+                })
+                .collect();
+            let mut used_slots = vec![0usize; work_slots.len()];
+            for &m_idx in &members {
+                if let Some(wid) = beings.work_id[m_idx] {
+                    if let Some(pos) = work_slots.iter().position(|s| s.0 == wid) {
+                        if used_slots[pos] < work_slots[pos].3 {
+                            used_slots[pos] += 1;
+                            beings.work_x[m_idx] = work_slots[pos].1;
+                            beings.work_y[m_idx] = work_slots[pos].2;
+                            continue;
+                        }
+                    }
+                    beings.work_id[m_idx] = None;
+                }
+            }
+            for &m_idx in &members {
+                if beings.work_id[m_idx].is_some() {
+                    continue;
+                }
+                let role = beings.role[m_idx];
+                let mut chosen = None;
+                for pass in 0..2 {
+                    for (pos, slot) in work_slots.iter().enumerate() {
+                        if used_slots[pos] >= slot.3 {
+                            continue;
+                        }
+                        if pass == 0 && !role_fits_workplace(role, slot.4) {
+                            continue;
+                        }
+                        chosen = Some(pos);
+                        break;
+                    }
+                    if chosen.is_some() {
+                        break;
+                    }
+                }
+                if let Some(pos) = chosen {
+                    used_slots[pos] += 1;
+                    beings.work_id[m_idx] = Some(work_slots[pos].0);
+                    beings.work_x[m_idx] = work_slots[pos].1;
+                    beings.work_y[m_idx] = work_slots[pos].2;
+                }
+            }
+            for (pos, slot) in work_slots.iter().enumerate() {
+                if let Some(b) = t.buildings.iter_mut().find(|b| b.id == slot.0) {
+                    b.workers = used_slots[pos];
+                }
+            }
+
+            // Drop stale interior references, then refresh room occupancy.
+            for &m_idx in &members {
+                if let Some(bid) = beings.inside_building[m_idx] {
+                    let still_valid = t.buildings.iter().any(|b| b.id == bid);
+                    let belongs =
+                        beings.home_id[m_idx] == Some(bid) || beings.work_id[m_idx] == Some(bid);
+                    if !still_valid || !belongs {
+                        beings.leave_building(m_idx);
+                    }
+                }
+            }
+            for &m_idx in &members {
+                if let Some(bid) = beings.inside_building[m_idx] {
+                    if let Some(b) = t.buildings.iter_mut().find(|b| b.id == bid) {
+                        if !b.rooms.is_empty() {
+                            let ri = (beings.interior_room[m_idx] as usize).min(b.rooms.len() - 1);
+                            b.rooms[ri].occupants = b.rooms[ri].occupants.saturating_add(1);
+                        }
+                    }
+                }
+            }
+
+            // Construction: builders first haul material from the treasury to
+            // the site queue, then spend labour. Nothing is deducted up front.
             let builders = members
                 .iter()
                 .filter(|&&m| beings.role[m] == CitizenRole::Builder)
                 .count();
             let build_power =
                 (0.12 + builders as f32 * 0.22 + (members.len() as f32 * 0.01).min(0.2)).min(2.5);
+            let mut treasury = t.materials;
+            for b in &mut t.buildings {
+                if b.construction_left > 0.0 {
+                    b.deliver_materials(&mut treasury, dt_days);
+                }
+            }
             if build_power > 0.01 {
                 for b in &mut t.buildings {
                     if b.construction_left > 0.0 {
-                        b.construction_left =
-                            (b.construction_left - dt_days * build_power).max(0.0);
+                        b.advance_construction(dt_days * build_power);
                     }
                 }
             }
+            for b in &mut t.buildings {
+                if b.construction_left <= 0.0 && b.upgrade_to.is_none() {
+                    b.decay(dt_days);
+                }
+            }
+            t.materials = treasury.clamp(0.0, 4000.0);
 
             // Citizens deposit part of their harvested Food / Wood / Ore / Materials into Village Treasury
             let era_mult = 1.0 + (t.era as usize as f32) * 0.25;
@@ -733,39 +1435,59 @@ impl CivilizationSystem {
 
                 let home_count = t.buildings.iter().filter(|b| b.kind.is_home()).count();
 
-                // Check if citizen upgrades an existing Hut -> House -> Estate first
+                // Upgrade Hut -> House -> Estate as a real construction task:
+                // extra material is delivered to the existing site and spent
+                // by builder labour before the kind changes.
                 if has_masonry || has_arch {
-                    if let Some(bld) = t.buildings.iter_mut().find(|b| {
-                        (b.kind == BuildingKind::Hut && has_masonry && t.materials >= 10.0)
-                            || (b.kind == BuildingKind::House && has_arch && t.materials >= 16.0)
-                    }) {
-                        if bld.kind == BuildingKind::Hut {
-                            t.materials -= 10.0;
-                            bld.kind = BuildingKind::House;
-                        } else {
-                            t.materials -= 16.0;
-                            bld.kind = BuildingKind::Estate;
+                    let mut upgrade: Option<(usize, BuildingKind, f32, f32)> = None;
+                    for (idx, bld) in t.buildings.iter().enumerate() {
+                        if bld.upgrade_to.is_some() || bld.construction_left > 0.0 {
+                            continue;
                         }
-                        beings.carried_mats[m_idx] = (beings.carried_mats[m_idx] - 4.0).max(0.0);
-                        beings.trigger_emote(m_idx, ReactionEmote::Build, 3.0);
-                        beings.brains[m_idx].apply_reward(0.45);
-                        continue;
+                        let next = if bld.kind == BuildingKind::Hut && has_masonry {
+                            Some(BuildingKind::House)
+                        } else if bld.kind == BuildingKind::House && has_arch {
+                            Some(BuildingKind::Estate)
+                        } else {
+                            None
+                        };
+                        if let Some(next) = next {
+                            if let Some(cost) = bld.kind.upgrade_cost(next) {
+                                if t.materials_available() + 1e-3 >= cost {
+                                    let days = if next == BuildingKind::Estate {
+                                        4.0
+                                    } else {
+                                        3.0
+                                    };
+                                    upgrade = Some((idx, next, cost, days));
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    if let Some((idx, next, cost, days)) = upgrade {
+                        let b = &mut t.buildings[idx];
+                        if b.begin_upgrade(next, cost, days) {
+                            beings.carried_mats[m_idx] =
+                                (beings.carried_mats[m_idx] - 4.0).max(0.0);
+                            beings.trigger_emote(m_idx, ReactionEmote::Build, 3.0);
+                            beings.brains[m_idx].apply_reward(0.45);
+                            continue;
+                        }
                     }
                 }
 
-                // Otherwise pick what structure this citizen knows how to build!
-                if has_rocket && !t.has_launchpad && t.materials >= 80.0 {
-                    t.materials -= 80.0;
+                // Otherwise pick what structure this citizen knows how to
+                // build. This only checks affordability; material is moved to
+                // the site later by the delivery queue.
+                if has_rocket && !t.has_launchpad && t.materials_available() >= 80.0 {
                     t.has_launchpad = true;
                     built_kind = Some(BuildingKind::Launchpad);
                 } else if homeless_count > 0
                     && has_shelter
                     && home_count < 64
-                    && beings.carried_mats[m_idx] + t.materials >= 12.0
+                    && beings.carried_mats[m_idx] + t.materials_available() >= 12.0
                 {
-                    let take = beings.carried_mats[m_idx].min(12.0);
-                    beings.carried_mats[m_idx] -= take;
-                    t.materials = (t.materials - (12.0 - take)).max(0.0);
                     built_kind = Some(if has_arch {
                         BuildingKind::Estate
                     } else if has_masonry {
@@ -777,74 +1499,48 @@ impl CivilizationSystem {
                     homeless_count = homeless_count.saturating_sub(3);
                 } else if has_agri
                     && t.farms < 8
-                    && t.materials >= 16.0
+                    && t.materials_available() >= 16.0
                     && (t.policy == TribePolicy::FocusFoodAndFarms || t.farms == 0)
                 {
-                    t.materials -= 16.0;
                     t.farms += 1;
                     built_kind = Some(BuildingKind::FarmPlot);
                 } else if has_herb
                     && t.clinics < 4
-                    && t.materials >= 20.0
+                    && t.materials_available() >= 20.0
                     && (t.policy == TribePolicy::FocusDefenseAndMedicine || t.clinics == 0)
                 {
-                    t.materials -= 20.0;
                     t.clinics += 1;
                     built_kind = Some(BuildingKind::Clinic);
-                } else if has_writ && t.schools < 4 && t.materials >= 24.0 {
-                    t.materials -= 24.0;
+                } else if has_writ && t.schools < 4 && t.materials_available() >= 24.0 {
                     t.schools += 1;
                     built_kind = Some(BuildingKind::Academy);
-                } else if has_smelt && t.workshops < 4 && t.materials >= 26.0 {
-                    t.materials -= 26.0;
+                } else if has_smelt && t.workshops < 4 && t.materials_available() >= 26.0 {
                     t.workshops += 1;
                     built_kind = Some(BuildingKind::Workshop);
                 } else if (has_agri || has_writ)
                     && t.markets < 3
-                    && t.materials >= 18.0
+                    && t.materials_available() >= 18.0
                     && (t.farms > 0 || t.schools > 0)
                 {
-                    t.materials -= 18.0;
                     t.markets += 1;
                     built_kind = Some(BuildingKind::Market);
-                } else if has_comp && t.labs < 3 && t.materials >= 35.0 {
-                    t.materials -= 35.0;
+                } else if has_comp && t.labs < 3 && t.materials_available() >= 35.0 {
                     t.labs += 1;
                     built_kind = Some(BuildingKind::Lab);
                 }
 
                 if let Some(bk) = built_kind {
-                    if let Some((bx, by)) =
-                        find_build_spot(planet, t, bk.footprint_tiles(), &mut self.rng)
+                    if let Some((rect, orientation)) = find_build_spot(planet, t, bk, &mut self.rng)
                     {
                         let bid = self.next_building_id;
                         self.next_building_id += 1;
-                        let build_days = match bk {
-                            BuildingKind::Launchpad => 8.0,
-                            BuildingKind::Academy | BuildingKind::Lab | BuildingKind::Estate => 4.0,
-                            BuildingKind::House | BuildingKind::Workshop | BuildingKind::Clinic => {
-                                3.0
-                            }
-                            BuildingKind::Market => 2.5,
-                            BuildingKind::FarmPlot => 1.5,
-                            _ => 2.0,
-                        };
-                        t.buildings.push(Building {
-                            id: bid,
-                            kind: bk,
-                            x: bx,
-                            y: by,
-                            residents: 0,
-                            construction_left: build_days,
-                            construction_total: build_days,
-                            footprint_tiles: bk.footprint_tiles(),
-                        });
-                        planet.occupy_footprint(bx, by, bk.footprint_tiles(), bid);
+                        t.buildings.push(Building::new(bid, bk, rect, orientation));
+                        planet.occupy_rect(rect, bid);
                         beings.trigger_emote(m_idx, ReactionEmote::Build, 3.2);
                         beings.brains[m_idx].apply_reward(0.65);
                         if bk == BuildingKind::Launchpad {
                             logs.push(format!(
-                                "🚀 {}'s engineers built an Orbital Launchpad!",
+                                "🚀 {}'s engineers started an Orbital Launchpad!",
                                 t.name
                             ));
                         } else if matches!(
@@ -856,7 +1552,7 @@ impl CivilizationSystem {
                                 | BuildingKind::Workshop
                         ) {
                             logs.push(format!(
-                                "{} citizen #{} built {:?}",
+                                "{} citizen #{} started building {:?}",
                                 t.name, beings.ids[m_idx], bk
                             ));
                         }
@@ -2191,17 +2887,15 @@ impl CivilizationSystem {
                 let mut buildings = Vec::new();
                 let hearth_id = self.next_building_id;
                 self.next_building_id += 1;
-                buildings.push(Building {
-                    id: hearth_id,
-                    kind: BuildingKind::Hearth,
-                    x: cx,
-                    y: cy,
-                    residents: 0,
-                    construction_left: 1.0,
-                    construction_total: 1.0,
-                    footprint_tiles: BuildingKind::Hearth.footprint_tiles(),
-                });
-                planet.occupy_footprint(cx, cy, 1.0, hearth_id);
+                let hearth_rect =
+                    TileRect::from_center_size(cx, cy, BuildingKind::Hearth.footprint_tiles());
+                buildings.push(Building::new(
+                    hearth_id,
+                    BuildingKind::Hearth,
+                    hearth_rect,
+                    Orientation::South,
+                ));
+                planet.occupy_rect(hearth_rect, hearth_id);
 
                 let mut init_disc = 0_u16;
                 for idx in cluster {
@@ -2266,23 +2960,92 @@ impl CivilizationSystem {
         }
         None
     }
+
+    /// Remove a building from a tribe and release its reserved footprint.
+    /// Returns `true` when a matching building was found. Citizens referencing
+    /// the building are cleaned up by the next civilization sync.
+    pub fn demolish_building(
+        &mut self,
+        planet: &mut Planet,
+        tribe_id: u32,
+        building_id: u32,
+    ) -> bool {
+        let Some(t) = self.tribes.iter_mut().find(|t| t.id == tribe_id) else {
+            return false;
+        };
+        let Some(pos) = t.buildings.iter().position(|b| b.id == building_id) else {
+            return false;
+        };
+        let b = t.buildings.remove(pos);
+        planet.clear_footprint_for(b.footprint, b.id);
+        match b.kind {
+            BuildingKind::FarmPlot => t.farms = t.farms.saturating_sub(1),
+            BuildingKind::Clinic => t.clinics = t.clinics.saturating_sub(1),
+            BuildingKind::Academy => t.schools = t.schools.saturating_sub(1),
+            BuildingKind::Workshop => t.workshops = t.workshops.saturating_sub(1),
+            BuildingKind::Lab => t.labs = t.labs.saturating_sub(1),
+            BuildingKind::Market => t.markets = t.markets.saturating_sub(1),
+            BuildingKind::Launchpad => {
+                t.has_launchpad = t
+                    .buildings
+                    .iter()
+                    .any(|other| other.kind == BuildingKind::Launchpad);
+            }
+            _ => {}
+        }
+        true
+    }
+}
+
+fn role_fits_workplace(role: CitizenRole, kind: BuildingKind) -> bool {
+    match role {
+        CitizenRole::Scholar => matches!(kind, BuildingKind::Academy | BuildingKind::Lab),
+        CitizenRole::Healer => matches!(kind, BuildingKind::Clinic),
+        CitizenRole::Builder => matches!(
+            kind,
+            BuildingKind::Workshop | BuildingKind::Market | BuildingKind::FarmPlot
+        ),
+        CitizenRole::Forager => matches!(kind, BuildingKind::FarmPlot | BuildingKind::Market),
+    }
+}
+
+fn facing_orientation(rect: TileRect, target_x: f32, target_y: f32) -> Orientation {
+    let (cx, cy) = rect.center();
+    let dx = SpatialGrid::wrapped_dx(cx, target_x);
+    let dy = target_y - cy;
+    if dx.abs() > dy.abs() {
+        if dx > 0.0 {
+            Orientation::East
+        } else {
+            Orientation::West
+        }
+    } else if dy > 0.0 {
+        Orientation::South
+    } else {
+        Orientation::North
+    }
 }
 
 fn find_build_spot(
     planet: &Planet,
     tribe: &Tribe,
-    new_footprint: f32,
+    kind: BuildingKind,
     rng: &mut StdRng,
-) -> Option<(f32, f32)> {
-    for _ in 0..24 {
+) -> Option<(TileRect, Orientation)> {
+    let new_footprint = kind.footprint_tiles();
+    for _ in 0..32 {
         let ang = rng.gen_range(0.0..std::f32::consts::TAU);
         let dist = rng.gen_range(8.0..(tribe.territory_radius * 0.82).max(16.0));
         let bx = (tribe.center_x + ang.cos() * dist).rem_euclid(GRID_W as f32);
         let by = (tribe.center_y + ang.sin() * dist).clamp(12.0, (GRID_H - 13) as f32);
-        if planet.is_water_at(bx, by) {
+        let rect = TileRect::from_center_size(bx, by, new_footprint);
+        if rect.x < 1 || rect.right() >= GRID_W as i32 - 1 || rect.y < 1 {
             continue;
         }
-        if planet.footprint_blocked(bx, by, new_footprint) {
+        if rect.bottom() >= GRID_H as i32 - 1 {
+            continue;
+        }
+        if !planet.rect_is_buildable(rect) {
             continue;
         }
         let overlap = tribe.buildings.iter().any(|b| {
@@ -2292,7 +3055,8 @@ fn find_build_spot(
             dx * dx + dy * dy < min_dist * min_dist
         });
         if !overlap {
-            return Some((bx, by));
+            let orientation = facing_orientation(rect, tribe.center_x, tribe.center_y);
+            return Some((rect, orientation));
         }
     }
     None
@@ -2312,4 +3076,134 @@ fn hue_rgb(hue: f32) -> [u8; 3] {
         _ => (1.0, 0.2, q),
     };
     [(r * 240.0) as u8, (g * 240.0) as u8, (b * 240.0) as u8]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sim::beings::{BeingsWorld, InteriorActivity};
+
+    fn land_rect(planet: &Planet, w: u32, h: u32) -> TileRect {
+        for y in 20..(GRID_H as i32 - 20 - h as i32) {
+            for x in 20..(GRID_W as i32 - 20 - w as i32) {
+                let rect = TileRect::new(x, y, w, h);
+                if planet.rect_is_buildable(rect) {
+                    return rect;
+                }
+            }
+        }
+        panic!("no buildable land rectangle found");
+    }
+
+    #[test]
+    fn footprint_reserves_and_clears_tiles() {
+        let mut planet = Planet::flat_test();
+        let rect = land_rect(&planet, 3, 2);
+        assert!(!planet.footprint_blocked_rect(rect));
+        assert!(planet.rect_is_buildable(rect));
+
+        planet.occupy_rect(rect, 77);
+        for oy in 0..rect.h as i32 {
+            for ox in 0..rect.w as i32 {
+                let idx = (rect.y + oy) as usize * GRID_W + Planet::wrap_x(rect.x + ox);
+                assert_eq!(planet.building_id[idx], 77);
+            }
+        }
+        assert!(planet.footprint_blocked_rect(rect));
+        assert!(!planet.rect_is_buildable(rect));
+
+        // Clearing a different id must not erase this footprint.
+        planet.clear_footprint_for(rect, 76);
+        assert!(planet.footprint_blocked_rect(rect));
+        planet.clear_footprint_for(rect, 77);
+        assert!(!planet.footprint_blocked_rect(rect));
+        assert!(planet.rect_is_buildable(rect));
+    }
+
+    #[test]
+    fn building_has_real_footprint_door_and_rooms() {
+        let rect = TileRect::new(200, 200, 2, 2);
+        let b = Building::new(1, BuildingKind::House, rect, Orientation::South);
+        assert_eq!(b.footprint.tile_count(), 4);
+        assert_eq!(b.door, (201, 201));
+        assert!(rect.contains(b.door.0, b.door.1));
+        assert_eq!(b.rooms.len(), 2);
+        assert_eq!(b.rooms[0].kind, RoomKind::Living);
+        assert_eq!(b.rooms[0].capacity, 5);
+        let (ex, ey) = b.entry_point();
+        assert!(ey > b.door.1 as f32, "south door entry is outside");
+        assert!(ex.is_finite());
+        assert_eq!(b.stage, ConstructionStage::Planned);
+        assert_eq!(b.stockpile.delivered_materials(), 0.0);
+        assert_eq!(b.materials_required(), BuildingKind::House.material_cost());
+    }
+
+    #[test]
+    fn citizen_entry_transitions_into_a_room() {
+        let planet = Planet::flat_test();
+        let mut beings = BeingsWorld::new(0x2222_3333, &planet, 2);
+        let home = Building::completed(
+            10,
+            BuildingKind::House,
+            TileRect::new(100, 100, 2, 2),
+            Orientation::South,
+        );
+        beings.home_id[0] = Some(home.id);
+        beings.enter_building(0, home.id, 0, InteriorActivity::Resting);
+        assert_eq!(beings.inside_building_id(0), Some(home.id));
+        assert!(beings.inside_home[0]);
+        assert_eq!(beings.interior_room[0], 0);
+        assert_eq!(beings.interior_activity[0], InteriorActivity::Resting);
+
+        let workshop = Building::completed(
+            11,
+            BuildingKind::Workshop,
+            TileRect::new(110, 100, 2, 2),
+            Orientation::West,
+        );
+        beings.work_id[1] = Some(workshop.id);
+        beings.enter_building(1, workshop.id, 0, InteriorActivity::Working);
+        assert_eq!(beings.inside_building_id(1), Some(workshop.id));
+        assert!(!beings.inside_home[1]);
+        assert_eq!(beings.interior_activity[1], InteriorActivity::Working);
+        beings.leave_building(1);
+        assert_eq!(beings.inside_building_id(1), None);
+        assert_eq!(beings.interior_activity[1], InteriorActivity::Idle);
+    }
+
+    #[test]
+    fn construction_conserves_materials() {
+        let rect = TileRect::new(50, 50, 3, 2);
+        let mut b = Building::new(5, BuildingKind::Academy, rect, Orientation::South);
+        let cost = b.materials_required();
+        assert!(cost > 0.0);
+        assert_eq!(b.stockpile.pending(), cost);
+        let mut treasury = 100.0_f32;
+        let before = treasury;
+        assert_eq!(b.delivered_materials(), 0.0, "no instant deduction");
+
+        let mut ticks = 0;
+        while !b.is_complete() && ticks < 500 {
+            b.deliver_materials(&mut treasury, 0.5);
+            b.advance_construction(0.5);
+            ticks += 1;
+        }
+        assert!(b.is_complete(), "construction stalled");
+        assert_eq!(b.stage, ConstructionStage::Finished);
+        assert!((b.stockpile.used - cost).abs() < 1e-2);
+        let accounted = treasury + b.stockpile.on_site() + b.stockpile.used;
+        assert!(
+            (accounted - before).abs() < 1e-3,
+            "materials not conserved: before={}, after={}",
+            before,
+            accounted
+        );
+
+        // Labour without delivered material must not advance the site.
+        let mut stalled = Building::new(6, BuildingKind::Workshop, rect, Orientation::East);
+        let left = stalled.construction_left;
+        stalled.advance_construction(5.0);
+        assert_eq!(stalled.construction_left, left);
+        assert_eq!(stalled.stockpile.used, 0.0);
+    }
 }
