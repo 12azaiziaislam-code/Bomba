@@ -502,6 +502,9 @@ pub fn load_world(path: impl AsRef<Path>, sim: &mut Simulation) -> std::io::Resu
         &sim.beings.culture,
         sim.seed,
     );
+    // Innovation skill/experiment state is not persisted; rebuild it by
+    // stable citizen id so per-being rows line up again after a load.
+    sim.beings.ensure_innovation_sync();
 
     sim.beings.spatial.rebuild(&sim.beings.x, &sim.beings.y);
     sim.fauna.spatial.rebuild(&sim.fauna.x, &sim.fauna.y);
@@ -6237,6 +6240,7 @@ mod tests {
             m.aspiration = Aspiration::Scientist;
             m.culture_openness = 0.66;
             m.conviction = 0.42;
+            m.role_affinity[1] = 1.42;
             m.replan_in = 2.5;
             m.plan_step = 1;
             m.plan.push(PlanStep {
@@ -6272,6 +6276,7 @@ mod tests {
         assert_eq!(m.aspiration, Aspiration::Scientist);
         assert!((m.culture_openness - 0.66).abs() < 1e-5);
         assert!((m.conviction - 0.42).abs() < 1e-5);
+        assert!((m.role_affinity[1] - 1.42).abs() < 1e-5);
         assert_eq!(m.plan.len(), 2);
         assert_eq!(m.plan_step, 1);
         assert_eq!(m.plan[0].action, AutonomyAction::Study);
