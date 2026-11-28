@@ -13,6 +13,7 @@ use crate::sim::planet::{
     TEX_W,
 };
 use crate::sim::solar_system::BodyKind;
+use crate::sim::world_map::{ZoomTier, MAX_DEEP_ZOOM};
 use crate::sim::Simulation;
 use eframe::egui::{
     self, Color32, ColorImage, Pos2, Rect, RichText, Stroke, TextureHandle, TextureOptions, Vec2,
@@ -240,6 +241,41 @@ impl GenesisApp {
         self.solar_zoom = 130.0;
         self.solar_center = DVec2::ZERO;
         self.follow_earth = false;
+    }
+
+    /// Deep zoom target: selected building, then selected being, then the
+    /// leading village. The camera tier API drives which chunk LOD streams.
+    fn focus_deep_interior(&mut self) {
+        let mut target: Option<(f32, f32)> = None;
+        if let Some(bid) = self.selected_building_id {
+            'outer: for t in &self.sim.civ.tribes {
+                for b in &t.buildings {
+                    if b.id == bid {
+                        target = Some((b.x, b.y));
+                        break 'outer;
+                    }
+                }
+            }
+        }
+        if target.is_none() {
+            if let Some(id) = self.selected_being_id {
+                if let Some(snap) = self.sim.beings.snapshot_by_id(id) {
+                    target = Some((snap.x, snap.y));
+                }
+            }
+        }
+        if target.is_none() {
+            if let Some(t) = self.sim.civ.tribes.first() {
+                target = Some((t.center_x, t.center_y));
+            }
+        }
+        if let Some((x, y)) = target {
+            self.view_mode = ViewMode::EarthSurface;
+            self.earth_center = Vec2::new(x, y);
+            self.earth_zoom = ZoomTier::Interior.zoom().max(MAX_DEEP_ZOOM * 0.25);
+            self.follow_selected_being = false;
+            self.tex_dirty_timer = 1.0;
+        }
     }
 
     fn focus_smartest_being(&mut self) {
@@ -689,13 +725,36 @@ impl eframe::App for GenesisApp {
                                 self.view_mode = ViewMode::EarthSurface;
                                 self.earth_center =
                                     Vec2::new(first_tribe.center_x, first_tribe.center_y);
-                                self.earth_zoom = 11.0;
+                                self.earth_zoom = ZoomTier::Settlement.zoom();
                                 self.selected_tribe_id = Some(first_tribe.id);
                                 self.inspector_tab = InspectorTab::Civilization;
                                 self.follow_selected_being = false;
                             }
                         }
+                        if ui.button("Deep Zoom Interior").clicked() {
+                            self.focus_deep_interior();
+                        }
                     });
+                    // Live multi-scale LOD readout. The camera exposes planet,
+                    // region, settlement, person and interior tiers; only the
+                    // resident chunk set is kept in memory.
+                    let tier = ZoomTier::from_zoom(self.earth_zoom);
+                    let wm = &self.sim.world_map;
+                    ui.small(format!(
+                        "LOD: {} · zoom {:.2} · {}/{} chunks resident · {:.1} MB",
+                        tier.label(),
+                        self.earth_zoom,
+                        wm.active_chunk_count(),
+                        crate::sim::world_map::MAX_ACTIVE_CHUNKS,
+                        wm.memory_estimate_bytes() as f32 / (1024.0 * 1024.0)
+                    ));
+                    ui.small(format!(
+                        "Distant world: {} continents, {} oceans, {} landmarks · {} charted",
+                        wm.continents().count(),
+                        wm.oceans().count(),
+                        wm.landmarks().len(),
+                        wm.discovered_chunk_count()
+                    ));
                     ui.horizontal(|ui| {
                         if ui.button("+100 Humans").clicked() {
                             self.sim.beings.spawn_proto_beings(&self.sim.planet, 100);
@@ -3024,7 +3083,7 @@ impl GenesisApp {
                     self.enter_solar_system();
                     return;
                 }
-                self.earth_zoom = self.earth_zoom.clamp(0.55, 48.0);
+                self.earth_zoom = self.earth_zoom.clamp(0.55, MAX_DEEP_ZOOM);
             }
         }
 
@@ -3037,6 +3096,18 @@ impl GenesisApp {
             center_screen.y - self.earth_center.y * self.earth_zoom,
         );
         let map_rect = Rect::from_min_size(top_left, Vec2::new(map_w_px, map_h_px));
+
+        // Mirror the surface camera into the hierarchical map. Streaming only
+        // materialises chunks for the active tier and evicts everything else,
+        // so deep zoom stays bounded. Discovery is event-driven and idempotent.
+        self.sim.world_map.stream_home(
+            self.earth_center.x,
+            self.earth_center.y,
+            self.earth_zoom,
+            [rect.width(), rect.height()],
+            crate::sim::world_map::STREAM_BUDGET,
+        );
+        self.sim.world_map.auto_chart_visible(self.sim.total_ticks);
 
         if let Some(tex) = &self.earth_texture {
             painter.image(tex.id(), map_rect, UV_NORMAL, Color32::WHITE);
@@ -3165,6 +3236,40 @@ impl GenesisApp {
                 rect,
                 self.earth_zoom,
                 self.anim_time,
+            );
+        }
+
+        let tier = ZoomTier::from_zoom(self.earth_zoom);
+        let stats = self.sim.world_map.streaming_stats();
+        let hud = format!(
+            "{} LOD · {}/{} chunks · {} charted",
+            tier.label(),
+            stats.active,
+            crate::sim::world_map::MAX_ACTIVE_CHUNKS,
+            self.sim.world_map.discovered_chunk_count()
+        );
+        painter.text(
+            rect.left_bottom() + Vec2::new(8.0, -8.0),
+            egui::Align2::LEFT_BOTTOM,
+            hud,
+            egui::FontId::monospace(11.0),
+            Color32::from_rgb(190, 224, 255),
+        );
+        if tier == ZoomTier::Interior {
+            let layout = self
+                .sim
+                .world_map
+                .interior_at(self.sim.world_map.camera().focus);
+            painter.text(
+                rect.left_bottom() + Vec2::new(8.0, -24.0),
+                egui::Align2::LEFT_BOTTOM,
+                format!(
+                    "interior layout: {} rooms · {} entrances",
+                    layout.rooms.len(),
+                    layout.entrances
+                ),
+                egui::FontId::monospace(11.0),
+                Color32::from_rgb(255, 220, 150),
             );
         }
     }
