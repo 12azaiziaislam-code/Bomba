@@ -1,8 +1,10 @@
 pub mod beings;
 pub mod brain;
 pub mod civilization;
+pub mod economy;
 pub mod fauna;
 pub mod hazards;
+pub mod institutions;
 pub mod knowledge;
 pub mod language;
 pub mod persistence;
@@ -252,6 +254,7 @@ impl Simulation {
             let tid = t.id;
             t.archived_discoveries |= next_mask;
             t.known_discoveries |= next_mask;
+            t.era = civilization::TechEra::from_discoveries(t.known_discoveries);
             t.materials = (t.materials + 200.0).min(4000.0);
             t.wood_stock = (t.wood_stock + 90.0).min(4000.0);
             t.ore_stock = (t.ore_stock + 90.0).min(4000.0);

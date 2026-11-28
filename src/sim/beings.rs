@@ -2157,6 +2157,31 @@ impl BeingsWorld {
         best
     }
 
+    /// Index for an externally referenced citizen id (institutions, trade).
+    pub fn index_of_id(&self, id: u64) -> Option<usize> {
+        self.ids.iter().position(|&x| x == id)
+    }
+
+    /// Emergent political ambition: capable, brave/industrious citizens with
+    /// private wealth are more willing to seek or seize power. This is read by
+    /// the institutions layer for coups; it is not a scripted role.
+    pub fn ambition_score(&self, idx: usize) -> f32 {
+        if idx >= self.ids.len() {
+            return 0.0;
+        }
+        let personality = match self.personality[idx] {
+            Personality::Brave => 0.30,
+            Personality::Industrious => 0.22,
+            Personality::Social => 0.16,
+            Personality::Curious => 0.10,
+            Personality::Cautious => 0.02,
+        };
+        let brain = (self.brains[idx].complexity_score() / 45.0).clamp(0.0, 0.35);
+        let wealth = (self.wealth[idx] / 40.0).clamp(0.0, 0.25);
+        let age = if self.age_days[idx] > 20.0 { 0.08 } else { 0.0 };
+        (personality + brain + wealth + age).clamp(0.0, 1.0)
+    }
+
     pub fn smartest_being_id(&self) -> Option<u64> {
         let mut best_idx = None;
         let mut best_score = -1.0_f32;
