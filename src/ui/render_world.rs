@@ -1,12 +1,16 @@
 use crate::sim::beings::BeingsWorld;
-use crate::sim::civilization::{BuildingKind, CivilizationSystem};
+use crate::sim::civilization::{
+    Building, BuildingKind, CitizenRole, CivilizationSystem, CultureStyle, TechEra, Tribe,
+};
 use crate::sim::fauna::{FaunaState, FaunaWorld, Species};
 use crate::sim::hazards::HazardsSystem;
 use crate::sim::language::CommContext;
 use crate::sim::planet::{Biome, Planet, GRID_H, GRID_W};
 use crate::sim::space::{OffworldBldKind, SpaceProgram};
 use crate::sim::weather::WeatherSystem;
-use crate::ui::pixel_sprites::SpriteAtlas;
+use crate::ui::pixel_sprites::{
+    variant_hash, BuildingOverlay, GroundDetail, SpriteAtlas, WealthTier,
+};
 use eframe::egui::{self, Color32, Pos2, Rect, Stroke, Vec2};
 
 const UV_NORMAL: Rect = Rect::from_min_max(Pos2::new(0.0, 0.0), Pos2::new(1.0, 1.0));
@@ -20,6 +24,98 @@ pub fn context_color(ctx: CommContext) -> Color32 {
         CommContext::Disease => Color32::from_rgb(255, 105, 195),
         CommContext::Disaster => Color32::from_rgb(255, 175, 55),
     }
+}
+
+/// Read-only prosperity sampling. It never mutates tribe state; it only turns
+/// existing stockpiles, era and building status into a visual wealth band.
+fn building_wealth_tier(t: &Tribe, b: &Building) -> WealthTier {
+    let pop = t.member_count.max(1) as f32;
+    let stock = (t.food_stock * 0.55
+        + t.materials * 1.25
+        + t.goods_stock * 2.0
+        + t.ore_stock * 0.8
+        + t.wood_stock * 0.45)
+        / pop;
+    let kind_bonus = match b.kind {
+        BuildingKind::Estate | BuildingKind::Launchpad | BuildingKind::Lab => 9.0,
+        BuildingKind::Academy | BuildingKind::Clinic => 4.0,
+        BuildingKind::Workshop | BuildingKind::Market => 2.0,
+        _ => 0.0,
+    };
+    let era_bonus = t.era as u8 as f32 * 0.55;
+    WealthTier::from_tribe_score(stock + kind_bonus + era_bonus)
+}
+
+fn tribe_at_war(civ: &CivilizationSystem, tribe_id: u32) -> bool {
+    civ.relations
+        .iter()
+        .any(|r| r.at_war && (r.a == tribe_id || r.b == tribe_id))
+}
+
+/// Climate/season flavour derived from the tribe's biome culture because the
+/// building renderer intentionally has no weather/planet argument. Actual
+/// rain/fire/drought stays in `draw_weather_overlay`; this is the static
+/// settlement climate (snow belt, dust belt, lush belt).
+fn climate_overlay_for(culture: CultureStyle, latitude: f32, seed: u32) -> Option<BuildingOverlay> {
+    match culture {
+        CultureStyle::Highland => {
+            if latitude > 0.18 || seed % 3 == 0 {
+                Some(BuildingOverlay::SnowCap)
+            } else {
+                Some(BuildingOverlay::Moss)
+            }
+        }
+        CultureStyle::Sunstone => {
+            if seed % 3 == 0 {
+                Some(BuildingOverlay::DustFilm)
+            } else {
+                None
+            }
+        }
+        CultureStyle::Verdant => {
+            if seed % 4 == 0 {
+                Some(BuildingOverlay::Flowers)
+            } else if seed % 7 == 0 {
+                Some(BuildingOverlay::Moss)
+            } else {
+                None
+            }
+        }
+        CultureStyle::Timberland => {
+            if seed % 5 == 0 {
+                Some(BuildingOverlay::Moss)
+            } else if seed % 9 == 0 {
+                Some(BuildingOverlay::Flowers)
+            } else {
+                None
+            }
+        }
+    }
+}
+
+fn bottom_crop(uv: Rect, visible: f32) -> Rect {
+    let visible = visible.clamp(0.05, 1.0);
+    Rect::from_min_max(
+        Pos2::new(uv.left(), uv.bottom() - uv.height() * visible),
+        Pos2::new(uv.right(), uv.bottom()),
+    )
+}
+
+fn bottom_anchored_rect(rect: Rect, visible: f32) -> Rect {
+    let visible = visible.clamp(0.05, 1.0);
+    Rect::from_min_max(
+        Pos2::new(rect.left(), rect.bottom() - rect.height() * visible),
+        rect.max,
+    )
+}
+
+fn mix_rgb(a: [u8; 3], b: [u8; 3], t: f32) -> Color32 {
+    let t = t.clamp(0.0, 1.0);
+    Color32::from_rgb(
+        (a[0] as f32 + (b[0] as f32 - a[0] as f32) * t) as u8,
+        (a[1] as f32 + (b[1] as f32 - a[1] as f32) * t) as u8,
+        (a[2] as f32 + (b[2] as f32 - a[2] as f32) * t) as u8,
+    )
 }
 
 pub fn draw_trees(
@@ -41,6 +137,10 @@ pub fn draw_trees(
         .clamp(0, GRID_H as i32 - 1) as usize;
     let max_ty = (((view_rect.bottom() - map_rect.top()) / zoom).ceil() as i32 + 2)
         .clamp(0, GRID_H as i32 - 1) as usize;
+
+    draw_ground_details(
+        painter, atlas, planet, map_rect, zoom, min_tx, max_tx, min_ty, max_ty,
+    );
 
     let sz = Vec2::new(
         (zoom * 1.45).clamp(7.0, 26.0),
@@ -68,13 +168,130 @@ pub fn draw_trees(
                 map_rect.left() + (tx as f32 + ox) * zoom,
                 map_rect.top() + (ty as f32 + oy) * zoom,
             );
-            let tex = match b {
-                Biome::Taiga => &atlas.trees[1],
-                Biome::Savanna => &atlas.trees[2],
-                _ => &atlas.trees[0],
+            let tree_kind = match b {
+                Biome::Taiga => 1,
+                Biome::Savanna => 2,
+                _ => 0,
             };
+            let tex = &atlas.trees[tree_kind];
             let rect = Rect::from_center_size(pos - Vec2::new(0.0, sz.y * 0.2), sz);
             painter.image(tex.id(), rect, UV_NORMAL, Color32::WHITE);
+            if planet.temp[idx] < 0.0 {
+                let snow = atlas.tree_snow(tree_kind);
+                painter.image(snow.texture.id(), rect, snow.uv, Color32::WHITE);
+            }
+        }
+    }
+}
+
+/// Sparse, cheap ground cover. It samples the real biome/moisture/temperature
+/// fields and only emits one tiny quad for a small fraction of visible tiles.
+fn draw_ground_details(
+    painter: &egui::Painter,
+    atlas: &SpriteAtlas,
+    planet: &Planet,
+    map_rect: Rect,
+    zoom: f32,
+    min_tx: usize,
+    max_tx: usize,
+    min_ty: usize,
+    max_ty: usize,
+) {
+    if zoom < 6.0 {
+        return;
+    }
+    let sz = (zoom * 0.55).clamp(5.0, 11.0);
+    for ty in min_ty..=max_ty {
+        let row = ty * GRID_W;
+        for tx in min_tx..=max_tx {
+            let idx = row + tx;
+            if planet.building_id[idx] != 0 || planet.road[idx] >= 20 {
+                continue;
+            }
+            let b = planet.biome[idx];
+            let h =
+                ((tx as u64).wrapping_mul(83492791) ^ (ty as u64).wrapping_mul(2971215073)) & 127;
+            let threshold = match b {
+                Biome::Grassland | Biome::Forest => 6,
+                Biome::Savanna | Biome::Taiga => 3,
+                Biome::Desert => 2,
+                Biome::Mountain | Biome::Tundra => 3,
+                _ => 0,
+            };
+            if h as u32 % 100 >= threshold {
+                continue;
+            }
+            let detail = if planet.river[idx] || planet.standing_water[idx] > 0.20 {
+                if b == Biome::DeepOcean || b == Biome::ShallowWater {
+                    continue;
+                }
+                if planet.soil_moisture[idx] > 0.55 {
+                    GroundDetail::LilyPad
+                } else {
+                    GroundDetail::Reeds
+                }
+            } else {
+                match b {
+                    Biome::Forest | Biome::Grassland => {
+                        if planet.temp[idx] > 5.0 && planet.rainfall[idx] > 0.22 {
+                            match h % 4 {
+                                0 => GroundDetail::FlowersRed,
+                                1 => GroundDetail::FlowersBlue,
+                                2 => GroundDetail::FlowersYellow,
+                                _ => GroundDetail::FlowersWhite,
+                            }
+                        } else if planet.soil_moisture[idx] > 0.35 {
+                            if h % 2 == 0 {
+                                GroundDetail::GrassTuftA
+                            } else {
+                                GroundDetail::GrassLush
+                            }
+                        } else {
+                            GroundDetail::GrassDry
+                        }
+                    }
+                    Biome::Savanna => {
+                        if planet.rainfall[idx] > 0.42 {
+                            GroundDetail::FlowersYellow
+                        } else {
+                            GroundDetail::GrassDry
+                        }
+                    }
+                    Biome::Taiga => {
+                        if h % 3 == 0 {
+                            GroundDetail::MushroomRed
+                        } else if planet.temp[idx] < 2.0 {
+                            GroundDetail::GrassDry
+                        } else {
+                            GroundDetail::GrassTuftB
+                        }
+                    }
+                    Biome::Desert => {
+                        if h % 3 == 0 {
+                            GroundDetail::Cactus
+                        } else {
+                            GroundDetail::DesertShrub
+                        }
+                    }
+                    Biome::Mountain | Biome::Tundra | Biome::SnowPeak => {
+                        if h % 2 == 0 {
+                            GroundDetail::RockSmall
+                        } else {
+                            GroundDetail::RockMossy
+                        }
+                    }
+                    _ => GroundDetail::GrassTuftA,
+                }
+            };
+            let ox = (((h >> 3) % 3) as f32 - 1.0) * 0.22;
+            let oy = (((h >> 5) % 3) as f32 - 1.0) * 0.18;
+            let pos = Pos2::new(
+                map_rect.left() + (tx as f32 + 0.5 + ox) * zoom,
+                map_rect.top() + (ty as f32 + 0.72 + oy) * zoom,
+            );
+            let frame = atlas.ground_detail(detail);
+            let rect = Rect::from_center_size(pos, Vec2::new(sz, sz * 1.25));
+            painter.image(frame.texture.id(), rect, frame.uv, Color32::WHITE);
         }
     }
 }
@@ -157,7 +374,9 @@ pub fn draw_villages_and_buildings(
                 if !view_rect.expand(60.0).contains(bp) {
                     continue;
                 }
-                let tex = atlas.building_tex(b.kind, t.culture);
+                let wealth = building_wealth_tier(t, b);
+                let frame = atlas.building_variant(b.kind, t.era, t.culture, wealth);
+                let b_rect = Rect::from_center_size(bp, b_sz);
                 painter.rect_filled(
                     Rect::from_center_size(
                         bp + Vec2::new(b_sz.x * 0.04, b_sz.y * 0.42),
@@ -166,76 +385,30 @@ pub fn draw_villages_and_buildings(
                     b_sz.x * 0.16,
                     Color32::from_black_alpha(70),
                 );
-                painter.image(
-                    tex.id(),
-                    Rect::from_center_size(bp, b_sz),
-                    UV_NORMAL,
-                    Color32::WHITE,
-                );
 
-                // Faction banner: the same architecture, visibly owned by a
-                // different civilization.
-                if zoom >= 3.6 {
-                    let pole = bp + Vec2::new(b_sz.x * 0.40, -b_sz.y * 0.48);
-                    let pole_base = pole + Vec2::new(0.0, b_sz.y * 0.24);
-                    painter.line_segment(
-                        [pole, pole_base],
-                        Stroke::new(1.2, Color32::from_rgb(74, 62, 48)),
-                    );
-                    painter.rect_filled(
-                        Rect::from_min_size(
-                            pole + Vec2::new(0.0, 1.0),
-                            Vec2::new((b_sz.x * 0.22).max(3.0), (b_sz.y * 0.12).max(2.0)),
-                        ),
-                        0.0,
-                        col,
-                    );
-                }
+                let under_construction = b.construction_left > 0.0;
+                let progress = if under_construction {
+                    (1.0 - b.construction_left / b.construction_total.max(0.1)).clamp(0.0, 1.0)
+                } else {
+                    1.0
+                };
 
-                // South-facing entrance: the door is a real meeting point for
-                // home-bound citizens, not the building's center.
-                let door = Rect::from_center_size(
-                    bp + Vec2::new(0.0, b_sz.y * 0.33),
-                    Vec2::new((b_sz.x * 0.20).max(2.0), (b_sz.y * 0.24).max(3.0)),
-                );
-                painter.rect_filled(door, 0.0, Color32::from_rgb(52, 32, 18));
-                painter.rect_filled(
-                    Rect::from_center_size(
-                        door.center() + Vec2::new(door.width() * 0.28, 0.0),
-                        Vec2::splat((door.width() * 0.16).max(1.0)),
-                    ),
-                    0.0,
-                    Color32::from_rgb(230, 196, 96),
-                );
-
-                if b.construction_left > 0.0 {
-                    let total = b.construction_total.max(0.1);
-                    let progress = (1.0 - b.construction_left / total).clamp(0.0, 1.0);
-                    let r = Rect::from_center_size(bp, b_sz);
-                    let scaffold = Color32::from_rgb(190, 146, 82);
-                    painter.rect_stroke(
-                        r,
-                        0.0,
-                        Stroke::new(1.2, scaffold),
-                        egui::StrokeKind::Outside,
+                if under_construction {
+                    // Grow the composite upward from its foundation instead of
+                    // showing a finished roof over a dirt lot.
+                    let visible = 0.28 + 0.72 * progress;
+                    painter.image(
+                        frame.texture.id(),
+                        bottom_anchored_rect(b_rect, visible),
+                        bottom_crop(frame.uv, visible),
+                        Color32::WHITE,
                     );
-                    for k in 1..4 {
-                        let y = r.top() + r.height() * k as f32 / 4.0;
-                        painter.line_segment(
-                            [Pos2::new(r.left(), y), Pos2::new(r.right(), y)],
-                            Stroke::new(1.0, scaffold),
-                        );
-                    }
-                    for k in 1..3 {
-                        let x = r.left() + r.width() * k as f32 / 3.0;
-                        painter.line_segment(
-                            [Pos2::new(x, r.top()), Pos2::new(x, r.bottom())],
-                            Stroke::new(1.0, scaffold),
-                        );
-                    }
+                    let scaffold = atlas.construction_overlay(progress);
+                    painter.image(scaffold.texture.id(), b_rect, scaffold.uv, Color32::WHITE);
+
                     let bar = Rect::from_min_size(
-                        Pos2::new(r.left(), r.bottom() + 2.0),
-                        Vec2::new(r.width(), 2.0),
+                        Pos2::new(b_rect.left(), b_rect.bottom() + 2.0),
+                        Vec2::new(b_rect.width(), 2.0),
                     );
                     painter.rect_filled(bar, 0.0, Color32::from_rgb(30, 26, 22));
                     painter.rect_filled(
@@ -262,17 +435,76 @@ pub fn draw_villages_and_buildings(
                             ),
                         );
                     }
+                } else {
+                    painter.image(frame.texture.id(), b_rect, frame.uv, Color32::WHITE);
+
+                    if zoom >= 3.4 {
+                        let seed = variant_hash(b.id as u64);
+                        if tribe_at_war(civ, t.id) {
+                            // Real wars leave a deterministic subset of the
+                            // settlement visibly scorched and cracked.
+                            if seed % 9 < 2 {
+                                let ov = atlas.building_overlay(BuildingOverlay::DamageSoot);
+                                painter.image(
+                                    ov.texture.id(),
+                                    b_rect,
+                                    ov.uv,
+                                    Color32::from_rgba_unmultiplied(255, 255, 255, 220),
+                                );
+                            }
+                            if seed % 13 < 2 {
+                                let ov = atlas.building_overlay(BuildingOverlay::DamageCracks);
+                                painter.image(
+                                    ov.texture.id(),
+                                    b_rect,
+                                    ov.uv,
+                                    Color32::from_rgba_unmultiplied(255, 255, 255, 225),
+                                );
+                            }
+                        } else {
+                            let latitude = (b.y / GRID_H as f32 * 2.0 - 1.0).abs();
+                            if let Some(overlay) = climate_overlay_for(t.culture, latitude, seed) {
+                                let ov = atlas.building_overlay(overlay);
+                                painter.image(
+                                    ov.texture.id(),
+                                    b_rect,
+                                    ov.uv,
+                                    Color32::from_rgba_unmultiplied(255, 255, 255, 230),
+                                );
+                            }
+                        }
+                    }
+                }
+
+                // Faction banner: the same architecture, visibly owned by a
+                // different civilization. Hidden while the scaffold is up.
+                if !under_construction && zoom >= 3.6 {
+                    let pole = bp + Vec2::new(b_sz.x * 0.40, -b_sz.y * 0.48);
+                    let pole_base = pole + Vec2::new(0.0, b_sz.y * 0.24);
+                    painter.line_segment(
+                        [pole, pole_base],
+                        Stroke::new(1.2, Color32::from_rgb(74, 62, 48)),
+                    );
+                    painter.rect_filled(
+                        Rect::from_min_size(
+                            pole + Vec2::new(0.0, 1.0),
+                            Vec2::new((b_sz.x * 0.22).max(3.0), (b_sz.y * 0.12).max(2.0)),
+                        ),
+                        0.0,
+                        col,
+                    );
                 }
 
                 // Animated warm firelight on Hearths & drifting chimney smoke on Houses/Workshops!
-                if b.kind == BuildingKind::Hearth {
+                if !under_construction && b.kind == BuildingKind::Hearth {
                     let pulse = (anim_time * 6.0).sin() * 0.18 + 1.0;
                     painter.circle_filled(
                         bp,
                         b_sz.x * 0.45 * pulse,
                         Color32::from_rgba_unmultiplied(255, 165, 55, 45),
                     );
-                } else if matches!(b.kind, BuildingKind::House | BuildingKind::Workshop)
+                } else if !under_construction
+                    && matches!(b.kind, BuildingKind::House | BuildingKind::Workshop)
                     && zoom >= 6.0
                 {
                     let phase = (anim_time * 0.9 + b.id as f32 * 0.7).fract();
@@ -375,6 +607,10 @@ pub fn draw_wildlife(
         }
         let pos = Pos2::new(sx, sy);
         let sp = fauna.species[i];
+        // Juveniles read as visibly smaller without a second sprite set.
+        let growth = (fauna.age_days[i] / 24.0).clamp(0.0, 1.0);
+        let age_scale = 0.62 + 0.38 * growth;
+        let draw_sz = sz * age_scale;
 
         if !sprite_mode {
             let (col, r) = match sp {
@@ -404,7 +640,7 @@ pub fn draw_wildlife(
                     (zoom * 0.36).clamp(1.2, 2.5),
                 ),
             };
-            painter.circle_filled(pos, r, col);
+            painter.circle_filled(pos, r * age_scale, col);
         } else {
             let frame = ((anim_time * 7.0 + fauna.ids[i] as f32 * 0.37) as usize) % 2;
             let tex = atlas.wildlife_tex(sp, frame);
@@ -415,7 +651,7 @@ pub fn draw_wildlife(
             };
             painter.image(
                 tex.id(),
-                Rect::from_center_size(pos, sz),
+                Rect::from_center_size(pos, draw_sz),
                 uv,
                 Color32::WHITE,
             );
@@ -424,7 +660,7 @@ pub fn draw_wildlife(
                 let e_sz = Vec2::splat((zoom * 0.72).clamp(7.0, 13.0));
                 painter.image(
                     atlas.emotes[0].id(),
-                    Rect::from_center_size(pos - Vec2::new(0.0, sz.y * 0.55), e_sz),
+                    Rect::from_center_size(pos - Vec2::new(0.0, draw_sz.y * 0.55), e_sz),
                     UV_NORMAL,
                     Color32::WHITE,
                 );
@@ -432,7 +668,7 @@ pub fn draw_wildlife(
         }
 
         if selected_fauna_id == Some(fauna.ids[i]) {
-            painter.circle_stroke(pos, sz.x * 0.72, Stroke::new(2.0, Color32::WHITE));
+            painter.circle_stroke(pos, draw_sz.x * 0.72, Stroke::new(2.0, Color32::WHITE));
         }
     }
 }
@@ -448,6 +684,9 @@ pub fn draw_humanoids(
     zoom: f32,
 ) {
     let sprite_mode = zoom >= 2.8;
+    // Above this zoom the three/four-layer humanoid is legible and worth the
+    // extra quads. Below it the legacy single composite keeps draw calls flat.
+    let layered_mode = zoom >= 6.0;
     let show_words = show_signals_and_vision && zoom >= 10.5;
     let sz = Vec2::new(
         (zoom * 1.45).clamp(8.0, 26.0),
@@ -529,19 +768,67 @@ pub fn draw_humanoids(
             } else {
                 1
             };
-            let tex = atlas.humanoid_tex(beings.era[i], beings.culture[i], frame);
             let uv = if beings.angle[i].cos() < 0.0 {
                 UV_FLIP_X
             } else {
                 UV_NORMAL
             };
-            let alpha = if beings.inside_home[i] { 150 } else { 255 };
-            painter.image(
-                tex.id(),
-                Rect::from_center_size(pos, sz),
-                uv,
-                Color32::from_rgba_unmultiplied(255, 255, 255, alpha),
-            );
+            let rect = Rect::from_center_size(pos, sz);
+            if layered_mode {
+                let role = beings.role[i];
+                let role_bonus = match role {
+                    CitizenRole::Scholar | CitizenRole::Healer => 2.0,
+                    CitizenRole::Builder => 1.0,
+                    CitizenRole::Forager => 0.0,
+                };
+                let wealth = WealthTier::from_personal_wealth(beings.wealth[i] + role_bonus);
+                let seed = variant_hash(beings.ids[i]);
+                let era = beings.era[i];
+                let cult = beings.culture[i];
+
+                // Body/outfit layer (era + culture + role + wealth + walk).
+                let body = atlas.humanoid_body(era, cult, role, wealth, frame);
+                painter.image(body.texture.id(), rect, uv, Color32::WHITE);
+
+                // Skin-tinted head with baked eyes/brows/mouth.
+                let older = beings.age_days[i] > 170.0;
+                let head_style = (seed as usize & 3) + if older { 4 } else { 0 };
+                let head = atlas.humanoid_head(head_style);
+                let skin = beings.genome[i].skin_tone;
+                painter.image(
+                    head.texture.id(),
+                    rect,
+                    uv,
+                    Color32::from_rgb(skin[0], skin[1], skin[2]),
+                );
+
+                // Hair is hidden under role headwear. Hair colour fades with
+                // age and comes from the citizen's own genome.
+                let hat = atlas.humanoid_hat(era, role, wealth);
+                if hat.is_none() {
+                    let hair_style = ((seed >> 2) as usize) & 7;
+                    let hair = atlas.humanoid_hair(hair_style);
+                    let gray = ((beings.age_days[i] - 170.0) / 110.0).clamp(0.0, 0.78);
+                    let hair_col = mix_rgb(beings.genome[i].hair_color, [204, 204, 210], gray);
+                    painter.image(hair.texture.id(), rect, uv, hair_col);
+                }
+                if let Some(hat) = hat {
+                    painter.image(hat.texture.id(), rect, uv, Color32::WHITE);
+                }
+
+                // Profession tool: basket, hammer, book or healer's satchel,
+                // upgraded by the tribe's material/era tier and [Tool] status.
+                let tool = atlas.humanoid_tool(era, role, beings.has_tool[i], frame);
+                painter.image(tool.texture.id(), rect, uv, Color32::WHITE);
+            } else {
+                let tex = atlas.humanoid_tex(beings.era[i], beings.culture[i], frame);
+                painter.image(
+                    tex.id(),
+                    rect,
+                    uv,
+                    Color32::from_rgba_unmultiplied(255, 255, 255, 255),
+                );
+            }
 
             // Smart Reaction Emotes (!, 💡, ♥, ⚒, 🤒, 🌾) above head!
             if zoom >= 5.5 {
@@ -599,61 +886,36 @@ pub fn draw_offworld_surface(
             continue;
         }
         let b_col = Color32::from_rgb(b.color[0], b.color[1], b.color[2]);
+        let kind = match b.kind {
+            OffworldBldKind::LandingPad => BuildingKind::Launchpad,
+            OffworldBldKind::Biodome => BuildingKind::Lab,
+            OffworldBldKind::TerraTower => BuildingKind::Workshop,
+            OffworldBldKind::ResearchLab => BuildingKind::Academy,
+        };
+        let frame = atlas.building_variant(
+            kind,
+            TechEra::Aerospace,
+            CultureStyle::Highland,
+            WealthTier::Wealthy,
+        );
+        painter.image(
+            frame.texture.id(),
+            Rect::from_center_size(pos, b_sz),
+            frame.uv,
+            Color32::WHITE,
+        );
         match b.kind {
-            OffworldBldKind::LandingPad => {
-                let tex = atlas.building_tex(
-                    BuildingKind::Launchpad,
-                    crate::sim::civilization::CultureStyle::Highland,
-                );
-                painter.image(
-                    tex.id(),
-                    Rect::from_center_size(pos, b_sz),
-                    UV_NORMAL,
-                    Color32::WHITE,
-                );
-            }
             OffworldBldKind::Biodome => {
-                let tex = atlas.building_tex(
-                    BuildingKind::Lab,
-                    crate::sim::civilization::CultureStyle::Highland,
-                );
-                painter.image(
-                    tex.id(),
-                    Rect::from_center_size(pos, b_sz),
-                    UV_NORMAL,
-                    Color32::WHITE,
-                );
                 painter.circle_stroke(pos, b_sz.x * 0.58, Stroke::new(1.3, b_col));
             }
             OffworldBldKind::TerraTower => {
-                let tex = atlas.building_tex(
-                    BuildingKind::Workshop,
-                    crate::sim::civilization::CultureStyle::Highland,
-                );
-                painter.image(
-                    tex.id(),
-                    Rect::from_center_size(pos, b_sz),
-                    UV_NORMAL,
-                    Color32::WHITE,
-                );
                 painter.circle_filled(
                     pos,
                     b_sz.x * 0.75,
                     Color32::from_rgba_unmultiplied(80, 235, 130, 35),
                 );
             }
-            OffworldBldKind::ResearchLab => {
-                let tex = atlas.building_tex(
-                    BuildingKind::Academy,
-                    crate::sim::civilization::CultureStyle::Highland,
-                );
-                painter.image(
-                    tex.id(),
-                    Rect::from_center_size(pos, b_sz),
-                    UV_NORMAL,
-                    Color32::WHITE,
-                );
-            }
+            _ => {}
         }
     }
 
@@ -758,6 +1020,27 @@ pub fn draw_weather_overlay(
                 );
             }
 
+            // Cold-season snow at the same cheap sample grid. This uses the
+            // real per-tile temperature field, not a hard-coded calendar.
+            if planet.temp[idx] < 0.5 {
+                let cold = ((0.5 - planet.temp[idx]) / 14.0).clamp(0.12, 1.0);
+                let jitter = (gx as f32 * 2.1 + gy as f32 * 1.3).sin() * 2.4;
+                painter.circle_filled(
+                    Pos2::new(sx + jitter, sy + (gx % 3) as f32),
+                    (0.7 + cold * 1.4).max(0.7),
+                    Color32::from_rgba_unmultiplied(240, 246, 255, (45.0 + cold * 105.0) as u8),
+                );
+                if gx % 5 == 0 && gy % 3 == 0 {
+                    painter.line_segment(
+                        [
+                            Pos2::new(sx + jitter, sy - 3.0),
+                            Pos2::new(sx + jitter - 1.5, sy + 2.0),
+                        ],
+                        Stroke::new(1.0, Color32::from_rgba_unmultiplied(230, 240, 255, 135)),
+                    );
+                }
+            }
+
             let water = planet.standing_water[idx];
             if water > 0.18 {
                 let a = ((water - 0.18) * 150.0).clamp(0.0, 95.0) as u8;
@@ -797,5 +1080,52 @@ pub fn draw_weather_overlay(
             0.0,
             Color32::from_rgba_unmultiplied(200, 150, 70, (dry * 26.0) as u8),
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn construction_crop_anchors_to_foundation() {
+        let full = Rect::from_min_max(Pos2::new(0.0, 0.0), Pos2::new(32.0, 32.0));
+        let dst = bottom_anchored_rect(full, 0.5);
+        assert!((dst.top() - 16.0).abs() < 0.01);
+        assert!((dst.bottom() - 32.0).abs() < 0.01);
+        let uv = Rect::from_min_max(Pos2::new(0.25, 0.25), Pos2::new(0.75, 0.75));
+        let cropped = bottom_crop(uv, 0.5);
+        assert!((cropped.top() - 0.5).abs() < 0.001);
+        assert!((cropped.bottom() - 0.75).abs() < 0.001);
+    }
+
+    #[test]
+    fn climate_overlay_is_deterministic_and_culturally_distinct() {
+        let highland = climate_overlay_for(CultureStyle::Highland, 0.8, 3);
+        assert_eq!(highland, Some(BuildingOverlay::SnowCap));
+        let desert = climate_overlay_for(CultureStyle::Sunstone, 0.2, 3);
+        assert_eq!(desert, Some(BuildingOverlay::DustFilm));
+        let no_extra = climate_overlay_for(CultureStyle::Timberland, 0.2, 1);
+        assert_eq!(no_extra, None);
+        assert_eq!(
+            climate_overlay_for(CultureStyle::Verdant, 0.2, 4),
+            Some(BuildingOverlay::Flowers)
+        );
+    }
+
+    #[test]
+    fn wealth_scores_map_to_expected_bands() {
+        assert_eq!(WealthTier::from_tribe_score(0.0), WealthTier::Humble);
+        assert_eq!(WealthTier::from_tribe_score(12.0), WealthTier::Comfortable);
+        assert_eq!(WealthTier::from_tribe_score(40.0), WealthTier::Wealthy);
+        assert_eq!(WealthTier::from_personal_wealth(2.0), WealthTier::Humble);
+        assert_eq!(WealthTier::from_personal_wealth(25.0), WealthTier::Wealthy);
+    }
+
+    #[test]
+    fn age_hair_colour_blends_without_overflowing() {
+        let c = mix_rgb([20, 30, 40], [210, 210, 220], 0.5);
+        assert!((c.r() as i32 - 115).abs() <= 1);
+        assert!(mix_rgb([255, 255, 255], [0, 0, 0], 2.0) == Color32::BLACK);
     }
 }
