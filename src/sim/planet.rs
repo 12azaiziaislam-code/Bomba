@@ -933,7 +933,7 @@ pub fn soil_capacity(biome: Biome, river: bool) -> f32 {
     }
 }
 
-fn classify_biome(elev: f32, moist: f32, temp: f32) -> Biome {
+pub(crate) fn classify_biome(elev: f32, moist: f32, temp: f32) -> Biome {
     if elev < 0.36 {
         Biome::DeepOcean
     } else if elev < 0.44 {
