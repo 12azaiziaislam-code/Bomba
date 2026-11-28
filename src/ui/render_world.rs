@@ -2236,9 +2236,11 @@ pub fn draw_wildlife(
     anim_time: f32,
 ) {
     let sprite_mode = zoom >= 3.2;
+    // Wildlife needs a slightly larger floor than before: at 7 px wide the
+    // 18x16 silhouette collapsed into a dark smudge.
     let sz = Vec2::new(
-        (zoom * 1.45).clamp(7.0, 24.0),
-        (zoom * 1.3).clamp(6.5, 21.0),
+        (zoom * 1.6).clamp(9.5, 26.0),
+        (zoom * 1.4).clamp(8.5, 23.0),
     );
 
     for i in 0..fauna.active_len() {
@@ -2295,6 +2297,14 @@ pub fn draw_wildlife(
             } else {
                 UV_NORMAL
             };
+            // Soft contact shadow keeps light-furred animals readable on
+            // pale grass and dark animals readable on dark soil.
+            let shadow_c = Color32::from_black_alpha(42);
+            painter.circle_filled(
+                pos + Vec2::new(0.0, draw_sz.y * 0.40),
+                (draw_sz.x * 0.30).max(1.4),
+                shadow_c,
+            );
             painter.image(
                 tex.id(),
                 Rect::from_center_size(pos, draw_sz),
@@ -2339,8 +2349,8 @@ pub fn draw_humanoids(
     let layered_mode = zoom >= LAYERED_HUMANOID_MIN_ZOOM;
     let show_words = show_signals_and_vision && zoom >= 18.0;
     let sz = Vec2::new(
-        (zoom * 1.05).clamp(6.0, 18.0),
-        (zoom * 1.45).clamp(9.0, 26.0),
+        (zoom * 1.15).clamp(7.5, 18.0),
+        (zoom * 1.58).clamp(10.5, 26.0),
     );
     let mut word_labels_drawn = 0usize;
 
