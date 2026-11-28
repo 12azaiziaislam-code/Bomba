@@ -18,7 +18,7 @@ use crate::ui::outfit_variants::{
 };
 use crate::ui::pixel_sprites::{
     variant_hash, BuildingMaterial, BuildingOverlay, BuildingStage, GroundDetail, SpriteAtlas,
-    WealthTier,
+    SpriteFrame, WealthTier,
 };
 use eframe::egui::{self, Color32, Pos2, Rect, Stroke, Vec2};
 use std::collections::HashMap;
@@ -334,6 +334,103 @@ pub fn tile_sprite_rect(map_rect: Rect, tile: Pos2, tiles: Vec2, zoom: f32) -> R
 fn contact_shadow(painter: &egui::Painter, ground: Pos2, tiles: Vec2, zoom: f32, alpha: u8) {
     let radius = (tiles.x * zoom * 0.30).max(MIN_MARKER_PX);
     painter.circle_filled(ground, radius, Color32::from_black_alpha(alpha));
+}
+
+/// One composited sprite layer (texture + sub-rect + tint). Owned so it can
+/// outlive the atlas borrow and be drawn by the inspector portrait card.
+pub struct HumanoidLayer {
+    pub texture: egui::TextureHandle,
+    pub uv: Rect,
+    pub tint: Color32,
+}
+
+/// Build the exact layer stack the world renderer uses for a citizen, so an
+/// inspector portrait shows the same individual: era/culture/role/wealth body,
+/// age proportions, climate/season garment, genome head/hair or role hat,
+/// profession tool and disaster residue. `flip_x` is always false (front view).
+#[allow(clippy::too_many_arguments)]
+pub fn humanoid_layers(
+    atlas: &SpriteAtlas,
+    era: TechEra,
+    cult: CultureStyle,
+    role: CitizenRole,
+    personal_wealth: f32,
+    id: u64,
+    age_days: f32,
+    skin: [u8; 3],
+    hair: [u8; 3],
+    has_tool: bool,
+    frame: usize,
+    climate: ClimateBand,
+    season: Season,
+    disaster: DisasterOverlay,
+) -> Vec<HumanoidLayer> {
+    let seed = variant_hash(id);
+    let role_bonus = match role {
+        CitizenRole::Scholar | CitizenRole::Healer => 2.0,
+        CitizenRole::Builder => 1.0,
+        CitizenRole::Forager => 0.0,
+    };
+    let wealth = WealthTier::from_personal_wealth(personal_wealth + role_bonus);
+    let outfit = OutfitVariant::select(id, age_days, climate, season, disaster);
+    let outfit_frames = atlas.outfit_frames(&outfit);
+    let mut out = Vec::with_capacity(8);
+
+    let mut push = |frame: SpriteFrame<'_>, tint: Color32| {
+        out.push(HumanoidLayer {
+            texture: frame.texture.clone(),
+            uv: frame.uv,
+            tint,
+        });
+    };
+
+    push(atlas.humanoid_body(era, cult, role, wealth, frame), Color32::WHITE);
+    push(outfit_frames.age, Color32::WHITE);
+    push(
+        outfit_frames.garment,
+        Color32::from_rgba_unmultiplied(
+            outfit.garment_tint[0],
+            outfit.garment_tint[1],
+            outfit.garment_tint[2],
+            outfit.garment_tint[3],
+        ),
+    );
+
+    let older = age_days > 170.0;
+    let facial = if older {
+        2
+    } else if ((seed >> 3) & 1) == 1 {
+        1
+    } else {
+        0
+    };
+    let head_style = (seed as usize & 3) + facial * 4;
+    push(
+        atlas.humanoid_head(head_style),
+        Color32::from_rgb(skin[0], skin[1], skin[2]),
+    );
+
+    let hat = atlas.humanoid_hat(era, role, wealth);
+    if hat.is_none() {
+        let hair_style = ((seed >> 2) as usize) & 7;
+        let gray = ((age_days - 170.0) / 110.0).clamp(0.0, 0.78);
+        push(
+            atlas.humanoid_hair(hair_style),
+            mix_rgb(hair, [204, 204, 210], gray),
+        );
+    }
+    if let Some(hat) = hat {
+        push(hat, Color32::WHITE);
+    }
+
+    push(
+        atlas.humanoid_tool(era, role, has_tool, frame),
+        Color32::WHITE,
+    );
+    if let Some(residue) = outfit_frames.disaster {
+        push(residue, Color32::WHITE);
+    }
+    out
 }
 
 fn mix_rgb(a: [u8; 3], b: [u8; 3], t: f32) -> Color32 {

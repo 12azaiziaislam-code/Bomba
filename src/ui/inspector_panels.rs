@@ -9,9 +9,12 @@
 //! dossier sits naturally beside the Lexicon, Society, Space and Events tabs.
 
 use super::pixel_sprites::{ReactionEmote, SpriteAtlas};
+use super::render_world::{humanoid_layers, HumanoidLayer};
 use super::theme;
 use crate::sim::autonomy::{Aspiration, Goal, NeedState, Outcome, GOAL_COUNT};
 use crate::sim::beings::BeingSnapshot;
+use crate::sim::planet::Planet;
+use crate::ui::outfit_variants::{ClimateBand, DisasterOverlay, DisasterSample, Season};
 use crate::sim::brain::Discovery;
 use crate::sim::fauna::{FaunaSnapshot, FaunaState, FaunaWorld, SpatialGrid};
 use crate::sim::Simulation;
@@ -649,6 +652,10 @@ fn draw_chip_row(
 /// nearest-neighbour sprite with a gentle idle bob and a row of chips.
 pub struct Portrait<'a> {
     pub texture: Option<&'a TextureHandle>,
+    /// When non-empty, these composited layers are drawn instead of `texture`,
+    /// so a citizen portrait matches the same body/outfit/head/tool stack used
+    /// on the map. Animals keep the single `texture` path.
+    pub layers: Vec<HumanoidLayer>,
     pub name: String,
     pub subtitle: String,
     pub meta: String,
@@ -715,18 +722,25 @@ pub fn portrait_header(ui: &mut Ui, portrait: &Portrait<'_>, anim_time: f32) {
         );
     }
 
-    let aspect = portrait
-        .texture
-        .map(|t| {
-            let size = t.size_vec2();
-            if size.y > 0.5 {
-                size.x / size.y
-            } else {
-                1.0
-            }
-        })
-        .unwrap_or(1.0)
-        .clamp(0.45, 1.6);
+    let aspect = if !portrait.layers.is_empty() {
+        // Packed sheets share one large atlas texture, so the texture's own
+        // aspect says nothing about the sprite cell. Use the citizen cell
+        // aspect (front view) instead.
+        0.95 / 1.32
+    } else {
+        portrait
+            .texture
+            .map(|t| {
+                let size = t.size_vec2();
+                if size.y > 0.5 {
+                    size.x / size.y
+                } else {
+                    1.0
+                }
+            })
+            .unwrap_or(1.0)
+            .clamp(0.45, 1.6)
+    };
     let fit_h = (SPRITE_BOX - 8.0).max(24.0);
     let fit_w = (SPRITE_BOX - 8.0).max(24.0);
     let mut draw_w = fit_w;
@@ -756,7 +770,12 @@ pub fn portrait_header(ui: &mut Ui, portrait: &Portrait<'_>, anim_time: f32) {
         Color32::from_rgba_premultiplied(0, 0, 0, 90),
     );
 
-    match portrait.texture {
+    if !portrait.layers.is_empty() {
+        for layer in &portrait.layers {
+            painter.image(layer.texture.id(), sprite_rect, layer.uv, layer.tint);
+        }
+    } else {
+        match portrait.texture {
         Some(tex) => {
             painter.image(tex.id(), sprite_rect, super::UV_NORMAL, Color32::WHITE);
         }
@@ -779,6 +798,7 @@ pub fn portrait_header(ui: &mut Ui, portrait: &Portrait<'_>, anim_time: f32) {
                 theme::pixel_soft_font(9.0),
                 theme::TEXT_FAINT,
             );
+        }
         }
     }
 
@@ -944,13 +964,59 @@ pub fn draw_being_dossier(
     extras: &BeingExtras,
     atlas: Option<&SpriteAtlas>,
     anim_time: f32,
+    planet: Option<&Planet>,
+    orbit_angle: f64,
     follow: &mut bool,
 ) {
     let frame = ((anim_time * 1.6) as usize + snap.id as usize) % 2;
-    let texture = atlas.map(|a| a.humanoid_tex(snap.era, snap.culture, frame));
+    // Match the exact outfit the citizen wears on the map: same biome climate,
+    // season, disaster residue, era/culture/role/wealth body and head/hat/tool
+    // layers. The old single `humanoid_tex` showed a different person.
+    let (climate, disaster) = match planet {
+        Some(p) => {
+            let tile = p.idx_at(snap.x + 0.5, snap.y + 0.5);
+            (
+                ClimateBand::from_biome(p.biome[tile]),
+                DisasterOverlay::classify(DisasterSample {
+                    fire: p.fire[tile],
+                    standing_water: p.standing_water[tile],
+                    temperature_c: p.temp[tile],
+                    soot: 0.0,
+                }),
+            )
+        }
+        None => (ClimateBand::Temperate, DisasterOverlay::Clean),
+    };
+    let season = Season::from_orbit_angle(orbit_angle);
+    let layers = atlas
+        .map(|a| {
+            humanoid_layers(
+                a,
+                snap.era,
+                snap.culture,
+                snap.role,
+                snap.wealth,
+                snap.id,
+                snap.age_days,
+                snap.skin_tone,
+                snap.hair_color,
+                snap.has_tool,
+                frame,
+                climate,
+                season,
+                disaster,
+            )
+        })
+        .unwrap_or_default();
+    let texture = if layers.is_empty() {
+        atlas.map(|a| a.humanoid_tex(snap.era, snap.culture, frame))
+    } else {
+        None
+    };
     let (status, status_color) = citizen_status(snap);
     let portrait = Portrait {
         texture,
+        layers,
         name: format!("{} #{}", snap.name, snap.id),
         subtitle: format!(
             "{} · {} · {}",
@@ -1403,6 +1469,7 @@ pub fn draw_fauna_dossier(
     };
     let portrait = Portrait {
         texture,
+        layers: Vec::new(),
         name: format!("{} #{}", species_common_name(snap.species), snap.id),
         subtitle: format!(
             "{} · {} · {}",

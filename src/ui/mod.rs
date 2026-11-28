@@ -2802,6 +2802,8 @@ impl GenesisApp {
             &extras,
             self.atlas.as_ref(),
             self.anim_time,
+            Some(&self.sim.planet),
+            self.sim.solar.earth_day_angle,
             &mut follow,
         );
         self.follow_selected_being = follow;
