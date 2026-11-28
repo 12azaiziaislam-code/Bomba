@@ -3979,6 +3979,7 @@ fn building_kind_to_u8(v: BuildingKind) -> u8 {
         BuildingKind::Workshop => 7,
         BuildingKind::Lab => 8,
         BuildingKind::Market => 9,
+        BuildingKind::Barn => 11,
         BuildingKind::Launchpad => 10,
     }
 }
@@ -3995,6 +3996,7 @@ fn building_kind_from_u8(v: u8) -> std::io::Result<BuildingKind> {
         8 => BuildingKind::Lab,
         9 => BuildingKind::Market,
         10 => BuildingKind::Launchpad,
+        11 => BuildingKind::Barn,
         _ => return Err(invalid("invalid building kind")),
     })
 }

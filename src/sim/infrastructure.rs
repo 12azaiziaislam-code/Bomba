@@ -95,7 +95,7 @@ impl NodeKind {
         match kind {
             BuildingKind::Hearth | BuildingKind::Hut | BuildingKind::House
             | BuildingKind::Estate => NodeKind::Home,
-            BuildingKind::FarmPlot => NodeKind::Farm,
+            BuildingKind::FarmPlot | BuildingKind::Barn => NodeKind::Farm,
             BuildingKind::Clinic => NodeKind::Clinic,
             BuildingKind::Academy => NodeKind::Academy,
             BuildingKind::Workshop => NodeKind::Workshop,

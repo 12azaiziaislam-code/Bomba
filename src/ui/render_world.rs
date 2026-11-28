@@ -583,6 +583,7 @@ fn roof_style_for(
         BuildingKind::Market => 0.25,
         BuildingKind::Launchpad => 0.16,
         BuildingKind::FarmPlot => 0.10,
+        BuildingKind::Barn => 0.18,
         BuildingKind::Hearth => 0.12,
     };
     let facade_depth =

@@ -475,6 +475,41 @@ impl Planet {
         self.biome[self.idx_at(x, y)].is_water()
     }
 
+    /// Water-holding capacity of the top soil at a world position.
+    pub fn soil_capacity_at(&self, x: f32, y: f32) -> f32 {
+        let idx = self.idx_at(x, y);
+        soil_capacity(self.biome[idx], self.river[idx])
+    }
+
+    /// Normalized plant-available water at a world position.
+    pub fn soil_water_ratio(&self, x: f32, y: f32) -> f32 {
+        let idx = self.idx_at(x, y);
+        let cap = self.soil_capacity_at(x, y).max(0.05);
+        (self.soil_moisture[idx] / cap).clamp(0.0, 1.0)
+    }
+
+    /// Apply irrigation to the topsoil, capped by the tile's holding capacity.
+    pub fn irrigate_at(&mut self, x: f32, y: f32, amount: f32) -> f32 {
+        let idx = self.idx_at(x, y);
+        let cap = soil_capacity(self.biome[idx], self.river[idx]).max(0.05);
+        let before = self.soil_moisture[idx];
+        self.soil_moisture[idx] = (before + amount.max(0.0)).min(cap);
+        self.mark_chunk_dirty_at(x, y);
+        self.soil_moisture[idx] - before
+    }
+
+    /// Slow nutrient/fertility enrichment from fallow, legumes or manure.
+    pub fn enrich_soil_at(&mut self, x: f32, y: f32, amount: f32) {
+        let idx = self.idx_at(x, y);
+        self.soil_fertility[idx] = (self.soil_fertility[idx] + amount.max(0.0)).min(1.0);
+    }
+
+    /// Slow nutrient/fertility depletion from cropping, erosion or overgrazing.
+    pub fn deplete_soil_at(&mut self, x: f32, y: f32, amount: f32) {
+        let idx = self.idx_at(x, y);
+        self.soil_fertility[idx] = (self.soil_fertility[idx] - amount.max(0.0)).max(0.02);
+    }
+
     /// Coarse chunk index for a world position (x wraps, y clamps).
     #[inline]
     pub fn chunk_index_at(&self, x: f32, y: f32) -> usize {
