@@ -31,6 +31,7 @@ pub mod planet;
 pub mod planetary_map;
 pub mod prerequisites;
 pub mod proto_language;
+pub mod remnants;
 pub mod social;
 pub mod society;
 pub mod solar_system;
@@ -55,6 +56,8 @@ use conflict::ConflictSystem;
 use fauna::FaunaWorld;
 use hazards::HazardsSystem;
 use planet::Planet;
+use remnants::RemnantsSystem;
+use remnants::RemnantCause;
 use solar_system::SolarSystem;
 use space::SpaceProgram;
 use std::collections::VecDeque;
@@ -90,6 +93,10 @@ pub struct Simulation {
     pub world_map: WorldMap,
     /// Caves, shafts and mined-out chambers under the home planet.
     pub underground: UndergroundWorld,
+    /// Physical evidence left by lost buildings, deaths and migrations.
+    /// In-memory/derived only: not part of the save stream (see
+    /// [`remnants`]) so `WORLD_VERSION` is unchanged.
+    pub remnants: RemnantsSystem,
 
     pub elapsed_days: f64,
     pub total_ticks: u64,
@@ -131,6 +138,7 @@ impl Simulation {
         let conflict = ConflictSystem::new(seed);
         let space = SpaceProgram::new(seed, &solar);
         let underground = UndergroundWorld::new(seed);
+        let remnants = RemnantsSystem::new();
 
         let mut sim = Self {
             seed,
@@ -146,6 +154,7 @@ impl Simulation {
             space,
             world_map,
             underground,
+            remnants,
             elapsed_days: 0.0,
             total_ticks: 0,
             time_scale: 0.2,
@@ -309,6 +318,10 @@ impl Simulation {
             being_cohort_cap,
             fauna_cohort_cap,
         );
+        // Statistical migrations become visible travelling cohorts.
+        for (from, to, count, year) in self.cohorts.drain_migrations() {
+            self.remnants.record_migration(from, to, count, year);
+        }
 
         let year = self.years();
         self.solar.step(target_days);
@@ -358,12 +371,20 @@ impl Simulation {
             self.total_ticks += 1;
         }
 
+        // Deaths observed during the substeps leave graves/corpses/plague
+        // markers at the exact place the body fell.
+        for (x, y, cause) in self.beings.drain_remnant_deaths() {
+            self.remnants
+                .record_death(x, y, RemnantCause::from_death(cause), year);
+        }
+
         self.civ.step(
             &mut self.planet,
             &mut self.beings,
             &mut self.underground,
             target_days as f32,
             year,
+            &mut self.remnants,
         );
         self.conflict.step(
             &mut self.planet,
@@ -382,6 +403,10 @@ impl Simulation {
             target_days as f32,
             year,
         );
+        // Overgrowth, corpse expiry and cohort arrival. Keeping this after all
+        // world mutations means evidence recorded this frame is visible in
+        // the renderer immediately, then starts aging next frame.
+        self.remnants.step(target_days as f32, year);
 
         // Buildings are only observed for coarse off-camera telemetry; the
         // civilization itself remains the owner of construction/economy state.
