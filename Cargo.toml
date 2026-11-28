@@ -4,6 +4,13 @@ version = "0.1.0"
 edition = "2021"
 description = "2D Miniature Solar System, Emergent Neural Evolution & Civilization Simulator"
 
+[features]
+default = []
+# Optional GPU (wgpu) compute for batched language-grounding distances.
+# CPU fallback is always built and used unless this feature is enabled and the
+# caller explicitly opts in at runtime.
+gpu = ["dep:wgpu"]
+
 [dependencies]
 eframe = "0.31"
 egui = "0.31"
@@ -12,6 +19,7 @@ rand = "0.8"
 rayon = "1.10"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+wgpu = { version = "24", optional = true }
 
 [profile.dev]
 opt-level = 2
