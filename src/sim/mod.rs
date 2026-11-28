@@ -1,3 +1,4 @@
+pub mod autonomy;
 pub mod beings;
 pub mod brain;
 pub mod civilization;

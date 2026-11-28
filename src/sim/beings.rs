@@ -1,3 +1,7 @@
+use crate::sim::autonomy::{
+    Action as AutonomyAction, AutonomySystem, Intent as AutonomyIntent, MindSeed, Outcome,
+    Situation,
+};
 use crate::sim::brain::{Discovery, NeuralBrain, NUM_INPUTS, NUM_OUTPUTS};
 use crate::sim::civilization::{CitizenRole, CultureStyle, TechEra};
 use crate::sim::fauna::{FaunaWorld, SpatialGrid};
@@ -431,6 +435,8 @@ pub struct BeingsWorld {
     pub spatial: BeingSpatialGrid,
     pub language_tracker: LanguageTracker,
     pub dictionary: Vec<WordEntryStats>,
+    /// Long-horizon goals, plans and bounded memory for every living being.
+    pub autonomy: AutonomySystem,
 
     next_id: u64,
     next_lineage: u32,
@@ -544,6 +550,7 @@ impl BeingsWorld {
             spatial: BeingSpatialGrid::new(20.0),
             language_tracker: LanguageTracker::new(),
             dictionary: Vec::new(),
+            autonomy: AutonomySystem::new(),
             next_id: 1,
             next_lineage: 1,
             rng: StdRng::seed_from_u64(seed ^ 0xA1_B2_C3_D4),
@@ -634,6 +641,7 @@ impl BeingsWorld {
                     None,
                     None,
                     "Awakened with zero technology".to_string(),
+                    None,
                 );
                 spawned += 1;
             }
@@ -663,6 +671,7 @@ impl BeingsWorld {
         tribe_id: Option<u32>,
         home_id: Option<u32>,
         birth_note: String,
+        inherited_mind: Option<MindSeed>,
     ) {
         let id = self.next_id;
         self.next_id += 1;
@@ -749,6 +758,13 @@ impl BeingsWorld {
         self.prey_hunted.push(0);
         self.offspring_count.push(0);
         self.last_outputs.push([0.0; NUM_OUTPUTS]);
+        self.autonomy.push_being(
+            id,
+            personality,
+            culture,
+            id.wrapping_mul(0x9E37_79B9_7F4A_7C15),
+            inherited_mind,
+        );
     }
 
     /// Transition a citizen through the door into a building interior. The
@@ -784,6 +800,150 @@ impl BeingsWorld {
         self.inside_building.get(idx).copied().flatten()
     }
 
+    /// Build a compact situation for every being and let its mind plan. This
+    /// runs before the parallel reflex pass and is the only sequential
+    /// autonomy work in the hot loop.
+    fn compute_autonomy_intents(
+        &mut self,
+        planet: &Planet,
+        hazards: &HazardsSystem,
+        day_phase: f32,
+        dt_days: f32,
+        day: f64,
+    ) -> Vec<AutonomyIntent> {
+        let n = self.ids.len();
+        let mut out = Vec::with_capacity(n);
+        if n == 0 {
+            return out;
+        }
+        let avg_wealth = (self.wealth.iter().sum::<f32>() / n as f32).max(8.0);
+        let (focus_x, focus_y, focus_radius) = self.cognition_focus;
+        let focus_r2 = focus_radius * focus_radius;
+        // At high speed a substep can cover a large slice of a day. Planning
+        // every tick would be wasteful, so minds refresh on a bounded stride
+        // and keep executing their cached intention in between. Normal-speed
+        // play still refreshes every tick.
+        let global_stride = if dt_days > 0.60 {
+            8
+        } else if dt_days > 0.30 {
+            4
+        } else if dt_days > 0.12 {
+            2
+        } else {
+            1
+        };
+        for i in 0..n {
+            // Autonomy uses the same cognition LOD as the reflex brain. A
+            // distant being keeps its last intention for a few ticks instead
+            // of paying planning cost on every substep.
+            let dxf = SpatialGrid::wrapped_dx(self.x[i], focus_x);
+            let dyf = self.y[i] - focus_y;
+            let d2f = dxf * dxf + dyf * dyf;
+            let interval = if d2f <= focus_r2 {
+                1
+            } else if d2f <= focus_r2 * 4.0 {
+                2
+            } else if d2f <= focus_r2 * 16.0 {
+                4
+            } else {
+                8
+            };
+            let interval = interval.max(global_stride);
+            let due = ((self.step_count as usize).wrapping_add(i) & (interval - 1)) == 0;
+            if !due {
+                out.push(self.autonomy.cached_intent(i).unwrap_or(AutonomyIntent {
+                    goal: crate::sim::autonomy::Goal::Survive,
+                    action: AutonomyAction::Forage,
+                    target: None,
+                    urgency: 0.25,
+                    aspiration: crate::sim::autonomy::Aspiration::Steward,
+                }));
+                continue;
+            }
+            let x = self.x[i];
+            let y = self.y[i];
+            let food = planet.biomass[planet.idx_at(x, y)];
+            let danger = hazards.hazard_at(x, y);
+            let health = if self.infection_strain[i].is_some() {
+                0.55
+            } else {
+                1.0
+            };
+            let home = self
+                .home_id[i]
+                .map(|_| (self.home_x[i], self.home_y[i]));
+            let school = if self.has_school_target[i] {
+                Some((self.school_x[i], self.school_y[i]))
+            } else {
+                None
+            };
+            let school_gap = school.is_some()
+                && (self.school_archive_mask[i] & !self.discoveries[i]) != 0;
+            let work = self.work_id[i].map(|_| (self.work_x[i], self.work_y[i]));
+            let tech = self.discoveries[i].count_ones() as f32 / 14.0;
+            let status =
+                (self.education_level[i] * 0.55 + tech * 0.30 + (self.wealth[i] / 200.0).min(0.15))
+                    .clamp(0.0, 1.0);
+            let lifespan = (280.0 * self.genome[i].longevity_gene).max(1.0);
+            let openness = self
+                .autonomy
+                .mind(i)
+                .map(|m| m.culture_openness)
+                .unwrap_or(0.5);
+            // A wild frontier is always visible, but a settled citizen still
+            // needs a strong learned Explore goal to choose it over work and
+            // family. Nomads get an extra pull because they have no home.
+            let frontier = {
+                let base = (self.ids[i] as f32 * 0.618_034
+                    + self.step_count as f32 * 0.071)
+                    .rem_euclid(TAU);
+                let dist = 70.0 + (self.ids[i] % 91) as f32;
+                let mut found = None;
+                for k in 0..4 {
+                    let a = base + k as f32 * TAU / 4.0;
+                    let cx = (x + a.cos() * dist).rem_euclid(GRID_W as f32);
+                    let cy = (y + a.sin() * dist).clamp(9.0, (GRID_H - 10) as f32);
+                    if !planet.is_water_at(cx, cy) {
+                        found = Some((cx, cy));
+                        break;
+                    }
+                }
+                found
+            };
+            let situation = Situation {
+                day,
+                x,
+                y,
+                world_w: GRID_W as f32,
+                world_h: GRID_H as f32,
+                energy_frac: (self.energy[i] / self.max_energy[i]).clamp(0.0, 1.0),
+                local_food: food,
+                danger,
+                health,
+                social_need: self.social_need[i],
+                wealth: self.wealth[i],
+                peer_wealth: avg_wealth,
+                status,
+                age_frac: (self.age_days[i] / lifespan).clamp(0.0, 1.0),
+                offspring: self.offspring_count[i],
+                kin_nearby: 0,
+                home,
+                school,
+                work,
+                leader: None,
+                school_gap,
+                trade_available: work.is_some(),
+                frontier,
+                tribe_center: None,
+                grievance: 0.0,
+                culture_openness: openness,
+                day_phase,
+            };
+            out.push(self.autonomy.tick(i, &situation, dt_days, day));
+        }
+        out
+    }
+
     pub fn step(
         &mut self,
         planet: &mut Planet,
@@ -812,6 +972,32 @@ impl BeingsWorld {
             return;
         }
 
+        // Restored worlds replace the parallel being vectors wholesale; keep
+        // the autonomy minds aligned by stable citizen id.
+        let mind_seed = self
+            .ids
+            .first()
+            .copied()
+            .unwrap_or(1)
+            .wrapping_mul(0xA24B_AED4_963E_E407);
+        self.autonomy.ensure_synced(
+            &self.ids,
+            &self.personality,
+            &self.culture,
+            mind_seed,
+        );
+
+        // Autonomy plans before the reflex brains think, so a learned goal can
+        // pre-empt the older scripted home/school/work priorities below.
+        let autonomy_day = year * 365.25;
+        let autonomy_intents = self.compute_autonomy_intents(
+            planet,
+            hazards,
+            day_phase,
+            dt_days.min(0.45),
+            autonomy_day,
+        );
+
         for strain in &mut hazards.strains {
             if strain.total_cases == 0 && !self.ids.is_empty() {
                 let seeds = 4.min(self.ids.len());
@@ -833,8 +1019,7 @@ impl BeingsWorld {
 
         let ids = &self.ids;
         let xs = &self.x;
-        let ys = &self.y;
-        let angles = &self.angle;
+        let ys = &self.y;        let angles = &self.angle;
         let energies = &self.energy;
         let max_energies = &self.max_energy;
         let ages = &self.age_days;
@@ -858,7 +1043,6 @@ impl BeingsWorld {
         let has_school = &self.has_school_target;
         let school_xs = &self.school_x;
         let school_ys = &self.school_y;
-        let school_masks = &self.school_archive_mask;
         let b_spatial = &self.spatial;
         let f_spatial = &fauna.spatial;
         let fx = &fauna.x;
@@ -871,6 +1055,7 @@ impl BeingsWorld {
         let heard_trusts = &self.heard_trust;
         let has_tools = &self.has_tool;
         let wealths = &self.wealth;
+        let autonomy_ints = &autonomy_intents;
         let (focus_x, focus_y, focus_radius) = self.cognition_focus;
         let focus_r2 = focus_radius * focus_radius;
         let tick = self.step_count;
@@ -912,15 +1097,30 @@ impl BeingsWorld {
                     }
                     let speed = if sprint { base_speed * 1.6 } else { base_speed };
                     let mut cached_angle = wrap_angle(ang + out[0] * 2.8 * sim_dt);
-                    let going_to_work = work_ids[i].is_some()
-                        && day_phase > 0.20
-                        && day_phase < 0.82
-                        && energies[i] > max_energies[i] * 0.35;
-                    if going_to_work {
-                        let wdx = SpatialGrid::wrapped_dx(qx, work_xs[i]);
-                        let wdy = work_ys[i] - qy;
-                        if wdx * wdx + wdy * wdy > 1.8 * 1.8 {
-                            cached_angle = wdy.atan2(wdx);
+                    let autonomous = autonomy_ints[i];
+                    let going_home = autonomous.action == AutonomyAction::Rest;
+                    let going_to_school = autonomous.action == AutonomyAction::Study;
+                    let going_to_work = autonomous.action == AutonomyAction::Work;
+                    let steering = match autonomous.action {
+                        AutonomyAction::Rest if home_ids[i].is_some() => {
+                            Some((hxs[i], hys[i]))
+                        }
+                        AutonomyAction::Study if has_school[i] => {
+                            Some((school_xs[i], school_ys[i]))
+                        }
+                        AutonomyAction::Work if work_ids[i].is_some() => {
+                            Some((work_xs[i], work_ys[i]))
+                        }
+                        AutonomyAction::Explore
+                        | AutonomyAction::Socialize
+                        | AutonomyAction::SeekStatus => autonomous.target,
+                        _ => None,
+                    };
+                    if let Some((tx, ty)) = steering {
+                        let dx = SpatialGrid::wrapped_dx(qx, tx);
+                        let dy = ty - qy;
+                        if dx * dx + dy * dy > 1.8 * 1.8 {
+                            cached_angle = dy.atan2(dx);
                         }
                     }
                     return BeingDecision {
@@ -942,8 +1142,8 @@ impl BeingsWorld {
                         pred_near_d2: 999.0,
                         pred_spotted: false,
                         hazard_here: 0.0,
-                        going_home: false,
-                        going_to_school: false,
+                        going_home,
+                        going_to_school,
                         going_to_work,
                         harvest_drive: out[8],
                         invent_teach_drive: out[9],
@@ -1142,15 +1342,14 @@ impl BeingsWorld {
                 }
                 let mut speed = if sprint { base_speed * 1.6 } else { base_speed };
 
-                let wants_home_rest = home_ids[i].is_some()
-                    && ((energies[i] < max_energies[i] * 0.22 && local_food < 0.10)
-                        || (out[15] > 0.35 && energies[i] < max_energies[i] * 0.90)
-                        || hazard_here > 0.25);
-
+                // The long-horizon plan decides home, school and work goals.
+                // The brain still chooses foraging, hunting, speech and all
+                // moment-to-moment steering when autonomy has no target.
+                let autonomous = autonomy_ints[i];
                 let mut going_home = false;
                 let mut going_to_school = false;
                 let mut going_to_work = false;
-                if wants_home_rest {
+                if autonomous.action == AutonomyAction::Rest && home_ids[i].is_some() {
                     let pa = (ids[i] % 8) as f32 * (TAU / 8.0);
                     let hx = hxs[i] + pa.cos() * 0.45;
                     let hy = hys[i] + pa.sin() * 0.45;
@@ -1163,12 +1362,7 @@ impl BeingsWorld {
                         speed *= 0.15;
                     }
                     going_home = true;
-                } else if has_school[i]
-                    && hazard_here < 0.20
-                    && energies[i] > max_energies[i] * 0.46
-                    && (school_masks[i] & !discoveries[i]) != 0
-                    && (out[9] > 0.12 || personalities[i] == Personality::Curious)
-                {
+                } else if autonomous.action == AutonomyAction::Study && has_school[i] {
                     let seat_a = (ids[i] % 16) as f32 * (TAU / 16.0);
                     let seat_r = 2.6 + ((ids[i] / 16) % 3) as f32 * 2.0;
                     let sx_target = school_xs[i] + seat_a.cos() * seat_r;
@@ -1182,11 +1376,10 @@ impl BeingsWorld {
                         speed *= 0.20;
                     }
                     going_to_school = true;
-                } else if work_ids[i].is_some()
+                } else if autonomous.action == AutonomyAction::Work
+                    && work_ids[i].is_some()
                     && day_phase > 0.20
                     && day_phase < 0.82
-                    && energies[i] > max_energies[i] * 0.35
-                    && hazard_here < 0.20
                 {
                     let wdx = SpatialGrid::wrapped_dx(qx, work_xs[i]);
                     let wdy = work_ys[i] - qy;
@@ -1197,6 +1390,22 @@ impl BeingsWorld {
                         speed *= 0.18;
                     }
                     going_to_work = true;
+                } else if matches!(
+                    autonomous.action,
+                    AutonomyAction::Explore
+                        | AutonomyAction::Socialize
+                        | AutonomyAction::SeekStatus
+                ) {
+                    if let Some((tx, ty)) = autonomous.target {
+                        let tdx = SpatialGrid::wrapped_dx(qx, tx);
+                        let tdy = ty - qy;
+                        let td2 = tdx * tdx + tdy * tdy;
+                        if td2 > 1.8 * 1.8 {
+                            new_ang = tdy.atan2(tdx);
+                        } else {
+                            speed *= 0.25;
+                        }
+                    }
                 } else if let Some((k_idx, kd)) = nearest_kin_idx {
                     // Natural personal spacing prevents citizen blobbing on roads & plazas!
                     if kd < 2.2 {
@@ -1300,6 +1509,7 @@ impl BeingsWorld {
             Option<u32>,
             String,
             SocialPolicy,
+            MindSeed,
         )> = Vec::new();
 
         for i in 0..n {
@@ -1316,6 +1526,27 @@ impl BeingsWorld {
                 self.full_think_count += 1;
             } else {
                 self.skipped_think_count += 1;
+            }
+
+            // Remember the people this being actually met. Affinity is high
+            // for close kin and decays on the simulated clock.
+            if let Some((k_idx, kd)) = dec.nearest_kin_idx {
+                if k_idx < n && k_idx != i && kd < 18.0 {
+                    let affinity =
+                        (0.85 - kd / 24.0).clamp(-0.4, 0.9);
+                    self.autonomy.remember_person(
+                        i,
+                        self.ids[k_idx],
+                        self.x[k_idx],
+                        self.y[k_idx],
+                        affinity,
+                        autonomy_day,
+                    );
+                    if dec.speaking && self.rng.gen_bool(0.05) {
+                        self.autonomy
+                            .record(i, Outcome::Socialized, autonomy_day, 1.0);
+                    }
+                }
             }
 
             if let Some(sound) = tick_sounds[i] {
@@ -1458,6 +1689,8 @@ impl BeingsWorld {
                         let hdy = self.home_y[i] - self.y[i];
                         if hdx * hdx + hdy * hdy <= 2.0 * 2.0 {
                             self.enter_building(i, hid, 0, InteriorActivity::Resting);
+                            self.autonomy
+                                .record(i, Outcome::Rested, autonomy_day, 1.0);
                         }
                     }
                 }
@@ -1467,6 +1700,8 @@ impl BeingsWorld {
                         let wdy = self.work_y[i] - self.y[i];
                         if wdx * wdx + wdy * wdy <= 2.0 * 2.0 {
                             self.enter_building(i, wid, 0, InteriorActivity::Working);
+                            self.autonomy
+                                .record(i, Outcome::Worked, autonomy_day, 1.0);
                         }
                     }
                 }
@@ -1490,6 +1725,8 @@ impl BeingsWorld {
                         self.discoveries[i] |= bit;
                         self.education_level[i] = (self.education_level[i] + 0.18).min(1.0);
                         reward += 0.55;
+                        self.autonomy
+                            .record(i, Outcome::Studied, autonomy_day, 1.0);
                         self.emote[i] = ReactionEmote::Study;
                         self.emote_timer[i] = 3.4;
                         if let Some(d) = Discovery::ALL.iter().find(|&&d| (d as u16) == bit) {
@@ -1555,6 +1792,14 @@ impl BeingsWorld {
             {
                 self.build_intent[i] = true;
             }
+            // A learned Wealth/Status/Family plan can also commit materials to
+            // construction even when the reflex brain did not vote for it.
+            if autonomy_intents[i].action == AutonomyAction::Build
+                && self.inside_building[i].is_none()
+                && self.carried_mats[i] >= 5.0
+            {
+                self.build_intent[i] = true;
+            }
 
             // Neural Agency: Genuine Solo Discovery & Peer-to-Peer Teaching (Zero scripted Era jumps!)
             if dec.invent_teach_drive > 0.15 && self.energy[i] > self.max_energy[i] * 0.45 {
@@ -1569,6 +1814,13 @@ impl BeingsWorld {
                             self.emote[i] = ReactionEmote::Discovery;
                             self.emote_timer[i] = 3.5;
                             taught = true;
+                            self.autonomy
+                                .record(i, Outcome::Taught, autonomy_day, 1.0);
+                            self.autonomy
+                                .record(k_idx, Outcome::Taught, autonomy_day, 0.6);
+                            // Teachers spread priorities and ambition as well
+                            // as facts: culture is transmitted with knowledge.
+                            self.autonomy.transmit(k_idx, i, 0.35);
                         }
                     }
                 }
@@ -1596,6 +1848,8 @@ impl BeingsWorld {
                                 self.discoveries[i] |= bit;
                                 self.total_inventions += 1;
                                 reward += 0.90;
+                                self.autonomy
+                                    .record(i, Outcome::Discovery, autonomy_day, 1.5);
                                 self.emote[i] = ReactionEmote::Discovery;
                                 self.emote_timer[i] = 4.5;
                                 let dname = d.name();
@@ -1650,6 +1904,11 @@ impl BeingsWorld {
                         self.wealth[k_idx] += 1.0;
                         self.total_p2p_trades += 1;
                         reward += 0.35;
+                        self.autonomy
+                            .record(i, Outcome::Traded, autonomy_day, 1.0);
+                        self.autonomy
+                            .record(k_idx, Outcome::Traded, autonomy_day, 0.8);
+                        self.autonomy.transmit(i, k_idx, 0.12);
                         self.emote[i] = ReactionEmote::Trade;
                         self.emote_timer[i] = 2.8;
                         self.emote[k_idx] = ReactionEmote::Trade;
@@ -1739,6 +1998,8 @@ impl BeingsWorld {
                             self.mem_food_y[i] = self.y[i];
                             self.mem_food_str[i] = 1.0;
                             reward += 0.85;
+                            self.autonomy
+                                .record(i, Outcome::Ate, autonomy_day, 1.2);
                         }
                     }
                 } else if self.energy[i] < self.max_energy[i] * 0.94 {
@@ -1747,6 +2008,10 @@ impl BeingsWorld {
                         self.energy[i] = (self.energy[i] + eaten * 98.0).min(self.max_energy[i]);
                         self.food_inv[i] = (self.food_inv[i] + eaten * 3.5).min(14.0);
                         self.food_eaten[i] += eaten;
+                        if eaten > 0.01 && dec.freshly_thought {
+                            self.autonomy
+                                .record(i, Outcome::Ate, autonomy_day, 0.5);
+                        }
                         if planet.biomass[planet.idx_at(self.x[i], self.y[i])] > 0.35 {
                             self.mem_food_x[i] = self.x[i];
                             self.mem_food_y[i] = self.y[i];
@@ -1843,8 +2108,20 @@ impl BeingsWorld {
                         .push_back(format!("[Yr {:.1}] Had child {} at home", year, child_name));
                 }
 
+                self.autonomy
+                    .record(i, Outcome::ChildBorn, autonomy_day, 1.5);
                 let parent_policy = self.social_policies[i].clone();
                 let child_policy = parent_policy.mutated(&mut self.rng);
+                let child_mind = self
+                    .autonomy
+                    .child_seed(i)
+                    .unwrap_or(MindSeed {
+                        goals: [1.0; crate::sim::autonomy::GOAL_COUNT],
+                        ambition: 0.1,
+                        aspiration: crate::sim::autonomy::Aspiration::Steward,
+                        culture_openness: 0.5,
+                        conviction: 0.0,
+                    });
                 newborns.push((
                     child_name,
                     child_pers,
@@ -1866,6 +2143,7 @@ impl BeingsWorld {
                     self.home_id[i],
                     birth_msg,
                     child_policy,
+                    child_mind,
                 ));
             }
 
@@ -1962,6 +2240,7 @@ impl BeingsWorld {
                 self.prey_hunted.swap_remove(i);
                 self.offspring_count.swap_remove(i);
                 self.last_outputs.swap_remove(i);
+                self.autonomy.remove(i);
                 self.total_deaths += 1;
             }
         }
@@ -1987,11 +2266,12 @@ impl BeingsWorld {
             hid,
             bmsg,
             policy,
+            child_mind,
         ) in newborns
         {
             self.push_being(
                 nm, pers, cult, er, px, py, ang, e, max_e, gen, g, b, lex, proto_lex, rec_imm,
-                disc, tid, hid, bmsg,
+                disc, tid, hid, bmsg, Some(child_mind),
             );
             let last = self.ids.len() - 1;
             self.social_policies[last] = policy;
@@ -2179,7 +2459,26 @@ impl BeingsWorld {
         let brain = (self.brains[idx].complexity_score() / 45.0).clamp(0.0, 0.35);
         let wealth = (self.wealth[idx] / 40.0).clamp(0.0, 0.25);
         let age = if self.age_days[idx] > 20.0 { 0.08 } else { 0.0 };
-        (personality + brain + wealth + age).clamp(0.0, 1.0)
+        let learned = self.autonomy.ambition(idx) * 0.35;
+        (personality + brain + wealth + age + learned).clamp(0.0, 1.0)
+    }
+
+    /// Learned aspiration used by the civilization layer for role hints,
+    /// elections and public biographies.
+    pub fn aspiration_of(&self, idx: usize) -> crate::sim::autonomy::Aspiration {
+        self.autonomy.aspiration(idx)
+    }
+
+    pub fn goal_weight_of(&self, idx: usize, goal: crate::sim::autonomy::Goal) -> f32 {
+        self.autonomy.goal_weight(idx, goal)
+    }
+
+    pub fn leadership_score_of(&self, idx: usize) -> f32 {
+        self.autonomy.leadership_score(idx)
+    }
+
+    pub fn preferred_role_of(&self, idx: usize) -> Option<CitizenRole> {
+        self.autonomy.preferred_role(idx)
     }
 
     pub fn smartest_being_id(&self) -> Option<u64> {

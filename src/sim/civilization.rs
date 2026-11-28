@@ -1,3 +1,4 @@
+use crate::sim::autonomy::{Aspiration, Goal, Outcome};
 use crate::sim::beings::{BeingsWorld, Personality};
 use crate::sim::brain::Discovery;
 use crate::sim::economy::{
@@ -1190,22 +1191,29 @@ impl CivilizationSystem {
                     beings.school_archive_mask[m_idx] = 0;
                 }
                 let disc = beings.discoveries[m_idx];
-                beings.role[m_idx] =
-                    if beings.carried_mats[m_idx] > 2.5 || beings.build_intent[m_idx] {
-                        CitizenRole::Builder
-                    } else if (disc & (Discovery::Herbalism as u16)) != 0 && sick_in_tribe > 0 {
-                        CitizenRole::Healer
-                    } else if beings.studying_at_school[m_idx]
-                        || beings.education_level[m_idx] > 0.45
-                        || (t.labs > 0 && beings.education_level[m_idx] > 0.30)
-                        || (t.schools > 0 && beings.education_level[m_idx] > 0.36)
-                        || disc.count_ones() >= 3
-                        || beings.personality[m_idx] == Personality::Curious
-                    {
-                        CitizenRole::Scholar
-                    } else {
-                        CitizenRole::Forager
-                    };
+                let aspiration = beings.aspiration_of(m_idx);
+                let learned_learn = beings.goal_weight_of(m_idx, Goal::Learn);
+                let preferred = beings.preferred_role_of(m_idx);
+                beings.role[m_idx] = if beings.carried_mats[m_idx] > 2.5
+                    || beings.build_intent[m_idx]
+                {
+                    CitizenRole::Builder
+                } else if (disc & (Discovery::Herbalism as u16)) != 0 && sick_in_tribe > 0 {
+                    CitizenRole::Healer
+                } else if aspiration == Aspiration::Scientist
+                    || (aspiration == Aspiration::Leader && beings.education_level[m_idx] > 0.35)
+                    || learned_learn > 1.25
+                    || beings.studying_at_school[m_idx]
+                    || beings.education_level[m_idx] > 0.45
+                    || (t.labs > 0 && beings.education_level[m_idx] > 0.30)
+                    || (t.schools > 0 && beings.education_level[m_idx] > 0.36)
+                    || disc.count_ones() >= 3
+                    || beings.personality[m_idx] == Personality::Curious
+                {
+                    CitizenRole::Scholar
+                } else {
+                    preferred.unwrap_or(CitizenRole::Forager)
+                };
             }
 
             // Assign real workplaces in non-home buildings. Assignments are
@@ -1596,6 +1604,15 @@ impl CivilizationSystem {
             let sick_ratio = sick_in_tribe as f32 / members.len() as f32;
             let target_approval = (0.92 - hunger_ratio * 0.6 - sick_ratio * 0.5).clamp(0.15, 0.98);
             t.approval = t.approval * 0.96 + target_approval * 0.04;
+            for &m_idx in &members {
+                beings.autonomy.observe_society(
+                    m_idx,
+                    t.approval,
+                    hunger_ratio,
+                    sick_ratio,
+                    dt_days,
+                );
+            }
 
             t.election_timer_days -= dt_days;
             if t.election_timer_days <= 0.0 {
@@ -1607,18 +1624,30 @@ impl CivilizationSystem {
                 let mut best_protector = (members[0], -1.0_f32);
 
                 for &m_idx in &members {
+                    let lead = beings.leadership_score_of(m_idx);
+                    let asp = beings.aspiration_of(m_idx);
                     let s_score = beings.brains[m_idx].complexity_score()
-                        + beings.discoveries[m_idx].count_ones() as f32 * 3.0;
+                        + beings.discoveries[m_idx].count_ones() as f32 * 3.0
+                        + lead * 2.0
+                        + if asp == Aspiration::Scientist { 2.0 } else { 0.0 };
                     if s_score > best_scholar.1 {
                         best_scholar = (m_idx, s_score);
                     }
-                    let f_score =
-                        beings.food_eaten[m_idx] + beings.offspring_count[m_idx] as f32 * 2.0;
+                    let f_score = beings.food_eaten[m_idx]
+                        + beings.offspring_count[m_idx] as f32 * 2.0
+                        + lead * 1.5
+                        + if asp == Aspiration::Steward { 1.5 } else { 0.0 };
                     if f_score > best_provider.1 {
                         best_provider = (m_idx, f_score);
                     }
                     let p_score = beings.prey_hunted[m_idx] as f32 * 4.0
-                        + beings.genome[m_idx].immunity_gene * 10.0;
+                        + beings.genome[m_idx].immunity_gene * 10.0
+                        + lead
+                        + if asp == Aspiration::Revolutionary {
+                            2.5
+                        } else {
+                            0.0
+                        };
                     if p_score > best_protector.1 {
                         best_protector = (m_idx, p_score);
                     }
@@ -1708,6 +1737,17 @@ impl CivilizationSystem {
                 t.leader_id = Some(beings.ids[winner_idx]);
                 t.policy = new_policy;
                 t.tax_rate = if t.approval < 0.45 { 0.42 } else { 0.62 };
+                // Winning office is a real status outcome: it raises learned
+                // ambition and is remembered by the winner.
+                beings
+                    .autonomy
+                    .record(winner_idx, Outcome::Promoted, year * 365.25, 1.5);
+                let asp_name = beings.aspiration_of(winner_idx).name();
+                beings.add_bio(
+                    winner_idx,
+                    year,
+                    format!("Elected leader of {} ({})", t.name, asp_name),
+                );
                 if !authoritarian.contains(&t.id) {
                     if sick_ratio > 0.45 || hunger_ratio > 0.55 {
                         t.gov_type = GovType::EmergencyRule;
@@ -2240,6 +2280,14 @@ impl CivilizationSystem {
                     t.gov_type = Self::gov_from_regime(regime);
                     if let Some(id) = leader_id {
                         t.leader_id = Some(id);
+                        if let Some(idx) = beings.index_of_id(id) {
+                            beings.autonomy.record(
+                                idx,
+                                Outcome::Promoted,
+                                year * 365.25,
+                                1.0,
+                            );
+                        }
                     }
                     if regime.is_authoritarian() {
                         t.tax_rate = (t.tax_rate + 0.12).min(0.88);
@@ -2253,8 +2301,19 @@ impl CivilizationSystem {
                     format!("🏛 {} is now a {}", name, regime.name()),
                 );
             }
-            InstitutionEvent::Coup { tribe_id, success, .. } => {
+            InstitutionEvent::Coup { tribe_id, success, new_leader, .. } => {
                 if success {
+                    if let Some(id) = new_leader {
+                        if let Some(idx) = beings.index_of_id(id) {
+                            beings.autonomy.record(
+                                idx,
+                                Outcome::Promoted,
+                                year * 365.25,
+                                2.0,
+                            );
+                            beings.add_bio(idx, year, "Seized power in a coup".to_string());
+                        }
+                    }
                     self.push_log(
                         year,
                         format!("👑 A coup seized power in {}", self.tribe_name(tribe_id)),
@@ -2264,8 +2323,36 @@ impl CivilizationSystem {
             InstitutionEvent::Revolution {
                 tribe_id,
                 success,
+                new_leader,
                 ..
             } => {
+                for i in 0..beings.len() {
+                    if beings.tribe_id[i] == Some(tribe_id) {
+                        beings.autonomy.record(
+                            i,
+                            Outcome::Revolution,
+                            year * 365.25,
+                            if success { 1.0 } else { -0.6 },
+                        );
+                    }
+                }
+                if success {
+                    if let Some(id) = new_leader {
+                        if let Some(idx) = beings.index_of_id(id) {
+                            beings.autonomy.record(
+                                idx,
+                                Outcome::Promoted,
+                                year * 365.25,
+                                2.0,
+                            );
+                            beings.add_bio(
+                                idx,
+                                year,
+                                "Rose from the revolution to lead".to_string(),
+                            );
+                        }
+                    }
+                }
                 self.push_log(
                     year,
                     format!(
