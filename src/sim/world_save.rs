@@ -54,7 +54,7 @@ use crate::sim::infrastructure::{
 use crate::sim::institutions::{Institutions, Laws, Polity, Regime};
 use crate::sim::knowledge::{Book, KnowledgeWorld, Library, ACADEMY_SHELVES};
 use crate::sim::language::{CommContext, LanguageTracker, Lexicon, WordEntryStats, SYLLABLES};
-use crate::sim::planet::{GRID_H, GRID_W};
+use crate::sim::planet::{BridgeSpan, CrossingKind, GRID_H, GRID_W, MAX_BRIDGE_SPANS};
 use crate::sim::proto_language::{
     ContextVec, LexEntry, ProtoLexicon, SoundSeq, CONTEXT_DIM, MAX_ENTRIES, MAX_SEQ, PHONEMES,
 };
@@ -93,10 +93,12 @@ pub const WORLD_MAGIC: &[u8; 8] = b"GENWRLD1";
 /// and colony equipment/knowledge. v7 adds full climate episodes and the
 /// physical library/book knowledge layer. v8 adds the per-tile road surface
 /// class plus autonomy minds, the infrastructure graph, agriculture and
-/// underground mining state. v1-v7 files remain readable; old roads are
-/// re-derivable from their wear strength, missing extensions start empty and
-/// old saves re-derive technology conservatively from real institutions.
-pub const WORLD_VERSION: u16 = 8;
+/// underground mining state. v9 adds explicit bridge/ford crossing tiles and
+/// bounded world-space bridge spans. v1-v8 files remain readable; old roads
+/// are re-derivable from their wear strength, missing extensions start empty,
+/// old saves have no crossings, and old saves re-derive technology
+/// conservatively from real institutions.
+pub const WORLD_VERSION: u16 = 9;
 const MIN_WORLD_VERSION: u16 = 1;
 /// First version whose buildings carry the extended multi-tile block.
 const BUILDING_STATE_VERSION: u16 = 3;
@@ -118,6 +120,8 @@ const ROAD_SURFACE_VERSION: u16 = 8;
 /// the fixed v8 stream order is: road surface, then autonomy, infrastructure,
 /// agriculture and finally the underground mining state.
 const AUTONOMY_INFRA_AGRI_UNDERGROUND_VERSION: u16 = 8;
+/// First version with explicit bridge/ford crossing tiles and bridge spans.
+const BRIDGE_CROSSING_VERSION: u16 = 9;
 const END_MAGIC: &[u8; 4] = b"ENDW";
 
 const MAX_BEINGS: usize = 200_000;
@@ -671,9 +675,13 @@ fn write_planet<W: Write>(e: &mut Enc<W>, sim: &Simulation, version: u16) -> std
         || sim.planet.moisture.len() != expected
         || sim.planet.road.len() != expected
         || sim.planet.road_surface.len() != expected
+        || sim.planet.crossing.len() != expected
         || sim.planet.ore.len() != expected
     {
         return Err(invalid("planet layers are not grid sized"));
+    }
+    if sim.planet.bridges.len() > MAX_BRIDGE_SPANS {
+        return Err(invalid("planet bridge span list exceeds its bound"));
     }
     e.f64(sim.planet.total_biomass)?;
     e.f32(sim.planet.mean_surface_temp_c)?;
@@ -692,6 +700,19 @@ fn write_planet<W: Write>(e: &mut Enc<W>, sim: &Simulation, version: u16) -> std
     if version >= ROAD_SURFACE_VERSION {
         e.u32(sim.planet.road_surface.len() as u32)?;
         e.bytes(&sim.planet.road_surface)?;
+    }
+    if version >= BRIDGE_CROSSING_VERSION {
+        e.u32(sim.planet.crossing.len() as u32)?;
+        e.bytes(&sim.planet.crossing)?;
+        e.u32(sim.planet.bridges.len() as u32)?;
+        for span in &sim.planet.bridges {
+            e.f32(span.ax)?;
+            e.f32(span.ay)?;
+            e.f32(span.bx)?;
+            e.f32(span.by)?;
+            e.u8(span.kind as u8)?;
+            e.u8(span.surface)?;
+        }
     }
     Ok(())
 }
@@ -743,6 +764,39 @@ fn read_planet<R: Read>(d: &mut Dec<R>, sim: &mut Simulation, version: u16) -> s
                 }
             })
             .collect();
+    }
+    if version >= BRIDGE_CROSSING_VERSION {
+        sim.planet.crossing =
+            d.u8_exact(expected, "planet crossing layer size mismatch")?;
+        let count = d.u32()? as usize;
+        if count > MAX_BRIDGE_SPANS {
+            return Err(invalid("bridge span count exceeds its bound"));
+        }
+        let mut spans = Vec::with_capacity(count);
+        for _ in 0..count {
+            let ax = sanitize(d.f32()?, -(GRID_W as f32) * 2.0, GRID_W as f32 * 3.0);
+            let ay = sanitize(d.f32()?, 0.0, (GRID_H - 1) as f32);
+            let bx = sanitize(d.f32()?, -(GRID_W as f32) * 2.0, GRID_W as f32 * 3.0);
+            let by = sanitize(d.f32()?, 0.0, (GRID_H - 1) as f32);
+            let kind = CrossingKind::from_u8(d.u8()?);
+            let surface = d.u8()?.min(5);
+            if kind.is_crossing() {
+                spans.push(BridgeSpan {
+                    ax,
+                    ay,
+                    bx,
+                    by,
+                    kind,
+                    surface,
+                });
+            }
+        }
+        sim.planet.bridges = spans;
+    } else {
+        // Pre-v9 saves never contained crossings; roads simply stop at the
+        // bank until a new link is built.
+        sim.planet.crossing = vec![0; expected];
+        sim.planet.bridges.clear();
     }
     Ok(())
 }
@@ -6592,6 +6646,44 @@ mod tests {
 
         advance_frames(&mut loaded, 20);
         assert_eq!(loaded.underground.entrance_count(), 1);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// v9 crossing tiles and bounded bridge spans survive a save/load cycle.
+    #[test]
+    fn v9_bridge_and_ford_state_round_trips() {
+        use crate::sim::planet::{BridgeSpan, CrossingKind, RoadSurface};
+
+        let path = temp_path("v9_bridges");
+        let mut sim = sample_sim();
+        let idx = sim.planet.idx_at(144.0, 233.0);
+        sim.planet.crossing[idx] = CrossingKind::SteelBridge as u8;
+        let ford = sim.planet.idx_at(150.0, 233.0);
+        sim.planet.crossing[ford] = CrossingKind::Ford as u8;
+        sim.planet.bridges.push(BridgeSpan {
+            ax: 140.0,
+            ay: 233.0,
+            bx: 149.0,
+            by: 233.0,
+            kind: CrossingKind::SteelBridge,
+            surface: RoadSurface::Asphalt as u8,
+        });
+
+        save_world(&path, &sim).expect("save world");
+        let mut loaded = Simulation::new_fresh(sim.seed);
+        load_world(&path, &mut loaded).expect("load world");
+
+        assert_eq!(
+            loaded.planet.crossing[idx],
+            CrossingKind::SteelBridge as u8
+        );
+        assert_eq!(loaded.planet.crossing[ford], CrossingKind::Ford as u8);
+        assert_eq!(loaded.planet.bridges.len(), 1);
+        let span = loaded.planet.bridges[0];
+        assert_eq!(span.kind, CrossingKind::SteelBridge);
+        assert_eq!(span.surface, RoadSurface::Asphalt as u8);
+        assert!((span.ax - 140.0).abs() < 1e-5);
+        assert!((span.bx - 149.0).abs() < 1e-5);
         let _ = std::fs::remove_file(&path);
     }
 

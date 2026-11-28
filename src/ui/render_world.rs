@@ -7,7 +7,7 @@ use crate::sim::espionage::SpyState;
 use crate::sim::fauna::{FaunaState, FaunaWorld, Species};
 use crate::sim::hazards::HazardsSystem;
 use crate::sim::language::CommContext;
-use crate::sim::planet::{Biome, Planet, GRID_H, GRID_W};
+use crate::sim::planet::{Biome, BridgeSpan, CrossingKind, Planet, GRID_H, GRID_W};
 use crate::sim::space::{OffworldBldKind, SpaceProgram};
 use crate::sim::terrain_25d::{
     plan_columns, sample_column, SunLight, TerrainLayer, TerrainLod, TileView, YSortKey,
@@ -353,6 +353,10 @@ pub fn draw_trees(
     view_rect: Rect,
     zoom: f32,
 ) {
+    // Bridges/fords are map infrastructure, not village decoration: they are
+    // visible at every zoom and are drawn before the tree pass so trees never
+    // cover a deck.
+    draw_bridges(painter, planet, map_rect, view_rect, zoom);
     if zoom < 4.5 {
         return;
     }
@@ -518,6 +522,320 @@ fn draw_ground_details(
             let rect = tile_sprite_rect(map_rect, ground, detail_tiles, zoom);
             painter.image(frame.texture.id(), rect, frame.uv, Color32::WHITE);
         }
+    }
+}
+
+/// Screen geometry of one bridge/ford span. Everything is expressed in
+/// `tiles * zoom`, so the structure grows and shrinks exactly with the camera.
+#[derive(Clone, Debug, PartialEq)]
+pub struct BridgeGeometry {
+    pub a: Pos2,
+    pub b: Pos2,
+    pub dir: Vec2,
+    pub perp: Vec2,
+    pub half_width: f32,
+    pub deck: [Pos2; 4],
+    pub rail_left: [Pos2; 2],
+    pub rail_right: [Pos2; 2],
+    pub piers: Vec<Pos2>,
+    pub length_tiles: f32,
+}
+
+/// Pure, deterministic bridge geometry for a given span, map rectangle and
+/// zoom. No frame time or RNG enters this function, which is what makes the
+/// world-space bridge layer reproducible between frames and reloads.
+pub fn bridge_screen_geometry(
+    span: &BridgeSpan,
+    map_rect: Rect,
+    zoom: f32,
+) -> BridgeGeometry {
+    bridge_screen_geometry_shifted(span, map_rect, zoom, 0.0)
+}
+
+fn bridge_screen_geometry_shifted(
+    span: &BridgeSpan,
+    map_rect: Rect,
+    zoom: f32,
+    x_shift_px: f32,
+) -> BridgeGeometry {
+    let world_w = GRID_W as f32;
+    let ax = span.ax.rem_euclid(world_w);
+    let mut bx = span.bx.rem_euclid(world_w);
+    let half_world = world_w * 0.5;
+    if bx - ax > half_world {
+        bx -= world_w;
+    } else if ax - bx > half_world {
+        bx += world_w;
+    }
+    let a = Pos2::new(
+        map_rect.left() + ax * zoom + x_shift_px,
+        map_rect.top() + span.ay * zoom,
+    );
+    let b = Pos2::new(
+        map_rect.left() + bx * zoom + x_shift_px,
+        map_rect.top() + span.by * zoom,
+    );
+    let delta = b - a;
+    let len_px = delta.length().max(0.0001);
+    let dir = delta / len_px;
+    let perp = Vec2::new(-dir.y, dir.x);
+
+    let width_tiles = match span.kind {
+        CrossingKind::Ford => span.surface_kind().width_tiles().max(1.4),
+        _ => span.surface_kind().width_tiles().max(1.8),
+    };
+    let half_width = (width_tiles * 0.5 * zoom).max(0.65);
+    let deck = [
+        a + perp * half_width,
+        a - perp * half_width,
+        b - perp * half_width,
+        b + perp * half_width,
+    ];
+    let rail = half_width + (zoom * 0.10).clamp(0.4, 1.6);
+    let rail_left = [a + perp * rail, b + perp * rail];
+    let rail_right = [a - perp * rail, b - perp * rail];
+
+    let spacing = match span.kind {
+        CrossingKind::Ford => 1.1,
+        CrossingKind::LogBridge => 1.6,
+        CrossingKind::StoneBridge => 2.2,
+        CrossingKind::SteelBridge => 3.4,
+        CrossingKind::None => 2.4,
+    };
+    let interior = span.length_tiles().max(0.0);
+    let count = ((interior / spacing).floor() as usize).clamp(0, 24);
+    let mut piers = Vec::with_capacity(count);
+    for i in 1..=count {
+        let t = i as f32 / (count + 1) as f32;
+        piers.push(a + delta * t);
+    }
+
+    BridgeGeometry {
+        a,
+        b,
+        dir,
+        perp,
+        half_width,
+        deck,
+        rail_left,
+        rail_right,
+        piers,
+        length_tiles: interior,
+    }
+}
+
+/// Draw every bridge/ford spanning the visible map. Spans are bounded, so the
+/// pass cost is independent of the number of road tiles, and a span is only
+/// detailed when it intersects the view.
+pub fn draw_bridges(
+    painter: &egui::Painter,
+    planet: &Planet,
+    map_rect: Rect,
+    view_rect: Rect,
+    zoom: f32,
+) {
+    if planet.bridges.is_empty() || zoom <= 0.0 {
+        return;
+    }
+    let map_w_px = GRID_W as f32 * zoom;
+    let view = view_rect.expand(8.0);
+    for span in &planet.bridges {
+        if !span.kind.is_crossing() {
+            continue;
+        }
+        // A corrupt/absurd span must not produce a map-crossing diagonal.
+        if !span.ax.is_finite()
+            || !span.ay.is_finite()
+            || !span.bx.is_finite()
+            || !span.by.is_finite()
+            || span.length_tiles() > 64.0
+        {
+            continue;
+        }
+        // Draw the primary copy and the wrap copies. Only the copy that
+        // intersects the view emits geometry, so seam bridges stay seamless.
+        for &shift in &[0.0f32, -map_w_px, map_w_px] {
+            let g = bridge_screen_geometry_shifted(span, map_rect, zoom, shift);
+            let bounds = Rect::from_two_pos(g.a, g.b).expand(g.half_width + 4.0);
+            if !view.intersects(bounds) {
+                continue;
+            }
+            draw_bridge_geometry(painter, span, &g, zoom);
+        }
+    }
+}
+
+fn draw_bridge_geometry(
+    painter: &egui::Painter,
+    span: &BridgeSpan,
+    g: &BridgeGeometry,
+    zoom: f32,
+) {
+    let edge_w = (zoom * 0.09).clamp(0.7, 2.0);
+    let rail_w = (zoom * 0.075).clamp(0.7, 2.0);
+
+    if span.kind == CrossingKind::Ford {
+        // A translucent wet band plus exposed stepping stones. The terrain
+        // texture already tints the tiles pale; this makes the passage legible
+        // at close zoom without pretending it is a deck.
+        painter.add(egui::Shape::convex_polygon(
+            g.deck.to_vec(),
+            Color32::from_rgba_unmultiplied(126, 186, 208, 86),
+            Stroke::new(edge_w * 0.5, Color32::from_rgba_unmultiplied(96, 150, 176, 120)),
+        ));
+        let stone = (zoom * 0.20).clamp(0.8, 3.6);
+        for p in &g.piers {
+            painter.circle_filled(*p, stone, Color32::from_rgb(112, 116, 106));
+            painter.circle_filled(
+                *p + Vec2::new(-stone * 0.28, -stone * 0.22),
+                stone * 0.48,
+                Color32::from_rgb(174, 180, 164),
+            );
+        }
+        return;
+    }
+
+    let (deck, edge, rail_col, support) = match span.kind {
+        CrossingKind::LogBridge => (
+            Color32::from_rgb(116, 82, 50),
+            Color32::from_rgb(62, 42, 26),
+            Color32::from_rgb(86, 58, 34),
+            Color32::from_rgb(58, 40, 24),
+        ),
+        CrossingKind::StoneBridge => (
+            Color32::from_rgb(150, 146, 136),
+            Color32::from_rgb(78, 76, 70),
+            Color32::from_rgb(122, 118, 108),
+            Color32::from_rgb(96, 94, 88),
+        ),
+        CrossingKind::SteelBridge => (
+            Color32::from_rgb(88, 94, 100),
+            Color32::from_rgb(42, 46, 52),
+            Color32::from_rgb(58, 64, 70),
+            Color32::from_rgb(52, 56, 62),
+        ),
+        CrossingKind::Ford | CrossingKind::None => (
+            Color32::from_rgb(116, 82, 50),
+            Color32::from_rgb(62, 42, 26),
+            Color32::from_rgb(86, 58, 34),
+            Color32::from_rgb(58, 40, 24),
+        ),
+    };
+
+    // Water shadow under the deck gives the structure a little volume.
+    let shadow = g.deck.map(|p| p + Vec2::new(zoom * 0.10, zoom * 0.18));
+    painter.add(egui::Shape::convex_polygon(
+        shadow.to_vec(),
+        Color32::from_black_alpha(48),
+        Stroke::NONE,
+    ));
+
+    // Supports/piers: transverse bars under the deck. Painted before the deck
+    // so their tips read as abutments on both sides.
+    let support_w = match span.kind {
+        CrossingKind::SteelBridge => (zoom * 0.16).clamp(1.0, 3.4),
+        CrossingKind::StoneBridge => (zoom * 0.22).clamp(1.0, 4.0),
+        _ => (zoom * 0.18).clamp(1.0, 3.2),
+    };
+    for p in &g.piers {
+        let reach = g.half_width * 1.08;
+        painter.line_segment(
+            [*p + g.perp * reach, *p - g.perp * reach],
+            Stroke::new(support_w, support),
+        );
+    }
+    // Bank abutments.
+    for &end in &[g.a, g.b] {
+        painter.line_segment(
+            [
+                end + g.perp * (g.half_width * 1.16),
+                end - g.perp * (g.half_width * 1.16),
+            ],
+            Stroke::new(support_w * 1.15, support),
+        );
+    }
+
+    painter.add(egui::Shape::convex_polygon(
+        g.deck.to_vec(),
+        deck,
+        Stroke::new(edge_w, edge),
+    ));
+
+    // Railings run outside the deck on both sides.
+    painter.line_segment(
+        [g.rail_left[0], g.rail_left[1]],
+        Stroke::new(rail_w, rail_col),
+    );
+    painter.line_segment(
+        [g.rail_right[0], g.rail_right[1]],
+        Stroke::new(rail_w, rail_col),
+    );
+
+    if zoom < 2.6 {
+        return;
+    }
+    match span.kind {
+        CrossingKind::LogBridge => {
+            // Cross planks.
+            let planks = ((g.length_tiles / 0.55).floor() as usize).clamp(1, 48);
+            let plank_w = (zoom * 0.045).clamp(0.5, 1.2);
+            for i in 1..planks {
+                let t = i as f32 / planks as f32;
+                let c = g.a + (g.b - g.a) * t;
+                painter.line_segment(
+                    [
+                        c + g.perp * (g.half_width * 0.92),
+                        c - g.perp * (g.half_width * 0.92),
+                    ],
+                    Stroke::new(plank_w, edge),
+                );
+            }
+        }
+        CrossingKind::StoneBridge => {
+            // Masonry seams and a lighter parapet highlight.
+            let seams = ((g.length_tiles / 1.8).floor() as usize).clamp(1, 16);
+            for i in 1..seams {
+                let t = i as f32 / seams as f32;
+                let c = g.a + (g.b - g.a) * t;
+                painter.line_segment(
+                    [
+                        c + g.perp * (g.half_width * 0.88),
+                        c - g.perp * (g.half_width * 0.88),
+                    ],
+                    Stroke::new((zoom * 0.04).clamp(0.5, 1.0), edge),
+                );
+            }
+        }
+        CrossingKind::SteelBridge => {
+            // Truss diagonals between the railings.
+            let bays = ((g.length_tiles / 1.5).floor() as usize).clamp(1, 24);
+            let truss_w = (zoom * 0.045).clamp(0.5, 1.2);
+            for i in 0..bays {
+                let t0 = i as f32 / bays as f32;
+                let t1 = (i + 1) as f32 / bays as f32;
+                let p0 = g.a + (g.b - g.a) * t0;
+                let p1 = g.a + (g.b - g.a) * t1;
+                painter.line_segment(
+                    [
+                        p0 + g.perp * (g.half_width * 0.96),
+                        p1 - g.perp * (g.half_width * 0.96),
+                    ],
+                    Stroke::new(truss_w, rail_col),
+                );
+            }
+        }
+        CrossingKind::Ford | CrossingKind::None => {}
+    }
+
+    // A subtle deck highlight follows the upstream rail at close zoom.
+    if zoom >= 4.0 {
+        painter.line_segment(
+            [
+                g.rail_left[0] + Vec2::new(0.0, rail_w * 0.6),
+                g.rail_left[1] + Vec2::new(0.0, rail_w * 0.6),
+            ],
+            Stroke::new((rail_w * 0.5).max(0.4), Color32::from_rgba_unmultiplied(255, 255, 255, 38)),
+        );
     }
 }
 
@@ -3357,6 +3675,44 @@ pub fn draw_weather_overlay(
 mod tests {
     use super::*;
     use crate::ui::pixel_sprites::SpriteFrame;
+
+    #[test]
+    fn bridge_geometry_is_deterministic_and_scales_with_zoom() {
+        use crate::sim::planet::{BridgeSpan, CrossingKind, RoadSurface, GRID_H, GRID_W};
+        let span = BridgeSpan {
+            ax: 100.0,
+            ay: 80.0,
+            bx: 108.0,
+            by: 80.0,
+            kind: CrossingKind::SteelBridge,
+            surface: RoadSurface::Paved as u8,
+        };
+        let map = Rect::from_min_size(
+            Pos2::ZERO,
+            Vec2::new(GRID_W as f32 * 2.0, GRID_H as f32 * 2.0),
+        );
+        let a = bridge_screen_geometry(&span, map, 2.0);
+        let b = bridge_screen_geometry(&span, map, 2.0);
+        assert_eq!(a, b, "bridge geometry must be frame-deterministic");
+        assert!(a.piers.len() <= 24, "pier count must stay bounded");
+        assert!((a.a.x - 200.0).abs() < 1e-4);
+        assert!((a.a.y - 160.0).abs() < 1e-4);
+
+        let zoomed = bridge_screen_geometry(&span, map, 4.0);
+        assert!((zoomed.half_width - a.half_width * 2.0).abs() < 1e-3);
+        assert!((zoomed.deck[0].y - a.deck[0].y * 2.0).abs() < 1e-2);
+        assert!((zoomed.length_tiles - 8.0).abs() < 1e-3);
+
+        // A span drawn across the wrap seam still produces a short deck, not a
+        // diagonal across the whole map.
+        let seam = BridgeSpan {
+            ax: 1279.0,
+            bx: 2.0,
+            ..span
+        };
+        let g = bridge_screen_geometry(&seam, map, 2.0);
+        assert!(g.length_tiles < 6.0, "seam span length {}", g.length_tiles);
+    }
 
     #[test]
     fn construction_crop_anchors_to_foundation() {
