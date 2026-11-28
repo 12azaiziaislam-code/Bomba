@@ -157,12 +157,39 @@ pub fn draw_villages_and_buildings(
                     continue;
                 }
                 let tex = atlas.building_tex(b.kind, t.culture);
+                painter.rect_filled(
+                    Rect::from_center_size(
+                        bp + Vec2::new(b_sz.x * 0.04, b_sz.y * 0.42),
+                        Vec2::new(b_sz.x * 0.92, b_sz.y * 0.22),
+                    ),
+                    b_sz.x * 0.16,
+                    Color32::from_black_alpha(70),
+                );
                 painter.image(
                     tex.id(),
                     Rect::from_center_size(bp, b_sz),
                     UV_NORMAL,
                     Color32::WHITE,
                 );
+
+                // Faction banner: the same architecture, visibly owned by a
+                // different civilization.
+                if zoom >= 3.6 {
+                    let pole = bp + Vec2::new(b_sz.x * 0.40, -b_sz.y * 0.48);
+                    let pole_base = pole + Vec2::new(0.0, b_sz.y * 0.24);
+                    painter.line_segment(
+                        [pole, pole_base],
+                        Stroke::new(1.2, Color32::from_rgb(74, 62, 48)),
+                    );
+                    painter.rect_filled(
+                        Rect::from_min_size(
+                            pole + Vec2::new(0.0, 1.0),
+                            Vec2::new((b_sz.x * 0.22).max(3.0), (b_sz.y * 0.12).max(2.0)),
+                        ),
+                        0.0,
+                        col,
+                    );
+                }
 
                 // South-facing entrance: the door is a real meeting point for
                 // home-bound citizens, not the building's center.
@@ -215,6 +242,25 @@ pub fn draw_villages_and_buildings(
                         0.0,
                         Color32::from_rgb(120, 220, 120),
                     );
+                    for k in 0..3 {
+                        let phase =
+                            (anim_time * 1.7 + k as f32 * 0.37 + b.id as f32 * 0.11).fract();
+                        let dust = bp
+                            + Vec2::new(
+                                (k as f32 - 1.0) * b_sz.x * 0.18,
+                                b_sz.y * 0.36 - phase * b_sz.y * 0.32,
+                            );
+                        painter.circle_filled(
+                            dust,
+                            (1.0 + phase * 2.2).max(1.0),
+                            Color32::from_rgba_unmultiplied(
+                                196,
+                                178,
+                                148,
+                                ((1.0 - phase) * 80.0) as u8,
+                            ),
+                        );
+                    }
                 }
 
                 // Animated warm firelight on Hearths & drifting chimney smoke on Houses/Workshops!
@@ -423,6 +469,11 @@ pub fn draw_humanoids(
             continue;
         }
         let pos = Pos2::new(sx, sy);
+        painter.circle_filled(
+            pos + Vec2::new(0.0, sz.y * 0.42),
+            (sz.x * 0.32).max(1.5),
+            Color32::from_black_alpha(55),
+        );
         let is_sick = beings.infection_strain[i].is_some();
 
         if show_signals_and_vision && zoom >= 7.0 && beings.speaking[i] {
