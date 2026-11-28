@@ -422,8 +422,8 @@ impl Library {
 #[derive(Clone, Debug)]
 pub struct KnowledgeWorld {
     pub libraries: Vec<Library>,
-    next_library_id: u32,
-    next_book_id: u32,
+    pub(crate) next_library_id: u32,
+    pub(crate) next_book_id: u32,
     pub total_books_written: u64,
     pub total_books_copied: u64,
     pub total_books_lost: u64,
