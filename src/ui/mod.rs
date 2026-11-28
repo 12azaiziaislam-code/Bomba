@@ -6,7 +6,7 @@ use crate::sim::beings::BeingSnapshot;
 use crate::sim::brain::{
     Discovery, NeuralBrain, NodeKind, INPUT_LABELS, NUM_INPUTS, NUM_OUTPUTS, OUTPUT_LABELS,
 };
-use crate::sim::fauna::Species;
+use crate::sim::fauna::{SpatialGrid, Species};
 use crate::sim::hazards::DisasterKind;
 use crate::sim::language::{CommContext, SYLLABLES};
 use crate::sim::planet::{
@@ -75,6 +75,7 @@ pub struct GenesisApp {
     selected_being_id: Option<u64>,
     selected_fauna_id: Option<u64>,
     selected_tribe_id: Option<u32>,
+    selected_building_id: Option<u32>,
     selected_tile: Option<(usize, usize)>,
     follow_selected_being: bool,
 
@@ -139,6 +140,7 @@ impl GenesisApp {
             selected_being_id: None,
             selected_fauna_id: None,
             selected_tribe_id: None,
+            selected_building_id: None,
             selected_tile: None,
             follow_selected_being: false,
             overlay: MapOverlay::Biome,
@@ -860,7 +862,20 @@ impl eframe::App for GenesisApp {
 
                             match self.inspector_tab {
                                 InspectorTab::Entity => {
-                                    if let Some(bid) = self.selected_being_id {
+                                    if let Some(bid) = self.selected_building_id {
+                                        let found = self.sim.civ.tribes.iter().find_map(|t| {
+                                            t.buildings
+                                                .iter()
+                                                .find(|b| b.id == bid)
+                                                .map(|b| (t, b))
+                                        });
+                                        if let Some((t, b)) = found {
+                                            self.draw_building_inspector(ui, t, b);
+                                        } else {
+                                            ui.label("Selected building no longer exists.");
+                                            self.selected_building_id = None;
+                                        }
+                                    } else if let Some(bid) = self.selected_being_id {
                                         if let Some(snap) = self.sim.beings.snapshot_by_id(bid) {
                                             self.draw_being_inspector(ui, &snap);
                                         } else {
@@ -1314,6 +1329,31 @@ impl GenesisApp {
         if self.menu_cfg != before {
             self.persist_menu_settings();
         }
+    }
+
+    fn draw_building_inspector(
+        &self,
+        ui: &mut egui::Ui,
+        t: &crate::sim::civilization::Tribe,
+        b: &crate::sim::civilization::Building,
+    ) {
+        ui.heading(format!("{:?} #{}", b.kind, b.id));
+        ui.label(format!("Settlement: {}", t.name));
+        ui.label(format!("Footprint: {:.1} tiles", b.footprint_tiles));
+        ui.label(format!("Position: ({:.1}, {:.1})", b.x, b.y));
+        ui.label(format!("Residents: {}", b.residents));
+        if b.construction_left > 0.0 {
+            let progress = 1.0 - b.construction_left / b.construction_total.max(0.1);
+            ui.add(
+                egui::ProgressBar::new(progress.clamp(0.0, 1.0))
+                    .text(format!("Under construction {:.0}%", progress * 100.0)),
+            );
+            ui.small(format!("Remaining: {:.1} days", b.construction_left));
+        } else {
+            ui.colored_label(Color32::from_rgb(120, 225, 155), "Complete");
+        }
+        ui.separator();
+        ui.small("Click a citizen or animal to inspect it. Building interiors are the next layer.");
     }
 
     fn draw_being_inspector(&mut self, ui: &mut egui::Ui, snap: &BeingSnapshot) {
@@ -2383,9 +2423,31 @@ impl GenesisApp {
                 self.selected_tile = Some((tx, ty));
 
                 let pick_radius = (16.0 / self.earth_zoom).clamp(1.4, 8.0);
+                self.selected_building_id = None;
+                let mut picked_building: Option<(u32, u32, f32)> = None;
+                for t in &self.sim.civ.tribes {
+                    for b in &t.buildings {
+                        let dx = SpatialGrid::wrapped_dx(wx, b.x);
+                        let dy = wy - b.y;
+                        let d2 = dx * dx + dy * dy;
+                        let reach = pick_radius + b.footprint_tiles * 0.6;
+                        if d2 <= reach * reach
+                            && picked_building.map(|(_, _, bd)| d2 < bd).unwrap_or(true)
+                        {
+                            picked_building = Some((t.id, b.id, d2));
+                        }
+                    }
+                }
                 if let Some(b_idx) = self.sim.beings.find_closest_at(wx, wy, pick_radius) {
                     self.selected_being_id = Some(self.sim.beings.ids[b_idx]);
                     self.selected_fauna_id = None;
+                    self.inspector_tab = InspectorTab::Entity;
+                } else if let Some((tid, bid, _)) = picked_building {
+                    self.selected_tribe_id = Some(tid);
+                    self.selected_building_id = Some(bid);
+                    self.selected_being_id = None;
+                    self.selected_fauna_id = None;
+                    self.follow_selected_being = false;
                     self.inspector_tab = InspectorTab::Entity;
                 } else if let Some(tid) = self.sim.civ.find_tribe_at(wx, wy) {
                     self.selected_tribe_id = Some(tid);
