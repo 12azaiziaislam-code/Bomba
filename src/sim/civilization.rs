@@ -5,10 +5,13 @@ use crate::sim::economy::{
 };
 use crate::sim::fauna::SpatialGrid;
 use crate::sim::institutions::{
-    InstitutionEvent, Institutions, Regime, SocietyInputs, WealthSnapshot,
+    InstitutionEvent, Institutions, Polity, Regime, SocietyInputs, WealthSnapshot,
 };
 use crate::sim::knowledge::{KnowledgeWorld, LIBRARY_WORK_RADIUS, ORAL_TRADITION_MASK};
 use crate::sim::planet::{Biome, Planet, GRID_H, GRID_W};
+use crate::sim::prerequisites::{
+    CivProfile, CivRequirements, CivRequirementsState, GovernmentChange, GovernmentTier, Structure,
+};
 use crate::sim::social::{
     act_term, concept_term, Concept, SocialStats, SpeechAct, TribeLanguage, TribeRelation,
     Utterance, NUM_POLICY_FEATURES,
@@ -44,25 +47,47 @@ impl TechEra {
         }
     }
 
+    /// A discovery only counts as an era transition when its complete
+    /// prerequisite chain is also present. A lucky teaching event or an old
+    /// book cannot hand a village Rocketry while it still lacks Writing,
+    /// Engineering and Chemistry.
     pub fn from_discoveries(mask: u16) -> Self {
-        if (mask & (Discovery::Rocketry as u16)) != 0 {
+        let era_ready = |d: Discovery| discovery_chain_ready(mask, d);
+        if (mask & (Discovery::Rocketry as u16)) != 0 && era_ready(Discovery::Rocketry) {
             TechEra::Aerospace
-        } else if (mask & (Discovery::Computing as u16)) != 0 {
+        } else if (mask & (Discovery::Computing as u16)) != 0 && era_ready(Discovery::Computing) {
             TechEra::Computing
-        } else if (mask & (Discovery::Engineering as u16)) != 0 {
+        } else if (mask & (Discovery::Engineering as u16)) != 0 && era_ready(Discovery::Engineering)
+        {
             TechEra::Engineering
-        } else if (mask & (Discovery::Writing as u16)) != 0 {
+        } else if (mask & (Discovery::Writing as u16)) != 0 && era_ready(Discovery::Writing) {
             TechEra::WritingAndSchools
-        } else if (mask & (Discovery::Smelting as u16)) != 0 {
+        } else if (mask & (Discovery::Smelting as u16)) != 0 && era_ready(Discovery::Smelting) {
             TechEra::Metallurgy
-        } else if (mask & (Discovery::Herbalism as u16)) != 0 {
+        } else if (mask & (Discovery::Herbalism as u16)) != 0 && era_ready(Discovery::Herbalism) {
             TechEra::Medicine
-        } else if (mask & (Discovery::Agriculture as u16)) != 0 {
+        } else if (mask & (Discovery::Agriculture as u16)) != 0 && era_ready(Discovery::Agriculture)
+        {
             TechEra::Agriculture
         } else {
             TechEra::StoneAndFire
         }
     }
+}
+
+/// Recursively verify every direct and transitive prerequisite for a discovery.
+fn discovery_chain_ready(mask: u16, discovery: Discovery) -> bool {
+    let required = discovery.prereq_mask();
+    if (mask & required) != required {
+        return false;
+    }
+    Discovery::ALL.iter().all(|&dependency| {
+        let bit = dependency as u16;
+        if (required & bit) == 0 {
+            return true;
+        }
+        discovery_chain_ready(mask, dependency)
+    })
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -98,6 +123,9 @@ impl CultureStyle {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GovType {
     TribalCouncil,
+    Chiefdom,
+    Kingdom,
+    Empire,
     Republic,
     Technocracy,
     EmergencyRule,
@@ -107,9 +135,23 @@ impl GovType {
     pub fn name(self) -> &'static str {
         match self {
             GovType::TribalCouncil => "Tribal Council",
+            GovType::Chiefdom => "Chiefdom",
+            GovType::Kingdom => "Kingdom",
+            GovType::Empire => "Empire",
             GovType::Republic => "Elected Republic",
             GovType::Technocracy => "Scientific Technocracy",
             GovType::EmergencyRule => "Emergency Crisis Rule",
+        }
+    }
+
+    pub fn from_tier(tier: GovernmentTier) -> Self {
+        match tier {
+            GovernmentTier::TribalCouncil => GovType::TribalCouncil,
+            GovernmentTier::Chiefdom => GovType::Chiefdom,
+            GovernmentTier::Kingdom => GovType::Kingdom,
+            GovernmentTier::Empire => GovType::Empire,
+            GovernmentTier::Republic => GovType::Republic,
+            GovernmentTier::Technocracy => GovType::Technocracy,
         }
     }
 }
@@ -255,6 +297,22 @@ impl BuildingKind {
 
     pub fn is_workplace(self) -> bool {
         self.workplace_capacity() > 0
+    }
+
+    /// Prerequisite category for this structure. Huts and the original hearth
+    /// are survival shelter and deliberately remain ungated.
+    pub fn structure(self) -> Option<Structure> {
+        match self {
+            BuildingKind::Hearth | BuildingKind::Hut => None,
+            BuildingKind::House | BuildingKind::Estate => Some(Structure::UrbanHousing),
+            BuildingKind::FarmPlot => Some(Structure::Farm),
+            BuildingKind::Clinic => Some(Structure::Clinic),
+            BuildingKind::Academy => Some(Structure::School),
+            BuildingKind::Workshop => Some(Structure::Workshop),
+            BuildingKind::Lab => Some(Structure::Laboratory),
+            BuildingKind::Market => Some(Structure::Market),
+            BuildingKind::Launchpad => Some(Structure::Launchpad),
+        }
     }
 
     pub fn primary_room(self) -> RoomKind {
@@ -938,6 +996,10 @@ pub struct CivilizationSystem {
     pub knowledge: KnowledgeWorld,
     pub economy: Economy,
     pub institutions: Institutions,
+    /// Derived government ladder and last profile snapshot per tribe. Profiles
+    /// are rebuilt from real buildings/citizens every step; this is not a
+    /// second source of truth.
+    pub civ_requirements: CivRequirementsState,
 }
 
 impl CivilizationSystem {
@@ -968,6 +1030,7 @@ impl CivilizationSystem {
             knowledge: KnowledgeWorld::new(),
             economy: Economy::new(seed),
             institutions: Institutions::new(seed),
+            civ_requirements: CivRequirementsState::default(),
         }
     }
 
@@ -1100,6 +1163,7 @@ impl CivilizationSystem {
         });
         let live_tribe_ids: Vec<u32> = self.tribes.iter().map(|t| t.id).collect();
         self.knowledge.retain_tribes(&live_tribe_ids);
+        self.civ_requirements.retain(&live_tribe_ids);
 
         let mut logs: Vec<String> = Vec::new();
         let mut new_highest = self.highest_era;
@@ -1418,6 +1482,48 @@ impl CivilizationSystem {
                 t.approval = (t.approval + 0.002 * t.markets as f32 * dt_days).min(0.99);
             }
 
+            // Real prerequisites are derived from what this village actually
+            // has: completed buildings, educated teachers, stored food, laws,
+            // legitimacy and physical roads. Government promotion is then
+            // sequential and requires every gate of the next tier.
+            let profile = Self::make_civ_profile(
+                planet,
+                t,
+                &members,
+                beings,
+                self.institutions.polity(t.id),
+            );
+            let requirements = CivRequirements::new(profile.clone());
+            let structure_allowed = |kind: BuildingKind| {
+                kind.structure()
+                    .map(|structure| requirements.structure_allowed(structure))
+                    .unwrap_or(true)
+            };
+            let government_change =
+                self.civ_requirements
+                    .update_government(t.id, profile.clone(), dt_days, year);
+            if !authoritarian.contains(&t.id) {
+                match government_change {
+                    GovernmentChange::Promoted(tier) => {
+                        t.gov_type = GovType::from_tier(tier);
+                        logs.push(format!(
+                            "🏛 {} formed a {} (surplus, writing, laws and infrastructure met)",
+                            t.name,
+                            tier.name()
+                        ));
+                    }
+                    GovernmentChange::Demoted(tier) => {
+                        t.gov_type = GovType::from_tier(tier);
+                        logs.push(format!(
+                            "⚠ {}'s government fell back to {} (prerequisites lost)",
+                            t.name,
+                            tier.name()
+                        ));
+                    }
+                    GovernmentChange::Stable => {}
+                }
+            }
+
             // Welfare & Tool Crafting (only if citizen/tribe knows FlintTools or Smelting!)
             let healer_power = members
                 .iter()
@@ -1469,7 +1575,7 @@ impl CivilizationSystem {
                 // Upgrade Hut -> House -> Estate as a real construction task:
                 // extra material is delivered to the existing site and spent
                 // by builder labour before the kind changes.
-                if has_masonry || has_arch {
+                if (has_masonry || has_arch) && structure_allowed(BuildingKind::House) {
                     let mut upgrade: Option<(usize, BuildingKind, f32, f32)> = None;
                     for (idx, bld) in t.buildings.iter().enumerate() {
                         if bld.upgrade_to.is_some() || bld.construction_left > 0.0 {
@@ -1511,7 +1617,11 @@ impl CivilizationSystem {
                 // Otherwise pick what structure this citizen knows how to
                 // build. This only checks affordability; material is moved to
                 // the site later by the delivery queue.
-                if has_rocket && !t.has_launchpad && t.materials_available() >= 80.0 {
+                if has_rocket
+                    && !t.has_launchpad
+                    && structure_allowed(BuildingKind::Launchpad)
+                    && t.materials_available() >= 80.0
+                {
                     t.has_launchpad = true;
                     built_kind = Some(BuildingKind::Launchpad);
                 } else if homeless_count > 0
@@ -1519,9 +1629,10 @@ impl CivilizationSystem {
                     && home_count < 64
                     && beings.carried_mats[m_idx] + t.materials_available() >= 12.0
                 {
-                    built_kind = Some(if has_arch {
+                    let urban = structure_allowed(BuildingKind::House);
+                    built_kind = Some(if has_arch && urban {
                         BuildingKind::Estate
-                    } else if has_masonry {
+                    } else if has_masonry && urban {
                         BuildingKind::House
                     } else {
                         BuildingKind::Hut
@@ -1529,6 +1640,7 @@ impl CivilizationSystem {
                     self.total_homes_built += 1;
                     homeless_count = homeless_count.saturating_sub(3);
                 } else if has_agri
+                    && structure_allowed(BuildingKind::FarmPlot)
                     && t.farms < 8
                     && t.materials_available() >= 16.0
                     && (t.policy == TribePolicy::FocusFoodAndFarms || t.farms == 0)
@@ -1536,26 +1648,40 @@ impl CivilizationSystem {
                     t.farms += 1;
                     built_kind = Some(BuildingKind::FarmPlot);
                 } else if has_herb
+                    && structure_allowed(BuildingKind::Clinic)
                     && t.clinics < 4
                     && t.materials_available() >= 20.0
                     && (t.policy == TribePolicy::FocusDefenseAndMedicine || t.clinics == 0)
                 {
                     t.clinics += 1;
                     built_kind = Some(BuildingKind::Clinic);
-                } else if has_writ && t.schools < 4 && t.materials_available() >= 24.0 {
+                } else if has_writ
+                    && structure_allowed(BuildingKind::Academy)
+                    && t.schools < 4
+                    && t.materials_available() >= 24.0
+                {
                     t.schools += 1;
                     built_kind = Some(BuildingKind::Academy);
-                } else if has_smelt && t.workshops < 4 && t.materials_available() >= 26.0 {
+                } else if has_smelt
+                    && structure_allowed(BuildingKind::Workshop)
+                    && t.workshops < 4
+                    && t.materials_available() >= 26.0
+                {
                     t.workshops += 1;
                     built_kind = Some(BuildingKind::Workshop);
                 } else if (has_agri || has_writ)
+                    && structure_allowed(BuildingKind::Market)
                     && t.markets < 3
                     && t.materials_available() >= 18.0
                     && (t.farms > 0 || t.schools > 0)
                 {
                     t.markets += 1;
                     built_kind = Some(BuildingKind::Market);
-                } else if has_comp && t.labs < 3 && t.materials_available() >= 35.0 {
+                } else if has_comp
+                    && structure_allowed(BuildingKind::Lab)
+                    && t.labs < 3
+                    && t.materials_available() >= 35.0
+                {
                     t.labs += 1;
                     built_kind = Some(BuildingKind::Lab);
                 }
@@ -1711,14 +1837,14 @@ impl CivilizationSystem {
                 if !authoritarian.contains(&t.id) {
                     if sick_ratio > 0.45 || hunger_ratio > 0.55 {
                         t.gov_type = GovType::EmergencyRule;
-                    } else if t.era >= TechEra::Computing && avg_comp > 20.0 {
-                        t.gov_type = GovType::Technocracy;
-                    } else if t.era >= TechEra::WritingAndSchools {
-                        t.gov_type = GovType::Republic;
                     } else {
-                        t.gov_type = GovType::TribalCouncil;
+                        let tier = self.civ_requirements.government_tier(t.id);
+                        t.gov_type = GovType::from_tier(tier);
                     }
                 }
+                // Cognitive complexity still shapes who wins, but it can no
+                // longer upgrade the constitution by itself.
+                let _ = avg_comp;
 
                 t.last_election = Some(ElectionResult {
                     year,
@@ -1781,6 +1907,8 @@ impl CivilizationSystem {
                 members: member_wealth,
                 leader_id: t.leader_id,
                 leader_ambition,
+                government_tier: self.civ_requirements.government_tier(t.id),
+                profile: profile.clone(),
             });
 
             econ_inputs.push(TribeEconomyInput {
@@ -2144,9 +2272,157 @@ impl CivilizationSystem {
         }
     }
 
+    /// Snapshot the real village into prerequisite facts. Completed buildings,
+    /// living teachers, food reserves, road tiles and the institutions layer
+    /// all contribute; no value is read from a cosmetic counter.
+    fn make_civ_profile(
+        planet: &Planet,
+        tribe: &Tribe,
+        members: &[usize],
+        beings: &BeingsWorld,
+        polity: Option<&Polity>,
+    ) -> CivProfile {
+        let mut homes = 0u32;
+        let mut farms = 0u32;
+        let mut clinics = 0u32;
+        let mut schools = 0u32;
+        let mut workshops = 0u32;
+        let mut labs = 0u32;
+        let mut markets = 0u32;
+        let mut buildings = 0u32;
+        for b in &tribe.buildings {
+            if !b.is_operational() {
+                continue;
+            }
+            buildings += 1;
+            match b.kind {
+                BuildingKind::Hut | BuildingKind::House | BuildingKind::Estate => homes += 1,
+                BuildingKind::FarmPlot => farms += 1,
+                BuildingKind::Clinic => clinics += 1,
+                BuildingKind::Academy => schools += 1,
+                BuildingKind::Workshop => workshops += 1,
+                BuildingKind::Lab => labs += 1,
+                BuildingKind::Market => markets += 1,
+                _ => {}
+            }
+        }
+
+        let mut teachers = 0u32;
+        let mut scholars = 0u32;
+        for &m in members {
+            if beings.role[m] == CitizenRole::Scholar || beings.education_level[m] >= 0.28 {
+                teachers += 1;
+            }
+            if beings.role[m] == CitizenRole::Scholar {
+                scholars += 1;
+            }
+        }
+
+        let population = members.len() as u32;
+        let daily_need = population as f32 * 0.055;
+        let reserve_days = if daily_need > 0.0 {
+            (tribe.food_stock + farms as f32 * 12.0) / daily_need
+        } else {
+            0.0
+        };
+        let food_surplus = (reserve_days / 30.0).clamp(0.0, 12.0);
+        let roads = Self::road_quality(planet, tribe);
+        let courts = polity.map(|p| p.courts as u32).unwrap_or(0);
+        let infrastructure = 0.5
+            + homes as f32 * 0.5
+            + farms as f32 * 0.8
+            + clinics as f32
+            + schools as f32 * 2.0
+            + workshops as f32 * 2.0
+            + labs as f32 * 3.0
+            + markets as f32
+            + courts as f32
+            + roads * 4.0;
+        let laws = polity
+            .map(|p| {
+                p.laws.property_rights * 0.35
+                    + p.laws.court_independence * 0.25
+                    + p.laws.speech_freedom * 0.20
+                    + p.laws.tax_progressivity * 0.20
+            })
+            .unwrap_or(0.18)
+            .clamp(0.0, 1.0);
+        let legitimacy = polity
+            .map(|p| p.legitimacy)
+            .unwrap_or(tribe.approval * 0.8)
+            .clamp(0.0, 1.0);
+        let has = |d: Discovery| (tribe.known_discoveries & d as u16) != 0;
+        let industry = workshops >= 1 && has(Discovery::Smelting);
+        let science =
+            has(Discovery::Writing) && (has(Discovery::Engineering) || labs >= 1) && teachers >= 1;
+        let animal_domestication = has(Discovery::Agriculture)
+            && has(Discovery::FlintTools)
+            && farms >= 1
+            && homes >= 1;
+
+        CivProfile {
+            population,
+            food_surplus,
+            discoveries: tribe.known_discoveries,
+            buildings,
+            homes,
+            farms,
+            clinics,
+            schools,
+            workshops,
+            labs,
+            markets,
+            courts,
+            teachers,
+            scholars,
+            materials: tribe.materials,
+            goods: tribe.goods_stock,
+            laws,
+            legitimacy,
+            infrastructure,
+            roads,
+            industry,
+            science,
+            animal_domestication,
+        }
+    }
+
+    /// Fraction of nearby land covered by physical road tiles (0..1). This
+    /// uses the planet's real road layer, so prerequisites cannot be met by a
+    /// fake "has_roads" flag.
+    fn road_quality(planet: &Planet, tribe: &Tribe) -> f32 {
+        let radius = (tribe.territory_radius * 0.55).clamp(8.0, 28.0) as i32;
+        let cx = tribe.center_x as i32;
+        let cy = tribe.center_y as i32;
+        let mut land = 0u32;
+        let mut paved = 0u32;
+        for oy in (-radius..=radius).step_by(3) {
+            let ty = Planet::clamp_y(cy + oy);
+            for ox in (-radius..=radius).step_by(3) {
+                let tx = Planet::wrap_x(cx + ox);
+                let idx = ty * GRID_W + tx;
+                if planet.biome[idx].is_water() {
+                    continue;
+                }
+                land += 1;
+                if planet.road[idx] >= 20 {
+                    paved += 1;
+                }
+            }
+        }
+        if land == 0 {
+            0.0
+        } else {
+            (paved as f32 / land as f32 * 4.0).clamp(0.0, 1.0)
+        }
+    }
+
     fn gov_from_regime(regime: Regime) -> GovType {
         match regime {
             Regime::TribalCouncil => GovType::TribalCouncil,
+            Regime::Chiefdom => GovType::Chiefdom,
+            Regime::Kingdom => GovType::Kingdom,
+            Regime::Empire => GovType::Empire,
             Regime::Republic | Regime::Revolutionary => GovType::Republic,
             Regime::Technocracy => GovType::Technocracy,
             Regime::EmergencyRule | Regime::Dictatorship => GovType::EmergencyRule,
@@ -2215,6 +2491,16 @@ impl CivilizationSystem {
                 self.push_log(
                     year,
                     format!("🛡 {} hired a police company", self.tribe_name(tribe_id)),
+                );
+            }
+            InstitutionEvent::PrisonBuilt { tribe_id, cost } => {
+                let _ = self.economy.spend_treasury(tribe_id, cost);
+                self.push_log(
+                    year,
+                    format!(
+                        "⛓ {} opened a lawful prison (courts + written law required)",
+                        self.tribe_name(tribe_id)
+                    ),
                 );
             }
             InstitutionEvent::CorruptionScandal { tribe_id, stolen } => {
@@ -2317,6 +2603,15 @@ impl CivilizationSystem {
         self.relations.push(TribeRelation::new(lo, hi));
         let i = self.relations.len() - 1;
         &mut self.relations[i]
+    }
+
+    /// A war is only legal when the tribe has a real weapons industry, a
+    /// scientific base and enough food surplus to spare soldiers from farming.
+    fn tribe_can_declare_war(&self, tribe_id: u32) -> bool {
+        self.civ_requirements
+            .profile(tribe_id)
+            .map(|profile| CivRequirements::new(profile.clone()).can_declare_war())
+            .unwrap_or(false)
     }
 
     fn push_social(&mut self, year: f64, message: String) {
@@ -2463,10 +2758,37 @@ impl CivilizationSystem {
             self.push_social(year, message);
         }
 
+        // A war without a weapons industry and a food surplus is not a war;
+        // it is a starvation rumour. Dissolve such conflicts instead of letting
+        // them produce free raids.
+        let illegal_wars: Vec<(u32, u32)> = self
+            .relations
+            .iter()
+            .filter(|r| {
+                r.at_war
+                    && (!self.tribe_can_declare_war(r.a) || !self.tribe_can_declare_war(r.b))
+            })
+            .map(|r| (r.a, r.b))
+            .collect();
+        for (a, b) in illegal_wars {
+            self.relation_mut(a, b).at_war = false;
+            self.push_social(
+                year,
+                format!(
+                    "⚖ A war between #{} and #{} dissolved: no weapons industry or surplus",
+                    a, b
+                ),
+            );
+        }
+
         // War raids are a real material cost, not a cosmetic flag.
         let mut raids: Vec<(u32, u32)> = Vec::new();
         for r in &self.relations {
-            if r.at_war && (year * 365.25 - r.last_raid_day).abs() > 28.0 {
+            if r.at_war
+                && self.tribe_can_declare_war(r.a)
+                && self.tribe_can_declare_war(r.b)
+                && (year * 365.25 - r.last_raid_day).abs() > 28.0
+            {
                 raids.push((r.a, r.b));
             }
         }
@@ -2739,8 +3061,9 @@ impl CivilizationSystem {
             let reward = if accepted { 0.25 } else { -0.06 };
             beings.social_policies[speaker_idx].reinforce(&features, act_idx, reward);
 
+            let can_declare_war = self.tribe_can_declare_war(from_id);
             match act {
-                SpeechAct::DeclareWar if accepted => {
+                SpeechAct::DeclareWar if accepted && can_declare_war => {
                     let rel = self.relation_mut(from_id, to_id);
                     rel.at_war = true;
                     rel.wars += 1;
@@ -2753,6 +3076,15 @@ impl CivilizationSystem {
                             speaker_name,
                             target_name,
                             utterance.meaning_text()
+                        ),
+                    );
+                }
+                SpeechAct::DeclareWar if accepted => {
+                    self.push_social(
+                        year,
+                        format!(
+                            "🕊 {} called for war on {}, but has no weapons industry or food surplus",
+                            speaker_name, target_name
                         ),
                     );
                 }
@@ -3470,5 +3802,32 @@ mod tests {
         stalled.advance_construction(5.0);
         assert_eq!(stalled.construction_left, left);
         assert_eq!(stalled.stockpile.used, 0.0);
+    }
+
+    #[test]
+    fn era_transition_requires_complete_discovery_chain() {
+        // A stray high-tech bit (from a book, a teacher or a sandbox cheat)
+        // cannot jump the era while the supporting chain is missing.
+        let fragment = (Discovery::Rocketry as u16)
+            | (Discovery::Engineering as u16)
+            | (Discovery::Computing as u16)
+            | (Discovery::Chemistry as u16);
+        assert_eq!(
+            TechEra::from_discoveries(fragment),
+            TechEra::StoneAndFire,
+            "high-tier bits without their lower prerequisites must not form an era"
+        );
+        assert_eq!(
+            TechEra::from_discoveries(Discovery::Writing as u16),
+            TechEra::StoneAndFire,
+            "Writing without Agriculture is not a writing era"
+        );
+
+        let full = Discovery::ALL
+            .iter()
+            .fold(0u16, |mask, d| mask | (*d as u16));
+        assert_eq!(TechEra::from_discoveries(full), TechEra::Aerospace);
+        let no_rocketry = full & !(Discovery::Rocketry as u16);
+        assert_eq!(TechEra::from_discoveries(no_rocketry), TechEra::Computing);
     }
 }

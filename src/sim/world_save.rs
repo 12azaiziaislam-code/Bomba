@@ -2203,6 +2203,9 @@ fn gov_to_u8(v: GovType) -> u8 {
         GovType::Republic => 1,
         GovType::Technocracy => 2,
         GovType::EmergencyRule => 3,
+        GovType::Chiefdom => 4,
+        GovType::Kingdom => 5,
+        GovType::Empire => 6,
     }
 }
 fn gov_from_u8(v: u8) -> std::io::Result<GovType> {
@@ -2211,6 +2214,9 @@ fn gov_from_u8(v: u8) -> std::io::Result<GovType> {
         1 => GovType::Republic,
         2 => GovType::Technocracy,
         3 => GovType::EmergencyRule,
+        4 => GovType::Chiefdom,
+        5 => GovType::Kingdom,
+        6 => GovType::Empire,
         _ => return Err(invalid("invalid government")),
     })
 }

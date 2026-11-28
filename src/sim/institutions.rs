@@ -9,6 +9,7 @@
 //! random rolls.
 
 use crate::sim::economy::{money_to_units, Money};
+use crate::sim::prerequisites::{CivProfile, CivRequirements, GovernmentTier, InstitutionKind};
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
 use std::collections::{BTreeMap, VecDeque};
@@ -19,6 +20,9 @@ pub const INSTITUTION_INTERVAL_DAYS: f32 = 5.0;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Regime {
     TribalCouncil,
+    Chiefdom,
+    Kingdom,
+    Empire,
     Republic,
     Technocracy,
     EmergencyRule,
@@ -30,11 +34,25 @@ impl Regime {
     pub fn name(self) -> &'static str {
         match self {
             Regime::TribalCouncil => "Tribal Council",
+            Regime::Chiefdom => "Chiefdom",
+            Regime::Kingdom => "Kingdom",
+            Regime::Empire => "Empire",
             Regime::Republic => "Republic",
             Regime::Technocracy => "Technocracy",
             Regime::EmergencyRule => "Emergency Rule",
             Regime::Dictatorship => "Dictatorship",
             Regime::Revolutionary => "Revolutionary Committee",
+        }
+    }
+
+    pub fn from_tier(tier: GovernmentTier) -> Self {
+        match tier {
+            GovernmentTier::TribalCouncil => Regime::TribalCouncil,
+            GovernmentTier::Chiefdom => Regime::Chiefdom,
+            GovernmentTier::Kingdom => Regime::Kingdom,
+            GovernmentTier::Empire => Regime::Empire,
+            GovernmentTier::Republic => Regime::Republic,
+            GovernmentTier::Technocracy => Regime::Technocracy,
         }
     }
 
@@ -95,6 +113,10 @@ pub struct SocietyInputs {
     pub members: Vec<WealthSnapshot>,
     pub leader_id: Option<u64>,
     pub leader_ambition: f32,
+    pub government_tier: GovernmentTier,
+    /// Real prerequisites snapshot used to gate courts, police, prisons and
+    /// other institutions.
+    pub profile: CivProfile,
 }
 
 impl SocietyInputs {
@@ -199,6 +221,7 @@ pub struct Polity {
     pub repression: f32,
     pub courts: u16,
     pub police: u16,
+    pub prisons: u16,
     pub inequality: f32,
     /// Expected theft pressure, 0..1.
     pub crime: f32,
@@ -228,6 +251,7 @@ impl Polity {
             repression: 0.10,
             courts: 0,
             police: 0,
+            prisons: 0,
             inequality: 0.0,
             crime: 0.08,
             leader_id,
@@ -285,6 +309,10 @@ pub enum InstitutionEvent {
         tribe_id: u32,
         cost: Money,
     },
+    PrisonBuilt {
+        tribe_id: u32,
+        cost: Money,
+    },
     CorruptionScandal {
         tribe_id: u32,
         stolen: Money,
@@ -333,6 +361,9 @@ impl InstitutionEvent {
             }
             InstitutionEvent::PoliceHired { cost, .. } => {
                 format!("A police company was hired ({} wealth)", money_to_units(*cost))
+            }
+            InstitutionEvent::PrisonBuilt { cost, .. } => {
+                format!("A lawful prison opened ({} wealth)", money_to_units(*cost))
             }
             InstitutionEvent::CorruptionScandal { stolen, .. } => format!(
                 "Corruption scandal: {} wealth diverted",
@@ -427,6 +458,10 @@ impl Institutions {
         if !polity.regime.is_authoritarian() {
             // Elections still choose the leader in a non-authoritarian polity.
             polity.leader_id = inputs.leader_id;
+            // The constitution follows the real prerequisite ladder. A regime
+            // installed by a coup stays authoritarian until another successful
+            // power shift replaces it.
+            polity.regime = Regime::from_tier(inputs.government_tier);
         }
 
         let court_effect = polity.courts as f32 * 0.09;
@@ -721,12 +756,10 @@ impl Institutions {
                 .unwrap_or(0.0);
             let chance = ((grievance - 0.85) * 0.55 - repression * 0.15).clamp(0.05, 0.95);
             let success = revolution_roll < chance;
-            let era_republic = inputs.era >= 4;
-            let new_regime = if era_republic {
-                Regime::Republic
-            } else {
-                Regime::TribalCouncil
-            };
+            // A revolution can only restore a constitution whose real
+            // prerequisites the society already satisfies. It cannot invent a
+            // republic or technocracy from slogans alone.
+            let new_regime = Regime::from_tier(inputs.government_tier);
             let new_leader = if success {
                 inputs.middle_wealth_id(
                     self.polities
@@ -788,9 +821,15 @@ impl Institutions {
     ) {
         let polity = self.ensure_polity(inputs.tribe_id, inputs.leader_id);
         polity.treasury = inputs.treasury;
+        let requirements = CivRequirements::new(inputs.profile.clone());
         let court_cost = 900 as Money;
         let police_cost = 650 as Money;
-        if polity.corruption > 0.42 && polity.courts < 4 && polity.treasury >= court_cost {
+        let prison_cost = 1_200 as Money;
+        if polity.corruption > 0.42
+            && polity.courts < 4
+            && polity.treasury >= court_cost
+            && requirements.institution_allowed(InstitutionKind::Court)
+        {
             polity.treasury -= court_cost;
             polity.courts += 1;
             polity.last_event = Some("Funded a courthouse".to_string());
@@ -798,13 +837,30 @@ impl Institutions {
                 tribe_id: inputs.tribe_id,
                 cost: court_cost,
             });
-        } else if polity.crime > 0.30 && polity.police < 6 && polity.treasury >= police_cost {
+        } else if polity.crime > 0.30
+            && polity.police < 6
+            && polity.treasury >= police_cost
+            && requirements.institution_allowed(InstitutionKind::Police)
+        {
             polity.treasury -= police_cost;
             polity.police += 1;
             polity.last_event = Some("Hired a police company".to_string());
             events.push(InstitutionEvent::PoliceHired {
                 tribe_id: inputs.tribe_id,
                 cost: police_cost,
+            });
+        } else if polity.crime > 0.24
+            && polity.courts > 0
+            && polity.prisons < 3
+            && polity.treasury >= prison_cost
+            && requirements.institution_allowed(InstitutionKind::Prison)
+        {
+            polity.treasury -= prison_cost;
+            polity.prisons += 1;
+            polity.last_event = Some("Opened a lawful prison".to_string());
+            events.push(InstitutionEvent::PrisonBuilt {
+                tribe_id: inputs.tribe_id,
+                cost: prison_cost,
             });
         }
 
@@ -957,6 +1013,8 @@ mod tests {
             members,
             leader_id: Some(1),
             leader_ambition: 0.95,
+            government_tier: GovernmentTier::TribalCouncil,
+            profile: CivProfile::default(),
         }
     }
 
@@ -1065,6 +1123,7 @@ mod tests {
         let mut inputs = unequal_inputs();
         inputs.leader_ambition = 0.0;
         inputs.era = 5;
+        inputs.government_tier = GovernmentTier::Republic;
         {
             let polity = institutions.ensure_polity(1, Some(1));
             polity.regime = Regime::Dictatorship;
@@ -1118,5 +1177,42 @@ mod tests {
             InstitutionEvent::Revolution { success: false, .. }
         ));
         assert_eq!(institutions.regime(1), Regime::Dictatorship);
+    }
+
+    #[test]
+    fn court_budget_is_blocked_without_written_law() {
+        let mut institutions = Institutions::new(21);
+        let mut inputs = unequal_inputs();
+        inputs.population = 30;
+        inputs.treasury = 5_000;
+        {
+            let polity = institutions.ensure_polity(1, Some(1));
+            polity.corruption = 0.90;
+            polity.courts = 0;
+        }
+        let mut events = Vec::new();
+        institutions.budget_institutions(&inputs, &mut events);
+        assert!(
+            !events
+                .iter()
+                .any(|e| matches!(e, InstitutionEvent::CourtBuilt { .. })),
+            "a court appeared without writing/laws: {:?}",
+            events
+        );
+        assert_eq!(institutions.polity(1).unwrap().courts, 0);
+
+        inputs.profile = CivProfile {
+            population: 30,
+            discoveries: crate::sim::brain::Discovery::Writing as u16,
+            buildings: 3,
+            laws: 0.35,
+            ..CivProfile::default()
+        };
+        let mut events = Vec::new();
+        institutions.budget_institutions(&inputs, &mut events);
+        assert!(events
+            .iter()
+            .any(|e| matches!(e, InstitutionEvent::CourtBuilt { .. })));
+        assert_eq!(institutions.polity(1).unwrap().courts, 1);
     }
 }

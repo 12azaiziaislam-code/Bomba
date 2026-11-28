@@ -1442,9 +1442,18 @@ impl BeingsWorld {
                     self.y[i] = ny;
                     self.walk_phase[i] =
                         (self.walk_phase[i] + dec.speed * sim_dt * 1.1).rem_euclid(TAU);
-                    // Citizens near a village gradually wear dirt/cobblestone roads!
-                    if self.tribe_id[i].is_some() && self.rng.gen_bool(0.14) {
+                    // Citizens near a village gradually wear dirt/cobblestone
+                    // roads. This is labour plus material, not a free visual:
+                    // a road needs an agricultural settlement, a tool and a
+                    // small amount of carried stone/wood.
+                    if self.tribe_id[i].is_some()
+                        && self.era[i] >= TechEra::Agriculture
+                        && self.has_tool[i]
+                        && self.carried_mats[i] >= 0.02
+                        && self.rng.gen_bool(0.14)
+                    {
                         planet.wear_road_at(nx, ny);
+                        self.carried_mats[i] = (self.carried_mats[i] - 0.01).max(0.0);
                     }
                 } else {
                     self.angle[i] = wrap_angle(self.angle[i] + std::f32::consts::PI * 0.75);
@@ -1485,8 +1494,21 @@ impl BeingsWorld {
                         self.emote_timer[i] = 2.6;
                     }
                     let missing = self.school_archive_mask[i] & !self.discoveries[i];
-                    if missing != 0 && self.rng.gen_bool((0.30 * sim_dt as f64).min(0.85)) {
-                        let bit = 1u16 << missing.trailing_zeros();
+                    // A school cannot teach a subject whose foundational
+                    // knowledge the student has not reached. The book may be
+                    // on the shelf, but the lesson is incomprehensible.
+                    let learnable = Discovery::ALL.iter().fold(0u16, |mask, d| {
+                        let bit = *d as u16;
+                        if (missing & bit) != 0
+                            && (self.discoveries[i] & d.prereq_mask()) == d.prereq_mask()
+                        {
+                            mask | bit
+                        } else {
+                            mask
+                        }
+                    });
+                    if learnable != 0 && self.rng.gen_bool((0.30 * sim_dt as f64).min(0.85)) {
+                        let bit = 1u16 << learnable.trailing_zeros();
                         self.discoveries[i] |= bit;
                         self.education_level[i] = (self.education_level[i] + 0.18).min(1.0);
                         reward += 0.55;
@@ -1562,8 +1584,18 @@ impl BeingsWorld {
                 if let Some((k_idx, dist)) = dec.nearest_kin_idx {
                     if dist < 12.0 {
                         let missing = self.discoveries[k_idx] & !self.discoveries[i];
-                        if missing != 0 && self.rng.gen_bool((0.18 * sim_dt as f64).min(0.6)) {
-                            let bit = 1u16 << missing.trailing_zeros();
+                        let teachable = Discovery::ALL.iter().fold(0u16, |mask, d| {
+                            let bit = *d as u16;
+                            if (missing & bit) != 0
+                                && (self.discoveries[i] & d.prereq_mask()) == d.prereq_mask()
+                            {
+                                mask | bit
+                            } else {
+                                mask
+                            }
+                        });
+                        if teachable != 0 && self.rng.gen_bool((0.18 * sim_dt as f64).min(0.6)) {
+                            let bit = 1u16 << teachable.trailing_zeros();
                             self.discoveries[i] |= bit;
                             reward += 0.35;
                             self.emote[i] = ReactionEmote::Discovery;
