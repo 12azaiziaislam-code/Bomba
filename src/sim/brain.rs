@@ -1,3 +1,4 @@
+use crate::sim::curiosity::{ForwardModel, ACT, OBS};
 use rand::Rng;
 
 // The brain is deliberately larger than the original reflex net, but every
@@ -242,6 +243,11 @@ pub struct NeuralBrain {
     /// Running competence estimate in `[0, 1]`, built only from real
     /// outcomes. Higher competence means less exploration.
     pub competence: f32,
+    /// Learned model of how the world responds to this being's own actions.
+    /// Its learning progress is the source of intrinsic curiosity.
+    pub world_model: ForwardModel,
+    /// Curiosity reward earned since the last `take_intrinsic` call.
+    pending_intrinsic: f32,
     /// Deterministic noise state, so exploration is reproducible per seed.
     rng_state: u64,
 }
@@ -362,6 +368,8 @@ impl NeuralBrain {
             exploration: 0.18,
             novelty: 0.0,
             competence: 0.0,
+            world_model: ForwardModel::new(),
+            pending_intrinsic: 0.0,
             rng_state: (rng.gen::<u64>() | 1) ^ 0x9E37_79B9_7F4A_7C15,
         };
         brain.rebuild_eval_order();
@@ -491,6 +499,23 @@ impl NeuralBrain {
         unit * 2.0 - 1.0
     }
 
+    /// Update the internal world model with this tick's observation and the
+    /// action just chosen. The resulting curiosity reward accumulates until
+    /// [`Self::take_intrinsic`] is called.
+    pub fn observe_world(&mut self, inputs: &[f32; NUM_INPUTS], out: &[f32; NUM_OUTPUTS]) {
+        // LocalFood, FoodFwd, PredDist, KinDist, Hazard
+        let obs: [f32; OBS] = [inputs[3], inputs[4], inputs[8], inputs[10], inputs[17]];
+        // Turn, Thrust, Eat/Hunt
+        let act: [f32; ACT] = [out[0], out[1], out[2]];
+        let r = self.world_model.observe(obs, act);
+        self.pending_intrinsic = (self.pending_intrinsic + r).min(crate::sim::curiosity::MAX_INTRINSIC);
+    }
+
+    /// Return and clear the curiosity reward collected so far.
+    pub fn take_intrinsic(&mut self) -> f32 {
+        std::mem::take(&mut self.pending_intrinsic)
+    }
+
     pub fn apply_reward(&mut self, reward: f32) {
         if reward.abs() < 0.001 || self.plasticity < 0.001 {
             return;
@@ -588,6 +613,8 @@ impl NeuralBrain {
         child.prev_act.fill(0.0);
         child.eligibility.fill(0.0);
         child.lifetime_updates = 0;
+        child.world_model = self.world_model.inherit();
+        child.pending_intrinsic = 0.0;
 
         // Meta-learning: a child keeps most of its parent's reward expectation
         // and competence, so it starts with a useful prior instead of random

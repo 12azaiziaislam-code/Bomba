@@ -4128,14 +4128,75 @@ impl GenesisApp {
             ));
         }
 
-        for &(sx, sy, r, alpha) in &self.stars {
+        // Soft coloured nebulae: a few huge, very faint cloud clusters so the
+        // backdrop has depth instead of a flat black field.
+        const NEBULAE: [(f32, f32, f32, [u8; 3]); 5] = [
+            (0.18, 0.28, 0.34, [92, 58, 170]),
+            (0.78, 0.22, 0.28, [40, 110, 190]),
+            (0.64, 0.78, 0.36, [170, 62, 110]),
+            (0.28, 0.82, 0.24, [36, 150, 150]),
+            (0.9, 0.6, 0.2, [120, 70, 190]),
+        ];
+        let neb_drift = (self.solar_center * zoom as f64 * 0.01).x as f32;
+        for (n, &(nx, ny, nr, c)) in NEBULAE.iter().enumerate() {
+            let cx = rect.left() + ((nx - neb_drift * 0.0004).rem_euclid(1.0)) * rect.width();
+            let cy = rect.top() + ny * rect.height();
+            let breathe = 1.0 + 0.04 * (self.anim_time * 0.15 + n as f32 * 1.9).sin();
+            for (scale, a) in [(1.0_f32, 5u8), (0.72, 6), (0.46, 7), (0.24, 8)] {
+                painter.circle_filled(
+                    Pos2::new(cx, cy),
+                    nr * rect.width().min(rect.height() * 1.6) * scale * breathe,
+                    Color32::from_rgba_unmultiplied(c[0], c[1], c[2], a),
+                );
+            }
+        }
+
+        // Stars: temperature colours, depth layers that drift with the camera
+        // (parallax) and diffraction spikes on the brightest ones.
+        let cam_px = (self.solar_center * zoom as f64).x as f32 * 0.012;
+        for (idx, &(sx, sy, r, alpha)) in self.stars.iter().enumerate() {
+            let layer = (r - 0.7) / 1.5; // 0 far .. 1 near
+            let fx = (sx - cam_px * (0.25 + layer) / rect.width().max(1.0)).rem_euclid(1.0);
             let p = Pos2::new(
-                rect.left() + sx * rect.width(),
+                rect.left() + fx * rect.width(),
                 rect.top() + sy * rect.height(),
             );
-            let tw = ((self.anim_time * 2.0 + sx * 20.0).sin() * 35.0) as i32;
+            let tw = ((self.anim_time * (1.2 + layer * 1.6) + sx * 20.0 + idx as f32).sin() * 35.0)
+                as i32;
             let a = (alpha as i32 + tw).clamp(40, 255) as u8;
-            painter.circle_filled(p, r, Color32::from_rgba_unmultiplied(220, 232, 255, a));
+            // Hash the index into a stellar colour: blue-white .. yellow .. orange.
+            let heat = ((idx as f32 * 0.618_034).fract() * 3.0) as u32;
+            let (cr, cg, cb) = match heat {
+                0 => (170, 200, 255),
+                1 => (235, 240, 255),
+                _ => (255, 224, 170),
+            };
+            painter.circle_filled(p, r, Color32::from_rgba_unmultiplied(cr, cg, cb, a));
+            if r > 1.9 && a > 170 {
+                let len = r * 3.4;
+                let sp = Color32::from_rgba_unmultiplied(cr, cg, cb, a / 3);
+                painter.line_segment([p - Vec2::new(len, 0.0), p + Vec2::new(len, 0.0)], Stroke::new(0.7, sp));
+                painter.line_segment([p - Vec2::new(0.0, len), p + Vec2::new(0.0, len)], Stroke::new(0.7, sp));
+                painter.circle_filled(p, r * 2.2, Color32::from_rgba_unmultiplied(cr, cg, cb, 18));
+            }
+        }
+
+        // A shooting star every few seconds, streaking across a fixed corner.
+        {
+            let cycle = 7.5_f32;
+            let t = (self.anim_time % cycle) / cycle;
+            if t < 0.07 {
+                let k = t / 0.07;
+                let start = Pos2::new(rect.left() + rect.width() * 0.12, rect.top() + rect.height() * 0.1);
+                let dir = Vec2::new(0.8, 0.45);
+                let head = start + dir * (rect.width() * 0.5 * k);
+                let tail = head - dir * (rect.width() * 0.07);
+                painter.line_segment(
+                    [tail, head],
+                    Stroke::new(1.6, Color32::from_rgba_unmultiplied(230, 240, 255, ((1.0 - k) * 220.0) as u8)),
+                );
+                painter.circle_filled(head, 1.8, Color32::from_rgba_unmultiplied(255, 255, 255, ((1.0 - k) * 240.0) as u8));
+            }
         }
 
         let world_to_screen = |w: DVec2| -> Pos2 {
@@ -4320,6 +4381,29 @@ impl GenesisApp {
                 body.color,
                 Color32::WHITE,
             );
+
+            // Atmospheric rim light on the sunlit side for bodies that have one.
+            if radius_px > 5.0 && body.kind != BodyKind::Star {
+                let air: Option<(u8, u8, u8)> = match body.name {
+                    "Earth" => Some((110, 175, 255)),
+                    "Venus" => Some((255, 205, 120)),
+                    "Mars" => Some((240, 150, 100)),
+                    "Titan" => Some((235, 170, 80)),
+                    _ => None,
+                };
+                if let Some((ar, ag, ab)) = air {
+                    for (k, a) in [(1.10_f32, 18u8), (1.06, 34), (1.025, 70)] {
+                        painter.circle_stroke(
+                            sp + sun_dir * (radius_px * 0.03),
+                            radius_px * k,
+                            Stroke::new(
+                                (radius_px * 0.05).max(1.0),
+                                Color32::from_rgba_unmultiplied(ar, ag, ab, a),
+                            ),
+                        );
+                    }
+                }
+            }
 
             // Live Mars terraforming pixel-art ocean & vegetation overlay.
             if let (Some(at), true) = (atlas, body.name == "Mars") {
