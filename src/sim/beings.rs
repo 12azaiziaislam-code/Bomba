@@ -2539,6 +2539,7 @@ impl BeingsWorld {
                 ];
 
                 let out = brain.forward(&inputs);
+                brain.observe_world(&inputs, &out);
                 let mut new_ang = wrap_angle(ang + out[0] * 2.8 * sim_dt);
                 let sprint = out[3] > 0.35 && energies[i] > 20.0;
                 let mut base_speed =
@@ -3538,7 +3539,10 @@ impl BeingsWorld {
             // reset it downward through `process_distress_events`.
             self.morale[i] = (self.morale[i] + 0.004 * sim_dt).min(1.0);
 
-            self.brains[i].apply_reward(reward);
+            // Curiosity: reward for genuinely improving the being's own model
+            // of the world. Small and capped, so it never outweighs survival.
+            let intrinsic = self.brains[i].take_intrinsic();
+            self.brains[i].apply_reward(reward + intrinsic);
 
             let mut reproduction_reward = 0.0_f32;
             let can_reproduce_here = self.home_id[i].is_none()

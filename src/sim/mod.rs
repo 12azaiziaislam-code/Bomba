@@ -4,6 +4,7 @@ pub mod brain;
 pub mod agriculture;
 pub mod civilization;
 pub mod cohorts;
+pub mod curiosity;
 pub mod defs;
 pub mod dossier;
 pub mod conflict;
