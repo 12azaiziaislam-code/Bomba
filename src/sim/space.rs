@@ -568,7 +568,15 @@ impl SpaceProgram {
         if let Some(p) = &plan {
             for d in Discovery::ALL {
                 let bit = d as u16;
-                if p.tech_mask & bit != 0 && known & bit == 0 {
+                if p.tech_mask & bit == 0 {
+                    continue;
+                }
+                // The institutional DAG is authoritative. A legacy discovery
+                // bit can still act as a fallback for nodes without a TechId.
+                let dag_ok = crate::sim::tech::TechId::from_legacy_bit(bit)
+                    .map(|id| tribe.tech.is_complete(id))
+                    .unwrap_or(false);
+                if !dag_ok && known & bit == 0 {
                     missing_tech.push(d.name());
                 }
             }
