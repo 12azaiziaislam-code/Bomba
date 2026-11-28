@@ -60,7 +60,9 @@ impl Simulation {
     pub fn new(seed: u64) -> Self {
         let solar = SolarSystem::new(seed);
         let planet = Planet::generate(seed);
-        let fauna = FaunaWorld::new(seed, &planet, 2200, 320);
+        // Harsh early world: predators are abundant, then civilization and
+        // habitat loss push them back over time.
+        let fauna = FaunaWorld::new(seed, &planet, 2200, 520);
         let beings = BeingsWorld::new(seed, &planet, 380);
         let hazards = HazardsSystem::new(seed);
         let civ = CivilizationSystem::new(seed);

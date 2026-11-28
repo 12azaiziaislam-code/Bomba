@@ -669,9 +669,10 @@ impl FaunaWorld {
             self.spawn_batch(planet, Species::Bison, 30);
             self.spawn_batch(planet, Species::Boar, 30);
         }
-        if self.predator_count < 30 && self.len() + 24 < max_population {
-            self.spawn_batch(planet, Species::Wolf, 18);
-            self.spawn_batch(planet, Species::Bear, 6);
+        // No artificial predator pipeline. Only a last-resort founder pair
+        // prevents total extinction before human hunting can shape the niche.
+        if self.predator_count < 6 && self.len() + 3 < max_population {
+            self.spawn_batch(planet, Species::Wolf, 2);
         }
 
         self.last_step_ms = t0.elapsed().as_secs_f32() * 1000.0;
