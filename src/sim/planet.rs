@@ -166,6 +166,174 @@ impl RoadSurface {
     }
 }
 
+/// Maximum number of bridge/ford spans retained per planet. A span is a
+/// bounded, explicit record (two banks, a kind and the road surface it
+/// carries); it is not a per-tile raster and therefore cannot grow without
+/// limit as roads are repainted.
+pub const MAX_BRIDGE_SPANS: usize = 4096;
+
+/// Explicit structure carrying a road across water.
+///
+/// Ordinary road wear/pavement is never written onto water tiles. A crossing
+/// is a separate, visible structure: a ford (shallow passable stones) or a
+/// bridge whose material follows the builder's era.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[repr(u8)]
+pub enum CrossingKind {
+    None = 0,
+    Ford = 1,
+    LogBridge = 2,
+    StoneBridge = 3,
+    SteelBridge = 4,
+}
+
+impl CrossingKind {
+    pub const fn from_u8(value: u8) -> Self {
+        match value {
+            1 => CrossingKind::Ford,
+            2 => CrossingKind::LogBridge,
+            3 => CrossingKind::StoneBridge,
+            4 => CrossingKind::SteelBridge,
+            _ => CrossingKind::None,
+        }
+    }
+
+    pub const fn is_crossing(self) -> bool {
+        !matches!(self, CrossingKind::None)
+    }
+
+    pub const fn is_bridge(self) -> bool {
+        matches!(
+            self,
+            CrossingKind::LogBridge | CrossingKind::StoneBridge | CrossingKind::SteelBridge
+        )
+    }
+
+    pub const fn is_ford(self) -> bool {
+        matches!(self, CrossingKind::Ford)
+    }
+
+    /// Bridge material available to a culture of `era`. Fords are handled
+    /// separately because they are a shallow-water shortcut, not a structure.
+    pub fn bridge_for_era(era: crate::sim::tech::TechEra) -> Self {
+        use crate::sim::tech::TechEra;
+        match era {
+            TechEra::StoneAndFire | TechEra::Agriculture => CrossingKind::LogBridge,
+            TechEra::Medicine | TechEra::Metallurgy | TechEra::WritingAndSchools => {
+                CrossingKind::StoneBridge
+            }
+            TechEra::Engineering | TechEra::Computing | TechEra::Aerospace => {
+                CrossingKind::SteelBridge
+            }
+        }
+    }
+
+    /// Widest water gap (bank centre to bank centre, in tiles) this crossing
+    /// can span. This is the bound that keeps a road from bridging an ocean.
+    pub const fn max_span_tiles(self) -> f32 {
+        match self {
+            CrossingKind::None => 0.0,
+            CrossingKind::Ford => 3.0,
+            CrossingKind::LogBridge => 3.5,
+            CrossingKind::StoneBridge => 8.0,
+            CrossingKind::SteelBridge => 24.0,
+        }
+    }
+
+    /// Materials charged per crossing tile. Fords need little more than
+    /// clearance labour; steel is an engineered structure.
+    pub const fn cost_per_tile(self) -> f32 {
+        match self {
+            CrossingKind::None => 0.0,
+            CrossingKind::Ford => 0.35,
+            CrossingKind::LogBridge => 1.5,
+            CrossingKind::StoneBridge => 5.0,
+            CrossingKind::SteelBridge => 12.0,
+        }
+    }
+
+    pub const fn name(self) -> &'static str {
+        match self {
+            CrossingKind::None => "No crossing",
+            CrossingKind::Ford => "Ford",
+            CrossingKind::LogBridge => "Log bridge",
+            CrossingKind::StoneBridge => "Stone bridge",
+            CrossingKind::SteelBridge => "Steel bridge",
+        }
+    }
+}
+
+/// One world-space crossing between two banks. `ax/ay` and `bx/by` are tile
+/// coordinates in the road's unwrapped frame (x may fall just outside
+/// `0..GRID_W` near the world seam); renderers wrap them deterministically.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BridgeSpan {
+    pub ax: f32,
+    pub ay: f32,
+    pub bx: f32,
+    pub by: f32,
+    pub kind: CrossingKind,
+    pub surface: u8,
+}
+
+impl BridgeSpan {
+    pub fn surface_kind(&self) -> RoadSurface {
+        RoadSurface::from_u8(self.surface)
+    }
+
+    pub fn length_tiles(&self) -> f32 {
+        let mut dx = (self.bx - self.ax).rem_euclid(GRID_W as f32);
+        if dx > GRID_W as f32 * 0.5 {
+            dx -= GRID_W as f32;
+        }
+        (dx * dx + (self.by - self.ay) * (self.by - self.ay)).sqrt()
+    }
+}
+
+/// How a road paint pass may treat water. Designing this as an explicit policy
+/// keeps the plain [`Planet::paint_road`] behaviour (stop at the bank) available
+/// for tests and for callers that do not want structures.
+#[derive(Clone, Copy, Debug)]
+pub struct CrossingPolicy {
+    pub enabled: bool,
+    pub era: crate::sim::tech::TechEra,
+    /// Materials available for crossings in this pass. A crossing whose
+    /// estimate exceeds the remaining budget is refused and the road stops at
+    /// the near bank.
+    pub budget: f32,
+    pub allow_fords: bool,
+}
+
+impl CrossingPolicy {
+    pub const fn disabled() -> Self {
+        Self {
+            enabled: false,
+            era: crate::sim::tech::TechEra::StoneAndFire,
+            budget: 0.0,
+            allow_fords: false,
+        }
+    }
+
+    pub fn for_era(era: crate::sim::tech::TechEra, budget: f32) -> Self {
+        Self {
+            enabled: true,
+            era,
+            budget: budget.max(0.0),
+            allow_fords: true,
+        }
+    }
+}
+
+/// Side effects of one road paint pass, used to charge bridge materials and to
+/// emit a construction event.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct RoadPaintReport {
+    pub crossing_tiles: u32,
+    pub bridges: u32,
+    pub fords: u32,
+    pub spent: f32,
+}
+
 impl Biome {
     fn content_def(self) -> &'static crate::sim::defs::BiomeDef {
         crate::sim::defs::content()
@@ -214,6 +382,15 @@ pub struct Planet {
     /// Pavement class per tile (`RoadSurface as u8`). Kept separate from the
     /// wear byte so ages of road can coexist and be rendered distinctly.
     pub road_surface: Vec<u8>,
+    /// Explicit crossing structure per tile (`CrossingKind as u8`, 0 = none).
+    /// A bridge/ford tile is water and deliberately carries no ordinary road
+    /// wear; the renderer draws the structure from this marker and the span
+    /// list instead of painting a road stripe over the sea.
+    pub crossing: Vec<u8>,
+    /// Bounded world-space bridge/ford spans used by the renderer. Ordering is
+    /// deterministic because roads are painted in deterministic simulation
+    /// order.
+    pub bridges: Vec<BridgeSpan>,
     /// Utility coverage painted by the infrastructure layer (0..255). These
     /// layers are visual/telemetry outputs; the authoritative network graph
     /// lives in `sim::infrastructure`.
@@ -247,6 +424,7 @@ impl Planet {
         let mut ore = vec![0.0; len];
         let road = vec![0_u8; len];
         let road_surface = vec![0_u8; len];
+        let crossing = vec![0_u8; len];
         let water_service = vec![0_u8; len];
         let sewer_service = vec![0_u8; len];
         let power_service = vec![0_u8; len];
@@ -428,6 +606,8 @@ impl Planet {
             fire,
             road,
             road_surface,
+            crossing,
+            bridges: Vec::new(),
             water_service,
             sewer_service,
             power_service,
@@ -556,6 +736,8 @@ impl Planet {
             fire: vec![0.0; len],
             road: vec![0; len],
             road_surface: vec![0; len],
+            crossing: vec![0; len],
+            bridges: Vec::new(),
             water_service: vec![0; len],
             sewer_service: vec![0; len],
             power_service: vec![0; len],
@@ -881,6 +1063,7 @@ impl Planet {
                 self.building_id[idx] = id;
                 self.road[idx] = 0;
                 self.road_surface[idx] = 0;
+                self.crossing[idx] = 0;
                 self.fire[idx] = 0.0;
                 self.standing_water[idx] = 0.0;
                 cleared_biomass += self.biomass[idx] as f64;
@@ -1069,7 +1252,39 @@ impl Planet {
     /// tile-filling surface whose width follows the road class. Water, rivers,
     /// building tiles and (for primitive roads) cliffs are skipped, so paths
     /// naturally break at the coast instead of crossing an ocean.
+    ///
+    /// This is the no-crossing entry point. Infrastructure uses
+    /// [`Self::paint_road_with_crossings`] so a road may continue over an
+    /// explicit, era-appropriate bridge or ford.
     pub fn paint_road(&mut self, x0: f32, y0: f32, x1: f32, y1: f32, surface: RoadSurface) {
+        self.paint_road_with_crossings(
+            x0,
+            y0,
+            x1,
+            y1,
+            surface,
+            CrossingPolicy::disabled(),
+        );
+    }
+
+    /// Paint a road and, where the policy allows, build explicit crossings over
+    /// rivers, lakes and straits.
+    ///
+    /// The road path is sampled first and water runs are classified as a whole,
+    /// so a span is only accepted when both banks exist, the gap fits the
+    /// era's bridge technology, and the tribe can pay for the crossing. A
+    /// rejected run stops the road at the near bank; no ordinary road wear is
+    /// ever written onto a water tile.
+    pub fn paint_road_with_crossings(
+        &mut self,
+        x0: f32,
+        y0: f32,
+        x1: f32,
+        y1: f32,
+        surface: RoadSurface,
+        policy: CrossingPolicy,
+    ) -> RoadPaintReport {
+        let mut report = RoadPaintReport::default();
         let mut dx = (x1 - x0).rem_euclid(GRID_W as f32);
         if dx > GRID_W as f32 * 0.5 {
             dx -= GRID_W as f32;
@@ -1077,8 +1292,9 @@ impl Planet {
         let dy = y1 - y0;
         let len = (dx * dx + dy * dy).sqrt();
         if len < 0.001 {
+            // A degenerate road does not cross anything.
             self.stamp_road(x0, y0, surface, 0.5);
-            return;
+            return report;
         }
         let steps = ((len * 1.5).ceil() as i32).clamp(2, 8192);
         let inv = 1.0 / len;
@@ -1094,8 +1310,11 @@ impl Planet {
         let freq = 1.8 + hash3(1, 0, 0, seed) * 2.2;
         let amp = surface.wander_tiles();
         let y_max = (GRID_H - 2) as f32;
-        let mut water_run = 0;
 
+        // Sample the complete path exactly once. Reusing these points for
+        // classification, deck marking and the road brush keeps the crossing
+        // geometry identical to the visible path.
+        let mut pts: Vec<(f32, f32)> = Vec::with_capacity(steps as usize + 1);
         for i in 0..=steps {
             let t = i as f32 / steps as f32;
             let env = (PI * t).sin();
@@ -1103,18 +1322,6 @@ impl Planet {
                 + (t * TAU * freq * 2.17 + phase * 1.7).sin() * 0.38;
             let bx = x0 + dx * t;
             let by = (y0 + dy * t).clamp(1.0, y_max);
-
-            // A road reaches the coast and stops. It does not leap an ocean
-            // and resume as a disconnected stub on the far shore. A single
-            // water tile (a ford over a stream) is tolerated.
-            if self.biome[self.idx_at(bx, by)].is_water() {
-                water_run += 1;
-                if water_run > 2 {
-                    break;
-                }
-            } else {
-                water_run = 0;
-            }
 
             // Nudge toward the lower side of the corridor (valleys and gentle
             // ground) instead of climbing a hillside for no reason.
@@ -1125,8 +1332,211 @@ impl Planet {
             let off = (wobble * amp + bias) * env;
             let x = bx + px * off;
             let y = (by + py * off).clamp(1.0, y_max);
-            self.stamp_road(x, y, surface, t);
+            pts.push((x, y));
         }
+
+        let wet: Vec<bool> = pts
+            .iter()
+            .map(|&(x, y)| self.road_water_at_idx(self.idx_at(x, y)))
+            .collect();
+        let width = surface.width_tiles();
+        let era_bridge = CrossingKind::bridge_for_era(policy.era);
+
+        // Last path sample that may still be stamped with ordinary road.
+        let mut last_land = steps as usize;
+        let mut i = 0usize;
+        while i <= steps as usize {
+            if !wet[i] {
+                i += 1;
+                continue;
+            }
+            let start = i;
+            while i <= steps as usize && wet[i] {
+                i += 1;
+            }
+            let end = i - 1;
+            // A road needs a bank on both sides. A path that begins or ends
+            // in the water cannot use a crossing to justify a stub.
+            if start == 0 || end >= steps as usize {
+                last_land = start.saturating_sub(1);
+                break;
+            }
+            let (sx, sy) = pts[start - 1];
+            let (ex, ey) = pts[end + 1];
+            let span_tiles = Self::wrapped_point_distance(sx, sy, ex, ey);
+
+            let mut all_shallow = true;
+            for &(x, y) in &pts[start..=end] {
+                let idx = self.idx_at(x, y);
+                if !self.river[idx] && self.biome[idx] != Biome::ShallowWater {
+                    all_shallow = false;
+                    break;
+                }
+            }
+            let fordable = policy.allow_fords
+                && all_shallow
+                && span_tiles <= CrossingKind::Ford.max_span_tiles()
+                && matches!(surface, RoadSurface::Trail | RoadSurface::Dirt);
+            let kind = if fordable { CrossingKind::Ford } else { era_bridge };
+
+            if !policy.enabled || span_tiles > kind.max_span_tiles() {
+                last_land = start - 1;
+                break;
+            }
+
+            let tiles = self.crossing_tiles_for(&pts, start, end, width);
+            if tiles.is_empty() {
+                last_land = start - 1;
+                break;
+            }
+            let cost = tiles.len() as f32 * kind.cost_per_tile();
+            if cost > (policy.budget - report.spent).max(0.0) + 1e-4 {
+                // Not affordable: the road stops at the near bank and can be
+                // retried once the settlement has materials.
+                last_land = start - 1;
+                break;
+            }
+            if self.bridges.len() >= MAX_BRIDGE_SPANS
+                && !self.has_bridge_span(sx, sy, ex, ey)
+            {
+                last_land = start - 1;
+                break;
+            }
+
+            self.mark_crossing_tiles(&tiles, kind);
+            self.record_bridge_span(sx, sy, ex, ey, kind, surface);
+            report.crossing_tiles += tiles.len() as u32;
+            report.spent += cost;
+            if kind.is_ford() {
+                report.fords += 1;
+            } else {
+                report.bridges += 1;
+            }
+        }
+
+        for (i, &(x, y)) in pts.iter().enumerate() {
+            if i > last_land {
+                break;
+            }
+            if !wet[i] {
+                let t = i as f32 / steps as f32;
+                self.stamp_road(x, y, surface, t);
+            }
+        }
+        report
+    }
+
+    #[inline]
+    fn road_water_at_idx(&self, idx: usize) -> bool {
+        self.biome[idx].is_water() || self.river[idx]
+    }
+
+    /// True when the same bank-to-bank span is already recorded (repainting a
+    /// road must upgrade the existing crossing rather than stack a second one).
+    fn has_bridge_span(&self, ax: f32, ay: f32, bx: f32, by: f32) -> bool {
+        self.bridges.iter().any(|s| {
+            let fwd = Self::wrapped_point_distance(s.ax, s.ay, ax, ay)
+                + Self::wrapped_point_distance(s.bx, s.by, bx, by);
+            let rev = Self::wrapped_point_distance(s.ax, s.ay, bx, by)
+                + Self::wrapped_point_distance(s.bx, s.by, ax, ay);
+            fwd.min(rev) < 2.0
+        })
+    }
+
+    fn record_bridge_span(
+        &mut self,
+        ax: f32,
+        ay: f32,
+        bx: f32,
+        by: f32,
+        kind: CrossingKind,
+        surface: RoadSurface,
+    ) {
+        if let Some(span) = self.bridges.iter_mut().find(|s| {
+            let fwd = Self::wrapped_point_distance(s.ax, s.ay, ax, ay)
+                + Self::wrapped_point_distance(s.bx, s.by, bx, by);
+            let rev = Self::wrapped_point_distance(s.ax, s.ay, bx, by)
+                + Self::wrapped_point_distance(s.bx, s.by, ax, ay);
+            fwd.min(rev) < 2.0
+        }) {
+            // A later, better road repaints the same crossing; upgrade the
+            // structure instead of stacking a second deck on top.
+            if kind > span.kind {
+                span.kind = kind;
+                span.surface = surface as u8;
+            }
+            return;
+        }
+        self.bridges.push(BridgeSpan {
+            ax,
+            ay,
+            bx,
+            by,
+            kind,
+            surface: surface as u8,
+        });
+    }
+
+    /// Collect the unique water tiles covered by a crossing's brush. Kept
+    /// separate from mutation so the material cost is exact before any tile
+    /// is committed.
+    fn crossing_tiles_for(
+        &self,
+        pts: &[(f32, f32)],
+        start: usize,
+        end: usize,
+        width: f32,
+    ) -> Vec<usize> {
+        let r = (width * 0.5).max(0.6);
+        let reach = (r + 0.45).ceil() as i32;
+        let mut tiles = Vec::new();
+        for &(x, y) in &pts[start..=end] {
+            let base_x = x.floor() as i32;
+            let base_y = y.floor() as i32;
+            for oy in -reach..=reach {
+                let ty = Self::clamp_y(base_y + oy);
+                for ox in -reach..=reach {
+                    let tx = Self::wrap_x(base_x + ox);
+                    let ddx = (tx as f32 + 0.5) - x;
+                    let ddy = (ty as f32 + 0.5) - y;
+                    if (ddx * ddx + ddy * ddy).sqrt() > r + 0.45 {
+                        continue;
+                    }
+                    let idx = ty * GRID_W + tx;
+                    if self.road_water_at_idx(idx) {
+                        tiles.push(idx);
+                    }
+                }
+            }
+        }
+        tiles.sort_unstable();
+        tiles.dedup();
+        tiles
+    }
+
+    fn mark_crossing_tiles(&mut self, tiles: &[usize], kind: CrossingKind) {
+        for &idx in tiles {
+            // Crossings are explicit structures, never ordinary road wear.
+            self.road[idx] = 0;
+            self.crossing[idx] = kind as u8;
+            let x = (idx % GRID_W) as f32 + 0.5;
+            let y = (idx / GRID_W) as f32 + 0.5;
+            self.mark_chunk_dirty_at(x, y);
+        }
+    }
+
+    #[inline]
+    fn wrapped_point_distance(ax: f32, ay: f32, bx: f32, by: f32) -> f32 {
+        let mut dx = (bx - ax).rem_euclid(GRID_W as f32);
+        if dx > GRID_W as f32 * 0.5 {
+            dx -= GRID_W as f32;
+        }
+        (dx * dx + (by - ay) * (by - ay)).sqrt()
+    }
+
+    /// Explicit crossing structure on the tile under `(x, y)`, if any.
+    pub fn crossing_at(&self, x: f32, y: f32) -> CrossingKind {
+        CrossingKind::from_u8(self.crossing[self.idx_at(x, y)])
     }
 
     /// Paint utility coverage on a building tile and its immediate neighbours.
@@ -1393,6 +1803,9 @@ impl Planet {
                     let is_river = self.river[idx];
                     let is_road = self.road[idx] >= ROAD_TILE_MIN;
                     let is_water = b.is_water() && !is_river;
+                    let crossing = CrossingKind::from_u8(self.crossing[idx]);
+                    let is_ford = crossing.is_ford();
+                    let is_bridge_tile = crossing.is_bridge();
 
                     let left_land = x > 0 && !self.biome[idx - 1].is_water();
                     let right_land = x + 1 < GRID_W && !self.biome[idx + 1].is_water();
@@ -1403,7 +1816,14 @@ impl Planet {
                         MapOverlay::Biome => {
                             let grain = (hash3(x as i32, y as i32, 31, 0x51A7) - 0.5) * 14.0;
                             if is_river {
-                                [42, (132.0 + grain * 0.4) as u8, 212]
+                                if is_ford {
+                                    // A ford reads as shallow, broken water: a
+                                    // pale gravel bed instead of the deep blue
+                                    // river channel.
+                                    [96, (162.0 + grain * 0.4) as u8, 186]
+                                } else {
+                                    [42, (132.0 + grain * 0.4) as u8, 212]
+                                }
                             } else {
                                 let mut c = b.base_color();
                                 if !b.is_water() {
@@ -1438,6 +1858,19 @@ impl Planet {
                                         as u8;
                                     c[2] = (c[2] as f32 * depth + grain * 0.45).clamp(0.0, 255.0)
                                         as u8;
+                                    if is_ford {
+                                        // Shallow gravel bed instead of open
+                                        // water, still clearly a crossing.
+                                        c[0] = lerp_u8(c[0], 148, 0.52);
+                                        c[1] = lerp_u8(c[1], 170, 0.42);
+                                        c[2] = lerp_u8(c[2], 178, 0.28);
+                                    } else if is_bridge_tile {
+                                        // The world-space deck casts a subtle
+                                        // shadow on the water beneath it.
+                                        c[0] = (c[0] as f32 * 0.74) as u8;
+                                        c[1] = (c[1] as f32 * 0.78) as u8;
+                                        c[2] = (c[2] as f32 * 0.86) as u8;
+                                    }
                                 }
 
                                 // Broad regional drift: two smooth noise scales
@@ -1547,20 +1980,35 @@ impl Planet {
                                     ^ (px.wrapping_mul(py).wrapping_mul(13)))
                                     & 31;
                                 if is_water {
-                                    let on_surf = (sx == 0 && left_land)
-                                        || (sx == 1 && right_land)
-                                        || (sy == 0 && top_land)
-                                        || (sy == 1 && bot_land);
-                                    if b == Biome::ShallowWater && on_surf && sh < 22 {
-                                        rgb = [156, 214, 245];
-                                    } else if ((px + py) & 7) == 0 && sh > 22 {
-                                        rgb[1] = rgb[1].saturating_add(10);
-                                        rgb[2] = rgb[2].saturating_add(16);
+                                    if is_ford {
+                                        // Wet stepping stones / gravel bars.
+                                        if sh < 7 {
+                                            rgb = [150, 158, 146];
+                                        } else if sh < 18 {
+                                            rgb = [176, 188, 174];
+                                        }
+                                    } else {
+                                        let on_surf = (sx == 0 && left_land)
+                                            || (sx == 1 && right_land)
+                                            || (sy == 0 && top_land)
+                                            || (sy == 1 && bot_land);
+                                        if b == Biome::ShallowWater && on_surf && sh < 22 {
+                                            rgb = [156, 214, 245];
+                                        } else if ((px + py) & 7) == 0 && sh > 22 {
+                                            rgb[1] = rgb[1].saturating_add(10);
+                                            rgb[2] = rgb[2].saturating_add(16);
+                                        }
                                     }
                                 } else if is_road {
                                     rgb = self.road_pixel(idx, x, y, sx, sy, rgb);
                                 } else if is_river {
-                                    if sh < 8 {
+                                    if is_ford {
+                                        if sh < 9 {
+                                            rgb = [156, 166, 150];
+                                        } else if sh < 18 {
+                                            rgb = [182, 196, 178];
+                                        }
+                                    } else if sh < 8 {
                                         rgb = [88, 174, 238];
                                     }
                                 } else {
@@ -3380,6 +3828,168 @@ mod road_art_tests {
 }
 
 #[cfg(test)]
+mod bridge_tests {
+    use super::*;
+    use crate::sim::tech::TechEra;
+
+    fn carve_channel(planet: &mut Planet, x0: usize, x1: usize, biome: Biome, river: bool) {
+        for y in 0..GRID_H {
+            for x in x0..x1 {
+                let idx = y * GRID_W + x;
+                planet.biome[idx] = biome;
+                planet.elevation[idx] = 0.28;
+                planet.river[idx] = river;
+            }
+        }
+    }
+
+    fn road_count(planet: &Planet, x0: usize, x1: usize, y0: usize, y1: usize) -> usize {
+        (y0..y1)
+            .flat_map(|y| (x0..x1).map(move |x| y * GRID_W + x))
+            .filter(|&i| planet.road[i] >= ROAD_TILE_MIN)
+            .count()
+    }
+
+    #[test]
+    fn steel_bridge_continues_road_across_a_strait() {
+        let mut planet = Planet::flat_test();
+        carve_channel(&mut planet, 640, 652, Biome::ShallowWater, false);
+        let report = planet.paint_road_with_crossings(
+            560.0,
+            320.0,
+            720.0,
+            320.0,
+            RoadSurface::Asphalt,
+            CrossingPolicy::for_era(TechEra::Engineering, 4000.0),
+        );
+
+        assert!(report.bridges >= 1, "no bridge was built: {report:?}");
+        assert!(report.spent > 0.0);
+        assert!(
+            planet
+                .bridges
+                .iter()
+                .any(|s| s.kind == CrossingKind::SteelBridge),
+            "engineering-era road should build a steel span"
+        );
+        assert!(
+            road_count(&planet, 690, 720, 300, 340) > 0,
+            "road did not resume on the far bank"
+        );
+
+        // Every water tile under the span is an explicit crossing and carries
+        // no ordinary road surface.
+        let mut crossing_tiles = 0;
+        for x in 640..652 {
+            for y in 0..GRID_H {
+                let idx = y * GRID_W + x;
+                assert_eq!(planet.road[idx], 0, "road painted on water ({x},{y})");
+                if planet.crossing[idx] != 0 {
+                    crossing_tiles += 1;
+                }
+            }
+        }
+        assert!(crossing_tiles > 0, "bridge tiles were not marked");
+        assert_eq!(
+            planet.crossing_at(646.0, 320.0),
+            CrossingKind::SteelBridge
+        );
+    }
+
+    #[test]
+    fn bridge_technology_is_era_gated() {
+        let mut log = Planet::flat_test();
+        carve_channel(&mut log, 640, 646, Biome::ShallowWater, false);
+        let log_report = log.paint_road_with_crossings(
+            560.0,
+            320.0,
+            720.0,
+            320.0,
+            RoadSurface::Trail,
+            CrossingPolicy::for_era(TechEra::StoneAndFire, 4000.0),
+        );
+        assert_eq!(log_report.bridges, 0);
+        assert_eq!(road_count(&log, 660, 720, 300, 340), 0);
+        assert!(log.bridges.is_empty());
+
+        let mut stone = Planet::flat_test();
+        carve_channel(&mut stone, 640, 646, Biome::ShallowWater, false);
+        let stone_report = stone.paint_road_with_crossings(
+            560.0,
+            320.0,
+            720.0,
+            320.0,
+            RoadSurface::Cart,
+            CrossingPolicy::for_era(TechEra::Medicine, 4000.0),
+        );
+        assert!(stone_report.bridges >= 1);
+        assert!(stone
+            .bridges
+            .iter()
+            .any(|s| s.kind == CrossingKind::StoneBridge));
+        assert!(road_count(&stone, 660, 720, 300, 340) > 0);
+    }
+
+    #[test]
+    fn shallow_stream_gets_a_ford_not_a_bridge() {
+        let mut planet = Planet::flat_test();
+        carve_channel(&mut planet, 640, 642, Biome::Grassland, true);
+        let report = planet.paint_road_with_crossings(
+            560.0,
+            320.0,
+            720.0,
+            320.0,
+            RoadSurface::Trail,
+            CrossingPolicy::for_era(TechEra::Agriculture, 400.0),
+        );
+        assert!(report.fords >= 1, "stream was not forded: {report:?}");
+        assert_eq!(report.bridges, 0);
+        assert!(planet
+            .bridges
+            .iter()
+            .all(|s| s.kind == CrossingKind::Ford));
+        assert!(road_count(&planet, 660, 720, 300, 340) > 0);
+        assert_eq!(planet.crossing_at(640.0, 320.0), CrossingKind::Ford);
+    }
+
+    #[test]
+    fn unaffordable_bridge_stops_road_at_the_bank() {
+        let mut planet = Planet::flat_test();
+        carve_channel(&mut planet, 640, 652, Biome::ShallowWater, false);
+        let report = planet.paint_road_with_crossings(
+            560.0,
+            320.0,
+            720.0,
+            320.0,
+            RoadSurface::Asphalt,
+            CrossingPolicy::for_era(TechEra::Engineering, 1.0),
+        );
+        assert_eq!(report.bridges, 0);
+        assert_eq!(report.spent, 0.0);
+        assert_eq!(road_count(&planet, 660, 720, 300, 340), 0);
+        assert!(planet.bridges.is_empty());
+    }
+
+    #[test]
+    fn crossing_rendering_is_deterministic_and_visible() {
+        let mut planet = Planet::flat_test();
+        carve_channel(&mut planet, 640, 646, Biome::ShallowWater, false);
+        let before = planet.render_rgba(0.4, 0.0, MapOverlay::Biome);
+        planet.paint_road_with_crossings(
+            560.0,
+            320.0,
+            720.0,
+            320.0,
+            RoadSurface::Asphalt,
+            CrossingPolicy::for_era(TechEra::Engineering, 4000.0),
+        );
+        let a = planet.render_rgba(0.4, 0.0, MapOverlay::Biome);
+        let b = planet.render_rgba(0.4, 0.0, MapOverlay::Biome);
+        assert_eq!(a, b, "crossing rendering is not deterministic");
+        assert_ne!(a, before, "crossing did not change the water texture");
+    }
+}
+
 #[cfg(test)]
 mod offworld_art_tests {
     use super::*;
