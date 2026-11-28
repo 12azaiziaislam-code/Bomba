@@ -43,6 +43,8 @@ pub mod world_map;
 pub mod world_save;
 
 #[cfg(test)]
+mod balance_checks;
+#[cfg(test)]
 mod scenario_checks;
 
 use beings::BeingsWorld;

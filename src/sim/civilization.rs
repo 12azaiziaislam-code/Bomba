@@ -2783,9 +2783,27 @@ impl CivilizationSystem {
                 Self::make_civ_profile(planet, t, &members, beings, self.institutions.polity(t.id));
             let requirements = CivRequirements::new(profile.clone());
             let structure_allowed = |kind: BuildingKind| {
-                kind.structure()
-                    .map(|structure| requirements.structure_allowed(structure))
-                    .unwrap_or(true)
+                // A school, workshop, laboratory and launch pad are the
+                // physical institutions that *produce* the usage discovery the
+                // prerequisite registry asks for (writing, smelting,
+                // computing, proven rocketry). Requiring that discovery to
+                // raise the building is circular and would stall every village
+                // forever at the first institutional technology. Their
+                // unlocking technology is the gate here; the technology DAG
+                // still refuses the next node until the operational building
+                // exists, so this cannot skip a step.
+                match kind {
+                    BuildingKind::Academy => t.tech.is_complete(TechId::Schooling),
+                    BuildingKind::Workshop => t.tech.is_complete(TechId::Masonry),
+                    BuildingKind::Lab => t.tech.is_complete(TechId::Universities),
+                    BuildingKind::Launchpad => {
+                        t.tech.is_complete(TechId::LaunchInfrastructure)
+                    }
+                    _ => kind
+                        .structure()
+                        .map(|structure| requirements.structure_allowed(structure))
+                        .unwrap_or(true),
+                }
             };
             let government_change =
                 self.civ_requirements
@@ -3070,7 +3088,6 @@ impl CivilizationSystem {
                     );
                 }
                 if has_launch_infra
-                    && t.tech.is_complete(TechId::Rocketry)
                     && !t.has_launchpad
                     && !t
                         .buildings
