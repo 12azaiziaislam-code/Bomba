@@ -32,7 +32,7 @@ use crate::sim::agriculture::{
 use crate::sim::autonomy::{
     Action as AutonomyAction, Aspiration, AutonomySystem, BeingMind, EventMemory, Goal, Memory,
     MindRestore, NeedState, Outcome as AutonomyOutcome, PersonMemory, PlaceKind, PlaceMemory,
-    PlanStep, GOAL_COUNT, MAX_EVENTS, MAX_PLACES, MAX_PEOPLE, MAX_PLAN_STEPS,
+    PlanStep, GOAL_COUNT, MAX_EVENTS, MAX_PLACES, MAX_PEOPLE, MAX_PLAN_STEPS, ROLE_COUNT,
 };
 use crate::sim::civilization::{
     Building, BuildingKind, BuildingRoom, BuildingRoomKind, CitizenRole, ConstructionStage,
@@ -4510,6 +4510,9 @@ fn write_autonomy<W: Write>(e: &mut Enc<W>, a: &AutonomySystem) -> std::io::Resu
         for g in &m.goals {
             e.f32(*g)?;
         }
+        for a in &m.role_affinity {
+            e.f32(*a)?;
+        }
         e.u8(goal_to_u8(m.current_goal))?;
         // Needs are slow-changing and cheap (six floats).
         e.f32(m.needs.hunger)?;
@@ -4583,6 +4586,10 @@ fn read_autonomy<R: Read>(d: &mut Dec<R>, sim: &mut Simulation) -> std::io::Resu
         let mut goals = [1.0f32; GOAL_COUNT];
         for g in &mut goals {
             *g = d.f32()?;
+        }
+        let mut role_affinity = [1.0f32; ROLE_COUNT];
+        for a in &mut role_affinity {
+            *a = d.f32()?;
         }
         let current_goal = goal_from_u8(d.u8()?)?;
         let hunger = d.f32()?;
@@ -4675,6 +4682,7 @@ fn read_autonomy<R: Read>(d: &mut Dec<R>, sim: &mut Simulation) -> std::io::Resu
             sim.seed,
             MindRestore {
                 goals,
+                role_affinity,
                 current_goal,
                 needs: NeedState {
                     hunger,

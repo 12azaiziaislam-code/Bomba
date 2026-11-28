@@ -22,6 +22,7 @@ use crate::sim::civilization::{CitizenRole, CultureStyle};
 use std::f32::consts::TAU;
 
 pub const GOAL_COUNT: usize = 6;
+pub const ROLE_COUNT: usize = 4;
 /// A mind can only hold a handful of future intentions. This keeps planning
 /// O(1) per being and makes the autonomy layer safe at maximum simulation
 /// speed.
@@ -109,6 +110,25 @@ pub enum Action {
     Explore,
     SeekStatus,
 }
+
+/// Learned occupation preference. The civilization layer may still need a
+/// citizen to fill a real vacancy, but it never cycles roles by index: the
+/// being's own practiced skills and goals score each role.
+pub fn role_index(role: CitizenRole) -> usize {
+    match role {
+        CitizenRole::Forager => 0,
+        CitizenRole::Builder => 1,
+        CitizenRole::Scholar => 2,
+        CitizenRole::Healer => 3,
+    }
+}
+
+pub const ALL_ROLES: [CitizenRole; ROLE_COUNT] = [
+    CitizenRole::Forager,
+    CitizenRole::Builder,
+    CitizenRole::Scholar,
+    CitizenRole::Healer,
+];
 
 impl Action {
     pub fn name(self) -> &'static str {
@@ -547,6 +567,8 @@ pub struct Intent {
 #[derive(Clone, Copy, Debug)]
 pub struct MindSeed {
     pub goals: [f32; GOAL_COUNT],
+    /// Practiced occupation preferences, indexed by [`role_index`].
+    pub role_affinity: [f32; ROLE_COUNT],
     pub ambition: f32,
     pub aspiration: Aspiration,
     pub culture_openness: f32,
@@ -557,6 +579,7 @@ pub struct MindSeed {
 /// struct can keep private derived fields (`rng`, cached intent).
 pub(crate) struct MindRestore {
     pub goals: [f32; GOAL_COUNT],
+    pub role_affinity: [f32; ROLE_COUNT],
     pub current_goal: Goal,
     pub needs: NeedState,
     pub memory: Memory,
@@ -582,6 +605,8 @@ pub struct BeingMind {
     /// Learned affinity for each goal. Starts near 1.0 and is moved by real
     /// outcomes, teaching and culture.
     pub goals: [f32; GOAL_COUNT],
+    /// Learned affinity for each occupation from work actually practiced.
+    pub role_affinity: [f32; ROLE_COUNT],
     pub current_goal: Goal,
     pub needs: NeedState,
     pub memory: Memory,
@@ -634,6 +659,7 @@ impl BeingMind {
             personality,
             culture,
             goals,
+            role_affinity: Self::initial_role_affinity(personality),
             current_goal: Goal::Survive,
             needs: NeedState::default(),
             memory: Memory::default(),
@@ -659,6 +685,33 @@ impl BeingMind {
         }
     }
 
+    fn initial_role_affinity(personality: Personality) -> [f32; ROLE_COUNT] {
+        // Small innate dispositions only; practice is what makes a role.
+        let mut a = [0.25f32; ROLE_COUNT];
+        match personality {
+            Personality::Brave => {
+                a[role_index(CitizenRole::Builder)] += 0.10;
+                a[role_index(CitizenRole::Forager)] += 0.04;
+            }
+            Personality::Curious => {
+                a[role_index(CitizenRole::Scholar)] += 0.14;
+            }
+            Personality::Industrious => {
+                a[role_index(CitizenRole::Builder)] += 0.12;
+                a[role_index(CitizenRole::Forager)] += 0.05;
+            }
+            Personality::Social => {
+                a[role_index(CitizenRole::Healer)] += 0.12;
+                a[role_index(CitizenRole::Forager)] += 0.03;
+            }
+            Personality::Cautious => {
+                a[role_index(CitizenRole::Forager)] += 0.10;
+                a[role_index(CitizenRole::Healer)] += 0.04;
+            }
+        }
+        a
+    }
+
     fn from_seed(
         id: u64,
         personality: Personality,
@@ -668,6 +721,9 @@ impl BeingMind {
     ) -> Self {
         let mut mind = Self::new(id, personality, culture, seed);
         mind.goals = mind_seed.goals.map(|g| g.clamp(GOAL_MIN, GOAL_MAX));
+        mind.role_affinity = mind_seed
+            .role_affinity
+            .map(|a| a.clamp(0.02, 1.80));
         mind.ambition = mind_seed.ambition.clamp(0.0, 1.0);
         mind.aspiration = mind_seed.aspiration;
         mind.culture_openness = mind_seed.culture_openness.clamp(0.05, 1.0);
@@ -698,6 +754,7 @@ impl BeingMind {
             personality,
             culture,
             goals: state.goals.map(|g| g.clamp(GOAL_MIN, GOAL_MAX)),
+            role_affinity: state.role_affinity.map(|a| a.clamp(0.02, 1.80)),
             current_goal: state.current_goal,
             needs: state.needs,
             memory: state.memory,
@@ -759,8 +816,17 @@ impl BeingMind {
             let noise = ((rng >> 40) as f32 / (1u32 << 24) as f32 - 0.5) * 0.12;
             *g = (*g * 0.72 + 0.28 + noise).clamp(GOAL_MIN, GOAL_MAX);
         }
+        let mut role_affinity = self.role_affinity;
+        for a in &mut role_affinity {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            let noise = ((rng >> 40) as f32 / (1u32 << 24) as f32 - 0.5) * 0.10;
+            *a = (*a * 0.70 + 0.25 + noise).clamp(0.02, 1.80);
+        }
         MindSeed {
             goals,
+            role_affinity,
             ambition: (self.ambition * 0.58 + 0.03).clamp(0.0, 0.85),
             aspiration: self.aspiration,
             culture_openness: (self.culture_openness * 0.8 + 0.1).clamp(0.05, 1.0),
@@ -849,12 +915,14 @@ impl BeingMind {
             }
             s[Goal::Survive.index()] += 0.75;
         }
-        if self.needs.belonging > 0.80 {
-            s[Goal::Family.index()] += 0.45;
+        if self.needs.belonging > 0.55 {
+            // Continuous pull, not a step function: loneliness makes family
+            // time more attractive in proportion to how lonely the person is.
+            s[Goal::Family.index()] += (self.needs.belonging - 0.55) * 0.90;
         }
-        if self.needs.grievance > 0.65 && self.ambition > 0.40 {
-            s[Goal::Status.index()] += 0.55;
-        }
+        // Political ambition converts grievance into status-seeking in
+        // proportion to both, rather than crossing a fixed scripted gate.
+        s[Goal::Status.index()] += self.needs.grievance * self.ambition * 0.85;
         // Commitment keeps a plan from flickering between equal options.
         if !self.plan.is_empty() {
             s[self.current_goal.index()] += 0.06;
@@ -1025,16 +1093,93 @@ impl BeingMind {
         };
     }
 
+    /// Role preference learned from actual practice plus the being's current
+    /// goals and aspiration. Opportunity is added by the civilization layer;
+    /// this function only answers "who has this person become?".
+    pub fn role_score(&self, role: CitizenRole) -> f32 {
+        let mut s = self.role_affinity[role_index(role)];
+        s += match (self.aspiration, role) {
+            (Aspiration::Scientist, CitizenRole::Scholar) => 0.30,
+            (Aspiration::Explorer, CitizenRole::Forager) => 0.14,
+            (Aspiration::Steward, CitizenRole::Forager) => 0.08,
+            (Aspiration::Revolutionary, CitizenRole::Builder) => 0.16,
+            (Aspiration::Leader, CitizenRole::Forager) => 0.10,
+            _ => 0.0,
+        };
+        s += match role {
+            CitizenRole::Scholar => self.goals[Goal::Learn.index()] * 0.18,
+            CitizenRole::Forager => {
+                self.goals[Goal::Wealth.index()] * 0.10 + self.goals[Goal::Survive.index()] * 0.08
+            }
+            CitizenRole::Builder => {
+                self.goals[Goal::Wealth.index()] * 0.12 + self.goals[Goal::Status.index()] * 0.06
+            }
+            CitizenRole::Healer => {
+                self.goals[Goal::Family.index()] * 0.10
+                    + self.goals[Goal::Survive.index()] * 0.10
+            }
+        };
+        s
+    }
+
+    /// Record time actually spent in an occupation. Repeated practice is what
+    /// turns an innate disposition into a learned role.
+    pub fn practice_role(&mut self, role: CitizenRole, amount: f32) {
+        let i = role_index(role);
+        let amount = amount.clamp(0.0, 2.0);
+        self.role_affinity[i] = (self.role_affinity[i] + amount * 0.030).clamp(0.02, 1.80);
+        // Skills compete: time spent elsewhere fades unused affinities a
+        // little, so a career switch is possible but slow.
+        for (j, a) in self.role_affinity.iter_mut().enumerate() {
+            if j != i {
+                *a = (*a * (1.0 - amount * 0.004)).max(0.02);
+            }
+        }
+    }
+
     /// Role hint for the civilization layer. It does not overwrite survival
     /// work (building/healing) but lets a learned scientist become a scholar
     /// even if a scripted heuristic would not pick one.
     pub fn preferred_role(&self) -> CitizenRole {
-        match self.aspiration {
-            Aspiration::Scientist => CitizenRole::Scholar,
-            Aspiration::Leader => CitizenRole::Scholar,
-            Aspiration::Revolutionary => CitizenRole::Builder,
-            Aspiration::Explorer | Aspiration::Steward => CitizenRole::Forager,
+        let mut best = CitizenRole::Forager;
+        let mut best_score = f32::NEG_INFINITY;
+        for role in ALL_ROLES {
+            let s = self.role_score(role);
+            if s > best_score + 1e-5 {
+                best = role;
+                best_score = s;
+            }
         }
+        best
+    }
+
+    /// How much this person wants a child right now. This is a learned,
+    /// state-driven desire: Family goal, belonging, partner bond, resources
+    /// and the cost of existing offspring. Hard biological bounds stay in the
+    /// body layer.
+    pub fn family_desire(
+        &self,
+        energy_frac: f32,
+        food_security: f32,
+        partner_bond: f32,
+        offspring: u32,
+    ) -> f32 {
+        let family = self.goals[Goal::Family.index()];
+        let room = (1.0 - offspring as f32 * 0.16).clamp(0.12, 1.0);
+        let desire = (family - 1.0) * 0.85
+            + self.needs.belonging * 0.55
+            + partner_bond.clamp(0.0, 1.0) * 0.75
+            + self.needs.safety * 0.15
+            + (energy_frac.clamp(0.0, 1.0) - 0.55) * 0.35
+            + (food_security.clamp(0.0, 1.0) - 0.40) * 0.45;
+        (desire * room).clamp(-0.6, 1.4)
+    }
+
+    pub fn strongest_bond(&self) -> f32 {
+        self.memory
+            .strongest_person()
+            .map(|p| p.affinity)
+            .unwrap_or(0.0)
     }
 
     pub fn leadership_score(&self) -> f32 {
@@ -1055,7 +1200,7 @@ impl BeingMind {
                 }
             }
             Goal::Learn => {
-                if sit.school.is_some() && sit.school_gap {
+                if sit.school.is_some() {
                     Action::Study
                 } else {
                     Action::Work
@@ -1163,8 +1308,13 @@ impl BeingMind {
                 }
             }
             Goal::Learn => {
-                if sit.school.is_some() && sit.school_gap {
-                    add(&mut self.plan, Action::Study, sit.school, 5.0);
+                // A being that values learning and has a real school nearby
+                // attends even when it has already read the archive; lessons
+                // still raise education. No day-window forces this: the plan
+                // is chosen from the learned goal.
+                if let Some(school) = sit.school {
+                    let days = if sit.school_gap { 5.0 } else { 3.5 };
+                    add(&mut self.plan, Action::Study, Some(school), days);
                 }
                 add(&mut self.plan, Action::Socialize, None, 1.5);
                 add(&mut self.plan, Action::Forage, None, 2.5);
@@ -1300,6 +1450,17 @@ impl BeingMind {
             }
             Outcome::Socialized | Outcome::ChildBorn => {
                 self.needs.belonging = (self.needs.belonging - 0.06 * magnitude).max(0.0);
+            }
+            _ => {}
+        }
+        // Practice makes an occupation: real study and construction change
+        // which role this person is good at and wants to keep doing.
+        match outcome {
+            Outcome::Studied | Outcome::Taught | Outcome::Discovery => {
+                self.practice_role(CitizenRole::Scholar, magnitude.min(1.5));
+            }
+            Outcome::Built => {
+                self.practice_role(CitizenRole::Builder, magnitude.min(1.5));
             }
             _ => {}
         }
@@ -1597,6 +1758,47 @@ impl AutonomySystem {
         self.minds.get(idx).map(|m| m.preferred_role())
     }
 
+    pub fn role_score(&self, idx: usize, role: CitizenRole) -> f32 {
+        self.minds
+            .get(idx)
+            .map(|m| m.role_score(role))
+            .unwrap_or(0.0)
+    }
+
+    pub fn practice_role(&mut self, idx: usize, role: CitizenRole, amount: f32) {
+        if let Some(mind) = self.minds.get_mut(idx) {
+            mind.practice_role(role, amount);
+        }
+    }
+
+    pub fn family_desire(
+        &self,
+        idx: usize,
+        energy_frac: f32,
+        food_security: f32,
+        offspring: u32,
+    ) -> Option<f32> {
+        self.minds.get(idx).map(|m| {
+            m.family_desire(
+                energy_frac,
+                food_security,
+                m.strongest_bond(),
+                offspring,
+            )
+        })
+    }
+
+    pub fn strongest_bond(&self, idx: usize) -> f32 {
+        self.minds.get(idx).map(|m| m.strongest_bond()).unwrap_or(0.0)
+    }
+
+    pub fn grievance(&self, idx: usize) -> f32 {
+        self.minds
+            .get(idx)
+            .map(|m| m.needs.grievance)
+            .unwrap_or(0.0)
+    }
+
     pub fn child_seed(&self, idx: usize) -> Option<MindSeed> {
         self.minds.get(idx).map(|m| m.child_seed())
     }
@@ -1818,5 +2020,90 @@ mod tests {
             .iter()
             .zip(sibling.goals.iter())
             .all(|(a, b)| a.is_finite() && b.is_finite()));
+    }
+
+    #[test]
+    fn occupation_emerges_from_practice_not_a_fixed_cycle() {
+        // Same personality and starting state: only real practice differs.
+        let mut scholar = mind(Personality::Cautious);
+        let mut builder = mind(Personality::Cautious);
+        for _ in 0..40 {
+            scholar.practice_role(CitizenRole::Scholar, 1.0);
+        }
+        for _ in 0..40 {
+            builder.practice_role(CitizenRole::Builder, 1.0);
+        }
+        assert_eq!(scholar.preferred_role(), CitizenRole::Scholar);
+        assert_eq!(builder.preferred_role(), CitizenRole::Builder);
+        assert!(
+            scholar.role_score(CitizenRole::Scholar)
+                > scholar.role_score(CitizenRole::Builder)
+        );
+        assert!(
+            builder.role_score(CitizenRole::Builder)
+                > builder.role_score(CitizenRole::Scholar)
+        );
+
+        // A child inherits a disposition, not a locked caste.
+        let seed = scholar.child_seed();
+        let child = BeingMind::from_seed(
+            99,
+            Personality::Cautious,
+            CultureStyle::Timberland,
+            7,
+            seed,
+        );
+        assert!(child.role_affinity.iter().all(|a| a.is_finite()));
+        assert!(
+            child.role_score(CitizenRole::Scholar)
+                > child.role_score(CitizenRole::Builder)
+        );
+    }
+
+    #[test]
+    fn study_and_work_follow_learned_goal_weights() {
+        let sit = stable_situation()
+            .with_home(15.0, 15.0)
+            .with_school(40.0, 20.0, true)
+            .with_work(30.0, 30.0);
+
+        let mut learner = mind(Personality::Curious);
+        learner.goals = [1.0; GOAL_COUNT];
+        learner.goals[Goal::Learn.index()] = 2.30;
+        learner.goals[Goal::Wealth.index()] = 0.40;
+        let intent = learner.tick(&sit, 0.5, 1.0);
+        assert_eq!(intent.goal, Goal::Learn);
+        assert_eq!(intent.action, Action::Study);
+
+        let mut worker = mind(Personality::Industrious);
+        worker.goals = [1.0; GOAL_COUNT];
+        worker.goals[Goal::Wealth.index()] = 2.30;
+        worker.goals[Goal::Learn.index()] = 0.40;
+        let intent = worker.tick(&sit, 0.5, 1.0);
+        assert_eq!(intent.goal, Goal::Wealth);
+        assert_eq!(intent.action, Action::Work);
+    }
+
+    #[test]
+    fn family_desire_tracks_learned_family_goal_and_resources() {
+        let mut warm = mind(Personality::Social);
+        warm.goals[Goal::Family.index()] = 2.20;
+        warm.needs.belonging = 0.80;
+        warm.needs.safety = 0.10;
+        let high = warm.family_desire(0.95, 1.0, 0.85, 0);
+        assert!(high > 0.55, "warm family desire was {high}");
+
+        let mut cold = mind(Personality::Cautious);
+        cold.goals[Goal::Family.index()] = 0.50;
+        cold.needs.belonging = 0.10;
+        cold.needs.safety = 0.10;
+        let low = cold.family_desire(0.30, 0.10, 0.0, 4);
+        assert!(low < 0.05, "cold family desire was {low}");
+        assert!(high - low > 0.50);
+
+        // Existing offspring raise the cost, so the same person wants a
+        // smaller family as the household grows.
+        let crowded = warm.family_desire(0.95, 1.0, 0.85, 4);
+        assert!(crowded < high);
     }
 }

@@ -2298,11 +2298,7 @@ impl BeingsWorld {
                         AutonomyAction::Explore
                         | AutonomyAction::Socialize
                         | AutonomyAction::SeekStatus => autonomous.target,
-                        _ if mining
-                            && day_phase > 0.20
-                            && day_phase < 0.82
-                            && energies[i] > max_energies[i] * 0.35 =>
-                        {
+                        _ if mining && energies[i] > max_energies[i] * 0.35 => {
                             Some((mine_xs[i], mine_ys[i]))
                         }
                         _ => None,
@@ -2580,8 +2576,6 @@ impl BeingsWorld {
                     going_to_school = true;
                 } else if autonomous.action == AutonomyAction::Work
                     && (work_ids[i].is_some() || mine_entrances[i].is_some())
-                    && day_phase > 0.20
-                    && day_phase < 0.82
                 {
                     // Daily commute: artisans, scholars, healers and miners
                     // actually walk to their workplace or mine portal and can
@@ -2852,9 +2846,14 @@ impl BeingsWorld {
                 let stay = if is_home {
                     self.energy[i] < self.max_energy[i] * 0.92 || dec.going_home
                 } else if self.work_id[i] == Some(bid) {
-                    day_phase > 0.20
-                        && day_phase < 0.82
-                        && self.energy[i] > self.max_energy[i] * 0.20
+                    // Stay while this person's own plan still says "work".
+                    // There is no fixed clock window: a learned Wealth plan,
+                    // a construction commitment or an urgent duty decides.
+                    matches!(
+                        autonomy_intents[i].action,
+                        AutonomyAction::Work | AutonomyAction::Build
+                    ) && self.energy[i] > self.max_energy[i] * 0.20
+                        && self.social_need[i] < 0.90
                 } else {
                     false
                 };
@@ -2943,6 +2942,8 @@ impl BeingsWorld {
                 let sdy = self.school_y[i] - self.y[i];
                 if sdx * sdx + sdy * sdy <= 7.8 * 7.8 {
                     self.studying_at_school[i] = true;
+                    self.autonomy
+                        .practice_role(i, CitizenRole::Scholar, sim_dt.max(0.02));
                     self.education_level[i] = (self.education_level[i] + 0.08 * sim_dt).min(1.0);
                     if self.emote[i] == ReactionEmote::None && self.rng.gen_bool(0.24) {
                         self.emote[i] = ReactionEmote::Study;
@@ -2989,6 +2990,9 @@ impl BeingsWorld {
                 let wdy = self.work_y[i] - self.y[i];
                 if wdx * wdx + wdy * wdy <= 4.2 * 4.2 {
                     self.working[i] = true;
+                    let role = self.role[i];
+                    self.autonomy
+                        .practice_role(i, role, sim_dt.max(0.02));
                     reward += 0.005;
                 }
             }
@@ -3393,7 +3397,23 @@ impl BeingsWorld {
             let can_reproduce_here = self.home_id[i].is_none()
                 || self.inside_home[i]
                 || self.energy[i] > self.max_energy[i] * 0.90;
+            // Reproduction is a learned family decision, not only a reflex
+            // threshold. The body still enforces biological bounds (age,
+            // energy, space); the mind decides whether this person wants a
+            // child given Family goal, belonging, partner bond, resources and
+            // already-raised offspring.
+            let food_security = (self.food_inv[i] / 8.0).clamp(0.0, 1.0);
+            let family_desire = self
+                .autonomy
+                .family_desire(
+                    i,
+                    (self.energy[i] / self.max_energy[i]).clamp(0.0, 1.0),
+                    food_security,
+                    self.offspring_count[i],
+                )
+                .unwrap_or(0.0);
             if dec.reproduce
+                && family_desire >= 0.10
                 && can_reproduce_here
                 && self.energy[i] > self.max_energy[i] * 0.76
                 && self.age_days[i] > 10.0
@@ -3476,6 +3496,7 @@ impl BeingsWorld {
                     .child_seed(i)
                     .unwrap_or(MindSeed {
                         goals: [1.0; crate::sim::autonomy::GOAL_COUNT],
+                        role_affinity: [0.25; crate::sim::autonomy::ROLE_COUNT],
                         ambition: 0.1,
                         aspiration: crate::sim::autonomy::Aspiration::Steward,
                         culture_openness: 0.5,
@@ -3792,6 +3813,16 @@ impl BeingsWorld {
 
     pub fn preferred_role_of(&self, idx: usize) -> Option<CitizenRole> {
         self.autonomy.preferred_role(idx)
+    }
+
+    /// Score of one occupation for this citizen: learned practice + goals +
+    /// aspiration. The civilization layer adds opportunity and community need.
+    pub fn role_score_of(&self, idx: usize, role: CitizenRole) -> f32 {
+        self.autonomy.role_score(idx, role)
+    }
+
+    pub fn grievance_of(&self, idx: usize) -> f32 {
+        self.autonomy.grievance(idx)
     }
 
     pub fn smartest_being_id(&self) -> Option<u64> {
