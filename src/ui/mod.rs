@@ -28,9 +28,10 @@ use outfit_variants::Season;
 use pixel_sprites::SpriteAtlas;
 use rand::Rng;
 use render_world::{
-    context_color, draw_building_interiors, draw_caravans, draw_disasters, draw_earth_liftoffs,
-    draw_humanoids, draw_infiltration_agents, draw_offworld_surface, draw_public_life,
-    draw_terrain_25d, draw_trees, draw_villages_and_buildings, draw_weather_overlay, draw_wildlife,
+    context_color, draw_building_interiors, draw_caravans, draw_courtship, draw_disasters,
+    draw_earth_liftoffs, draw_humanoids, draw_infiltration_agents, draw_offworld_surface,
+    draw_public_life, draw_terrain_25d, draw_trees, draw_villages_and_buildings,
+    draw_weather_overlay, draw_wildlife,
 };
 
 const UV_NORMAL: Rect = Rect::from_min_max(Pos2::new(0.0, 0.0), Pos2::new(1.0, 1.0));
@@ -4745,6 +4746,14 @@ impl GenesisApp {
                 map_rect,
                 rect,
                 self.earth_zoom,
+            );
+            draw_courtship(
+                &painter,
+                &self.sim.courtship,
+                map_rect,
+                rect,
+                self.earth_zoom,
+                self.anim_time,
             );
             draw_earth_liftoffs(
                 &painter,

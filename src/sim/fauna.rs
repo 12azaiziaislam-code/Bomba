@@ -1,6 +1,7 @@
 use crate::sim::cohorts::{
     cohort_region_at, cohort_region_center, CohortSystem, FaunaTier, ACTIVE_REGION, COHORT_REGIONS,
 };
+use crate::sim::courtship::CourtshipSystem;
 use crate::sim::planet::{Biome, Planet, GRID_H, GRID_W};
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
@@ -727,8 +728,14 @@ impl FaunaWorld {
         true
     }
 
-    pub fn step(&mut self, planet: &mut Planet, dt_days: f32, max_population: usize) {
-        self.step_internal(planet, dt_days, max_population);
+    pub fn step(
+        &mut self,
+        planet: &mut Planet,
+        dt_days: f32,
+        max_population: usize,
+        courtship: &mut CourtshipSystem,
+    ) {
+        self.step_internal(planet, dt_days, max_population, courtship);
     }
 
     /// Cohort-aware fauna tick used by `Simulation::advance`.
@@ -740,13 +747,20 @@ impl FaunaWorld {
         cohorts: &mut CohortSystem,
         focus: (f32, f32, f32),
         transition_budget: usize,
+        courtship: &mut CourtshipSystem,
     ) {
         self.sync_cohort_lod(planet, cohorts, focus, transition_budget);
         self.reconcile_cohorts(planet, cohorts, max_population);
-        self.step_internal(planet, dt_days, max_population);
+        self.step_internal(planet, dt_days, max_population, courtship);
     }
 
-    fn step_internal(&mut self, planet: &mut Planet, dt_days: f32, max_population: usize) {
+    fn step_internal(
+        &mut self,
+        planet: &mut Planet,
+        dt_days: f32,
+        max_population: usize,
+        courtship: &mut CourtshipSystem,
+    ) {
         self.ensure_lod_layout();
         let t0 = Instant::now();
         let n = self.active_len();
@@ -974,6 +988,7 @@ impl FaunaWorld {
                         (self.x[i], self.y[i])
                     };
                     cur_herb += 1;
+                    self.record_birth_courtship(courtship, i, bx, by);
                     newborns.push((
                         sp,
                         bx,
@@ -1010,6 +1025,7 @@ impl FaunaWorld {
                         (self.x[i], self.y[i])
                     };
                     cur_pred += 1;
+                    self.record_birth_courtship(courtship, i, bx, by);
                     newborns.push((
                         sp,
                         bx,
@@ -1032,6 +1048,7 @@ impl FaunaWorld {
                 {
                     self.energy[i] *= 0.55;
                     cur_other += 1;
+                    self.record_birth_courtship(courtship, i, self.x[i], self.y[i]);
                     newborns.push((
                         sp,
                         self.x[i],
@@ -1076,6 +1093,48 @@ impl FaunaWorld {
         }
 
         self.last_step_ms = t0.elapsed().as_secs_f32() * 1000.0;
+    }
+
+    /// Record the courtship that leads to a juvenile at a real breeding event.
+    /// Partner is the nearest same-species adult; a lone parent pairs with
+    /// itself so the animation still reads as family life.
+    fn record_birth_courtship(
+        &self,
+        courtship: &mut CourtshipSystem,
+        i: usize,
+        bx: f32,
+        by: f32,
+    ) {
+        if i >= self.ids.len() {
+            return;
+        }
+        let partner = self.nearest_same_species_adult(i, 12.0);
+        courtship.record_animal(self.ids[i], partner, self.species[i], bx, by);
+    }
+
+    fn nearest_same_species_adult(&self, i: usize, radius: f32) -> u64 {
+        let sp = self.species[i];
+        let mut best = self.ids[i];
+        let mut best_d2 = radius * radius;
+        let x = self.x[i];
+        let y = self.y[i];
+        let half_w = GRID_W as f32 * 0.5;
+        for j in 0..self.active_len() {
+            if j == i || self.species[j] != sp || self.age_days[j] < 6.0 {
+                continue;
+            }
+            let mut dx = (self.x[j] - x).abs();
+            if dx > half_w {
+                dx = GRID_W as f32 - dx;
+            }
+            let dy = self.y[j] - y;
+            let d2 = dx * dx + dy * dy;
+            if d2 < best_d2 {
+                best_d2 = d2;
+                best = self.ids[j];
+            }
+        }
+        best
     }
 
     pub fn remove_at(&mut self, i: usize) {

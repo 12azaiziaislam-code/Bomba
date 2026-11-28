@@ -3,6 +3,10 @@ use crate::sim::civilization::{
     Building, BuildingKind, BuildingRoom, CitizenRole, CivilizationSystem, CultureStyle,
     FurnitureKind, IndoorActivity, PublicEventKind, TechEra, TileRect, Tribe,
 };
+use crate::sim::courtship::{
+    dance_lean, dance_orbit, heart_pulse, seed_unit, BirthFlash, CourtingPair, CourtshipSystem,
+    PairKind,
+};
 use crate::sim::espionage::SpyState;
 use crate::sim::fauna::{FaunaState, FaunaWorld, Species};
 use crate::sim::hazards::HazardsSystem;
@@ -136,6 +140,65 @@ pub fn agent_visible_count(total: usize, zoom: f32, fauna: bool) -> usize {
         total
     } else {
         total.div_ceil(subsample_stride(total, cap))
+    }
+}
+
+// --- Courtship / birth animation level of detail --------------------------
+//
+// Courtship is rare (a handful of pairs at a time) but must stay legible when
+// the camera is close and never turn into noise when zoomed out:
+//
+// * Full   (>= 4.2 px/tile): dance figures, ring, rising hearts and sparkles.
+// * Marker (>= 0.9 px/tile): a pulsing heart/glow over the couple.
+// * Hidden (< 0.9):  nothing; the pair still exists in the simulation.
+pub const COURTSHIP_FULL_ZOOM: f32 = 4.2;
+pub const COURTSHIP_MARKER_ZOOM: f32 = 0.9;
+/// Concurrent pairs painted with the full dance.
+pub const COURTSHIP_FULL_PAIR_CAP: usize = 20;
+/// Concurrent pairs painted as heart markers.
+pub const COURTSHIP_MARKER_PAIR_CAP: usize = 48;
+pub const COURTSHIP_FULL_BURST_CAP: usize = 24;
+pub const COURTSHIP_MARKER_BURST_CAP: usize = 16;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CourtshipLod {
+    Hidden,
+    Marker,
+    Full,
+}
+
+impl CourtshipLod {
+    pub fn from_zoom(zoom: f32) -> Self {
+        if zoom >= COURTSHIP_FULL_ZOOM {
+            Self::Full
+        } else if zoom >= COURTSHIP_MARKER_ZOOM {
+            Self::Marker
+        } else {
+            Self::Hidden
+        }
+    }
+}
+
+/// Number of courting pairs painted for `total` candidates at `zoom`. Pure and
+/// deterministic so the per-frame budget is testable without a painter.
+pub fn courtship_visible_count(total: usize, zoom: f32) -> usize {
+    let cap = match CourtshipLod::from_zoom(zoom) {
+        CourtshipLod::Hidden => return 0,
+        CourtshipLod::Marker => COURTSHIP_MARKER_PAIR_CAP,
+        CourtshipLod::Full => COURTSHIP_FULL_PAIR_CAP,
+    };
+    if total <= cap {
+        total
+    } else {
+        total.div_ceil(subsample_stride(total, cap))
+    }
+}
+
+pub fn courtship_burst_cap(zoom: f32) -> usize {
+    match CourtshipLod::from_zoom(zoom) {
+        CourtshipLod::Hidden => 0,
+        CourtshipLod::Marker => COURTSHIP_MARKER_BURST_CAP,
+        CourtshipLod::Full => COURTSHIP_FULL_BURST_CAP,
     }
 }
 
@@ -2964,6 +3027,525 @@ pub fn draw_wildlife(
     }
 }
 
+// --- Courtship / birth painting -------------------------------------------
+//
+// Everything here is built from painter primitives (circles, rounded rects,
+// polygons) so the sequence needs no atlas entries. Sizes are expressed in
+// tiles or in `zoom` multiples, matching the rest of the world renderer, and
+// all motion is a pure function of `anim_time` and the pair's seed.
+
+fn courtship_tint(kind: PairKind) -> Color32 {
+    match kind {
+        PairKind::Human => Color32::from_rgb(234, 178, 138),
+        PairKind::Animal(sp) => match sp {
+            Species::Deer => Color32::from_rgb(205, 155, 92),
+            Species::Bison => Color32::from_rgb(138, 92, 56),
+            Species::Boar => Color32::from_rgb(156, 102, 82),
+            Species::Wolf => Color32::from_rgb(190, 200, 215),
+            Species::Bear => Color32::from_rgb(112, 68, 42),
+            Species::Eagle => Color32::from_rgb(240, 225, 180),
+            Species::Fish => Color32::from_rgb(90, 220, 235),
+        },
+    }
+}
+
+fn hair_tint(kind: PairKind, seed: u32) -> Color32 {
+    let d = seed_unit(seed, 61);
+    match kind {
+        PairKind::Human => {
+            let v = (62.0 + d * 90.0) as u8;
+            Color32::from_rgb(v.saturating_add(24), v, v.saturating_sub(14))
+        }
+        PairKind::Animal(_) => {
+            let base = courtship_tint(kind);
+            Color32::from_rgb(
+                base.r().saturating_sub(30),
+                base.g().saturating_sub(30),
+                base.b().saturating_sub(30),
+            )
+        }
+    }
+}
+
+fn heart_colour(alpha: u8) -> Color32 {
+    Color32::from_rgba_unmultiplied(246, 102, 142, alpha)
+}
+
+/// Classic heart from two overlapping circles plus a downward triangle.
+fn draw_heart(painter: &egui::Painter, center: Pos2, half: f32, colour: Color32) {
+    if half <= 0.05 {
+        return;
+    }
+    let r = half * 0.52;
+    let cx = half * 0.48;
+    painter.circle_filled(
+        Pos2::new(center.x - cx, center.y - half * 0.30),
+        r,
+        colour,
+    );
+    painter.circle_filled(
+        Pos2::new(center.x + cx, center.y - half * 0.30),
+        r,
+        colour,
+    );
+    painter.add(egui::Shape::convex_polygon(
+        vec![
+            Pos2::new(center.x - half * 0.98, center.y - half * 0.02),
+            Pos2::new(center.x + half * 0.98, center.y - half * 0.02),
+            Pos2::new(center.x, center.y + half * 1.05),
+        ],
+        colour,
+        Stroke::NONE,
+    ));
+}
+
+/// Four-point sparkle, drawn as two thin diamonds.
+fn draw_sparkle(painter: &egui::Painter, center: Pos2, size: f32, colour: Color32) {
+    if size <= 0.05 {
+        return;
+    }
+    painter.add(egui::Shape::convex_polygon(
+        vec![
+            Pos2::new(center.x, center.y - size),
+            Pos2::new(center.x + size * 0.26, center.y),
+            Pos2::new(center.x, center.y + size),
+            Pos2::new(center.x - size * 0.26, center.y),
+        ],
+        colour,
+        Stroke::NONE,
+    ));
+    painter.add(egui::Shape::convex_polygon(
+        vec![
+            Pos2::new(center.x - size * 0.74, center.y),
+            Pos2::new(center.x, center.y - size * 0.22),
+            Pos2::new(center.x + size * 0.74, center.y),
+            Pos2::new(center.x, center.y + size * 0.22),
+        ],
+        colour,
+        Stroke::NONE,
+    ));
+}
+
+fn draw_soft_glow(painter: &egui::Painter, center: Pos2, radius: f32, colour: Color32) {
+    let base = colour.a() as f32;
+    for k in 0..3 {
+        let rr = radius * (1.0 + k as f32 * 0.42);
+        let a = (base * (0.50 - k as f32 * 0.14)).max(0.0) as u8;
+        painter.circle_filled(
+            center,
+            rr,
+            Color32::from_rgba_unmultiplied(colour.r(), colour.g(), colour.b(), a),
+        );
+    }
+}
+
+/// Flattened ground ellipse (a ring on the ground plane). `Shape::line` has no
+/// ellipse primitive, so a short closed polyline is used.
+fn draw_ground_ring(
+    painter: &egui::Painter,
+    center: Pos2,
+    rx: f32,
+    ry: f32,
+    stroke: Stroke,
+) {
+    let n = 28usize;
+    let mut pts = Vec::with_capacity(n + 1);
+    for k in 0..=n {
+        let a = k as f32 / n as f32 * std::f32::consts::TAU;
+        pts.push(Pos2::new(center.x + a.cos() * rx, center.y + a.sin() * ry));
+    }
+    painter.add(egui::Shape::line(pts, stroke));
+}
+
+/// One tiny courting figure. Humans are a head plus a tapered body; animals are
+/// a low body plus a head, so a mixed pair still reads at a glance.
+fn draw_courtship_figure(
+    painter: &egui::Painter,
+    ground: Pos2,
+    kind: PairKind,
+    seed: u32,
+    side: usize,
+    face: f32,
+    pulse: f32,
+    lean: f32,
+    zoom: f32,
+) {
+    let height = 0.62 * zoom;
+    let body = courtship_tint(kind);
+    let dark = hair_tint(kind, seed.wrapping_add(side as u32 * 17));
+    match kind {
+        PairKind::Human => {
+            let head_r = height * 0.17;
+            let sway = lean * height * 0.10 * if side == 0 { 1.0 } else { -1.0 };
+            let head = Pos2::new(ground.x + sway, ground.y - height + head_r);
+            let half_w = height * 0.13;
+            let shoulder_y = head.y + head_r * 0.85;
+            painter.add(egui::Shape::convex_polygon(
+                vec![
+                    Pos2::new(head.x - half_w, shoulder_y),
+                    Pos2::new(head.x + half_w, shoulder_y),
+                    Pos2::new(head.x + half_w * 1.35, ground.y),
+                    Pos2::new(head.x - half_w * 1.35, ground.y),
+                ],
+                body,
+                Stroke::NONE,
+            ));
+            // Arms reaching toward the partner.
+            painter.add(egui::Shape::line(
+                vec![
+                    Pos2::new(head.x, shoulder_y + height * 0.05),
+                    Pos2::new(head.x + sway * 1.6, shoulder_y + height * 0.20),
+                ],
+                Stroke::new((height * 0.05).max(0.7), body),
+            ));
+            painter.circle_filled(head, head_r, body);
+            painter.circle_filled(
+                Pos2::new(head.x - sway * 0.15, head.y - head_r * 0.35),
+                head_r * 0.62,
+                dark,
+            );
+        }
+        PairKind::Animal(_) => {
+            let h = height * 0.62;
+            let body_r = Pos2::new(
+                ground.x - side as f32 * zoom * 0.02,
+                ground.y - h * 0.55,
+            );
+            let len = h * 0.75 * (1.0 + pulse * 0.04);
+            painter.rect_filled(
+                Rect::from_center_size(body_r, Vec2::new(len * 2.0, h * 0.62)),
+                h * 0.30,
+                body,
+            );
+            // Head at the end facing the partner.
+            let face = if face.abs() < 0.1 { -1.0 } else { face.signum() };
+            let head = Pos2::new(body_r.x + face * len * 0.92, body_r.y - h * 0.34);
+            painter.circle_filled(head, h * 0.26, body);
+            // Ears/antlers keep the silhouette species-ish without an atlas.
+            painter.add(egui::Shape::line(
+                vec![
+                    Pos2::new(head.x, head.y - h * 0.20),
+                    Pos2::new(head.x + face * h * 0.12, head.y - h * 0.62),
+                ],
+                Stroke::new((h * 0.09).max(0.6), dark),
+            ));
+            // Legs.
+            for leg in 0..2 {
+                let lx = body_r.x + (leg as f32 * 2.0 - 1.0) * len * 0.55;
+                painter.add(egui::Shape::line(
+                    vec![
+                        Pos2::new(lx, body_r.y + h * 0.24),
+                        Pos2::new(lx, ground.y),
+                    ],
+                    Stroke::new((h * 0.10).max(0.6), dark),
+                ));
+            }
+        }
+    }
+}
+
+fn draw_courtship_marker(
+    painter: &egui::Painter,
+    center: Pos2,
+    kind: PairKind,
+    seed: u32,
+    anim_time: f32,
+    zoom: f32,
+) {
+    let pulse = heart_pulse(anim_time, seed);
+    let size = (zoom * 0.55).max(2.6) * pulse;
+    let anchor = Pos2::new(center.x, center.y - (zoom * 0.8).max(3.0));
+    let tint = courtship_tint(kind);
+    draw_soft_glow(
+        painter,
+        anchor,
+        size * 1.5,
+        Color32::from_rgba_unmultiplied(tint.r(), tint.g(), tint.b(), 54),
+    );
+    draw_heart(painter, anchor, size, heart_colour(238));
+}
+
+fn draw_courtship_pair(
+    painter: &egui::Painter,
+    pair: &CourtingPair,
+    center: Pos2,
+    zoom: f32,
+    anim_time: f32,
+) {
+    let progress = pair.progress();
+    let pulse = heart_pulse(anim_time, pair.seed);
+    let lean = dance_lean(anim_time, pair.seed);
+    let tint = courtship_tint(pair.kind);
+    let ring_r = 0.62 * zoom;
+    let ry = ring_r * 0.42;
+
+    // Soft presence ring so the couple reads as a focal point.
+    let glow_alpha = 20.0 + progress * 26.0;
+    draw_soft_glow(
+        painter,
+        center,
+        ring_r * 0.95,
+        Color32::from_rgba_unmultiplied(255, 214, 224, glow_alpha as u8),
+    );
+    draw_ground_ring(
+        painter,
+        center,
+        ring_r,
+        ry,
+        Stroke::new(
+            (zoom * 0.055).clamp(0.7, 2.4),
+            Color32::from_rgba_unmultiplied(tint.r(), tint.g(), tint.b(), 120),
+        ),
+    );
+
+    let orbit = dance_orbit(progress, anim_time, pair.seed);
+    for side in 0..2 {
+        let a = orbit + side as f32 * std::f32::consts::PI;
+        let ground = Pos2::new(center.x + a.cos() * ring_r, center.y + a.sin() * ry);
+        draw_courtship_figure(
+            painter,
+            ground,
+            pair.kind,
+            pair.seed,
+            side,
+            -a.cos(),
+            pulse,
+            lean,
+            zoom,
+        );
+    }
+
+    // Rising hearts: a continuous loop of three, offset per pair.
+    for k in 0..3u32 {
+        let cycle = (anim_time * 0.42
+            + k as f32 / 3.0
+            + seed_unit(pair.seed, 31 + k))
+            % 1.0;
+        let fade = (1.0 - cycle).clamp(0.0, 1.0);
+        // Avoid a hard pop at loop boundaries.
+        let alpha = (fade * fade * 235.0) as u8;
+        let rise = cycle * 1.45 * zoom;
+        let sway = (anim_time * 1.6 + k as f32 * 2.1 + seed_unit(pair.seed, 41) * 6.28).sin()
+            * 0.16
+            * zoom;
+        let pos = Pos2::new(center.x + sway, center.y - 0.55 * zoom - rise);
+        draw_heart(
+            painter,
+            pos,
+            (0.15 + 0.05 * pulse) * zoom,
+            heart_colour(alpha),
+        );
+    }
+
+    // Sparkles around the dance.
+    for k in 0..4u32 {
+        let a = orbit * 0.6 + k as f32 * std::f32::consts::TAU / 4.0 + 0.7;
+        let twinkle = ((anim_time * 3.1 + k as f32 * 1.9 + seed_unit(pair.seed, 51) * 6.28).sin()
+            * 0.5
+            + 0.5)
+            .powi(2);
+        if twinkle < 0.12 {
+            continue;
+        }
+        let pos = Pos2::new(
+            center.x + a.cos() * ring_r * 1.25,
+            center.y + a.sin() * ry * 1.9 - 0.35 * zoom,
+        );
+        draw_sparkle(
+            painter,
+            pos,
+            (0.07 + 0.10 * twinkle) * zoom,
+            Color32::from_rgba_unmultiplied(255, 246, 196, (225.0 * twinkle) as u8),
+        );
+    }
+}
+
+fn draw_birth_flash_full(
+    painter: &egui::Painter,
+    burst: &BirthFlash,
+    center: Pos2,
+    zoom: f32,
+    anim_time: f32,
+) {
+    let p = burst.progress();
+    let fade = (1.0 - p).clamp(0.0, 1.0);
+    let tint = courtship_tint(burst.kind);
+    let r = (0.28 + p * 1.95) * zoom;
+
+    draw_soft_glow(
+        painter,
+        center,
+        (0.55 + p * 0.8) * zoom,
+        Color32::from_rgba_unmultiplied(255, 236, 200, (90.0 * fade) as u8),
+    );
+    // Expanding bright rings.
+    draw_ground_ring(
+        painter,
+        center,
+        r,
+        r * 0.45,
+        Stroke::new(
+            (zoom * 0.08).clamp(0.8, 3.2),
+            Color32::from_rgba_unmultiplied(255, 250, 224, (215.0 * fade) as u8),
+        ),
+    );
+    draw_ground_ring(
+        painter,
+        center,
+        r * 0.66,
+        r * 0.30,
+        Stroke::new(
+            (zoom * 0.05).clamp(0.6, 2.0),
+            Color32::from_rgba_unmultiplied(tint.r(), tint.g(), tint.b(), (150.0 * fade) as u8),
+        ),
+    );
+
+    // Hearts thrown outward from the birth.
+    for k in 0..6u32 {
+        let a = k as f32 * std::f32::consts::TAU / 6.0 + seed_unit(burst.seed, 71) * 6.28;
+        let d = (0.18 + p * 1.35) * zoom;
+        let pos = Pos2::new(
+            center.x + a.cos() * d,
+            center.y + a.sin() * d * 0.55 - p * 0.45 * zoom,
+        );
+        draw_heart(
+            painter,
+            pos,
+            (0.10 + 0.10 * fade) * zoom,
+            heart_colour((225.0 * fade) as u8),
+        );
+    }
+    // A few sparkles, deterministic twinkle from anim_time + seed.
+    for k in 0..5u32 {
+        let a = k as f32 * std::f32::consts::TAU / 5.0 + 0.9 + seed_unit(burst.seed, 81) * 6.28;
+        let twinkle = ((anim_time * 6.0 + k as f32 * 1.7 + seed_unit(burst.seed, 91) * 6.28).sin()
+            * 0.5
+            + 0.5)
+            .powi(2);
+        let d = (0.35 + p * 1.05) * zoom;
+        let pos = Pos2::new(
+            center.x + a.cos() * d,
+            center.y + a.sin() * d * 0.55 - 0.55 * zoom,
+        );
+        draw_sparkle(
+            painter,
+            pos,
+            (0.07 + 0.08 * twinkle) * zoom,
+            Color32::from_rgba_unmultiplied(255, 246, 202, (220.0 * fade * twinkle) as u8),
+        );
+    }
+
+    // Newborn/juvenile bundle resting at the birth point.
+    let bundle_size = (0.34 + 0.10 * fade) * zoom;
+    draw_courtship_figure(
+        painter,
+        Pos2::new(center.x, center.y + 0.05 * zoom),
+        burst.kind,
+        burst.seed,
+        0,
+        -1.0,
+        1.0,
+        0.0,
+        zoom * 0.62,
+    );
+    if burst.kind.is_human() {
+        painter.circle_filled(
+            Pos2::new(center.x, center.y - bundle_size * 0.55),
+            bundle_size * 0.30,
+            Color32::from_rgba_unmultiplied(252, 224, 208, (200.0 * fade) as u8),
+        );
+    }
+}
+
+fn draw_birth_flash_marker(
+    painter: &egui::Painter,
+    burst: &BirthFlash,
+    center: Pos2,
+    zoom: f32,
+) {
+    let p = burst.progress();
+    let fade = 1.0 - p;
+    let tint = courtship_tint(burst.kind);
+    let r = ((0.35 + p * 1.1) * zoom).max(2.2);
+    draw_soft_glow(
+        painter,
+        center,
+        r,
+        Color32::from_rgba_unmultiplied(tint.r(), tint.g(), tint.b(), (110.0 * fade) as u8),
+    );
+    painter.circle_stroke(
+        center,
+        r,
+        Stroke::new(1.4, Color32::from_rgba_unmultiplied(255, 250, 230, (200.0 * fade) as u8)),
+    );
+    draw_heart(
+        painter,
+        Pos2::new(center.x, center.y - (zoom * 0.7).max(3.0)),
+        (zoom * 0.45).max(2.4),
+        heart_colour((230.0 * fade) as u8),
+    );
+}
+
+/// Paint the courtship and birth sequence on the Earth surface. Called once per
+/// frame near the humanoid/wildlife passes; reads simulation state only.
+pub fn draw_courtship(
+    painter: &egui::Painter,
+    courtship: &CourtshipSystem,
+    map_rect: Rect,
+    view_rect: Rect,
+    zoom: f32,
+    anim_time: f32,
+) {
+    let lod = CourtshipLod::from_zoom(zoom);
+    if lod == CourtshipLod::Hidden {
+        return;
+    }
+
+    let pair_cap = match lod {
+        CourtshipLod::Full => COURTSHIP_FULL_PAIR_CAP,
+        CourtshipLod::Marker => COURTSHIP_MARKER_PAIR_CAP,
+        CourtshipLod::Hidden => return,
+    };
+    let stride = subsample_stride(courtship.len(), pair_cap);
+    if stride != usize::MAX {
+        for (idx, pair) in courtship.active().iter().enumerate() {
+            if idx % stride != 0 {
+                continue;
+            }
+            let center = ground_point(map_rect, Pos2::new(pair.x, pair.y), zoom);
+            if !view_rect.expand(64.0).contains(center) {
+                continue;
+            }
+            if lod == CourtshipLod::Full {
+                draw_courtship_pair(painter, pair, center, zoom, anim_time);
+            } else {
+                draw_courtship_marker(painter, center, pair.kind, pair.seed, anim_time, zoom);
+            }
+        }
+    }
+
+    let burst_cap = courtship_burst_cap(zoom);
+    let bursts = courtship.active_bursts();
+    let burst_stride = subsample_stride(bursts.len(), burst_cap);
+    if burst_stride == usize::MAX {
+        return;
+    }
+    for (idx, burst) in bursts.iter().enumerate() {
+        if idx % burst_stride != 0 {
+            continue;
+        }
+        let center = ground_point(map_rect, Pos2::new(burst.x, burst.y), zoom);
+        if !view_rect.expand(64.0).contains(center) {
+            continue;
+        }
+        if lod == CourtshipLod::Full {
+            draw_birth_flash_full(painter, burst, center, zoom, anim_time);
+        } else {
+            draw_birth_flash_marker(painter, burst, center, zoom);
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn draw_humanoids(
     painter: &egui::Painter,
@@ -4250,5 +4832,47 @@ mod tests {
                     <= MAX_BUILDING_OVERLAY_DRAWS
             );
         }
+    }
+
+    #[test]
+    fn courtship_lod_caps_visible_pairs_and_hides_at_far_zoom() {
+        // Far zoom: hidden, nothing painted.
+        assert_eq!(courtship_visible_count(500, 0.3), 0);
+        assert_eq!(courtship_burst_cap(0.3), 0);
+
+        // Mid/far: heart markers, capped well below the sim's 128 pairs.
+        assert_eq!(CourtshipLod::from_zoom(2.0), CourtshipLod::Marker);
+        let markers = courtship_visible_count(usize::MAX / 2, 2.0);
+        assert!(markers <= COURTSHIP_MARKER_PAIR_CAP, "markers {markers}");
+        assert_eq!(courtship_visible_count(3, 2.0), 3);
+
+        // Close zoom: full dance, still capped.
+        assert_eq!(CourtshipLod::from_zoom(9.0), CourtshipLod::Full);
+        let full = courtship_visible_count(1_000, 9.0);
+        assert!(full <= COURTSHIP_FULL_PAIR_CAP, "full {full}");
+        assert!(full >= 1);
+        assert!(courtship_burst_cap(9.0) <= COURTSHIP_FULL_BURST_CAP);
+
+        // Deterministic for the same input.
+        assert_eq!(full, courtship_visible_count(1_000, 9.0));
+    }
+
+    #[test]
+    fn courtship_pair_phase_and_hearts_are_renderer_stable() {
+        let mut c = CourtshipSystem::new(5);
+        c.record_human(1, 2, 40.0, 60.0);
+        c.step(0.5);
+        let pair = &c.active()[0];
+        // Rendering never mutates the pair, and phase is a pure function of the
+        // remaining lifetime.
+        let before = pair.progress();
+        let _ = heart_pulse(1.25, pair.seed);
+        let _ = dance_lean(1.25, pair.seed);
+        assert_eq!(before, pair.progress());
+        assert_eq!(
+            heart_pulse(1.25, pair.seed).to_bits(),
+            heart_pulse(1.25, pair.seed).to_bits()
+        );
+        assert!(c.near(40.0, 60.0, 0.5) == 1);
     }
 }

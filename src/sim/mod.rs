@@ -4,6 +4,7 @@ pub mod brain;
 pub mod agriculture;
 pub mod civilization;
 pub mod cohorts;
+pub mod courtship;
 pub mod defs;
 pub mod dossier;
 pub mod conflict;
@@ -44,6 +45,7 @@ use beings::BeingsWorld;
 use civilization::CivilizationSystem;
 use cohorts::CohortSystem;
 use conflict::ConflictSystem;
+use courtship::CourtshipSystem;
 use fauna::FaunaWorld;
 use hazards::HazardsSystem;
 use planet::Planet;
@@ -77,6 +79,8 @@ pub struct Simulation {
     pub weather: WeatherSystem,
     pub civ: CivilizationSystem,
     pub conflict: ConflictSystem,
+    /// Courtship / birth animation: bounded, in-memory, never saved.
+    pub courtship: CourtshipSystem,
     pub space: SpaceProgram,
     /// Planet-wide hierarchical map above the detailed home `Planet`.
     pub world_map: WorldMap,
@@ -125,6 +129,7 @@ impl Simulation {
         let weather = WeatherSystem::new(seed, &planet);
         let civ = CivilizationSystem::new(seed);
         let conflict = ConflictSystem::new(seed);
+        let courtship = CourtshipSystem::new(seed);
         let space = SpaceProgram::new(seed, &solar);
         let underground = UndergroundWorld::new(seed);
 
@@ -139,6 +144,7 @@ impl Simulation {
             weather,
             civ,
             conflict,
+            courtship,
             space,
             world_map,
             underground,
@@ -328,6 +334,7 @@ impl Simulation {
                 &mut self.cohorts,
                 focus,
                 transition_budget,
+                &mut self.courtship,
             );
             self.beings.step(
                 &mut self.planet,
@@ -338,10 +345,13 @@ impl Simulation {
                 (self.elapsed_days % 1.0) as f32,
                 self.max_beings,
                 &mut self.cohorts,
+                &mut self.courtship,
             );
             self.elapsed_days += dt_day;
             self.total_ticks += 1;
         }
+        // Presentation only: expire courtships and birth flashes.
+        self.courtship.step(target_days as f32);
 
         self.civ.step(
             &mut self.planet,
