@@ -346,6 +346,88 @@ pub fn stat_row(ui: &mut Ui, label: &str, value: &str, color: Color32) {
     });
 }
 
+/// A label/value row for a settings form. The value is right-aligned so the
+/// eye can scan units (`2,200 citizens`, `1x`) without hunting through prose.
+pub fn setting_row(ui: &mut Ui, label: &str, value: &str, color: Color32) {
+    ui.horizontal(|ui| {
+        ui.label(RichText::new(label).size(11.2).color(TEXT_DIM));
+        ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+            ui.label(
+                RichText::new(value)
+                    .font(egui::FontId::monospace(11.0))
+                    .color(color),
+            );
+        });
+    });
+}
+
+/// Consistent secondary action button used by the HUD control panels. Keeps
+/// the dense left/right rails from looking like a pile of default widgets.
+pub fn action_button(ui: &mut Ui, label: &str, accent: Color32) -> Response {
+    ui.add(
+        egui::Button::new(RichText::new(label).size(11.2).color(TEXT))
+            .fill(BG_CARD)
+            .stroke(Stroke::new(1.0, accent.gamma_multiply(0.42)))
+            .corner_radius(egui::CornerRadius::same(3))
+            .min_size(Vec2::new(0.0, 22.0)),
+    )
+    .on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+/// Small muted caption line. Pairs with `section_header_accent` so secondary
+/// read-outs sit on a consistent 10-11px type step.
+pub fn caption(ui: &mut Ui, text: impl Into<String>) {
+    ui.add(egui::Label::new(RichText::new(text).size(10.4).color(TEXT_FAINT)).wrap());
+}
+
+/// Fills otherwise empty inspector space with a friendly, informative state
+/// instead of a large black void. Glyph is any short unicode/emoji marker.
+pub fn empty_state(ui: &mut Ui, glyph: &str, title: &str, body: &str) {
+    ui.add_space(6.0);
+    egui::Frame::NONE
+        .fill(BG_INSET)
+        .stroke(Stroke::new(1.0, STROKE_DIM))
+        .corner_radius(egui::CornerRadius::same(4))
+        .inner_margin(Margin::symmetric(12, 11))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.vertical_centered(|ui| {
+                ui.label(RichText::new(glyph).size(18.0).color(STROKE_HI));
+                ui.add_space(2.0);
+                ui.label(
+                    RichText::new(title)
+                        .font(pixel_soft_font(8.2))
+                        .color(TEXT_DIM),
+                );
+                ui.add_space(3.0);
+                ui.add(egui::Label::new(RichText::new(body).size(10.6).color(TEXT_FAINT)).wrap());
+            });
+        });
+}
+
+/// Truncate a string in the middle while preserving its head and tail. Used by
+/// compact HUD/status lines where the most useful parts are both ends (version,
+/// seed) and the middle can be elided.
+pub fn truncate_middle(text: &str, max_chars: usize) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    if max_chars == 0 {
+        return String::new();
+    }
+    if chars.len() <= max_chars {
+        return text.to_string();
+    }
+    if max_chars <= 3 {
+        return chars.into_iter().take(max_chars).collect();
+    }
+    let keep = max_chars - 1;
+    let head = keep.div_ceil(2);
+    let tail = keep - head;
+    let mut out: String = chars.iter().take(head).collect();
+    out.push('…');
+    out.extend(chars.iter().skip(chars.len() - tail));
+    out
+}
+
 /// A compact top-bar tab that reads as a segmented control rather than a row
 /// of default egui buttons.
 pub fn tab(ui: &mut Ui, selected: bool, label: &str) -> Response {
@@ -390,6 +472,20 @@ mod tests {
     fn has_glyph(bytes: &[u8], ch: char) -> bool {
         let face = ttf_parser::Face::parse(bytes, 0).expect("font should parse");
         face.glyph_index(ch).is_some()
+    }
+
+    #[test]
+    fn truncate_middle_keeps_head_and_tail() {
+        assert_eq!(truncate_middle("short", 10), "short");
+        assert_eq!(
+            truncate_middle("autosave 60s v0.4.2 seed 42", 14)
+                .chars()
+                .count(),
+            14
+        );
+        assert_eq!(truncate_middle("abcdefghij", 7), "abc…hij".to_string());
+        assert_eq!(truncate_middle("abcdef", 0), "");
+        assert_eq!(truncate_middle("abcdef", 2), "ab");
     }
 
     #[test]
