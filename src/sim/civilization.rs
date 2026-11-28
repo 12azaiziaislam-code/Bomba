@@ -2038,11 +2038,28 @@ impl CivilizationSystem {
                     }
                     if !valid_home {
                         beings.home_id[i] = None;
-                        if let Some(b) = t.buildings.iter_mut().find(|bld| {
-                            bld.kind.is_home()
-                                && bld.is_operational()
-                                && bld.residents < bld.kind.home_capacity()
-                        }) {
+                        // Family co-residence: a partner's or parent's occupied
+                        // home is preferred before any empty house, so real
+                        // families actually live together.
+                        let preferred = beings.preferred_family_home(i);
+                        let candidate = preferred
+                            .and_then(|hid| {
+                                t.buildings.iter().position(|bld| {
+                                    bld.id == hid
+                                        && bld.kind.is_home()
+                                        && bld.is_operational()
+                                        && bld.residents < bld.kind.home_capacity()
+                                })
+                            })
+                            .or_else(|| {
+                                t.buildings.iter().position(|bld| {
+                                    bld.kind.is_home()
+                                        && bld.is_operational()
+                                        && bld.residents < bld.kind.home_capacity()
+                                })
+                            });
+                        if let Some(pos) = candidate {
+                            let b = &mut t.buildings[pos];
                             b.residents += 1;
                             beings.home_id[i] = Some(b.id);
                             // Citizens path to the door, then transition inside.
@@ -4782,6 +4799,10 @@ impl CivilizationSystem {
                 continue;
             };
             let name = self.tribes[t_index].name.clone();
+            let parent_label = match &birth.second_parent_name {
+                Some(other) => format!("{} and {}", birth.parent_name, other),
+                None => birth.parent_name.clone(),
+            };
             let mut event = PublicEvent {
                 id: self.next_event_id,
                 tribe_id: tid,
@@ -4791,17 +4812,24 @@ impl CivilizationSystem {
                 year,
                 remaining_days: 1.0,
                 total_days: 1.0,
-                attendees: 1,
+                attendees: if birth.second_parent_id.is_some() { 2 } else { 1 },
                 speaker_id: Some(birth.parent_id),
                 speaker_name: Some(birth.parent_name.clone()),
                 topic: Concept::Kin,
                 joy: 0.8,
-                description: format!("{} born to {}", birth.child_name, birth.parent_name),
+                description: format!("{} born to {}", birth.child_name, parent_label),
             };
             self.next_event_id += 1;
             if let Some(pi) = beings.index_of_id(birth.parent_id) {
                 beings.affection[pi] = (beings.affection[pi] + 0.18).min(1.0);
                 beings.civic_trust[pi] = (beings.civic_trust[pi] + 0.05).min(1.0);
+            }
+            if let Some(sp) = birth
+                .second_parent_id
+                .and_then(|pid| beings.index_of_id(pid))
+            {
+                beings.affection[sp] = (beings.affection[sp] + 0.18).min(1.0);
+                beings.civic_trust[sp] = (beings.civic_trust[sp] + 0.05).min(1.0);
             }
             event.joy = beings
                 .index_of_id(birth.parent_id)
@@ -6665,6 +6693,8 @@ mod tests {
             child_name: "Nora".to_string(),
             parent_id,
             parent_name: beings.names[0].clone(),
+            second_parent_id: None,
+            second_parent_name: None,
             tribe_id: Some(tribe.id),
             home_id: Some(10),
             x: 112.0,

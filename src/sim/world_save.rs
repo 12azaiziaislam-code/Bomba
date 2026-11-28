@@ -25,6 +25,7 @@
 //! baseline; pristine regions cost a fixed ~150-byte header.
 
 use crate::sim::beings::{BeingGenome, BeingsWorld, Personality};
+use crate::sim::family::{FamilyRegistry, KinRecord, MAX_CHILDREN, MAX_PARENTS};
 use crate::sim::brain::{ConnectionGene, NeuralBrain, NodeGene, NodeKind as BrainNodeKind};
 use crate::sim::agriculture::{
     AgricultureStats, Barn, CropKind, Field, GrowthStage, Herd, LivestockProducts, SoilNutrients,
@@ -102,12 +103,15 @@ pub const WORLD_MAGIC: &[u8; 8] = b"GENWRLD1";
 /// class plus autonomy minds, the infrastructure graph, agriculture and
 /// underground mining state. v9 adds persisted lexicon evidence/confidence,
 /// learned per-tribe grammar (word classes, word order, morphology), the
-/// grammatical phrase stamped into each book and per-citizen belief books
-/// (food, danger, trust, efficacy and disease attribution), so language and
-/// misinformation survive a checkpoint. v1-v8 files remain readable; old
-/// roads are re-derivable from their wear strength, missing extensions start
-/// empty and old saves re-derive technology conservatively from real
-/// institutions.
+/// grammatical phrase stamped into each book, per-citizen belief books
+/// (food, danger, trust, efficacy and disease attribution) and the real
+/// kinship registry (partners, parents, children, lineage), so language,
+/// misinformation and families survive a checkpoint. v1-v8 files remain
+/// readable; old roads are re-derivable from their wear strength, missing
+/// extensions start empty and old saves re-derive technology conservatively
+/// from real institutions. A pre-v9 save has no kinship links, so it loads
+/// with link-free records for its living citizens rather than invented family
+/// members.
 pub const WORLD_VERSION: u16 = 9;
 const MIN_WORLD_VERSION: u16 = 1;
 /// First version whose buildings carry the extended multi-tile block.
@@ -135,6 +139,8 @@ const AUTONOMY_INFRA_AGRI_UNDERGROUND_VERSION: u16 = 8;
 const GRAMMAR_LEXICON_VERSION: u16 = 9;
 /// First version with per-citizen belief books.
 const BELIEFS_VERSION: u16 = 9;
+/// First version with the real kinship registry tail.
+const FAMILY_VERSION: u16 = 9;
 const END_MAGIC: &[u8; 4] = b"ENDW";
 
 const MAX_BEINGS: usize = 200_000;
@@ -265,6 +271,15 @@ impl<W: Write> Enc<W> {
             None => self.u8(0),
         }
     }
+    fn opt_u64(&mut self, v: Option<u64>) -> std::io::Result<()> {
+        match v {
+            Some(x) => {
+                self.u8(1)?;
+                self.u64(x)
+            }
+            None => self.u8(0),
+        }
+    }
     fn str(&mut self, s: &str) -> std::io::Result<()> {
         let b = s.as_bytes();
         if b.len() > MAX_STR {
@@ -334,6 +349,13 @@ impl<R: Read> Dec<R> {
         match self.u8()? {
             0 => Ok(None),
             1 => Ok(Some(self.u32()?)),
+            _ => Err(invalid("invalid option tag in world file")),
+        }
+    }
+    fn opt_u64(&mut self) -> std::io::Result<Option<u64>> {
+        match self.u8()? {
+            0 => Ok(None),
+            1 => Ok(Some(self.u64()?)),
             _ => Err(invalid("invalid option tag in world file")),
         }
     }
@@ -454,6 +476,9 @@ fn write_world(path: impl AsRef<Path>, sim: &Simulation, version: u16) -> std::i
     if version >= BELIEFS_VERSION {
         write_beliefs(&mut e, &sim.beings.beliefs)?;
     }
+    if version >= FAMILY_VERSION {
+        write_family(&mut e, &sim.beings.family)?;
+    }
     e.bytes(END_MAGIC)?;
     e.w.flush()
 }
@@ -520,6 +545,9 @@ pub fn load_world(path: impl AsRef<Path>, sim: &mut Simulation) -> std::io::Resu
         // to restored citizens.
         sim.beings.beliefs.clear();
     }
+    if version >= FAMILY_VERSION {
+        read_family(&mut d, sim)?;
+    }
 
     let mut end = [0u8; 4];
     d.r.read_exact(&mut end)?;
@@ -541,6 +569,9 @@ pub fn load_world(path: impl AsRef<Path>, sim: &mut Simulation) -> std::io::Resu
     // Innovation skill/experiment state is not persisted; rebuild it by
     // stable citizen id so per-being rows line up again after a load.
     sim.beings.ensure_innovation_sync();
+    // Kinship rows are id-keyed. A pre-v9 file has none: create blank rows for
+    // living citizens instead of inventing relatives.
+    sim.beings.ensure_family_sync();
 
     sim.beings.spatial.rebuild(&sim.beings.x, &sim.beings.y);
     sim.fauna.spatial.rebuild(&sim.fauna.x, &sim.fauna.y);
@@ -969,6 +1000,7 @@ fn read_beings<R: Read>(
     let n = d.count(MAX_BEINGS)?;
     let b = &mut sim.beings;
     b.recent_births.clear();
+    b.family.clear();
     b.ids.clear();
     b.names.clear();
     b.personality.clear();
@@ -5099,6 +5131,29 @@ fn write_beliefs<W: Write>(e: &mut Enc<W>, b: &BeliefSystem) -> std::io::Result<
     Ok(())
 }
 
+fn write_family<W: Write>(e: &mut Enc<W>, fam: &FamilyRegistry) -> std::io::Result<()> {
+    e.u32(fam.len() as u32)?;
+    for (id, rec) in fam.iter() {
+        e.u64(id)?;
+        e.opt_u64(rec.partner)?;
+        e.bool(rec.partner_alive)?;
+        e.f64(rec.partner_since_day)?;
+        let child_n = rec.children.len().min(MAX_CHILDREN);
+        e.u32(child_n as u32)?;
+        for child in rec.children.iter().take(child_n) {
+            e.u64(*child)?;
+        }
+        let parent_n = rec.parents.len().min(MAX_PARENTS);
+        e.u32(parent_n as u32)?;
+        for parent in rec.parents.iter().take(parent_n) {
+            e.u64(*parent)?;
+        }
+        e.u32(rec.lineage_id)?;
+        e.u32(rec.generation)?;
+    }
+    Ok(())
+}
+
 fn read_beliefs<R: Read>(d: &mut Dec<R>, sim: &mut Simulation) -> std::io::Result<()> {
     let n = d.count(MAX_BELIEF_BOOKS)?;
     sim.beings.beliefs.clear();
@@ -5134,6 +5189,45 @@ fn read_beliefs<R: Read>(d: &mut Dec<R>, sim: &mut Simulation) -> std::io::Resul
             .beliefs
             .push_restored(id, BeliefBook::from_restored(beliefs));
     }
+    Ok(())
+}
+
+fn read_family<R: Read>(d: &mut Dec<R>, sim: &mut Simulation) -> std::io::Result<()> {
+    let n = d.count(MAX_BEINGS)?;
+    let mut fam = FamilyRegistry::new();
+    for _ in 0..n {
+        let id = d.u64()?;
+        let partner = d.opt_u64()?;
+        let partner_alive = d.bool()?;
+        let since = d.f64()?;
+        let child_n = d.count(MAX_CHILDREN)?;
+        let mut children = Vec::with_capacity(child_n);
+        for _ in 0..child_n {
+            children.push(d.u64()?);
+        }
+        let parent_n = d.count(MAX_PARENTS)?;
+        let mut parents = Vec::with_capacity(parent_n);
+        for _ in 0..parent_n {
+            parents.push(d.u64()?);
+        }
+        let lineage_id = d.u32()?;
+        let generation = d.u32()?;
+        fam.insert_record(
+            id,
+            KinRecord {
+                partner,
+                partner_alive,
+                partner_since_day: if since.is_finite() { since } else { 0.0 },
+                children,
+                parents,
+                lineage_id,
+                generation,
+            },
+        );
+    }
+    sim.beings.family = fam;
+    // Drop rows not backed by a living citizen and refresh widowhood flags.
+    sim.beings.ensure_family_sync();
     Ok(())
 }
 
@@ -6330,6 +6424,51 @@ mod tests {
         assert!(book.readability_with_grammar(&lang, 1.0, restored) > 0.4);
 
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn family_links_round_trip_and_old_saves_do_not_invent_kin() {
+        let path = temp_path("family");
+        let mut sim = sample_sim();
+        let ids: Vec<u64> = sim.beings.ids.iter().take(3).copied().collect();
+        assert!(sim.beings.family.set_partner(ids[0], ids[1], 3.0));
+        let lineage = sim.beings.genome[2].lineage_id;
+        sim.beings
+            .family
+            .record_birth(ids[2], ids[0], Some(ids[1]), lineage, 2);
+        save_world(&path, &sim).expect("save family world");
+
+        let mut loaded = Simulation::new_fresh(sim.seed);
+        let n = load_world(&path, &mut loaded).expect("load family world");
+        assert_eq!(n, sim.beings.len());
+        assert_eq!(loaded.beings.family.len(), n);
+        assert_eq!(loaded.beings.family.partner_of(ids[0]), Some(ids[1]));
+        assert!(loaded.beings.family.partner_alive(ids[0]));
+        assert_eq!(
+            loaded.beings.family.parents_of(ids[2]),
+            &[ids[0], ids[1]]
+        );
+        assert_eq!(loaded.beings.family.lineage_of(ids[2]), Some(lineage));
+
+        // Row reordering after a load cannot retarget links.
+        loaded.beings.cohort_region[0] = 4;
+        loaded.beings.ensure_lod_layout();
+        assert_eq!(loaded.beings.family.partner_of(ids[0]), Some(ids[1]));
+        let _ = std::fs::remove_file(&path);
+
+        // A pre-v9 save has no kinship tail. Loading it must create blank
+        // records for the living citizens, never invented relatives.
+        let legacy = temp_path("family_v8");
+        write_world(&legacy, &sim, 8).expect("save v8 world");
+        let mut old = Simulation::new_fresh(sim.seed);
+        let n = load_world(&legacy, &mut old).expect("load v8 world");
+        assert_eq!(old.beings.family.len(), n);
+        for (_, rec) in old.beings.family.iter() {
+            assert!(rec.partner.is_none());
+            assert!(rec.children.is_empty());
+            assert!(rec.parents.is_empty());
+        }
+        let _ = std::fs::remove_file(&legacy);
     }
 
     #[test]

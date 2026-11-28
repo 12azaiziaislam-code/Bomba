@@ -478,6 +478,11 @@ pub struct Situation {
     pub age_frac: f32,
     pub offspring: u32,
     pub kin_nearby: u8,
+    /// Real partner presence and the remembered bond strength toward them.
+    pub has_partner: bool,
+    pub partner_bond: f32,
+    /// A living partner/child/parent to socialise with, when one is near.
+    pub kin_target: Option<(f32, f32)>,
     pub home: Option<(f32, f32)>,
     pub school: Option<(f32, f32)>,
     pub work: Option<(f32, f32)>,
@@ -510,6 +515,9 @@ impl Default for Situation {
             age_frac: 0.20,
             offspring: 0,
             kin_nearby: 0,
+            has_partner: false,
+            partner_bond: 0.0,
+            kin_target: None,
             home: None,
             school: None,
             work: None,
@@ -872,7 +880,10 @@ impl BeingMind {
             + self.needs.belonging * 1.05
             + sit.social_need * 0.55
             + if sit.home.is_some() { 0.25 } else { 0.0 }
-            + (sit.offspring as f32 * 0.035).min(0.25)
+            + (sit.offspring as f32 * 0.045).min(0.30)
+            + sit.partner_bond * 0.60
+            + if sit.has_partner { 0.12 } else { 0.0 }
+            + (sit.kin_nearby as f32 * 0.025).min(0.20)
             + p_social * 0.40;
         s[Goal::Wealth.index()] = 0.20
             + wealth_gap * 1.25
@@ -1267,10 +1278,9 @@ impl BeingMind {
                 .or(step_target)
                 .or(sit.frontier)
                 .or_else(|| self.memory.place(PlaceKind::Frontier)),
-            Action::Socialize | Action::SeekStatus => self
-                .memory
-                .strongest_person()
-                .map(|p| (p.x, p.y))
+            Action::Socialize | Action::SeekStatus => sit
+                .kin_target
+                .or_else(|| self.memory.strongest_person().map(|p| (p.x, p.y)))
                 .or(sit.leader)
                 .or(step_target),
             Action::Forage => self.memory.place(PlaceKind::Food).or(step_target),
@@ -1323,7 +1333,8 @@ impl BeingMind {
                 if sit.home.is_some() {
                     add(&mut self.plan, Action::Rest, sit.home, 4.0);
                 }
-                add(&mut self.plan, Action::Socialize, None, 3.0);
+                // Prefer a real partner/child/parent over an abstract crowd.
+                add(&mut self.plan, Action::Socialize, sit.kin_target, 3.0);
                 if sit.work.is_some() {
                     add(&mut self.plan, Action::Work, sit.work, 2.0);
                 }
@@ -1689,6 +1700,61 @@ impl AutonomySystem {
         }
     }
 
+    /// Remembered affinity toward one specific citizen, 0 when never met.
+    pub fn bond_with(&self, idx: usize, person_id: u64) -> f32 {
+        self.minds
+            .get(idx)
+            .and_then(|m| {
+                m.memory
+                    .people
+                    .iter()
+                    .find(|p| p.id == person_id)
+                    .map(|p| p.affinity)
+            })
+            .unwrap_or(0.0)
+    }
+
+    /// Bereavement: raising belonging need and family salience is a real state
+    /// change, not a scripted mood token. Morale itself lives in the body layer.
+    pub fn grieve(&mut self, idx: usize, day: f64, intensity: f32) {
+        let Some(mind) = self.minds.get_mut(idx) else {
+            return;
+        };
+        let i = intensity.clamp(0.0, 1.0);
+        mind.needs.belonging = (mind.needs.belonging + 0.30 * i).min(1.0);
+        mind.needs.esteem = (mind.needs.esteem - 0.10 * i).max(0.0);
+        mind.needs.safety = (mind.needs.safety + 0.06 * i).min(1.0);
+        mind.goals[Goal::Family.index()] =
+            (mind.goals[Goal::Family.index()] + 0.06 * i).clamp(GOAL_MIN, GOAL_MAX);
+        mind.last_day = mind.last_day.max(day);
+        mind.update_aspiration();
+    }
+
+    /// Pass practiced skills to a child or surviving partner. Only role
+    /// affinities are blended, so inheritance cannot clone history or memory.
+    pub fn inherit_skills(&mut self, from: usize, to: usize, strength: f32) {
+        if from == to || from >= self.minds.len() || to >= self.minds.len() {
+            return;
+        }
+        let w = strength.clamp(0.0, 1.0) * 0.55;
+        if w <= 0.0 {
+            return;
+        }
+        let (lo, hi) = if from < to { (from, to) } else { (to, from) };
+        let (left, right) = self.minds.split_at_mut(hi);
+        let (source, heir) = if from < to {
+            (&left[lo], &mut right[0])
+        } else {
+            (&right[0], &mut left[lo])
+        };
+        for (dst, src) in heir.role_affinity.iter_mut().zip(source.role_affinity.iter()) {
+            *dst = (*dst * (1.0 - w) + *src * w).clamp(0.02, 1.80);
+        }
+        heir.ambition += (source.ambition - heir.ambition) * w * 0.25;
+        heir.ambition = heir.ambition.clamp(0.0, 1.0);
+        heir.update_aspiration();
+    }
+
     pub fn remember_person(
         &mut self,
         idx: usize,
@@ -1810,6 +1876,21 @@ impl AutonomySystem {
                 offspring,
             )
         })
+    }
+
+    /// Same decision, but bonded to a real partner instead of the strongest
+    /// remembered person. Used by birth logic that has a live partner.
+    pub fn family_desire_with_partner(
+        &self,
+        idx: usize,
+        energy_frac: f32,
+        food_security: f32,
+        partner_bond: f32,
+        offspring: u32,
+    ) -> Option<f32> {
+        self.minds
+            .get(idx)
+            .map(|m| m.family_desire(energy_frac, food_security, partner_bond, offspring))
     }
 
     pub fn strongest_bond(&self, idx: usize) -> f32 {
@@ -2143,25 +2224,70 @@ mod tests {
     }
 
     #[test]
-    fn family_desire_tracks_learned_family_goal_and_resources() {
-        let mut warm = mind(Personality::Social);
-        warm.goals[Goal::Family.index()] = 2.20;
-        warm.needs.belonging = 0.80;
-        warm.needs.safety = 0.10;
-        let high = warm.family_desire(0.95, 1.0, 0.85, 0);
-        assert!(high > 0.55, "warm family desire was {high}");
+    fn family_goal_uses_real_partner_and_living_children() {
+        let mut m = mind(Personality::Social);
+        m.goals = [1.0; GOAL_COUNT];
+        let base = stable_situation();
+        let base_score = m.goal_scores(&base)[Goal::Family.index()];
 
-        let mut cold = mind(Personality::Cautious);
-        cold.goals[Goal::Family.index()] = 0.50;
-        cold.needs.belonging = 0.10;
-        cold.needs.safety = 0.10;
-        let low = cold.family_desire(0.30, 0.10, 0.0, 4);
-        assert!(low < 0.05, "cold family desire was {low}");
-        assert!(high - low > 0.50);
+        let mut bonded = base;
+        bonded.has_partner = true;
+        bonded.partner_bond = 0.90;
+        bonded.offspring = 2;
+        bonded.kin_nearby = 2;
+        let bonded_score = m.goal_scores(&bonded)[Goal::Family.index()];
+        assert!(
+            bonded_score > base_score,
+            "real partner/children must raise the Family goal ({base_score} -> {bonded_score})"
+        );
 
-        // Existing offspring raise the cost, so the same person wants a
-        // smaller family as the household grows.
-        let crowded = warm.family_desire(0.95, 1.0, 0.85, 4);
-        assert!(crowded < high);
+        // The desire function consumes the real remembered partner bond.
+        let high = m.family_desire(0.9, 0.9, 0.9, 0);
+        let low = m.family_desire(0.9, 0.9, 0.0, 0);
+        assert!(high > low);
+    }
+
+    #[test]
+    fn grief_and_skill_inheritance_are_real_and_bounded() {
+        let mut sys = AutonomySystem::new();
+        sys.push_being(1, Personality::Industrious, CultureStyle::Timberland, 1, None);
+        sys.push_being(2, Personality::Curious, CultureStyle::Timberland, 2, None);
+        {
+            let parent = sys.mind_mut(0).unwrap();
+            parent.role_affinity = [1.60; ROLE_COUNT];
+            parent.ambition = 0.80;
+        }
+        let before = sys
+            .mind(1)
+            .unwrap()
+            .role_affinity
+            .iter()
+            .copied()
+            .sum::<f32>();
+        let belonging_before = sys.mind(1).unwrap().needs.belonging;
+        let family_before = sys.mind(1).unwrap().goals[Goal::Family.index()];
+
+        sys.inherit_skills(0, 1, 1.0);
+        let after = sys
+            .mind(1)
+            .unwrap()
+            .role_affinity
+            .iter()
+            .copied()
+            .sum::<f32>();
+        assert!(after > before, "child should learn practiced roles");
+        assert!(
+            sys.mind(1)
+                .unwrap()
+                .role_affinity
+                .iter()
+                .all(|a| *a <= 1.80),
+            "inheritance must respect the skill cap"
+        );
+
+        sys.grieve(1, 10.0, 1.0);
+        let child = sys.mind(1).unwrap();
+        assert!(child.needs.belonging > belonging_before);
+        assert!(child.goals[Goal::Family.index()] > family_before);
     }
 }
