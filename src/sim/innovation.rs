@@ -238,6 +238,30 @@ fn unit(state: &mut u64) -> f32 {
     v as f32 / (1u64 << 24) as f32
 }
 
+/// Clamp an untrusted restored float into `0.0..=max`, substituting `fallback`
+/// for NaN/inf so a corrupt checkpoint cannot poison learning.
+#[inline]
+fn clamp_unit(v: f32, max: f32, fallback: f32) -> f32 {
+    if v.is_finite() {
+        v.clamp(0.0, max)
+    } else {
+        fallback
+    }
+}
+
+/// Serialized subset of one experimental mind (v9). The live struct keeps a
+/// private RNG that is re-derived on restore.
+pub(crate) struct InnovationRestore {
+    pub propensity: [f32; N_ACTIVITIES],
+    pub competence: [f32; N_ACTIVITIES],
+    pub futility: [f32; N_ACTIVITIES],
+    pub variant: [u8; N_ACTIVITIES],
+    pub cooldown_days: f32,
+    pub attempts: u32,
+    pub failures: u32,
+    pub discoveries: u32,
+}
+
 fn discovery_from_bit(bit: u16) -> Option<Discovery> {
     Discovery::ALL
         .iter()
@@ -288,6 +312,25 @@ impl ExperimentalMind {
             discoveries: 0,
             rng,
         }
+    }
+
+    /// Rebuild a mind from checkpointed learning. Only the slow-changing,
+    /// learned state is restored; the trial RNG is re-derived from the stable
+    /// citizen id and world seed so a load cannot desynchronise simulation
+    /// randomness.
+    pub(crate) fn restore(id: u64, seed: u64, state: InnovationRestore) -> Self {
+        let mut mind = Self::new(id, seed);
+        for i in 0..N_ACTIVITIES {
+            mind.propensity[i] = clamp_unit(state.propensity[i], 2.0, 0.0);
+            mind.competence[i] = clamp_unit(state.competence[i], 1.0, 0.0);
+            mind.futility[i] = clamp_unit(state.futility[i], 8.0, 0.0);
+            mind.variant[i] = state.variant[i].min(2);
+        }
+        mind.cooldown_days = clamp_unit(state.cooldown_days, 30.0, 0.0);
+        mind.attempts = state.attempts;
+        mind.failures = state.failures;
+        mind.discoveries = state.discoveries;
+        mind
     }
 
     /// Probability that this mind attempts `exp` this tick. Exposed so tests
@@ -401,6 +444,11 @@ impl InnovationSystem {
         self.minds.len()
     }
 
+    /// Stable citizen ids for each mind row, in row order.
+    pub fn ids(&self) -> &[u64] {
+        &self.ids
+    }
+
     pub fn is_empty(&self) -> bool {
         self.minds.is_empty()
     }
@@ -416,6 +464,18 @@ impl InnovationSystem {
     pub fn push_being(&mut self, id: u64) {
         self.ids.push(id);
         self.minds.push(ExperimentalMind::new(id, self.seed));
+    }
+
+    /// Install a mind loaded from a checkpoint. Rows are reconciled with the
+    /// living being list by `ensure_synced` immediately afterwards.
+    pub(crate) fn push_restored(&mut self, id: u64, state: InnovationRestore) {
+        self.ids.push(id);
+        self.minds.push(ExperimentalMind::restore(id, self.seed, state));
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.ids.clear();
+        self.minds.clear();
     }
 
     pub fn swap(&mut self, a: usize, b: usize) {

@@ -13,6 +13,7 @@ use crate::sim::injury::{
     BodyLocation, DistressKind, Injury, InjurySet, InjuryType, InjuryWorld, MassacreRecord,
 };
 use crate::sim::innovation::{Experiment, ExperimentContext, InnovationSystem, Need};
+use crate::sim::gpu;
 use crate::sim::language::{quantize_word, CommContext, LanguageTracker, Lexicon, WordEntryStats};
 use crate::sim::planet::{Biome, Planet, GRID_H, GRID_W};
 use crate::sim::proto_language::{ContextVec, ProtoLexicon, SoundSeq, SpeakerProfile};
@@ -831,6 +832,10 @@ pub struct BeingsWorld {
     pub spatial: BeingSpatialGrid,
     pub language_tracker: LanguageTracker,
     pub dictionary: Vec<WordEntryStats>,
+    /// Optional compute accelerator for the batched language-grounding pass.
+    /// Construction is lazy: no adapter is probed until `set_gpu_enabled(true)`
+    /// is called on the owning [`crate::sim::Simulation`].
+    pub gpu: gpu::Accelerator,
     /// Long-horizon goals, plans and bounded memory for every living being.
     pub autonomy: AutonomySystem,
     /// Per-citizen trial-and-error learning and the bounded buffer of skills
@@ -988,6 +993,7 @@ impl BeingsWorld {
             spatial: BeingSpatialGrid::new(20.0),
             language_tracker: LanguageTracker::new(),
             dictionary: Vec::new(),
+            gpu: gpu::Accelerator::new(),
             autonomy: AutonomySystem::new(),
             innovation: InnovationSystem::new(seed),
             next_id: 1,
@@ -2714,6 +2720,30 @@ impl BeingsWorld {
             }
         }
 
+        // Batched grounding prepass. Every listener that will hear a speaker
+        // this tick is resolved in one batch: the optional GPU accelerator runs
+        // it when enabled and the batch is large enough, otherwise the identical
+        // deterministic CPU kernel does. The per-being loop below only applies
+        // the resulting learning update.
+        let mut hearing_sounds: Vec<Option<SoundSeq>> = vec![None; n];
+        let mut hearing_queries: Vec<Option<ContextVec>> = vec![None; n];
+        for i in 0..n {
+            if let Some(spk) = decisions[i].heard_speaker_idx {
+                if spk < n && spk != i {
+                    if let Some(sound) = tick_sounds[spk].or(self.last_sound[spk]) {
+                        hearing_sounds[i] = Some(sound);
+                        hearing_queries[i] = Some(decisions[i].proto_context);
+                    }
+                }
+            }
+        }
+        let grounding = crate::sim::proto_language::grounding_hints(
+            &self.proto_lexicons,
+            &hearing_sounds,
+            &hearing_queries,
+            &mut self.gpu,
+        );
+
         let mut dead = vec![false; n];
         let mut prey_killed = Vec::new();
         let mut newborns: Vec<(
@@ -2788,9 +2818,9 @@ impl BeingsWorld {
             let mut heard_sound = None;
             let mut heard_sound_context = None;
             let mut heard_sound_reward = 0.0;
-            if let Some(spk) = dec.heard_speaker_idx {
-                if spk < n && spk != i {
-                    if let Some(sound) = tick_sounds[spk].or(self.last_sound[spk]) {
+            if let Some(sound) = hearing_sounds[i] {
+                if let Some(spk) = dec.heard_speaker_idx {
+                    if spk < n && spk != i {
                         let speaker_ctx = tick_sound_contexts[spk]
                             .or(self.last_sound_context[spk])
                             .unwrap_or(dec.proto_context);
@@ -2819,11 +2849,12 @@ impl BeingsWorld {
                             closeness,
                             child: self.age_days[i] < 10.0,
                         };
-                        self.proto_lexicons[i].hear_from(
+                        self.proto_lexicons[i].hear_from_prepared(
                             sound,
                             my_ctx,
                             reward,
                             profile,
+                            grounding[i],
                             &mut self.rng,
                         );
                         heard_sound = Some(sound);

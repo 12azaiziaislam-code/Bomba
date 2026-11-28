@@ -594,6 +594,8 @@ pub(crate) struct MindRestore {
     pub replans: u32,
     pub explore_target: Option<(f32, f32)>,
     pub last_outcome: Option<Outcome>,
+    /// Last body-level decision. Optional so pre-v9 files simply replan.
+    pub intent: Option<Intent>,
 }
 
 /// One person's autonomous mind.
@@ -789,19 +791,41 @@ impl BeingMind {
             replans: state.replans,
             explore_target: state.explore_target,
             last_outcome: state.last_outcome,
-            last_intent: Intent {
-                goal: state.current_goal,
-                action: Action::Forage,
-                target: None,
-                urgency: 0.25,
-                aspiration: state.aspiration,
-            },
+            last_intent: state.intent.map_or(
+                Intent {
+                    goal: state.current_goal,
+                    action: Action::Forage,
+                    target: None,
+                    urgency: 0.25,
+                    aspiration: state.aspiration,
+                },
+                |intent| Intent {
+                    goal: intent.goal,
+                    action: intent.action,
+                    target: intent.target.filter(|(x, y)| {
+                        x.is_finite() && y.is_finite()
+                    }),
+                    urgency: if intent.urgency.is_finite() {
+                        intent.urgency.clamp(0.0, 1.0)
+                    } else {
+                        0.25
+                    },
+                    aspiration: intent.aspiration,
+                },
+            ),
             rng: (seed ^ owner_id.wrapping_mul(0x9E37_79B9_7F4A_7C15)) | 1,
         }
     }
 
     pub fn goal_weight(&self, goal: Goal) -> f32 {
         self.goals[goal.index()]
+    }
+
+    /// Last decision this mind produced. Checkpoints persist it (v9) so the
+    /// first tick after a load continues the same intention instead of
+    /// recomputing one from a blank cache.
+    pub fn cached_intent(&self) -> Intent {
+        self.last_intent
     }
 
     /// Produce an inherited seed with some variation. A child starts near the

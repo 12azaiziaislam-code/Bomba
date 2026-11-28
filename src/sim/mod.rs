@@ -95,10 +95,6 @@ pub struct Simulation {
     pub last_advance_ms: f32,
     pub cpu_pressure: f32,
     pub learning_loaded: usize,
-    /// Opt-in compute accelerator. Construction is lazy: no GPU device is
-    /// created unless `set_gpu_enabled(true)` is called, so startup never
-    /// blocks on adapter discovery.
-    pub gpu: gpu::Accelerator,
 }
 
 impl Simulation {
@@ -154,7 +150,6 @@ impl Simulation {
             last_advance_ms: 0.0,
             cpu_pressure: 0.0,
             learning_loaded: 0,
-            gpu: gpu::Accelerator::new(),
         };
         if load_learning && !cfg!(test) {
             if let Ok(n) = persistence::load(&persistence::default_path(), &mut sim.beings) {
@@ -167,18 +162,19 @@ impl Simulation {
 
     /// GPU capability snapshot. Does not initialize a device.
     pub fn gpu_info(&self) -> gpu::GpuInfo {
-        self.gpu.info()
+        self.beings.gpu.info()
     }
 
-    /// Opt in/out of GPU compute. Enabling initializes wgpu lazily and returns
-    /// the resulting capability info; on failure the accelerator stays on CPU.
-    /// This is never called by `new`, so normal startup has no GPU stall.
+    /// Opt in/out of GPU compute for the batched language-grounding pass.
+    /// Enabling initializes wgpu lazily and returns the resulting capability
+    /// info; on failure the accelerator stays on CPU. This is never called by
+    /// `new`, so normal startup has no GPU stall.
     pub fn set_gpu_enabled(&mut self, enabled: bool) -> gpu::GpuInfo {
         if enabled {
-            self.gpu.enable()
+            self.beings.gpu.enable()
         } else {
-            self.gpu.disable();
-            self.gpu.info()
+            self.beings.gpu.disable();
+            self.beings.gpu.info()
         }
     }
 
@@ -186,14 +182,14 @@ impl Simulation {
     ///
     /// `queries` are per-agent context vectors and `entries` is the shared
     /// context set being compared against. Uses the GPU only if it was
-    /// explicitly enabled and the batch fits the bounded buffers; otherwise it
-    /// runs the deterministic CPU kernel.
+    /// explicitly enabled and the batch is large enough to pay for a dispatch;
+    /// otherwise it runs the deterministic CPU kernel.
     pub fn batch_context_matches(
         &mut self,
         queries: &[[i16; proto_language::CONTEXT_DIM]],
         entries: &[[i16; proto_language::CONTEXT_DIM]],
     ) -> Vec<gpu::NearestMatch> {
-        self.gpu.nearest_matches(queries, entries)
+        self.beings.gpu.nearest_matches(queries, entries)
     }
 
     pub fn save_learning(&self) -> std::io::Result<()> {
