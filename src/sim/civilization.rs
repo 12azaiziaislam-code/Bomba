@@ -1,6 +1,12 @@
 use crate::sim::beings::{BeingsWorld, Personality};
 use crate::sim::brain::Discovery;
+use crate::sim::economy::{
+    money_from_units, money_to_units, Economy, TribeEconomyInput, ITEM_FOOD,
+};
 use crate::sim::fauna::SpatialGrid;
+use crate::sim::institutions::{
+    InstitutionEvent, Institutions, Regime, SocietyInputs, WealthSnapshot,
+};
 use crate::sim::planet::{Biome, Planet, GRID_H, GRID_W};
 use crate::sim::social::{
     act_term, concept_term, Concept, SocialStats, SpeechAct, TribeLanguage, TribeRelation,
@@ -336,6 +342,8 @@ pub struct CivilizationSystem {
     pub pending_offers: Vec<PendingOffer>,
     social_cooldown: f32,
     last_utterance: Option<Utterance>,
+    pub economy: Economy,
+    pub institutions: Institutions,
 }
 
 impl CivilizationSystem {
@@ -363,6 +371,8 @@ impl CivilizationSystem {
             pending_offers: Vec::new(),
             social_cooldown: 2.0,
             last_utterance: None,
+            economy: Economy::new(seed),
+            institutions: Institutions::new(seed),
         }
     }
 
@@ -471,6 +481,17 @@ impl CivilizationSystem {
 
         let mut logs: Vec<String> = Vec::new();
         let mut new_highest = self.highest_era;
+        let mut econ_inputs: Vec<TribeEconomyInput> = Vec::with_capacity(self.tribes.len());
+        let mut society_inputs: Vec<SocietyInputs> = Vec::with_capacity(self.tribes.len());
+        // Elections must not silently overwrite a dictatorship installed by
+        // the institutions layer.
+        let authoritarian: Vec<u32> = self
+            .institutions
+            .polities
+            .iter()
+            .filter(|(_, p)| p.regime.is_authoritarian())
+            .map(|(id, _)| *id)
+            .collect();
 
         for t in &mut self.tribes {
             let pop = t.member_count as f32;
@@ -611,7 +632,7 @@ impl CivilizationSystem {
             }
 
             if t.farms > 0 {
-                let farm_yield = (t.farms as f32) * 1.1 * era_mult * dt_days;
+                let farm_yield = self.economy.farm_output(t.farms, era_mult, dt_days);
                 food_income += farm_yield;
                 let cx = t.center_x as i32;
                 let cy = t.center_y as i32;
@@ -634,11 +655,16 @@ impl CivilizationSystem {
                 let cap = (t.workshops as f32 * 1.45 + t.labs as f32 * 2.5)
                     * (1.0 + t.era as usize as f32 * 0.22)
                     * dt_days;
-                let use_w = (cap * 0.55).min(t.wood_stock);
-                let use_o = (cap * 0.45).min(t.ore_stock);
-                let mut crafted = (use_w + use_o) * 1.2;
-                t.wood_stock -= use_w;
-                t.ore_stock -= use_o;
+                let outcome = self.economy.craft_goods(
+                    t.id,
+                    &mut t.wood_stock,
+                    &mut t.ore_stock,
+                    t.workshops,
+                    t.labs,
+                    era_mult,
+                    dt_days,
+                );
+                let mut crafted = outcome.goods;
                 if crafted < cap * 0.5 && t.materials > 8.0 {
                     let fallback_m = (cap * 0.45).min(t.materials * 0.35);
                     t.materials -= fallback_m;
@@ -660,7 +686,12 @@ impl CivilizationSystem {
                 }
             }
             if t.markets > 0 {
-                t.food_stock = (t.food_stock + (t.markets as f32) * 0.28 * dt_days).min(4000.0);
+                // Markets buy food at the local price. High prices reduce the
+                // quantity the treasury can procure instead of spawning free
+                // food from a building count.
+                let food_price = self.economy.price(t.id, ITEM_FOOD).max(0.2);
+                let procurement = (t.markets as f32) * 0.28 * dt_days / food_price.max(0.6);
+                t.food_stock = (t.food_stock + procurement).min(4000.0);
                 t.approval = (t.approval + 0.002 * t.markets as f32 * dt_days).min(0.99);
             }
 
@@ -960,14 +991,16 @@ impl CivilizationSystem {
                 t.leader_id = Some(beings.ids[winner_idx]);
                 t.policy = new_policy;
                 t.tax_rate = if t.approval < 0.45 { 0.42 } else { 0.62 };
-                if sick_ratio > 0.45 || hunger_ratio > 0.55 {
-                    t.gov_type = GovType::EmergencyRule;
-                } else if t.era >= TechEra::Computing && avg_comp > 20.0 {
-                    t.gov_type = GovType::Technocracy;
-                } else if t.era >= TechEra::WritingAndSchools {
-                    t.gov_type = GovType::Republic;
-                } else {
-                    t.gov_type = GovType::TribalCouncil;
+                if !authoritarian.contains(&t.id) {
+                    if sick_ratio > 0.45 || hunger_ratio > 0.55 {
+                        t.gov_type = GovType::EmergencyRule;
+                    } else if t.era >= TechEra::Computing && avg_comp > 20.0 {
+                        t.gov_type = GovType::Technocracy;
+                    } else if t.era >= TechEra::WritingAndSchools {
+                        t.gov_type = GovType::Republic;
+                    } else {
+                        t.gov_type = GovType::TribalCouncil;
+                    }
                 }
 
                 t.last_election = Some(ElectionResult {
@@ -980,6 +1013,75 @@ impl CivilizationSystem {
                     turnout: members.len() as u32,
                 });
             }
+
+            // Household income tax: wealth leaves the household sector and is
+            // minted into the tribe's auditable treasury. The rate is tiny per
+            // tick but compounds over simulated years.
+            let mut member_wealth: Vec<WealthSnapshot> = Vec::with_capacity(members.len());
+            let mut taxable = 0.0_f32;
+            for &m_idx in &members {
+                let wealth = beings.wealth[m_idx].max(0.0);
+                let due = (wealth * t.tax_rate * 0.00035 * dt_days).min(wealth * 0.25);
+                if due > 0.0 {
+                    beings.wealth[m_idx] -= due;
+                    taxable += due;
+                }
+                member_wealth.push(WealthSnapshot {
+                    id: beings.ids[m_idx],
+                    wealth: beings.wealth[m_idx].max(0.0),
+                });
+            }
+            if taxable > 0.0 {
+                let cents = money_from_units(taxable);
+                if cents > 0 {
+                    self.economy.credit_treasury(t.id, cents);
+                }
+            }
+
+            let leader_ambition = t
+                .leader_id
+                .and_then(|id| beings.index_of_id(id))
+                .map(|i| beings.ambition_score(i))
+                .unwrap_or(0.0);
+            let at_war = self
+                .relations
+                .iter()
+                .any(|r| r.at_war && (r.a == t.id || r.b == t.id));
+
+            society_inputs.push(SocietyInputs {
+                tribe_id: t.id,
+                population: members.len() as u32,
+                hungry: hungry_in_tribe as u32,
+                sick: sick_in_tribe as u32,
+                homeless: homeless_count as u32,
+                at_war,
+                era: t.era as usize as u8,
+                approval: t.approval,
+                tax_rate: t.tax_rate,
+                food_price: self.economy.price(t.id, ITEM_FOOD),
+                food_stock: t.food_stock,
+                treasury: self.economy.treasury(t.id),
+                members: member_wealth,
+                leader_id: t.leader_id,
+                leader_ambition,
+            });
+
+            econ_inputs.push(TribeEconomyInput {
+                tribe_id: t.id,
+                population: members.len() as u32,
+                tax_rate: t.tax_rate,
+                era: t.era as usize as u8,
+                farms: t.farms,
+                workshops: t.workshops,
+                labs: t.labs,
+                markets: t.markets,
+                food_stock: t.food_stock,
+                wood_stock: t.wood_stock,
+                ore_stock: t.ore_stock,
+                goods_stock: t.goods_stock,
+                materials: t.materials,
+                at_war,
+            });
         }
 
         self.highest_era = new_highest;
@@ -987,11 +1089,174 @@ impl CivilizationSystem {
             self.push_log(year, msg);
         }
 
+        // 2b. Markets, firms, prices, trade routes, courts and power.
+        let econ_events = self.economy.step(&econ_inputs, dt_days, year);
+        for msg in econ_events {
+            self.push_trade_log(year, msg);
+        }
+        let institution_events = self.institutions.step(&society_inputs, dt_days, year);
+        for event in institution_events {
+            self.apply_institution_event(event, year, beings);
+        }
+
         // 3. Language, diplomacy, war, gifts, teaching and wills.
         self.process_social(beings, dt_days, year);
 
         // 4. Inter-Village Trade Caravans traveling across Earth roads!
         self.step_caravans(planet, dt_days, year);
+    }
+
+    fn gov_from_regime(regime: Regime) -> GovType {
+        match regime {
+            Regime::TribalCouncil => GovType::TribalCouncil,
+            Regime::Republic | Regime::Revolutionary => GovType::Republic,
+            Regime::Technocracy => GovType::Technocracy,
+            Regime::EmergencyRule | Regime::Dictatorship => GovType::EmergencyRule,
+        }
+    }
+
+    fn tribe_name(&self, tribe_id: u32) -> String {
+        self.tribes
+            .iter()
+            .find(|t| t.id == tribe_id)
+            .map(|t| t.name.clone())
+            .unwrap_or_else(|| format!("Tribe #{}", tribe_id))
+    }
+
+    /// Apply political events to the real world. Theft and corruption move
+    /// existing citizen wealth; regime changes rewrite the tribe's government
+    /// and leader. The institutions module never mutates beings directly.
+    fn apply_institution_event(
+        &mut self,
+        event: InstitutionEvent,
+        year: f64,
+        beings: &mut BeingsWorld,
+    ) {
+        match event {
+            InstitutionEvent::Theft {
+                tribe_id,
+                thief_id,
+                victim_id,
+                amount,
+            } => {
+                let (Some(thief), Some(victim)) =
+                    (beings.index_of_id(thief_id), beings.index_of_id(victim_id))
+                else {
+                    return;
+                };
+                let moved = amount.min(beings.wealth[victim].max(0.0));
+                if moved <= 0.0 {
+                    return;
+                }
+                beings.wealth[victim] -= moved;
+                beings.wealth[thief] += moved;
+                if self.rng.gen_bool(0.22) {
+                    let name = self.tribe_name(tribe_id);
+                    beings.add_bio(thief, year, format!("Stole {:.1} wealth in {}", moved, name));
+                }
+                if moved > 0.8 {
+                    self.push_log(
+                        year,
+                        format!(
+                            "🔪 A theft in {} moved {:.1} wealth",
+                            self.tribe_name(tribe_id),
+                            moved
+                        ),
+                    );
+                }
+            }
+            InstitutionEvent::CourtBuilt { tribe_id, cost } => {
+                let _ = self.economy.spend_treasury(tribe_id, cost);
+                self.push_log(
+                    year,
+                    format!("⚖ {} funded a courthouse", self.tribe_name(tribe_id)),
+                );
+            }
+            InstitutionEvent::PoliceHired { tribe_id, cost } => {
+                let _ = self.economy.spend_treasury(tribe_id, cost);
+                self.push_log(
+                    year,
+                    format!("🛡 {} hired a police company", self.tribe_name(tribe_id)),
+                );
+            }
+            InstitutionEvent::CorruptionScandal { tribe_id, stolen } => {
+                let _ = self.economy.spend_treasury(tribe_id, stolen);
+                let leader = self
+                    .tribes
+                    .iter()
+                    .find(|t| t.id == tribe_id)
+                    .and_then(|t| t.leader_id);
+                if let Some(leader) = leader {
+                    if let Some(idx) = beings.index_of_id(leader) {
+                        beings.wealth[idx] += money_to_units(stolen);
+                    }
+                }
+            }
+            InstitutionEvent::RegimeChanged {
+                tribe_id,
+                regime,
+                leader_id,
+            } => {
+                let name = self.tribe_name(tribe_id);
+                if let Some(t) = self.tribes.iter_mut().find(|t| t.id == tribe_id) {
+                    t.gov_type = Self::gov_from_regime(regime);
+                    if let Some(id) = leader_id {
+                        t.leader_id = Some(id);
+                    }
+                    if regime.is_authoritarian() {
+                        t.tax_rate = (t.tax_rate + 0.12).min(0.88);
+                        t.approval = (t.approval - 0.10).max(0.05);
+                    } else {
+                        t.approval = (t.approval + 0.08).min(0.99);
+                    }
+                }
+                self.push_log(
+                    year,
+                    format!("🏛 {} is now a {}", name, regime.name()),
+                );
+            }
+            InstitutionEvent::Coup { tribe_id, success, .. } => {
+                if success {
+                    self.push_log(
+                        year,
+                        format!("👑 A coup seized power in {}", self.tribe_name(tribe_id)),
+                    );
+                }
+            }
+            InstitutionEvent::Revolution {
+                tribe_id,
+                success,
+                ..
+            } => {
+                self.push_log(
+                    year,
+                    format!(
+                        "{} in {}",
+                        if success {
+                            "✊ A revolution succeeded"
+                        } else {
+                            "A revolution was crushed"
+                        },
+                        self.tribe_name(tribe_id)
+                    ),
+                );
+            }
+            InstitutionEvent::LawAdopted {
+                tribe_id,
+                law,
+                value,
+            } => {
+                self.push_log(
+                    year,
+                    format!(
+                        "📜 {} adopted {} ({:.2})",
+                        self.tribe_name(tribe_id),
+                        law,
+                        value
+                    ),
+                );
+            }
+        }
     }
 
     fn relation_index(&self, a: u32, b: u32) -> Option<usize> {

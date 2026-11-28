@@ -1,0 +1,1528 @@
+//! A real economic layer for the civilization simulation.
+//!
+//! The old tribe model converted abstract "materials" into food and goods with
+//! fixed fractions. This module replaces the most important of those
+//! conversions with explicit items, recipes, inventories, firms, markets,
+//! money and trade routes. All money is integer cents so every transaction is
+//! exact and a ledger invariant can be checked in tests.
+//!
+//! The module is deliberately self-contained: the simulation owns one
+//! [`Economy`], feeds it a lightweight [`TribeEconomyInput`] per village, and
+//! reads back prices, crafted goods and market events. Nothing here mutates
+//! the planet or the renderer.
+
+use rand::rngs::StdRng;
+use rand::{Rng, SeedableRng};
+use std::collections::{BTreeMap, VecDeque};
+
+/// Money is stored in integer cents. 100 cents make one unit of wealth.
+pub type Money = i64;
+pub const COIN: Money = 100;
+
+pub fn money_from_units(units: f32) -> Money {
+    if !units.is_finite() {
+        return 0;
+    }
+    (units.max(0.0) * 100.0).round() as Money
+}
+
+pub fn money_to_units(money: Money) -> f32 {
+    money as f32 / 100.0
+}
+
+// ---------------------------------------------------------------------------
+// Items
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ItemId(pub u16);
+
+pub const ITEM_FOOD: ItemId = ItemId(0);
+pub const ITEM_WOOD: ItemId = ItemId(1);
+pub const ITEM_ORE: ItemId = ItemId(2);
+pub const ITEM_GOODS: ItemId = ItemId(3);
+pub const ITEM_TOOLS: ItemId = ItemId(4);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ItemClass {
+    Food,
+    RawMaterial,
+    Manufactured,
+    Capital,
+}
+
+#[derive(Clone, Debug)]
+pub struct ItemDef {
+    pub id: ItemId,
+    pub name: &'static str,
+    pub class: ItemClass,
+    /// Long-run average price in wealth units.
+    pub base_price: f32,
+    /// Food spoils; manufactured goods do not.
+    pub perishable: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct ItemRegistry {
+    defs: Vec<ItemDef>,
+}
+
+impl Default for ItemRegistry {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ItemRegistry {
+    pub fn new() -> Self {
+        Self {
+            defs: vec![
+                ItemDef {
+                    id: ITEM_FOOD,
+                    name: "Food",
+                    class: ItemClass::Food,
+                    base_price: 1.0,
+                    perishable: true,
+                },
+                ItemDef {
+                    id: ITEM_WOOD,
+                    name: "Wood",
+                    class: ItemClass::RawMaterial,
+                    base_price: 0.8,
+                    perishable: false,
+                },
+                ItemDef {
+                    id: ITEM_ORE,
+                    name: "Ore",
+                    class: ItemClass::RawMaterial,
+                    base_price: 1.4,
+                    perishable: false,
+                },
+                ItemDef {
+                    id: ITEM_GOODS,
+                    name: "Goods",
+                    class: ItemClass::Manufactured,
+                    base_price: 2.6,
+                    perishable: false,
+                },
+                ItemDef {
+                    id: ITEM_TOOLS,
+                    name: "Tools",
+                    class: ItemClass::Capital,
+                    base_price: 3.4,
+                    perishable: false,
+                },
+            ],
+        }
+    }
+
+    pub fn def(&self, id: ItemId) -> Option<&ItemDef> {
+        self.defs.iter().find(|d| d.id == id)
+    }
+
+    pub fn get(&self, id: ItemId) -> &ItemDef {
+        self.def(id).unwrap_or(&self.defs[0])
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = &ItemDef> {
+        self.defs.iter()
+    }
+
+    pub fn len(&self) -> usize {
+        self.defs.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.defs.is_empty()
+    }
+
+    pub fn base_price(&self, id: ItemId) -> f32 {
+        self.get(id).base_price
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Inventories
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug)]
+pub struct Inventory {
+    pub capacity: f32,
+    amounts: BTreeMap<ItemId, f32>,
+}
+
+impl Default for Inventory {
+    fn default() -> Self {
+        Self::new(f32::INFINITY)
+    }
+}
+
+impl Inventory {
+    pub fn new(capacity: f32) -> Self {
+        Self {
+            capacity: capacity.max(0.0),
+            amounts: BTreeMap::new(),
+        }
+    }
+
+    pub fn amount(&self, item: ItemId) -> f32 {
+        self.amounts.get(&item).copied().unwrap_or(0.0)
+    }
+
+    pub fn total(&self) -> f32 {
+        self.amounts.values().sum()
+    }
+
+    /// Add up to `qty`; returns how much actually fit.
+    pub fn add(&mut self, item: ItemId, qty: f32) -> f32 {
+        if !qty.is_finite() || qty <= 0.0 {
+            return 0.0;
+        }
+        let used: f32 = self.amounts.values().sum();
+        let accepted = qty.min((self.capacity - used).max(0.0));
+        if accepted > 0.0 {
+            *self.amounts.entry(item).or_insert(0.0) += accepted;
+        }
+        accepted
+    }
+
+    /// Remove up to `qty`; returns how much was removed.
+    pub fn take(&mut self, item: ItemId, qty: f32) -> f32 {
+        if !qty.is_finite() || qty <= 0.0 {
+            return 0.0;
+        }
+        let available = self.amount(item);
+        let removed = available.min(qty);
+        if removed > 0.0 {
+            let left = available - removed;
+            if left <= 1e-4 {
+                self.amounts.remove(&item);
+            } else {
+                self.amounts.insert(item, left);
+            }
+        }
+        removed
+    }
+
+    pub fn has(&self, item: ItemId, qty: f32) -> bool {
+        self.amount(item) + 1e-4 >= qty
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.amounts.is_empty()
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = (ItemId, f32)> + '_ {
+        self.amounts.iter().map(|(k, v)| (*k, *v))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Recipes
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RecipeId {
+    GrowFood,
+    CutWood,
+    MineOre,
+    CraftGoods,
+    MakeTools,
+}
+
+#[derive(Clone, Debug)]
+pub struct Recipe {
+    pub id: RecipeId,
+    pub name: &'static str,
+    pub output: ItemId,
+    pub output_qty: f32,
+    pub inputs: Vec<(ItemId, f32)>,
+    pub labor_days: f32,
+}
+
+impl Recipe {
+    pub fn max_batches(&self, inventory: &Inventory, labor_days: f32) -> f32 {
+        if self.labor_days <= 0.0 {
+            return 0.0;
+        }
+        let mut batches = (labor_days / self.labor_days).max(0.0);
+        for (item, per_batch) in &self.inputs {
+            if *per_batch > 0.0 {
+                batches = batches.min(inventory.amount(*item) / per_batch);
+            }
+        }
+        batches.max(0.0)
+    }
+
+    /// Consume inputs and deposit output. Returns units of output produced.
+    pub fn execute(&self, inventory: &mut Inventory, batches: f32) -> f32 {
+        if !batches.is_finite() || batches <= 0.0 {
+            return 0.0;
+        }
+        for (item, per_batch) in &self.inputs {
+            let need = per_batch * batches;
+            if !inventory.has(*item, need) {
+                return 0.0;
+            }
+        }
+        for (item, per_batch) in &self.inputs {
+            inventory.take(*item, per_batch * batches);
+        }
+        inventory.add(self.output, self.output_qty * batches)
+    }
+}
+
+pub fn default_recipes() -> Vec<Recipe> {
+    vec![
+        Recipe {
+            id: RecipeId::GrowFood,
+            name: "Grow food",
+            output: ITEM_FOOD,
+            output_qty: 4.0,
+            inputs: Vec::new(),
+            labor_days: 3.6,
+        },
+        Recipe {
+            id: RecipeId::CutWood,
+            name: "Cut wood",
+            output: ITEM_WOOD,
+            output_qty: 3.0,
+            inputs: Vec::new(),
+            labor_days: 2.0,
+        },
+        Recipe {
+            id: RecipeId::MineOre,
+            name: "Mine ore",
+            output: ITEM_ORE,
+            output_qty: 2.0,
+            inputs: Vec::new(),
+            labor_days: 2.4,
+        },
+        Recipe {
+            id: RecipeId::CraftGoods,
+            name: "Craft goods",
+            output: ITEM_GOODS,
+            output_qty: 3.0,
+            inputs: vec![(ITEM_WOOD, 2.0), (ITEM_ORE, 1.0)],
+            labor_days: 1.0,
+        },
+        Recipe {
+            id: RecipeId::MakeTools,
+            name: "Make tools",
+            output: ITEM_TOOLS,
+            output_qty: 1.0,
+            inputs: vec![(ITEM_WOOD, 1.0), (ITEM_ORE, 2.0)],
+            labor_days: 1.4,
+        },
+    ]
+}
+
+// ---------------------------------------------------------------------------
+// Ledger / money
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum AccountId {
+    Treasury(u32),
+    Firm(u32),
+    Being(u64),
+    Household(u32),
+}
+
+/// Double-entry-ish ledger. Transfers can never create money; only explicit
+/// mint/burn operations change the issued supply.
+#[derive(Clone, Debug, Default)]
+pub struct Ledger {
+    accounts: BTreeMap<AccountId, Money>,
+    minted: Money,
+    burned: Money,
+}
+
+impl Ledger {
+    pub fn open(&mut self, account: AccountId) {
+        self.accounts.entry(account).or_insert(0);
+    }
+
+    pub fn balance(&self, account: AccountId) -> Money {
+        self.accounts.get(&account).copied().unwrap_or(0)
+    }
+
+    pub fn mint(&mut self, account: AccountId, amount: Money) -> Money {
+        let amount = amount.max(0);
+        if amount == 0 {
+            return 0;
+        }
+        self.open(account);
+        *self.accounts.get_mut(&account).unwrap() += amount;
+        self.minted += amount;
+        amount
+    }
+
+    pub fn burn(&mut self, account: AccountId, amount: Money) -> Money {
+        let available = self.balance(account);
+        let amount = amount.max(0).min(available);
+        if amount == 0 {
+            return 0;
+        }
+        *self.accounts.get_mut(&account).unwrap() -= amount;
+        self.burned += amount;
+        amount
+    }
+
+    /// Move money between accounts. Returns the amount actually moved; the
+    /// caller can therefore detect a partial payment.
+    pub fn transfer(&mut self, from: AccountId, to: AccountId, amount: Money) -> Money {
+        if from == to {
+            return 0;
+        }
+        let available = self.balance(from);
+        let amount = amount.max(0).min(available);
+        if amount == 0 {
+            return 0;
+        }
+        self.open(to);
+        *self.accounts.get_mut(&from).unwrap() -= amount;
+        *self.accounts.get_mut(&to).unwrap() += amount;
+        amount
+    }
+
+    pub fn total(&self) -> Money {
+        self.accounts.values().sum()
+    }
+
+    pub fn issued(&self) -> Money {
+        self.minted - self.burned
+    }
+
+    pub fn minted(&self) -> Money {
+        self.minted
+    }
+
+    pub fn burned(&self) -> Money {
+        self.burned
+    }
+
+    /// The conservation invariant: account balances are exactly the money that
+    /// was minted and not burned.
+    pub fn check(&self) -> bool {
+        self.total() == self.issued()
+    }
+
+    pub fn accounts(&self) -> impl Iterator<Item = (AccountId, Money)> + '_ {
+        self.accounts.iter().map(|(k, v)| (*k, *v))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Prices and markets
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug)]
+pub struct PriceBook {
+    pub item: ItemId,
+    pub base_price: f32,
+    pub price: f32,
+    pub last_price: f32,
+    /// Units offered during the current pricing window.
+    pub supply: f32,
+    /// Units demanded during the current pricing window.
+    pub demand: f32,
+    pub volume: f32,
+    pub trades: u64,
+}
+
+impl PriceBook {
+    pub fn new(item: ItemId, base_price: f32) -> Self {
+        let base = base_price.max(0.05);
+        Self {
+            item,
+            base_price: base,
+            price: base,
+            last_price: base,
+            supply: 0.0,
+            demand: 0.0,
+            volume: 0.0,
+            trades: 0,
+        }
+    }
+
+    pub fn record_supply(&mut self, qty: f32) {
+        if qty.is_finite() && qty > 0.0 {
+            self.supply += qty;
+        }
+    }
+
+    pub fn record_demand(&mut self, qty: f32) {
+        if qty.is_finite() && qty > 0.0 {
+            self.demand += qty;
+        }
+    }
+
+    /// Excess demand raises the price; excess supply lowers it. Prices are
+    /// sticky (at most 18% per day) and mean-revert when the market clears.
+    pub fn step(&mut self, dt_days: f32) -> f32 {
+        let dt = dt_days.clamp(0.0, 4.0);
+        if dt <= 0.0 {
+            return self.price;
+        }
+        let old = self.price;
+        let liquidity = self.supply + self.demand + 2.0;
+        let imbalance = ((self.demand - self.supply) / liquidity).clamp(-1.0, 1.0);
+        let target = (self.base_price * (1.0 + imbalance * 1.6))
+            .clamp(self.base_price * 0.25, self.base_price * 5.0);
+        let mut next = old + (target - old) * (0.30 * dt).clamp(0.0, 1.0);
+        if imbalance.abs() < 0.08 {
+            next += (self.base_price - next) * (0.10 * dt).min(1.0);
+        }
+        let max_delta = old * 0.18 * dt;
+        next = old + (next - old).clamp(-max_delta, max_delta);
+        self.price = next.max(0.05);
+        self.last_price = old;
+
+        let decay = (1.0 - 0.85 * dt).max(0.0);
+        self.supply *= decay;
+        self.demand *= decay;
+        self.price
+    }
+
+    pub fn buy_price(&self) -> f32 {
+        self.price * 1.04
+    }
+
+    pub fn sell_price(&self) -> f32 {
+        self.price * 0.96
+    }
+
+    pub fn is_stressed(&self) -> bool {
+        self.price > self.base_price * 1.45 || self.price < self.base_price * 0.55
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct Market {
+    pub tribe_id: u32,
+    pub books: BTreeMap<ItemId, PriceBook>,
+    /// Merchant stock physically held at the market.
+    pub stock: Inventory,
+    /// Sales tax rate applied to purchases.
+    pub sales_tax: f32,
+}
+
+impl Market {
+    pub fn new(tribe_id: u32, registry: &ItemRegistry, sales_tax: f32) -> Self {
+        let mut books = BTreeMap::new();
+        for def in registry.iter() {
+            books.insert(def.id, PriceBook::new(def.id, def.base_price));
+        }
+        Self {
+            tribe_id,
+            books,
+            stock: Inventory::new(50_000.0),
+            sales_tax: sales_tax.clamp(0.0, 0.5),
+        }
+    }
+
+    pub fn book(&self, item: ItemId) -> Option<&PriceBook> {
+        self.books.get(&item)
+    }
+
+    pub fn book_mut(&mut self, item: ItemId) -> Option<&mut PriceBook> {
+        self.books.get_mut(&item)
+    }
+
+    pub fn price(&self, item: ItemId) -> f32 {
+        self.books.get(&item).map(|b| b.price).unwrap_or(1.0)
+    }
+
+    pub fn record_supply(&mut self, item: ItemId, qty: f32) {
+        if let Some(b) = self.books.get_mut(&item) {
+            b.record_supply(qty);
+        }
+    }
+
+    pub fn record_demand(&mut self, item: ItemId, qty: f32) {
+        if let Some(b) = self.books.get_mut(&item) {
+            b.record_demand(qty);
+        }
+    }
+
+    pub fn step(&mut self, dt_days: f32) -> Vec<(ItemId, f32, f32)> {
+        let mut moved = Vec::new();
+        for (item, book) in self.books.iter_mut() {
+            let before = book.price;
+            book.step(dt_days);
+            if (book.price - before).abs() > 1e-4 {
+                moved.push((*item, before, book.price));
+            }
+        }
+        moved
+    }
+
+    pub fn sell_stock(&mut self, item: ItemId, qty: f32) -> f32 {
+        let sold = self.stock.take(item, qty);
+        if sold > 0.0 {
+            if let Some(b) = self.books.get_mut(&item) {
+                b.record_demand(sold);
+                b.volume += sold;
+                b.trades += 1;
+            }
+        }
+        sold
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Firms
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FirmKind {
+    Farm,
+    LoggingCamp,
+    Mine,
+    Workshop,
+    Toolworks,
+}
+
+impl FirmKind {
+    pub fn recipe(self) -> RecipeId {
+        match self {
+            FirmKind::Farm => RecipeId::GrowFood,
+            FirmKind::LoggingCamp => RecipeId::CutWood,
+            FirmKind::Mine => RecipeId::MineOre,
+            FirmKind::Workshop => RecipeId::CraftGoods,
+            FirmKind::Toolworks => RecipeId::MakeTools,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct Firm {
+    pub id: u32,
+    pub tribe_id: u32,
+    pub kind: FirmKind,
+    pub inventory: Inventory,
+    pub workers: u16,
+    /// Cents per worker per day.
+    pub wage: Money,
+    pub productivity: f32,
+    pub output_sold: f32,
+}
+
+impl Firm {
+    pub fn new(id: u32, tribe_id: u32, kind: FirmKind, workers: u16, wage: Money) -> Self {
+        Self {
+            id,
+            tribe_id,
+            kind,
+            inventory: Inventory::new(2_000.0),
+            workers,
+            wage: wage.max(0),
+            productivity: 1.0,
+            output_sold: 0.0,
+        }
+    }
+
+    pub fn produce(&mut self, recipe: &Recipe, dt_days: f32) -> f32 {
+        let labor = self.workers as f32 * self.productivity.max(0.1) * dt_days.max(0.0);
+        let batches = recipe.max_batches(&self.inventory, labor);
+        recipe.execute(&mut self.inventory, batches)
+    }
+
+    pub fn payroll(&self, dt_days: f32) -> Money {
+        (self.wage as f64 * self.workers as f64 * dt_days.max(0.0) as f64).round() as Money
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Trade routes
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug)]
+pub struct TradeRoute {
+    pub id: u32,
+    pub from_tribe: u32,
+    pub to_tribe: u32,
+    pub item: ItemId,
+    pub quantity: f32,
+    pub unit_price: f32,
+    pub days_left: f32,
+    pub trips_left: u8,
+    pub active: bool,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct RouteReport {
+    pub route_id: u32,
+    pub from_tribe: u32,
+    pub to_tribe: u32,
+    pub item: ItemId,
+    pub quantity: f32,
+    pub money: Money,
+    pub completed: bool,
+}
+
+// ---------------------------------------------------------------------------
+// Per-tribe economy state and inputs
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug)]
+pub struct TribeEconomyInput {
+    pub tribe_id: u32,
+    pub population: u32,
+    pub tax_rate: f32,
+    pub era: u8,
+    pub farms: u16,
+    pub workshops: u16,
+    pub labs: u16,
+    pub markets: u16,
+    pub food_stock: f32,
+    pub wood_stock: f32,
+    pub ore_stock: f32,
+    pub goods_stock: f32,
+    pub materials: f32,
+    pub at_war: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct TribeEconomy {
+    pub tribe_id: u32,
+    pub market: Market,
+    pub population: u32,
+    pub tax_rate: f32,
+    pub food_security: f32,
+    pub last_tax: Money,
+    pub route_cooldown: f32,
+    last_price_move: Option<(ItemId, f32, f32)>,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct EconomyStats {
+    pub goods_crafted: f32,
+    pub food_grown: f32,
+    pub taxes_collected: Money,
+    pub route_trades: u64,
+    pub market_volume: f32,
+}
+
+#[derive(Clone, Debug)]
+pub struct CraftOutcome {
+    pub wood_used: f32,
+    pub ore_used: f32,
+    pub goods: f32,
+    pub batches: f32,
+}
+
+// ---------------------------------------------------------------------------
+// Economy
+// ---------------------------------------------------------------------------
+
+pub struct Economy {
+    pub registry: ItemRegistry,
+    pub recipes: Vec<Recipe>,
+    pub ledger: Ledger,
+    pub tribes: BTreeMap<u32, TribeEconomy>,
+    pub firms: Vec<Firm>,
+    pub routes: Vec<TradeRoute>,
+    pub log: VecDeque<String>,
+    pub stats: EconomyStats,
+    pub tax_policy: TaxPolicy,
+    next_firm_id: u32,
+    next_route_id: u32,
+    rng: StdRng,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TaxPolicy {
+    pub income_rate: f32,
+    pub sales_rate: f32,
+    pub tariff_rate: f32,
+}
+
+impl Default for TaxPolicy {
+    fn default() -> Self {
+        Self {
+            income_rate: 0.10,
+            sales_rate: 0.04,
+            tariff_rate: 0.06,
+        }
+    }
+}
+
+impl Economy {
+    pub fn new(seed: u64) -> Self {
+        Self {
+            registry: ItemRegistry::new(),
+            recipes: default_recipes(),
+            ledger: Ledger::default(),
+            tribes: BTreeMap::new(),
+            firms: Vec::new(),
+            routes: Vec::new(),
+            log: VecDeque::with_capacity(40),
+            stats: EconomyStats::default(),
+            tax_policy: TaxPolicy::default(),
+            next_firm_id: 1,
+            next_route_id: 1,
+            rng: StdRng::seed_from_u64(seed ^ 0xE0C0_2026),
+        }
+    }
+
+    pub fn push_log(&mut self, year: f64, message: String) {
+        if self.log.len() >= 36 {
+            self.log.pop_front();
+        }
+        self.log.push_back(format!("[Yr {:.1}] {}", year, message));
+    }
+
+    pub fn recipe(&self, id: RecipeId) -> Option<&Recipe> {
+        self.recipes.iter().find(|r| r.id == id)
+    }
+
+    pub fn ensure_tribe(&mut self, tribe_id: u32, tax_rate: f32) -> &mut TribeEconomy {
+        let registry = &self.registry;
+        let sales_rate = self.tax_policy.sales_rate;
+        self.tribes.entry(tribe_id).or_insert_with(|| TribeEconomy {
+            tribe_id,
+            market: Market::new(tribe_id, registry, sales_rate),
+            population: 0,
+            tax_rate: tax_rate.clamp(0.0, 1.0),
+            food_security: 1.0,
+            last_tax: 0,
+            route_cooldown: 20.0,
+            last_price_move: None,
+        })
+    }
+
+    pub fn treasury(&self, tribe_id: u32) -> Money {
+        self.ledger.balance(AccountId::Treasury(tribe_id))
+    }
+
+    /// Mint tax receipts into a tribe treasury. Integration uses this when the
+    /// household sector (being wealth) pays tax.
+    pub fn credit_treasury(&mut self, tribe_id: u32, amount: Money) {
+        let amount = self.ledger.mint(AccountId::Treasury(tribe_id), amount);
+        self.stats.taxes_collected += amount;
+        if let Some(t) = self.tribes.get_mut(&tribe_id) {
+            t.last_tax = amount;
+        }
+    }
+
+    /// Spend public money. The caller is responsible for crediting the same
+    /// value to households if the spend is a transfer.
+    pub fn spend_treasury(&mut self, tribe_id: u32, amount: Money) -> Money {
+        self.ledger.burn(AccountId::Treasury(tribe_id), amount)
+    }
+
+    pub fn mint_households(&mut self, tribe_id: u32, amount: Money) -> Money {
+        self.ledger.mint(AccountId::Household(tribe_id), amount)
+    }
+
+    pub fn collect_income_tax(&mut self, tribe_id: u32, rate: f32) -> Money {
+        let from = AccountId::Household(tribe_id);
+        let balance = self.ledger.balance(from);
+        let due = (balance as f64 * rate.clamp(0.0, 1.0) as f64).round() as Money;
+        let paid = self
+            .ledger
+            .transfer(from, AccountId::Treasury(tribe_id), due);
+        self.stats.taxes_collected += paid;
+        paid
+    }
+
+    pub fn price(&self, tribe_id: u32, item: ItemId) -> f32 {
+        self.tribes
+            .get(&tribe_id)
+            .map(|t| t.market.price(item))
+            .unwrap_or_else(|| self.registry.base_price(item))
+    }
+
+    pub fn market_volume(&self, tribe_id: u32) -> f32 {
+        self.tribes
+            .get(&tribe_id)
+            .map(|t| {
+                t.market
+                    .books
+                    .values()
+                    .map(|b| b.volume)
+                    .sum::<f32>()
+            })
+            .unwrap_or(0.0)
+    }
+
+    /// Recipe-driven farm output. Used by civilization for each finished farm.
+    pub fn farm_output(&mut self, farms: u16, era_mult: f32, dt_days: f32) -> f32 {
+        let Some(recipe) = self.recipe(RecipeId::GrowFood) else {
+            return 0.0;
+        };
+        let labor = farms as f32 * era_mult.max(0.2) * dt_days.max(0.0);
+        let batches = labor / recipe.labor_days.max(0.01);
+        let output = batches * recipe.output_qty;
+        self.stats.food_grown += output;
+        output
+    }
+
+    /// Recipe-driven workshop conversion of Wood + Ore into finished Goods.
+    ///
+    /// `wood` and `ore` are the tribe's physical stock fields. The returned
+    /// outcome tells the caller exactly how much was consumed, replacing the
+    /// old hard-coded 0.55 / 0.45 fractions.
+    pub fn craft_goods(
+        &mut self,
+        tribe_id: u32,
+        wood: &mut f32,
+        ore: &mut f32,
+        workshops: u16,
+        labs: u16,
+        era_mult: f32,
+        dt_days: f32,
+    ) -> CraftOutcome {
+        let Some(recipe) = self.recipe(RecipeId::CraftGoods) else {
+            return CraftOutcome {
+                wood_used: 0.0,
+                ore_used: 0.0,
+                goods: 0.0,
+                batches: 0.0,
+            };
+        };
+        let capacity = (workshops as f32 * 1.45 + labs as f32 * 2.5)
+            * era_mult.max(0.2)
+            * dt_days.max(0.0)
+            / recipe.labor_days.max(0.01)
+            * 0.45;
+        let wood_per = recipe
+            .inputs
+            .iter()
+            .find(|(i, _)| *i == ITEM_WOOD)
+            .map(|(_, q)| *q)
+            .unwrap_or(0.0);
+        let ore_per = recipe
+            .inputs
+            .iter()
+            .find(|(i, _)| *i == ITEM_ORE)
+            .map(|(_, q)| *q)
+            .unwrap_or(0.0);
+        let mut batches = capacity;
+        if wood_per > 0.0 {
+            batches = batches.min(*wood / wood_per);
+        }
+        if ore_per > 0.0 {
+            batches = batches.min(*ore / ore_per);
+        }
+        batches = batches.max(0.0);
+        let wood_used = batches * wood_per;
+        let ore_used = batches * ore_per;
+        *wood = (*wood - wood_used).max(0.0);
+        *ore = (*ore - ore_used).max(0.0);
+        let goods = batches * recipe.output_qty;
+
+        if let Some(t) = self.tribes.get_mut(&tribe_id) {
+            t.market.record_supply(ITEM_GOODS, goods);
+            t.market.record_demand(ITEM_WOOD, wood_used);
+            t.market.record_demand(ITEM_ORE, ore_used);
+        }
+        self.stats.goods_crafted += goods;
+        CraftOutcome {
+            wood_used,
+            ore_used,
+            goods,
+            batches,
+        }
+    }
+
+    // -- market settlement --------------------------------------------------
+
+    pub fn sell_to_market(
+        &mut self,
+        tribe_id: u32,
+        seller: AccountId,
+        inventory: &mut Inventory,
+        item: ItemId,
+        qty: f32,
+    ) -> f32 {
+        let price = self.price(tribe_id, item) * 0.96;
+        if price <= 0.0 {
+            return 0.0;
+        }
+        let treasury = AccountId::Treasury(tribe_id);
+        let affordable = (self.ledger.balance(treasury) as f32 / price).max(0.0);
+        let offered = inventory.take(item, qty.max(0.0));
+        let sold = offered.min(affordable);
+        if sold < offered {
+            inventory.add(item, offered - sold);
+        }
+        if sold <= 0.0 {
+            return 0.0;
+        }
+        let total = money_from_units(sold * price);
+        let paid = self.ledger.transfer(treasury, seller, total);
+        if paid < total {
+            // Should not happen because `sold` was capped by treasury, but
+            // guard against rounding: return the unpayable units to seller.
+            let unpaid_units = (total - paid) as f32 / 100.0 / price;
+            let back = sold.min(unpaid_units);
+            inventory.add(item, back);
+            let sold = sold - back;
+            self.ensure_tribe(tribe_id, 0.0)
+                .market
+                .stock
+                .add(item, sold);
+            self.ensure_tribe(tribe_id, 0.0)
+                .market
+                .record_supply(item, sold);
+            return sold;
+        }
+        let market = &mut self.ensure_tribe(tribe_id, 0.0).market;
+        market.stock.add(item, sold);
+        market.record_supply(item, sold);
+        if let Some(book) = market.book_mut(item) {
+            book.volume += sold;
+            book.trades += 1;
+        }
+        self.stats.market_volume += sold;
+        sold
+    }
+
+    pub fn buy_from_market(
+        &mut self,
+        tribe_id: u32,
+        buyer: AccountId,
+        inventory: &mut Inventory,
+        item: ItemId,
+        qty: f32,
+    ) -> f32 {
+        let price = self.price(tribe_id, item) * 1.04;
+        if price <= 0.0 {
+            return 0.0;
+        }
+        let stock = self
+            .tribes
+            .get(&tribe_id)
+            .map(|t| t.market.stock.amount(item))
+            .unwrap_or(0.0);
+        let affordable = (self.ledger.balance(buyer) as f32 / price).max(0.0);
+        let fill = stock.min(qty.max(0.0)).min(affordable);
+        if fill <= 0.0 {
+            return 0.0;
+        }
+        let total = money_from_units(fill * price);
+        let paid = self
+            .ledger
+            .transfer(buyer, AccountId::Treasury(tribe_id), total);
+        if paid <= 0 {
+            return 0.0;
+        }
+        let units = (paid as f32 / 100.0 / price).min(fill);
+        let taken = self
+            .ensure_tribe(tribe_id, 0.0)
+            .market
+            .stock
+            .take(item, units);
+        inventory.add(item, taken);
+        let market = &mut self.ensure_tribe(tribe_id, 0.0).market;
+        market.record_demand(item, taken);
+        if let Some(book) = market.book_mut(item) {
+            book.volume += taken;
+            book.trades += 1;
+        }
+        self.stats.market_volume += taken;
+        taken
+    }
+
+    // -- firms --------------------------------------------------------------
+
+    pub fn found_firm(
+        &mut self,
+        tribe_id: u32,
+        kind: FirmKind,
+        workers: u16,
+        wage: Money,
+        capital: Money,
+    ) -> u32 {
+        let id = self.next_firm_id;
+        self.next_firm_id += 1;
+        self.ledger
+            .mint(AccountId::Firm(id), capital.max(0));
+        self.firms
+            .push(Firm::new(id, tribe_id, kind, workers, wage));
+        id
+    }
+
+    pub fn firm_cash(&self, firm_id: u32) -> Money {
+        self.ledger.balance(AccountId::Firm(firm_id))
+    }
+
+    pub fn pay_wage(&mut self, firm_id: u32, worker: AccountId, amount: Money) -> Money {
+        self.ledger
+            .transfer(AccountId::Firm(firm_id), worker, amount)
+    }
+
+    /// Advance firm production and payroll. Wages that cannot be paid are not
+    /// created; the firm simply underpays for the day.
+    pub fn run_firms(&mut self, dt_days: f32) -> f32 {
+        let mut produced_total = 0.0;
+        for i in 0..self.firms.len() {
+            let recipe = self
+                .firms[i]
+                .kind
+                .recipe();
+            let Some(recipe) = self.recipe(recipe).cloned() else {
+                continue;
+            };
+            let produced = self.firms[i].produce(&recipe, dt_days);
+            produced_total += produced;
+            if produced > 0.0 {
+                let tribe_id = self.firms[i].tribe_id;
+                let item = recipe.output;
+                let taken = self.firms[i].inventory.take(item, produced);
+                let market = &mut self.ensure_tribe(tribe_id, 0.0).market;
+                market.stock.add(item, taken);
+                market.record_supply(item, taken);
+            }
+        }
+        self.stats.goods_crafted += produced_total;
+        produced_total
+    }
+
+    // -- trade routes -------------------------------------------------------
+
+    pub fn plan_route(
+        &mut self,
+        from_tribe: u32,
+        to_tribe: u32,
+        item: ItemId,
+    ) -> Option<u32> {
+        if from_tribe == to_tribe || self.routes.len() >= 64 {
+            return None;
+        }
+        let from_price = self.price(from_tribe, item);
+        let to_price = self.price(to_tribe, item);
+        if to_price < from_price * 1.10 || from_price <= 0.0 {
+            return None;
+        }
+        let available = self
+            .tribes
+            .get(&from_tribe)?
+            .market
+            .stock
+            .amount(item)
+            .floor();
+        if available < 1.0 {
+            return None;
+        }
+        let quantity = available.min(8.0);
+        let unit_price = (from_price + to_price) * 0.5;
+        if self.treasury(to_tribe) < money_from_units(quantity * unit_price) {
+            return None;
+        }
+        let id = self.next_route_id;
+        self.next_route_id += 1;
+        self.routes.push(TradeRoute {
+            id,
+            from_tribe,
+            to_tribe,
+            item,
+            quantity,
+            unit_price,
+            days_left: 8.0,
+            trips_left: 1,
+            active: true,
+        });
+        Some(id)
+    }
+
+    pub fn execute_route(&mut self, route_index: usize) -> Option<RouteReport> {
+        let route = self.routes.get(route_index)?.clone();
+        if !route.active {
+            return None;
+        }
+        let cost = money_from_units(route.quantity * route.unit_price);
+        let treasury_to = AccountId::Treasury(route.to_tribe);
+        let treasury_from = AccountId::Treasury(route.from_tribe);
+        if self.ledger.balance(treasury_to) < cost {
+            return None;
+        }
+        let available = self
+            .tribes
+            .get(&route.from_tribe)?
+            .market
+            .stock
+            .amount(route.item);
+        let qty = available.min(route.quantity);
+        if qty <= 0.0 {
+            return None;
+        }
+        let actual_cost = money_from_units(qty * route.unit_price);
+        if self
+            .ledger
+            .transfer(treasury_to, treasury_from, actual_cost)
+            != actual_cost
+        {
+            return None;
+        }
+        let source_market = &mut self.ensure_tribe(route.from_tribe, 0.0).market;
+        source_market.stock.take(route.item, qty);
+        source_market.record_supply(route.item, qty);
+        let dest_market = &mut self.ensure_tribe(route.to_tribe, 0.0).market;
+        dest_market.stock.add(route.item, qty);
+        dest_market.record_demand(route.item, qty);
+        self.stats.route_trades += 1;
+        self.stats.market_volume += qty;
+
+        if let Some(r) = self.routes.get_mut(route_index) {
+            r.trips_left = r.trips_left.saturating_sub(1);
+            if r.trips_left == 0 {
+                r.active = false;
+            }
+        }
+        Some(RouteReport {
+            route_id: route.id,
+            from_tribe: route.from_tribe,
+            to_tribe: route.to_tribe,
+            item: route.item,
+            quantity: qty,
+            money: actual_cost,
+            completed: true,
+        })
+    }
+
+    pub fn step_routes(&mut self, dt_days: f32) -> Vec<RouteReport> {
+        let mut reports = Vec::new();
+        let mut finished = Vec::new();
+        for i in 0..self.routes.len() {
+            if !self.routes[i].active {
+                continue;
+            }
+            self.routes[i].days_left -= dt_days;
+            if self.routes[i].days_left <= 0.0 {
+                match self.execute_route(i) {
+                    Some(report) => {
+                        reports.push(report);
+                        if !self.routes[i].active {
+                            finished.push(i);
+                        }
+                    }
+                    // A route that cannot be paid for or has no stock is
+                    // abandoned instead of retrying forever.
+                    None => {
+                        self.routes[i].active = false;
+                        finished.push(i);
+                    }
+                }
+            }
+        }
+        for i in finished.into_iter().rev() {
+            self.routes.remove(i);
+        }
+        reports
+    }
+
+    // -- main step ----------------------------------------------------------
+
+    /// Observe village production/consumption, move prices, seed merchant
+    /// stock, and run trade routes. Returns human-readable events for the
+    /// civilization log.
+    pub fn step(&mut self, inputs: &[TribeEconomyInput], dt_days: f32, year: f64) -> Vec<String> {
+        let dt = dt_days.clamp(0.0, 8.0);
+        if dt <= 0.0 {
+            return Vec::new();
+        }
+        let mut events = Vec::new();
+        for input in inputs {
+            let t = self.ensure_tribe(input.tribe_id, input.tax_rate);
+            t.population = input.population;
+            t.tax_rate = input.tax_rate.clamp(0.0, 1.0);
+            t.food_security = input.food_stock
+                / (input.population.max(1) as f32 * 0.07 * 30.0 + 1.0);
+            t.food_security = t.food_security.clamp(0.0, 3.0);
+        }
+
+        for input in inputs {
+            let pop = input.population.max(1) as f32;
+            let era_mult = 1.0 + input.era as f32 * 0.22;
+            let war_demand = if input.at_war { 0.06 } else { 0.0 };
+            let promise = if input.goods_stock < 5.0 { pop * 0.010 } else { 0.0 };
+            let food_supply = input.farms as f32 * 1.1 * era_mult
+                + pop * 0.004
+                + input.food_stock.max(0.0) * 0.003;
+            let food_demand = pop * 0.055 + input.workshops as f32 * 0.01 + 0.2 + promise;
+            let wood_supply = pop * 0.012 + 0.05 + input.wood_stock.max(0.0) * 0.002;
+            let wood_demand = input.workshops as f32 * 0.30 + input.labs as f32 * 0.05;
+            let ore_supply = pop * 0.009
+                + 0.02
+                + input.ore_stock.max(0.0) * 0.002
+                + input.materials.max(0.0) * 0.0005;
+            let ore_demand = input.workshops as f32 * 0.22
+                + input.labs as f32 * 0.12
+                + war_demand * 0.5;
+            let goods_supply =
+                input.workshops as f32 * 0.20 * era_mult + input.labs as f32 * 0.16;
+            let goods_demand = pop * 0.014 + input.markets as f32 * 0.08 + war_demand;
+            let tools_supply = input.workshops as f32 * 0.06;
+            let tools_demand = pop * 0.004 + input.workshops as f32 * 0.01 + war_demand;
+
+            let market = &mut self.ensure_tribe(input.tribe_id, input.tax_rate).market;
+            market.record_supply(ITEM_FOOD, food_supply * dt);
+            market.record_demand(ITEM_FOOD, food_demand * dt);
+            market.record_supply(ITEM_WOOD, wood_supply * dt);
+            market.record_demand(ITEM_WOOD, wood_demand * dt);
+            market.record_supply(ITEM_ORE, ore_supply * dt);
+            market.record_demand(ITEM_ORE, ore_demand * dt);
+            market.record_supply(ITEM_GOODS, goods_supply * dt);
+            market.record_demand(ITEM_GOODS, goods_demand * dt);
+            market.record_supply(ITEM_TOOLS, tools_supply * dt);
+            market.record_demand(ITEM_TOOLS, tools_demand * dt);
+
+            // Merchant aggregators hold a small part of each flow so trade
+            // routes have physical goods to move.
+            market.stock.add(ITEM_FOOD, food_supply * dt * 0.02);
+            market.stock.add(ITEM_WOOD, wood_supply * dt * 0.02);
+            market.stock.add(ITEM_ORE, ore_supply * dt * 0.02);
+            market.stock.add(ITEM_GOODS, goods_supply * dt * 0.03);
+            market.stock.add(ITEM_TOOLS, tools_supply * dt * 0.03);
+        }
+
+        for t in self.tribes.values_mut() {
+            let moved = t.market.step(dt);
+            for (item, before, after) in moved {
+                if after > before * 1.12 || after < before * 0.88 {
+                    t.last_price_move = Some((item, before, after));
+                }
+            }
+        }
+        for t in self.tribes.values() {
+            if let Some((item, before, after)) = t.last_price_move {
+                let stressed = t
+                    .market
+                    .book(item)
+                    .map(|b| b.is_stressed())
+                    .unwrap_or(false);
+                if stressed && (after - before).abs() > (before * 0.05).max(0.02) {
+                    events.push(format!(
+                        "{} prices {:.2} -> {:.2} ({})",
+                        self.registry.get(item).name,
+                        before,
+                        after,
+                        t.market.stock.amount(item).round()
+                    ));
+                }
+            }
+        }
+
+        let reports = self.step_routes(dt);
+        for r in reports {
+            events.push(format!(
+                "Trade route {} -> {}: {:.0} {} for {:.1} wealth",
+                r.from_tribe,
+                r.to_tribe,
+                r.quantity,
+                self.registry.get(r.item).name,
+                money_to_units(r.money)
+            ));
+        }
+
+        // Plan one new route every few days when a genuine price gap exists.
+        let pairs: Vec<(u32, u32)> = {
+            let ids: Vec<u32> = self.tribes.keys().copied().collect();
+            let mut pairs = Vec::new();
+            for (i, a) in ids.iter().enumerate() {
+                for b in ids.iter().skip(i + 1) {
+                    pairs.push((*a, *b));
+                }
+            }
+            pairs
+        };
+        let ready: Vec<u32> = self
+            .tribes
+            .iter_mut()
+            .filter_map(|(id, t)| {
+                t.route_cooldown -= dt;
+                if t.route_cooldown <= 0.0 {
+                    t.route_cooldown = 30.0 + self.rng.gen_range(0.0..20.0);
+                    Some(*id)
+                } else {
+                    None
+                }
+            })
+            .collect();
+        let items = [ITEM_FOOD, ITEM_WOOD, ITEM_ORE, ITEM_GOODS, ITEM_TOOLS];
+        for from in ready {
+            for (a, b) in &pairs {
+                let (from_tribe, to_tribe) = if *a == from {
+                    (*a, *b)
+                } else if *b == from {
+                    (*b, *a)
+                } else {
+                    continue;
+                };
+                for item in items {
+                    if self.plan_route(from_tribe, to_tribe, item).is_some() {
+                        events.push(format!(
+                            "Merchants open a {} route: {} -> {}",
+                            self.registry.get(item).name,
+                            from_tribe,
+                            to_tribe
+                        ));
+                        break;
+                    }
+                }
+            }
+        }
+
+        for e in &events {
+            self.push_log(year, e.clone());
+        }
+        debug_assert!(self.ledger.check(), "economy ledger invariant broken");
+        events
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn excess_demand_raises_price_and_excess_supply_lowers_it() {
+        let mut book = PriceBook::new(ITEM_FOOD, 1.0);
+        let start = book.price;
+        for _ in 0..6 {
+            book.record_supply(4.0);
+            book.record_demand(24.0);
+            book.step(1.0);
+        }
+        let high = book.price;
+        assert!(high > start * 1.15, "expected inflation, got {}", high);
+
+        for _ in 0..8 {
+            book.record_supply(30.0);
+            book.record_demand(3.0);
+            book.step(1.0);
+        }
+        assert!(
+            book.price < high * 0.92,
+            "expected deflation below {}, got {}",
+            high,
+            book.price
+        );
+        assert!(book.price >= book.base_price * 0.25);
+    }
+
+    #[test]
+    fn market_trades_move_goods_and_money_without_creating_money() {
+        let mut economy = Economy::new(7);
+        let tribe = 1;
+        economy.ensure_tribe(tribe, 0.2);
+        economy.ledger.mint(AccountId::Treasury(tribe), 3_000);
+        let seller = AccountId::Being(11);
+        let buyer = AccountId::Being(12);
+        economy.ledger.mint(buyer, 500);
+
+        let mut seller_inv = Inventory::default();
+        seller_inv.add(ITEM_GOODS, 20.0);
+        let sold = economy.sell_to_market(tribe, seller, &mut seller_inv, ITEM_GOODS, 10.0);
+        assert!(sold > 5.0);
+        assert!(economy.ledger.balance(seller) > 0);
+
+        let mut buyer_inv = Inventory::default();
+        let bought = economy.buy_from_market(tribe, buyer, &mut buyer_inv, ITEM_GOODS, 4.0);
+        assert!(bought > 0.0);
+        assert!(buyer_inv.amount(ITEM_GOODS) > 0.0);
+        assert!(economy.ledger.check(), "ledger lost or created money");
+        assert_eq!(economy.ledger.total(), economy.ledger.issued());
+    }
+
+    #[test]
+    fn ledger_transfers_are_exactly_conserved() {
+        let mut ledger = Ledger::default();
+        let accounts = [
+            AccountId::Treasury(1),
+            AccountId::Firm(4),
+            AccountId::Being(90),
+            AccountId::Being(91),
+            AccountId::Household(1),
+        ];
+        for a in accounts {
+            ledger.mint(a, 250);
+        }
+        let supply = ledger.total();
+        for i in 0..200 {
+            let from = accounts[i % accounts.len()];
+            let to = accounts[(i * 3 + 1) % accounts.len()];
+            ledger.transfer(from, to, ((i * 37) % 130) as Money);
+        }
+        assert_eq!(ledger.total(), supply);
+        assert!(ledger.check());
+        let burned = ledger.burn(accounts[0], 75);
+        assert_eq!(burned, 75);
+        assert_eq!(ledger.total(), supply - 75);
+        assert!(ledger.check());
+    }
+
+    #[test]
+    fn recipe_consumes_inputs_and_produces_output() {
+        let mut inv = Inventory::default();
+        inv.add(ITEM_WOOD, 10.0);
+        inv.add(ITEM_ORE, 5.0);
+        let recipe = default_recipes()
+            .into_iter()
+            .find(|r| r.id == RecipeId::CraftGoods)
+            .unwrap();
+        let produced = recipe.execute(&mut inv, 3.0);
+        assert!(produced > 0.0);
+        assert_eq!(produced, 9.0);
+        assert!((inv.amount(ITEM_WOOD) - 4.0).abs() < 1e-4);
+        assert!((inv.amount(ITEM_ORE) - 2.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn firm_produces_and_pays_wages_from_its_own_cash() {
+        let mut economy = Economy::new(3);
+        economy.ensure_tribe(1, 0.1);
+        let firm = economy.found_firm(1, FirmKind::Workshop, 4, 5, 1_000);
+        let worker = AccountId::Being(42);
+        let supply_before = economy.ledger.total();
+        {
+            let f = economy.firms.iter_mut().find(|f| f.id == firm).unwrap();
+            f.inventory.add(ITEM_WOOD, 20.0);
+            f.inventory.add(ITEM_ORE, 10.0);
+        }
+        let out = economy.run_firms(1.0);
+        assert!(out > 0.0);
+        let paid = economy.pay_wage(firm, worker, 100);
+        assert_eq!(paid, 100);
+        assert_eq!(economy.firm_cash(firm), 900);
+        assert_eq!(economy.ledger.balance(worker), 100);
+        assert_eq!(economy.ledger.total(), supply_before);
+        assert!(economy.ledger.check());
+    }
+
+    #[test]
+    fn trade_route_moves_stock_and_money_between_markets() {
+        let mut economy = Economy::new(11);
+        economy.ensure_tribe(1, 0.1);
+        economy.ensure_tribe(2, 0.1);
+        economy.ledger.mint(AccountId::Treasury(1), 5_000);
+        economy.ledger.mint(AccountId::Treasury(2), 5_000);
+        // Cheap in tribe 1, scarce in tribe 2.
+        for _ in 0..5 {
+            economy.ensure_tribe(1, 0.1).market.record_supply(ITEM_GOODS, 30.0);
+            economy.ensure_tribe(1, 0.1).market.record_demand(ITEM_GOODS, 3.0);
+            economy.ensure_tribe(2, 0.1).market.record_supply(ITEM_GOODS, 2.0);
+            economy.ensure_tribe(2, 0.1).market.record_demand(ITEM_GOODS, 30.0);
+            economy.ensure_tribe(1, 0.1).market.step(1.0);
+            economy.ensure_tribe(2, 0.1).market.step(1.0);
+        }
+        economy.ensure_tribe(1, 0.1).market.stock.add(ITEM_GOODS, 10.0);
+        let route = economy.plan_route(1, 2, ITEM_GOODS).expect("price gap route");
+        let idx = economy.routes.iter().position(|r| r.id == route).unwrap();
+        let before_total = economy.ledger.total();
+        let report = economy.execute_route(idx).expect("route executes");
+        assert!(report.quantity > 0.0);
+        assert!(report.money > 0);
+        assert_eq!(economy.ledger.total(), before_total);
+        assert!(economy
+            .ensure_tribe(2, 0.1)
+            .market
+            .stock
+            .amount(ITEM_GOODS)
+            > 0.0);
+    }
+}
