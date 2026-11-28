@@ -256,8 +256,8 @@ pub mod sprite_tiles {
     pub const TREE: Vec2 = Vec2::new(1.45, 1.80);
     /// Ground cover (flowers, tufts, rocks) - a fraction of a tile.
     pub const GROUND_DETAIL: Vec2 = Vec2::new(0.55, 0.69);
-    /// Standing citizen, roughly one tile tall so doors and paths line up.
-    pub const CITIZEN: Vec2 = Vec2::new(0.95, 1.20);
+    /// Standing citizen, ~1.32 tiles tall so doors and paths line up.
+    pub const CITIZEN: Vec2 = Vec2::new(0.95, 1.32);
     /// Quadruped/bird silhouette, wider than tall.
     pub const WILDLIFE: Vec2 = Vec2::new(1.10, 0.95);
     /// Pack animal plus cart, a little wider than a citizen.
@@ -2531,7 +2531,8 @@ pub fn draw_humanoids(
     // extra quads. Below it the legacy single composite keeps draw calls flat.
     let layered_mode = zoom >= LAYERED_HUMANOID_MIN_ZOOM;
     let show_words = show_signals_and_vision && zoom >= 18.0;
-    // Citizen size in tiles: ~1.2 tiles tall, scales linearly with the map.
+    // Citizen size in world tiles (0.95 x 1.32): scales linearly with zoom and
+    // matches main's world-space citizen scale.
     let sz = sprite_px(sprite_tiles::CITIZEN, zoom);
     let mut word_labels_drawn = 0usize;
 
@@ -2589,8 +2590,33 @@ pub fn draw_humanoids(
         return;
     }
 
-    let cap = agent_draw_cap(zoom, false);
-    let stride = subsample_stride(beings.len(), cap);
+    let cap = agent_draw_cap(zoom, false).max(1);
+    // Count only agents actually on screen. Using the TOTAL population made
+    // the stride huge (2200 citizens vs a 320 cap => every 7th), so most
+    // visible citizens were silently dropped. The old selection was also by
+    // depth-order position, which changes every frame and made citizens pop
+    // in and out. We now derive the stride from the visible set and select
+    // with a stable per-id hash, so the same citizens stay drawn.
+    let mut visible_count = 0usize;
+    for i in 0..beings.len() {
+        if beings.inside_building_id(i).is_some() || beings.inside_home[i] {
+            continue;
+        }
+        if civ.espionage.agent_for_being(beings.ids[i]).is_some() {
+            continue;
+        }
+        let sx = map_rect.left() + beings.x[i] * zoom;
+        let sy = map_rect.top() + beings.y[i] * zoom;
+        if sx < view_rect.left() - 25.0
+            || sx > view_rect.right() + 25.0
+            || sy < view_rect.top() - 25.0
+            || sy > view_rect.bottom() + 25.0
+        {
+            continue;
+        }
+        visible_count += 1;
+    }
+    let stride = ((visible_count + cap - 1) / cap).max(1);
 
     // Deterministic depth order: agents share the building layer, and their
     // elevation shifts them slightly further back so hills occlude correctly.
@@ -2605,15 +2631,10 @@ pub fn draw_humanoids(
         )
     });
 
-    for (order_pos, i) in order.into_iter().enumerate() {
+    for i in order {
         // Citizens who have entered a building are drawn inside its cutaway
         // interior by `draw_villages_and_buildings`.
         if beings.inside_building_id(i).is_some() || beings.inside_home[i] {
-            continue;
-        }
-        // Never draw a citizen standing on top of a building footprint.
-        let tile = planet.idx_at(beings.x[i], beings.y[i]);
-        if planet.building_id[tile] != 0 {
             continue;
         }
         // A citizen on a covert itinerary is drawn at the target settlement
@@ -2630,10 +2651,11 @@ pub fn draw_humanoids(
         {
             continue;
         }
-        // Deterministic subsampling keeps the frame bounded at medium zoom;
-        // the selected citizen always bypasses the budget.
+        // Stable subsampling: selection depends only on the citizen's id, not
+        // on the frame's depth order, so nobody pops in and out as the camera
+        // or the crowd moves. The selected citizen always bypasses the budget.
         let is_selected = selected_being_id == Some(beings.ids[i]);
-        if !is_selected && order_pos % stride != 0 {
+        if !is_selected && stride > 1 && beings.ids[i] % stride as u64 != 0 {
             continue;
         }
         let pos = Pos2::new(sx, sy);
@@ -2691,8 +2713,9 @@ pub fn draw_humanoids(
         }
 
         if !sprite_mode {
-            // LOD dot marker; tile-proportional with a 1 px raster guard.
-            let r = (zoom * 0.30).max(MIN_MARKER_PX);
+            // LOD dot marker: half a citizen wide, tile-proportional, with
+            // only a 1 px raster guard (no fixed 2-4 px size clamp).
+            let r = (zoom * 0.45).max(MIN_MARKER_PX);
             painter.circle_filled(body.center(), r, Color32::from_rgb(255, 210, 85));
         } else {
             let frame = if beings.walk_phase[i].sin() >= 0.0 {
@@ -3251,7 +3274,7 @@ mod tests {
     fn sprite_sizes_are_in_tiles_and_scale_linearly() {
         // Each entry is (tiles, allowed min/max height in tiles).
         let table = [
-            (sprite_tiles::CITIZEN, 0.8, 1.3),
+            (sprite_tiles::CITIZEN, 0.8, 1.35),
             (sprite_tiles::TREE, 1.5, 2.5),
             (sprite_tiles::WILDLIFE, 0.6, 1.2),
             (sprite_tiles::CARAVAN, 0.8, 1.4),
@@ -3301,7 +3324,14 @@ mod tests {
                 // Bottom edge == ground point: bottom-centre anchoring.
                 assert!((rect.bottom() - ground.y).abs() < 1e-4);
                 assert!((rect.center().x - ground.x).abs() < 1e-4);
-                assert!((rect.height() - tiles.y * zoom).abs() < 1e-4);
+                // Normalise before comparing: at very large zoom the absolute
+                // f32 ulp is coarser than 1e-4 px, but the ratio is exact.
+                assert!(
+                    (rect.height() / zoom - tiles.y).abs() < 1e-4,
+                    "zoom={zoom} tiles={tiles:?} height={} expected={}",
+                    rect.height(),
+                    tiles.y * zoom
+                );
 
                 // The 2.5D lift is applied in world units, not pixels.
                 let lifted = ground_anchored_rect(ground, tiles, 0.25, zoom);
