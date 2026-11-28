@@ -20,6 +20,7 @@ use crate::sim::social::{
     Utterance, NUM_POLICY_FEATURES,
 };
 use crate::sim::tech::{TechContext, TechId, TechState};
+use crate::sim::underground::{self, OreKind, UndergroundWorld, SUPPORT_WOOD_COST};
 use crate::ui::pixel_sprites::ReactionEmote;
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
@@ -1475,7 +1476,14 @@ impl CivilizationSystem {
             .push_back(format!("[Yr {:.1}] {}", year, msg));
     }
 
-    pub fn step(&mut self, planet: &mut Planet, beings: &mut BeingsWorld, dt_days: f32, year: f64) {
+    pub fn step(
+        &mut self,
+        planet: &mut Planet,
+        beings: &mut BeingsWorld,
+        underground: &mut UndergroundWorld,
+        dt_days: f32,
+        year: f64,
+    ) {
         if dt_days <= 0.0 || beings.len() == 0 {
             return;
         }
@@ -1518,12 +1526,14 @@ impl CivilizationSystem {
                         beings.tribe_id[i] = None;
                         beings.home_id[i] = None;
                         beings.work_id[i] = None;
+                        beings.mine_entrance[i] = None;
                         beings.leave_building(i);
                     }
                 } else {
                     beings.tribe_id[i] = None;
                     beings.home_id[i] = None;
                     beings.work_id[i] = None;
+                    beings.mine_entrance[i] = None;
                     beings.leave_building(i);
                 }
             }
@@ -1951,6 +1961,139 @@ impl CivilizationSystem {
                 }
             }
             t.food_stock = (t.food_stock + food_income * t.tax_rate).min(4000.0);
+
+            // Underground mines: real excavation by individual foragers,
+            // finite ore veins, timber supports and a haul back to the
+            // treasury. Nothing here spawns resources from a role label.
+            if t.member_count >= 8 {
+                let mut eid = underground.entrance_for_tribe(t.id).map(|e| e.id);
+                if eid.is_none() {
+                    if let Some((sx, sy)) = underground.pick_mine_site(
+                        planet,
+                        t.center_x,
+                        t.center_y,
+                        t.territory_radius * 0.75,
+                        t.id as u64,
+                    ) {
+                        eid = underground.create_entrance(planet, sx, sy, t.id, year * 365.25);
+                        if let Some(id) = eid {
+                            if let Some(e) = underground.entrance(id) {
+                                logs.push(format!(
+                                    "{} opened a mine at ({}, {})",
+                                    t.name, e.world_x, e.world_y
+                                ));
+                            }
+                        }
+                    }
+                }
+                if let Some(id) = eid {
+                    let (ex, ey, rid) = underground
+                        .entrance(id)
+                        .map(|e| (e.world_x as f32, e.world_y as f32, e.region_id))
+                        .unwrap_or((t.center_x, t.center_y, 0));
+                    let mut assigned = 0usize;
+                    let mut active_miners = 0usize;
+                    for &m_idx in &members {
+                        let keep = beings.mine_entrance[m_idx] == Some(id);
+                        if keep {
+                            assigned += 1;
+                            let dx = SpatialGrid::wrapped_dx(beings.x[m_idx], ex);
+                            let dy = beings.y[m_idx] - ey;
+                            let at_mine = dx * dx + dy * dy <= 14.0 * 14.0
+                                && beings.inside_building[m_idx].is_none();
+                            if at_mine
+                                && beings.energy[m_idx] > beings.max_energy[m_idx] * 0.16
+                            {
+                                active_miners += 1;
+                                let tool = if beings.has_tool[m_idx] { 1.6 } else { 1.0 };
+                                let shift = dt_days.clamp(0.05, 1.5);
+                                if let Some(out) =
+                                    underground.dig_from_entrance(id, 1.35 * tool * shift)
+                                {
+                                    beings.energy[m_idx] =
+                                        (beings.energy[m_idx] - 0.55 * shift).max(0.0);
+                                    if out.completed {
+                                        if beings.emote[m_idx] == ReactionEmote::None {
+                                            beings.trigger_emote(
+                                                m_idx,
+                                                ReactionEmote::Harvest,
+                                                1.8,
+                                            );
+                                        }
+                                        if out.water_released > 0 {
+                                            beings.energy[m_idx] = (beings.energy[m_idx]
+                                                - out.water_released as f32 * 0.05)
+                                                .max(0.0);
+                                            beings.add_bio(
+                                                m_idx,
+                                                year,
+                                                "Breached a flooded pocket in the mine"
+                                                    .to_string(),
+                                            );
+                                        }
+                                        if out.gas_released > 0 {
+                                            beings.energy[m_idx] = (beings.energy[m_idx]
+                                                - out.gas_released as f32 * 0.10)
+                                                .max(0.0);
+                                            beings.add_bio(
+                                                m_idx,
+                                                year,
+                                                "Was caught in a gas pocket".to_string(),
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+                        } else if assigned < 3
+                            && beings.role[m_idx] == CitizenRole::Forager
+                            && beings.inside_building[m_idx].is_none()
+                            && beings.energy[m_idx] > beings.max_energy[m_idx] * 0.30
+                        {
+                            let dx = SpatialGrid::wrapped_dx(beings.x[m_idx], ex);
+                            let dy = beings.y[m_idx] - ey;
+                            let reach = t.territory_radius * 1.4;
+                            if dx * dx + dy * dy <= reach * reach {
+                                beings.mine_entrance[m_idx] = Some(id);
+                                beings.mine_x[m_idx] = ex;
+                                beings.mine_y[m_idx] = ey;
+                                assigned += 1;
+                            }
+                        }
+                        if beings.mine_entrance[m_idx] != Some(id) {
+                            beings.mine_entrance[m_idx] = None;
+                        }
+                    }
+                    if active_miners > 0 {
+                        let cap = (36.0 * dt_days.max(0.05)).ceil() as u32;
+                        let haul = underground.haul_from_entrance(id, cap);
+                        if haul.total() > 0 {
+                            bank_mine_haul(t, haul);
+                        }
+                    }
+                    // Timbering is a real wood cost. Two beams per tick is a
+                    // hard bound; no wood means unsupported tunnels can fall.
+                    let mut built = 0;
+                    while built < 2 && t.wood_stock >= SUPPORT_WOOD_COST {
+                        let Some(pos) = underground.next_support_site(rid) else {
+                            break;
+                        };
+                        if underground.install_support(rid, pos) {
+                            t.wood_stock -= SUPPORT_WOOD_COST;
+                            built += 1;
+                        } else {
+                            break;
+                        }
+                    }
+                } else {
+                    for &m_idx in &members {
+                        beings.mine_entrance[m_idx] = None;
+                    }
+                }
+            } else {
+                for &m_idx in &members {
+                    beings.mine_entrance[m_idx] = None;
+                }
+            }
 
             // Real Manufacturing: Workshops & Labs convert Wood + Ore -> Finished Goods!
             if t.workshops > 0 || t.labs > 0 {
@@ -2552,6 +2695,44 @@ impl CivilizationSystem {
                 materials: t.materials,
                 at_war,
             });
+        }
+
+        // Underground collapse pass. Runs once per civilization tick, returns
+        // a capped event list, injures miners at that entrance and lowers the
+        // surface slightly for shallow failures.
+        let collapse_events = underground.step(dt_days);
+        for ev in collapse_events {
+            planet.surface_subsidence(ev.world_x as f32, ev.world_y as f32, ev.severity);
+            let Some(eid) = ev.entrance else {
+                continue;
+            };
+            let tribe_id = underground.entrance(eid).map(|e| e.tribe_id);
+            let mut victims = 0usize;
+            for i in 0..beings.len() {
+                if beings.mine_entrance[i] != Some(eid) {
+                    continue;
+                }
+                let dx = SpatialGrid::wrapped_dx(beings.x[i], ev.world_x as f32);
+                let dy = beings.y[i] - ev.world_y as f32;
+                if dx * dx + dy * dy <= 40.0 * 40.0 {
+                    beings.energy[i] = (beings.energy[i] - 6.0 - ev.severity * 8.0).max(0.0);
+                    victims += 1;
+                    if victims <= 3 {
+                        beings.add_bio(i, year, "Survived a tunnel collapse".to_string());
+                    }
+                }
+            }
+            if let Some(tid) = tribe_id {
+                if let Some(t) = self.tribes.iter_mut().find(|t| t.id == tid) {
+                    t.approval = (t.approval - 0.01 * ev.severity).max(0.0);
+                }
+                logs.push(format!(
+                    "Tunnel collapse at a mine of tribe {} (severity {:.2}, {} miners hurt)",
+                    tid, ev.severity, victims
+                ));
+            } else if victims > 0 {
+                logs.push(format!("Tunnel collapse injured {} miners", victims));
+            }
         }
 
         self.highest_era = new_highest;
@@ -4828,6 +5009,42 @@ fn role_fits_workplace(role: CitizenRole, kind: BuildingKind) -> bool {
             BuildingKind::Workshop | BuildingKind::Market | BuildingKind::FarmPlot
         ),
         CitizenRole::Forager => matches!(kind, BuildingKind::FarmPlot | BuildingKind::Market),
+    }
+}
+
+/// Convert a physically hauled mine load into treasury/industry stocks. The
+/// totals are the exact units taken from the entrance stockpile; this function
+/// only applies conversion factors, it does not create units.
+fn bank_mine_haul(t: &mut Tribe, haul: underground::EntranceHaul) {
+    for (i, units) in haul.ore.iter().copied().enumerate() {
+        if units == 0 {
+            continue;
+        }
+        let Some(kind) = OreKind::from_index(i) else {
+            continue;
+        };
+        let units = units as f32;
+        match kind {
+            OreKind::Iron => {
+                t.ore_stock = (t.ore_stock + units * 0.16).min(4000.0);
+            }
+            OreKind::Copper => {
+                t.ore_stock = (t.ore_stock + units * 0.14).min(4000.0);
+            }
+            OreKind::Coal => {
+                t.materials = (t.materials + units * 0.12).min(4000.0);
+            }
+            OreKind::Gold => {
+                t.goods_stock = (t.goods_stock + units * 0.10).min(4000.0);
+                t.materials = (t.materials + units * 0.04).min(4000.0);
+            }
+            OreKind::Stone => {
+                t.materials = (t.materials + units * 0.10).min(4000.0);
+            }
+        }
+    }
+    if haul.stone > 0 {
+        t.materials = (t.materials + haul.stone as f32 * 0.10).min(4000.0);
     }
 }
 

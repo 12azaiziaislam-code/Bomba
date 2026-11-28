@@ -1,4 +1,4 @@
-pub mod autonomy;
+﻿pub mod autonomy;
 pub mod beings;
 pub mod brain;
 pub mod civilization;
@@ -21,6 +21,7 @@ pub mod social;
 pub mod solar_system;
 pub mod space;
 pub mod tech;
+pub mod underground;
 pub mod weather;
 pub mod world_map;
 pub mod world_save;
@@ -36,6 +37,7 @@ use solar_system::SolarSystem;
 use space::SpaceProgram;
 use std::collections::VecDeque;
 use std::time::Instant;
+use underground::UndergroundWorld;
 use weather::WeatherSystem;
 use world_map::WorldMap;
 
@@ -64,6 +66,8 @@ pub struct Simulation {
     pub space: SpaceProgram,
     /// Planet-wide hierarchical map above the detailed home `Planet`.
     pub world_map: WorldMap,
+    /// Caves, shafts and mined-out chambers under the home planet.
+    pub underground: UndergroundWorld,
 
     pub elapsed_days: f64,
     pub total_ticks: u64,
@@ -104,6 +108,7 @@ impl Simulation {
         let civ = CivilizationSystem::new(seed);
         let conflict = ConflictSystem::new(seed);
         let space = SpaceProgram::new(seed, &solar);
+        let underground = UndergroundWorld::new(seed);
 
         let mut sim = Self {
             seed,
@@ -118,6 +123,7 @@ impl Simulation {
             conflict,
             space,
             world_map,
+            underground,
             elapsed_days: 0.0,
             total_ticks: 0,
             time_scale: 0.2,
@@ -274,8 +280,13 @@ impl Simulation {
             self.total_ticks += 1;
         }
 
-        self.civ
-            .step(&mut self.planet, &mut self.beings, target_days as f32, year);
+        self.civ.step(
+            &mut self.planet,
+            &mut self.beings,
+            &mut self.underground,
+            target_days as f32,
+            year,
+        );
         self.conflict.step(
             &mut self.planet,
             &mut self.civ,
@@ -395,3 +406,4 @@ impl Simulation {
         self.elapsed_days / 365.25
     }
 }
+

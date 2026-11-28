@@ -464,6 +464,9 @@ macro_rules! being_rows_swap {
         $s.prey_hunted.swap($a, $b);
         $s.offspring_count.swap($a, $b);
         $s.last_outputs.swap($a, $b);
+        $s.mine_entrance.swap($a, $b);
+        $s.mine_x.swap($a, $b);
+        $s.mine_y.swap($a, $b);
         $s.cohort_region.swap($a, $b);
         $s.autonomy.swap($a, $b);
     }};
@@ -535,6 +538,9 @@ macro_rules! being_rows_pop {
         let _ = $s.prey_hunted.pop();
         let _ = $s.offspring_count.pop();
         let _ = $s.last_outputs.pop();
+        let _ = $s.mine_entrance.pop();
+        let _ = $s.mine_x.pop();
+        let _ = $s.mine_y.pop();
         let _ = $s.cohort_region.pop();
         $s.autonomy.pop();
     }};
@@ -747,6 +753,13 @@ pub struct BeingsWorld {
     /// markets and regular assemblies.
     pub affection: Vec<f32>,
     pub civic_trust: Vec<f32>,
+    /// Mine entrance assignment. The entrance itself lives in
+    /// [`crate::sim::underground::UndergroundWorld`]; these vectors let the
+    /// movement layer route the individual to the portal when the shift is
+    /// active. `None` means no mining shift.
+    pub mine_entrance: Vec<Option<u32>>,
+    pub mine_x: Vec<f32>,
+    pub mine_y: Vec<f32>,
     pub role: Vec<CitizenRole>,
     pub has_tool: Vec<bool>,
     pub bios: Vec<VecDeque<String>>,
@@ -896,6 +909,9 @@ impl BeingsWorld {
             interior_activity: Vec::with_capacity(2048),
             affection: Vec::with_capacity(2048),
             civic_trust: Vec::with_capacity(2048),
+            mine_entrance: Vec::with_capacity(2048),
+            mine_x: Vec::with_capacity(2048),
+            mine_y: Vec::with_capacity(2048),
             role: Vec::with_capacity(2048),
             has_tool: Vec::with_capacity(2048),
             bios: Vec::with_capacity(2048),
@@ -1487,6 +1503,12 @@ impl BeingsWorld {
             0.28
         });
         self.civic_trust.push(0.45);
+        self.work_id.push(None);
+        self.work_x.push(px);
+        self.work_y.push(py);
+        self.mine_entrance.push(None);
+        self.mine_x.push(px);
+        self.mine_y.push(py);
         self.role.push(CitizenRole::Forager);
         self.has_tool.push(false);
         self.bios.push(bio);
@@ -1954,6 +1976,9 @@ impl BeingsWorld {
         let work_xs = &self.work_x;
         let work_ys = &self.work_y;
         let work_ids = &self.work_id;
+        let mine_entrances = &self.mine_entrance;
+        let mine_xs = &self.mine_x;
+        let mine_ys = &self.mine_y;
         let b_spatial = &self.spatial;
         let f_spatial = &fauna.spatial;
         let fx = &fauna.x;
@@ -2009,9 +2034,11 @@ impl BeingsWorld {
                     let speed = if sprint { base_speed * 1.6 } else { base_speed };
                     let mut cached_angle = wrap_angle(ang + out[0] * 2.8 * sim_dt);
                     let autonomous = autonomy_ints[i];
+                    let mining = mine_entrances[i].is_some();
                     let going_home = autonomous.action == AutonomyAction::Rest;
                     let going_to_school = autonomous.action == AutonomyAction::Study;
-                    let going_to_work = autonomous.action == AutonomyAction::Work;
+                    let going_to_work = autonomous.action == AutonomyAction::Work
+                        && (work_ids[i].is_some() || mining);
                     let steering = match autonomous.action {
                         AutonomyAction::Rest if home_ids[i].is_some() => {
                             Some((hxs[i], hys[i]))
@@ -2022,9 +2049,17 @@ impl BeingsWorld {
                         AutonomyAction::Work if work_ids[i].is_some() => {
                             Some((work_xs[i], work_ys[i]))
                         }
+                        AutonomyAction::Work if mining => Some((mine_xs[i], mine_ys[i])),
                         AutonomyAction::Explore
                         | AutonomyAction::Socialize
                         | AutonomyAction::SeekStatus => autonomous.target,
+                        _ if mining
+                            && day_phase > 0.20
+                            && day_phase < 0.82
+                            && energies[i] > max_energies[i] * 0.35 =>
+                        {
+                            Some((mine_xs[i], mine_ys[i]))
+                        }
                         _ => None,
                     };
                     if let Some((tx, ty)) = steering {
@@ -2291,16 +2326,24 @@ impl BeingsWorld {
                     }
                     going_to_school = true;
                 } else if autonomous.action == AutonomyAction::Work
-                    && work_ids[i].is_some()
+                    && (work_ids[i].is_some() || mine_entrances[i].is_some())
                     && day_phase > 0.20
                     && day_phase < 0.82
                 {
-                    // Daily commute: artisans, scholars and healers actually
-                    // walk to their Workshop / Lab / Clinic / Farm and can be
-                    // watched working inside at deep zoom.
+                    // Daily commute: artisans, scholars, healers and miners
+                    // actually walk to their workplace or mine portal and can
+                    // be watched working inside at deep zoom.
                     let station = (ids[i] % 10) as f32 * (TAU / 10.0);
-                    let wx_target = work_xs[i] + station.cos() * 1.7;
-                    let wy_target = work_ys[i] + station.sin() * 1.7;
+                    let (wx_target, wy_target) = if mine_entrances[i].is_some()
+                        && work_ids[i].is_none()
+                    {
+                        (mine_xs[i], mine_ys[i])
+                    } else {
+                        (
+                            work_xs[i] + station.cos() * 1.7,
+                            work_ys[i] + station.sin() * 1.7,
+                        )
+                    };
                     let wdx = SpatialGrid::wrapped_dx(qx, wx_target);
                     let wdy = wy_target - qy;
                     let wd2 = wdx * wdx + wdy * wdy;
