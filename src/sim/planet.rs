@@ -1,4 +1,4 @@
-use rayon::prelude::*;
+﻿use rayon::prelude::*;
 use std::f32::consts::{PI, TAU};
 
 pub const GRID_W: usize = 1280;
@@ -22,6 +22,7 @@ pub const CHUNK_COUNT: usize = CHUNK_COLS * CHUNK_ROWS;
 const CHUNK_WORDS: usize = (CHUNK_COUNT + 63) / 64;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
 pub enum Biome {
     DeepOcean,
     ShallowWater,
@@ -44,54 +45,26 @@ pub enum MapOverlay {
 }
 
 impl Biome {
+    fn content_def(self) -> &'static crate::sim::defs::BiomeDef {
+        crate::sim::defs::content()
+            .biome(self as usize)
+            .expect("Biome order must match the validated content pack")
+    }
+
     pub fn name(self) -> &'static str {
-        match self {
-            Biome::DeepOcean => "Deep Ocean",
-            Biome::ShallowWater => "Shallow Water",
-            Biome::Beach => "Beach",
-            Biome::Desert => "Desert",
-            Biome::Savanna => "Savanna",
-            Biome::Grassland => "Grassland",
-            Biome::Forest => "Forest",
-            Biome::Taiga => "Taiga",
-            Biome::Tundra => "Tundra",
-            Biome::Mountain => "Mountain",
-            Biome::SnowPeak => "Snow Peak",
-        }
+        self.content_def().name.as_str()
     }
 
     pub fn is_water(self) -> bool {
-        matches!(self, Biome::DeepOcean | Biome::ShallowWater)
+        self.content_def().water
     }
 
     pub fn carrying_capacity(self) -> f32 {
-        match self {
-            Biome::DeepOcean | Biome::ShallowWater | Biome::SnowPeak => 0.0,
-            Biome::Desert => 0.10,
-            Biome::Mountain => 0.16,
-            Biome::Tundra => 0.22,
-            Biome::Beach => 0.25,
-            Biome::Taiga => 0.58,
-            Biome::Savanna => 0.68,
-            Biome::Grassland => 0.88,
-            Biome::Forest => 1.00,
-        }
+        self.content_def().carrying_capacity
     }
 
     pub fn base_color(self) -> [u8; 3] {
-        match self {
-            Biome::DeepOcean => [16, 48, 102],
-            Biome::ShallowWater => [36, 108, 174],
-            Biome::Beach => [222, 206, 150],
-            Biome::Desert => [218, 180, 110],
-            Biome::Savanna => [166, 174, 78],
-            Biome::Grassland => [86, 162, 66],
-            Biome::Forest => [40, 116, 48],
-            Biome::Taiga => [54, 106, 78],
-            Biome::Tundra => [146, 162, 148],
-            Biome::Mountain => [118, 112, 106],
-            Biome::SnowPeak => [238, 244, 250],
-        }
+        self.content_def().color
     }
 }
 
@@ -116,6 +89,13 @@ pub struct Planet {
     /// Active fire intensity per tile (0..1). 0 means no fire.
     pub fire: Vec<f32>,
     pub road: Vec<u8>,
+    /// Utility coverage painted by the infrastructure layer (0..255). These
+    /// layers are visual/telemetry outputs; the authoritative network graph
+    /// lives in `sim::infrastructure`.
+    pub water_service: Vec<u8>,
+    pub sewer_service: Vec<u8>,
+    pub power_service: Vec<u8>,
+    pub telecom_service: Vec<u8>,
     pub biome: Vec<Biome>,
     pub river: Vec<bool>,
     pub hillshade: Vec<f32>,
@@ -141,6 +121,10 @@ impl Planet {
         let mut biomass = vec![0.0; len];
         let mut ore = vec![0.0; len];
         let road = vec![0_u8; len];
+        let water_service = vec![0_u8; len];
+        let sewer_service = vec![0_u8; len];
+        let power_service = vec![0_u8; len];
+        let telecom_service = vec![0_u8; len];
         let mut biome = vec![Biome::DeepOcean; len];
         let mut river = vec![false; len];
 
@@ -317,6 +301,10 @@ impl Planet {
             standing_water,
             fire,
             road,
+            water_service,
+            sewer_service,
+            power_service,
+            telecom_service,
             biome,
             river,
             hillshade,
@@ -440,6 +428,10 @@ impl Planet {
             standing_water: vec![0.0; len],
             fire: vec![0.0; len],
             road: vec![0; len],
+            water_service: vec![0; len],
+            sewer_service: vec![0; len],
+            power_service: vec![0; len],
+            telecom_service: vec![0; len],
             biome: vec![Biome::Grassland; len],
             river: vec![false; len],
             hillshade: vec![1.0; len],
@@ -454,6 +446,41 @@ impl Planet {
 
     pub fn is_water_at(&self, x: f32, y: f32) -> bool {
         self.biome[self.idx_at(x, y)].is_water()
+    }
+
+    /// Water-holding capacity of the top soil at a world position.
+    pub fn soil_capacity_at(&self, x: f32, y: f32) -> f32 {
+        let idx = self.idx_at(x, y);
+        soil_capacity(self.biome[idx], self.river[idx])
+    }
+
+    /// Normalized plant-available water at a world position.
+    pub fn soil_water_ratio(&self, x: f32, y: f32) -> f32 {
+        let idx = self.idx_at(x, y);
+        let cap = self.soil_capacity_at(x, y).max(0.05);
+        (self.soil_moisture[idx] / cap).clamp(0.0, 1.0)
+    }
+
+    /// Apply irrigation to the topsoil, capped by the tile's holding capacity.
+    pub fn irrigate_at(&mut self, x: f32, y: f32, amount: f32) -> f32 {
+        let idx = self.idx_at(x, y);
+        let cap = soil_capacity(self.biome[idx], self.river[idx]).max(0.05);
+        let before = self.soil_moisture[idx];
+        self.soil_moisture[idx] = (before + amount.max(0.0)).min(cap);
+        self.mark_chunk_dirty_at(x, y);
+        self.soil_moisture[idx] - before
+    }
+
+    /// Slow nutrient/fertility enrichment from fallow, legumes or manure.
+    pub fn enrich_soil_at(&mut self, x: f32, y: f32, amount: f32) {
+        let idx = self.idx_at(x, y);
+        self.soil_fertility[idx] = (self.soil_fertility[idx] + amount.max(0.0)).min(1.0);
+    }
+
+    /// Slow nutrient/fertility depletion from cropping, erosion or overgrazing.
+    pub fn deplete_soil_at(&mut self, x: f32, y: f32, amount: f32) {
+        let idx = self.idx_at(x, y);
+        self.soil_fertility[idx] = (self.soil_fertility[idx] - amount.max(0.0)).max(0.02);
     }
 
     /// Coarse chunk index for a world position (x wraps, y clamps).
@@ -750,6 +777,59 @@ impl Planet {
             self.road[idx] = self.road[idx].saturating_add(4);
             self.mark_chunk_dirty_at(x, y);
         }
+    }
+
+    /// Paint a road segment between two world points. The x axis wraps; y is
+    /// clamped. Used when a physical infrastructure link is completed.
+    pub fn paint_road_line(&mut self, x0: f32, y0: f32, x1: f32, y1: f32, strength: u8) {
+        let mut dx = (x1 - x0).rem_euclid(GRID_W as f32);
+        if dx > GRID_W as f32 * 0.5 {
+            dx -= GRID_W as f32;
+        }
+        let dy = y1 - y0;
+        let steps = dx.abs().max(dy.abs()).ceil().max(1.0) as i32;
+        for i in 0..=steps {
+            let f = i as f32 / steps as f32;
+            let x = (x0 + dx * f).rem_euclid(GRID_W as f32);
+            let y = (y0 + dy * f).clamp(0.0, (GRID_H - 1) as f32);
+            let idx = self.idx_at(x, y);
+            if !self.biome[idx].is_water() || self.river[idx] {
+                self.road[idx] = self.road[idx].saturating_add(strength);
+            }
+            self.mark_chunk_dirty_at(x, y);
+        }
+    }
+
+    /// Paint utility coverage on a building tile and its immediate neighbours.
+    pub fn paint_service(
+        &mut self,
+        x: f32,
+        y: f32,
+        water: u8,
+        sewer: u8,
+        power: u8,
+        telecom: u8,
+    ) {
+        for (ox, oy) in [(0, 0), (1, 0), (-1, 0), (0, 1), (0, -1)] {
+            let tx = Self::wrap_x(x.round() as i32 + ox);
+            let ty = Self::clamp_y(y.round() as i32 + oy);
+            let idx = ty * GRID_W + tx;
+            self.water_service[idx] = self.water_service[idx].max(water);
+            self.sewer_service[idx] = self.sewer_service[idx].max(sewer);
+            self.power_service[idx] = self.power_service[idx].max(power);
+            self.telecom_service[idx] = self.telecom_service[idx].max(telecom);
+        }
+        self.mark_chunk_dirty_at(x, y);
+    }
+
+    pub fn service_at(&self, x: f32, y: f32) -> [u8; 4] {
+        let idx = self.idx_at(x, y);
+        [
+            self.water_service[idx],
+            self.sewer_service[idx],
+            self.power_service[idx],
+            self.telecom_service[idx],
+        ]
     }
 
     pub fn render_rgba(
@@ -2333,6 +2413,7 @@ pub(crate) fn hash3(x: i32, y: i32, z: i32, seed: u64) -> f32 {
 }
 
 #[cfg(test)]
+#[cfg(test)]
 mod offworld_art_tests {
     use super::*;
 
@@ -2555,3 +2636,24 @@ mod offworld_art_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod content_tests {
+    use super::*;
+
+    #[test]
+    fn biome_tables_come_from_the_content_pack() {
+        let content = crate::sim::defs::content();
+        assert_eq!(content.biomes.len(), 11);
+        for (ordinal, expected) in crate::sim::defs::REQUIRED_BIOMES.iter().enumerate() {
+            let def = content.biome(ordinal).expect("biome entry");
+            assert_eq!(def.key, *expected);
+        }
+        assert_eq!(Biome::Forest.carrying_capacity(), 1.0);
+        assert_eq!(Biome::Forest.base_color(), [40, 116, 48]);
+        assert_eq!(Biome::DeepOcean.name(), "Deep Ocean");
+        assert!(Biome::ShallowWater.is_water());
+        assert!(!Biome::Beach.is_water());
+    }
+}
+

@@ -1,0 +1,52 @@
+[
+  {
+    "key": "wheat",
+    "name": "Wheat",
+    "biomes": ["grassland", "savanna"],
+    "good": "food",
+    "rarity": "common",
+    "growth_days": 90.0,
+    "yield_per_day": 0.55,
+    "water_need": 0.45
+  },
+  {
+    "key": "maize",
+    "name": "Maize",
+    "biomes": ["grassland", "forest", "savanna"],
+    "good": "food",
+    "rarity": "common",
+    "growth_days": 100.0,
+    "yield_per_day": 0.65,
+    "water_need": 0.55
+  },
+  {
+    "key": "rice",
+    "name": "Rice",
+    "biomes": ["forest", "shallow_water"],
+    "good": "food",
+    "rarity": "uncommon",
+    "growth_days": 120.0,
+    "yield_per_day": 0.7,
+    "water_need": 0.9
+  },
+  {
+    "key": "potato",
+    "name": "Potato",
+    "biomes": ["taiga", "tundra", "grassland"],
+    "good": "food",
+    "rarity": "common",
+    "growth_days": 80.0,
+    "yield_per_day": 0.6,
+    "water_need": 0.4
+  },
+  {
+    "key": "date_palm",
+    "name": "Date Palm",
+    "biomes": ["desert", "beach"],
+    "good": "food",
+    "rarity": "rare",
+    "growth_days": 180.0,
+    "yield_per_day": 0.35,
+    "water_need": 0.2
+  }
+]

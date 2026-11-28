@@ -292,6 +292,7 @@ impl BuildingMaterial {
             // material progression as the rest of the settlement.
             BuildingKind::FarmPlot => base,
             BuildingKind::Market => base.min(3),
+            BuildingKind::Barn => base.min(2),
             BuildingKind::Clinic => base.clamp(2, 4),
             BuildingKind::Academy => base.clamp(2, 4),
             // Workshops start as timber forges and grow into masonry factories,
@@ -693,6 +694,7 @@ fn building_kind_index(kind: BuildingKind) -> usize {
         BuildingKind::House => 2,
         BuildingKind::Estate => 3,
         BuildingKind::FarmPlot => 4,
+        BuildingKind::Barn => 4,
         BuildingKind::Clinic => 5,
         BuildingKind::Academy => 6,
         BuildingKind::Workshop => 7,
@@ -1565,6 +1567,7 @@ fn building_label(kind: BuildingKind) -> &'static str {
         BuildingKind::House => "House",
         BuildingKind::Estate => "Estate",
         BuildingKind::FarmPlot => "Farm",
+        BuildingKind::Barn => "Barn",
         BuildingKind::Clinic => "Clinic",
         BuildingKind::Academy => "Academy",
         BuildingKind::Workshop => "Workshop",
@@ -1865,6 +1868,12 @@ fn make_building_sprite(kind: BuildingKind, cult: CultureStyle, outline: [u8; 4]
                     c.set(gx, y, [215, 210, 82, 255]); // Golden wheat tips
                 }
             }
+        }
+        BuildingKind::Barn => {
+            c.fill_rect(3, 8, 22, 15, [150, 104, 60, 255]);
+            c.fill_rect(2, 5, 24, 5, [112, 64, 38, 255]);
+            c.fill_rect(11, 14, 6, 9, [72, 46, 26, 255]); // Barn door
+            c.fill_rect(4, 10, 5, 4, [228, 206, 132, 255]); // Hay bales
         }
         BuildingKind::Clinic => {
             c.fill_rect(5, 9, 18, 15, [238, 242, 248, 255]);
@@ -3077,6 +3086,7 @@ fn make_building_variant(
         BuildingKind::House => draw_house_building(&mut c, &pal, material, wealth, seed),
         BuildingKind::Estate => draw_estate_building(&mut c, &pal, material, wealth, seed),
         BuildingKind::FarmPlot => draw_farm_building(&mut c, &pal, material, wealth, seed),
+        BuildingKind::Barn => draw_farm_building(&mut c, &pal, material, wealth, seed),
         BuildingKind::Clinic => draw_clinic_building(&mut c, &pal, material, wealth, seed),
         BuildingKind::Academy => draw_academy_building(&mut c, &pal, material, wealth, seed),
         BuildingKind::Workshop => draw_workshop_building(&mut c, &pal, material, wealth, seed),

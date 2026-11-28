@@ -1,0 +1,72 @@
+[
+  {
+    "key": "deer",
+    "name": "Forest Deer",
+    "biomes": ["forest", "taiga", "grassland"],
+    "diet": "herbivore",
+    "domesticable": false,
+    "good": "food",
+    "rarity": "common",
+    "yield_per_day": 0.0
+  },
+  {
+    "key": "bison",
+    "name": "Plains Bison",
+    "biomes": ["savanna", "grassland"],
+    "diet": "herbivore",
+    "domesticable": false,
+    "good": "food",
+    "rarity": "common",
+    "yield_per_day": 0.0
+  },
+  {
+    "key": "boar",
+    "name": "Wild Boar",
+    "biomes": ["forest", "taiga"],
+    "diet": "omnivore",
+    "domesticable": false,
+    "good": "food",
+    "rarity": "common",
+    "yield_per_day": 0.0
+  },
+  {
+    "key": "wolf",
+    "name": "Timber Wolf",
+    "biomes": ["forest", "taiga", "tundra"],
+    "diet": "carnivore",
+    "domesticable": false,
+    "good": null,
+    "rarity": "uncommon",
+    "yield_per_day": 0.0
+  },
+  {
+    "key": "bear",
+    "name": "Grizzly Bear",
+    "biomes": ["forest", "mountain", "taiga"],
+    "diet": "omnivore",
+    "domesticable": false,
+    "good": null,
+    "rarity": "rare",
+    "yield_per_day": 0.0
+  },
+  {
+    "key": "eagle",
+    "name": "Sky Eagle",
+    "biomes": ["mountain", "grassland", "forest"],
+    "diet": "carnivore",
+    "domesticable": false,
+    "good": null,
+    "rarity": "uncommon",
+    "yield_per_day": 0.0
+  },
+  {
+    "key": "fish",
+    "name": "Ocean Fish",
+    "biomes": ["deep_ocean", "shallow_water"],
+    "diet": "aquatic",
+    "domesticable": false,
+    "good": "food",
+    "rarity": "common",
+    "yield_per_day": 0.0
+  }
+]

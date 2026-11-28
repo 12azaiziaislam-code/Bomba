@@ -11,6 +11,7 @@
 //! reads back prices, crafted goods and market events. Nothing here mutates
 //! the planet or the renderer.
 
+use crate::sim::defs;
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
 use std::collections::{BTreeMap, VecDeque};
@@ -51,10 +52,22 @@ pub enum ItemClass {
     Capital,
 }
 
+impl ItemClass {
+    pub fn from_key(key: &str) -> Option<Self> {
+        match key {
+            "food" => Some(ItemClass::Food),
+            "raw_material" => Some(ItemClass::RawMaterial),
+            "manufactured" => Some(ItemClass::Manufactured),
+            "capital" => Some(ItemClass::Capital),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct ItemDef {
     pub id: ItemId,
-    pub name: &'static str,
+    pub name: String,
     pub class: ItemClass,
     /// Long-run average price in wealth units.
     pub base_price: f32,
@@ -74,46 +87,21 @@ impl Default for ItemRegistry {
 }
 
 impl ItemRegistry {
+    /// Build the registry from the validated content pack in [`defs`].
     pub fn new() -> Self {
-        Self {
-            defs: vec![
-                ItemDef {
-                    id: ITEM_FOOD,
-                    name: "Food",
-                    class: ItemClass::Food,
-                    base_price: 1.0,
-                    perishable: true,
-                },
-                ItemDef {
-                    id: ITEM_WOOD,
-                    name: "Wood",
-                    class: ItemClass::RawMaterial,
-                    base_price: 0.8,
-                    perishable: false,
-                },
-                ItemDef {
-                    id: ITEM_ORE,
-                    name: "Ore",
-                    class: ItemClass::RawMaterial,
-                    base_price: 1.4,
-                    perishable: false,
-                },
-                ItemDef {
-                    id: ITEM_GOODS,
-                    name: "Goods",
-                    class: ItemClass::Manufactured,
-                    base_price: 2.6,
-                    perishable: false,
-                },
-                ItemDef {
-                    id: ITEM_TOOLS,
-                    name: "Tools",
-                    class: ItemClass::Capital,
-                    base_price: 3.4,
-                    perishable: false,
-                },
-            ],
-        }
+        let defs = defs::content()
+            .goods
+            .entries()
+            .iter()
+            .map(|good| ItemDef {
+                id: ItemId(good.id),
+                name: good.name.clone(),
+                class: ItemClass::from_key(&good.class).unwrap_or(ItemClass::RawMaterial),
+                base_price: good.base_price,
+                perishable: good.perishable,
+            })
+            .collect();
+        Self { defs }
     }
 
     pub fn def(&self, id: ItemId) -> Option<&ItemDef> {
@@ -221,19 +209,25 @@ impl Inventory {
 // Recipes
 // ---------------------------------------------------------------------------
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum RecipeId {
-    GrowFood,
-    CutWood,
-    MineOre,
-    CraftGoods,
-    MakeTools,
+/// Identifies a recipe. The value is the recipe's deterministic position in
+/// `assets/data/recipes.json`. The named constants below cover the recipes the
+/// engine currently wires into firms and farm/workshop production.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct RecipeId(pub u16);
+
+#[allow(non_upper_case_globals)]
+impl RecipeId {
+    pub const GrowFood: Self = Self(0);
+    pub const CutWood: Self = Self(1);
+    pub const MineOre: Self = Self(2);
+    pub const CraftGoods: Self = Self(3);
+    pub const MakeTools: Self = Self(4);
 }
 
 #[derive(Clone, Debug)]
 pub struct Recipe {
     pub id: RecipeId,
-    pub name: &'static str,
+    pub name: String,
     pub output: ItemId,
     pub output_qty: f32,
     pub inputs: Vec<(ItemId, f32)>,
@@ -273,48 +267,32 @@ impl Recipe {
 }
 
 pub fn default_recipes() -> Vec<Recipe> {
-    vec![
-        Recipe {
-            id: RecipeId::GrowFood,
-            name: "Grow food",
-            output: ITEM_FOOD,
-            output_qty: 4.0,
-            inputs: Vec::new(),
-            labor_days: 3.6,
-        },
-        Recipe {
-            id: RecipeId::CutWood,
-            name: "Cut wood",
-            output: ITEM_WOOD,
-            output_qty: 3.0,
-            inputs: Vec::new(),
-            labor_days: 2.0,
-        },
-        Recipe {
-            id: RecipeId::MineOre,
-            name: "Mine ore",
-            output: ITEM_ORE,
-            output_qty: 2.0,
-            inputs: Vec::new(),
-            labor_days: 2.4,
-        },
-        Recipe {
-            id: RecipeId::CraftGoods,
-            name: "Craft goods",
-            output: ITEM_GOODS,
-            output_qty: 3.0,
-            inputs: vec![(ITEM_WOOD, 2.0), (ITEM_ORE, 1.0)],
-            labor_days: 1.0,
-        },
-        Recipe {
-            id: RecipeId::MakeTools,
-            name: "Make tools",
-            output: ITEM_TOOLS,
-            output_qty: 1.0,
-            inputs: vec![(ITEM_WOOD, 1.0), (ITEM_ORE, 2.0)],
-            labor_days: 1.4,
-        },
-    ]
+    let content = defs::content();
+    content
+        .recipes
+        .entries()
+        .iter()
+        .map(|recipe| {
+            let inputs = recipe
+                .inputs
+                .iter()
+                .filter_map(|input| {
+                    content
+                        .goods
+                        .id_of(&input.good)
+                        .map(|id| (ItemId(id), input.qty))
+                })
+                .collect();
+            Recipe {
+                id: RecipeId(recipe.id),
+                name: recipe.name.clone(),
+                output: ItemId(content.goods.id_of(&recipe.output).unwrap_or(0)),
+                output_qty: recipe.output_qty,
+                inputs,
+                labor_days: recipe.labor_days,
+            }
+        })
+        .collect()
 }
 
 // ---------------------------------------------------------------------------
@@ -692,11 +670,52 @@ pub struct TribeEconomyInput {
     pub labs: u16,
     pub markets: u16,
     pub food_stock: f32,
+    /// Food physically delivered by fields and livestock this tick (already
+    /// net of spoilage and feed). Replaces the old farm counter in pricing.
+    pub agri_food_supply: f32,
     pub wood_stock: f32,
     pub ore_stock: f32,
     pub goods_stock: f32,
     pub materials: f32,
     pub at_war: bool,
+    /// Physical infrastructure quality observed by the economy this tick.
+    /// Defaults are neutral so isolated unit tests remain valid.
+    pub road_quality: f32,
+    pub water_coverage: f32,
+    pub power_coverage: f32,
+    pub telecom_coverage: f32,
+    /// Market throughput multiplier (roads, rail, ports, telecom).
+    pub trade_multiplier: f32,
+    /// Cost/time multiplier applied to trade routes (lower is better).
+    pub transport_cost: f32,
+}
+
+impl Default for TribeEconomyInput {
+    fn default() -> Self {
+        Self {
+            tribe_id: 0,
+            population: 0,
+            tax_rate: 0.0,
+            era: 0,
+            farms: 0,
+            workshops: 0,
+            labs: 0,
+            markets: 0,
+            food_stock: 0.0,
+            agri_food_supply: 0.0,
+            wood_stock: 0.0,
+            ore_stock: 0.0,
+            goods_stock: 0.0,
+            materials: 0.0,
+            at_war: false,
+            road_quality: 0.0,
+            water_coverage: 0.0,
+            power_coverage: 0.0,
+            telecom_coverage: 0.0,
+            trade_multiplier: 1.0,
+            transport_cost: 1.0,
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -708,6 +727,8 @@ pub struct TribeEconomy {
     pub food_security: f32,
     pub last_tax: Money,
     pub route_cooldown: f32,
+    /// Infrastructure transport cost multiplier applied to planned routes.
+    pub transport_mult: f32,
     pub(crate) last_price_move: Option<(ItemId, f32, f32)>,
 }
 
@@ -742,6 +763,7 @@ pub struct Economy {
     pub log: VecDeque<String>,
     pub stats: EconomyStats,
     pub tax_policy: TaxPolicy,
+    pub blockades: Vec<(u32, u32)>,
     pub(crate) next_firm_id: u32,
     pub(crate) next_route_id: u32,
     rng: StdRng,
@@ -776,6 +798,7 @@ impl Economy {
             log: VecDeque::with_capacity(40),
             stats: EconomyStats::default(),
             tax_policy: TaxPolicy::default(),
+            blockades: Vec::new(),
             next_firm_id: 1,
             next_route_id: 1,
             rng: StdRng::seed_from_u64(seed ^ 0xE0C0_2026),
@@ -804,6 +827,7 @@ impl Economy {
             food_security: 1.0,
             last_tax: 0,
             route_cooldown: 20.0,
+            transport_mult: 1.0,
             last_price_move: None,
         })
     }
@@ -855,6 +879,80 @@ impl Economy {
             .get(&tribe_id)
             .map(|t| t.market.books.values().map(|b| b.volume).sum::<f32>())
             .unwrap_or(0.0)
+    }
+
+    /// Record physical agricultural deliveries in the local market. Unlike the
+    /// old abstract `farm_output`, the quantities come from real fields,
+    /// herds and barn stocks owned by the agriculture module.
+    pub fn record_agricultural_supply(
+        &mut self,
+        tribe_id: u32,
+        food: f32,
+        fibre: f32,
+        wool: f32,
+        hides: f32,
+    ) {
+        let mut food_recorded = 0.0;
+        let mut goods_recorded = 0.0;
+        {
+            let t = self.ensure_tribe(tribe_id, 0.0);
+            if food > 0.0 {
+                t.market.record_supply(ITEM_FOOD, food);
+                t.market.stock.add(ITEM_FOOD, food * 0.04);
+                food_recorded = food;
+            }
+            let goods = fibre + wool * 0.5 + hides * 1.5;
+            if goods > 0.0 {
+                t.market.record_supply(ITEM_GOODS, goods * 0.35);
+                t.market.stock.add(ITEM_GOODS, goods * 0.02);
+                goods_recorded = goods * 0.35;
+            }
+        }
+        self.stats.food_grown += food_recorded;
+        self.stats.goods_crafted += goods_recorded;
+    }
+
+    /// How far a tribe's local market price has moved above the long-run
+    /// reference price. 0 = at/below base, 1 = at least twice base, and the
+    /// value is capped so a single hyper-inflated good cannot dominate a war
+    /// decision. This is the direct bridge between prices and conflict
+    /// pressure.
+    pub fn scarcity_index(&self, tribe_id: u32, item: ItemId) -> f32 {
+        let base = self.registry.base_price(item).max(0.01);
+        let price = self.price(tribe_id, item).max(0.01);
+        ((price / base - 1.0) / 1.5).clamp(0.0, 1.0)
+    }
+
+    /// Combined food/ore/goods market stress for a tribe. Used by conflict and
+    /// institutions as a price-driven scarcity signal independent of the
+    /// physical stock fields.
+    pub fn strategic_scarcity(&self, tribe_id: u32) -> f32 {
+        (self.scarcity_index(tribe_id, ITEM_FOOD) * 0.52
+            + self.scarcity_index(tribe_id, ITEM_ORE) * 0.33
+            + self.scarcity_index(tribe_id, ITEM_GOODS) * 0.15)
+            .clamp(0.0, 1.0)
+    }
+
+    /// Total cargo value currently moving on a tribe's routes. Conflict uses
+    /// this as the prize value of cutting the enemy's trade.
+    pub fn route_value(&self, tribe_id: u32) -> f32 {
+        self.routes
+            .iter()
+            .filter(|r| r.active && (r.from_tribe == tribe_id || r.to_tribe == tribe_id))
+            .map(|r| r.quantity * r.unit_price)
+            .sum()
+    }
+
+    pub fn is_blockaded(&self, a: u32, b: u32) -> bool {
+        self.blockades
+            .iter()
+            .any(|&(x, y)| (x == a && y == b) || (x == b && y == a))
+    }
+
+    /// Replace the set of blockaded pairs. Called by the conflict layer from
+    /// the authoritative list of active wars.
+    pub fn set_blockades(&mut self, pairs: Vec<(u32, u32)>) {
+        self.blockades = pairs;
     }
 
     /// Recipe-driven farm output. Used by civilization for each finished farm.
@@ -1092,6 +1190,9 @@ impl Economy {
         if from_tribe == to_tribe || self.routes.len() >= 64 {
             return None;
         }
+        if self.is_blockaded(from_tribe, to_tribe) {
+            return None;
+        }
         let from_price = self.price(from_tribe, item);
         let to_price = self.price(to_tribe, item);
         if to_price < from_price * 1.10 || from_price <= 0.0 {
@@ -1114,6 +1215,11 @@ impl Economy {
         }
         let id = self.next_route_id;
         self.next_route_id += 1;
+        let transport = self
+            .tribes
+            .get(&from_tribe)
+            .map(|t| t.transport_mult.clamp(0.5, 2.0))
+            .unwrap_or(1.0);
         self.routes.push(TradeRoute {
             id,
             from_tribe,
@@ -1121,7 +1227,7 @@ impl Economy {
             item,
             quantity,
             unit_price,
-            days_left: 8.0,
+            days_left: 8.0 * transport,
             trips_left: 1,
             active: true,
         });
@@ -1232,22 +1338,35 @@ impl Economy {
             t.food_security =
                 input.food_stock / (input.population.max(1) as f32 * 0.07 * 30.0 + 1.0);
             t.food_security = t.food_security.clamp(0.0, 3.0);
+            t.transport_mult = input.transport_cost.clamp(0.5, 2.0);
         }
 
         for input in inputs {
             let pop = input.population.max(1) as f32;
             let era_mult = 1.0 + input.era as f32 * 0.22;
+            // Roads/power/telecom reduce transaction and spoilage losses; a
+            // connected market can move more real goods per day.
+            let infra_prod = (1.0
+                + input.road_quality * 0.12
+                + input.power_coverage * 0.18
+                + input.telecom_coverage * 0.05)
+                .clamp(0.8, 1.6);
+            let infra_trade = input.trade_multiplier.clamp(0.5, 2.5);
             let war_demand = if input.at_war { 0.06 } else { 0.0 };
             let promise = if input.goods_stock < 5.0 {
                 pop * 0.010
             } else {
                 0.0
             };
-            let food_supply = input.farms as f32 * 1.1 * era_mult
+            let food_supply = (input.agri_food_supply.max(0.0) * 1.10
+                + input.farms as f32 * 0.15 * era_mult
                 + pop * 0.004
-                + input.food_stock.max(0.0) * 0.003;
+                + input.food_stock.max(0.0) * 0.003)
+                * infra_prod
+                * infra_trade;
             let food_demand = pop * 0.055 + input.workshops as f32 * 0.01 + 0.2 + promise;
-            let wood_supply = pop * 0.012 + 0.05 + input.wood_stock.max(0.0) * 0.002;
+            let wood_supply = (pop * 0.012 + 0.05 + input.wood_stock.max(0.0) * 0.002)
+                * (1.0 + input.road_quality * 0.06);
             let wood_demand = input.workshops as f32 * 0.30 + input.labs as f32 * 0.05;
             let ore_supply = pop * 0.009
                 + 0.02
@@ -1255,9 +1374,12 @@ impl Economy {
                 + input.materials.max(0.0) * 0.0005;
             let ore_demand =
                 input.workshops as f32 * 0.22 + input.labs as f32 * 0.12 + war_demand * 0.5;
-            let goods_supply = input.workshops as f32 * 0.20 * era_mult + input.labs as f32 * 0.16;
+            let goods_supply = (input.workshops as f32 * 0.20 * era_mult
+                + input.labs as f32 * 0.16)
+                * infra_prod
+                * infra_trade;
             let goods_demand = pop * 0.014 + input.markets as f32 * 0.08 + war_demand;
-            let tools_supply = input.workshops as f32 * 0.06;
+            let tools_supply = input.workshops as f32 * 0.06 * (1.0 + input.power_coverage * 0.1);
             let tools_demand = pop * 0.004 + input.workshops as f32 * 0.01 + war_demand;
 
             let market = &mut self.ensure_tribe(input.tribe_id, input.tax_rate).market;
@@ -1273,11 +1395,13 @@ impl Economy {
             market.record_demand(ITEM_TOOLS, tools_demand * dt);
 
             // Merchant aggregators hold a small part of each flow so trade
-            // routes have physical goods to move.
-            market.stock.add(ITEM_FOOD, food_supply * dt * 0.02);
-            market.stock.add(ITEM_WOOD, wood_supply * dt * 0.02);
+            // routes have physical goods to move. Infrastructure raises the
+            // share that reaches the market rather than creating goods.
+            let stock_gain = (infra_trade - 1.0).max(0.0).min(0.6) + 1.0;
+            market.stock.add(ITEM_FOOD, food_supply * dt * 0.02 * stock_gain);
+            market.stock.add(ITEM_WOOD, wood_supply * dt * 0.02 * stock_gain);
             market.stock.add(ITEM_ORE, ore_supply * dt * 0.02);
-            market.stock.add(ITEM_GOODS, goods_supply * dt * 0.03);
+            market.stock.add(ITEM_GOODS, goods_supply * dt * 0.03 * stock_gain);
             market.stock.add(ITEM_TOOLS, tools_supply * dt * 0.03);
         }
 
@@ -1354,6 +1478,9 @@ impl Economy {
                 } else {
                     continue;
                 };
+                if self.is_blockaded(from_tribe, to_tribe) {
+                    continue;
+                }
                 for item in items {
                     if self.plan_route(from_tribe, to_tribe, item).is_some() {
                         events.push(format!(
@@ -1496,6 +1623,29 @@ mod tests {
     }
 
     #[test]
+    fn item_registry_is_loaded_from_validated_content() {
+        let registry = ItemRegistry::new();
+        assert_eq!(registry.len(), 5);
+        assert_eq!(registry.get(ITEM_FOOD).name, "Food");
+        assert_eq!(registry.get(ITEM_WOOD).class, ItemClass::RawMaterial);
+        assert_eq!(registry.get(ITEM_TOOLS).class, ItemClass::Capital);
+        assert_eq!(registry.def(ItemId(0)).unwrap().base_price, 1.0);
+        assert_eq!(registry.def(ItemId(4)).unwrap().name, "Tools");
+    }
+
+    #[test]
+    fn recipe_ids_match_the_data_pack_order() {
+        let recipes = default_recipes();
+        let by_id = |id| recipes.iter().find(|r| r.id == id).unwrap();
+        assert_eq!(by_id(RecipeId::GrowFood).output, ITEM_FOOD);
+        assert_eq!(by_id(RecipeId::CutWood).output, ITEM_WOOD);
+        assert_eq!(by_id(RecipeId::MineOre).output, ITEM_ORE);
+        assert_eq!(by_id(RecipeId::CraftGoods).output, ITEM_GOODS);
+        assert_eq!(by_id(RecipeId::MakeTools).output, ITEM_TOOLS);
+        assert_eq!(by_id(RecipeId::CraftGoods).inputs.len(), 2);
+    }
+
+    #[test]
     fn trade_route_moves_stock_and_money_between_markets() {
         let mut economy = Economy::new(11);
         economy.ensure_tribe(1, 0.1);
@@ -1538,5 +1688,96 @@ mod tests {
         assert!(report.money > 0);
         assert_eq!(economy.ledger.total(), before_total);
         assert!(economy.ensure_tribe(2, 0.1).market.stock.amount(ITEM_GOODS) > 0.0);
+    }
+
+    #[test]
+    fn infrastructure_quality_increases_market_throughput_and_shortens_routes() {
+        let base_input = TribeEconomyInput {
+            tribe_id: 1,
+            population: 120,
+            tax_rate: 0.2,
+            era: 4,
+            farms: 6,
+            workshops: 3,
+            labs: 1,
+            markets: 2,
+            food_stock: 200.0,
+            wood_stock: 80.0,
+            ore_stock: 80.0,
+            goods_stock: 40.0,
+            materials: 60.0,
+            at_war: false,
+            ..TribeEconomyInput::default()
+        };
+        let mut poor = Economy::new(21);
+        poor.step(&[base_input.clone()], 2.0, 1.0);
+        let poor_volume = poor.market_volume(1);
+        let poor_transport = poor.tribes.get(&1).unwrap().transport_mult;
+
+        let good_input = TribeEconomyInput {
+            road_quality: 1.0,
+            water_coverage: 1.0,
+            power_coverage: 1.0,
+            telecom_coverage: 1.0,
+            trade_multiplier: 1.6,
+            transport_cost: 0.6,
+            ..base_input
+        };
+        let mut good = Economy::new(21);
+        good.step(&[good_input], 2.0, 1.0);
+        let good_volume = good.market_volume(1);
+        let good_transport = good.tribes.get(&1).unwrap().transport_mult;
+
+        assert!(
+            good_volume >= poor_volume,
+            "infrastructure should not reduce throughput: {} vs {}",
+            good_volume,
+            poor_volume
+        );
+        assert!(
+            good_transport < poor_transport,
+            "infrastructure should shorten transport time: {} vs {}",
+            good_transport,
+            poor_transport
+        );
+    }
+
+    #[test]
+    fn agricultural_supply_is_stored_and_lowers_food_price() {
+        let mut economy = Economy::new(23);
+        let mut input = TribeEconomyInput {
+            tribe_id: 1,
+            population: 40,
+            tax_rate: 0.2,
+            era: 2,
+            farms: 4,
+            workshops: 1,
+            labs: 0,
+            markets: 1,
+            food_stock: 20.0,
+            agri_food_supply: 0.0,
+            wood_stock: 5.0,
+            ore_stock: 5.0,
+            goods_stock: 5.0,
+            materials: 10.0,
+            at_war: false,
+            ..TribeEconomyInput::default()
+        };
+        economy.step(std::slice::from_ref(&input), 1.0, 0.0);
+        let before = economy.price(1, ITEM_FOOD);
+        economy.record_agricultural_supply(1, 500.0, 20.0, 10.0, 5.0);
+        assert!(economy.ensure_tribe(1, 0.2).market.stock.amount(ITEM_FOOD) > 10.0);
+        input.agri_food_supply = 300.0;
+        for _ in 0..12 {
+            economy.step(std::slice::from_ref(&input), 1.0, 0.0);
+        }
+        let after = economy.price(1, ITEM_FOOD);
+        assert!(
+            after < before,
+            "real food deliveries should lower the price: {} -> {}",
+            before,
+            after
+        );
+        assert!(economy.stats.food_grown >= 500.0);
     }
 }

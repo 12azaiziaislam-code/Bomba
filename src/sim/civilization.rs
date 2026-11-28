@@ -1,11 +1,16 @@
 use crate::sim::autonomy::{Aspiration, Goal, Outcome};
 use crate::sim::beings::{BeingsWorld, Personality};
 use crate::sim::brain::Discovery;
+use crate::sim::agriculture::{
+    AgriOutput, Agriculture, FarmSite, TribeAgriInput,
+};
+use crate::sim::defs;
 use crate::sim::economy::{
     money_from_units, money_to_units, Economy, TribeEconomyInput, ITEM_FOOD,
 };
 use crate::sim::espionage::EspionageSystem;
 use crate::sim::fauna::SpatialGrid;
+use crate::sim::infrastructure::{InfraEffects, InfrastructureSystem};
 use crate::sim::institutions::{
     InstitutionEvent, Institutions, Polity, Regime, SocietyInputs, WealthSnapshot,
 };
@@ -153,6 +158,7 @@ pub enum BuildingKind {
     House,
     Estate,
     FarmPlot,
+    Barn,
     Clinic,
     Academy,
     Workshop,
@@ -162,6 +168,31 @@ pub enum BuildingKind {
 }
 
 impl BuildingKind {
+    /// Stable key used by `assets/data/buildings.json`.
+    pub fn key(self) -> &'static str {
+        match self {
+            BuildingKind::Hearth => "hearth",
+            BuildingKind::Hut => "hut",
+            BuildingKind::House => "house",
+            BuildingKind::Estate => "estate",
+            BuildingKind::FarmPlot => "farm_plot",
+            BuildingKind::Barn => "barn",
+            BuildingKind::Clinic => "clinic",
+            BuildingKind::Academy => "academy",
+            BuildingKind::Workshop => "workshop",
+            BuildingKind::Lab => "lab",
+            BuildingKind::Market => "market",
+            BuildingKind::Launchpad => "launchpad",
+        }
+    }
+
+    fn content_def(self) -> &'static defs::BuildingDef {
+        defs::content()
+            .buildings
+            .get(self.key())
+            .expect("BuildingKind key must exist in the validated content pack")
+    }
+
     pub fn is_home(self) -> bool {
         matches!(
             self,
@@ -170,81 +201,38 @@ impl BuildingKind {
     }
 
     pub fn home_capacity(self) -> usize {
-        match self {
-            BuildingKind::Hut => 3,
-            BuildingKind::House => 5,
-            BuildingKind::Estate => 8,
-            _ => 0,
-        }
+        self.content_def().home_capacity as usize
     }
 
     /// Footprint in world tiles. Placement uses this for spacing and the
     /// renderer uses it for scale. The authoritative shape is stored on the
     /// building as a [`TileRect`].
     pub fn footprint_tiles(self) -> f32 {
-        match self {
-            BuildingKind::Hearth => 1.0,
-            BuildingKind::Hut => 2.0,
-            BuildingKind::House => 2.0,
-            BuildingKind::Estate => 3.0,
-            BuildingKind::FarmPlot => 3.0,
-            BuildingKind::Clinic => 2.0,
-            BuildingKind::Academy => 3.0,
-            BuildingKind::Workshop => 2.0,
-            BuildingKind::Lab => 3.0,
-            BuildingKind::Launchpad => 4.0,
-            BuildingKind::Market => 2.0,
-        }
+        self.content_def().footprint
     }
 
     /// Materials that must be physically delivered to the construction site.
     pub fn material_cost(self) -> f32 {
-        match self {
-            BuildingKind::Hearth => 0.0,
-            BuildingKind::Hut | BuildingKind::House | BuildingKind::Estate => 12.0,
-            BuildingKind::FarmPlot => 16.0,
-            BuildingKind::Clinic => 20.0,
-            BuildingKind::Academy => 24.0,
-            BuildingKind::Workshop => 26.0,
-            BuildingKind::Market => 18.0,
-            BuildingKind::Lab => 35.0,
-            BuildingKind::Launchpad => 80.0,
-        }
+        self.content_def().cost
     }
 
     /// Extra materials required to upgrade an existing structure.
     pub fn upgrade_cost(self, next: BuildingKind) -> Option<f32> {
-        match (self, next) {
-            (BuildingKind::Hut, BuildingKind::House) => Some(10.0),
-            (BuildingKind::House, BuildingKind::Estate) => Some(16.0),
-            _ => None,
+        let def = self.content_def();
+        if def.upgrade_to.as_deref() == Some(next.key()) {
+            Some(def.upgrade_cost)
+        } else {
+            None
         }
     }
 
     pub fn build_days(self) -> f32 {
-        match self {
-            BuildingKind::Hearth => 1.0,
-            BuildingKind::Launchpad => 8.0,
-            BuildingKind::Academy | BuildingKind::Lab | BuildingKind::Estate => 4.0,
-            BuildingKind::House | BuildingKind::Workshop | BuildingKind::Clinic => 3.0,
-            BuildingKind::Market => 2.5,
-            BuildingKind::FarmPlot => 1.5,
-            _ => 2.0,
-        }
+        self.content_def().build_days
     }
 
     /// How many citizens can work in this building when it is operational.
     pub fn workplace_capacity(self) -> usize {
-        match self {
-            BuildingKind::FarmPlot => 4,
-            BuildingKind::Clinic => 2,
-            BuildingKind::Academy => 4,
-            BuildingKind::Workshop => 4,
-            BuildingKind::Lab => 2,
-            BuildingKind::Market => 3,
-            BuildingKind::Launchpad => 5,
-            _ => 0,
-        }
+        self.content_def().workplace_capacity as usize
     }
 
     pub fn is_workplace(self) -> bool {
@@ -257,7 +245,7 @@ impl BuildingKind {
         match self {
             BuildingKind::Hearth | BuildingKind::Hut => None,
             BuildingKind::House | BuildingKind::Estate => Some(Structure::UrbanHousing),
-            BuildingKind::FarmPlot => Some(Structure::Farm),
+            BuildingKind::FarmPlot | BuildingKind::Barn => Some(Structure::Farm),
             BuildingKind::Clinic => Some(Structure::Clinic),
             BuildingKind::Academy => Some(Structure::School),
             BuildingKind::Workshop => Some(Structure::Workshop),
@@ -270,10 +258,10 @@ impl BuildingKind {
     pub fn primary_room(self) -> BuildingRoomKind {
         match self {
             BuildingKind::Hearth => BuildingRoomKind::Commons,
-            BuildingKind::Hut | BuildingKind::House | BuildingKind::Estate => {
-                BuildingRoomKind::Living
-            }
-            BuildingKind::FarmPlot | BuildingKind::Workshop => BuildingRoomKind::Work,
+            BuildingKind::Hut | BuildingKind::House | BuildingKind::Estate => BuildingRoomKind::Living,
+            BuildingKind::FarmPlot => BuildingRoomKind::Work,
+            BuildingKind::Barn => BuildingRoomKind::Storage,
+            BuildingKind::Workshop => BuildingRoomKind::Work,
             BuildingKind::Clinic => BuildingRoomKind::Healing,
             BuildingKind::Academy => BuildingRoomKind::Study,
             BuildingKind::Lab => BuildingRoomKind::Research,
@@ -1115,6 +1103,14 @@ impl BuildingInterior {
                     0.86,
                 );
             }
+            BuildingKind::Barn => {
+                let a = add_room(RoomKind::Storage, 0.05, 0.07, 0.56, 0.50);
+                let b = add_room(RoomKind::Storage, 0.05, 0.61, 0.56, 0.32);
+                let c = add_room(RoomKind::Common, 0.65, 0.07, 0.30, 0.86);
+                place_furniture(&mut furniture, a, &[FurnitureKind::Crate, FurnitureKind::Crate, FurnitureKind::Shelf], 0.05, 0.07, 0.56, 0.50);
+                place_furniture(&mut furniture, b, &[FurnitureKind::Crate, FurnitureKind::Crate], 0.05, 0.61, 0.56, 0.32);
+                place_furniture(&mut furniture, c, &[FurnitureKind::Table, FurnitureKind::Bench], 0.65, 0.07, 0.30, 0.86);
+            }
             BuildingKind::Clinic => {
                 let a = add_room(RoomKind::Ward, 0.05, 0.07, 0.50, 0.86);
                 let b = add_room(RoomKind::Apothecary, 0.59, 0.07, 0.36, 0.47);
@@ -1736,6 +1732,10 @@ pub struct CivilizationSystem {
     /// written into a library and that library survives.
     pub knowledge: KnowledgeWorld,
     pub economy: Economy,
+    /// Roads, utilities, vehicles and physical transport networks.
+    pub infrastructure: InfrastructureSystem,
+    /// Persistent crop fields, soils, herds, breeds and barn storage.
+    pub agri: Agriculture,
     pub institutions: Institutions,
     /// Minimal shared cutaway layouts for every completed building.
     pub interiors: Vec<BuildingInterior>,
@@ -1779,6 +1779,8 @@ impl CivilizationSystem {
             last_utterance: None,
             knowledge: KnowledgeWorld::new(),
             economy: Economy::new(seed),
+            infrastructure: InfrastructureSystem::new(seed ^ 0x1F7A_5EED),
+            agri: Agriculture::new(seed ^ 0xA6C1_2026),
             institutions: Institutions::new(seed),
             interiors: Vec::new(),
             espionage: EspionageSystem::new(seed ^ 0xE5B1_0A6E),
@@ -1805,6 +1807,44 @@ impl CivilizationSystem {
         }
         self.trade_log
             .push_back(format!("[Yr {:.1}] {}", year, msg));
+    }
+
+    /// Build the per-village agriculture view. Only finished farm plots are
+    /// fields; a plot under construction cannot produce.
+    fn build_agri_inputs(&self) -> Vec<TribeAgriInput> {
+        self.tribes
+            .iter()
+            .map(|t| {
+                let farms = t
+                    .buildings
+                    .iter()
+                    .filter(|b| b.kind == BuildingKind::FarmPlot && b.construction_left <= 0.0)
+                    .map(|b| FarmSite {
+                        id: b.id,
+                        x: b.x,
+                        y: b.y,
+                    })
+                    .collect();
+                let barns = t
+                    .buildings
+                    .iter()
+                    .filter(|b| b.kind == BuildingKind::Barn && b.construction_left <= 0.0)
+                    .count() as u16;
+                TribeAgriInput {
+                    tribe_id: t.id,
+                    center_x: t.center_x,
+                    center_y: t.center_y,
+                    population: t.member_count as u32,
+                    era: t.era as usize as u8,
+                    has_agriculture: (t.known_discoveries
+                        & (Discovery::Agriculture as u16))
+                        != 0,
+                    farms,
+                    barns,
+                    food_stock: t.food_stock,
+                }
+            })
+            .collect()
     }
 
     pub fn step(
@@ -1946,6 +1986,16 @@ impl CivilizationSystem {
             .filter(|(_, p)| p.regime.is_authoritarian())
             .map(|(id, _)| *id)
             .collect();
+
+        // Real agriculture: fields, soils, herds and barns advance before the
+        // village food balance is evaluated. Yields are physical products,
+        // not a function of an abstract `farms` counter.
+        let agri_inputs = self.build_agri_inputs();
+        let agri_report = self.agri.step(planet, dt_days, year, &agri_inputs);
+        let agri_outputs: Vec<AgriOutput> = agri_report.outputs;
+        for event in agri_report.events {
+            logs.push(format!("🌾 {}", event.message));
+        }
 
         for t in &mut self.tribes {
             let pop = t.member_count as f32;
@@ -2275,21 +2325,25 @@ impl CivilizationSystem {
             }
 
             if t.farms > 0 {
-                let farm_yield = self.economy.farm_output(t.farms, era_mult, dt_days);
-                food_income += farm_yield;
-                let cx = t.center_x as i32;
-                let cy = t.center_y as i32;
-                for oy in -6..=6 {
-                    let ty = (cy + oy).clamp(0, (GRID_H - 1) as i32) as usize;
-                    for ox in -6..=6 {
-                        let tx = (cx + ox).rem_euclid(GRID_W as i32) as usize;
-                        let pidx = ty * GRID_W + tx;
-                        if !planet.biome[pidx].is_water() {
-                            planet.biomass[pidx] =
-                                (planet.biomass[pidx] + 0.025 * dt_days).min(1.0);
-                        }
-                    }
+                // Farm buildings exist, but output comes from the fields and
+                // herds owned by `self.agri`, not from this counter.
+                let agri_out = agri_outputs
+                    .iter()
+                    .find(|o| o.tribe_id == t.id)
+                    .copied()
+                    .unwrap_or_default();
+                food_income += agri_out.food;
+                let fibre = agri_out.fibre + agri_out.wool * 0.5 + agri_out.hides * 0.8;
+                if fibre > 0.0 {
+                    t.goods_stock = (t.goods_stock + fibre).min(4000.0);
                 }
+                self.economy.record_agricultural_supply(
+                    t.id,
+                    agri_out.food,
+                    agri_out.fibre,
+                    agri_out.wool,
+                    agri_out.hides,
+                );
             }
             t.food_stock = (t.food_stock + food_income * t.tax_rate).min(4000.0);
 
@@ -2559,6 +2613,11 @@ impl CivilizationSystem {
                 let has_launch_infra = t.tech.is_complete(TechId::LaunchInfrastructure);
 
                 let home_count = t.buildings.iter().filter(|b| b.kind.is_home()).count();
+                let barn_count = t
+                    .buildings
+                    .iter()
+                    .filter(|b| b.kind == BuildingKind::Barn && b.construction_left <= 0.0)
+                    .count();
 
                 // Upgrade Hut -> House -> Estate as a real construction task:
                 // extra material is delivered to the existing site and spent
@@ -2640,6 +2699,12 @@ impl CivilizationSystem {
                 {
                     t.farms += 1;
                     built_kind = Some(BuildingKind::FarmPlot);
+                } else if has_agri
+                    && barn_count < 6
+                    && t.farms >= 2
+                    && t.materials_available() >= 12.0
+                {
+                    built_kind = Some(BuildingKind::Barn);
                 } else if has_herb
                     && structure_allowed(BuildingKind::Clinic)
                     && t.clinics < 4
@@ -3015,11 +3080,22 @@ impl CivilizationSystem {
                 labs: t.labs,
                 markets: t.markets,
                 food_stock: t.food_stock,
+                agri_food_supply: agri_outputs
+                    .iter()
+                    .find(|o| o.tribe_id == t.id)
+                    .map(|o| o.food)
+                    .unwrap_or(0.0),
                 wood_stock: t.wood_stock,
                 ore_stock: t.ore_stock,
                 goods_stock: t.goods_stock,
                 materials: t.materials,
                 at_war,
+                road_quality: 0.0,
+                water_coverage: 0.0,
+                power_coverage: 0.0,
+                telecom_coverage: 0.0,
+                trade_multiplier: 1.0,
+                transport_cost: 1.0,
             });
         }
 
@@ -3062,6 +3138,63 @@ impl CivilizationSystem {
         }
 
         self.highest_era = new_highest;
+
+        // 2a2. Physical infrastructure: connect buildings, build/maintain
+        // roads and utilities, compute flow and coverage. This runs after the
+        // building loop so newly started structures are visible, and before
+        // the economy so coverage affects this tick's prices and trade.
+        let infra_events =
+            self.infrastructure
+                .step(planet, &mut self.tribes, dt_days, year);
+        for msg in infra_events {
+            logs.push(msg);
+        }
+        let infra_effects: Vec<(u32, InfraEffects)> = self
+            .tribes
+            .iter()
+            .map(|t| (t.id, self.infrastructure.effects_for(t.id)))
+            .collect();
+        for input in &mut econ_inputs {
+            if let Some((_, fx)) = infra_effects.iter().find(|(id, _)| *id == input.tribe_id) {
+                input.road_quality = fx.road_quality;
+                input.water_coverage = fx.water_coverage;
+                input.power_coverage = fx.power_coverage;
+                input.telecom_coverage = fx.telecom_coverage;
+                input.trade_multiplier = fx.trade_multiplier;
+                input.transport_cost = fx.transport_cost;
+            }
+        }
+        for (tid, fx) in &infra_effects {
+            if let Some(t) = self.tribes.iter_mut().find(|t| t.id == *tid) {
+                // Sanitation and communication make public life a little
+                // more stable; failed links are felt politically.
+                let gain = (fx.water_coverage * 0.003
+                    + fx.sewer_coverage * 0.002
+                    + fx.telecom_coverage * 0.001)
+                    * dt_days;
+                let loss = fx.maintenance_failures as f32 * 0.001 * dt_days;
+                t.approval = (t.approval + gain - loss).clamp(0.05, 0.99);
+            }
+        }
+        // Health: clean water/sewage accelerates recovery; dirty or missing
+        // service slows it. Applied directly to infected citizens.
+        let fx_by_id: HashMap<u32, InfraEffects> = infra_effects.iter().copied().collect();
+        for i in 0..n {
+            let Some(tid) = beings.tribe_id[i] else {
+                continue;
+            };
+            let Some(fx) = fx_by_id.get(&tid) else {
+                continue;
+            };
+            if beings.infection_strain[i].is_some() {
+                let health = (fx.health_multiplier - 1.0).max(-0.15);
+                beings.infection_days[i] -= health * 0.35 * dt_days;
+            }
+            let hydration = fx.water_coverage * 0.02 * dt_days;
+            if hydration > 0.0 {
+                beings.energy[i] = (beings.energy[i] + hydration).min(beings.max_energy[i]);
+            }
+        }
 
         // 2b. Markets, firms, prices, trade routes, courts and power.
         let econ_events = self.economy.step(&econ_inputs, dt_days, year);
@@ -3904,6 +4037,13 @@ impl CivilizationSystem {
                         None
                     }
                 }
+                BuildingKind::Barn => {
+                    if beings.work_id[i] == Some(building_id) && beings.working[i] {
+                        Some(IndoorActivity::Working)
+                    } else {
+                        None
+                    }
+                }
                 BuildingKind::Market => {
                     if beings.work_id[i] == Some(building_id) && beings.working[i] {
                         Some(IndoorActivity::Shopping)
@@ -4515,8 +4655,13 @@ impl CivilizationSystem {
             let src_idx = self.tribes.iter().position(|t| t.id == src);
             let dst_idx = self.tribes.iter().position(|t| t.id == dst);
             if let (Some(si), Some(di)) = (src_idx, dst_idx) {
-                let stolen_food = self.tribes[di].food_stock.min(9.0);
-                let stolen_goods = self.tribes[di].goods_stock.min(4.0);
+                // Logistics infrastructure changes what a raiding party can
+                // carry home; the defender's roads also speed the response.
+                let attacker_mob = self.infrastructure.effects_for(src).conflict_mobility;
+                let defender_mob = self.infrastructure.effects_for(dst).conflict_mobility;
+                let loot_mult = (attacker_mob / defender_mob.max(0.5)).clamp(0.45, 2.0);
+                let stolen_food = self.tribes[di].food_stock.min(9.0 * loot_mult);
+                let stolen_goods = self.tribes[di].goods_stock.min(4.0 * loot_mult);
                 self.tribes[di].food_stock -= stolen_food;
                 self.tribes[di].goods_stock -= stolen_goods;
                 self.tribes[si].food_stock =
@@ -5006,7 +5151,12 @@ impl CivilizationSystem {
                 if dist < 9.0 {
                     arrived.push(c);
                 } else {
-                    let speed = 13.5 * dt_days.min(0.6);
+                    let road_speed = self
+                        .infrastructure
+                        .effects_for(c.from_tribe)
+                        .transport_speed
+                        .clamp(0.8, 2.0);
+                    let speed = 13.5 * road_speed * dt_days.min(0.6);
                     c.vx = (dx / dist) * speed;
                     c.vy = (dy / dist) * speed;
                     c.x = (c.x + c.vx).rem_euclid(GRID_W as f32);
@@ -5820,5 +5970,32 @@ mod tests {
         assert_eq!(TechEra::from_discoveries(full), TechEra::Aerospace);
         let no_rocketry = full & !(Discovery::Rocketry as u16);
         assert_eq!(TechEra::from_discoveries(no_rocketry), TechEra::Computing);
+    }
+
+    #[test]
+    fn building_stats_come_from_the_content_pack() {
+        let content = defs::content();
+        for kind in [
+            BuildingKind::Hearth,
+            BuildingKind::Hut,
+            BuildingKind::House,
+            BuildingKind::Estate,
+            BuildingKind::FarmPlot,
+            BuildingKind::Clinic,
+            BuildingKind::Academy,
+            BuildingKind::Workshop,
+            BuildingKind::Lab,
+            BuildingKind::Market,
+            BuildingKind::Launchpad,
+        ] {
+            let def = content.buildings.get(kind.key()).expect("building entry");
+            assert_eq!(kind.material_cost(), def.cost);
+            assert_eq!(kind.build_days(), def.build_days);
+            assert_eq!(kind.footprint_tiles(), def.footprint);
+            assert_eq!(kind.home_capacity(), def.home_capacity as usize);
+            assert_eq!(kind.workplace_capacity(), def.workplace_capacity as usize);
+        }
+        assert_eq!(BuildingKind::Hut.upgrade_cost(BuildingKind::House), Some(10.0));
+        assert_eq!(BuildingKind::Hut.upgrade_cost(BuildingKind::Estate), None);
     }
 }

@@ -103,28 +103,26 @@ impl Discovery {
         Discovery::Rocketry,
     ];
 
-    pub fn name(self) -> &'static str {
+    /// Stable key used by `assets/data/tech.json`.
+    pub fn key(self) -> &'static str {
         match self {
-            Discovery::Fire => "Fire",
-            Discovery::FlintTools => "Flint Tools",
-            Discovery::ShelterCraft => "Shelter Craft",
-            Discovery::Agriculture => "Agriculture",
-            Discovery::Herbalism => "Herbal Medicine",
-            Discovery::Masonry => "Masonry",
-            Discovery::Smelting => "Metallurgy",
-            Discovery::Writing => "Writing",
-            Discovery::Architecture => "Architecture",
-            Discovery::Engineering => "Engineering",
-            Discovery::Electricity => "Electricity",
-            Discovery::Computing => "Computing",
-            Discovery::Chemistry => "Chemistry",
-            Discovery::Rocketry => "Rocketry",
+            Discovery::Fire => "fire",
+            Discovery::FlintTools => "flint_tools",
+            Discovery::ShelterCraft => "shelter_craft",
+            Discovery::Agriculture => "agriculture",
+            Discovery::Herbalism => "herbalism",
+            Discovery::Masonry => "masonry",
+            Discovery::Smelting => "smelting",
+            Discovery::Writing => "writing",
+            Discovery::Architecture => "architecture",
+            Discovery::Engineering => "engineering",
+            Discovery::Electricity => "electricity",
+            Discovery::Computing => "computing",
+            Discovery::Chemistry => "chemistry",
+            Discovery::Rocketry => "rocketry",
         }
     }
 
-    /// Only these skills can be invented by a lone curious citizen. Formal
-    /// writing, mathematics, physics, laboratories, industry and rocketry are
-    /// institutional programmes and must be researched through the tech DAG.
     pub fn is_organic(self) -> bool {
         matches!(
             self,
@@ -137,26 +135,47 @@ impl Discovery {
         )
     }
 
+    pub fn from_key(key: &str) -> Option<Self> {
+        match key {
+            "fire" => Some(Discovery::Fire),
+            "flint_tools" => Some(Discovery::FlintTools),
+            "shelter_craft" => Some(Discovery::ShelterCraft),
+            "agriculture" => Some(Discovery::Agriculture),
+            "herbalism" => Some(Discovery::Herbalism),
+            "masonry" => Some(Discovery::Masonry),
+            "smelting" => Some(Discovery::Smelting),
+            "writing" => Some(Discovery::Writing),
+            "architecture" => Some(Discovery::Architecture),
+            "engineering" => Some(Discovery::Engineering),
+            "electricity" => Some(Discovery::Electricity),
+            "computing" => Some(Discovery::Computing),
+            "chemistry" => Some(Discovery::Chemistry),
+            "rocketry" => Some(Discovery::Rocketry),
+            _ => None,
+        }
+    }
+
+    /// Human-readable name from the content pack.
+    pub fn name(self) -> &'static str {
+        crate::sim::defs::content()
+            .tech
+            .get(self.key())
+            .map(|tech| tech.name.as_str())
+            .unwrap_or_else(|| self.key())
+    }
+
+    /// Bit mask of prerequisite discoveries, loaded from `assets/data/tech.json`.
     pub fn prereq_mask(self) -> u16 {
-        match self {
-            Discovery::Fire | Discovery::FlintTools => 0,
-            Discovery::ShelterCraft => Discovery::FlintTools as u16,
-            Discovery::Agriculture => (Discovery::Fire as u16) | (Discovery::FlintTools as u16),
-            Discovery::Herbalism => Discovery::Fire as u16,
-            Discovery::Masonry => (Discovery::ShelterCraft as u16) | (Discovery::FlintTools as u16),
-            Discovery::Smelting => (Discovery::Fire as u16) | (Discovery::Masonry as u16),
-            Discovery::Writing => Discovery::Agriculture as u16,
-            Discovery::Architecture => (Discovery::Masonry as u16) | (Discovery::Smelting as u16),
-            Discovery::Engineering => (Discovery::Smelting as u16) | (Discovery::Writing as u16),
-            Discovery::Electricity => Discovery::Engineering as u16,
-            Discovery::Computing => (Discovery::Electricity as u16) | (Discovery::Writing as u16),
-            Discovery::Chemistry => (Discovery::Herbalism as u16) | (Discovery::Smelting as u16),
-            Discovery::Rocketry => {
-                (Discovery::Engineering as u16)
-                    | (Discovery::Computing as u16)
-                    | (Discovery::Chemistry as u16)
+        let Some(tech) = crate::sim::defs::content().tech.get(self.key()) else {
+            return 0;
+        };
+        let mut mask = 0u16;
+        for prerequisite in &tech.prerequisites {
+            if let Some(discovery) = Discovery::from_key(prerequisite) {
+                mask |= discovery as u16;
             }
         }
+        mask
     }
 }
 
@@ -510,5 +529,55 @@ impl NeuralBrain {
 
     pub fn complexity_score(&self) -> f32 {
         self.hidden_count() as f32 * 2.0 + self.active_connection_count() as f32 * 0.05
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sim::defs;
+
+    #[test]
+    fn every_discovery_has_a_content_entry() {
+        let content = defs::content();
+        assert_eq!(content.tech.len(), Discovery::ALL.len());
+        for discovery in Discovery::ALL {
+            assert!(
+                content.tech.contains(discovery.key()),
+                "missing tech entry for {:?}",
+                discovery
+            );
+            assert_eq!(
+                Discovery::from_key(discovery.key()),
+                Some(discovery),
+                "key round trip failed for {:?}",
+                discovery
+            );
+        }
+    }
+
+    #[test]
+    fn prerequisite_masks_come_from_the_data_pack() {
+        let content = defs::content();
+        for discovery in Discovery::ALL {
+            let entry = content.tech.get(discovery.key()).unwrap();
+            let mut expected = 0u16;
+            for prerequisite in &entry.prerequisites {
+                expected |= Discovery::from_key(prerequisite).unwrap() as u16;
+            }
+            assert_eq!(
+                discovery.prereq_mask(),
+                expected,
+                "prerequisite mask mismatch for {:?}",
+                discovery
+            );
+        }
+        assert_eq!(
+            Discovery::Rocketry.prereq_mask(),
+            (Discovery::Engineering as u16)
+                | (Discovery::Computing as u16)
+                | (Discovery::Chemistry as u16)
+        );
+        assert_eq!(Discovery::Fire.prereq_mask(), 0);
     }
 }

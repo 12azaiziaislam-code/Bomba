@@ -3211,15 +3211,41 @@ impl GenesisApp {
                 }
 
                 ui.small(format!(
-                    "Buildings: Total:{} (Farms:{} Clinics:{} Schools:{} Work:{} Mkt:{} Labs:{}{})",
+                    "Buildings: Total:{} (Farms:{} Barns:{} Clinics:{} Schools:{} Work:{} Mkt:{} Labs:{}{})",
                     t.buildings.len(),
                     t.farms,
+                    t.buildings.iter().filter(|b| b.kind == crate::sim::civilization::BuildingKind::Barn && b.construction_left <= 0.0).count(),
                     t.clinics,
                     t.schools,
                     t.workshops,
                     t.markets,
                     t.labs,
                     if t.has_launchpad { " [Launchpad]" } else { "" }
+                ));
+                let fields = self.sim.civ.agri.fields.iter().filter(|f| f.tribe_id == t.id);
+                let mut field_count = 0;
+                let mut soil_sum = 0.0;
+                let mut harvests = 0;
+                for f in fields {
+                    field_count += 1;
+                    soil_sum += f.soil_quality();
+                    harvests += f.harvests;
+                }
+                let heads: u32 = self
+                    .sim
+                    .civ
+                    .agri
+                    .herds
+                    .iter()
+                    .filter(|h| h.tribe_id == t.id)
+                    .map(|h| h.head())
+                    .sum();
+                ui.small(format!(
+                    "Agriculture: {} fields | soil {:.0}% | {} harvests | {} livestock",
+                    field_count,
+                    if field_count > 0 { soil_sum / field_count as f32 * 100.0 } else { 0.0 },
+                    harvests,
+                    heads
                 ));
 
                 if let Some(m) = self.sim.civ.media.settlement(t.id) {

@@ -1,0 +1,100 @@
+[
+  {
+    "key": "fire",
+    "name": "Fire",
+    "era": 0,
+    "prerequisites": [],
+    "cost": 0.0
+  },
+  {
+    "key": "flint_tools",
+    "name": "Flint Tools",
+    "era": 0,
+    "prerequisites": [],
+    "cost": 0.0
+  },
+  {
+    "key": "shelter_craft",
+    "name": "Shelter Craft",
+    "era": 0,
+    "prerequisites": ["flint_tools"],
+    "cost": 4.0
+  },
+  {
+    "key": "agriculture",
+    "name": "Agriculture",
+    "era": 1,
+    "prerequisites": ["fire", "flint_tools"],
+    "cost": 8.0
+  },
+  {
+    "key": "herbalism",
+    "name": "Herbal Medicine",
+    "era": 2,
+    "prerequisites": ["fire"],
+    "cost": 8.0
+  },
+  {
+    "key": "masonry",
+    "name": "Masonry",
+    "era": 3,
+    "prerequisites": ["shelter_craft", "flint_tools"],
+    "cost": 12.0
+  },
+  {
+    "key": "smelting",
+    "name": "Metallurgy",
+    "era": 3,
+    "prerequisites": ["fire", "masonry"],
+    "cost": 16.0
+  },
+  {
+    "key": "writing",
+    "name": "Writing",
+    "era": 4,
+    "prerequisites": ["agriculture"],
+    "cost": 18.0
+  },
+  {
+    "key": "architecture",
+    "name": "Architecture",
+    "era": 5,
+    "prerequisites": ["masonry", "smelting"],
+    "cost": 24.0
+  },
+  {
+    "key": "engineering",
+    "name": "Engineering",
+    "era": 5,
+    "prerequisites": ["smelting", "writing"],
+    "cost": 28.0
+  },
+  {
+    "key": "electricity",
+    "name": "Electricity",
+    "era": 6,
+    "prerequisites": ["engineering"],
+    "cost": 32.0
+  },
+  {
+    "key": "computing",
+    "name": "Computing",
+    "era": 6,
+    "prerequisites": ["electricity", "writing"],
+    "cost": 40.0
+  },
+  {
+    "key": "chemistry",
+    "name": "Chemistry",
+    "era": 5,
+    "prerequisites": ["herbalism", "smelting"],
+    "cost": 30.0
+  },
+  {
+    "key": "rocketry",
+    "name": "Rocketry",
+    "era": 7,
+    "prerequisites": ["engineering", "computing", "chemistry"],
+    "cost": 64.0
+  }
+]
