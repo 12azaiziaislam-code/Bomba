@@ -860,6 +860,7 @@ impl eframe::App for GenesisApp {
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        let _ = self.sim.save_learning();
         std::process::exit(0);
     }
 }

@@ -33,6 +33,7 @@ mod tests {
     use crate::sim::fauna::Species;
     use crate::sim::hazards::DisasterKind;
     use crate::sim::language::{quantize_word, CommContext, Lexicon, VOCAB_SIZE};
+    use crate::sim::persistence;
     use crate::sim::planet::{Planet, GRID_H, GRID_W};
     use crate::sim::social::{
         act_term, concept_term, Concept, SocialPolicy, SpeechAct, TribeLanguage, Utterance,
@@ -182,6 +183,33 @@ mod tests {
         assert!(changed, "Reward must update plastic synapses");
         assert!(brain.lifetime_updates >= 12);
         assert!(brain.active_connection_count() <= MAX_CONNECTIONS);
+    }
+
+    #[test]
+    fn learning_checkpoint_survives_restart() {
+        let mut sim = Simulation::new(42);
+        let idx = 0;
+        sim.beings.brains[idx].apply_reward(1.0);
+        let weights: Vec<f32> = sim.beings.brains[idx]
+            .connections
+            .iter()
+            .map(|c| c.weight)
+            .collect();
+        let path = std::env::temp_dir().join("genesis_learning_roundtrip.bin");
+        persistence::save(&path, &sim.beings).unwrap();
+        for c in &mut sim.beings.brains[idx].connections {
+            c.weight += 1.0;
+        }
+        let applied = persistence::load(&path, &mut sim.beings).unwrap();
+        assert!(applied > 0);
+        for (c, w) in sim.beings.brains[idx]
+            .connections
+            .iter()
+            .zip(weights.iter())
+        {
+            assert!((c.weight - w).abs() < 1e-5);
+        }
+        let _ = std::fs::remove_file(path);
     }
 
     #[test]

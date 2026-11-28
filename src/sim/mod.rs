@@ -4,6 +4,7 @@ pub mod civilization;
 pub mod fauna;
 pub mod hazards;
 pub mod language;
+pub mod persistence;
 pub mod planet;
 pub mod proto_language;
 pub mod social;
@@ -52,6 +53,7 @@ pub struct Simulation {
     last_history_day: f64,
     pub last_advance_ms: f32,
     pub cpu_pressure: f32,
+    pub learning_loaded: usize,
 }
 
 impl Simulation {
@@ -83,9 +85,17 @@ impl Simulation {
             last_history_day: -10.0,
             last_advance_ms: 0.0,
             cpu_pressure: 0.0,
+            learning_loaded: 0,
         };
+        if let Ok(n) = persistence::load(&persistence::default_path(), &mut sim.beings) {
+            sim.learning_loaded = n;
+        }
         sim.record_history();
         sim
+    }
+
+    pub fn save_learning(&self) -> std::io::Result<()> {
+        persistence::save(&persistence::default_path(), &self.beings)
     }
 
     pub fn reset(&mut self, new_seed: u64) {
