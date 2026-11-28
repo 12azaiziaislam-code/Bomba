@@ -5,6 +5,7 @@ pub mod agriculture;
 pub mod civilization;
 pub mod cohorts;
 pub mod defs;
+pub mod dossier;
 pub mod conflict;
 pub mod economy;
 pub mod espionage;
