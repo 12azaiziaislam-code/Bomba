@@ -1788,28 +1788,38 @@ impl BeingsWorld {
     }
 
     pub fn comprehension_for(&self, idx: usize, u: &Utterance) -> f32 {
-        let mut c = 0.0;
+        let mut got = 0.0;
+        let mut total = 0.0;
         let at = act_term(u.act);
         let ct = concept_term(u.topic);
+        let ot = concept_term(u.object);
+        total += 1.0;
         if self.social_conf[idx][at] > 10 && self.social_words[idx][at] == u.words[0] {
-            c += 0.5;
+            got += 1.0;
         }
+        total += 1.0;
         if self.social_conf[idx][ct] > 10 && self.social_words[idx][ct] == u.words[1] {
-            c += 0.5;
+            got += 1.0;
         }
-        c
+        if u.words[2] != u16::MAX {
+            total += 1.0;
+            if self.social_conf[idx][ot] > 10 && self.social_words[idx][ot] == u.words[2] {
+                got += 1.0;
+            }
+        }
+        got / total
     }
 
     pub fn learn_utterance(&mut self, idx: usize, u: &Utterance, confidence: u8) {
-        let at = act_term(u.act);
-        let ct = concept_term(u.topic);
-        if confidence > self.social_conf[idx][at] {
-            self.social_words[idx][at] = u.words[0];
-            self.social_conf[idx][at] = confidence;
-        }
-        if confidence > self.social_conf[idx][ct] {
-            self.social_words[idx][ct] = u.words[1];
-            self.social_conf[idx][ct] = confidence;
+        for (term, word) in [
+            (act_term(u.act), u.words[0]),
+            (concept_term(u.topic), u.words[1]),
+            (concept_term(u.object), u.words[2]),
+        ] {
+            if word != u16::MAX && confidence > self.social_conf[idx][term] {
+                self.social_words[idx][term] = word;
+                self.social_conf[idx][term] = confidence;
+            }
         }
     }
 

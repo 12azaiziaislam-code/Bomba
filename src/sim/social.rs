@@ -214,6 +214,7 @@ pub struct Utterance {
     pub target_tribe: u32,
     pub act: SpeechAct,
     pub topic: Concept,
+    pub object: Concept,
     pub value: i16,
     pub comprehension: f32,
     pub words: [u16; 3],
@@ -222,9 +223,10 @@ pub struct Utterance {
 impl Utterance {
     pub fn meaning_text(&self) -> String {
         format!(
-            "{} [{}]{}",
+            "{} [{} -> {}]{}",
             self.act.name(),
             self.topic.name(),
+            self.object.name(),
             if self.value != 0 {
                 format!(" {}", self.value)
             } else {

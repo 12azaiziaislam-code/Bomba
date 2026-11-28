@@ -1199,16 +1199,30 @@ impl CivilizationSystem {
             let fallback_topic = self.tribes[from_idx]
                 .language
                 .term_word(concept_term(topic));
+            let object = match act {
+                SpeechAct::Gift | SpeechAct::Offer => Concept::Kin,
+                SpeechAct::Teach | SpeechAct::Discuss | SpeechAct::Ask => Concept::Knowledge,
+                SpeechAct::DeclareWar | SpeechAct::Threaten => Concept::War,
+                SpeechAct::ProposePeace => Concept::Peace,
+                SpeechAct::Will => Concept::Death,
+                _ => Concept::Kin,
+            };
+            let fallback_object = self.tribes[from_idx]
+                .language
+                .term_word(concept_term(object));
             let act_word = beings.speaker_word(speaker_idx, act_term(act), fallback_act);
             let topic_word = beings.speaker_word(speaker_idx, concept_term(topic), fallback_topic);
+            let object_word =
+                beings.speaker_word(speaker_idx, concept_term(object), fallback_object);
             let mut utterance = Utterance {
                 speaker_tribe: from_id,
                 target_tribe: to_id,
                 act,
                 topic,
+                object,
                 value,
                 comprehension: 0.0,
-                words: [act_word, topic_word, u16::MAX],
+                words: [act_word, topic_word, object_word],
             };
             let comprehension = beings.comprehension_for(listener_idx, &utterance);
             utterance.comprehension = comprehension;
@@ -1357,6 +1371,73 @@ impl CivilizationSystem {
                 }
                 _ => {}
             }
+
+            // A reply is a second speech act, not a UI toast. It creates a
+            // two-turn exchange and transfers the reply words back.
+            if comprehension > 0.22 {
+                let reply_act = match act {
+                    SpeechAct::Offer | SpeechAct::Gift => {
+                        if accepted {
+                            SpeechAct::Accept
+                        } else {
+                            SpeechAct::Reject
+                        }
+                    }
+                    SpeechAct::DeclareWar => {
+                        if accepted {
+                            SpeechAct::Threaten
+                        } else {
+                            SpeechAct::ProposePeace
+                        }
+                    }
+                    SpeechAct::ProposePeace => {
+                        if accepted {
+                            SpeechAct::Accept
+                        } else {
+                            SpeechAct::Reject
+                        }
+                    }
+                    SpeechAct::Discuss | SpeechAct::Teach | SpeechAct::Inform | SpeechAct::Ask => {
+                        SpeechAct::Accept
+                    }
+                    _ => SpeechAct::Accept,
+                };
+                let reply_obj = Concept::Kin;
+                let f_act = self.tribes[to_idx].language.term_word(act_term(reply_act));
+                let f_topic = self.tribes[to_idx].language.term_word(concept_term(topic));
+                let f_obj = self.tribes[to_idx]
+                    .language
+                    .term_word(concept_term(reply_obj));
+                let rw0 = beings.speaker_word(listener_idx, act_term(reply_act), f_act);
+                let rw1 = beings.speaker_word(listener_idx, concept_term(topic), f_topic);
+                let rw2 = beings.speaker_word(listener_idx, concept_term(reply_obj), f_obj);
+                let mut reply = Utterance {
+                    speaker_tribe: to_id,
+                    target_tribe: from_id,
+                    act: reply_act,
+                    topic,
+                    object: reply_obj,
+                    value: 0,
+                    comprehension: 0.0,
+                    words: [rw0, rw1, rw2],
+                };
+                let rc = beings.comprehension_for(speaker_idx, &reply);
+                reply.comprehension = rc;
+                beings.last_spoken[listener_idx] = Some(reply);
+                beings.heard_utterance[speaker_idx] = Some(reply);
+                beings.learn_utterance(speaker_idx, &reply, 60);
+                self.push_social(
+                    year,
+                    format!(
+                        "↳ {} replies \"{}\" ({}) [{}%]",
+                        target_name,
+                        reply.surface_text(),
+                        reply.meaning_text(),
+                        (rc * 100.0).round() as u32
+                    ),
+                );
+            }
+
             self.push_social(
                 year,
                 format!(

@@ -193,12 +193,13 @@ mod tests {
             target_tribe: 2,
             act: SpeechAct::Teach,
             topic: Concept::Knowledge,
+            object: Concept::Kin,
             value: 0,
             comprehension: 0.2,
             words: [
                 a.term_word(act_term(SpeechAct::Teach)),
                 a.term_word(concept_term(Concept::Knowledge)),
-                u16::MAX,
+                a.term_word(concept_term(Concept::Kin)),
             ],
         };
         assert!(utterance.surface_text().len() >= 4);
@@ -376,12 +377,15 @@ mod tests {
         let mut sim = Simulation::new(42);
         sim.time_scale = 200.0;
         for _ in 0..80 {
+            sim.cpu_pressure = 0.0;
             sim.advance(0.05);
         }
         for _ in 0..8 {
             sim.boost_leading_tribe_era();
         }
         for _ in 0..240 {
+            // This is a functional space scenario, not a CPU benchmark.
+            sim.cpu_pressure = 0.0;
             sim.advance(0.05);
         }
         assert!(

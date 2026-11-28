@@ -18,6 +18,7 @@ use planet::Planet;
 use solar_system::SolarSystem;
 use space::SpaceProgram;
 use std::collections::VecDeque;
+use std::time::Instant;
 
 #[derive(Clone, Copy, Debug)]
 pub struct TelemetrySample {
@@ -48,6 +49,8 @@ pub struct Simulation {
     pub max_beings: usize,
     pub history: VecDeque<TelemetrySample>,
     last_history_day: f64,
+    pub last_advance_ms: f32,
+    pub cpu_pressure: f32,
 }
 
 impl Simulation {
@@ -77,6 +80,8 @@ impl Simulation {
             max_beings: 2200,
             history: VecDeque::with_capacity(240),
             last_history_day: -10.0,
+            last_advance_ms: 0.0,
+            cpu_pressure: 0.0,
         };
         sim.record_history();
         sim
@@ -90,9 +95,21 @@ impl Simulation {
         if self.paused {
             return 0;
         }
-        let target_days = (real_dt_sec.min(0.05) as f64) * self.time_scale;
+        let frame_start = Instant::now();
+        let mut target_days = (real_dt_sec.min(0.05) as f64) * self.time_scale;
         if target_days <= 0.0 {
             return 0;
+        }
+
+        // Adaptive CPU budget. At high speeds the selected multiplier may be
+        // physically impossible on this machine; instead of freezing, we
+        // reduce the simulated days per frame and keep every subsystem on the
+        // same dt. The UI still shows the selected speed; this is a safety
+        // valve, not a silent content change.
+        let pressure = self.cpu_pressure;
+        let max_substeps = if pressure > 0.5 { 6 } else { 14 };
+        if pressure > 0.5 {
+            target_days = target_days.min(max_substeps as f64 * 0.45);
         }
 
         let year = self.years();
@@ -106,7 +123,7 @@ impl Simulation {
             self.beings.len(),
         );
 
-        let sub_steps = (target_days / 0.45).ceil().clamp(1.0, 14.0) as usize;
+        let sub_steps = (target_days / 0.45).ceil().clamp(1.0, max_substeps as f64) as usize;
         let dt_day = target_days / (sub_steps as f64);
 
         for _ in 0..sub_steps {
@@ -132,6 +149,15 @@ impl Simulation {
 
         if self.elapsed_days - self.last_history_day >= 2.0 {
             self.record_history();
+        }
+        let elapsed_ms = frame_start.elapsed().as_secs_f32() * 1000.0;
+        self.last_advance_ms = elapsed_ms;
+        if elapsed_ms > 30.0 {
+            self.cpu_pressure = (self.cpu_pressure + 0.25).min(1.0);
+        } else if elapsed_ms > 16.0 {
+            self.cpu_pressure = (self.cpu_pressure + 0.08).min(1.0);
+        } else if elapsed_ms < 8.0 {
+            self.cpu_pressure = (self.cpu_pressure - 0.04).max(0.0);
         }
         sub_steps
     }
