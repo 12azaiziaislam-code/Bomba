@@ -164,6 +164,22 @@ pub fn draw_villages_and_buildings(
                     Color32::WHITE,
                 );
 
+                // South-facing entrance: the door is a real meeting point for
+                // home-bound citizens, not the building's center.
+                let door = Rect::from_center_size(
+                    bp + Vec2::new(0.0, b_sz.y * 0.33),
+                    Vec2::new((b_sz.x * 0.20).max(2.0), (b_sz.y * 0.24).max(3.0)),
+                );
+                painter.rect_filled(door, 0.0, Color32::from_rgb(52, 32, 18));
+                painter.rect_filled(
+                    Rect::from_center_size(
+                        door.center() + Vec2::new(door.width() * 0.28, 0.0),
+                        Vec2::splat((door.width() * 0.16).max(1.0)),
+                    ),
+                    0.0,
+                    Color32::from_rgb(230, 196, 96),
+                );
+
                 if b.construction_left > 0.0 {
                     let total = b.construction_total.max(0.1);
                     let progress = (1.0 - b.construction_left / total).clamp(0.0, 1.0);
@@ -393,6 +409,10 @@ pub fn draw_humanoids(
     let mut word_labels_drawn = 0usize;
 
     for i in 0..beings.len() {
+        // Citizens who have entered a home are indoors now.
+        if beings.inside_home[i] {
+            continue;
+        }
         let sx = map_rect.left() + beings.x[i] * zoom;
         let sy = map_rect.top() + beings.y[i] * zoom;
         if sx < view_rect.left() - 25.0

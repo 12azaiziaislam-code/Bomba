@@ -447,6 +447,8 @@ impl CivilizationSystem {
                         {
                             b.residents += 1;
                             valid_home = true;
+                            beings.home_x[i] = b.x;
+                            beings.home_y[i] = b.y + b.footprint_tiles * 0.45;
                         }
                     }
                     if !valid_home {
@@ -456,8 +458,9 @@ impl CivilizationSystem {
                         }) {
                             b.residents += 1;
                             beings.home_id[i] = Some(b.id);
+                            // The door is on the south edge, not the center.
                             beings.home_x[i] = b.x;
-                            beings.home_y[i] = b.y;
+                            beings.home_y[i] = b.y + b.footprint_tiles * 0.45;
                         }
                     }
                 }
