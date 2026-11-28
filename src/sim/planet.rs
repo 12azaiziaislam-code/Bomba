@@ -12,6 +12,15 @@ pub const OFFWORLD_H: usize = 200;
 pub const OFFWORLD_TEX_W: usize = OFFWORLD_W * TEX_SCALE;
 pub const OFFWORLD_TEX_H: usize = OFFWORLD_H * TEX_SCALE;
 
+/// Coarse simulation chunk size in tiles.  This intentionally matches the
+/// statistical cohort grid so a dirty chunk can be handed directly to the
+/// off-camera systems.
+pub const CHUNK_TILES: usize = 80;
+pub const CHUNK_COLS: usize = GRID_W / CHUNK_TILES;
+pub const CHUNK_ROWS: usize = GRID_H / CHUNK_TILES;
+pub const CHUNK_COUNT: usize = CHUNK_COLS * CHUNK_ROWS;
+const CHUNK_WORDS: usize = (CHUNK_COUNT + 63) / 64;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Biome {
     DeepOcean,
@@ -113,6 +122,10 @@ pub struct Planet {
     /// Building id occupying each tile (0 = free). This is the authoritative
     /// multi-tile land reservation used for placement and future interiors.
     pub building_id: Vec<u32>,
+    /// Dirty-chunk bitmask.  Terrain consumers (cohorts, future renderers and
+    /// minimaps) can skip chunks that have not changed since the last frame.
+    pub dirty_chunks: Vec<u64>,
+    pub dirty_chunk_count: usize,
     pub land_tiles: usize,
     pub total_biomass: f64,
     pub mean_surface_temp_c: f32,
@@ -308,6 +321,8 @@ impl Planet {
             river,
             hillshade,
             building_id: vec![0; len],
+            dirty_chunks: vec![0; CHUNK_WORDS],
+            dirty_chunk_count: 0,
             land_tiles,
             total_biomass: 0.0,
             mean_surface_temp_c: 15.0,
@@ -432,11 +447,159 @@ impl Planet {
             land_tiles: len,
             total_biomass: len as f64 * 0.5,
             mean_surface_temp_c: 15.0,
+            dirty_chunks: vec![0u64; CHUNK_COUNT.div_ceil(64)],
+            dirty_chunk_count: 0,
         }
     }
 
     pub fn is_water_at(&self, x: f32, y: f32) -> bool {
         self.biome[self.idx_at(x, y)].is_water()
+    }
+
+    /// Coarse chunk index for a world position (x wraps, y clamps).
+    #[inline]
+    pub fn chunk_index_at(&self, x: f32, y: f32) -> usize {
+        let cx = ((x / CHUNK_TILES as f32).floor() as i32)
+            .rem_euclid(CHUNK_COLS as i32) as usize;
+        let cy = ((y / CHUNK_TILES as f32).floor() as i32)
+            .clamp(0, (CHUNK_ROWS - 1) as i32) as usize;
+        cy * CHUNK_COLS + cx
+    }
+
+    #[inline]
+    pub fn is_chunk_dirty(&self, chunk: usize) -> bool {
+        if chunk >= CHUNK_COUNT {
+            return false;
+        }
+        (self.dirty_chunks[chunk / 64] & (1u64 << (chunk % 64))) != 0
+    }
+
+    #[inline]
+    pub fn mark_chunk_dirty(&mut self, chunk: usize) {
+        if chunk >= CHUNK_COUNT {
+            return;
+        }
+        let word = chunk / 64;
+        let bit = 1u64 << (chunk % 64);
+        if (self.dirty_chunks[word] & bit) == 0 {
+            self.dirty_chunks[word] |= bit;
+            self.dirty_chunk_count += 1;
+        }
+    }
+
+    #[inline]
+    pub fn mark_chunk_dirty_at(&mut self, x: f32, y: f32) {
+        let chunk = self.chunk_index_at(x, y);
+        self.mark_chunk_dirty(chunk);
+    }
+
+    /// Snapshot of dirty chunk indices.  Consumers should clear the map after
+    /// processing (or use it as a hint and rely on `last_update_day` for
+    /// correctness in the cohort layers).
+    pub fn dirty_chunk_indices(&self) -> Vec<usize> {
+        let mut out = Vec::with_capacity(self.dirty_chunk_count);
+        for word in 0..self.dirty_chunks.len() {
+            let mut bits = self.dirty_chunks[word];
+            while bits != 0 {
+                let bit = bits.trailing_zeros() as usize;
+                let idx = word * 64 + bit;
+                if idx < CHUNK_COUNT {
+                    out.push(idx);
+                }
+                bits &= bits - 1;
+            }
+        }
+        out
+    }
+
+    pub fn clear_dirty_chunks(&mut self) {
+        self.dirty_chunks.fill(0);
+        self.dirty_chunk_count = 0;
+    }
+
+    /// Cheap coarse sample of one statistical region.  Returns
+    /// `(land_fraction, mean_carrying_capacity, mean_biomass)` and samples a
+    /// bounded grid so even a huge region costs only a few hundred reads.
+    pub fn cohort_region_sample(&self, region: usize) -> (f32, f32, f32) {
+        let cx = region % CHUNK_COLS;
+        let cy = (region / CHUNK_COLS).min(CHUNK_ROWS - 1);
+        let x0 = cx * CHUNK_TILES;
+        let y0 = cy * CHUNK_TILES;
+        let stride = 8usize;
+        let mut land = 0usize;
+        let mut samples = 0usize;
+        let mut cap_sum = 0.0f32;
+        let mut bio_sum = 0.0f32;
+        let mut y = y0;
+        while y < y0 + CHUNK_TILES && y < GRID_H {
+            let mut x = x0;
+            while x < x0 + CHUNK_TILES && x < GRID_W {
+                let idx = y * GRID_W + x;
+                samples += 1;
+                let b = self.biome[idx];
+                if !b.is_water() {
+                    land += 1;
+                    cap_sum += b.carrying_capacity();
+                    bio_sum += self.biomass[idx];
+                }
+                x += stride;
+            }
+            y += stride;
+        }
+        if samples == 0 {
+            return (0.0, 0.0, 0.0);
+        }
+        let land_fraction = land as f32 / samples as f32;
+        let mean_cap = if land > 0 {
+            cap_sum / land as f32
+        } else {
+            0.0
+        };
+        let mean_bio = if land > 0 {
+            bio_sum / land as f32
+        } else {
+            0.0
+        };
+        (land_fraction, mean_cap, mean_bio)
+    }
+
+    /// Apply aggregate grazing pressure over a whole region.  This lets
+    /// off-camera cohorts affect the same biomass field as nearby agents
+    /// without iterating all 6400 tiles at full frequency.
+    pub fn graze_region(&mut self, region: usize, amount: f32) -> f32 {
+        if amount <= 0.0 {
+            return 0.0;
+        }
+        let cx = region % CHUNK_COLS;
+        let cy = (region / CHUNK_COLS).min(CHUNK_ROWS - 1);
+        let x0 = cx * CHUNK_TILES;
+        let y0 = cy * CHUNK_TILES;
+        let stride = 4usize;
+        let mut land_tiles: Vec<usize> = Vec::new();
+        let mut y = y0;
+        while y < y0 + CHUNK_TILES && y < GRID_H {
+            let mut x = x0;
+            while x < x0 + CHUNK_TILES && x < GRID_W {
+                let idx = y * GRID_W + x;
+                if !self.biome[idx].is_water() && self.biomass[idx] > 0.0 {
+                    land_tiles.push(idx);
+                }
+                x += stride;
+            }
+            y += stride;
+        }
+        if land_tiles.is_empty() {
+            return 0.0;
+        }
+        let per_tile = amount / land_tiles.len() as f32;
+        let mut eaten_total = 0.0f32;
+        for idx in land_tiles {
+            let eaten = self.biomass[idx].min(per_tile);
+            self.biomass[idx] -= eaten;
+            eaten_total += eaten;
+        }
+        self.mark_chunk_dirty(region);
+        eaten_total
     }
 
     pub fn footprint_blocked(&self, cx: f32, cy: f32, size: f32) -> bool {
@@ -527,6 +690,9 @@ impl Planet {
         let avail = self.biomass[idx];
         let eaten = avail.min(amount);
         self.biomass[idx] = avail - eaten;
+        if eaten > 0.0 {
+            self.mark_chunk_dirty_at(x, y);
+        }
         // Overgrazing pressure is concentrated when the soil is already dry.
         // This is a coarse stocking-pressure proxy, not a herd model, but it
         // gives a slow feedback from heavy foraging to desertification.
@@ -543,6 +709,7 @@ impl Planet {
         let idx = self.idx_at(x, y);
         if !self.biome[idx].is_water() && !self.river[idx] {
             self.road[idx] = self.road[idx].saturating_add(4);
+            self.mark_chunk_dirty_at(x, y);
         }
     }
 
