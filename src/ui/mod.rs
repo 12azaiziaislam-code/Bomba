@@ -53,6 +53,10 @@ enum AppScreen {
     Playing,
 }
 
+fn world_checkpoint_path() -> std::path::PathBuf {
+    crate::sim::persistence::default_path().with_file_name("world.bin")
+}
+
 pub struct GenesisApp {
     screen: AppScreen,
     menu_cfg: MenuSettings,
@@ -169,8 +173,11 @@ impl GenesisApp {
     fn launch_world(&mut self, fresh: bool) {
         self.menu_cfg.normalize();
         let seed = self.menu_cfg.seed;
+        let world = world_checkpoint_path();
         self.sim = if fresh {
             Simulation::new_fresh(seed)
+        } else if world.exists() {
+            Simulation::load_world(&world).unwrap_or_else(|_| Simulation::new(seed))
         } else {
             Simulation::new(seed)
         };
@@ -379,6 +386,7 @@ impl eframe::App for GenesisApp {
                     .on_hover_text("Save learning and return to the main menu")
                     .clicked()
                 {
+                    let _ = self.sim.save_world(world_checkpoint_path());
                     let _ = self.sim.save_learning();
                     self.remember_runtime_settings();
                     self.sim.paused = true;
@@ -967,6 +975,7 @@ impl eframe::App for GenesisApp {
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        let _ = self.sim.save_world(world_checkpoint_path());
         let _ = self.sim.save_learning();
         if self.screen == AppScreen::Playing {
             self.remember_runtime_settings();
@@ -988,10 +997,7 @@ impl GenesisApp {
         }
         if self.earth_texture.is_none() || self.tex_dirty_timer >= 0.9 {
             self.tex_dirty_timer = 0.0;
-            let rgba = self
-                .sim
-                .planet
-                .render_rgba(0.6, 0.0, MapOverlay::Biome);
+            let rgba = self.sim.planet.render_rgba(0.6, 0.0, MapOverlay::Biome);
             let img = ColorImage::from_rgba_unmultiplied([TEX_W, TEX_H], &rgba);
             match &mut self.earth_texture {
                 Some(tex) => tex.set(img, TextureOptions::NEAREST),
@@ -1263,7 +1269,8 @@ impl GenesisApp {
             let frame = ((t * 6.0) as usize) % 2;
             let citizen_pos = Pos2::new(rect.left() + walk_u * rect.width(), y_ground - 6.0);
             painter.image(
-                at.humanoid_tex(TechEra::Metallurgy, CultureStyle::Timberland, frame).id(),
+                at.humanoid_tex(TechEra::Metallurgy, CultureStyle::Timberland, frame)
+                    .id(),
                 Rect::from_center_size(citizen_pos, Vec2::new(20.0, 28.0)),
                 UV_NORMAL,
                 Color32::WHITE,
@@ -1333,10 +1340,14 @@ impl GenesisApp {
     fn draw_menu(&mut self, ctx: &egui::Context) {
         self.ensure_menu_earth_preview(ctx);
 
-        let has_save = crate::sim::persistence::default_path()
+        let has_save = world_checkpoint_path()
             .metadata()
             .map(|m| m.is_file() && m.len() > 0)
-            .unwrap_or(false);
+            .unwrap_or(false)
+            || crate::sim::persistence::default_path()
+                .metadata()
+                .map(|m| m.is_file() && m.len() > 0)
+                .unwrap_or(false);
         let mut start_new_world = false;
         let mut continue_world = false;
 
@@ -1739,7 +1750,10 @@ impl GenesisApp {
         let before = self.menu_cfg.clone();
         egui::Frame::NONE
             .fill(Color32::from_rgba_unmultiplied(10, 17, 32, 236))
-            .stroke(Stroke::new(1.2, Color32::from_rgba_unmultiplied(88, 166, 224, 145)))
+            .stroke(Stroke::new(
+                1.2,
+                Color32::from_rgba_unmultiplied(88, 166, 224, 145),
+            ))
             .corner_radius(egui::CornerRadius::same(12))
             .inner_margin(egui::Margin::same(18))
             .show(ui, |ui| {
