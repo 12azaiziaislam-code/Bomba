@@ -1,3 +1,4 @@
+use crate::sim::aftermath::{TribeFall, MAX_TRIBE_FALLS};
 use crate::sim::autonomy::{Aspiration, Goal, Outcome};
 use crate::sim::beings::{BeingsWorld, Personality};
 use crate::sim::brain::Discovery;
@@ -1844,6 +1845,10 @@ pub struct CivilizationSystem {
     next_event_id: u32,
     event_cooldown_days: f32,
     public_rng: StdRng,
+    /// Settlements removed because their last member died or left. Consumed by
+    /// `Simulation` for the afterlife chronicle. In-memory only, bounded, and
+    /// deliberately outside the save stream.
+    pub recent_extinctions: VecDeque<TribeFall>,
 }
 
 impl CivilizationSystem {
@@ -1886,6 +1891,7 @@ impl CivilizationSystem {
             next_event_id: 1,
             event_cooldown_days: 3.0,
             public_rng: StdRng::seed_from_u64(seed ^ 0xF3E5_71A2),
+            recent_extinctions: VecDeque::with_capacity(2),
         }
     }
 
@@ -2054,6 +2060,21 @@ impl CivilizationSystem {
             }
         }
 
+        let falling: Vec<(u32, String, f32, f32, u32, u32, f32)> = self
+            .tribes
+            .iter()
+            .map(|t| {
+                (
+                    t.id,
+                    t.name.clone(),
+                    t.center_x,
+                    t.center_y,
+                    t.member_count as u32,
+                    t.buildings.len() as u32,
+                    t.food_stock,
+                )
+            })
+            .collect();
         self.tribes.retain(|t| {
             if t.member_count > 0 {
                 return true;
@@ -2064,6 +2085,26 @@ impl CivilizationSystem {
             }
             false
         });
+        // Hand the vanished settlements to the aftermath layer. This is the
+        // only place where "the last member is gone" is authoritative.
+        for (id, name, x, y, members, buildings, food) in falling {
+            if self.tribes.iter().any(|t| t.id == id) {
+                continue;
+            }
+            if self.recent_extinctions.len() >= MAX_TRIBE_FALLS {
+                self.recent_extinctions.pop_front();
+            }
+            self.recent_extinctions.push_back(TribeFall {
+                year,
+                id,
+                name,
+                x,
+                y,
+                members,
+                buildings,
+                food,
+            });
+        }
         let live_tribe_ids: Vec<u32> = self.tribes.iter().map(|t| t.id).collect();
         self.knowledge.retain_tribes(&live_tribe_ids);
         self.civ_requirements.retain(&live_tribe_ids);
