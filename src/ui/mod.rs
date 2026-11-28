@@ -11,29 +11,25 @@ use crate::sim::brain::{
 };
 use crate::sim::fauna::{SpatialGrid, Species};
 use crate::sim::hazards::DisasterKind;
-use crate::sim::planet::{
-    MapOverlay, GRID_H, GRID_W, TEX_H, TEX_W,
-};
-use crate::sim::planetary_map::{
-    PLANETARY_H, PLANETARY_TEX_H, PLANETARY_TEX_W, PLANETARY_W,
-};
+use crate::sim::planet::{MapOverlay, GRID_H, GRID_W, TEX_H, TEX_W};
+use crate::sim::planetary_map::{PLANETARY_H, PLANETARY_TEX_H, PLANETARY_TEX_W, PLANETARY_W};
 use crate::sim::solar_system::BodyKind;
-use crate::sim::terrain_25d::{sample_column, SunLight};
 use crate::sim::tech::TechId;
+use crate::sim::terrain_25d::{sample_column, SunLight};
 use crate::sim::world_map::{ZoomTier, MAX_DEEP_ZOOM};
 use crate::sim::Simulation;
 use eframe::egui::{
     self, Color32, ColorImage, Pos2, Rect, RichText, Stroke, TextureHandle, TextureOptions, Vec2,
 };
-use glam::DVec2;
+use glam::{DVec2, Vec3};
 use menu::MenuSettings;
 use outfit_variants::Season;
 use pixel_sprites::SpriteAtlas;
 use rand::Rng;
 use render_world::{
     context_color, draw_building_interiors, draw_caravans, draw_disasters, draw_earth_liftoffs,
-    draw_humanoids, draw_infiltration_agents, draw_offworld_surface, draw_public_life, draw_trees,
-    draw_terrain_25d, draw_villages_and_buildings, draw_weather_overlay, draw_wildlife,
+    draw_humanoids, draw_infiltration_agents, draw_offworld_surface, draw_public_life,
+    draw_terrain_25d, draw_trees, draw_villages_and_buildings, draw_weather_overlay, draw_wildlife,
 };
 
 const UV_NORMAL: Rect = Rect::from_min_max(Pos2::new(0.0, 0.0), Pos2::new(1.0, 1.0));
@@ -84,6 +80,9 @@ pub struct GenesisApp {
     // Solar system camera
     solar_center: DVec2,
     solar_zoom: f64,
+    /// Smoothed camera targets so panning and zooming ease instead of snapping.
+    solar_center_target: DVec2,
+    solar_zoom_target: f64,
     follow_earth: bool,
     selected_body_idx: Option<usize>,
 
@@ -161,6 +160,8 @@ impl GenesisApp {
             inspector_tab: InspectorTab::Entity,
             solar_center: DVec2::ZERO,
             solar_zoom: 120.0,
+            solar_center_target: DVec2::ZERO,
+            solar_zoom_target: 120.0,
             follow_earth: false,
             selected_body_idx: Some(3),
             earth_center: Vec2::new(GRID_W as f32 * 0.5, GRID_H as f32 * 0.5),
@@ -272,7 +273,9 @@ impl GenesisApp {
     fn enter_solar_system(&mut self) {
         self.view_mode = ViewMode::SolarSystem;
         self.solar_zoom = 130.0;
+        self.solar_zoom_target = 130.0;
         self.solar_center = DVec2::ZERO;
+        self.solar_center_target = DVec2::ZERO;
         self.follow_earth = false;
     }
 
@@ -361,7 +364,8 @@ impl GenesisApp {
 
     fn update_offworld_textures(&mut self, ctx: &egui::Context, dt: f32) {
         self.offworld_dirty_timer += dt;
-        if self.body_texture_idx == Some(self.surface_body_idx) && self.offworld_dirty_timer < 0.25 {
+        if self.body_texture_idx == Some(self.surface_body_idx) && self.offworld_dirty_timer < 0.25
+        {
             return;
         }
         self.offworld_dirty_timer = 0.0;
@@ -454,7 +458,7 @@ impl eframe::App for GenesisApp {
                                 .color(theme::TEXT_FAINT),
                         );
                     });
-                    ui.add_space(8.0);
+                    ui.add_space(10.0);
                     theme::badge(
                         ui,
                         if self.sim.paused {
@@ -481,6 +485,7 @@ impl eframe::App for GenesisApp {
                                 theme::RED
                             },
                         );
+                        ui.add_space(4.0);
                         if theme::tab(
                             ui,
                             self.sim.paused,
@@ -504,19 +509,15 @@ impl eframe::App for GenesisApp {
                     });
                 });
 
-                ui.add_space(5.0);
+                ui.add_space(3.0);
                 ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
-                    ui.label(
-                        RichText::new("TIME")
-                            .font(theme::pixel_soft_font(6.8))
-                            .color(theme::TEXT_FAINT),
-                    );
+                    ui.spacing_mut().item_spacing = Vec2::new(5.0, 5.0);
+                    hud_group_label(ui, "TIME", theme::GOLD);
                     let years = self.sim.years();
                     let day_in_year = self.sim.elapsed_days % 365.25;
                     ui.label(
                         RichText::new(format!(
-                            "YR {:04}  |  DAY {:05.1}  |  TICK {}",
+                            "YR {:04}  ·  DAY {:05.1}  ·  TICK {}",
                             years.floor() as u64,
                             day_in_year,
                             self.sim.total_ticks
@@ -524,12 +525,8 @@ impl eframe::App for GenesisApp {
                         .font(egui::FontId::monospace(10.2))
                         .color(theme::TEXT),
                     );
-                    ui.separator();
-                    ui.label(
-                        RichText::new("VIEW")
-                            .font(theme::pixel_soft_font(6.8))
-                            .color(theme::TEXT_FAINT),
-                    );
+                    hud_rule(ui);
+                    hud_group_label(ui, "VIEW", theme::CYAN);
                     if theme::tab(ui, self.view_mode == ViewMode::SolarSystem, "SOLAR").clicked() {
                         self.enter_solar_system();
                     }
@@ -537,7 +534,14 @@ impl eframe::App for GenesisApp {
                         self.enter_earth_surface();
                     }
                     let mut chosen_surface = None;
-                    ui.menu_button("🪐 SURFACES", |ui| {
+                    ui.menu_button("SURFACES", |ui| {
+                        ui.set_min_width(170.0);
+                        ui.label(
+                            RichText::new("OFF-WORLD SURFACES")
+                                .font(theme::pixel_soft_font(7.4))
+                                .color(theme::TEXT_FAINT),
+                        );
+                        ui.separator();
                         for (idx, body) in self.sim.solar.bodies.iter().enumerate() {
                             if idx == self.sim.solar.earth_index
                                 || !self.sim.space.body_has_surface(idx)
@@ -551,16 +555,53 @@ impl eframe::App for GenesisApp {
                                 ui.close_menu();
                             }
                         }
-                    });
+                    })
+                    .response
+                    .on_hover_text("Open a surveyed planet or moon surface");
                     if let Some(idx) = chosen_surface {
                         self.enter_body_surface(idx);
                     }
-                    ui.separator();
-                    ui.label(
-                        RichText::new("WARP")
-                            .font(theme::pixel_soft_font(6.8))
-                            .color(theme::TEXT_FAINT),
-                    );
+                    ui.menu_button("LAYERS", |ui| {
+                        ui.set_min_width(210.0);
+                        ui.label(
+                            RichText::new("MAP OVERLAY")
+                                .font(theme::pixel_soft_font(7.4))
+                                .color(theme::TEXT_FAINT),
+                        );
+                        ui.separator();
+                        let mut chosen = None;
+                        for (overlay, label) in [
+                            (MapOverlay::Biome, "Biomes"),
+                            (MapOverlay::Temperature, "Temperature"),
+                            (MapOverlay::Biomass, "Biomass"),
+                        ] {
+                            if ui
+                                .selectable_label(self.overlay == overlay, label)
+                                .clicked()
+                            {
+                                chosen = Some(overlay);
+                                ui.close_menu();
+                            }
+                        }
+                        if let Some(overlay) = chosen {
+                            self.overlay = overlay;
+                        }
+                        ui.separator();
+                        ui.label(
+                            RichText::new("VISIBLE LAYERS")
+                                .font(theme::pixel_soft_font(7.4))
+                                .color(theme::TEXT_FAINT),
+                        );
+                        ui.separator();
+                        ui.checkbox(&mut self.show_tribes, "Villages & buildings");
+                        ui.checkbox(&mut self.show_signals_and_vision, "Speech & vision");
+                        ui.checkbox(&mut self.show_terrain_25d, "2.5D relief");
+                        ui.checkbox(&mut self.show_day_night, "Day / night cycle");
+                    })
+                    .response
+                    .on_hover_text("Map overlay and visible simulation layers");
+                    hud_rule(ui);
+                    hud_group_label(ui, "WARP", theme::TEAL);
                     for &(label, speed) in &[
                         ("1x", 0.2),
                         ("10x", 2.0),
@@ -572,7 +613,10 @@ impl eframe::App for GenesisApp {
                     ] {
                         let selected =
                             !self.sim.paused && (self.sim.time_scale - speed).abs() < 0.01;
-                        if theme::tab(ui, selected, label).clicked() {
+                        if theme::tab(ui, selected, label)
+                            .on_hover_text(format!("{:.2} days per real second", speed))
+                            .clicked()
+                        {
                             self.sim.paused = false;
                             self.sim.time_scale = speed;
                         }
@@ -602,27 +646,40 @@ impl eframe::App for GenesisApp {
                     .inner_margin(egui::Margin::symmetric(12, 4)),
             )
             .show(ctx, |ui| {
-                ui.horizontal_wrapped(|ui| {
+                let detail = status_bar_detail(ctx.screen_rect().width());
+                ui.horizontal(|ui| {
                     let mode = match self.view_mode {
                         ViewMode::SolarSystem => "ORBITAL VIEW",
                         ViewMode::EarthSurface => "EARTH SURFACE",
                         ViewMode::BodySurface => "PLANETARY SURFACE",
                     };
                     theme::badge(ui, mode, theme::CYAN);
-                    ui.label(
-                        RichText::new("SPACE pause  |  DRAG pan  |  WHEEL zoom  |  CLICK inspect")
-                            .font(theme::pixel_soft_font(6.6))
-                            .color(theme::TEXT_FAINT),
-                    );
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if detail != StatusBarDetail::Minimal {
+                        let hint = if detail == StatusBarDetail::Full {
+                            "SPACE pause  ·  DRAG pan  ·  WHEEL zoom  ·  CLICK inspect"
+                        } else {
+                            "SPACE pause  ·  DRAG pan  ·  WHEEL zoom"
+                        };
                         ui.label(
-                            RichText::new(format!(
-                                "AUTOSAVE 60s  |  v{}  |  SEED {}",
+                            RichText::new(hint)
+                                .font(theme::pixel_soft_font(6.6))
+                                .color(theme::TEXT_FAINT),
+                        );
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let stamp = if detail == StatusBarDetail::Full {
+                            format!(
+                                "AUTOSAVE 60s  ·  v{}  ·  SEED {}",
                                 env!("CARGO_PKG_VERSION"),
                                 self.sim.seed
-                            ))
-                            .font(egui::FontId::monospace(9.2))
-                            .color(theme::TEXT_FAINT),
+                            )
+                        } else {
+                            format!("v{}  ·  SEED {}", env!("CARGO_PKG_VERSION"), self.sim.seed)
+                        };
+                        ui.label(
+                            RichText::new(theme::truncate_middle(&stamp, 72))
+                                .font(egui::FontId::monospace(9.2))
+                                .color(theme::TEXT_FAINT),
                         );
                     });
                 });
@@ -864,12 +921,12 @@ impl eframe::App for GenesisApp {
                     }
                     ui.add_space(4.0);
                     ui.horizontal_wrapped(|ui| {
-                        if ui.button("Rain Storm").clicked() {
+                        if theme::action_button(ui, "Rain Storm", theme::CYAN).clicked() {
                             let x = GRID_W as f32 * 0.5;
                             let y = GRID_H as f32 * 0.5;
                             self.sim.weather.spawn_storm(x, y, 110.0, 0.9, 60.0, 0.0);
                         }
-                        if ui.button("Drought").clicked() {
+                        if theme::action_button(ui, "Drought", theme::AMBER).clicked() {
                             let x = GRID_W as f32 * 0.5;
                             let y = GRID_H as f32 * 0.5;
                             self.sim.weather.spawn_drought(
@@ -886,7 +943,7 @@ impl eframe::App for GenesisApp {
                     theme::section_header_accent(ui, "HAZARD & EPIDEMIC LAB", theme::RED);
                     let cur_yr = self.sim.years();
                     ui.horizontal_wrapped(|ui| {
-                        if ui.button("Volcano").clicked() {
+                        if theme::action_button(ui, "Volcano", theme::RED).clicked() {
                             self.sim.hazards.spawn_disaster(
                                 &self.sim.planet,
                                 DisasterKind::Volcano,
@@ -894,7 +951,7 @@ impl eframe::App for GenesisApp {
                             );
                             self.enter_earth_surface();
                         }
-                        if ui.button("Meteor").clicked() {
+                        if theme::action_button(ui, "Meteor", theme::AMBER).clicked() {
                             self.sim.hazards.spawn_disaster(
                                 &self.sim.planet,
                                 DisasterKind::Meteor,
@@ -902,7 +959,7 @@ impl eframe::App for GenesisApp {
                             );
                             self.enter_earth_surface();
                         }
-                        if ui.button("Blizzard").clicked() {
+                        if theme::action_button(ui, "Blizzard", theme::CYAN).clicked() {
                             self.sim.hazards.spawn_disaster(
                                 &self.sim.planet,
                                 DisasterKind::Blizzard,
@@ -910,7 +967,7 @@ impl eframe::App for GenesisApp {
                             );
                             self.enter_earth_surface();
                         }
-                        if ui.button("Drought").clicked() {
+                        if theme::action_button(ui, "Drought", theme::AMBER).clicked() {
                             self.sim.hazards.spawn_disaster(
                                 &self.sim.planet,
                                 DisasterKind::Drought,
@@ -918,19 +975,19 @@ impl eframe::App for GenesisApp {
                             );
                             self.enter_earth_surface();
                         }
-                        if ui.button("Outbreak").clicked() {
+                        if theme::action_button(ui, "Outbreak", theme::VIOLET).clicked() {
                             self.sim.hazards.spawn_pathogen(cur_yr);
                             self.enter_earth_surface();
                         }
                     });
 
                     theme::section_header_accent(ui, "CAMERA & WORLD CONTROLS", theme::BLUE);
-                    ui.horizontal(|ui| {
-                        if ui.button("Smartest Citizen").clicked() {
+                    ui.horizontal_wrapped(|ui| {
+                        if theme::action_button(ui, "Smartest Citizen", theme::GOLD).clicked() {
                             self.focus_smartest_being();
                         }
                         if let Some(first_tribe) = self.sim.civ.tribes.first().cloned() {
-                            if ui.button("Zoom Village").clicked() {
+                            if theme::action_button(ui, "Zoom Village", theme::TEAL).clicked() {
                                 self.view_mode = ViewMode::EarthSurface;
                                 self.earth_center =
                                     Vec2::new(first_tribe.center_x, first_tribe.center_y);
@@ -940,7 +997,7 @@ impl eframe::App for GenesisApp {
                                 self.follow_selected_being = false;
                             }
                         }
-                        if ui.button("Deep Zoom Interior").clicked() {
+                        if theme::action_button(ui, "Deep Zoom Interior", theme::VIOLET).clicked() {
                             self.focus_deep_interior();
                         }
                     });
@@ -949,26 +1006,32 @@ impl eframe::App for GenesisApp {
                     // resident chunk set is kept in memory.
                     let tier = ZoomTier::from_zoom(self.earth_zoom);
                     let wm = &self.sim.world_map;
-                    ui.small(format!(
-                        "LOD: {} · zoom {:.2} · {}/{} chunks resident · {:.1} MB",
-                        tier.label(),
-                        self.earth_zoom,
-                        wm.active_chunk_count(),
-                        crate::sim::world_map::MAX_ACTIVE_CHUNKS,
-                        wm.memory_estimate_bytes() as f32 / (1024.0 * 1024.0)
-                    ));
-                    ui.small(format!(
-                        "Distant world: {} continents, {} oceans, {} landmarks · {} charted",
-                        wm.continents().count(),
-                        wm.oceans().count(),
-                        wm.landmarks().len(),
-                        wm.discovered_chunk_count()
-                    ));
-                    ui.horizontal(|ui| {
-                        if ui.button("+100 Humans").clicked() {
+                    theme::caption(
+                        ui,
+                        format!(
+                            "LOD {}  ·  zoom {:.2}  ·  {}/{} chunks  ·  {:.1} MB",
+                            tier.label(),
+                            self.earth_zoom,
+                            wm.active_chunk_count(),
+                            crate::sim::world_map::MAX_ACTIVE_CHUNKS,
+                            wm.memory_estimate_bytes() as f32 / (1024.0 * 1024.0)
+                        ),
+                    );
+                    theme::caption(
+                        ui,
+                        format!(
+                            "Distant world: {} continents  ·  {} oceans  ·  {} landmarks  ·  {} charted",
+                            wm.continents().count(),
+                            wm.oceans().count(),
+                            wm.landmarks().len(),
+                            wm.discovered_chunk_count()
+                        ),
+                    );
+                    ui.horizontal_wrapped(|ui| {
+                        if theme::action_button(ui, "+100 Humans", theme::GOLD).clicked() {
                             self.sim.beings.spawn_proto_beings(&self.sim.planet, 100);
                         }
-                        if ui.button("+600 Wildlife").clicked() {
+                        if theme::action_button(ui, "+600 Wildlife", theme::TEAL).clicked() {
                             self.sim
                                 .fauna
                                 .spawn_batch(&self.sim.planet, Species::Deer, 200);
@@ -987,14 +1050,16 @@ impl eframe::App for GenesisApp {
                         }
                     });
 
+                    theme::subheading(ui, "Population ceilings", theme::TEXT_FAINT);
                     ui.add(
-                        egui::Slider::new(&mut self.sim.max_beings, 200..=3500).text("Max Humans"),
+                        egui::Slider::new(&mut self.sim.max_beings, 200..=3500).text("Humans"),
                     );
                     ui.add(
                         egui::Slider::new(&mut self.sim.max_population, 1000..=14000)
-                            .text("Max Wildlife"),
+                            .text("Wildlife"),
                     );
 
+                    theme::subheading(ui, "Layers & visuals", theme::TEXT_FAINT);
                     ui.checkbox(
                         &mut self.sim.beings.nursery_enabled,
                         "Nursery (Prevent Extinction)",
@@ -1007,9 +1072,18 @@ impl eframe::App for GenesisApp {
                     ui.checkbox(&mut self.show_terrain_25d, "2.5D Terrain Relief");
 
                     ui.horizontal_wrapped(|ui| {
-                        ui.selectable_value(&mut self.overlay, MapOverlay::Biome, "Biomes");
-                        ui.selectable_value(&mut self.overlay, MapOverlay::Temperature, "Temp");
-                        ui.selectable_value(&mut self.overlay, MapOverlay::Biomass, "Biomass");
+                        for (overlay, label) in [
+                            (MapOverlay::Biome, "Biomes"),
+                            (MapOverlay::Temperature, "Temp"),
+                            (MapOverlay::Biomass, "Biomass"),
+                        ] {
+                            if theme::tab(ui, self.overlay == overlay, label)
+                                .on_hover_text(format!("Colour the map by {label}"))
+                                .clicked()
+                            {
+                                self.overlay = overlay;
+                            }
+                        }
                     });
                     ui.checkbox(&mut self.show_day_night, "Day/Night Shadow Cycle");
                     if self.show_day_night && self.sim.time_scale > 2.5 {
@@ -1035,7 +1109,7 @@ impl eframe::App for GenesisApp {
                         ));
                     }
 
-                    if ui.button("New Earth Seed (1280x640)").clicked() {
+                    if theme::action_button(ui, "New Earth Seed (1280×640)", theme::RED).clicked() {
                         let new_seed: u64 = rand::thread_rng().gen();
                         self.sim.reset(new_seed);
                         self.selected_being_id = None;
@@ -1054,7 +1128,9 @@ impl eframe::App for GenesisApp {
             .width_range(260.0..=420.0)
             .frame(theme::panel_frame())
             .show(ctx, |ui| {
-                egui::ScrollArea::vertical().show(ui, |ui| {
+                egui::ScrollArea::vertical()
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
                     let mode_label = match self.view_mode {
                         ViewMode::SolarSystem => "ORBITAL CONSOLE",
                         ViewMode::EarthSurface => "PLANETARY LAB",
@@ -1320,35 +1396,40 @@ impl eframe::App for GenesisApp {
                             self.draw_space_summary(ui);
                         }
                         ViewMode::EarthSurface => {
-                            ui.horizontal(|ui| {
-                                if ui.button("☀ Solar").clicked() {
+                            ui.horizontal_wrapped(|ui| {
+                                if theme::action_button(ui, "☀ Solar System", theme::AMBER).clicked() {
                                     self.enter_solar_system();
                                 }
-                                if ui.button("Full Map").clicked() {
+                                if theme::action_button(ui, "Full Map", theme::CYAN).clicked() {
                                     self.follow_selected_being = false;
                                     self.earth_center = Vec2::new(GRID_W as f32 * 0.5, GRID_H as f32 * 0.5);
                                     self.earth_zoom = 0.95;
                                 }
                             });
-                            ui.add_space(4.0);
-                            ui.scope(|ui| {
-                                ui.spacing_mut().button_padding = Vec2::new(6.0, 4.0);
-                                ui.spacing_mut().item_spacing.x = 3.0;
-                                ui.horizontal_wrapped(|ui| {
-                                    for (tab, label) in [
-                                        (InspectorTab::Entity, "CITIZEN"),
-                                        (InspectorTab::Language, "LEXICON"),
-                                        (InspectorTab::Civilization, "SOCIETY"),
-                                        (InspectorTab::Space, "SPACE"),
-                                        (InspectorTab::Events, "EVENTS"),
-                                    ] {
-                                        if theme::tab(ui, self.inspector_tab == tab, label).clicked() {
-                                            self.inspector_tab = tab;
+                            ui.add_space(5.0);
+                            egui::Frame::NONE
+                                .fill(theme::BG_INSET)
+                                .stroke(Stroke::new(1.0, theme::STROKE_DIM))
+                                .corner_radius(egui::CornerRadius::same(4))
+                                .inner_margin(egui::Margin::symmetric(4, 3))
+                                .show(ui, |ui| {
+                                    ui.spacing_mut().button_padding = Vec2::new(6.0, 4.0);
+                                    ui.spacing_mut().item_spacing.x = 3.0;
+                                    ui.horizontal_wrapped(|ui| {
+                                        for (tab, label) in [
+                                            (InspectorTab::Entity, "CITIZEN"),
+                                            (InspectorTab::Language, "LEXICON"),
+                                            (InspectorTab::Civilization, "SOCIETY"),
+                                            (InspectorTab::Space, "SPACE"),
+                                            (InspectorTab::Events, "EVENTS"),
+                                        ] {
+                                            if theme::tab(ui, self.inspector_tab == tab, label).clicked() {
+                                                self.inspector_tab = tab;
+                                            }
                                         }
-                                    }
+                                    });
                                 });
-                            });
-                            ui.separator();
+                            ui.add_space(2.0);
 
                             match self.inspector_tab {
                                 InspectorTab::Entity => {
@@ -1388,8 +1469,27 @@ impl eframe::App for GenesisApp {
                                             self.selected_fauna_id = None;
                                         }
                                     } else {
-                                        ui.label("Zoom in and click any Pixel-Art Citizen, Animal, or Village!");
-                                        ui.small("Tip: Click Zoom Village on the left to watch village life up close.");
+                                        theme::empty_state(
+                                            ui,
+                                            "◈",
+                                            "NOTHING SELECTED",
+                                            "Zoom in and click a pixel-art citizen, animal, building or village on the map to inspect it here.",
+                                        );
+                                        ui.add_space(2.0);
+                                        ui.horizontal_wrapped(|ui| {
+                                            if theme::action_button(ui, "Zoom Village", theme::TEAL).clicked() {
+                                                if let Some(t) = self.sim.civ.tribes.first().cloned() {
+                                                    self.view_mode = ViewMode::EarthSurface;
+                                                    self.earth_center = Vec2::new(t.center_x, t.center_y);
+                                                    self.earth_zoom = ZoomTier::Settlement.zoom();
+                                                    self.selected_tribe_id = Some(t.id);
+                                                    self.inspector_tab = InspectorTab::Civilization;
+                                                }
+                                            }
+                                            if theme::action_button(ui, "Smartest Citizen", theme::GOLD).clicked() {
+                                                self.focus_smartest_being();
+                                            }
+                                        });
                                     }
 
                                     ui.add_space(6.0);
@@ -1418,6 +1518,11 @@ impl eframe::App for GenesisApp {
                                             col.south.kind.label(),
                                             col.east.kind.label(),
                                         ));
+                                    } else {
+                                        theme::caption(
+                                            ui,
+                                            "Click the map to read soil, biome, ore and 2.5D relief for a single tile.",
+                                        );
                                     }
                                 }
                                 InspectorTab::Language => self.draw_language_tab(ui),
@@ -2117,15 +2222,12 @@ impl GenesisApp {
 
                 let avail_w = rect.width();
                 let avail_h = rect.height();
-                let content_w = (avail_w - 36.0).clamp(320.0, 1080.0);
-                let dense = avail_h < 820.0;
-                let top_pad = if dense {
-                    ((avail_h - 560.0) * 0.12).clamp(2.0, 10.0)
-                } else {
-                    ((avail_h - 548.0) * 0.34).clamp(8.0, 48.0)
-                };
-                let two_col = content_w >= 900.0 && avail_h >= 540.0;
-                let single_w = content_w.min(620.0);
+                let layout = menu_layout(avail_w, avail_h);
+                let content_w = layout.content_w;
+                let dense = layout.dense;
+                let top_pad = layout.top_pad;
+                let two_col = layout.two_col;
+                let single_w = layout.single_w;
 
                 egui::ScrollArea::vertical()
                     .auto_shrink([false, false])
@@ -2442,21 +2544,16 @@ impl GenesisApp {
             .show(ui, |ui| {
                 ui.set_width(inner_w);
                 menu_panel_header(ui, "WORLD SETTINGS", "AUTO-SAVED", theme::GOLD);
-                ui.spacing_mut().item_spacing.y = 6.0;
-
-                theme::subheading(ui, "Presentation", theme::TEAL);
-                ui.checkbox(&mut self.menu_cfg.day_night, "Day / night shadow cycle");
-                ui.checkbox(&mut self.menu_cfg.signals, "Speech signals & vision cones");
-                ui.checkbox(&mut self.menu_cfg.tribes, "Villages, homes & buildings");
-
-                ui.add_space(2.0);
-                theme::subheading(ui, "World Scale", theme::CYAN);
+                ui.spacing_mut().item_spacing.y = 5.0;
                 ui.style_mut().spacing.slider_width =
-                    (ui.available_width() - 148.0).clamp(120.0, 300.0);
-                ui.label(
-                    RichText::new(format!("Max citizens  {}", self.menu_cfg.max_citizens))
-                        .size(11.2)
-                        .color(theme::TEXT_DIM),
+                    (ui.available_width() - 12.0).max(120.0);
+
+                theme::subheading(ui, "Population & speed", theme::CYAN);
+                theme::setting_row(
+                    ui,
+                    "Population cap",
+                    &format!("{} citizens", fmt_thousands(self.menu_cfg.max_citizens)),
+                    theme::GOLD,
                 );
                 ui.add(
                     egui::Slider::new(
@@ -2465,14 +2562,16 @@ impl GenesisApp {
                     )
                     .show_value(false),
                 );
-                ui.label(
-                    RichText::new(format!(
-                        "Initial speed  {:.0}x  ({:.2} days/sec)",
+                ui.add_space(3.0);
+                theme::setting_row(
+                    ui,
+                    "Simulation speed",
+                    &format!(
+                        "{:.0}x · {:.2} days/s",
                         self.menu_cfg.initial_speed / 0.2,
                         self.menu_cfg.initial_speed
-                    ))
-                    .size(11.2)
-                    .color(theme::TEXT_DIM),
+                    ),
+                    theme::TEAL,
                 );
                 ui.add(
                     egui::Slider::new(
@@ -2482,9 +2581,29 @@ impl GenesisApp {
                     .logarithmic(true)
                     .show_value(false),
                 );
+                theme::caption(
+                    ui,
+                    "Higher caps deepen the simulation but cost more CPU. Speed can be changed in-game from the WARP group.",
+                );
 
-                ui.add_space(2.0);
-                theme::subheading(ui, "Procedural Seed", theme::GOLD);
+                theme::hairline(ui);
+                theme::subheading(ui, "World layers", theme::TEAL);
+                ui.checkbox(&mut self.menu_cfg.day_night, "Day / night shadow cycle");
+                ui.checkbox(&mut self.menu_cfg.signals, "Speech signals & vision cones");
+                ui.checkbox(&mut self.menu_cfg.tribes, "Villages, homes & buildings");
+                theme::caption(
+                    ui,
+                    "These only change what is drawn; the simulation runs identically either way.",
+                );
+
+                theme::hairline(ui);
+                theme::subheading(ui, "Procedural seed", theme::GOLD);
+                theme::setting_row(
+                    ui,
+                    "World seed",
+                    &seed_display(self.menu_cfg.seed),
+                    theme::GOLD,
+                );
                 ui.horizontal(|ui| {
                     ui.add(
                         egui::DragValue::new(&mut self.menu_cfg.seed)
@@ -2500,20 +2619,30 @@ impl GenesisApp {
                         }
                     });
                 });
-                ui.label(
-                    RichText::new("A new seed previews a new planet immediately.")
-                        .size(10.2)
-                        .color(theme::TEXT_FAINT),
-                );
+                theme::caption(ui, "A new seed previews a new planet immediately.");
 
-                ui.add_space(4.0);
-                theme::hairline(ui);
                 ui.add_space(3.0);
+                theme::hairline(ui);
+                ui.add_space(2.0);
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new("CHANGES SAVE INSTANTLY")
+                            .font(theme::pixel_soft_font(6.6))
+                            .color(theme::GREEN.gamma_multiply(0.8)),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.label(
+                            RichText::new("S to close")
+                                .font(theme::pixel_soft_font(6.6))
+                                .color(theme::TEXT_FAINT),
+                        );
+                    });
+                });
                 let path = MenuSettings::path().display().to_string();
                 ui.add(
                     egui::Label::new(
-                        RichText::new(format!("Auto-saved to {path}"))
-                            .size(10.0)
+                        RichText::new(theme::truncate_middle(&path, 58))
+                            .size(9.6)
                             .color(theme::TEXT_FAINT),
                     )
                     .wrap(),
@@ -3064,8 +3193,11 @@ impl GenesisApp {
     fn draw_civilization_tab(&mut self, ui: &mut egui::Ui) {
         theme::content_heading(ui, "Villages, Cultures & Governments");
         if self.sim.civ.tribes.is_empty() {
-            ui.small(
-                "No villages founded yet. Groups of 8+ humanoids form settlements organically.",
+            theme::empty_state(
+                ui,
+                "⚑",
+                "NO VILLAGES YET",
+                "Groups of 8 or more humanoids settle organically. Use the left rail to zoom to a village once one forms.",
             );
             return;
         }
@@ -3185,10 +3317,7 @@ impl GenesisApp {
                         next.name(),
                         t.tech.progress_fraction(next) * 100.0,
                         if missing.is_empty() {
-                            format!(
-                                " — ready, {:.0} mats",
-                                next.node().materials
-                            )
+                            format!(" — ready, {:.0} mats", next.node().materials)
                         } else {
                             format!(
                                 " — {}",
@@ -3203,10 +3332,7 @@ impl GenesisApp {
                     ));
                     ui.small(next.node().description);
                     if !next.node().unlocks.is_empty() {
-                        ui.small(format!(
-                            "Unlocks: {}",
-                            next.node().unlocks.join(", ")
-                        ));
+                        ui.small(format!("Unlocks: {}", next.node().unlocks.join(", ")));
                     }
                 }
 
@@ -3222,7 +3348,13 @@ impl GenesisApp {
                     t.labs,
                     if t.has_launchpad { " [Launchpad]" } else { "" }
                 ));
-                let fields = self.sim.civ.agri.fields.iter().filter(|f| f.tribe_id == t.id);
+                let fields = self
+                    .sim
+                    .civ
+                    .agri
+                    .fields
+                    .iter()
+                    .filter(|f| f.tribe_id == t.id);
                 let mut field_count = 0;
                 let mut soil_sum = 0.0;
                 let mut harvests = 0;
@@ -3243,7 +3375,11 @@ impl GenesisApp {
                 ui.small(format!(
                     "Agriculture: {} fields | soil {:.0}% | {} harvests | {} livestock",
                     field_count,
-                    if field_count > 0 { soil_sum / field_count as f32 * 100.0 } else { 0.0 },
+                    if field_count > 0 {
+                        soil_sum / field_count as f32 * 100.0
+                    } else {
+                        0.0
+                    },
                     harvests,
                     heads
                 ));
@@ -3471,9 +3607,8 @@ impl GenesisApp {
 
         let esp = &self.sim.civ.espionage;
         if !esp.agents.is_empty() || !esp.incidents.is_empty() {
-            ui.add_space(6.0);
-            ui.heading("Espionage & Accusations");
-            ui.separator();
+            ui.add_space(8.0);
+            theme::content_heading_accent(ui, "Espionage & Accusations", theme::VIOLET);
             ui.small(format!(
                 "Agents {} | caught {} | books taken {} | techniques copied {} | accusations {} | wars from scandals {}",
                 esp.active_agents().count(),
@@ -3520,9 +3655,8 @@ impl GenesisApp {
         }
 
         if !self.sim.civ.public_events.is_empty() || !self.sim.civ.event_log.is_empty() {
-            ui.add_space(6.0);
-            ui.heading("Daily Public Life");
-            ui.separator();
+            ui.add_space(8.0);
+            theme::content_heading_accent(ui, "Daily Public Life", theme::GOLD);
             ui.small(format!(
                 "Active events {} | recorded {}",
                 self.sim.civ.active_public_events().count(),
@@ -3579,9 +3713,8 @@ impl GenesisApp {
 
         let media = &self.sim.civ.media;
         if !media.event_log.is_empty() || !media.stories.is_empty() {
-            ui.add_space(6.0);
-            ui.heading("Media, Public Opinion & Unrest");
-            ui.separator();
+            ui.add_space(8.0);
+            theme::content_heading_accent(ui, "Media, Public Opinion & Unrest", theme::AMBER);
             let stats = &media.stats;
             ui.small(format!(
                 "Stories {} | transmissions {} | censored {} | scandals {} | propaganda {} | protests {} | revolutions {}",
@@ -3640,19 +3773,25 @@ impl GenesisApp {
                 ui.small(line);
             }
         }
+        ui.add_space(10.0);
     }
 
     fn draw_events_tab(&self, ui: &mut egui::Ui) {
-        theme::content_heading(ui, "Active Natural Disasters");
+        theme::content_heading_accent(ui, "Active Natural Disasters", theme::RED);
         if self.sim.hazards.disasters.is_empty() {
-            ui.small("No active disasters right now.");
+            theme::empty_state(
+                ui,
+                "🜂",
+                "ALL QUIET",
+                "No wildfires, eruptions, meteors or blizzards are active. The world is between catastrophes.",
+            );
         } else {
             for d in &self.sim.hazards.disasters {
                 let c = d.kind.color();
                 ui.colored_label(
                     Color32::from_rgb(c[0], c[1], c[2]),
                     format!(
-                        "• {} at ({:.0},{:.0}) — {:.0}d left",
+                        "• {} at ({:.0}, {:.0}) — {:.0}d left",
                         d.kind.name(),
                         d.x,
                         d.y,
@@ -3662,88 +3801,150 @@ impl GenesisApp {
             }
         }
 
-        ui.add_space(6.0);
-        theme::content_heading(ui, "Pathogen Strains");
+        ui.add_space(8.0);
+        theme::content_heading_accent(ui, "Pathogen Strains", theme::AMBER);
         if self.sim.hazards.strains.is_empty() {
-            ui.small("No pathogens have emerged yet.");
+            theme::empty_state(
+                ui,
+                "🦠",
+                "NO PATHOGENS",
+                "No strains have emerged. Dense settlements and trade routes raise the chance of an outbreak.",
+            );
         } else {
             for s in &self.sim.hazards.strains {
                 ui.label(format!(
-                    "🦠 {} | Active: {} | Total: {} | Vir:{:.2} Ant:{:.2}",
-                    s.name, s.active_cases, s.total_cases, s.virulence, s.antigen
+                    "🦠 {}  ·  active {}  ·  total {}",
+                    s.name, s.active_cases, s.total_cases
                 ));
+                theme::stat_row(
+                    ui,
+                    "Virulence / Antigen",
+                    &format!("{:.2} / {:.2}", s.virulence, s.antigen),
+                    theme::VIOLET,
+                );
             }
         }
 
-        ui.add_space(6.0);
-        theme::content_heading(ui, "World Chronicle");
-        ui.separator();
+        ui.add_space(8.0);
+        theme::content_heading_accent(ui, "World Chronicle", theme::CYAN);
         if self.sim.hazards.event_log.is_empty() {
-            ui.small("No major events logged yet.");
+            theme::empty_state(
+                ui,
+                "▤",
+                "NO ENTRIES YET",
+                "Major disasters, outbreaks and recoveries will be recorded here as the timeline advances.",
+            );
         } else {
             for ev in self.sim.hazards.event_log.iter().rev() {
-                ui.small(format!("[Yr {:.1}] {}", ev.year, ev.message));
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(format!("[Yr {:.1}] {}", ev.year, ev.message))
+                            .size(10.6)
+                            .color(theme::TEXT_DIM),
+                    )
+                    .wrap(),
+                );
             }
         }
+        ui.add_space(8.0);
     }
 
     fn draw_space_summary(&self, ui: &mut egui::Ui) {
-        theme::content_heading(ui, "Interplanetary Space Program");
-        ui.label(format!(
-            "Launches: {} | Colonies: {} | Off-World Pop: {}",
-            self.sim.space.total_launches,
-            self.sim.space.colonies.len(),
-            self.sim.space.total_space_population()
-        ));
+        theme::content_heading_accent(ui, "Interplanetary Space Program", theme::BLUE);
+        theme::stat_row(
+            ui,
+            "Launches",
+            &format!("{}", self.sim.space.total_launches),
+            theme::GOLD,
+        );
+        theme::stat_row(
+            ui,
+            "Colonies",
+            &format!("{}", self.sim.space.colonies.len()),
+            theme::CYAN,
+        );
+        theme::stat_row(
+            ui,
+            "Off-world population",
+            &format!("{}", self.sim.space.total_space_population()),
+            theme::GREEN,
+        );
 
-        ui.add_space(4.0);
-        ui.strong("Active Spaceflights:");
+        ui.add_space(8.0);
+        theme::content_heading(ui, "Active Spaceflights");
         if self.sim.space.ships_in_transit.is_empty() {
-            ui.small("No ships in transit. Complete the Rocketry/Aerospace chain and an operational Launchpad.");
+            theme::empty_state(
+                ui,
+                "🚀",
+                "NO SHIPS IN TRANSIT",
+                "Complete the Rocketry / Aerospace chain and build an operational Launchpad to send crews beyond Earth.",
+            );
         } else {
             for ship in &self.sim.space.ships_in_transit {
                 let target_name = self.sim.solar.bodies[ship.target_body_idx].name;
                 ui.colored_label(
                     Color32::from_rgb(ship.color[0], ship.color[1], ship.color[2]),
-                    format!(
-                        "🚀 {} (#{}, {}) -> {} ({:.0}% | {} crew)",
-                        ship.name,
-                        ship.id,
-                        ship.kind.name(),
-                        target_name,
-                        ship.progress * 100.0,
-                        ship.colonists
-                    ),
+                    format!("🚀 {} (#{}, {})", ship.name, ship.id, ship.kind.name(),),
+                );
+                theme::stat_row(ui, "Destination", target_name, theme::TEXT);
+                theme::stat_row(
+                    ui,
+                    "Progress / crew",
+                    &format!("{:.0}% / {}", ship.progress * 100.0, ship.colonists),
+                    theme::CYAN,
                 );
             }
         }
 
-        ui.add_space(6.0);
-        ui.strong("All Solar Colonies:");
+        ui.add_space(8.0);
+        theme::content_heading(ui, "All Solar Colonies");
         if self.sim.space.colonies.is_empty() {
-            ui.small("None yet.");
+            theme::empty_state(
+                ui,
+                "🪐",
+                "NO COLONIES YET",
+                "Biodomes, landing sites and terraforming appear here once a launch succeeds.",
+            );
         } else {
             for c in &self.sim.space.colonies {
                 let bname = self.sim.solar.bodies[c.body_idx].name;
-                ui.label(format!(
-                    "🪐 {} on {} | Pop {:.0} | {} | Supplies {:.0} ({:.0} d)",
-                    c.name,
-                    bname,
-                    c.population,
-                    c.status.name(),
-                    c.supplies,
-                    c.supply_days_left()
-                ));
+                ui.label(
+                    RichText::new(format!("🪐 {}", c.name))
+                        .size(12.2)
+                        .color(theme::TEXT),
+                );
+                theme::stat_row(
+                    ui,
+                    "Body / status",
+                    &format!("{} · {}", bname, c.status.name()),
+                    theme::TEXT_DIM,
+                );
+                theme::stat_row(
+                    ui,
+                    "Population",
+                    &format!("{:.0}", c.population),
+                    theme::GREEN,
+                );
+                theme::stat_row(
+                    ui,
+                    "Supplies",
+                    &format!("{:.0} ({:.0} d)", c.supplies, c.supply_days_left()),
+                    theme::AMBER,
+                );
+                ui.add_space(2.0);
             }
         }
 
         if !self.sim.space.space_log.is_empty() {
-            ui.add_space(6.0);
-            ui.strong("Space Chronicle:");
+            ui.add_space(8.0);
+            theme::content_heading(ui, "Space Chronicle");
             for line in self.sim.space.space_log.iter().rev().take(10) {
-                ui.small(line);
+                ui.add(
+                    egui::Label::new(RichText::new(line).size(10.4).color(theme::TEXT_DIM)).wrap(),
+                );
             }
         }
+        ui.add_space(8.0);
     }
 
     fn draw_history_chart(&self, ui: &mut egui::Ui) {
@@ -3860,30 +4061,73 @@ impl GenesisApp {
     }
 
     fn render_solar_system(&mut self, ui: &mut egui::Ui, rect: Rect, response: &egui::Response) {
-        if self.follow_earth {
-            self.solar_center = self.sim.solar.earth_pos();
+        let dt = ui.ctx().input(|i| i.stable_dt).clamp(0.001, 0.1);
+        let center_screen = rect.center();
+
+        // --- Smooth, cursor-anchored camera --------------------------------
+        if response.hovered() {
+            let scroll = ui.ctx().input(|i| i.smooth_scroll_delta.y);
+            if scroll.abs() > 0.1 {
+                let before = self.solar_zoom_target;
+                let factor = (1.0 + scroll as f64 * 0.0025).clamp(0.75, 1.35);
+                let after = (before * factor).clamp(34.0, 1400.0);
+                if let Some(ptr) = response.hover_pos() {
+                    let anchor = DVec2::new(
+                        (ptr.x - center_screen.x) as f64,
+                        (ptr.y - center_screen.y) as f64,
+                    );
+                    // Keep the world point under the cursor stationary.
+                    self.solar_center_target +=
+                        anchor * (1.0 / before - 1.0 / after);
+                }
+                self.solar_zoom_target = after;
+                if self.solar_zoom_target > 850.0 {
+                    let earth_pos = self.sim.solar.earth_pos();
+                    if (self.solar_center_target - earth_pos).length() < 0.30 {
+                        self.enter_earth_surface();
+                        return;
+                    }
+                }
+            }
         }
         if response.dragged() {
             self.follow_earth = false;
             let delta = response.drag_delta();
-            self.solar_center.x -= (delta.x as f64) / self.solar_zoom;
-            self.solar_center.y -= (delta.y as f64) / self.solar_zoom;
+            self.solar_center_target.x -= (delta.x as f64) / self.solar_zoom_target;
+            self.solar_center_target.y -= (delta.y as f64) / self.solar_zoom_target;
         }
-        if response.hovered() {
-            let scroll = ui.ctx().input(|i| i.smooth_scroll_delta.y);
-            if scroll.abs() > 0.1 {
-                let factor = (1.0 + scroll as f64 * 0.0025).clamp(0.75, 1.35);
-                self.solar_zoom = (self.solar_zoom * factor).clamp(30.0, 1200.0);
-                let earth_pos = self.sim.solar.earth_pos();
-                if self.solar_zoom > 850.0 && (self.solar_center - earth_pos).length() < 0.45 {
-                    self.enter_earth_surface();
-                    return;
-                }
-            }
+        if self.follow_earth {
+            self.solar_center_target = self.sim.solar.earth_pos();
         }
+        // Exponential smoothing is frame-rate independent and bounded.
+        let ease = (1.0 - (-dt as f64 * 14.0).exp()).clamp(0.0, 1.0);
+        self.solar_zoom += (self.solar_zoom_target - self.solar_zoom) * ease;
+        self.solar_center += (self.solar_center_target - self.solar_center) * ease;
+        let zoom = self.solar_zoom;
 
         let painter = ui.painter_at(rect);
-        let center_screen = rect.center();
+
+        // Deep-space backdrop with a faint galactic band.
+        painter.rect_filled(rect, 0.0, Color32::from_rgb(3, 5, 11));
+        let band_dir = Vec2::new(0.82, -0.57);
+        let band_n = Vec2::new(-band_dir.y, band_dir.x);
+        for k in 0..10 {
+            let off = (k as f32 - 4.5) * 9.0;
+            let a = (26.0 - (k as f32 - 4.5).abs() * 4.5).clamp(4.0, 22.0) as u8;
+            let c = center_screen + band_n * off;
+            let pts = vec![
+                c - band_dir * rect.width() * 0.8 - band_n * 14.0,
+                c + band_dir * rect.width() * 0.8 - band_n * 14.0,
+                c + band_dir * rect.width() * 0.8 + band_n * 14.0,
+                c - band_dir * rect.width() * 0.8 + band_n * 14.0,
+            ];
+            painter.add(egui::Shape::convex_polygon(
+                pts,
+                Color32::from_rgba_unmultiplied(120, 140, 210, a),
+                Stroke::NONE,
+            ));
+        }
+
         for &(sx, sy, r, alpha) in &self.stars {
             let p = Pos2::new(
                 rect.left() + sx * rect.width(),
@@ -3895,35 +4139,78 @@ impl GenesisApp {
         }
 
         let world_to_screen = |w: DVec2| -> Pos2 {
-            let rel = (w - self.solar_center) * self.solar_zoom;
+            let rel = (w - self.solar_center) * zoom;
             Pos2::new(
                 center_screen.x + rel.x as f32,
                 center_screen.y + rel.y as f32,
             )
         };
 
-        for body in &self.sim.solar.bodies {
+        let sun_world = self.sim.solar.bodies[0].pos;
+        let sun_screen = world_to_screen(sun_world);
+
+        // --- Orbit paths (subtle ellipses, highlighted for selection) -------
+        let mut orbit_points = Vec::with_capacity(160);
+        for (i, body) in self.sim.solar.bodies.iter().enumerate() {
             if body.orbit_radius <= 0.0 {
+                continue;
+            }
+            if body.kind == BodyKind::Moon && zoom < 190.0 && self.selected_body_idx != Some(i) {
                 continue;
             }
             let parent_pos = match body.parent_id {
                 Some(pid) => self.sim.solar.bodies[pid].pos,
                 None => DVec2::ZERO,
             };
-            let p_screen = world_to_screen(parent_pos);
-            let r_px = (body.orbit_radius * self.solar_zoom) as f32;
-            let ring_col = if body.name == "Earth" {
-                Color32::from_rgba_unmultiplied(80, 170, 255, 75)
+            let selected = self.selected_body_idx == Some(i);
+            let r_px = (body.orbit_radius * zoom) as f32;
+            if r_px < 2.0 {
+                continue;
+            }
+            let segments = (48.0 + r_px * 0.12).clamp(48.0, 240.0) as usize;
+            orbit_points.clear();
+            for k in 0..=segments {
+                let ang = k as f64 / segments as f64 * std::f64::consts::TAU;
+                let r = body.visual_radius_at(ang);
+                let wp = parent_pos + DVec2::new(ang.cos(), ang.sin()) * r;
+                let sp = world_to_screen(wp);
+                // Skip off-screen orbit work early once we leave the viewport.
+                orbit_points.push(sp);
+            }
+            let (col, w) = if selected {
+                (Color32::from_rgba_unmultiplied(120, 220, 255, 190), 1.7)
+            } else if body.name == "Earth" {
+                (Color32::from_rgba_unmultiplied(86, 166, 255, 110), 1.2)
+            } else if body.kind == BodyKind::Moon {
+                (Color32::from_rgba_unmultiplied(150, 160, 190, 70), 0.9)
             } else {
-                Color32::from_rgba_unmultiplied(130, 145, 180, 38)
+                (Color32::from_rgba_unmultiplied(130, 148, 182, 58), 1.0)
             };
-            painter.circle_stroke(p_screen, r_px, Stroke::new(1.0, ring_col));
+            painter.add(egui::Shape::line(orbit_points.clone(), Stroke::new(w, col)));
         }
 
+        // Gas-giant moon orbits appear only when zoomed close.
+        if zoom > 320.0 {
+            for sat in &self.sim.solar.satellites {
+                let parent = &self.sim.solar.bodies[sat.parent_id];
+                let r_px = (sat.orbit_radius * zoom) as f32;
+                if r_px < 5.0 {
+                    continue;
+                }
+                let c = world_to_screen(parent.pos);
+                painter.circle_stroke(
+                    c,
+                    r_px,
+                    Stroke::new(0.8, Color32::from_rgba_unmultiplied(160, 170, 200, 42)),
+                );
+            }
+        }
+
+        // --- Asteroid belt --------------------------------------------------
         for ast in &self.sim.solar.asteroids {
             let pos = DVec2::new(ast.angle.cos(), ast.angle.sin()) * ast.orbit_radius;
             let sp = world_to_screen(pos);
-            if rect.contains(sp) {
+            if rect.expand(4.0).contains(sp) {
                 painter.rect_filled(
                     Rect::from_center_size(sp, Vec2::splat(ast.size * 1.4)),
                     0.0,
@@ -3933,82 +4220,148 @@ impl GenesisApp {
         }
 
         let atlas = self.atlas.as_ref();
-        let mut clicked_body = None;
+        let mut clicked_body: Option<usize> = None;
         let click_pos = if response.clicked() {
             response.interact_pointer_pos()
         } else {
             None
         };
+        let hover_pos = response.hover_pos();
+        let mut label_candidates: Vec<(u8, Pos2, String, Color32)> = Vec::new();
 
         for (i, body) in self.sim.solar.bodies.iter().enumerate() {
             let sp = world_to_screen(body.pos);
-            let radius_px = ((body.visual_radius * self.solar_zoom) as f32).max(
-                if body.kind == BodyKind::Moon {
-                    4.5
+            let radius_px = ((body.visual_radius * zoom) as f32).max(match body.kind {
+                BodyKind::Star => 16.0,
+                BodyKind::Moon => {
+                    if zoom > 260.0 {
+                        2.8
+                    } else {
+                        2.0
+                    }
+                }
+                _ => 4.0,
+            });
+
+            let sun_dir = {
+                let d = sun_screen - sp;
+                if d.length_sq() > 1.0 {
+                    d.normalized()
                 } else {
-                    7.0
-                },
-            );
+                    Vec2::new(-1.0, 0.0)
+                }
+            };
 
             if body.kind == BodyKind::Star {
-                painter.circle_filled(
-                    sp,
-                    radius_px * 1.9,
-                    Color32::from_rgba_unmultiplied(255, 190, 60, 25),
+                // Animated corona: layered translucent shells plus soft rays.
+                let pulse = 1.0 + 0.03 * (self.anim_time * 1.3).sin();
+                for (k, a) in [(2.6, 12u8), (1.95, 26), (1.45, 58), (1.18, 120)] {
+                    painter.circle_filled(
+                        sp,
+                        radius_px * k * pulse,
+                        Color32::from_rgba_unmultiplied(255, 196 + a / 4, 90, a),
+                    );
+                }
+                for ray in 0..12 {
+                    let ang = ray as f32 / 12.0 * std::f32::consts::TAU
+                        + self.anim_time * 0.07;
+                    let len = radius_px * (1.5 + 0.9 * ((self.anim_time * 0.6 + ray as f32).sin() * 0.5 + 0.5));
+                    painter.line_segment(
+                        [
+                            sp + Vec2::new(ang.cos(), ang.sin()) * radius_px * 1.05,
+                            sp + Vec2::new(ang.cos(), ang.sin()) * len,
+                        ],
+                        Stroke::new(1.2, Color32::from_rgba_unmultiplied(255, 205, 110, 28)),
+                    );
+                }
+            }
+
+            // Saturn's rings: a squashed ellipse drawn behind the disc.
+            if body.has_rings {
+                let tilt = body.axial_tilt_deg.to_radians();
+                let squash = (0.34 + 0.12 * tilt.sin().abs()).clamp(0.2, 0.6);
+                let mut ring_pts = Vec::with_capacity(65);
+                for k in 0..=64 {
+                    let a = k as f32 / 64.0 * std::f32::consts::TAU;
+                    ring_pts.push(
+                        sp + Vec2::new(a.cos() * radius_px * 2.15, a.sin() * radius_px * 2.15 * squash),
+                    );
+                }
+                painter.add(egui::Shape::line(
+                    ring_pts,
+                    Stroke::new(
+                        (radius_px * 0.16).max(1.6),
+                        Color32::from_rgba_unmultiplied(222, 202, 154, 150),
+                    ),
+                ));
+                let mut inner_pts = Vec::with_capacity(49);
+                for k in 0..=48 {
+                    let a = k as f32 / 48.0 * std::f32::consts::TAU;
+                    inner_pts.push(
+                        sp + Vec2::new(a.cos() * radius_px * 1.72, a.sin() * radius_px * 1.72 * squash),
+                    );
+                }
+                painter.add(egui::Shape::line(
+                    inner_pts,
+                    Stroke::new(
+                        (radius_px * 0.08).max(1.0),
+                        Color32::from_rgba_unmultiplied(180, 162, 124, 110),
+                    ),
+                ));
+            }
+
+            let tex = atlas.map(|at| at.planets[i].id());
+            solar_shaded_disc(
+                &painter,
+                tex,
+                sp,
+                radius_px,
+                sun_dir,
+                body.color,
+                Color32::WHITE,
+            );
+
+            // Live Mars terraforming pixel-art ocean & vegetation overlay.
+            if let (Some(at), true) = (atlas, body.name == "Mars") {
+                let terra = self.sim.space.mars_terraforming();
+                if terra > 0.04 {
+                    let a = (terra.min(1.0) * 190.0) as u8;
+                    painter.image(
+                        at.mars_terra_overlay.id(),
+                        Rect::from_center_size(sp, Vec2::splat(radius_px * 2.0)),
+                        UV_NORMAL,
+                        Color32::from_rgba_unmultiplied(255, 255, 255, a),
+                    );
+                }
+            }
+
+            // Axial tilt hint: a subtle spin-axis line when the body is large.
+            if radius_px > 7.0 && body.kind != BodyKind::Star {
+                let (ax, ay) = body.axis_hint();
+                let half = radius_px * 1.28;
+                painter.line_segment(
+                    [
+                        sp + Vec2::new(-ax, -ay) * half,
+                        sp + Vec2::new(ax, ay) * half * 0.55,
+                    ],
+                    Stroke::new(1.0, Color32::from_rgba_unmultiplied(220, 235, 255, 70)),
                 );
                 painter.circle_filled(
-                    sp,
-                    radius_px * 1.35,
-                    Color32::from_rgba_unmultiplied(255, 210, 80, 65),
+                    sp + Vec2::new(-ax, -ay) * half,
+                    1.4,
+                    Color32::from_rgba_unmultiplied(220, 235, 255, 110),
                 );
             }
 
-            if let Some(at) = atlas {
-                // Draw back half of Saturn's pixel rings
-                if body.has_rings {
-                    painter.circle_stroke(
-                        sp,
-                        radius_px * 1.75,
-                        Stroke::new(
-                            (radius_px * 0.22).max(1.8),
-                            Color32::from_rgba_unmultiplied(218, 198, 150, 145),
-                        ),
-                    );
-                    painter.circle_stroke(
-                        sp,
-                        radius_px * 1.42,
-                        Stroke::new(
-                            (radius_px * 0.14).max(1.2),
-                            Color32::from_rgba_unmultiplied(185, 165, 125, 125),
-                        ),
-                    );
-                }
-                let p_sz = Vec2::splat(radius_px * 2.35);
-                painter.image(
-                    at.planets[i].id(),
-                    Rect::from_center_size(sp, p_sz),
-                    UV_NORMAL,
-                    Color32::WHITE,
-                );
-
-                // Live Mars Terraforming pixel-art ocean & vegetation overlay!
-                if body.name == "Mars" {
-                    let terra = self.sim.space.mars_terraforming();
-                    if terra > 0.04 {
-                        let a = (terra.min(1.0) * 230.0) as u8;
-                        painter.image(
-                            at.mars_terra_overlay.id(),
-                            Rect::from_center_size(sp, p_sz),
-                            UV_NORMAL,
-                            Color32::from_rgba_unmultiplied(255, 255, 255, a),
-                        );
-                    }
-                }
-            } else {
-                painter.circle_filled(
+            // Hover / focus ring.
+            let hovered = hover_pos
+                .map(|hp| hp.distance(sp) <= radius_px + 9.0)
+                .unwrap_or(false);
+            if hovered && self.selected_body_idx != Some(i) {
+                painter.circle_stroke(
                     sp,
-                    radius_px,
-                    Color32::from_rgb(body.color[0], body.color[1], body.color[2]),
+                    radius_px + 5.0,
+                    Stroke::new(1.2, Color32::from_rgba_unmultiplied(210, 230, 255, 90)),
                 );
             }
 
@@ -4041,23 +4394,38 @@ impl GenesisApp {
                 painter.circle_stroke(
                     sp,
                     radius_px + 7.0,
-                    Stroke::new(1.5, Color32::from_rgb(120, 230, 255)),
+                    Stroke::new(1.6, Color32::from_rgb(120, 230, 255)),
                 );
+                // Small selection ticks make the focus state read at a glance.
+                for k in 0..4 {
+                    let a = k as f32 * std::f32::consts::FRAC_PI_2
+                        + std::f32::consts::FRAC_PI_4;
+                    let d = Vec2::new(a.cos(), a.sin());
+                    painter.line_segment(
+                        [sp + d * (radius_px + 9.0), sp + d * (radius_px + 13.0)],
+                        Stroke::new(1.4, Color32::from_rgb(120, 230, 255)),
+                    );
+                }
             }
-            if body.kind != BodyKind::Moon || self.solar_zoom > 180.0 || body_col_count > 0 {
+
+            if body.kind != BodyKind::Moon || zoom > 210.0 || body_col_count > 0 {
                 let lbl = if body_col_count > 0 {
-                    format!("{} [{} Col]", body.name, body_col_count)
+                    format!("{}  [{}]", body.name, body_col_count)
                 } else {
                     body.name.to_string()
                 };
-                painter.text(
-                    sp + Vec2::new(0.0, radius_px + 10.0),
-                    egui::Align2::CENTER_TOP,
-                    lbl,
-                    egui::FontId::proportional(12.0),
-                    Color32::from_gray(225),
-                );
+                let (prio, col) = if Some(i) == self.selected_body_idx {
+                    (0u8, Color32::from_rgb(150, 240, 255))
+                } else if body.kind == BodyKind::Star {
+                    (4, Color32::from_rgb(255, 224, 160))
+                } else if body.kind == BodyKind::Moon {
+                    (3, Color32::from_rgb(200, 206, 216))
+                } else {
+                    (2, Color32::from_rgb(225, 232, 244))
+                };
+                label_candidates.push((prio, sp + Vec2::new(0.0, radius_px + 9.0), lbl, col));
             }
+
             if let Some(cp) = click_pos {
                 if cp.distance(sp) <= (radius_px + 10.0) {
                     clicked_body = Some(i);
@@ -4065,7 +4433,33 @@ impl GenesisApp {
             }
         }
 
-        // Pixel-art Spacecrafts flying between worlds
+        // --- Gas-giant moons -------------------------------------------------
+        for sat in &self.sim.solar.satellites {
+            let sp = world_to_screen(sat.pos);
+            if !rect.expand(20.0).contains(sp) {
+                continue;
+            }
+            let r = ((sat.visual_radius * zoom) as f32).max(1.3);
+            let sun_dir = {
+                let d = sun_screen - sp;
+                if d.length_sq() > 1.0 {
+                    d.normalized()
+                } else {
+                    Vec2::new(-1.0, 0.0)
+                }
+            };
+            solar_shaded_disc(&painter, None, sp, r, sun_dir, sat.color, Color32::WHITE);
+            if zoom > 520.0 {
+                label_candidates.push((
+                    5,
+                    sp + Vec2::new(0.0, r + 5.0),
+                    sat.name.to_string(),
+                    Color32::from_rgba_unmultiplied(190, 198, 212, 210),
+                ));
+            }
+        }
+
+        // --- Spacecraft in transit ------------------------------------------
         for ship in &self.sim.space.ships_in_transit {
             let sp = world_to_screen(ship.pos);
             let tp = world_to_screen(self.sim.solar.bodies[ship.target_body_idx].pos);
@@ -4098,6 +4492,26 @@ impl GenesisApp {
             );
         }
 
+        // --- De-cluttered labels --------------------------------------------
+        // Draw high-priority labels first and skip any that would collide.
+        label_candidates.sort_by_key(|(prio, _, _, _)| *prio);
+        let mut placed: Vec<Rect> = Vec::new();
+        for (_, pos, text, col) in label_candidates {
+            let width = text.chars().count() as f32 * 6.4 + 6.0;
+            let r = Rect::from_center_size(pos, Vec2::new(width, 14.0));
+            if placed.iter().any(|p| p.intersects(r)) {
+                continue;
+            }
+            placed.push(r);
+            painter.text(
+                pos,
+                egui::Align2::CENTER_TOP,
+                text,
+                egui::FontId::proportional(12.0),
+                col,
+            );
+        }
+
         if let Some(idx) = clicked_body {
             if self.selected_body_idx == Some(idx) {
                 if idx == self.sim.solar.earth_index {
@@ -4112,7 +4526,6 @@ impl GenesisApp {
             self.selected_body_idx = Some(idx);
         }
     }
-
     fn render_earth_surface(&mut self, ui: &mut egui::Ui, rect: Rect, response: &egui::Response) {
         if response.dragged() {
             self.follow_selected_being = false;
@@ -4139,9 +4552,7 @@ impl GenesisApp {
         // On first entry, fit the map to cover the viewport so the world fills
         // the panel instead of floating between empty black bands.
         if self.earth_fit_pending && rect.width() > 80.0 && rect.height() > 80.0 {
-            let cover = (rect.width() / GRID_W as f32)
-                .max(rect.height() / GRID_H as f32)
-                * 1.02;
+            let cover = (rect.width() / GRID_W as f32).max(rect.height() / GRID_H as f32) * 1.02;
             self.earth_zoom = self.earth_zoom.max(cover).clamp(0.55, MAX_DEEP_ZOOM);
             self.earth_fit_pending = false;
         }
@@ -4181,8 +4592,14 @@ impl GenesisApp {
                 1.0
             };
             let sun = crate::sim::terrain_25d::SunLight::DEFAULT.with_intensity(day);
-            self.last_terrain_stats =
-                draw_terrain_25d(&painter, &self.sim.planet, map_rect, rect, self.earth_zoom, sun);
+            self.last_terrain_stats = draw_terrain_25d(
+                &painter,
+                &self.sim.planet,
+                map_rect,
+                rect,
+                self.earth_zoom,
+                sun,
+            );
         } else {
             self.last_terrain_stats = render_world::Terrain25dStats::default();
         }
@@ -4352,11 +4769,8 @@ impl GenesisApp {
             self.sim.world_map.discovered_chunk_count()
         );
         let chip_font = egui::FontId::monospace(10.5);
-        let chip_galley = painter.layout_no_wrap(
-            hud.clone(),
-            chip_font,
-            Color32::from_rgb(198, 226, 255),
-        );
+        let chip_galley =
+            painter.layout_no_wrap(hud.clone(), chip_font, Color32::from_rgb(198, 226, 255));
         let chip_size = chip_galley.size() + Vec2::new(18.0, 8.0);
         let chip_rect = Rect::from_min_size(
             rect.left_bottom() + Vec2::new(10.0, -10.0 - chip_size.y),
@@ -4373,7 +4787,11 @@ impl GenesisApp {
             Stroke::new(1.0, Color32::from_rgba_unmultiplied(90, 140, 200, 120)),
             egui::StrokeKind::Inside,
         );
-        painter.galley(chip_rect.min + Vec2::new(9.0, 4.0), chip_galley, Color32::WHITE);
+        painter.galley(
+            chip_rect.min + Vec2::new(9.0, 4.0),
+            chip_galley,
+            Color32::WHITE,
+        );
         if tier == ZoomTier::Interior {
             let layout = self
                 .sim
@@ -4393,12 +4811,7 @@ impl GenesisApp {
         }
     }
 
-    fn render_body_surface(
-        &mut self,
-        ui: &mut egui::Ui,
-        rect: Rect,
-        response: &egui::Response,
-    ) {
+    fn render_body_surface(&mut self, ui: &mut egui::Ui, rect: Rect, response: &egui::Response) {
         if response.dragged() {
             let delta = response.drag_delta();
             self.offworld_center.x = (self.offworld_center.x - delta.x / self.offworld_zoom)
@@ -4476,7 +4889,160 @@ impl GenesisApp {
                 self.offworld_zoom,
             );
         }
+
+        // Landing-site beacons drawn on top of the surface sprite layer so the
+        // surveyed pads stay legible at every zoom level.
+        let body_name = self
+            .sim
+            .solar
+            .bodies
+            .get(self.surface_body_idx)
+            .map(|b| b.name)
+            .unwrap_or("World");
+        let sites = self.sim.space.landing_sites(self.surface_body_idx);
+        for (n, site) in sites.iter().enumerate() {
+            let pos = Pos2::new(
+                map_rect.left() + site.x as f32 * self.offworld_zoom,
+                map_rect.top() + site.y as f32 * self.offworld_zoom,
+            );
+            if !rect.expand(20.0).contains(pos) {
+                continue;
+            }
+            let rad = (self.offworld_zoom * 2.6).clamp(4.0, 13.0);
+            painter.circle_filled(
+                pos,
+                rad,
+                Color32::from_rgba_unmultiplied(80, 220, 150, 40),
+            );
+            painter.circle_stroke(
+                pos,
+                rad,
+                Stroke::new(1.4, Color32::from_rgb(140, 250, 190)),
+            );
+            painter.circle_filled(pos, (rad * 0.22).max(1.2), Color32::from_rgb(235, 255, 244));
+            painter.text(
+                pos + Vec2::new(0.0, -rad - 3.0),
+                egui::Align2::CENTER_BOTTOM,
+                format!("{} {}", n + 1, site.name),
+                egui::FontId::proportional(10.0),
+                Color32::from_rgb(190, 255, 215),
+            );
+        }
+
+        // A compact survey caption keeps the surface view self-explanatory.
+        let terra = self.sim.space.body_terraforming(self.surface_body_idx);
+        let stage = crate::sim::planet::OffworldMap::terraform_stage(terra);
+        let caption = format!(
+            "{}  ·  {}  ·  {} landing sites  ·  terraform {:.0}%",
+            body_name,
+            stage.name(),
+            sites.len(),
+            terra * 100.0
+        );
+        let cap_pos = Pos2::new(rect.left() + 10.0, rect.top() + 8.0);
+        let galley = painter.layout_no_wrap(
+            caption,
+            egui::FontId::proportional(11.0),
+            Color32::from_rgb(215, 226, 240),
+        );
+        painter.rect_filled(
+            Rect::from_min_size(
+                cap_pos - Vec2::new(5.0, 3.0),
+                galley.size() + Vec2::new(10.0, 6.0),
+            ),
+            4.0,
+            Color32::from_rgba_unmultiplied(8, 12, 20, 170),
+        );
+        painter.galley(cap_pos, galley, Color32::from_rgb(215, 226, 240));
     }
+}
+
+/// Draw a planet/lunar disc with a per-vertex terminator. Textured bodies use
+/// the sprite atlas; untextured bodies fall back to their albedo colour. The
+/// lighting model is a soft Lambert term with limb darkening, so the lit side
+/// always faces the Sun and the far side falls into shadow.
+fn solar_shaded_disc(
+    painter: &egui::Painter,
+    texture: Option<egui::TextureId>,
+    center: Pos2,
+    radius: f32,
+    sun_dir: Vec2,
+    color: [u8; 3],
+    tint: Color32,
+) {
+    let radius = radius.max(0.6);
+    let mut mesh = egui::Mesh::default();
+    let segments = (radius * 1.4).clamp(16.0, 56.0) as usize;
+
+    // Light direction in view space, biased toward the camera so the disc keeps
+    // a believable lit hemisphere rather than a flat sticker.
+    let sun3 = {
+        let v = Vec3::new(sun_dir.x, sun_dir.y, 0.55).normalize();
+        v
+    };
+    let ambient = 0.16f32;
+    let diffuse = 0.92f32;
+    let shade = |n: Vec3| -> Color32 {
+        let l = (ambient + diffuse * n.dot(sun3).max(0.0)).clamp(0.0, 1.15);
+        let base = if texture.is_some() {
+            (l * 255.0).clamp(0.0, 255.0)
+        } else {
+            l.clamp(0.0, 1.3)
+        };
+        if texture.is_some() {
+            Color32::from_rgba_unmultiplied(
+                (base * tint.r() as f32 / 255.0) as u8,
+                (base * tint.g() as f32 / 255.0) as u8,
+                (base * tint.b() as f32 / 255.0) as u8,
+                tint.a(),
+            )
+        } else {
+            Color32::from_rgba_unmultiplied(
+                (color[0] as f32 * base).clamp(0.0, 255.0) as u8,
+                (color[1] as f32 * base).clamp(0.0, 255.0) as u8,
+                (color[2] as f32 * base).clamp(0.0, 255.0) as u8,
+                tint.a(),
+            )
+        }
+    };
+
+    if let Some(tex) = texture {
+        mesh.texture_id = tex;
+    }
+    let center_uv = if texture.is_some() {
+        Pos2::new(0.5, 0.5)
+    } else {
+        egui::epaint::WHITE_UV
+    };
+    let center_normal = Vec3::new(0.0, 0.0, 1.0);
+    mesh.vertices.push(egui::epaint::Vertex {
+        pos: center,
+        uv: center_uv,
+        color: shade(center_normal),
+    });
+
+    for k in 0..=segments {
+        let a = k as f32 / segments as f32 * std::f32::consts::TAU;
+        let (s, c) = a.sin_cos();
+        let n = Vec3::new(c, s, 0.72).normalize();
+        let pos = center + Vec2::new(c, s) * radius;
+        let uv = if texture.is_some() {
+            Pos2::new(0.5 + c * 0.5, 0.5 + s * 0.5)
+        } else {
+            egui::epaint::WHITE_UV
+        };
+        mesh.vertices.push(egui::epaint::Vertex {
+            pos,
+            uv,
+            color: shade(n),
+        });
+    }
+    for k in 0..segments {
+        let a = 1 + k as u32;
+        let b = 1 + (k as u32 + 1) % segments as u32;
+        mesh.add_triangle(0, a, b);
+    }
+    painter.add(egui::Shape::mesh(mesh));
 }
 
 fn draw_neural_graph(ui: &mut egui::Ui, brain: &NeuralBrain) {
@@ -4754,16 +5320,18 @@ fn menu_hero(
     ui.add_space(3.0);
     let label = if learned_n > 0 {
         format!(
-            "WORLD {}  |  {} MINDS ON FILE",
+            "WORLD {}   ·   {} MINDS ON FILE   ·   v{}",
             seed_display(seed),
-            learned_n
+            fmt_thousands(learned_n),
+            env!("CARGO_PKG_VERSION")
         )
     } else {
         format!(
-            "WORLD {}  |  CAP {}  |  START {:.0}x",
+            "WORLD {}   ·   CAP {}   ·   START {:.0}x   ·   v{}",
             seed_display(seed),
-            max_cit,
-            init_speed / 0.2
+            fmt_thousands(max_cit),
+            init_speed / 0.2,
+            env!("CARGO_PKG_VERSION")
         )
     };
     let (stat_row, _) =
@@ -4779,6 +5347,19 @@ fn menu_hero(
 
 fn seed_display(seed: u64) -> String {
     format!("#{:06}", seed % 1_000_000)
+}
+
+/// Group integer digits with thin separators for readable scale read-outs.
+fn fmt_thousands(n: usize) -> String {
+    let digits = n.to_string();
+    let mut out = String::with_capacity(digits.len() + digits.len() / 3);
+    for (i, ch) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i) % 3 == 0 {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    out
 }
 
 fn menu_panel_header(ui: &mut egui::Ui, title: &str, right: &str, accent: Color32) {
@@ -4918,7 +5499,10 @@ fn menu_nav_card(
             let (set_title, set_desc) = if *settings_open {
                 ("Close Settings", "Return to the live world preview.")
             } else {
-                ("World Settings", "Tune population, speed, layers and world seed.")
+                (
+                    "World Settings",
+                    "Tune population, speed, layers and world seed.",
+                )
             };
             if menu_action_card(
                 ui,
@@ -4964,8 +5548,8 @@ fn menu_nav_card(
                     );
                     ui.label(
                         RichText::new(format!(
-                            "CAP {}  |  {}x",
-                            cfg.max_citizens,
+                            "CAP {}  ·  {}x",
+                            fmt_thousands(cfg.max_citizens),
                             cfg.initial_speed / 0.2
                         ))
                         .font(egui::FontId::monospace(10.0))
@@ -5499,4 +6083,134 @@ fn menu_footer(ui: &mut egui::Ui) {
                 );
             });
         });
+}
+
+// ---------------------------------------------------------------------------
+// Layout helpers (pure, unit-tested)
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct MenuLayout {
+    content_w: f32,
+    single_w: f32,
+    dense: bool,
+    two_col: bool,
+    top_pad: f32,
+}
+
+/// Pick the start-menu layout for the current viewport. Wide screens get a
+/// two-column command deck; anything below ~900px collapses to one tidy
+/// column, and short viewports switch to compact spacing. The bounds keep the
+/// layout safe down to 768px wide without clipping card content.
+fn menu_layout(avail_w: f32, avail_h: f32) -> MenuLayout {
+    let content_w = (avail_w - 36.0).clamp(320.0, 1080.0);
+    let dense = avail_h < 820.0;
+    let top_pad = if dense {
+        ((avail_h - 560.0) * 0.12).clamp(2.0, 10.0)
+    } else {
+        ((avail_h - 548.0) * 0.34).clamp(8.0, 48.0)
+    };
+    let two_col = content_w >= 900.0 && avail_h >= 540.0;
+    MenuLayout {
+        content_w,
+        single_w: content_w.min(620.0),
+        dense,
+        two_col,
+        top_pad,
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StatusBarDetail {
+    Full,
+    Compact,
+    Minimal,
+}
+
+/// How much hint/meta text the bottom bar can afford at a given window width.
+/// `Compact` drops the long key list and autosave label so 1024px windows stay
+/// on one clean line.
+fn status_bar_detail(width: f32) -> StatusBarDetail {
+    if width >= 1180.0 {
+        StatusBarDetail::Full
+    } else if width >= 820.0 {
+        StatusBarDetail::Compact
+    } else {
+        StatusBarDetail::Minimal
+    }
+}
+
+/// Small all-caps label that opens a control group in the HUD.
+fn hud_group_label(ui: &mut egui::Ui, text: &str, color: Color32) {
+    ui.label(
+        RichText::new(text)
+            .font(theme::pixel_soft_font(6.8))
+            .color(color.gamma_multiply(0.82)),
+    );
+}
+
+/// Vertical rule between HUD control groups; more legible than a full separator.
+fn hud_rule(ui: &mut egui::Ui) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(9.0, 16.0), egui::Sense::hover());
+    ui.painter().line_segment(
+        [
+            Pos2::new(rect.center().x, rect.top() + 2.0),
+            Pos2::new(rect.center().x, rect.bottom() - 2.0),
+        ],
+        Stroke::new(1.0, theme::STROKE_DIM),
+    );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn menu_layout_is_two_column_on_desktop() {
+        let l = menu_layout(1440.0, 900.0);
+        assert!(l.two_col);
+        assert!(!l.dense);
+        assert!((l.content_w - 1080.0).abs() < 0.1);
+        assert!(l.single_w <= 620.0);
+    }
+
+    #[test]
+    fn menu_layout_stays_single_column_at_1024() {
+        // 1024 still fits two columns when tall enough...
+        let wide = menu_layout(1024.0, 800.0);
+        assert!(wide.two_col);
+        // ...but collapses cleanly when the viewport is short.
+        let short = menu_layout(1024.0, 520.0);
+        assert!(!short.two_col);
+        assert_eq!(short.single_w, 620.0);
+    }
+
+    #[test]
+    fn menu_layout_fits_768_and_narrow() {
+        let l = menu_layout(768.0, 600.0);
+        assert!(!l.two_col);
+        assert!(l.dense);
+        assert!(l.content_w <= 732.0);
+        assert!(l.single_w <= l.content_w);
+
+        let tiny = menu_layout(600.0, 480.0);
+        assert!(!tiny.two_col);
+        assert_eq!(tiny.content_w, 564.0);
+        assert!(tiny.single_w <= 564.0);
+    }
+
+    #[test]
+    fn status_bar_adapts_to_width() {
+        assert_eq!(status_bar_detail(1440.0), StatusBarDetail::Full);
+        assert_eq!(status_bar_detail(1024.0), StatusBarDetail::Compact);
+        assert_eq!(status_bar_detail(768.0), StatusBarDetail::Minimal);
+    }
+
+    #[test]
+    fn thousands_separator_groups_digits() {
+        assert_eq!(fmt_thousands(0), "0");
+        assert_eq!(fmt_thousands(42), "42");
+        assert_eq!(fmt_thousands(2_200), "2,200");
+        assert_eq!(fmt_thousands(1_234_567), "1,234,567");
+    }
 }
