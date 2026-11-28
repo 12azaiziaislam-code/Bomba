@@ -55,6 +55,9 @@ pub struct BeingGenome {
     pub speed_gene: f32,
     pub sensor_range: f32,
     pub immunity_gene: f32,
+    /// Heritable multiplier on maximum lifespan. Selection shapes it over
+    /// generations instead of a single hard-coded death age.
+    pub longevity_gene: f32,
     pub hue: f32,
     pub skin_tone: [u8; 3],
     pub hair_color: [u8; 3],
@@ -73,6 +76,7 @@ impl BeingGenome {
             speed_gene: rng.gen_range(0.90..1.18),
             sensor_range: rng.gen_range(24.0..36.0),
             immunity_gene: rng.gen_range(0.05..0.95),
+            longevity_gene: rng.gen_range(0.80..1.20),
             hue: rng.gen_range(0.0..1.0),
             skin_tone,
             hair_color,
@@ -91,6 +95,10 @@ impl BeingGenome {
         if rng.gen_bool(0.30) {
             child.immunity_gene =
                 (child.immunity_gene + rng.gen_range(-0.08..0.08)).clamp(0.0, 1.0);
+        }
+        if rng.gen_bool(0.25) {
+            child.longevity_gene =
+                (child.longevity_gene + rng.gen_range(-0.05..0.05)).clamp(0.60, 1.60);
         }
         if rng.gen_bool(0.35) {
             child.hue = (child.hue + rng.gen_range(-0.025..0.025)).rem_euclid(1.0);
@@ -1582,7 +1590,7 @@ impl BeingsWorld {
                 ));
             }
 
-            if self.energy[i] <= 0.0 || self.age_days[i] > 280.0 {
+            if self.energy[i] <= 0.0 || self.age_days[i] > 280.0 * self.genome[i].longevity_gene {
                 dead[i] = true;
             }
         }
