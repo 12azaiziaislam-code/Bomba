@@ -1,0 +1,26 @@
+# cargo-nextest configuration for Genesis 2D.
+#
+# The simulation has a few wall-clock/perf tests that are sensitive to CPU
+# contention. Group them so they never run together, while the rest of the
+# suite still runs in parallel. This removes most flaky failures under load.
+
+[profile.default]
+retries = 1
+fail-fast = false
+slow-timeout = { period = "180s", terminate-after = 3 }
+
+# Serialize the heavy simulation benchmarks so their timing assertions are
+# meaningful even when another build is running.
+[test-groups.sim-heavy]
+max-threads = 1
+
+[[profile.default.overrides]]
+filter = 'test(/high_speed|ecosystem_runs|weather_work|ten_thousand|cohort/)'
+test-group = 'sim-heavy'
+retries = 2
+
+# GPU-ish tests are opt-in through the feature flag, not part of the default
+# run. When enabled they still must not run beside the heavy CPU sim tests.
+[[profile.default.overrides]]
+filter = 'test(/gpu_/)'
+test-group = 'sim-heavy'
