@@ -15,6 +15,7 @@ use crate::sim::institutions::{
     InstitutionEvent, Institutions, Polity, Regime, SocietyInputs, WealthSnapshot,
 };
 use crate::sim::knowledge::{KnowledgeWorld, LIBRARY_WORK_RADIUS, ORAL_TRADITION_MASK};
+use crate::sim::law::{CourtOutcome, CrimeKind, LegalReadout, Punishment};
 use crate::sim::media::MediaSystem;
 use crate::sim::planet::{Biome, Planet, GRID_H, GRID_W};
 use crate::sim::prerequisites::{
@@ -1897,6 +1898,22 @@ impl CivilizationSystem {
             .push_back(format!("[Yr {:.1}] {}", year, msg));
     }
 
+    /// Numbers-only legal snapshot for UI/telemetry. Returns `None` for a tribe
+    /// that no longer exists.
+    pub fn legal_readout(&self, tribe_id: u32) -> Option<LegalReadout> {
+        self.tribes
+            .iter()
+            .any(|t| t.id == tribe_id)
+            .then(|| self.institutions.law.readout(tribe_id))
+    }
+
+    pub fn legal_readouts(&self) -> Vec<LegalReadout> {
+        self.tribes
+            .iter()
+            .map(|t| self.institutions.law.readout(t.id))
+            .collect()
+    }
+
     /// Build the per-village agriculture view. Only finished farm plots are
     /// fields; a plot under construction cannot produce.
     fn build_agri_inputs(&self) -> Vec<TribeAgriInput> {
@@ -3361,9 +3378,13 @@ impl CivilizationSystem {
             // tick but compounds over simulated years.
             let mut member_wealth: Vec<WealthSnapshot> = Vec::with_capacity(members.len());
             let mut taxable = 0.0_f32;
+            // Corruption and court failures reduce real output; a clean,
+            // well-codified polity loses less of each citizen's production.
+            let productivity = self.institutions.law.productivity_multiplier(t.id);
             for &m_idx in &members {
                 let wealth = beings.wealth[m_idx].max(0.0);
-                let due = (wealth * t.tax_rate * 0.00035 * dt_days).min(wealth * 0.25);
+                let due = (wealth * t.tax_rate * 0.00035 * dt_days * productivity)
+                    .min(wealth * 0.25);
                 if due > 0.0 {
                     beings.wealth[m_idx] -= due;
                     taxable += due;
@@ -3504,6 +3525,17 @@ impl CivilizationSystem {
                 input.transport_cost = fx.transport_cost;
             }
         }
+        // Real trade pacts lower transaction costs for both partners.
+        for input in &mut econ_inputs {
+            let pact = self.relations.iter().any(|r| {
+                r.trade_pact
+                    && !r.at_war
+                    && (r.a == input.tribe_id || r.b == input.tribe_id)
+            });
+            if pact {
+                input.trade_multiplier *= 1.06;
+            }
+        }
         for (tid, fx) in &infra_effects {
             if let Some(t) = self.tribes.iter_mut().find(|t| t.id == *tid) {
                 // Sanitation and communication make public life a little
@@ -3544,6 +3576,19 @@ impl CivilizationSystem {
         let institution_events = self.institutions.step(&society_inputs, dt_days, year);
         for event in institution_events {
             self.apply_institution_event(event, year, beings);
+        }
+        // Law and corruption feed back into public consent. The effect is a
+        // level; convert it to a very small daily drift so a scandal does not
+        // instantly rewrite approval.
+        let law_consent: Vec<(u32, f32)> = self
+            .tribes
+            .iter()
+            .map(|t| (t.id, self.institutions.law.approval_effect(t.id)))
+            .collect();
+        for (tribe_id, effect) in law_consent {
+            if let Some(t) = self.tribes.iter_mut().find(|t| t.id == tribe_id) {
+                t.approval = (t.approval + effect * dt_days * 0.02).clamp(0.03, 0.99);
+            }
         }
 
         // 2c. Physical knowledge: the books written this tick consume the
@@ -4270,6 +4315,174 @@ impl CivilizationSystem {
                         value
                     ),
                 );
+            }
+            InstitutionEvent::LawEnacted {
+                tribe_id,
+                tier,
+                development,
+            } => {
+                self.push_log(
+                    year,
+                    format!(
+                        "📜 {} revised its law code under a {} (development {:.2})",
+                        self.tribe_name(tribe_id),
+                        tier,
+                        development
+                    ),
+                );
+            }
+            InstitutionEvent::CourtRuling(outcome) => {
+                self.apply_court_outcome(outcome, year, beings);
+            }
+            InstitutionEvent::OfficialCorruption {
+                tribe_id,
+                official,
+                kind,
+                amount,
+            } => {
+                let _ = self.economy.spend_treasury(tribe_id, amount);
+                if let Some(official) = official {
+                    if let Some(idx) = beings.index_of_id(official) {
+                        beings.wealth[idx] += money_to_units(amount);
+                    }
+                }
+                if let Some(t) = self.tribes.iter_mut().find(|t| t.id == tribe_id) {
+                    t.approval = (t.approval - (amount as f32 * 0.00004)).max(0.02);
+                }
+                if amount >= 200 {
+                    self.push_log(
+                        year,
+                        format!(
+                            "💰 An official {} in {} took {:.2} wealth",
+                            kind,
+                            self.tribe_name(tribe_id),
+                            money_to_units(amount)
+                        ),
+                    );
+                }
+            }
+        }
+    }
+
+    /// Apply the material sentence of a court case. Fines move existing wealth
+    /// to the treasury and victim; labour and prison cost real working time;
+    /// exile removes a real citizen from the settlement.
+    fn apply_court_outcome(
+        &mut self,
+        outcome: CourtOutcome,
+        year: f64,
+        beings: &mut BeingsWorld,
+    ) {
+        let serious = matches!(
+            outcome.kind,
+            CrimeKind::Sabotage | CrimeKind::Treason | CrimeKind::Assault
+        );
+        let Some(idx) = outcome.accused.and_then(|id| beings.index_of_id(id)) else {
+            if serious {
+                self.push_log(
+                    year,
+                    format!(
+                        "⚖ {} case in {} ended without a defendant",
+                        outcome.kind.name(),
+                        self.tribe_name(outcome.tribe_id)
+                    ),
+                );
+            }
+            return;
+        };
+        match outcome.punishment {
+            Punishment::Fine { amount } => {
+                let due = money_to_units(amount);
+                let paid = due.min(beings.wealth[idx].max(0.0));
+                if paid > 0.0 {
+                    beings.wealth[idx] -= paid;
+                    let mut to_victim = 0.0;
+                    if let Some(victim_id) = outcome.victim {
+                        if let Some(v) = beings.index_of_id(victim_id) {
+                            to_victim = paid * 0.5;
+                            beings.wealth[v] += to_victim;
+                        }
+                    }
+                    let to_treasury = money_from_units(paid - to_victim);
+                    if to_treasury > 0 {
+                        self.economy.credit_treasury(outcome.tribe_id, to_treasury);
+                    }
+                    if serious || amount >= 200 {
+                        self.push_log(
+                            year,
+                            format!(
+                                "⚖ {} fined {:.2} in {}",
+                                outcome
+                                    .accused
+                                    .map(|id| format!("#{id}"))
+                                    .unwrap_or_default(),
+                                paid,
+                                self.tribe_name(outcome.tribe_id)
+                            ),
+                        );
+                    }
+                }
+            }
+            Punishment::Labor { days } => {
+                beings.energy[idx] = (beings.energy[idx] - days * 0.12).max(0.0);
+                beings.add_bio(
+                    idx,
+                    year,
+                    format!("Sentenced to {:.0} days of labour", days),
+                );
+            }
+            Punishment::Prison { days } => {
+                // Incarceration consumes the prisoner's working time and a
+                // small upkeep from the treasury.
+                beings.energy[idx] = (beings.energy[idx] - days * 0.10).max(0.0);
+                let upkeep = money_from_units(days * 0.02);
+                if upkeep > 0 {
+                    let _ = self.economy.spend_treasury(outcome.tribe_id, upkeep);
+                }
+                beings.add_bio(idx, year, format!("Imprisoned for {:.0} days", days));
+                if serious {
+                    self.push_log(
+                        year,
+                        format!(
+                            "⛓ {} imprisoned for {} in {}",
+                            outcome
+                                .accused
+                                .map(|id| format!("#{id}"))
+                                .unwrap_or_default(),
+                            outcome.kind.name(),
+                            self.tribe_name(outcome.tribe_id)
+                        ),
+                    );
+                }
+            }
+            Punishment::Exile => {
+                let name = self.tribe_name(outcome.tribe_id);
+                beings.tribe_id[idx] = None;
+                beings.home_id[idx] = None;
+                beings.add_bio(idx, year, format!("Exiled from {}", name));
+                self.push_log(
+                    year,
+                    format!(
+                        "🚪 {} was exiled from {}",
+                        outcome
+                            .accused
+                            .map(|id| format!("#{id}"))
+                            .unwrap_or_default(),
+                        name
+                    ),
+                );
+            }
+            Punishment::None => {
+                if matches!(outcome.verdict, crate::sim::law::Verdict::Bribed) && serious {
+                    self.push_log(
+                        year,
+                        format!(
+                            "💸 A {} case in {} ended in a bribe",
+                            outcome.kind.name(),
+                            self.tribe_name(outcome.tribe_id)
+                        ),
+                    );
+                }
             }
         }
     }
