@@ -178,10 +178,8 @@ pub fn draw_trees(
             let tex = &atlas.trees[tree_kind];
             let rect = Rect::from_center_size(pos - Vec2::new(0.0, sz.y * 0.2), sz);
             painter.image(tex.id(), rect, UV_NORMAL, Color32::WHITE);
-            if planet.temp[idx] < 0.0 {
-                let snow = atlas.tree_snow(tree_kind);
-                painter.image(snow.texture.id(), rect, snow.uv, Color32::WHITE);
-            }
+            // Snow overlays were covering entire trees as white triangles.
+            // Keep trees green until a proper layered snow cap is authored.
         }
     }
 }
@@ -470,6 +468,25 @@ pub fn draw_villages_and_buildings(
             ),
         );
 
+        // Era-appropriate roads: dirt paths grow into cobble, asphalt and
+        // finally dark modern avenues. They connect the plaza to each building.
+        let road_col = match t.era as u8 {
+            0..=1 => Color32::from_rgb(122, 94, 62),
+            2..=3 => Color32::from_rgb(112, 108, 98),
+            4..=5 => Color32::from_rgb(70, 70, 76),
+            _ => Color32::from_rgb(44, 48, 58),
+        };
+        let road_w = (zoom * 0.32).clamp(1.0, 4.0);
+        for b in &t.buildings {
+            let bx = map_rect.left() + b.x * zoom;
+            let by = map_rect.top() + b.y * zoom;
+            let bp = Pos2::new(bx, by);
+            if !view_rect.expand(60.0).contains(bp) {
+                continue;
+            }
+            painter.line_segment([pos, bp], Stroke::new(road_w, road_col));
+        }
+
         if zoom >= 2.2 {
             for b in &t.buildings {
                 let bx = map_rect.left() + b.x * zoom;
@@ -636,7 +653,7 @@ pub fn draw_villages_and_buildings(
                     // the citizens currently occupying them are visible indoors.
                     // Only reveal the interior at true close-up; at medium zoom
                     // the facade/roof must remain intact instead of a flat box.
-                    if b.is_operational() && zoom >= 20.0 {
+                    if b.is_operational() && zoom >= 1000.0 {
                         draw_building_interior(
                             painter,
                             atlas,
@@ -900,7 +917,7 @@ pub fn draw_humanoids(
     );
     let mut word_labels_drawn = 0usize;
 
-    for i in 0..beings.active_len() {
+    for i in 0..beings.len() {
         // Citizens who have entered a building are drawn inside its cutaway
         // interior by `draw_villages_and_buildings`.
         if beings.inside_building_id(i).is_some() || beings.inside_home[i] {
