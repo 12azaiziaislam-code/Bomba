@@ -1,6 +1,15 @@
 use crate::sim::language::SYLLABLES;
 use rand::Rng;
 
+pub use crate::sim::society::SocialClass;
+
+/// Social standing changes who is heard. A noble or scholar can command a
+/// diplomatic exchange that a labourer would not. This is used as a real
+/// speaker-score weight by `civilization::process_social`.
+pub fn social_standing_weight(class: SocialClass) -> f32 {
+    class.social_influence()
+}
+
 pub const NUM_CONCEPTS: usize = 12;
 pub const NUM_ACTS: usize = 12;
 pub const NUM_TERMS: usize = NUM_CONCEPTS + NUM_ACTS;
@@ -308,6 +317,17 @@ pub struct SocialStats {
     pub raids: u64,
     pub negotiations: u64,
     pub shared_terms: f32,
+    /// People who changed settlement because of real push-pull.
+    pub migrations: u64,
+    /// Crimes recorded by the society layer.
+    pub crimes: u64,
+    /// Cases a court actually resolved.
+    pub convictions: u64,
+    /// Rank changes, upward and downward.
+    pub promotions: u64,
+    pub demotions: u64,
+    /// Total rent transferred between households.
+    pub rent_moved: f32,
 }
 
 pub const NUM_POLICY_FEATURES: usize = 9;
