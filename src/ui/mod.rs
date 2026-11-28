@@ -105,7 +105,21 @@ pub struct GenesisApp {
 }
 
 impl GenesisApp {
-    pub fn new(_cc: &eframe::CreationContext<'_>) -> Self {
+    pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        let mut fonts = egui::FontDefinitions::default();
+        fonts.font_data.insert(
+            "arabic_ui".to_owned(),
+            egui::FontData::from_static(include_bytes!("../../assets/fonts/ArabicUI.ttf")).into(),
+        );
+        for family in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
+            fonts
+                .families
+                .entry(family)
+                .or_default()
+                .push("arabic_ui".to_owned());
+        }
+        cc.egui_ctx.set_fonts(fonts);
+
         let menu_cfg = MenuSettings::load();
         let mut sim = Simulation::new(menu_cfg.seed);
         sim.max_beings = menu_cfg.max_citizens;
