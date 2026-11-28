@@ -242,6 +242,90 @@ fn bottom_anchored_rect(rect: Rect, visible: f32) -> Rect {
     )
 }
 
+// --- World-space sprite sizing ---------------------------------------------
+//
+// Every non-building sprite is described in *tiles*, never pixels. One tile is
+// `zoom` screen pixels, so a sprite's pixel size is exactly `tiles * zoom`.
+// There is deliberately no pixel floor or cap: fixed 7-12 px minimums made
+// trees/citizens/animals freeze at a size that no longer matched the map, so
+// they appeared to float or shrink relative to their tile as the camera zoomed.
+pub mod sprite_tiles {
+    use eframe::egui::Vec2;
+
+    /// Tree silhouette: broad canopy, 1.8 tiles tall.
+    pub const TREE: Vec2 = Vec2::new(1.45, 1.80);
+    /// Ground cover (flowers, tufts, rocks) - a fraction of a tile.
+    pub const GROUND_DETAIL: Vec2 = Vec2::new(0.55, 0.69);
+    /// Standing citizen, ~1.32 tiles tall so doors and paths line up.
+    pub const CITIZEN: Vec2 = Vec2::new(0.95, 1.32);
+    /// Quadruped/bird silhouette, wider than tall.
+    pub const WILDLIFE: Vec2 = Vec2::new(1.10, 0.95);
+    /// Pack animal plus cart, a little wider than a citizen.
+    pub const CARAVAN: Vec2 = Vec2::new(1.65, 1.05);
+    /// Rocket body during a liftoff; the exhaust trail hangs below the base.
+    pub const ROCKET: Vec2 = Vec2::new(1.10, 1.65);
+    /// Offworld colonist in a suit.
+    pub const COLONIST: Vec2 = Vec2::new(0.72, 1.05);
+    /// Emote / speech icon above a sprite's head.
+    pub const EMOTE: Vec2 = Vec2::new(0.42, 0.42);
+    /// Radius of a covert-agent marker, in tiles.
+    pub const SPY_MARKER: f32 = 0.42;
+    /// Radius range of a public-event pulse, in tiles.
+    pub const EVENT_RADIUS_MIN: f32 = 0.9;
+    pub const EVENT_RADIUS_MAX: f32 = 2.6;
+}
+
+/// Smallest on-screen radius (points) used only for LOD dots, marker rings and
+/// text anchors. Full sprites never use this: they stay strictly `tiles * zoom`.
+const MIN_MARKER_PX: f32 = 1.2;
+
+/// Screen pixels covered by a sprite `tiles` tiles wide/tall at `zoom`.
+/// Linear on purpose: doubling the zoom must exactly double the sprite.
+#[inline]
+pub fn sprite_px(tiles: Vec2, zoom: f32) -> Vec2 {
+    Vec2::new(tiles.x * zoom, tiles.y * zoom)
+}
+
+/// Screen position of the ground point under a tile-space coordinate.
+#[inline]
+pub fn ground_point(map_rect: Rect, tile: Pos2, zoom: f32) -> Pos2 {
+    Pos2::new(
+        map_rect.left() + tile.x * zoom,
+        map_rect.top() + tile.y * zoom,
+    )
+}
+
+/// Bottom-centre anchored sprite rect. The bottom edge sits exactly on
+/// `ground`, so a sprite's feet never leave its tile at any zoom.
+///
+/// `lift_tiles` is the height (in tiles) that the 2.5D terrain pass raises a
+/// tile by. It is currently zero because the terrain pass only tints/extrudes
+/// walls; keeping it in world units means a future column lift stays anchored.
+#[inline]
+pub fn ground_anchored_rect(ground: Pos2, tiles: Vec2, lift_tiles: f32, zoom: f32) -> Rect {
+    let size = sprite_px(tiles, zoom);
+    let base_y = ground.y - lift_tiles * zoom;
+    Rect::from_min_max(
+        Pos2::new(ground.x - size.x * 0.5, base_y - size.y),
+        Pos2::new(ground.x + size.x * 0.5, base_y),
+    )
+}
+
+/// Convenience: anchor a tile-sized sprite at a tile-space ground position.
+#[inline]
+pub fn tile_sprite_rect(map_rect: Rect, tile: Pos2, tiles: Vec2, zoom: f32) -> Rect {
+    ground_anchored_rect(ground_point(map_rect, tile, zoom), tiles, 0.0, zoom)
+}
+
+/// Soft contact shadow at the sprite's feet. Its radius is expressed in tiles
+/// so it stays glued to the ground while zooming; only the 1 px raster guard
+/// is fixed, and it never scales the sprite itself.
+#[inline]
+fn contact_shadow(painter: &egui::Painter, ground: Pos2, tiles: Vec2, zoom: f32, alpha: u8) {
+    let radius = (tiles.x * zoom * 0.30).max(MIN_MARKER_PX);
+    painter.circle_filled(ground, radius, Color32::from_black_alpha(alpha));
+}
+
 fn mix_rgb(a: [u8; 3], b: [u8; 3], t: f32) -> Color32 {
     let t = t.clamp(0.0, 1.0);
     Color32::from_rgb(
@@ -275,10 +359,7 @@ pub fn draw_trees(
         painter, atlas, planet, map_rect, zoom, min_tx, max_tx, min_ty, max_ty,
     );
 
-    let sz = Vec2::new(
-        (zoom * 1.45).clamp(7.0, 26.0),
-        (zoom * 1.8).clamp(9.0, 32.0),
-    );
+    let tree_tiles = sprite_tiles::TREE;
     for ty in min_ty..=max_ty {
         let row = ty * GRID_W;
         for tx in min_tx..=max_tx {
@@ -297,17 +378,22 @@ pub fn draw_trees(
             }
             let ox = ((h % 3) as f32 - 1.0) * 0.28 + 0.5;
             let oy = (((h / 3) % 3) as f32 - 1.0) * 0.28 + 0.5;
-            let pos = Pos2::new(
-                map_rect.left() + (tx as f32 + ox) * zoom,
-                map_rect.top() + (ty as f32 + oy) * zoom,
-            );
+            // Trunk base in tile space: the sprite grows up from this point.
+            let trunk = Pos2::new(tx as f32 + ox, ty as f32 + oy);
+            let rect = tile_sprite_rect(map_rect, trunk, tree_tiles, zoom);
             let tree_kind = match b {
                 Biome::Taiga => 1,
                 Biome::Savanna => 2,
                 _ => 0,
             };
             let tex = &atlas.trees[tree_kind];
-            let rect = Rect::from_center_size(pos - Vec2::new(0.0, sz.y * 0.2), sz);
+            contact_shadow(
+                painter,
+                ground_point(map_rect, trunk, zoom),
+                tree_tiles,
+                zoom,
+                46,
+            );
             painter.image(tex.id(), rect, UV_NORMAL, Color32::WHITE);
             // Snow overlays were covering entire trees as white triangles.
             // Keep trees green until a proper layered snow cap is authored.
@@ -331,7 +417,8 @@ fn draw_ground_details(
     if zoom < 6.0 {
         return;
     }
-    let sz = (zoom * 0.55).clamp(5.0, 11.0);
+    // Ground cover is part of the map, so it scales exactly with the tile.
+    let detail_tiles = sprite_tiles::GROUND_DETAIL;
     for ty in min_ty..=max_ty {
         let row = ty * GRID_W;
         for tx in min_tx..=max_tx {
@@ -416,12 +503,9 @@ fn draw_ground_details(
             };
             let ox = (((h >> 3) % 3) as f32 - 1.0) * 0.22;
             let oy = (((h >> 5) % 3) as f32 - 1.0) * 0.18;
-            let pos = Pos2::new(
-                map_rect.left() + (tx as f32 + 0.5 + ox) * zoom,
-                map_rect.top() + (ty as f32 + 0.72 + oy) * zoom,
-            );
+            let ground = Pos2::new(tx as f32 + 0.5 + ox, ty as f32 + 0.72 + oy);
             let frame = atlas.ground_detail(detail);
-            let rect = Rect::from_center_size(pos, Vec2::new(sz, sz * 1.25));
+            let rect = tile_sprite_rect(map_rect, ground, detail_tiles, zoom);
             painter.image(frame.texture.id(), rect, frame.uv, Color32::WHITE);
         }
     }
@@ -2418,7 +2502,13 @@ pub fn draw_public_life(
             continue;
         }
         let pulse = (anim_time * 2.2 + event.id as f32 * 0.9).sin() * 0.5 + 0.5;
-        let radius = ((6.0 + event.attendees as f32 * 0.35) * zoom.sqrt()).clamp(7.0, 48.0);
+        // Pulse radius lives in world tiles, like every other map feature, so
+        // it shrinks/grows with the settlement instead of ignoring the camera.
+        let radius_tiles = (sprite_tiles::EVENT_RADIUS_MIN + event.attendees as f32 * 0.06).clamp(
+            sprite_tiles::EVENT_RADIUS_MIN,
+            sprite_tiles::EVENT_RADIUS_MAX,
+        );
+        let radius = radius_tiles * zoom;
         let col = match event.kind {
             PublicEventKind::Birth => Color32::from_rgb(255, 190, 210),
             PublicEventKind::Celebration => Color32::from_rgb(255, 212, 105),
@@ -2435,7 +2525,7 @@ pub fn draw_public_life(
             pos,
             radius,
             Stroke::new(
-                1.3,
+                (zoom * 0.10).clamp(0.8, 2.2),
                 Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), 180),
             ),
         );
@@ -2481,7 +2571,8 @@ pub fn draw_infiltration_agents(
             SpyState::Exfiltrating => Color32::from_rgb(150, 235, 210),
             SpyState::Detected => Color32::from_rgb(255, 90, 90),
         };
-        let r = (zoom * 0.55).clamp(2.4, 7.0);
+        // Marker radius in tiles; only the 1 px raster guard is fixed.
+        let r = (zoom * sprite_tiles::SPY_MARKER).max(MIN_MARKER_PX);
         painter.circle_filled(
             pos,
             r * (0.9 + pulse * 0.2),
@@ -2527,17 +2618,21 @@ pub fn draw_earth_liftoffs(
     for lo in &space.active_liftoffs {
         let bx = map_rect.left() + lo.x * zoom;
         let by = map_rect.top() + (lo.y - lo.altitude) * zoom;
+        // `by` is already lifted by the rocket's altitude (world tiles), so the
+        // rocket rect grows upward from that point like every other sprite.
         let pos = Pos2::new(bx, by);
-        let sz = Vec2::new(
-            (zoom * 1.5).clamp(10.0, 24.0),
-            (zoom * 2.2).clamp(15.0, 36.0),
-        );
+        let sz = sprite_px(sprite_tiles::ROCKET, zoom);
         let jitter = (anim_time * 40.0).sin() * 1.2;
         let trail_col = Color32::from_rgba_unmultiplied(lo.color[0], lo.color[1], lo.color[2], 140);
-        painter.circle_filled(pos + Vec2::new(jitter, sz.y * 0.45), sz.x * 0.38, trail_col);
+        painter.circle_filled(pos + Vec2::new(jitter, sz.y * 0.08), sz.x * 0.38, trail_col);
         painter.image(
             atlas.rockets[0].id(),
-            Rect::from_center_size(pos + Vec2::new(jitter, 0.0), sz),
+            ground_anchored_rect(
+                Pos2::new(pos.x + jitter, pos.y),
+                sprite_tiles::ROCKET,
+                0.0,
+                zoom,
+            ),
             UV_NORMAL,
             Color32::WHITE,
         );
@@ -2567,12 +2662,8 @@ pub fn draw_wildlife(
     let sprite_mode = zoom >= 3.2;
     let cap = agent_draw_cap(zoom, true);
     let stride = subsample_stride(fauna.active_len(), cap);
-    // Wildlife needs a slightly larger floor than before: at 7 px wide the
-    // 18x16 silhouette collapsed into a dark smudge.
-    let sz = Vec2::new(
-        (zoom * 1.6).clamp(9.5, 26.0),
-        (zoom * 1.4).clamp(8.5, 23.0),
-    );
+    // Wildlife silhouette is a fraction over one tile wide: body + head/antlers.
+    let sz = sprite_px(sprite_tiles::WILDLIFE, zoom);
 
     for i in 0..fauna.active_len() {
         let is_selected = selected_fauna_id == Some(fauna.ids[i]);
@@ -2602,35 +2693,20 @@ pub fn draw_wildlife(
         let growth = (fauna.age_days[i] / 24.0).clamp(0.0, 1.0);
         let age_scale = 0.62 + 0.38 * growth;
         let draw_sz = sz * age_scale;
+        let draw_tiles = sprite_tiles::WILDLIFE * age_scale;
 
         if !sprite_mode {
-            let (col, r) = match sp {
-                Species::Deer => (
-                    Color32::from_rgb(205, 155, 92),
-                    (zoom * 0.45).clamp(1.5, 3.0),
-                ),
-                Species::Bison => (
-                    Color32::from_rgb(138, 92, 56),
-                    (zoom * 0.55).clamp(1.8, 3.5),
-                ),
-                Species::Boar => (
-                    Color32::from_rgb(156, 102, 82),
-                    (zoom * 0.42).clamp(1.4, 2.8),
-                ),
-                Species::Wolf => (
-                    Color32::from_rgb(190, 200, 215),
-                    (zoom * 0.48).clamp(1.6, 3.2),
-                ),
-                Species::Bear => (Color32::from_rgb(112, 68, 42), (zoom * 0.6).clamp(1.9, 3.8)),
-                Species::Eagle => (
-                    Color32::from_rgb(240, 225, 180),
-                    (zoom * 0.42).clamp(1.4, 2.8),
-                ),
-                Species::Fish => (
-                    Color32::from_rgb(90, 220, 235),
-                    (zoom * 0.36).clamp(1.2, 2.5),
-                ),
+            // LOD marker: still tile-proportional, with a 1 px raster guard.
+            let (col, radius_tiles) = match sp {
+                Species::Deer => (Color32::from_rgb(205, 155, 92), 0.30),
+                Species::Bison => (Color32::from_rgb(138, 92, 56), 0.38),
+                Species::Boar => (Color32::from_rgb(156, 102, 82), 0.28),
+                Species::Wolf => (Color32::from_rgb(190, 200, 215), 0.32),
+                Species::Bear => (Color32::from_rgb(112, 68, 42), 0.40),
+                Species::Eagle => (Color32::from_rgb(240, 225, 180), 0.28),
+                Species::Fish => (Color32::from_rgb(90, 220, 235), 0.24),
             };
+            let r = (radius_tiles * zoom).max(MIN_MARKER_PX);
             painter.circle_filled(pos, r * age_scale, col);
         } else {
             let frame = ((anim_time * 7.0 + fauna.ids[i] as f32 * 0.37) as usize) % 2;
@@ -2640,26 +2716,20 @@ pub fn draw_wildlife(
             } else {
                 UV_NORMAL
             };
-            // Soft contact shadow keeps light-furred animals readable on
-            // pale grass and dark animals readable on dark soil.
-            let shadow_c = Color32::from_black_alpha(42);
-            painter.circle_filled(
-                pos + Vec2::new(0.0, draw_sz.y * 0.40),
-                (draw_sz.x * 0.30).max(1.4),
-                shadow_c,
-            );
-            painter.image(
-                tex.id(),
-                Rect::from_center_size(pos, draw_sz),
-                uv,
-                Color32::WHITE,
-            );
+            // Feet sit on the animal's ground point; the shadow marks contact
+            // so a light-furred animal never looks like it hovers.
+            let rect = ground_anchored_rect(pos, draw_tiles, 0.0, zoom);
+            contact_shadow(painter, pos, draw_tiles, zoom, 42);
+            painter.image(tex.id(), rect, uv, Color32::WHITE);
 
             if fauna.state[i] == FaunaState::Fleeing && zoom >= 8.0 {
-                let e_sz = Vec2::splat((zoom * 0.72).clamp(7.0, 13.0));
+                let e_sz = sprite_px(sprite_tiles::EMOTE, zoom);
                 painter.image(
                     atlas.emotes[0].id(),
-                    Rect::from_center_size(pos - Vec2::new(0.0, draw_sz.y * 0.55), e_sz),
+                    Rect::from_center_size(
+                        Pos2::new(rect.center().x, rect.top() - e_sz.y * 0.6),
+                        e_sz,
+                    ),
                     UV_NORMAL,
                     Color32::WHITE,
                 );
@@ -2667,7 +2737,8 @@ pub fn draw_wildlife(
         }
 
         if selected_fauna_id == Some(fauna.ids[i]) {
-            painter.circle_stroke(pos, draw_sz.x * 0.72, Stroke::new(2.0, Color32::WHITE));
+            let center = ground_anchored_rect(pos, draw_tiles, 0.0, zoom).center();
+            painter.circle_stroke(center, draw_sz.x * 0.72, Stroke::new(2.0, Color32::WHITE));
         }
     }
 }
@@ -2692,10 +2763,9 @@ pub fn draw_humanoids(
     // extra quads. Below it the legacy single composite keeps draw calls flat.
     let layered_mode = zoom >= LAYERED_HUMANOID_MIN_ZOOM;
     let show_words = show_signals_and_vision && zoom >= 18.0;
-    // World-space size: a citizen is ~0.95 x 1.32 tiles, so the sprite scales
-    // linearly with zoom. The old clamps froze the sprite at 18x26 px, which
-    // made citizens stop growing (and look tiny) once you zoomed in.
-    let sz = Vec2::new(zoom * 0.95, zoom * 1.32);
+    // Citizen size in world tiles (0.95 x 1.32): scales linearly with zoom and
+    // matches main's world-space citizen scale.
+    let sz = sprite_px(sprite_tiles::CITIZEN, zoom);
     let mut word_labels_drawn = 0usize;
 
     if lod == AgentLod::Aggregate {
@@ -2821,11 +2891,10 @@ pub fn draw_humanoids(
             continue;
         }
         let pos = Pos2::new(sx, sy);
-        painter.circle_filled(
-            pos + Vec2::new(0.0, sz.y * 0.42),
-            (sz.x * 0.32).max(1.5),
-            Color32::from_black_alpha(55),
-        );
+        // Feet/base on the citizen's ground point; all overlays use the body
+        // rect so heads and labels follow the sprite at every zoom.
+        let body = ground_anchored_rect(pos, sprite_tiles::CITIZEN, 0.0, zoom);
+        contact_shadow(painter, pos, sprite_tiles::CITIZEN, zoom, 55);
         let is_sick = beings.infection_strain[i].is_some();
 
         if show_signals_and_vision
@@ -2835,7 +2904,7 @@ pub fn draw_humanoids(
         {
             let c_col = context_color(beings.spoken_ctx[i]);
             painter.circle_stroke(
-                pos,
+                body.center(),
                 sz.x * 0.62,
                 Stroke::new(
                     1.0,
@@ -2847,7 +2916,7 @@ pub fn draw_humanoids(
                     let w_txt = sound.text();
                     let bubble_w = (w_txt.chars().count() as f32 * 6.2 + 8.0).max(18.0);
                     let bubble = Rect::from_center_size(
-                        pos - Vec2::new(0.0, sz.y * 0.62 + 5.0),
+                        Pos2::new(body.center().x, body.top() - 11.0),
                         Vec2::new(bubble_w, 13.0),
                     );
                     painter.rect_filled(
@@ -2869,15 +2938,17 @@ pub fn draw_humanoids(
 
         if is_sick {
             painter.circle_stroke(
-                pos,
+                body.center(),
                 sz.x * 0.52,
                 Stroke::new(1.5, Color32::from_rgb(255, 65, 175)),
             );
         }
 
         if !sprite_mode {
-            let r = (zoom * 0.6).clamp(2.2, 4.0);
-            painter.circle_filled(pos, r, Color32::from_rgb(255, 210, 85));
+            // LOD dot marker: half a citizen wide, tile-proportional, with
+            // only a 1 px raster guard (no fixed 2-4 px size clamp).
+            let r = (zoom * 0.45).max(MIN_MARKER_PX);
+            painter.circle_filled(body.center(), r, Color32::from_rgb(255, 210, 85));
         } else {
             let frame = if beings.walk_phase[i].sin() >= 0.0 {
                 0
@@ -2889,7 +2960,7 @@ pub fn draw_humanoids(
             // flip is correct for them. Packed layers are sub-rects: each one
             // must flip *inside its own cell* instead of sampling the atlas.
             let legacy_uv = if flip_x { UV_FLIP_X } else { UV_NORMAL };
-            let rect = Rect::from_center_size(pos, sz);
+            let rect = body;
             if layered_mode {
                 let role = beings.role[i];
                 let role_bonus = match role {
@@ -2920,15 +2991,13 @@ pub fn draw_humanoids(
                     disaster,
                 );
                 // Keep the citizen's feet planted while the age stage changes
-                // the rig's proportions.
-                let draw_sz = Vec2::new(
-                    sz.x * outfit.width_scale,
-                    sz.y * outfit.height_scale,
+                // the rig's proportions; only the height above the ground
+                // changes, never the anchor.
+                let draw_tiles = Vec2::new(
+                    sprite_tiles::CITIZEN.x * outfit.width_scale,
+                    sprite_tiles::CITIZEN.y * outfit.height_scale,
                 );
-                let rect = Rect::from_center_size(
-                    pos + Vec2::new(0.0, (sz.y - draw_sz.y) * 0.5),
-                    draw_sz,
-                );
+                let rect = ground_anchored_rect(pos, draw_tiles, 0.0, zoom);
                 let layers = atlas.outfit_frames(&outfit);
 
                 // Body/outfit layer (era + culture + role + wealth + walk).
@@ -3038,8 +3107,8 @@ pub fn draw_humanoids(
             // Smart Reaction Emotes (!, 💡, ♥, ⚒, 🤒, 🌾) above head!
             if zoom >= 9.0 {
                 if let Some(em_tex) = atlas.emote_tex(beings.emote[i]) {
-                    let e_sz = Vec2::splat((zoom * 0.6).clamp(6.0, 12.0));
-                    let e_pos = pos - Vec2::new(0.0, sz.y * 0.58);
+                    let e_sz = sprite_px(sprite_tiles::EMOTE, zoom);
+                    let e_pos = Pos2::new(body.center().x, body.top() - e_sz.y * 0.6);
                     painter.image(
                         em_tex.id(),
                         Rect::from_center_size(e_pos, e_sz),
@@ -3051,7 +3120,7 @@ pub fn draw_humanoids(
         }
 
         if selected_being_id == Some(beings.ids[i]) {
-            painter.circle_stroke(pos, sz.x * 0.78, Stroke::new(2.2, Color32::WHITE));
+            painter.circle_stroke(body.center(), sz.x * 0.78, Stroke::new(2.2, Color32::WHITE));
             if show_signals_and_vision {
                 let sr_px = beings.genome[i].sensor_range * zoom;
                 painter.circle_stroke(
@@ -3116,10 +3185,7 @@ pub fn draw_offworld_surface(
         }
     }
 
-    let c_sz = Vec2::new(
-        (zoom * 1.5).clamp(8.0, 24.0),
-        (zoom * 2.0).clamp(11.0, 32.0),
-    );
+    let c_sz = sprite_px(sprite_tiles::COLONIST, zoom);
     for c in colonists {
         let pos = Pos2::new(map_rect.left() + c.x * zoom, map_rect.top() + c.y * zoom);
         if !view_rect.expand(25.0).contains(pos) {
@@ -3129,13 +3195,10 @@ pub fn draw_offworld_surface(
         let tex = atlas.astronaut_tex(frame);
         let uv = if c.vx < 0.0 { UV_FLIP_X } else { UV_NORMAL };
         let badge_col = Color32::from_rgb(c.color[0], c.color[1], c.color[2]);
-        painter.circle_stroke(pos, c_sz.x * 0.56, Stroke::new(1.3, badge_col));
-        painter.image(
-            tex.id(),
-            Rect::from_center_size(pos, c_sz),
-            uv,
-            Color32::WHITE,
-        );
+        let rect = ground_anchored_rect(pos, sprite_tiles::COLONIST, 0.0, zoom);
+        contact_shadow(painter, pos, sprite_tiles::COLONIST, zoom, 40);
+        painter.circle_stroke(rect.center(), c_sz.x * 0.56, Stroke::new(1.3, badge_col));
+        painter.image(tex.id(), rect, uv, Color32::WHITE);
     }
 }
 
@@ -3147,10 +3210,6 @@ pub fn draw_caravans(
     view_rect: Rect,
     zoom: f32,
 ) {
-    let sz = Vec2::new(
-        (zoom * 2.0).clamp(12.0, 34.0),
-        (zoom * 1.6).clamp(10.0, 28.0),
-    );
     for c in &civ.caravans {
         let sx = map_rect.left() + c.x * zoom;
         let sy = map_rect.top() + c.y * zoom;
@@ -3164,15 +3223,13 @@ pub fn draw_caravans(
         let pos = Pos2::new(sx, sy);
         let frame = if c.walk_phase.sin() >= 0.0 { 0 } else { 1 };
         let uv = if c.vx < 0.0 { UV_FLIP_X } else { UV_NORMAL };
-        painter.image(
-            atlas.caravan[frame].id(),
-            Rect::from_center_size(pos, sz),
-            uv,
-            Color32::WHITE,
-        );
+        // Wheels/hooves sit on the road point; the label floats above the cart.
+        let rect = ground_anchored_rect(pos, sprite_tiles::CARAVAN, 0.0, zoom);
+        contact_shadow(painter, pos, sprite_tiles::CARAVAN, zoom, 48);
+        painter.image(atlas.caravan[frame].id(), rect, uv, Color32::WHITE);
         if zoom >= 4.0 {
             painter.text(
-                pos - Vec2::new(0.0, sz.y * 0.62),
+                Pos2::new(rect.center().x, rect.top() - 2.0),
                 egui::Align2::CENTER_BOTTOM,
                 format!("{}->{}", c.cargo.name(), c.to_name),
                 egui::FontId::proportional(9.5),
@@ -3442,6 +3499,82 @@ mod tests {
             assert!(agent_visible_count(n, 3.0, false) <= AGENT_DOT_CAP);
             assert!(agent_visible_count(n, 8.0, false) <= AGENT_HARD_CAP);
             assert!(subsample_stride(n, AGENT_HARD_CAP) >= 1);
+        }
+    }
+
+    #[test]
+    fn sprite_sizes_are_in_tiles_and_scale_linearly() {
+        // Each entry is (tiles, allowed min/max height in tiles).
+        let table = [
+            (sprite_tiles::CITIZEN, 0.8, 1.35),
+            (sprite_tiles::TREE, 1.5, 2.5),
+            (sprite_tiles::WILDLIFE, 0.6, 1.2),
+            (sprite_tiles::CARAVAN, 0.8, 1.4),
+            (sprite_tiles::COLONIST, 0.6, 1.2),
+        ];
+        for (tiles, min_t, max_t) in table {
+            assert!(
+                tiles.y >= min_t && tiles.y <= max_t,
+                "height {} tiles outside {}..={}",
+                tiles.y,
+                min_t,
+                max_t
+            );
+            // Pixel size is exactly tiles * zoom, with no pixel floor/cap.
+            for zoom in [2.6f32, 4.0, 8.0, 16.0, 40.0, 120.0, 400.0] {
+                let px = sprite_px(tiles, zoom);
+                assert!((px.x - tiles.x * zoom).abs() < 1e-4);
+                assert!((px.y - tiles.y * zoom).abs() < 1e-4);
+                // Doubling the zoom doubles the sprite, at every zoom level.
+                let twice = sprite_px(tiles, zoom * 2.0);
+                assert!((twice.x - px.x * 2.0).abs() < 1e-3);
+                assert!((twice.y - px.y * 2.0).abs() < 1e-3);
+            }
+        }
+
+        // Above the old fixed pixel caps (~26 px tall) zoom still scales.
+        let tall = sprite_px(sprite_tiles::TREE, 200.0);
+        assert!(tall.y > 300.0);
+    }
+
+    #[test]
+    fn sprite_feet_stay_on_the_ground_tile_across_zooms() {
+        let map = Rect::from_min_size(Pos2::new(37.0, -11.0), Vec2::new(1280.0, 640.0));
+        let tile = Pos2::new(12.5, 30.25);
+        for zoom in [1.0f32, 2.6, 4.0, 8.0, 16.0, 40.0, 120.0] {
+            let ground = ground_point(map, tile, zoom);
+            assert!((ground.x - (map.left() + tile.x * zoom)).abs() < 1e-4);
+            assert!((ground.y - (map.top() + tile.y * zoom)).abs() < 1e-4);
+
+            for tiles in [
+                sprite_tiles::CITIZEN,
+                sprite_tiles::TREE,
+                sprite_tiles::WILDLIFE,
+                sprite_tiles::CARAVAN,
+            ] {
+                let rect = ground_anchored_rect(ground, tiles, 0.0, zoom);
+                // Bottom edge == ground point: bottom-centre anchoring.
+                assert!((rect.bottom() - ground.y).abs() < 1e-4);
+                assert!((rect.center().x - ground.x).abs() < 1e-4);
+                // Normalise before comparing: at very large zoom the absolute
+                // f32 ulp is coarser than 1e-4 px, but the ratio is exact.
+                assert!(
+                    (rect.height() / zoom - tiles.y).abs() < 1e-4,
+                    "zoom={zoom} tiles={tiles:?} height={} expected={}",
+                    rect.height(),
+                    tiles.y * zoom
+                );
+
+                // The 2.5D lift is applied in world units, not pixels.
+                let lifted = ground_anchored_rect(ground, tiles, 0.25, zoom);
+                assert!((lifted.bottom() - (ground.y - 0.25 * zoom)).abs() < 1e-4);
+            }
+
+            // Tile-space convenience must equal the explicit ground point.
+            let via_tile = tile_sprite_rect(map, tile, sprite_tiles::TREE, zoom);
+            let via_ground = ground_anchored_rect(ground, sprite_tiles::TREE, 0.0, zoom);
+            assert!((via_tile.bottom() - via_ground.bottom()).abs() < 1e-4);
+            assert!((via_tile.top() - via_ground.top()).abs() < 1e-4);
         }
     }
 
