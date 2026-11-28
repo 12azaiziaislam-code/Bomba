@@ -13,6 +13,7 @@ use crate::sim::fauna::SpatialGrid;
 use crate::sim::hazards::{HazardsSystem, IncidentKind};
 use crate::sim::injury::{MassacreKind, MassacreRecord};
 use crate::sim::institutions::ConflictStress;
+use crate::sim::law::{CrimeKind, CrimeReport};
 use crate::sim::planet::{Planet, GRID_H, GRID_W};
 use crate::sim::space::SpaceProgram;
 use crate::sim::weather::WeatherSystem;
@@ -32,6 +33,7 @@ pub enum CasusBelli {
     PoliticalAmbition,
     Retaliation,
     AllianceObligation,
+    TradeDispute,
     Unknown,
 }
 
@@ -43,6 +45,7 @@ impl CasusBelli {
             CasusBelli::PoliticalAmbition => "political ambition",
             CasusBelli::Retaliation => "retaliation",
             CasusBelli::AllianceObligation => "alliance obligation",
+            CasusBelli::TradeDispute => "trade dispute",
             CasusBelli::Unknown => "unclear causes",
         }
     }
@@ -58,6 +61,7 @@ impl Default for CasusBelli {
 pub enum TreatyKind {
     Ceasefire,
     NonAggression,
+    TradePact,
     Alliance,
 }
 
@@ -66,6 +70,7 @@ impl TreatyKind {
         match self {
             TreatyKind::Ceasefire => "ceasefire",
             TreatyKind::NonAggression => "non-aggression pact",
+            TreatyKind::TradePact => "trade pact",
             TreatyKind::Alliance => "alliance",
         }
     }
@@ -300,6 +305,52 @@ pub struct Betrayal {
     pub reason: &'static str,
 }
 
+/// A diplomatic mission. Envoys are resolved when they arrive, but every
+/// mission is recorded so the UI/save can show who talked to whom and whether
+/// the offer was accepted.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EnvoyPurpose {
+    ProposeTradePact,
+    ProposeAlliance,
+    SueForPeace,
+}
+
+impl EnvoyPurpose {
+    pub fn name(self) -> &'static str {
+        match self {
+            EnvoyPurpose::ProposeTradePact => "trade pact",
+            EnvoyPurpose::ProposeAlliance => "alliance",
+            EnvoyPurpose::SueForPeace => "peace",
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct Envoy {
+    pub id: u32,
+    pub from: u32,
+    pub to: u32,
+    pub purpose: EnvoyPurpose,
+    pub sent_year: f64,
+    pub success: bool,
+    pub resolved: bool,
+}
+
+/// Numbers-only diplomacy snapshot for UI and telemetry.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct DiplomacyReadout {
+    pub envoys_sent: u64,
+    pub envoys_succeeded: u64,
+    pub active_treaties: u32,
+    pub alliances: u32,
+    pub trade_pacts: u32,
+    pub non_aggression: u32,
+    pub active_wars: u32,
+    pub wars_declared: u64,
+    pub betrayals: u64,
+    pub last_war_pressure: f32,
+}
+
 pub struct ConflictSystem {
     pub states: Vec<TribeWarState>,
     pub wars: Vec<War>,
@@ -309,6 +360,7 @@ pub struct ConflictSystem {
     pub occupations: Vec<Occupation>,
     pub reparations: Vec<Reparation>,
     pub betrayals: Vec<Betrayal>,
+    pub envoys: Vec<Envoy>,
     pub event_log: VecDeque<String>,
     pub total_wars_declared: u64,
     pub total_peace_treaties: u64,
@@ -325,6 +377,10 @@ pub struct ConflictSystem {
     pub total_sites_destroyed: u64,
     pub total_reparations: u64,
     pub total_betrayals: u64,
+    pub total_trade_pacts: u64,
+    pub total_envoys: u64,
+    pub total_envoys_succeeded: u64,
+    pub total_alliances: u64,
     pub last_famine_pressure: f32,
     pub nuclear_winter: f32,
     pub global_fallout: f32,
@@ -333,8 +389,10 @@ pub struct ConflictSystem {
     pub(crate) next_treaty_id: u32,
     pub(crate) next_site_id: u32,
     pub(crate) next_occupation_id: u32,
+    pub(crate) next_envoy_id: u32,
     pub(crate) decision_cooldown_days: f32,
     pub(crate) treaty_cooldown_days: f32,
+    pub(crate) envoy_cooldown_days: f32,
     pub(crate) famine_cooldown_days: f32,
     pub(crate) last_nuclear_year: f64,
     rng: StdRng,
@@ -350,6 +408,7 @@ impl ConflictSystem {
             occupations: Vec::new(),
             reparations: Vec::new(),
             betrayals: Vec::new(),
+            envoys: Vec::new(),
             event_log: VecDeque::with_capacity(48),
             total_wars_declared: 0,
             total_peace_treaties: 0,
@@ -366,6 +425,10 @@ impl ConflictSystem {
             total_sites_destroyed: 0,
             total_reparations: 0,
             total_betrayals: 0,
+            total_trade_pacts: 0,
+            total_envoys: 0,
+            total_envoys_succeeded: 0,
+            total_alliances: 0,
             last_famine_pressure: 0.0,
             nuclear_winter: 0.0,
             global_fallout: 0.0,
@@ -374,8 +437,10 @@ impl ConflictSystem {
             next_treaty_id: 1,
             next_site_id: 1,
             next_occupation_id: 1,
+            next_envoy_id: 1,
             decision_cooldown_days: 4.0,
             treaty_cooldown_days: 8.0,
+            envoy_cooldown_days: 10.0,
             famine_cooldown_days: 2.0,
             last_nuclear_year: -999.0,
             rng: StdRng::seed_from_u64(seed ^ 0xC0F1_1C7A),
@@ -518,6 +583,45 @@ impl ConflictSystem {
 
     pub fn are_allies(&self, a: u32, b: u32, year: f64) -> bool {
         self.allies_of(a, year).contains(&b)
+    }
+
+    pub fn has_trade_pact(&self, a: u32, b: u32, year: f64) -> bool {
+        self.active_treaty(a, b, TreatyKind::TradePact, year)
+    }
+
+    /// Real trade pacts lower transaction costs in the economy.
+    pub fn trade_pact_multiplier(&self, a: u32, b: u32, year: f64) -> f32 {
+        if self.has_trade_pact(a, b, year) {
+            1.06
+        } else {
+            1.0
+        }
+    }
+
+    pub fn diplomacy_readout(&self, year: f64) -> DiplomacyReadout {
+        let active = self
+            .treaties
+            .iter()
+            .filter(|t| t.active && year <= t.expires_year);
+        let mut readout = DiplomacyReadout {
+            envoys_sent: self.total_envoys,
+            envoys_succeeded: self.total_envoys_succeeded,
+            active_wars: self.wars.iter().filter(|w| w.active).count() as u32,
+            wars_declared: self.total_wars_declared,
+            betrayals: self.total_betrayals,
+            last_war_pressure: self.last_war_pressure,
+            ..Default::default()
+        };
+        for treaty in active {
+            readout.active_treaties += 1;
+            match treaty.kind {
+                TreatyKind::Alliance => readout.alliances += 1,
+                TreatyKind::TradePact => readout.trade_pacts += 1,
+                TreatyKind::NonAggression => readout.non_aggression += 1,
+                TreatyKind::Ceasefire => {}
+            }
+        }
+        readout
     }
 
     // -- strategic sites ----------------------------------------------------
@@ -885,11 +989,20 @@ impl ConflictSystem {
         }
     }
 
-    fn expire_treaties(&mut self, year: f64) {
+    fn expire_treaties(&mut self, civ: &mut CivilizationSystem, year: f64) {
         for treaty in &mut self.treaties {
             if treaty.active && year > treaty.expires_year {
                 treaty.active = false;
             }
+        }
+        for rel in &mut civ.relations {
+            rel.trade_pact = self.treaties.iter().any(|t| {
+                t.active
+                    && t.kind == TreatyKind::TradePact
+                    && t.involves(rel.a)
+                    && t.involves(rel.b)
+                    && year <= t.expires_year
+            });
         }
     }
 
@@ -1157,6 +1270,8 @@ impl ConflictSystem {
             0.50
         } else if rel.truce_days > 0.0 {
             0.70
+        } else if self.active_treaty(a, b, TreatyKind::TradePact, year) {
+            0.22
         } else {
             0.0
         };
@@ -1171,6 +1286,8 @@ impl ConflictSystem {
         let total = total.clamp(0.0, 1.0);
         let cause = if rel.wars > 0 && rel.trust < 0.20 {
             CasusBelli::Retaliation
+        } else if price >= 0.62 && price >= resource && price >= politics {
+            CasusBelli::TradeDispute
         } else if resource >= fear && resource >= politics {
             CasusBelli::ResourceScarcity
         } else if fear >= politics {
@@ -1300,6 +1417,27 @@ impl ConflictSystem {
                     year,
                     format!("🗡 {} abandoned its alliance with {} ({})", an, dn, reason),
                 );
+                // The defection is politically useful to domestic rivals: the
+                // ally's own leadership faces a treason accusation in its own
+                // court, judged on evidence and the court's bias.
+                if let Some(leader) = civ
+                    .tribes
+                    .iter()
+                    .find(|t| t.id == ally)
+                    .and_then(|t| t.leader_id)
+                {
+                    let evidence = 0.30 + self.rng.gen_range(0.0..0.20);
+                    civ.institutions.report_crime(CrimeReport {
+                        tribe_id: ally,
+                        kind: CrimeKind::Treason,
+                        accused: Some(leader),
+                        victim: None,
+                        evidence,
+                        damage: 1.5,
+                        accused_status: 0.95,
+                        year,
+                    });
+                }
                 continue;
             }
             self.declare_war_raw(civ, ally, attacker, CasusBelli::AllianceObligation, year);
@@ -1507,6 +1645,26 @@ impl ConflictSystem {
             w.approval = (w.approval + 0.04).min(0.99);
         }
         let paid = food + ore + goods + materials;
+        // A defeated leadership is politically exposed at home. The loser's
+        // court may convict or acquit its own leader for the war.
+        if let Some(leader) = civ
+            .tribes
+            .iter()
+            .find(|t| t.id == loser)
+            .and_then(|t| t.leader_id)
+        {
+            let evidence = (0.30 + annexed as f32 * 0.03).clamp(0.30, 0.65);
+            civ.institutions.report_crime(CrimeReport {
+                tribe_id: loser,
+                kind: CrimeKind::Treason,
+                accused: Some(leader),
+                victim: None,
+                evidence,
+                damage: 3.0,
+                accused_status: 0.92,
+                year,
+            });
+        }
         if paid > 0.01 || annexed > 0 {
             self.reparations.push(Reparation {
                 war_id,
@@ -1584,12 +1742,15 @@ impl ConflictSystem {
         }
         let min_trust = if kind == TreatyKind::Alliance {
             0.60
+        } else if kind == TreatyKind::TradePact {
+            0.42
         } else {
             0.30
         };
         if rel.trust < min_trust {
             return false;
         }
+        let already = self.active_treaty(a, b, kind, year);
         self.add_treaty(
             a,
             b,
@@ -1601,6 +1762,16 @@ impl ConflictSystem {
                 520.0
             },
         );
+        if !already {
+            match kind {
+                TreatyKind::TradePact => {
+                    civ.relation_mut(a, b).trade_pact = true;
+                    self.total_trade_pacts += 1;
+                }
+                TreatyKind::Alliance => self.total_alliances += 1,
+                _ => {}
+            }
+        }
         let an = civ
             .tribes
             .iter()
@@ -1620,8 +1791,187 @@ impl ConflictSystem {
         true
     }
 
-    fn manage_treaties(&mut self, civ: &mut CivilizationSystem, year: f64) {
-        // Peace emerges from exhaustion, casualties, or simple inability to
+    /// Chance that a diplomatic offer is accepted. Envoys are resolved on
+    /// arrival; the roll is exposed so tests can be deterministic.
+    pub fn envoy_acceptance_chance(
+        &self,
+        civ: &CivilizationSystem,
+        from: u32,
+        to: u32,
+        purpose: EnvoyPurpose,
+        year: f64,
+    ) -> f32 {
+        if from == to
+            || !civ.tribes.iter().any(|t| t.id == from)
+            || !civ.tribes.iter().any(|t| t.id == to)
+        {
+            return 0.0;
+        }
+        let rel = civ.get_relation(from, to);
+        match purpose {
+            EnvoyPurpose::ProposeTradePact => {
+                if rel.at_war || self.has_trade_pact(from, to, year) || rel.trust < 0.42 {
+                    0.0
+                } else {
+                    (0.25 + (rel.trust - 0.42) * 0.9).clamp(0.0, 0.95)
+                }
+            }
+            EnvoyPurpose::ProposeAlliance => {
+                if rel.at_war || self.are_allies(from, to, year) || rel.trust < 0.60 {
+                    0.0
+                } else {
+                    (0.10 + (rel.trust - 0.60) * 1.5).clamp(0.0, 0.9)
+                }
+            }
+            EnvoyPurpose::SueForPeace => {
+                if !rel.at_war {
+                    0.0
+                } else {
+                    let exhaustion = self
+                        .state(from)
+                        .map(|s| s.war_exhaustion)
+                        .unwrap_or(0.0)
+                        + self
+                            .state(to)
+                            .map(|s| s.war_exhaustion)
+                            .unwrap_or(0.0);
+                    (0.18 + exhaustion * 0.35).clamp(0.05, 0.95)
+                }
+            }
+        }
+    }
+
+    /// Dispatch an envoy and resolve the offer immediately. The same path is
+    /// used by the AI and by tests; seeded randomness only decides acceptance.
+    pub fn dispatch_envoy(
+        &mut self,
+        civ: &mut CivilizationSystem,
+        from: u32,
+        to: u32,
+        purpose: EnvoyPurpose,
+        year: f64,
+    ) -> bool {
+        let roll = self.rng.gen_range(0.0..1.0_f32);
+        self.dispatch_envoy_with_roll(civ, from, to, purpose, year, roll)
+    }
+
+    pub fn dispatch_envoy_with_roll(
+        &mut self,
+        civ: &mut CivilizationSystem,
+        from: u32,
+        to: u32,
+        purpose: EnvoyPurpose,
+        year: f64,
+        roll: f32,
+    ) -> bool {
+        let chance = self.envoy_acceptance_chance(civ, from, to, purpose, year);
+        if chance <= 0.0 {
+            return false;
+        }
+        let accepted = roll.clamp(0.0, 1.0) < chance;
+        let id = self.next_envoy_id;
+        self.next_envoy_id = self.next_envoy_id.saturating_add(1);
+        self.total_envoys += 1;
+        let applied = if accepted {
+            match purpose {
+                EnvoyPurpose::ProposeTradePact => {
+                    self.sign_treaty(civ, from, to, TreatyKind::TradePact, year)
+                }
+                EnvoyPurpose::ProposeAlliance => {
+                    self.sign_treaty(civ, from, to, TreatyKind::Alliance, year)
+                }
+                EnvoyPurpose::SueForPeace => self.make_peace(civ, from, to, year),
+            }
+        } else {
+            false
+        };
+        if applied {
+            self.total_envoys_succeeded += 1;
+        }
+        self.envoys.push(Envoy {
+            id,
+            from,
+            to,
+            purpose,
+            sent_year: year,
+            success: applied,
+            resolved: true,
+        });
+        let an = civ
+            .tribes
+            .iter()
+            .find(|t| t.id == from)
+            .map(|t| t.name.clone())
+            .unwrap_or_else(|| format!("#{}", from));
+        let bn = civ
+            .tribes
+            .iter()
+            .find(|t| t.id == to)
+            .map(|t| t.name.clone())
+            .unwrap_or_else(|| format!("#{}", to));
+        self.push_log(
+            year,
+            format!(
+                "🕊 {}'s envoy to {} {} a {}",
+                an,
+                bn,
+                if applied { "secured" } else { "failed to secure" },
+                purpose.name()
+            ),
+        );
+        applied
+    }
+
+    fn manage_envoy_diplomacy(&mut self, civ: &mut CivilizationSystem, year: f64) {
+        let ids: Vec<u32> = civ.tribes.iter().map(|t| t.id).collect();
+        for i in 0..ids.len() {
+            for j in (i + 1)..ids.len() {
+                let a = ids[i];
+                let b = ids[j];
+                let rel = civ.get_relation(a, b);
+                if rel.at_war || rel.truce_days > 0.0 {
+                    continue;
+                }
+                if rel.trust >= 0.50
+                    && !self.has_trade_pact(a, b, year)
+                    && self.rng.gen_bool(0.35)
+                {
+                    let _ = self.dispatch_envoy(civ, a, b, EnvoyPurpose::ProposeTradePact, year);
+                } else if rel.trust >= 0.72
+                    && !self.are_allies(a, b, year)
+                    && self.rng.gen_bool(0.15)
+                {
+                    let _ = self.dispatch_envoy(civ, a, b, EnvoyPurpose::ProposeAlliance, year);
+                }
+            }
+        }
+    }
+
+    /// Trade pacts improve consent and trust every season. The material gain
+    /// is handled by the economy through `trade_pact_multiplier`, so this never
+    /// creates goods from nothing.
+    fn apply_trade_pacts(&mut self, civ: &mut CivilizationSystem, dt_days: f32, year: f64) {
+        if dt_days <= 0.0 {
+            return;
+        }
+        let pairs: Vec<(u32, u32)> = self
+            .treaties
+            .iter()
+            .filter(|t| t.active && t.kind == TreatyKind::TradePact && year <= t.expires_year)
+            .map(|t| (t.a, t.b))
+            .collect();
+        for (a, b) in pairs {
+            for id in [a, b] {
+                if let Some(t) = civ.tribes.iter_mut().find(|t| t.id == id) {
+                    t.approval = (t.approval + 0.0005 * dt_days).min(0.99);
+                }
+            }
+            let trust = (civ.get_relation(a, b).trust + 0.0008 * dt_days).min(1.0);
+            civ.relation_mut(a, b).trust = trust;
+        }
+    }
+
+    fn manage_treaties(&mut self, civ: &mut CivilizationSystem, year: f64) {        // Peace emerges from exhaustion, casualties, or simple inability to
         // continue, not from a timer alone.
         let mut peace_pairs: Vec<(u32, u32)> = Vec::new();
         for war in &self.wars {
@@ -1663,7 +2013,7 @@ impl ConflictSystem {
                 }
             }
         }
-        self.expire_treaties(year);
+        self.expire_treaties(civ, year);
     }
 
     fn sync_war_records(&mut self, civ: &CivilizationSystem, year: f64) {
@@ -1865,6 +2215,34 @@ impl ConflictSystem {
                 let iy = (ly + self.rng.gen_range(-10.0..10.0)).clamp(8.0, (GRID_H - 9) as f32);
                 hazards.spawn_sabotage(ix, iy, Some(loser), year);
                 self.push_log(year, format!("Saboteurs struck {}'s workshops", lname));
+                // The losing settlement blames one of its own people. This is
+                // a real trial in the loser's court, not a scripted verdict.
+                let members: Vec<usize> = (0..beings.len())
+                    .filter(|&i| beings.tribe_id[i] == Some(loser))
+                    .collect();
+                if !members.is_empty() {
+                    let pick = members[self.rng.gen_range(0..members.len())];
+                    let richest = members
+                        .iter()
+                        .map(|&i| beings.wealth[i].max(0.0))
+                        .fold(0.0_f32, f32::max);
+                    let status = if richest > 0.0 {
+                        (beings.wealth[pick].max(0.0) / richest).clamp(0.0, 1.0)
+                    } else {
+                        0.0
+                    };
+                    let evidence = self.rng.gen_range(0.45..0.85);
+                    civ.institutions.report_crime(CrimeReport {
+                        tribe_id: loser,
+                        kind: CrimeKind::Sabotage,
+                        accused: Some(beings.ids[pick]),
+                        victim: None,
+                        evidence,
+                        damage: 2.5,
+                        accused_status: status,
+                        year,
+                    });
+                }
             }
             if self.rng.gen_bool(0.14) {
                 let ix = (lx + self.rng.gen_range(-18.0..18.0)).rem_euclid(GRID_W as f32);
@@ -2474,6 +2852,7 @@ impl ConflictSystem {
         self.sync_states(civ);
         self.decay_treaties(civ, dt_days);
         self.sync_sites(civ);
+        self.apply_trade_pacts(civ, dt_days, year);
         let _ = self.distribute_site_output(civ, dt_days);
         self.collect_occupation_tribute(civ, dt_days);
         let war_pairs: Vec<(u32, u32)> = self
@@ -2506,13 +2885,18 @@ impl ConflictSystem {
             self.treaty_cooldown_days = TREATY_INTERVAL_DAYS;
             self.manage_treaties(civ, year);
         }
+        self.envoy_cooldown_days -= dt_days;
+        if self.envoy_cooldown_days <= 0.0 {
+            self.envoy_cooldown_days = 18.0;
+            self.manage_envoy_diplomacy(civ, year);
+        }
         self.run_battles(planet, civ, beings, hazards, weather, dt_days, year);
         self.consider_nuclear_war(planet, civ, beings, hazards, space, year);
         self.update_deterrence(civ);
 
         self.nuclear_winter = (self.nuclear_winter - 0.00015 * dt_days).max(0.0);
         self.global_fallout = (self.global_fallout - 0.00005 * dt_days).max(0.0);
-        self.expire_treaties(year);
+        self.expire_treaties(civ, year);
     }
 }
 
@@ -2693,6 +3077,81 @@ mod tests {
         assert!(conflict.sign_treaty(&mut civ, 1, 2, TreatyKind::Alliance, 21.0));
         assert!(conflict.are_allies(1, 2, 21.0));
         assert!(!conflict.declare_war(&mut civ, 1, 2, CasusBelli::PoliticalAmbition, 22.0));
+    }
+
+    #[test]
+    fn envoy_can_negotiate_a_trade_pact() {
+        let (mut civ, mut conflict) = two_tribe_setup(TechEra::WritingAndSchools, 0);
+        civ.relation_mut(1, 2).trust = 0.7;
+        let chance =
+            conflict.envoy_acceptance_chance(&civ, 1, 2, EnvoyPurpose::ProposeTradePact, 10.0);
+        assert!(chance > 0.0);
+        assert!(conflict.dispatch_envoy_with_roll(
+            &mut civ,
+            1,
+            2,
+            EnvoyPurpose::ProposeTradePact,
+            10.0,
+            0.0
+        ));
+        assert!(conflict.has_trade_pact(1, 2, 10.0));
+        assert!(civ
+            .relations
+            .iter()
+            .find(|r| (r.a == 1 && r.b == 2) || (r.a == 2 && r.b == 1))
+            .unwrap()
+            .trade_pact);
+        assert_eq!(conflict.total_trade_pacts, 1);
+        assert_eq!(conflict.envoys.len(), 1);
+        assert!(conflict.trade_pact_multiplier(1, 2, 10.0) > 1.0);
+        assert!(conflict.active_treaty(1, 2, TreatyKind::TradePact, 10.0));
+    }
+
+    #[test]
+    fn envoy_rejection_is_recorded_and_changes_nothing() {
+        let (mut civ, mut conflict) = two_tribe_setup(TechEra::WritingAndSchools, 0);
+        civ.relation_mut(1, 2).trust = 0.7;
+        assert!(!conflict.dispatch_envoy_with_roll(
+            &mut civ,
+            1,
+            2,
+            EnvoyPurpose::ProposeAlliance,
+            10.0,
+            0.99
+        ));
+        assert!(!conflict.are_allies(1, 2, 10.0));
+        assert_eq!(conflict.envoys.len(), 1);
+        assert!(!conflict.envoys[0].success);
+        assert_eq!(conflict.total_envoys_succeeded, 0);
+    }
+
+    #[test]
+    fn peace_envoy_ends_an_active_war() {
+        let (mut civ, mut conflict) = two_tribe_setup(TechEra::WritingAndSchools, 0);
+        assert!(conflict.declare_war(&mut civ, 1, 2, CasusBelli::ResourceScarcity, 5.0));
+        assert!(civ.get_relation(1, 2).at_war);
+        let chance = conflict.envoy_acceptance_chance(&civ, 1, 2, EnvoyPurpose::SueForPeace, 6.0);
+        assert!(chance > 0.0);
+        assert!(conflict.dispatch_envoy_with_roll(
+            &mut civ,
+            1,
+            2,
+            EnvoyPurpose::SueForPeace,
+            6.0,
+            0.0
+        ));
+        assert!(!civ.get_relation(1, 2).at_war);
+        assert!(conflict.active_treaty(1, 2, TreatyKind::Ceasefire, 6.0));
+    }
+
+    #[test]
+    fn war_declaration_records_its_casus_belli() {
+        let (mut civ, mut conflict) = two_tribe_setup(TechEra::WritingAndSchools, 0);
+        assert!(conflict.declare_war(&mut civ, 1, 2, CasusBelli::TradeDispute, 5.0));
+        let war = conflict.wars.last().expect("war record");
+        assert_eq!(war.cause, CasusBelli::TradeDispute);
+        assert!(war.active);
+        assert!(conflict.diplomacy_readout(5.0).active_wars >= 1);
     }
 
     #[test]

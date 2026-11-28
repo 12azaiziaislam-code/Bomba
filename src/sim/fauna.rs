@@ -7,8 +7,12 @@ use rand::{Rng, SeedableRng};
 use rayon::prelude::*;
 use std::time::Instant;
 
+/// Wildlife species. The first seven values keep their historical save
+/// encoding; the newer niche species are appended so old v1-v8 worlds still
+/// load their animals unchanged.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Species {
+    // v1-v8 species (stable u8 codes 0..=6)
     Deer,
     Bison,
     Boar,
@@ -16,9 +20,55 @@ pub enum Species {
     Bear,
     Eagle,
     Fish,
+    // Deeper ecology species (v9)
+    Hare,
+    Elk,
+    Fox,
+    Cougar,
+    Vulture,
+    Seal,
+    Crab,
 }
 
 impl Species {
+    /// Every species in atlas order. Wildlife textures are addressed by
+    /// `Species::index`, so this order is also the sprite-cell map.
+    pub const ALL: [Species; 14] = [
+        Species::Deer,
+        Species::Bison,
+        Species::Boar,
+        Species::Wolf,
+        Species::Bear,
+        Species::Eagle,
+        Species::Fish,
+        Species::Hare,
+        Species::Elk,
+        Species::Fox,
+        Species::Cougar,
+        Species::Vulture,
+        Species::Seal,
+        Species::Crab,
+    ];
+
+    pub fn index(self) -> usize {
+        match self {
+            Species::Deer => 0,
+            Species::Bison => 1,
+            Species::Boar => 2,
+            Species::Wolf => 3,
+            Species::Bear => 4,
+            Species::Eagle => 5,
+            Species::Fish => 6,
+            Species::Hare => 7,
+            Species::Elk => 8,
+            Species::Fox => 9,
+            Species::Cougar => 10,
+            Species::Vulture => 11,
+            Species::Seal => 12,
+            Species::Crab => 13,
+        }
+    }
+
     pub fn name(self) -> &'static str {
         match self {
             Species::Deer => "Forest Deer (Herbivore)",
@@ -28,23 +78,372 @@ impl Species {
             Species::Bear => "Grizzly Bear (Apex Predator)",
             Species::Eagle => "Sky Eagle (Aerial Fauna)",
             Species::Fish => "Ocean Fish (Marine Fauna)",
+            Species::Hare => "Field Hare (Small Prey)",
+            Species::Elk => "Highland Elk (Large Herbivore)",
+            Species::Fox => "Red Fox (Mesopredator / Scavenger)",
+            Species::Cougar => "Mountain Cougar (Apex Ambusher)",
+            Species::Vulture => "Carrion Vulture (Aerial Scavenger)",
+            Species::Seal => "Coastal Seal (Aquatic Predator)",
+            Species::Crab => "Shore Crab (Aquatic Scavenger)",
+        }
+    }
+
+    pub fn short_name(self) -> &'static str {
+        match self {
+            Species::Deer => "Deer",
+            Species::Bison => "Bison",
+            Species::Boar => "Boar",
+            Species::Wolf => "Wolf",
+            Species::Bear => "Bear",
+            Species::Eagle => "Eagle",
+            Species::Fish => "Fish",
+            Species::Hare => "Hare",
+            Species::Elk => "Elk",
+            Species::Fox => "Fox",
+            Species::Cougar => "Cougar",
+            Species::Vulture => "Vulture",
+            Species::Seal => "Seal",
+            Species::Crab => "Crab",
+        }
+    }
+
+    pub fn common_name(self) -> &'static str {
+        match self {
+            Species::Deer => "Forest Deer",
+            Species::Bison => "Plains Bison",
+            Species::Boar => "Wild Boar",
+            Species::Wolf => "Timber Wolf",
+            Species::Bear => "Grizzly Bear",
+            Species::Eagle => "Sky Eagle",
+            Species::Fish => "Ocean Fish",
+            Species::Hare => "Field Hare",
+            Species::Elk => "Highland Elk",
+            Species::Fox => "Red Fox",
+            Species::Cougar => "Mountain Cougar",
+            Species::Vulture => "Carrion Vulture",
+            Species::Seal => "Coastal Seal",
+            Species::Crab => "Shore Crab",
+        }
+    }
+
+    pub fn diet_label(self) -> &'static str {
+        match self {
+            Species::Deer | Species::Bison | Species::Hare | Species::Elk => "Herbivore",
+            Species::Boar => "Omnivore",
+            Species::Wolf | Species::Fox | Species::Cougar | Species::Bear | Species::Seal => {
+                "Carnivore"
+            }
+            Species::Eagle => "Carnivore (aerial)",
+            Species::Vulture => "Scavenger (aerial)",
+            Species::Fish => "Aquatic feeder",
+            Species::Crab => "Scavenger (aquatic)",
+        }
+    }
+
+    pub fn group_noun(self) -> &'static str {
+        match self {
+            Species::Deer | Species::Bison | Species::Boar | Species::Hare | Species::Elk => "Herd",
+            Species::Wolf => "Pack",
+            Species::Fox => "Skulk",
+            Species::Cougar => "Cougar territory",
+            Species::Bear => "Bear group",
+            Species::Eagle => "Flock",
+            Species::Vulture => "Wake",
+            Species::Fish | Species::Seal => "School",
+            Species::Crab => "Shoal",
         }
     }
 
     pub fn is_herbivore_prey(self) -> bool {
-        matches!(self, Species::Deer | Species::Bison | Species::Boar)
+        matches!(
+            self,
+            Species::Deer | Species::Bison | Species::Boar | Species::Hare | Species::Elk
+        )
     }
 
+    /// True carnivores. Seals are aquatic but still occupy the predator tier.
     pub fn is_predator(self) -> bool {
-        matches!(self, Species::Wolf | Species::Bear)
+        matches!(
+            self,
+            Species::Wolf | Species::Bear | Species::Fox | Species::Cougar | Species::Seal
+        )
+    }
+
+    /// Everything that actively hunts (includes the fish-hunting eagle).
+    pub fn is_hunter(self) -> bool {
+        self.is_predator() || self == Species::Eagle
+    }
+
+    pub fn is_scavenger(self) -> bool {
+        matches!(
+            self,
+            Species::Fox | Species::Bear | Species::Vulture | Species::Crab
+        )
+    }
+
+    pub fn is_apex(self) -> bool {
+        matches!(self, Species::Bear | Species::Cougar)
     }
 
     pub fn is_aquatic(self) -> bool {
-        matches!(self, Species::Fish)
+        matches!(self, Species::Fish | Species::Seal | Species::Crab)
     }
 
     pub fn is_aerial(self) -> bool {
-        matches!(self, Species::Eagle)
+        matches!(self, Species::Eagle | Species::Vulture)
+    }
+
+    /// Can `self` attack `prey`? This is the real food web, not a binary
+    /// herbivore/carnivore flag.
+    pub fn can_hunt(self, prey: Species) -> bool {
+        if !prey.is_herbivore_prey() && !prey.is_aquatic() {
+            return false;
+        }
+        match self {
+            Species::Wolf => matches!(
+                prey,
+                Species::Hare | Species::Deer | Species::Boar | Species::Elk | Species::Bison
+            ),
+            Species::Fox => matches!(prey, Species::Hare | Species::Boar),
+            Species::Cougar => matches!(
+                prey,
+                Species::Hare | Species::Deer | Species::Boar | Species::Elk | Species::Bison
+            ),
+            Species::Bear => matches!(
+                prey,
+                Species::Hare
+                    | Species::Deer
+                    | Species::Boar
+                    | Species::Elk
+                    | Species::Bison
+                    | Species::Fish
+            ),
+            Species::Seal => matches!(prey, Species::Fish | Species::Crab),
+            Species::Eagle => matches!(prey, Species::Fish | Species::Hare | Species::Crab),
+            _ => false,
+        }
+    }
+
+    /// Medium compatibility for a chase. A wolf cannot swim after a fish, but
+    /// an eagle or a shoreline bear can take one.
+    pub fn shares_hunting_medium(self, prey: Species) -> bool {
+        if prey.is_aquatic() {
+            self.is_aquatic() || self.is_aerial() || self == Species::Bear
+        } else {
+            !self.is_aquatic()
+        }
+    }
+
+    /// Target group size used when spawning and for leader-follow cohesion.
+    /// 1 means solitary (no stored herd id).
+    pub fn herd_size(self) -> usize {
+        match self {
+            Species::Deer => 8,
+            Species::Bison => 10,
+            Species::Boar => 5,
+            Species::Hare => 7,
+            Species::Elk => 6,
+            Species::Wolf => 6,
+            Species::Fox => 1,
+            Species::Cougar => 1,
+            Species::Bear => 1,
+            Species::Eagle => 3,
+            Species::Vulture => 3,
+            Species::Fish => 10,
+            Species::Seal => 4,
+            Species::Crab => 5,
+        }
+    }
+
+    pub fn forms_herd(self) -> bool {
+        self.herd_size() > 1
+    }
+
+    pub fn max_health(self) -> f32 {
+        match self {
+            Species::Deer => 70.0,
+            Species::Bison => 140.0,
+            Species::Boar => 90.0,
+            Species::Hare => 38.0,
+            Species::Elk => 130.0,
+            Species::Wolf => 82.0,
+            Species::Fox => 44.0,
+            Species::Cougar => 104.0,
+            Species::Bear => 168.0,
+            Species::Eagle => 38.0,
+            Species::Vulture => 32.0,
+            Species::Fish => 24.0,
+            Species::Seal => 96.0,
+            Species::Crab => 30.0,
+        }
+    }
+
+    pub fn body_mass(self) -> f32 {
+        match self {
+            Species::Deer => 42.0,
+            Species::Bison => 128.0,
+            Species::Boar => 54.0,
+            Species::Hare => 6.0,
+            Species::Elk => 108.0,
+            Species::Wolf => 32.0,
+            Species::Fox => 8.0,
+            Species::Cougar => 48.0,
+            Species::Bear => 150.0,
+            Species::Eagle => 3.0,
+            Species::Vulture => 3.0,
+            Species::Fish => 4.0,
+            Species::Seal => 54.0,
+            Species::Crab => 2.0,
+        }
+    }
+
+    pub fn attack_power(self) -> f32 {
+        match self {
+            Species::Wolf => 16.0,
+            Species::Fox => 6.0,
+            Species::Cougar => 26.0,
+            Species::Bear => 32.0,
+            Species::Seal => 12.0,
+            Species::Eagle => 4.0,
+            _ => 0.0,
+        }
+    }
+
+    /// How hard the prey fights back when a hunt fails.
+    pub fn defense(self) -> f32 {
+        match self {
+            Species::Bison | Species::Elk => 0.26,
+            Species::Boar => 0.15,
+            Species::Deer => 0.07,
+            Species::Seal => 0.10,
+            Species::Crab => 0.04,
+            Species::Hare | Species::Fish => 0.0,
+            _ => 0.0,
+        }
+    }
+
+    pub fn mature_age(self) -> f32 {
+        match self {
+            Species::Hare => 8.0,
+            Species::Fish | Species::Crab | Species::Vulture => 14.0,
+            Species::Fox => 14.0,
+            Species::Deer | Species::Boar | Species::Eagle | Species::Seal => 20.0,
+            Species::Wolf | Species::Cougar => 26.0,
+            Species::Bison | Species::Elk => 30.0,
+            Species::Bear => 40.0,
+        }
+    }
+
+    pub fn max_age(self) -> f32 {
+        match self {
+            Species::Hare => 60.0,
+            Species::Fish | Species::Crab => 90.0,
+            Species::Vulture => 150.0,
+            Species::Fox => 120.0,
+            Species::Deer | Species::Boar => 190.0,
+            Species::Eagle | Species::Seal => 200.0,
+            Species::Wolf => 220.0,
+            Species::Bison | Species::Elk => 240.0,
+            Species::Cougar => 230.0,
+            Species::Bear => 260.0,
+        }
+    }
+
+    pub fn graze_rate(self) -> f32 {
+        match self {
+            Species::Hare => 0.72,
+            Species::Deer => 1.0,
+            Species::Bison => 1.05,
+            Species::Elk => 1.12,
+            Species::Boar => 1.2,
+            _ => 1.0,
+        }
+    }
+
+    /// Base movement speed in tiles/day. `pressed` covers hunting/fleeing.
+    pub fn speed(self, pressed: bool) -> f32 {
+        match (self, pressed) {
+            (Species::Eagle, _) => 16.0,
+            (Species::Vulture, _) => 13.0,
+            (Species::Fish, _) => 7.0,
+            (Species::Seal, true) => 12.0,
+            (Species::Seal, false) => 8.0,
+            (Species::Crab, _) => 3.0,
+            (Species::Hare, true) => 16.0,
+            (Species::Hare, false) => 9.0,
+            (Species::Deer, true) => 14.0,
+            (Species::Deer, false) => 8.0,
+            (Species::Bison, true) => 11.0,
+            (Species::Bison, false) => 6.0,
+            (Species::Boar, true) => 11.5,
+            (Species::Boar, false) => 7.0,
+            (Species::Elk, true) => 12.5,
+            (Species::Elk, false) => 7.0,
+            (Species::Wolf, true) => 16.0,
+            (Species::Wolf, false) => 9.0,
+            (Species::Fox, true) => 14.0,
+            (Species::Fox, false) => 8.0,
+            (Species::Cougar, true) => 17.0,
+            (Species::Cougar, false) => 8.5,
+            (Species::Bear, true) => 12.5,
+            (Species::Bear, false) => 7.0,
+        }
+    }
+
+    /// LOD marker colour (r, g, b) and tile radius used below sprite zoom.
+    pub fn lod_marker(self) -> ([u8; 3], f32) {
+        match self {
+            Species::Deer => ([205, 155, 92], 0.30),
+            Species::Bison => ([138, 92, 56], 0.38),
+            Species::Boar => ([156, 102, 82], 0.28),
+            Species::Wolf => ([190, 200, 215], 0.32),
+            Species::Bear => ([112, 68, 42], 0.40),
+            Species::Eagle => ([240, 225, 180], 0.28),
+            Species::Fish => ([90, 220, 235], 0.24),
+            Species::Hare => ([214, 198, 168], 0.22),
+            Species::Elk => ([158, 118, 74], 0.36),
+            Species::Fox => ([232, 138, 66], 0.27),
+            Species::Cougar => ([206, 168, 112], 0.34),
+            Species::Vulture => ([132, 106, 88], 0.29),
+            Species::Seal => ([150, 164, 176], 0.30),
+            Species::Crab => ([226, 104, 72], 0.22),
+        }
+    }
+
+    /// Spawn preference. Aerial species ignore it; aquatic species are gated by
+    /// water first.
+    pub fn prefers_biome(self, b: Biome) -> bool {
+        match self {
+            Species::Deer => matches!(
+                b,
+                Biome::Forest | Biome::Grassland | Biome::Taiga | Biome::Savanna
+            ),
+            Species::Bison => matches!(b, Biome::Grassland | Biome::Savanna | Biome::Beach),
+            Species::Boar => matches!(
+                b,
+                Biome::Forest | Biome::Taiga | Biome::Grassland | Biome::Savanna
+            ),
+            Species::Hare => matches!(
+                b,
+                Biome::Grassland | Biome::Savanna | Biome::Beach | Biome::Forest
+            ),
+            Species::Elk => matches!(b, Biome::Forest | Biome::Taiga | Biome::Tundra | Biome::Mountain),
+            Species::Wolf => matches!(
+                b,
+                Biome::Forest | Biome::Taiga | Biome::Tundra | Biome::Grassland | Biome::Mountain
+            ),
+            Species::Fox => matches!(
+                b,
+                Biome::Forest | Biome::Grassland | Biome::Taiga | Biome::Tundra | Biome::Beach
+            ),
+            Species::Cougar => matches!(b, Biome::Forest | Biome::Mountain | Biome::Taiga),
+            Species::Bear => matches!(
+                b,
+                Biome::Taiga | Biome::Forest | Biome::Mountain | Biome::Tundra
+            ),
+            Species::Eagle | Species::Vulture => true,
+            Species::Fish | Species::Seal | Species::Crab => b.is_water(),
+        }
     }
 }
 
@@ -56,6 +455,7 @@ pub enum FaunaState {
     Fleeing,
     Soaring,
     Swimming,
+    Herding,
 }
 
 impl FaunaState {
@@ -67,8 +467,42 @@ impl FaunaState {
             FaunaState::Fleeing => "Fleeing",
             FaunaState::Soaring => "Soaring",
             FaunaState::Swimming => "Swimming",
+            FaunaState::Herding => "Moving with the herd",
         }
     }
+}
+
+/// A decaying carcass left by a successful hunt. Carcasses are a bounded
+/// resource (see `MAX_CARCASSES`) that scavengers convert back into energy.
+#[derive(Clone, Copy, Debug)]
+pub struct Carcass {
+    pub x: f32,
+    pub y: f32,
+    pub biomass: f32,
+    pub decay_days: f32,
+}
+
+/// Hard cap on standing carcasses. Old carcasses are recycled first, so memory
+/// and per-tick scavenging cost stay flat no matter how long the world runs.
+pub const MAX_CARCASSES: usize = 128;
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Neighbor {
+    pub idx: usize,
+    pub dx: f32,
+    pub dy: f32,
+    pub d2: f32,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct HerdNeighbors {
+    /// Nearest member of the same stored herd.
+    pub nearest: Option<Neighbor>,
+    /// Nearest same-herd member with a lower id. This is the leader under the
+    /// deterministic "lowest id leads" rule.
+    pub leader: Option<Neighbor>,
+    /// Nearest opposite-sex conspecific, used for breeding.
+    pub mate: Option<Neighbor>,
 }
 
 /// Zero-allocation Spatial Hash Grid for O(1) neighbor queries across thousands of agents.
@@ -121,7 +555,8 @@ impl SpatialGrid {
         dx
     }
 
-    pub fn query_nearest_prey(
+    /// Nearest animal that can actually hunt `prey`.
+    pub fn query_threat(
         &self,
         self_idx: usize,
         qx: f32,
@@ -130,13 +565,12 @@ impl SpatialGrid {
         xs: &[f32],
         ys: &[f32],
         species: &[Species],
-        want_predator: bool,
+        prey: Species,
     ) -> Option<(usize, f32, f32, f32)> {
         let cell_r = (radius / self.cell_size).ceil() as i32;
         let cx0 = (qx / self.cell_size).floor() as i32;
         let cy0 = (qy / self.cell_size).floor() as i32;
         let r2 = radius * radius;
-
         let mut best: Option<(usize, f32, f32, f32)> = None;
         let mut best_d2 = r2;
 
@@ -154,8 +588,62 @@ impl SpatialGrid {
                     if idx == self_idx {
                         continue;
                     }
+                    let hunter = species[idx];
+                    if !hunter.is_hunter()
+                        || !hunter.can_hunt(prey)
+                        || !hunter.shares_hunting_medium(prey)
+                    {
+                        continue;
+                    }
+                    let ddx = Self::wrapped_dx(qx, xs[idx]);
+                    let ddy = ys[idx] - qy;
+                    let d2 = ddx * ddx + ddy * ddy;
+                    if d2 < best_d2 {
+                        best_d2 = d2;
+                        best = Some((idx, ddx, ddy, d2));
+                    }
+                }
+            }
+        }
+        best
+    }
+
+    /// Legacy neighbor query kept for the human foraging/hunting brain:
+    /// `want_predator == false` finds herbivore prey, `true` finds any hunter.
+    #[allow(clippy::too_many_arguments)]
+    pub fn query_nearest_prey(
+        &self,
+        self_idx: usize,
+        qx: f32,
+        qy: f32,
+        radius: f32,
+        xs: &[f32],
+        ys: &[f32],
+        species: &[Species],
+        want_predator: bool,
+    ) -> Option<(usize, f32, f32, f32)> {
+        let cell_r = (radius / self.cell_size).ceil() as i32;
+        let cx0 = (qx / self.cell_size).floor() as i32;
+        let cy0 = (qy / self.cell_size).floor() as i32;
+        let r2 = radius * radius;
+        let mut best: Option<(usize, f32, f32, f32)> = None;
+        let mut best_d2 = r2;
+        for dy in -cell_r..=cell_r {
+            let cy = cy0 + dy;
+            if cy < 0 || cy >= self.rows as i32 {
+                continue;
+            }
+            for dx in -cell_r..=cell_r {
+                let cx = (cx0 + dx).rem_euclid(self.cols as i32) as usize;
+                let mut cur = self.heads[(cy as usize) * self.cols + cx];
+                while cur >= 0 {
+                    let idx = cur as usize;
+                    cur = self.next[idx];
+                    if idx == self_idx {
+                        continue;
+                    }
                     let matches = if want_predator {
-                        species[idx].is_predator()
+                        species[idx].is_hunter()
                     } else {
                         species[idx].is_herbivore_prey()
                     };
@@ -174,6 +662,192 @@ impl SpatialGrid {
         }
         best
     }
+
+    /// Best prey for `hunter`. Distance is weighted by prey health, so injured
+    /// animals are selected first, exactly as real predators cull the weak.
+    #[allow(clippy::too_many_arguments)]
+    pub fn query_prey_for(
+        &self,
+        self_idx: usize,
+        qx: f32,
+        qy: f32,
+        radius: f32,
+        xs: &[f32],
+        ys: &[f32],
+        species: &[Species],
+        health: &[f32],
+        max_health: &[f32],
+        hunter: Species,
+    ) -> Option<(usize, f32, f32, f32)> {
+        let cell_r = (radius / self.cell_size).ceil() as i32;
+        let cx0 = (qx / self.cell_size).floor() as i32;
+        let cy0 = (qy / self.cell_size).floor() as i32;
+        let r2 = radius * radius;
+        let mut best: Option<(usize, f32, f32, f32)> = None;
+        let mut best_score = f32::MAX;
+
+        for dy in -cell_r..=cell_r {
+            let cy = cy0 + dy;
+            if cy < 0 || cy >= self.rows as i32 {
+                continue;
+            }
+            for dx in -cell_r..=cell_r {
+                let cx = (cx0 + dx).rem_euclid(self.cols as i32) as usize;
+                let mut cur = self.heads[(cy as usize) * self.cols + cx];
+                while cur >= 0 {
+                    let idx = cur as usize;
+                    cur = self.next[idx];
+                    if idx == self_idx {
+                        continue;
+                    }
+                    let prey = species[idx];
+                    if !hunter.can_hunt(prey) || !hunter.shares_hunting_medium(prey) {
+                        continue;
+                    }
+                    if health.get(idx).copied().unwrap_or(0.0) <= 0.0 {
+                        continue;
+                    }
+                    let ddx = Self::wrapped_dx(qx, xs[idx]);
+                    let ddy = ys[idx] - qy;
+                    let d2 = ddx * ddx + ddy * ddy;
+                    if d2 > r2 {
+                        continue;
+                    }
+                    let hp = (health[idx] / max_health.get(idx).copied().unwrap_or(1.0).max(0.001))
+                        .clamp(0.0, 1.0);
+                    let score = d2 * (0.55 + 0.95 * hp);
+                    if score < best_score {
+                        best_score = score;
+                        best = Some((idx, ddx, ddy, d2));
+                    }
+                }
+            }
+        }
+        best
+    }
+
+    /// Stored-herd lookup used for leader-follow cohesion plus nearest
+    /// opposite-sex conspecific for breeding.
+    #[allow(clippy::too_many_arguments)]
+    pub fn query_herd_neighbors(
+        &self,
+        self_idx: usize,
+        qx: f32,
+        qy: f32,
+        radius: f32,
+        xs: &[f32],
+        ys: &[f32],
+        species: &[Species],
+        ids: &[u64],
+        herd_ids: &[u32],
+        sexes: &[u8],
+        self_species: Species,
+        self_herd: u32,
+        self_sex: u8,
+    ) -> HerdNeighbors {
+        let cell_r = (radius / self.cell_size).ceil() as i32;
+        let cx0 = (qx / self.cell_size).floor() as i32;
+        let cy0 = (qy / self.cell_size).floor() as i32;
+        let r2 = radius * radius;
+        let mut out = HerdNeighbors::default();
+        let mut best_near = r2;
+        let mut best_leader = r2;
+        let mut best_mate = r2;
+
+        for dy in -cell_r..=cell_r {
+            let cy = cy0 + dy;
+            if cy < 0 || cy >= self.rows as i32 {
+                continue;
+            }
+            for dx in -cell_r..=cell_r {
+                let cx = (cx0 + dx).rem_euclid(self.cols as i32) as usize;
+                let mut cur = self.heads[(cy as usize) * self.cols + cx];
+                while cur >= 0 {
+                    let idx = cur as usize;
+                    cur = self.next[idx];
+                    if idx == self_idx || species[idx] != self_species {
+                        continue;
+                    }
+                    let ddx = Self::wrapped_dx(qx, xs[idx]);
+                    let ddy = ys[idx] - qy;
+                    let d2 = ddx * ddx + ddy * ddy;
+                    if d2 > r2 {
+                        continue;
+                    }
+                    if self_herd != 0 && herd_ids[idx] == self_herd {
+                        if d2 < best_near {
+                            best_near = d2;
+                            out.nearest = Some(Neighbor {
+                                idx,
+                                dx: ddx,
+                                dy: ddy,
+                                d2,
+                            });
+                        }
+                        if ids[idx] < ids[self_idx] && d2 < best_leader {
+                            best_leader = d2;
+                            out.leader = Some(Neighbor {
+                                idx,
+                                dx: ddx,
+                                dy: ddy,
+                                d2,
+                            });
+                        }
+                    }
+                    if sexes[idx] != self_sex && d2 < best_mate {
+                        best_mate = d2;
+                        out.mate = Some(Neighbor {
+                            idx,
+                            dx: ddx,
+                            dy: ddy,
+                            d2,
+                        });
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// First agent within `radius` matching `predicate`. Used for carcass
+    /// feeding without scanning every agent.
+    pub fn first_within<F: Fn(usize) -> bool>(
+        &self,
+        px: f32,
+        py: f32,
+        radius: f32,
+        xs: &[f32],
+        ys: &[f32],
+        predicate: F,
+    ) -> Option<usize> {
+        let cell_r = (radius / self.cell_size).ceil() as i32;
+        let cx0 = (px / self.cell_size).floor() as i32;
+        let cy0 = (py / self.cell_size).floor() as i32;
+        let r2 = radius * radius;
+        for dy in -cell_r..=cell_r {
+            let cy = cy0 + dy;
+            if cy < 0 || cy >= self.rows as i32 {
+                continue;
+            }
+            for dx in -cell_r..=cell_r {
+                let cx = (cx0 + dx).rem_euclid(self.cols as i32) as usize;
+                let mut cur = self.heads[(cy as usize) * self.cols + cx];
+                while cur >= 0 {
+                    let idx = cur as usize;
+                    cur = self.next[idx];
+                    if !predicate(idx) {
+                        continue;
+                    }
+                    let ddx = Self::wrapped_dx(px, xs[idx]);
+                    let ddy = ys[idx] - py;
+                    if ddx * ddx + ddy * ddy <= r2 {
+                        return Some(idx);
+                    }
+                }
+            }
+        }
+        None
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -184,6 +858,12 @@ pub struct FaunaSnapshot {
     pub y: f32,
     pub energy: f32,
     pub max_energy: f32,
+    pub health: f32,
+    pub max_health: f32,
+    pub hunger: f32,
+    pub sex: u8,
+    pub herd_id: u32,
+    pub disease: f32,
     pub age_days: f32,
     pub generation: u32,
     pub state: FaunaState,
@@ -194,6 +874,8 @@ struct AgentDecision {
     vy: f32,
     state: FaunaState,
     prey_target: Option<usize>,
+    mate_target: Option<usize>,
+    packed: bool,
 }
 
 macro_rules! fauna_rows_swap {
@@ -206,6 +888,12 @@ macro_rules! fauna_rows_swap {
         $s.vy.swap($a, $b);
         $s.energy.swap($a, $b);
         $s.max_energy.swap($a, $b);
+        $s.health.swap($a, $b);
+        $s.max_health.swap($a, $b);
+        $s.hunger.swap($a, $b);
+        $s.sex.swap($a, $b);
+        $s.herd_id.swap($a, $b);
+        $s.disease.swap($a, $b);
         $s.age_days.swap($a, $b);
         $s.generation.swap($a, $b);
         $s.state.swap($a, $b);
@@ -223,6 +911,12 @@ macro_rules! fauna_rows_pop {
         let _ = $s.vy.pop();
         let _ = $s.energy.pop();
         let _ = $s.max_energy.pop();
+        let _ = $s.health.pop();
+        let _ = $s.max_health.pop();
+        let _ = $s.hunger.pop();
+        let _ = $s.sex.pop();
+        let _ = $s.herd_id.pop();
+        let _ = $s.disease.pop();
         let _ = $s.age_days.pop();
         let _ = $s.generation.pop();
         let _ = $s.state.pop();
@@ -239,22 +933,51 @@ pub struct FaunaWorld {
     pub vy: Vec<f32>,
     pub energy: Vec<f32>,
     pub max_energy: Vec<f32>,
+    /// Injury/vitality pool, deliberately separate from energy. Energy is
+    /// fuel; health is tissue. An animal can be starving but unhurt, or full
+    /// of energy and bleeding out from a failed hunt.
+    pub health: Vec<f32>,
+    pub max_health: Vec<f32>,
+    /// 0 = satiated, 1 = starving. Mirrors energy but is persisted and shown
+    /// as its own need.
+    pub hunger: Vec<f32>,
+    /// 0 = female, 1 = male. Breeding needs both, not one well-fed animal.
+    pub sex: Vec<u8>,
+    /// Stored herd/pack/school id, 0 for solitary animals. The lowest id in a
+    /// group is the leader; followers steer toward that stored group.
+    pub herd_id: Vec<u32>,
+    /// 0..1 parasite/disease burden. Crowding and starvation raise it; it
+    /// drains health independently of food.
+    pub disease: Vec<f32>,
     pub age_days: Vec<f32>,
     pub generation: Vec<u32>,
     pub state: Vec<FaunaState>,
 
+    /// Bounded carrion pool shared by vultures, foxes, crabs and bears.
+    pub carcasses: Vec<Carcass>,
+
     pub spatial: SpatialGrid,
     decisions: Vec<AgentDecision>,
 
-    next_id: u64,
+    pub next_id: u64,
+    pub next_herd_id: u32,
     rng: StdRng,
 
     pub herbivore_count: usize,
     pub predator_count: usize,
     pub aquatic_aerial_count: usize,
+    pub scavenger_count: usize,
     pub total_births: u64,
     pub total_deaths: u64,
+    pub total_predation_kills: u64,
+    pub total_scavenge_events: u64,
+    pub total_disease_deaths: u64,
     pub last_step_ms: f32,
+
+    /// Test/authoring hook. Real games keep the last-resort founder rescue on
+    /// so a random extinction cannot wipe a niche permanently; controlled
+    /// experiments turn it off to measure predation honestly.
+    pub founder_rescue: bool,
 
     /// LOD state per agent: `ACTIVE_REGION` for a fully simulated row,
     /// otherwise the coarse region it is parked in.
@@ -284,19 +1007,32 @@ impl FaunaWorld {
             vy: Vec::with_capacity(12000),
             energy: Vec::with_capacity(12000),
             max_energy: Vec::with_capacity(12000),
+            health: Vec::with_capacity(12000),
+            max_health: Vec::with_capacity(12000),
+            hunger: Vec::with_capacity(12000),
+            sex: Vec::with_capacity(12000),
+            herd_id: Vec::with_capacity(12000),
+            disease: Vec::with_capacity(12000),
             age_days: Vec::with_capacity(12000),
             generation: Vec::with_capacity(12000),
             state: Vec::with_capacity(12000),
+            carcasses: Vec::with_capacity(MAX_CARCASSES),
             spatial: SpatialGrid::new(GRID_W, GRID_H, 16.0),
             decisions: Vec::with_capacity(12000),
             next_id: 1,
+            next_herd_id: 1,
             rng: StdRng::seed_from_u64(seed ^ 0xF00D_CAFE),
             herbivore_count: 0,
             predator_count: 0,
             aquatic_aerial_count: 0,
+            scavenger_count: 0,
             total_births: 0,
             total_deaths: 0,
+            total_predation_kills: 0,
+            total_scavenge_events: 0,
+            total_disease_deaths: 0,
             last_step_ms: 0.0,
+            founder_rescue: true,
             cohort_region: Vec::with_capacity(12000),
             active_count: 0,
             cohort_transition_budget: 256,
@@ -307,65 +1043,103 @@ impl FaunaWorld {
             cohort_lod_enabled: true,
         };
 
-        world.spawn_batch(planet, Species::Deer, initial_herbivores / 2);
-        world.spawn_batch(planet, Species::Bison, initial_herbivores / 4);
-        world.spawn_batch(planet, Species::Boar, initial_herbivores / 4);
-        world.spawn_batch(planet, Species::Wolf, (initial_predators * 3) / 4);
-        world.spawn_batch(planet, Species::Bear, initial_predators / 4);
-        world.spawn_batch(planet, Species::Eagle, 140);
-        world.spawn_batch(planet, Species::Fish, 320);
+        // Herd sizes differ per species; keep the mix broad but bounded.
+        world.spawn_batch(planet, Species::Deer, initial_herbivores * 35 / 100);
+        world.spawn_batch(planet, Species::Bison, initial_herbivores * 20 / 100);
+        world.spawn_batch(planet, Species::Boar, initial_herbivores * 12 / 100);
+        world.spawn_batch(planet, Species::Hare, initial_herbivores * 20 / 100);
+        world.spawn_batch(planet, Species::Elk, initial_herbivores * 13 / 100);
+        world.spawn_batch(planet, Species::Wolf, initial_predators * 42 / 100);
+        world.spawn_batch(planet, Species::Bear, initial_predators * 14 / 100);
+        world.spawn_batch(planet, Species::Fox, initial_predators * 22 / 100);
+        world.spawn_batch(planet, Species::Cougar, initial_predators * 12 / 100);
+        world.spawn_batch(planet, Species::Seal, initial_predators * 10 / 100);
+        world.spawn_batch(planet, Species::Eagle, 100);
+        world.spawn_batch(planet, Species::Vulture, 48);
+        world.spawn_batch(planet, Species::Fish, 300);
+        world.spawn_batch(planet, Species::Crab, 64);
         world.recount();
         world
     }
 
+    /// Spawn `count` animals of one species in real groups. Members of a herd
+    /// are placed around a shared anchor and store the same herd id, so the
+    /// cohesion/leader logic has genuine structure from tick zero.
     pub fn spawn_batch(&mut self, planet: &Planet, sp: Species, count: usize) {
-        let mut spawned = 0;
-        let mut attempts = 0;
-        let max_attempts = count * 40 + 600;
+        let herd_size = sp.herd_size().max(1);
+        let mut spawned = 0usize;
+        let mut attempts = 0usize;
+        let max_attempts = count.saturating_mul(40).saturating_add(600);
+        let mut group_left = 0usize;
+        let mut anchor = (0.0f32, 0.0f32);
+        let mut herd_id = 0u32;
+
         while spawned < count && attempts < max_attempts {
             attempts += 1;
-            let px = self.rng.gen_range(0.0..GRID_W as f32);
-            let py = self.rng.gen_range(16.0..(GRID_H as f32 - 16.0));
-            let b = planet.biome[planet.idx_at(px, py)];
-
-            let ok = if sp.is_aquatic() {
-                b == Biome::ShallowWater || (b == Biome::DeepOcean && self.rng.gen_bool(0.35))
-            } else if sp.is_aerial() {
-                true
-            } else {
-                !b.is_water()
-                    && match sp {
-                        Species::Deer => {
-                            matches!(b, Biome::Forest | Biome::Grassland | Biome::Taiga)
-                        }
-                        Species::Bison => {
-                            matches!(b, Biome::Grassland | Biome::Savanna | Biome::Beach)
-                        }
-                        Species::Bear => matches!(
-                            b,
-                            Biome::Taiga | Biome::Forest | Biome::Mountain | Biome::Tundra
-                        ),
-                        _ => true,
-                    }
-            };
-            let ok = ok || (!b.is_water() && !sp.is_aquatic() && attempts > count * 15);
-
-            if ok {
-                let angle = self.rng.gen_range(0.0..std::f32::consts::TAU);
-                let max_e = match sp {
-                    Species::Bison | Species::Bear => 170.0,
-                    Species::Wolf => 140.0,
-                    Species::Fish | Species::Eagle => 110.0,
-                    _ => 105.0,
+            if group_left == 0 {
+                let px = self.rng.gen_range(0.0..GRID_W as f32);
+                let py = self.rng.gen_range(16.0..(GRID_H as f32 - 16.0));
+                let relaxed = attempts > count.saturating_mul(15);
+                if !spawn_ok(planet, sp, px, py, relaxed) {
+                    continue;
+                }
+                anchor = (px, py);
+                group_left = herd_size;
+                herd_id = if sp.forms_herd() {
+                    let id = self.next_herd_id;
+                    self.next_herd_id = self.next_herd_id.wrapping_add(1).max(1);
+                    id
+                } else {
+                    0
                 };
-                let e = self.rng.gen_range(max_e * 0.5..max_e * 0.85);
-                self.push_agent(sp, px, py, angle.cos(), angle.sin(), e, max_e, 1);
-                spawned += 1;
             }
+
+            let (px, py) = if group_left == herd_size {
+                anchor
+            } else {
+                let spread = (herd_size as f32).sqrt() * 3.2;
+                let ox = self.rng.gen_range(-spread..spread);
+                let oy = self.rng.gen_range(-spread..spread);
+                let cx = (anchor.0 + ox).rem_euclid(GRID_W as f32);
+                let cy = (anchor.1 + oy).clamp(6.0, (GRID_H - 7) as f32);
+                if spawn_ok(planet, sp, cx, cy, true) {
+                    (cx, cy)
+                } else {
+                    anchor
+                }
+            };
+
+            let angle = self.rng.gen_range(0.0..std::f32::consts::TAU);
+            let max_e = match sp {
+                Species::Bison | Species::Bear | Species::Elk => 170.0,
+                Species::Cougar => 150.0,
+                Species::Wolf => 140.0,
+                Species::Seal => 125.0,
+                Species::Fox | Species::Hare | Species::Crab => 95.0,
+                Species::Fish | Species::Eagle | Species::Vulture => 110.0,
+                _ => 105.0,
+            };
+            let e = self.rng.gen_range(max_e * 0.5..max_e * 0.85);
+            let sex = u8::from(self.rng.gen::<bool>());
+            self.push_agent(
+                sp,
+                px,
+                py,
+                angle.cos(),
+                angle.sin(),
+                e,
+                max_e,
+                1,
+                sex,
+                herd_id,
+            );
+            spawned += 1;
+            group_left -= 1;
         }
         self.recount();
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn push_agent(
         &mut self,
         sp: Species,
@@ -376,6 +1150,8 @@ impl FaunaWorld {
         energy: f32,
         max_energy: f32,
         generation: u32,
+        sex: u8,
+        herd_id: u32,
     ) {
         let id = self.next_id;
         self.next_id += 1;
@@ -387,12 +1163,20 @@ impl FaunaWorld {
         self.vy.push(vy);
         self.energy.push(energy);
         self.max_energy.push(max_energy);
+        let hp = sp.max_health();
+        self.health.push(hp);
+        self.max_health.push(hp);
+        self.hunger
+            .push((1.0 - energy / max_energy.max(0.001)).clamp(0.0, 1.0));
+        self.sex.push(sex & 1);
+        self.herd_id.push(herd_id);
+        self.disease.push(0.0);
         self.age_days.push(0.0);
         self.generation.push(generation);
-        let init_state = if sp.is_aerial() {
-            FaunaState::Soaring
-        } else if sp.is_aquatic() {
+        let init_state = if sp.is_aquatic() {
             FaunaState::Swimming
+        } else if sp.is_aerial() {
+            FaunaState::Soaring
         } else {
             FaunaState::Wandering
         };
@@ -473,13 +1257,14 @@ impl FaunaWorld {
         let region = cohort_region_at(self.x[i], self.y[i]);
         let tier = self.tier_of(i);
         let energy = (self.energy[i] / self.max_energy[i].max(0.001)).clamp(0.0, 1.0);
+        let health = (self.health[i] / self.max_health[i].max(0.001)).clamp(0.0, 1.0);
         let age = self.age_days[i];
         let active = self.active_len();
         let target = active - 1;
         self.swap_rows(i, target);
         self.cohort_region[target] = region as u16;
         self.active_count = active - 1;
-        cohorts.admit_fauna(tier, region, energy, age);
+        cohorts.admit_fauna(tier, region, energy.min(health), age);
     }
 
     fn activate_agent(&mut self, i: usize, planet: &Planet, cohorts: &mut CohortSystem) {
@@ -505,7 +1290,12 @@ impl FaunaWorld {
         let frac = (0.30 + 0.55 * cell.energy).clamp(0.30, 0.90);
         self.energy[active] =
             (self.max_energy[active] * frac).max(self.energy[active].min(self.max_energy[active]));
-        self.age_days[active] = self.age_days[active].max(cell.age).min(500.0);
+        self.age_days[active] = self.age_days[active].max(cell.age).min(sp.max_age());
+        self.health[active] = (self.max_health[active] * (0.55 + 0.40 * cell.energy))
+            .min(self.max_health[active]);
+        self.hunger[active] =
+            (1.0 - self.energy[active] / self.max_energy[active].max(0.001)).clamp(0.0, 1.0);
+        self.disease[active] = 0.0;
     }
 
     /// Switch agents between the full spatial simulation and regional
@@ -685,23 +1475,39 @@ impl FaunaWorld {
         cohorts: &CohortSystem,
     ) -> bool {
         let (cx, cy) = cohort_region_center(region);
-        let water = planet.is_water_at(cx, cy);
+        let biome = planet.biome[planet.idx_at(cx, cy)];
+        let water = biome.is_water();
         let sp = match tier {
-            FaunaTier::Herbivore => match self.next_id % 3 {
-                0 => Species::Deer,
-                1 => Species::Bison,
-                _ => Species::Boar,
+            FaunaTier::Herbivore => match (biome, self.next_id % 5) {
+                (Biome::Forest | Biome::Taiga, 0) => Species::Elk,
+                (Biome::Grassland | Biome::Savanna | Biome::Beach, 1) => Species::Hare,
+                (_, 0) => Species::Deer,
+                (_, 1) => Species::Hare,
+                (_, 2) => Species::Elk,
+                (_, 3) => Species::Boar,
+                _ => Species::Deer,
             },
             FaunaTier::Predator => {
-                if self.next_id % 4 == 0 {
-                    Species::Bear
+                if water {
+                    Species::Seal
                 } else {
-                    Species::Wolf
+                    match self.next_id % 8 {
+                        0 => Species::Bear,
+                        1 | 2 => Species::Fox,
+                        3 => Species::Cougar,
+                        _ => Species::Wolf,
+                    }
                 }
             }
             FaunaTier::Other => {
                 if water {
-                    Species::Fish
+                    if self.next_id % 3 == 0 {
+                        Species::Crab
+                    } else {
+                        Species::Fish
+                    }
+                } else if matches!(biome, Biome::Desert | Biome::Savanna) && self.next_id % 2 == 0 {
+                    Species::Vulture
                 } else {
                     Species::Eagle
                 }
@@ -711,19 +1517,29 @@ impl FaunaWorld {
             return false;
         };
         let max_e = match sp {
-            Species::Bison | Species::Bear => 170.0,
+            Species::Bison | Species::Bear | Species::Elk => 170.0,
+            Species::Cougar => 150.0,
             Species::Wolf => 140.0,
-            Species::Fish | Species::Eagle => 110.0,
+            Species::Seal => 125.0,
+            Species::Fox | Species::Hare | Species::Crab => 95.0,
+            Species::Fish | Species::Eagle | Species::Vulture => 110.0,
             _ => 105.0,
         };
         let energy = max_e * 0.55;
-        let gen = 1;
-        self.push_agent(sp, px, py, -1.0, 0.0, energy, max_e, gen);
+        let sex = u8::from(self.rng.gen::<bool>());
+        let herd_id = if sp.forms_herd() {
+            let id = self.next_herd_id;
+            self.next_herd_id = self.next_herd_id.wrapping_add(1).max(1);
+            id
+        } else {
+            0
+        };
+        self.push_agent(sp, px, py, -1.0, 0.0, energy, max_e, 1, sex, herd_id);
         let idx = self.active_len() - 1;
         self.cohort_region[idx] = region as u16;
         self.active_count = idx;
         let cell = &cohorts.fauna_layer(tier).cells[region];
-        self.age_days[idx] = cell.age.max(0.0);
+        self.age_days[idx] = cell.age.max(0.0).min(sp.max_age());
         true
     }
 
@@ -766,7 +1582,13 @@ impl FaunaWorld {
         let sps = &self.species;
         let energies = &self.energy;
         let max_energies = &self.max_energy;
+        let healths = &self.health;
+        let max_healths = &self.max_health;
         let ids = &self.ids;
+        let herd_ids = &self.herd_id;
+        let sexes = &self.sex;
+        let ages = &self.age_days;
+        let carcasses = &self.carcasses;
         let planet_ref: &Planet = planet;
 
         self.decisions.clear();
@@ -776,20 +1598,25 @@ impl FaunaWorld {
                 let sp = sps[i];
                 let qx = xs[i];
                 let qy = ys[i];
+                let hp_frac =
+                    (healths[i] / max_healths[i].max(0.001)).clamp(0.0, 1.0);
                 let mut dvx = vxs[i];
                 let mut dvy = vys[i];
-                let mut state = if sp.is_aerial() {
-                    FaunaState::Soaring
-                } else if sp.is_aquatic() {
+                let mut state = if sp.is_aquatic() {
                     FaunaState::Swimming
+                } else if sp.is_aerial() {
+                    FaunaState::Soaring
                 } else {
                     FaunaState::Wandering
                 };
+                let base_state = state;
                 let mut prey_target = None;
+                let mut mate_target = None;
+                let mut packed = false;
 
                 if sp.is_herbivore_prey() {
                     if let Some((_, pdx, pdy, _)) =
-                        spatial.query_nearest_prey(i, qx, qy, 24.0, xs, ys, sps, true)
+                        spatial.query_threat(i, qx, qy, 26.0, xs, ys, sps, sp)
                     {
                         let len = (pdx * pdx + pdy * pdy).sqrt().max(0.001);
                         dvx = -pdx / len;
@@ -823,17 +1650,128 @@ impl FaunaWorld {
                         dvy = best_dir.1;
                         state = FaunaState::Foraging;
                     }
-                } else if sp.is_predator() {
-                    let hunt_r = if sp == Species::Wolf { 38.0 } else { 28.0 };
-                    if let Some((h_idx, hdx, hdy, d2)) =
-                        spatial.query_nearest_prey(i, qx, qy, hunt_r, xs, ys, sps, false)
-                    {
+                } else if sp.is_hunter() {
+                    let hunt_r = if sp == Species::Wolf {
+                        38.0
+                    } else if sp == Species::Cougar {
+                        42.0
+                    } else if sp == Species::Eagle {
+                        34.0
+                    } else {
+                        30.0
+                    };
+                    if let Some((h_idx, hdx, hdy, d2)) = spatial.query_prey_for(
+                        i,
+                        qx,
+                        qy,
+                        hunt_r,
+                        xs,
+                        ys,
+                        sps,
+                        healths,
+                        max_healths,
+                        sp,
+                    ) {
                         let len = d2.sqrt().max(0.001);
                         dvx = hdx / len;
                         dvy = hdy / len;
                         state = FaunaState::Hunting;
-                        if d2 < 6.0 {
+                        let reach = match sp {
+                            Species::Cougar => 7.0,
+                            Species::Bear => 6.0,
+                            Species::Wolf => 6.0,
+                            _ => 5.0,
+                        };
+                        if d2 < reach * reach {
                             prey_target = Some(h_idx);
+                        }
+                    } else if sp.is_scavenger() {
+                        if let Some((c_dx, c_dy)) = nearest_carcass(carcasses, qx, qy, 90.0) {
+                            let len = (c_dx * c_dx + c_dy * c_dy).sqrt().max(0.001);
+                            dvx = c_dx / len;
+                            dvy = c_dy / len;
+                            state = FaunaState::Foraging;
+                        }
+                    }
+                } else if sp.is_scavenger() {
+                    if let Some((c_dx, c_dy)) = nearest_carcass(carcasses, qx, qy, 90.0) {
+                        let len = (c_dx * c_dx + c_dy * c_dy).sqrt().max(0.001);
+                        dvx = c_dx / len;
+                        dvy = c_dy / len;
+                        state = FaunaState::Foraging;
+                    }
+                }
+
+                // Stored-herd leader-follow and breeding partner search.
+                let mate_ready = sp.is_herbivore_prey()
+                    || sp.is_predator()
+                    || sp == Species::Eagle;
+                let wants_mate = mate_ready
+                    && energies[i] > max_energies[i] * 0.72
+                    && ages[i] > sp.mature_age() * 0.5
+                    && hp_frac > 0.55;
+                if (sp.forms_herd() && herd_ids[i] != 0) || wants_mate {
+                    let herd_r = if sp.is_aquatic() {
+                        18.0
+                    } else if sp.is_aerial() {
+                        30.0
+                    } else {
+                        28.0
+                    };
+                    let nb = spatial.query_herd_neighbors(
+                        i,
+                        qx,
+                        qy,
+                        herd_r,
+                        xs,
+                        ys,
+                        sps,
+                        ids,
+                        herd_ids,
+                        sexes,
+                        sp,
+                        herd_ids[i],
+                        sexes[i],
+                    );
+                    mate_target = nb.mate.map(|m| m.idx);
+                    if sp.forms_herd() && herd_ids[i] != 0 {
+                        if let Some(lead) = nb.leader {
+                            let len = lead.d2.sqrt().max(0.001);
+                            let (lx, ly) = (lead.dx / len, lead.dy / len);
+                            let w = if state == FaunaState::Fleeing {
+                                0.18
+                            } else if state == FaunaState::Hunting {
+                                0.22
+                            } else {
+                                0.45
+                            };
+                            dvx = dvx * (1.0 - w) + lx * w;
+                            dvy = dvy * (1.0 - w) + ly * w;
+                            packed = true;
+                            if base_state == FaunaState::Wandering
+                                && state == FaunaState::Wandering
+                            {
+                                state = FaunaState::Herding;
+                            }
+                        } else if let Some(near) = nb.nearest {
+                            let dist = near.d2.sqrt();
+                            if dist > 10.0 {
+                                let len = dist.max(0.001);
+                                let (nx, ny) = (near.dx / len, near.dy / len);
+                                dvx = dvx * 0.55 + nx * 0.45;
+                                dvy = dvy * 0.55 + ny * 0.45;
+                                packed = true;
+                                if base_state == FaunaState::Wandering
+                                    && state == FaunaState::Wandering
+                                {
+                                    state = FaunaState::Herding;
+                                }
+                            } else if dist < 2.5 && dist > 0.001 {
+                                // Separation keeps the herd from collapsing
+                                // into a single point.
+                                dvx -= near.dx / dist * 0.35;
+                                dvy -= near.dy / dist * 0.35;
+                            }
                         }
                     }
                 }
@@ -887,12 +1825,15 @@ impl FaunaWorld {
                     vy: ry / rlen,
                     state,
                     prey_target,
+                    mate_target,
+                    packed,
                 }
             })
             .collect_into_vec(&mut self.decisions);
 
         let mut killed = vec![false; n];
-        let mut newborns: Vec<(Species, f32, f32, f32, f32, f32, f32, u32)> = Vec::new();
+        let mut newborns: Vec<(Species, f32, f32, f32, f32, f32, f32, u32, u8, u32)> =
+            Vec::new();
         let herbivore_cap = (max_population as f32 * 0.68) as usize;
         let predator_cap = (max_population as f32 * 0.20) as usize;
         let other_cap = (max_population as f32 * 0.14) as usize;
@@ -904,26 +1845,28 @@ impl FaunaWorld {
             if killed[i] {
                 continue;
             }
-            let dec = &self.decisions[i];
-            self.vx[i] = dec.vx;
-            self.vy[i] = dec.vy;
-            self.state[i] = dec.state;
+            let (dec_vx, dec_vy, dec_state, prey_target, mate_target, packed) = {
+                let dec = &self.decisions[i];
+                (
+                    dec.vx,
+                    dec.vy,
+                    dec.state,
+                    dec.prey_target,
+                    dec.mate_target,
+                    dec.packed,
+                )
+            };
+            self.vx[i] = dec_vx;
+            self.vy[i] = dec_vy;
+            self.state[i] = dec_state;
 
             let sp = self.species[i];
-            let speed = match (sp, dec.state) {
-                (Species::Eagle, _) => 16.0,
-                (Species::Fish, _) => 7.0,
-                (Species::Deer, FaunaState::Fleeing) => 14.0,
-                (Species::Deer, _) => 8.0,
-                (Species::Bison, FaunaState::Fleeing) => 11.0,
-                (Species::Bison, _) => 6.0,
-                (Species::Boar, FaunaState::Fleeing) => 11.5,
-                (Species::Boar, _) => 7.0,
-                (Species::Wolf, FaunaState::Hunting) => 15.0,
-                (Species::Wolf, _) => 9.0,
-                (Species::Bear, FaunaState::Hunting) => 12.5,
-                (Species::Bear, _) => 7.0,
-            };
+            let hp_frac = (self.health[i] / self.max_health[i].max(0.001)).clamp(0.0, 1.0);
+            let pressed = matches!(
+                dec_state,
+                FaunaState::Hunting | FaunaState::Fleeing
+            );
+            let speed = sp.speed(pressed) * (0.55 + 0.45 * hp_frac);
 
             let nx = (self.x[i] + self.vx[i] * speed * sim_dt).rem_euclid(GRID_W as f32);
             let ny = (self.y[i] + self.vy[i] * speed * sim_dt).clamp(6.0, (GRID_H - 7) as f32);
@@ -946,7 +1889,7 @@ impl FaunaWorld {
 
             self.age_days[i] += sim_dt;
             let meta_cost = if sp.is_predator() {
-                3.4 * sim_dt
+                3.6 * sim_dt
             } else if sp.is_aerial() || sp.is_aquatic() {
                 1.6 * sim_dt
             } else {
@@ -956,13 +1899,119 @@ impl FaunaWorld {
 
             if sp.is_herbivore_prey() {
                 if self.energy[i] < self.max_energy[i] * 0.92 {
-                    let eaten = planet.graze_at(self.x[i], self.y[i], 0.16 * sim_dt);
+                    let eaten = planet.graze_at(
+                        self.x[i],
+                        self.y[i],
+                        0.16 * sp.graze_rate() * sim_dt,
+                    );
                     self.energy[i] = (self.energy[i] + eaten * 98.0).min(self.max_energy[i]);
                 }
-                if self.energy[i] > self.max_energy[i] * 0.84
+            } else if sp.is_hunter() {
+                if let Some(t) = prey_target {
+                    if t < n && !killed[t] && self.health[t] > 0.0 {
+                        // Attack resolution is probabilistic but fully driven
+                        // by the world RNG, so replays stay deterministic.
+                        let prey_sp = self.species[t];
+                        let prey_hp = (self.health[t] / self.max_health[t].max(0.001))
+                            .clamp(0.0, 1.0);
+                        let pack_bonus = if packed { 0.12 } else { 0.0 };
+                        let chance = (0.46 + 0.30 * (1.0 - prey_hp) + pack_bonus
+                            - prey_sp.defense())
+                        .clamp(0.06, 0.96);
+                        if self.rng.gen::<f32>() < chance {
+                            let dmg = sp.attack_power()
+                                * self.rng.gen_range(0.75..1.25)
+                                * (1.0 + if packed { 0.18 } else { 0.0 });
+                            self.health[t] = (self.health[t] - dmg).max(0.0);
+                            self.energy[i] =
+                                (self.energy[i] + 8.0).min(self.max_energy[i]);
+                            if self.health[t] <= 0.0 {
+                                killed[t] = true;
+                                self.total_predation_kills =
+                                    self.total_predation_kills.saturating_add(1);
+                                let mass = prey_sp.body_mass();
+                                let meal = (mass * 1.1).min(self.max_energy[i]);
+                                self.energy[i] = (self.energy[i] + meal).min(self.max_energy[i]);
+                                self.health[i] =
+                                    (self.health[i] + 6.0).min(self.max_health[i]);
+                                let cx = self.x[t];
+                                let cy = self.y[t];
+                                self.spawn_carcass(cx, cy, mass * 0.45);
+                            }
+                        } else {
+                            // Failed hunt: large prey fights back and the
+                            // predator carries a real injury.
+                            let kick = prey_sp.defense();
+                            if kick > 0.0 {
+                                let hurt = self.rng.gen_range(2.0..(2.0 + kick * 36.0));
+                                self.health[i] =
+                                    (self.health[i] - hurt).max(0.0);
+                            }
+                            self.energy[i] = (self.energy[i] - 2.0).max(0.0);
+                        }
+                    }
+                }
+            } else if sp == Species::Fish {
+                self.energy[i] = (self.energy[i] + 2.2 * sim_dt).min(self.max_energy[i]);
+            }
+
+            // Hunger is its own persisted need, not just a view of energy.
+            let max_e = self.max_energy[i].max(0.001);
+            let hunger = (1.0 - self.energy[i] / max_e).clamp(0.0, 1.0);
+            self.hunger[i] = hunger;
+
+            // Disease burden: crowding/starvation incubate it, it drains
+            // health, and it slowly clears in a well-fed animal.
+            if self.disease[i] > 0.0 {
+                self.disease[i] = (self.disease[i] - 0.025 * sim_dt).max(0.0);
+            }
+            if hunger > 0.78 && self.rng.gen::<f32>() < (0.02 * sim_dt).clamp(0.0, 0.02) {
+                self.disease[i] = (self.disease[i] + 0.12).min(1.0);
+            }
+            if let Some(m) = mate_target {
+                if m < n
+                    && !killed[m]
+                    && self.species[m] == sp
+                    && self.herd_id[i] != 0
+                    && self.herd_id[m] == self.herd_id[i]
+                    && self.disease[m] > 0.35
+                    && self.disease[i] < 0.5
+                    && self.rng.gen::<f32>() < (0.012 * sim_dt).clamp(0.0, 0.012)
+                {
+                    self.disease[i] = (self.disease[i] + 0.18).min(1.0);
+                }
+            }
+
+            // Health pool dynamics, independent of energy.
+            if self.disease[i] > 0.35 {
+                self.health[i] -= 1.6 * self.disease[i] * sim_dt;
+            }
+            if hunger > 0.85 {
+                self.health[i] -= (hunger - 0.85) * 14.0 * sim_dt;
+            } else if hunger < 0.55 && self.disease[i] < 0.2 {
+                self.health[i] += (0.9 - hunger) * 1.7 * sim_dt;
+            }
+            self.health[i] = self.health[i].clamp(0.0, self.max_health[i]);
+
+            // Reproduction requires two sexes, a mature animal, condition and
+            // a real nearby mate.
+            let can_birth = self.sex[i] == 0
+                && self.health[i] > self.max_health[i] * 0.55
+                && self.age_days[i] > sp.mature_age();
+            let mate_ok = mate_target
+                .filter(|&m| {
+                    m < n
+                        && !killed[m]
+                        && self.species[m] == sp
+                        && self.sex[m] == 1
+                        && self.health[m] > self.max_health[m] * 0.45
+                })
+                .is_some();
+            if can_birth && mate_ok {
+                if sp.is_herbivore_prey()
+                    && self.energy[i] > self.max_energy[i] * 0.84
                     && cur_herb < herbivore_cap
                     && self.ids.len() + newborns.len() < max_population
-                    && self.age_days[i] > 6.0
                 {
                     self.energy[i] *= 0.52;
                     let ox = (self.x[i] + self.rng.gen_range(-1.2..1.2)).rem_euclid(GRID_W as f32);
@@ -974,6 +2023,8 @@ impl FaunaWorld {
                         (self.x[i], self.y[i])
                     };
                     cur_herb += 1;
+                    let child_sex = u8::from(self.rng.gen::<bool>());
+                    let hid = self.child_herd_id(i, sp);
                     newborns.push((
                         sp,
                         bx,
@@ -983,33 +2034,30 @@ impl FaunaWorld {
                         self.max_energy[i] * 0.45,
                         self.max_energy[i],
                         self.generation[i] + 1,
+                        child_sex,
+                        hid,
                     ));
-                }
-            } else if sp.is_predator() {
-                if let Some(target_idx) = dec.prey_target {
-                    if target_idx < n
-                        && !killed[target_idx]
-                        && self.species[target_idx].is_herbivore_prey()
-                    {
-                        killed[target_idx] = true;
-                        self.energy[i] = (self.energy[i] + 68.0).min(self.max_energy[i]);
-                    }
-                }
-                if self.energy[i] > self.max_energy[i] * 0.82
+                } else if sp.is_predator()
+                    && self.energy[i] > self.max_energy[i] * 0.84
                     && cur_pred < predator_cap
                     && self.ids.len() + newborns.len() < max_population
-                    && self.age_days[i] > 9.0
                 {
                     self.energy[i] *= 0.50;
                     let ox = (self.x[i] + self.rng.gen_range(-1.2..1.2)).rem_euclid(GRID_W as f32);
                     let oy =
                         (self.y[i] + self.rng.gen_range(-1.2..1.2)).clamp(6.0, (GRID_H - 7) as f32);
-                    let (bx, by) = if !planet.is_water_at(ox, oy) {
-                        (ox, oy)
+                    let (bx, by) = if sp.is_aquatic() || !planet.is_water_at(ox, oy) {
+                        if sp.is_aquatic() && !planet.is_water_at(ox, oy) {
+                            (self.x[i], self.y[i])
+                        } else {
+                            (ox, oy)
+                        }
                     } else {
                         (self.x[i], self.y[i])
                     };
                     cur_pred += 1;
+                    let child_sex = u8::from(self.rng.gen::<bool>());
+                    let hid = self.child_herd_id(i, sp);
                     newborns.push((
                         sp,
                         bx,
@@ -1019,19 +2067,20 @@ impl FaunaWorld {
                         self.max_energy[i] * 0.45,
                         self.max_energy[i],
                         self.generation[i] + 1,
+                        child_sex,
+                        hid,
                     ));
-                }
-            } else {
-                // Fish & Eagles regenerate energy naturally in their domains
-                self.energy[i] = (self.energy[i] + 2.2 * sim_dt).min(self.max_energy[i]);
-                if self.energy[i] > self.max_energy[i] * 0.90
+                } else if !sp.is_herbivore_prey()
+                    && !sp.is_predator()
+                    && self.energy[i] > self.max_energy[i] * 0.90
                     && cur_other < other_cap
                     && self.ids.len() + newborns.len() < max_population
-                    && self.age_days[i] > 20.0
                     && self.rng.gen_bool(0.08)
                 {
                     self.energy[i] *= 0.55;
                     cur_other += 1;
+                    let child_sex = u8::from(self.rng.gen::<bool>());
+                    let hid = self.child_herd_id(i, sp);
                     newborns.push((
                         sp,
                         self.x[i],
@@ -1041,15 +2090,27 @@ impl FaunaWorld {
                         self.max_energy[i] * 0.5,
                         self.max_energy[i],
                         self.generation[i] + 1,
+                        child_sex,
+                        hid,
                     ));
                 }
             }
 
-            let max_age = if sp.is_predator() { 220.0 } else { 190.0 };
-            if self.energy[i] <= 0.0 || self.age_days[i] > max_age {
+            // Old age and accumulated damage.
+            let max_age = sp.max_age();
+            if self.age_days[i] > max_age {
+                self.health[i] = 0.0;
+            }
+            if self.health[i] <= 0.0 {
+                if self.disease[i] > 0.35 && self.hunger[i] < 0.6 {
+                    self.total_disease_deaths = self.total_disease_deaths.saturating_add(1);
+                }
                 killed[i] = true;
             }
         }
+
+        // Scavengers get first claim on fresh carrion before rows are removed.
+        self.feed_scavengers(sim_dt, &killed, n);
 
         for i in (0..n).rev() {
             if killed[i] && i < self.active_len() {
@@ -1058,24 +2119,88 @@ impl FaunaWorld {
             }
         }
 
-        for (sp, px, py, vx, vy, e, max_e, gen) in newborns {
-            self.push_agent(sp, px, py, vx, vy, e, max_e, gen);
+        for (sp, px, py, vx, vy, e, max_e, gen, sex, hid) in newborns {
+            self.push_agent(sp, px, py, vx, vy, e, max_e, gen, sex, hid);
             self.total_births += 1;
         }
 
         self.recount();
-        if self.herbivore_count < 160 && self.len() + 120 < max_population {
-            self.spawn_batch(planet, Species::Deer, 60);
-            self.spawn_batch(planet, Species::Bison, 30);
-            self.spawn_batch(planet, Species::Boar, 30);
-        }
-        // No artificial predator pipeline. Only a last-resort founder pair
-        // prevents total extinction before human hunting can shape the niche.
-        if self.predator_count < 6 && self.len() + 3 < max_population {
-            self.spawn_batch(planet, Species::Wolf, 2);
+        if self.founder_rescue {
+            if self.herbivore_count < 160 && self.len() + 120 < max_population {
+                self.spawn_batch(planet, Species::Deer, 30);
+                self.spawn_batch(planet, Species::Hare, 30);
+                self.spawn_batch(planet, Species::Bison, 20);
+                self.spawn_batch(planet, Species::Elk, 10);
+                self.spawn_batch(planet, Species::Boar, 20);
+            }
+            // Last-resort founder pair(s): prevent a total predator extinction
+            // before human hunting and prey cycles can shape the niche.
+            if self.predator_count < 24 && self.len() + 6 < max_population {
+                self.spawn_batch(planet, Species::Wolf, 4);
+                self.spawn_batch(planet, Species::Fox, 2);
+            }
         }
 
         self.last_step_ms = t0.elapsed().as_secs_f32() * 1000.0;
+    }
+
+    fn child_herd_id(&mut self, i: usize, sp: Species) -> u32 {
+        if self.herd_id[i] != 0 {
+            self.herd_id[i]
+        } else if sp.forms_herd() {
+            let id = self.next_herd_id;
+            self.next_herd_id = self.next_herd_id.wrapping_add(1).max(1);
+            id
+        } else {
+            0
+        }
+    }
+
+    fn spawn_carcass(&mut self, x: f32, y: f32, biomass: f32) {
+        if biomass <= 0.1 {
+            return;
+        }
+        if self.carcasses.len() >= MAX_CARCASSES {
+            self.carcasses.remove(0);
+        }
+        self.carcasses.push(Carcass {
+            x,
+            y,
+            biomass,
+            decay_days: 90.0,
+        });
+    }
+
+    /// Let scavengers and opportunistic predators strip carcasses. Cost is
+    /// bounded by `MAX_CARCASSES`; each carcass does at most one grid query.
+    fn feed_scavengers(&mut self, sim_dt: f32, killed: &[bool], n: usize) {
+        if self.carcasses.is_empty() {
+            return;
+        }
+        let species = &self.species;
+        let active = n.min(self.active_len());
+        let xs = &self.x;
+        let ys = &self.y;
+        let mut kept: Vec<Carcass> = Vec::with_capacity(self.carcasses.len());
+        let carrion = std::mem::take(&mut self.carcasses);
+        for mut c in carrion {
+            let feeder = self.spatial.first_within(c.x, c.y, 18.0, xs, ys, |idx| {
+                idx < active && !killed[idx] && species[idx].is_scavenger()
+            });
+            if let Some(fi) = feeder {
+                let bite = c.biomass.min(26.0);
+                self.energy[fi] = (self.energy[fi] + bite * 3.2).min(self.max_energy[fi]);
+                self.health[fi] = (self.health[fi] + 2.5).min(self.max_health[fi]);
+                c.biomass -= bite;
+                self.total_scavenge_events = self.total_scavenge_events.saturating_add(1);
+            }
+            c.biomass *= (1.0 - 0.025 * sim_dt).max(0.0);
+            c.decay_days -= sim_dt;
+            if c.biomass > 0.5 && c.decay_days > 0.0 {
+                kept.push(c);
+            }
+        }
+        self.carcasses = kept;
     }
 
     pub fn remove_at(&mut self, i: usize) {
@@ -1104,6 +2229,7 @@ impl FaunaWorld {
         let mut h = 0;
         let mut p = 0;
         let mut o = 0;
+        let mut s = 0;
         for &sp in &self.species {
             if sp.is_herbivore_prey() {
                 h += 1;
@@ -1112,10 +2238,14 @@ impl FaunaWorld {
             } else {
                 o += 1;
             }
+            if sp.is_scavenger() {
+                s += 1;
+            }
         }
         self.herbivore_count = h;
         self.predator_count = p;
         self.aquatic_aerial_count = o;
+        self.scavenger_count = s;
     }
 
     pub fn find_closest_at(&self, px: f32, py: f32, max_dist: f32) -> Option<usize> {
@@ -1142,6 +2272,12 @@ impl FaunaWorld {
             y: self.y[idx],
             energy: self.energy[idx],
             max_energy: self.max_energy[idx],
+            health: self.health[idx],
+            max_health: self.max_health[idx],
+            hunger: self.hunger[idx],
+            sex: self.sex[idx],
+            herd_id: self.herd_id[idx],
+            disease: self.disease[idx],
             age_days: self.age_days[idx],
             generation: self.generation[idx],
             state: self.state[idx],
@@ -1157,6 +2293,48 @@ fn tier_index(tier: FaunaTier) -> usize {
     }
 }
 
+/// True when `(x, y)` is a legal spawn tile for `sp`. `relaxed` drops the
+/// biome preference after many failed attempts so a species can still appear
+/// on a world that happens to lack its favourite biome.
+fn spawn_ok(planet: &Planet, sp: Species, x: f32, y: f32, relaxed: bool) -> bool {
+    if x < 0.0 || x >= GRID_W as f32 || y < 4.0 || y >= (GRID_H - 4) as f32 {
+        return false;
+    }
+    let b = planet.biome[planet.idx_at(x, y)];
+    if sp.is_aquatic() {
+        return b.is_water();
+    }
+    if sp.is_aerial() {
+        return true;
+    }
+    if b.is_water() {
+        return false;
+    }
+    relaxed || sp.prefers_biome(b)
+}
+
+/// Nearest carcass in `(dx, dy, distance)` form.
+fn nearest_carcass(
+    carcasses: &[Carcass],
+    qx: f32,
+    qy: f32,
+    radius: f32,
+) -> Option<(f32, f32)> {
+    let r2 = radius * radius;
+    let mut best: Option<(f32, f32)> = None;
+    let mut best_d2 = r2;
+    for c in carcasses {
+        let dx = SpatialGrid::wrapped_dx(qx, c.x);
+        let dy = c.y - qy;
+        let d2 = dx * dx + dy * dy;
+        if d2 < best_d2 {
+            best_d2 = d2;
+            best = Some((dx, dy));
+        }
+    }
+    best
+}
+
 fn fauna_spawn_position(
     planet: &Planet,
     region: usize,
@@ -1169,20 +2347,10 @@ fn fauna_spawn_position(
     let y0 = (cy * crate::sim::cohorts::REGION_TILE_H) as f32;
     let w = crate::sim::cohorts::REGION_TILE_W as f32;
     let h = crate::sim::cohorts::REGION_TILE_H as f32;
-    let valid = |px: f32, py: f32| -> bool {
-        let water = planet.is_water_at(px, py);
-        if species.is_aquatic() {
-            water
-        } else if species.is_aerial() {
-            true
-        } else {
-            !water
-        }
-    };
     for _ in 0..32 {
         let px = rng.gen_range(x0..(x0 + w)).rem_euclid(GRID_W as f32);
         let py = rng.gen_range(y0..(y0 + h)).clamp(6.0, (GRID_H - 7) as f32);
-        if valid(px, py) {
+        if spawn_ok(planet, species, px, py, true) {
             return Some((px, py));
         }
     }
@@ -1192,7 +2360,7 @@ fn fauna_spawn_position(
         while x < (x0 as usize + crate::sim::cohorts::REGION_TILE_W).min(GRID_W) {
             let px = x as f32 + 0.5;
             let py = y as f32 + 0.5;
-            if valid(px, py) {
+            if spawn_ok(planet, species, px, py, true) {
                 return Some((px, py));
             }
             x += 4;
@@ -1200,4 +2368,232 @@ fn fauna_spawn_position(
         y += 4;
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A world with no animals, for tightly controlled ecology experiments.
+    fn empty_world(seed: u64) -> (FaunaWorld, Planet) {
+        let planet = Planet::generate(seed);
+        let mut world = FaunaWorld::new(seed, &planet, 8, 4);
+        while world.len() > 0 {
+            world.remove_at(0);
+        }
+        world.active_count = 0;
+        world.carcasses.clear();
+        world.founder_rescue = false;
+        world.recount();
+        (world, planet)
+    }
+
+    /// A generously wide land tile so test animals never bounce off water.
+    fn land_point(planet: &Planet) -> (f32, f32) {
+        let mut best = (GRID_W as f32 * 0.5, GRID_H as f32 * 0.5);
+        for y in (20..GRID_H - 20).step_by(8) {
+            for x in (20..GRID_W - 20).step_by(8) {
+                let mut clear = true;
+                for dy in -6..=6 {
+                    for dx in -6..=6 {
+                        if planet.is_water_at((x as f32 + dx as f32 * 4.0), (y as f32 + dy as f32 * 4.0)) {
+                            clear = false;
+                            break;
+                        }
+                    }
+                    if !clear {
+                        break;
+                    }
+                }
+                if clear {
+                    return (x as f32, y as f32);
+                }
+                best = (x as f32, y as f32);
+            }
+        }
+        best
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn add(
+        world: &mut FaunaWorld,
+        sp: Species,
+        x: f32,
+        y: f32,
+        sex: u8,
+        herd: u32,
+        energy: f32,
+        health: f32,
+        age: f32,
+    ) -> usize {
+        let max_e = match sp {
+            Species::Bison | Species::Bear | Species::Elk => 170.0,
+            Species::Wolf | Species::Cougar => 150.0,
+            Species::Seal => 125.0,
+            Species::Fox | Species::Hare | Species::Crab => 95.0,
+            Species::Fish | Species::Eagle | Species::Vulture => 110.0,
+            _ => 105.0,
+        };
+        world.push_agent(sp, x, y, 1.0, 0.0, energy.min(max_e), max_e, 1, sex, herd);
+        let i = world.active_len() - 1;
+        world.health[i] = health.min(sp.max_health());
+        world.max_health[i] = sp.max_health();
+        world.age_days[i] = age;
+        i
+    }
+
+    #[test]
+    fn health_is_a_separate_pool_from_energy() {
+        let (mut world, mut planet) = empty_world(0xE0A1);
+        let (x, y) = land_point(&planet);
+        // Same species, same energy, very different tissue health.
+        let a = add(&mut world, Species::Deer, x, y, 0, 0, 100.0, 6.0, 5.0);
+        let b = add(&mut world, Species::Deer, x + 2.0, y, 1, 0, 100.0, 70.0, 5.0);
+        for _ in 0..30 {
+            world.step(&mut planet, 0.1, 10_000);
+        }
+        assert!(
+            world.health[a] > 6.0,
+            "injured animal should regenerate health while fed (got {})",
+            world.health[a]
+        );
+        assert!(
+            (world.health[b] - 70.0).abs() < 0.01,
+            "healthy animal must stay at its cap, got {}",
+            world.health[b]
+        );
+        assert!(
+            world.energy[a] > world.health[a],
+            "energy and health must remain independent values ({} vs {})",
+            world.energy[a],
+            world.health[a]
+        );
+        assert!(
+            world.hunger[a] < 0.5,
+            "fed animal should not be starving, hunger {}",
+            world.hunger[a]
+        );
+    }
+
+    #[test]
+    fn stored_herd_keeps_cohesion_around_its_leader() {
+        let (mut world, mut planet) = empty_world(0x4E4D);
+        let (cx, cy) = land_point(&planet);
+        let mut herd = Vec::new();
+        for k in 0..7 {
+            let ox = (k as f32 - 3.0) * 2.2;
+            let oy = ((k * 3) % 5) as f32 - 2.0;
+            herd.push(add(
+                &mut world,
+                Species::Hare,
+                cx + ox,
+                cy + oy,
+                0,
+                77,
+                85.0,
+                38.0,
+                20.0,
+            ));
+        }
+        // Solitary control outside the herd should not be dragged in.
+        let lone = add(
+            &mut world,
+            Species::Hare,
+            cx + 120.0,
+            cy,
+            1,
+            0,
+            85.0,
+            38.0,
+            20.0,
+        );
+        for _ in 0..80 {
+            world.step(&mut planet, 0.1, 10_000);
+        }
+        let lx = world.x[herd[0]];
+        let ly = world.y[herd[0]];
+        let mut mean = 0.0f32;
+        let mut max = 0.0f32;
+        for &i in &herd {
+            assert_eq!(world.herd_id[i], 77, "stored herd id must survive ticks");
+            let dx = SpatialGrid::wrapped_dx(world.x[i], lx);
+            let dy = world.y[i] - ly;
+            let d = (dx * dx + dy * dy).sqrt();
+            mean += d;
+            max = max.max(d);
+        }
+        mean /= herd.len() as f32;
+        assert!(
+            mean < 10.0,
+            "herd should stay cohesive; mean distance to leader {mean:.2}, max {max:.2}"
+        );
+        assert!(
+            max < 22.0,
+            "a herd member drifted too far from the leader ({max:.2})"
+        );
+        assert_eq!(world.herd_id[lone], 0);
+    }
+
+    #[test]
+    fn predation_reduces_prey_population_and_leaves_carrion() {
+        let (mut world, mut planet) = empty_world(0xB10D);
+        let (cx, cy) = land_point(&planet);
+        let initial;
+        {
+            // 100 injured hares (slow, no breeding age) vs 10 wolves at their
+            // heels. This is the population effect the shallow model lacked.
+            for k in 0..100 {
+                let x = cx + ((k % 10) as f32 - 5.0) * 1.4;
+                let y = cy + ((k / 10) as f32 - 5.0) * 1.4;
+                add(&mut world, Species::Hare, x, y, 0, 1, 70.0, 12.0, 1.0);
+            }
+            for k in 0..10 {
+                let x = cx + ((k % 5) as f32 - 2.0) * 1.2;
+                let y = cy + ((k / 5) as f32 - 1.0) * 1.2;
+                add(&mut world, Species::Wolf, x, y, 1, 2, 140.0, 82.0, 1.0);
+            }
+            world.recount();
+            initial = world.herbivore_count;
+        }
+        for _ in 0..160 {
+            world.step(&mut planet, 0.2, 5_000);
+        }
+        assert!(
+            world.total_predation_kills > 0,
+            "predators never killed prey over 32 simulated days"
+        );
+        assert!(
+            world.herbivore_count < initial,
+            "predation did not reduce the prey population ({} -> {})",
+            initial,
+            world.herbivore_count
+        );
+        assert!(world.total_births == 0, "test prey must not breed");
+    }
+
+    #[test]
+    fn scavengers_convert_carrion_into_energy() {
+        let (mut world, mut planet) = empty_world(0x5CA7);
+        let (x, y) = land_point(&planet);
+        world.spawn_carcass(x, y, 40.0);
+        let v = add(&mut world, Species::Vulture, x + 2.0, y, 0, 0, 30.0, 32.0, 30.0);
+        let before_energy = world.energy[v];
+        let before_mass = world.carcasses[0].biomass;
+        for _ in 0..10 {
+            world.step(&mut planet, 0.5, 5_000);
+        }
+        assert!(
+            world.total_scavenge_events > 0,
+            "vulture never fed on the carcass"
+        );
+        assert!(
+            world.energy[v] > before_energy,
+            "scavenging should return energy ({before_energy} -> {})",
+            world.energy[v]
+        );
+        assert!(
+            world.carcasses.first().map(|c| c.biomass).unwrap_or(0.0) < before_mass,
+            "carrion biomass should fall as it is eaten"
+        );
+    }
 }

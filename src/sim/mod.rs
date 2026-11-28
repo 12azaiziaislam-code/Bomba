@@ -1,6 +1,7 @@
 ﻿pub mod autonomy;
 pub mod beings;
 pub mod brain;
+pub mod beliefs;
 pub mod agriculture;
 pub mod civilization;
 pub mod cohorts;
@@ -8,8 +9,10 @@ pub mod curiosity;
 pub mod defs;
 pub mod dossier;
 pub mod conflict;
+pub mod culture;
 pub mod economy;
 pub mod espionage;
+pub mod family;
 pub mod fauna;
 /// Optional GPU compute for batched language/neural workloads. CPU fallback is
 /// always available; enable the `gpu` Cargo feature to compile the wgpu path.
@@ -21,6 +24,7 @@ pub mod innovation;
 pub mod injury;
 pub mod knowledge;
 pub mod language;
+pub mod law;
 pub mod media;
 pub mod persistence;
 pub mod planet;
@@ -28,6 +32,7 @@ pub mod planetary_map;
 pub mod prerequisites;
 pub mod proto_language;
 pub mod social;
+pub mod society;
 pub mod solar_system;
 pub mod space;
 pub mod tech;
@@ -38,6 +43,8 @@ pub mod weather;
 pub mod world_map;
 pub mod world_save;
 
+#[cfg(test)]
+mod balance_checks;
 #[cfg(test)]
 mod scenario_checks;
 
@@ -219,6 +226,10 @@ impl Simulation {
         sim.rebuild_building_occupancy();
         sim.beings.ensure_health_arrays();
         sim.beings.ensure_innovation_sync();
+        sim.beings.ensure_belief_sync();
+        // Kinship is keyed by citizen id; reconcile it with the restored rows
+        // (and create link-free records for pre-v9 saves).
+        sim.beings.ensure_family_sync();
         // LOD metadata is intentionally not stored; rebuild a coherent
         // active/dormant partition from the restored agent rows.
         sim.beings.ensure_lod_layout();
@@ -237,6 +248,13 @@ impl Simulation {
             for b in &t.buildings {
                 self.planet.occupy_rect(b.footprint, b.id);
             }
+        }
+        // Sacred sites are real reserved footprints too. They share the same
+        // occupancy grid, so loading a world must restore them before new
+        // buildings are placed.
+        for site in self.civ.culture.sites() {
+            self.planet
+                .occupy_rect(site.rect, site.occupancy_id());
         }
     }
 
@@ -471,5 +489,19 @@ impl Simulation {
     pub fn war_pressure_between(&self, a: u32, b: u32) -> conflict::WarPressure {
         self.conflict
             .war_pressure(&self.civ, &self.hazards, a, b, self.years())
+    }
+
+    /// Numbers-only legal readout for every living tribe.
+    pub fn legal_readouts(&self) -> Vec<law::LegalReadout> {
+        self.civ.legal_readouts()
+    }
+
+    pub fn legal_readout(&self, tribe_id: u32) -> Option<law::LegalReadout> {
+        self.civ.legal_readout(tribe_id)
+    }
+
+    /// Numbers-only diplomacy readout (envoys, treaties, wars, betrayal).
+    pub fn diplomacy_readout(&self) -> conflict::DiplomacyReadout {
+        self.conflict.diplomacy_readout(self.years())
     }
 }

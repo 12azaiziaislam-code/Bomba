@@ -233,7 +233,10 @@ pub fn fauna_dossier(fauna: &FaunaWorld, idx: usize) -> FaunaDossier {
         format!("{} of {}", group_noun(sp), nearby_same + 1)
     };
 
-    let max_age = if sp.is_predator() { 220.0 } else { 190.0 };
+    let max_age = sp.max_age();
+    let health = fauna.health.get(idx).copied().unwrap_or(0.0);
+    let max_health = fauna.max_health.get(idx).copied().unwrap_or(1.0).max(0.001);
+    let health_frac = (health / max_health).clamp(0.0, 1.0);
     let mut threats = Vec::new();
     if energy <= 0.0 {
         threats.push("Collapsing".to_string());
@@ -250,6 +253,9 @@ pub fn fauna_dossier(fauna: &FaunaWorld, idx: usize) -> FaunaDossier {
     if age_days > max_age * 0.85 {
         threats.push("Old age".to_string());
     }
+    if health_frac < 0.45 {
+        threats.push("Injured".to_string());
+    }
     threats.truncate(MAX_WORRIES);
 
     FaunaDossier {
@@ -259,10 +265,7 @@ pub fn fauna_dossier(fauna: &FaunaWorld, idx: usize) -> FaunaDossier {
         age_days,
         state: state.name().to_string(),
         energy_pct: (energy_frac * 100.0).clamp(0.0, 100.0),
-        // Fauna has no separate health pool. Energy is the only vitality
-        // resource in the simulation (an animal dies at energy <= 0), so this
-        // is the honest mapping rather than an invented number.
-        health_pct: (energy_frac * 100.0).clamp(0.0, 100.0),
+        health_pct: (health_frac * 100.0).clamp(0.0, 100.0),
         group,
         position: (x, y),
         threats,
@@ -715,35 +718,15 @@ fn inventory_summary(beings: &BeingsWorld, idx: usize) -> String {
 // ---------------------------------------------------------------------------
 
 fn short_species(sp: Species) -> &'static str {
-    match sp {
-        Species::Deer => "Deer",
-        Species::Bison => "Bison",
-        Species::Boar => "Boar",
-        Species::Wolf => "Wolf",
-        Species::Bear => "Bear",
-        Species::Eagle => "Eagle",
-        Species::Fish => "Fish",
-    }
+    sp.short_name()
 }
 
 fn diet_for(sp: Species) -> &'static str {
-    match sp {
-        Species::Deer | Species::Bison => "Herbivore",
-        Species::Boar => "Omnivore",
-        Species::Wolf | Species::Bear => "Carnivore",
-        Species::Eagle => "Carnivore (aerial)",
-        Species::Fish => "Aquatic feeder",
-    }
+    sp.diet_label()
 }
 
 fn group_noun(sp: Species) -> &'static str {
-    match sp {
-        Species::Deer | Species::Bison | Species::Boar => "Herd",
-        Species::Wolf => "Pack",
-        Species::Bear => "Bear group",
-        Species::Eagle => "Flock",
-        Species::Fish => "School",
-    }
+    sp.group_noun()
 }
 
 /// Count nearby animals. When `predators_only` is set, only predators of a
@@ -944,18 +927,21 @@ mod tests {
         fauna.state[0] = FaunaState::Fleeing;
         fauna.energy[0] = 20.0;
         fauna.max_energy[0] = 100.0;
+        fauna.health[0] = 10.0;
+        fauna.max_health[0] = 100.0;
 
         let dossier = fauna_dossier(&fauna, 0);
         assert!(dossier.species.contains("Timber Wolf"));
         assert_eq!(dossier.diet, "Carnivore");
         assert_eq!(dossier.state, "Fleeing");
         assert!((dossier.energy_pct - 20.0).abs() < 0.01);
-        assert!((dossier.health_pct - 20.0).abs() < 0.01);
+        assert!((dossier.health_pct - 10.0).abs() < 0.01);
         assert!((dossier.age_days - fauna.age_days[0]).abs() < 0.001);
         assert_eq!(dossier.position, (fauna.x[0], fauna.y[0]));
         assert!(dossier.name.starts_with("Wolf #"));
         assert!(dossier.threats.contains(&"Hunted".to_string()));
         assert!(dossier.threats.contains(&"Starving".to_string()));
+        assert!(dossier.threats.contains(&"Injured".to_string()));
     }
 
     #[test]
