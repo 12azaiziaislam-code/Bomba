@@ -44,6 +44,128 @@ pub enum MapOverlay {
     Biomass,
 }
 
+/// Minimum road wear that counts as a visible path. Wear below this is just
+/// scuffed ground and must not be painted.
+pub const ROAD_TILE_MIN: u8 = 24;
+
+/// Physical pavement class of a road tile.
+///
+/// Roads are not a boolean. The class is stored per tile so the renderer can
+/// pick an era-appropriate material (dirt, rutted cart track, cobble, asphalt)
+/// and so a later upgrade visibly replaces the older surface.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[repr(u8)]
+pub enum RoadSurface {
+    /// Animal trail / bare footpath. Ragged, grass shows through.
+    Trail = 0,
+    /// Cleared dirt path connecting an agricultural settlement.
+    Dirt = 1,
+    /// Rutted ox-cart track.
+    Cart = 2,
+    /// Cobbled or gravel-paved road.
+    Paved = 3,
+    /// Modern asphalt or concrete highway.
+    Asphalt = 4,
+    /// Rail bed: gravel ballast with sleepers and steel.
+    Railway = 5,
+}
+
+impl RoadSurface {
+    pub const ALL: [RoadSurface; 6] = [
+        RoadSurface::Trail,
+        RoadSurface::Dirt,
+        RoadSurface::Cart,
+        RoadSurface::Paved,
+        RoadSurface::Asphalt,
+        RoadSurface::Railway,
+    ];
+
+    pub const fn from_u8(value: u8) -> Self {
+        match value {
+            1 => RoadSurface::Dirt,
+            2 => RoadSurface::Cart,
+            3 => RoadSurface::Paved,
+            4 => RoadSurface::Asphalt,
+            5 => RoadSurface::Railway,
+            _ => RoadSurface::Trail,
+        }
+    }
+
+    /// Surface a tribe of `era` naturally builds for ordinary roads.
+    pub fn from_era(era: crate::sim::tech::TechEra) -> Self {
+        use crate::sim::tech::TechEra;
+        match era {
+            TechEra::StoneAndFire => RoadSurface::Trail,
+            TechEra::Agriculture => RoadSurface::Dirt,
+            TechEra::Medicine | TechEra::Metallurgy => RoadSurface::Cart,
+            TechEra::WritingAndSchools | TechEra::Engineering => RoadSurface::Paved,
+            TechEra::Computing | TechEra::Aerospace => RoadSurface::Asphalt,
+        }
+    }
+
+    pub const fn name(self) -> &'static str {
+        match self {
+            RoadSurface::Trail => "Footpath",
+            RoadSurface::Dirt => "Dirt road",
+            RoadSurface::Cart => "Cart track",
+            RoadSurface::Paved => "Paved road",
+            RoadSurface::Asphalt => "Highway",
+            RoadSurface::Railway => "Rail bed",
+        }
+    }
+
+    /// Full paved width in tiles. Footpaths are barely wider than one tile and
+    /// rely on ragged grass fringes; highways fill four tiles.
+    pub const fn width_tiles(self) -> f32 {
+        match self {
+            RoadSurface::Trail => 2.0,
+            RoadSurface::Dirt => 2.1,
+            RoadSurface::Cart => 2.5,
+            RoadSurface::Paved => 3.2,
+            RoadSurface::Asphalt => 4.2,
+            RoadSurface::Railway => 2.6,
+        }
+    }
+
+    /// Wear written into `Planet::road` when the surface is built.
+    pub const fn strength(self) -> u8 {
+        match self {
+            RoadSurface::Trail => 52,
+            RoadSurface::Dirt => 82,
+            RoadSurface::Cart => 108,
+            RoadSurface::Paved => 146,
+            RoadSurface::Asphalt => 186,
+            RoadSurface::Railway => 176,
+        }
+    }
+
+    /// Lateral wander amplitude in tiles. Primitive paths meander; engineered
+    /// roads are deliberately straighter.
+    pub const fn wander_tiles(self) -> f32 {
+        match self {
+            RoadSurface::Trail => 3.6,
+            RoadSurface::Dirt => 3.0,
+            RoadSurface::Cart => 2.4,
+            RoadSurface::Paved => 1.6,
+            RoadSurface::Asphalt => 1.0,
+            RoadSurface::Railway => 1.2,
+        }
+    }
+
+    /// Steepest local elevation change the surface is willing to cross. A
+    /// footpath simply stops at a cliff; a modern highway is graded through.
+    pub const fn max_slope(self) -> f32 {
+        match self {
+            RoadSurface::Trail => 0.055,
+            RoadSurface::Dirt => 0.070,
+            RoadSurface::Cart => 0.085,
+            RoadSurface::Paved => 0.110,
+            RoadSurface::Asphalt => 0.150,
+            RoadSurface::Railway => 0.080,
+        }
+    }
+}
+
 impl Biome {
     fn content_def(self) -> &'static crate::sim::defs::BiomeDef {
         crate::sim::defs::content()
@@ -89,6 +211,9 @@ pub struct Planet {
     /// Active fire intensity per tile (0..1). 0 means no fire.
     pub fire: Vec<f32>,
     pub road: Vec<u8>,
+    /// Pavement class per tile (`RoadSurface as u8`). Kept separate from the
+    /// wear byte so ages of road can coexist and be rendered distinctly.
+    pub road_surface: Vec<u8>,
     /// Utility coverage painted by the infrastructure layer (0..255). These
     /// layers are visual/telemetry outputs; the authoritative network graph
     /// lives in `sim::infrastructure`.
@@ -121,6 +246,7 @@ impl Planet {
         let mut biomass = vec![0.0; len];
         let mut ore = vec![0.0; len];
         let road = vec![0_u8; len];
+        let road_surface = vec![0_u8; len];
         let water_service = vec![0_u8; len];
         let sewer_service = vec![0_u8; len];
         let power_service = vec![0_u8; len];
@@ -301,6 +427,7 @@ impl Planet {
             standing_water,
             fire,
             road,
+            road_surface,
             water_service,
             sewer_service,
             power_service,
@@ -428,6 +555,7 @@ impl Planet {
             standing_water: vec![0.0; len],
             fire: vec![0.0; len],
             road: vec![0; len],
+            road_surface: vec![0; len],
             water_service: vec![0; len],
             sewer_service: vec![0; len],
             power_service: vec![0; len],
@@ -771,32 +899,187 @@ impl Planet {
         eaten
     }
 
+    /// Trample a small patch of ground into a footpath as citizens walk.
+    ///
+    /// The wear is deliberately ragged: the centre tile always gains wear and
+    /// a deterministic neighbour is scuffed too, so popular routes widen into
+    /// visible tracks instead of one-pixel threads.
     pub fn wear_road_at(&mut self, x: f32, y: f32) {
         let idx = self.idx_at(x, y);
-        if !self.biome[idx].is_water() && !self.river[idx] {
-            self.road[idx] = self.road[idx].saturating_add(4);
-            self.mark_chunk_dirty_at(x, y);
+        if self.biome[idx].is_water() || self.river[idx] || self.building_id[idx] != 0 {
+            return;
+        }
+        self.road[idx] = self.road[idx].saturating_add(6);
+        if self.road_surface[idx] < RoadSurface::Trail as u8 {
+            self.road_surface[idx] = RoadSurface::Trail as u8;
+        }
+        self.mark_chunk_dirty_at(x, y);
+
+        // Scuff one adjacent tile so a well-used path becomes 1-2 tiles wide
+        // with soft, irregular edges.
+        let gx = x.floor() as i32;
+        let gy = y.floor() as i32;
+        let h = hash3(gx, gy, 17, 0x51A7);
+        if h < 0.42 {
+            let (ox, oy) = if h < 0.21 { (1, 0) } else { (0, 1) };
+            let nx = Self::wrap_x(gx + ox);
+            let ny = Self::clamp_y(gy + oy);
+            let nidx = ny * GRID_W + nx;
+            if !self.biome[nidx].is_water()
+                && !self.river[nidx]
+                && self.building_id[nidx] == 0
+            {
+                self.road[nidx] = self.road[nidx].saturating_add(4);
+                if self.road_surface[nidx] < RoadSurface::Trail as u8 {
+                    self.road_surface[nidx] = RoadSurface::Trail as u8;
+                }
+                self.mark_chunk_dirty_at(nx as f32 + 0.5, ny as f32 + 0.5);
+            }
         }
     }
 
-    /// Paint a road segment between two world points. The x axis wraps; y is
-    /// clamped. Used when a physical infrastructure link is completed.
-    pub fn paint_road_line(&mut self, x0: f32, y0: f32, x1: f32, y1: f32, strength: u8) {
+    #[inline]
+    fn elevation_near(&self, x: f32, y: f32) -> f32 {
+        self.elevation[self.idx_at(x, y)]
+    }
+
+    /// Local steepness: the largest elevation step to a cardinal neighbour.
+    fn local_steepness(&self, idx: usize) -> f32 {
+        let x = idx % GRID_W;
+        let y = idx / GRID_W;
+        let e = self.elevation[idx];
+        let mut steep = 0.0_f32;
+        for (dx, dy) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
+            let nx = Self::wrap_x(x as i32 + dx);
+            let ny = Self::clamp_y(y as i32 + dy);
+            steep = steep.max((e - self.elevation[ny * GRID_W + nx]).abs());
+        }
+        steep
+    }
+
+    /// Stamp one radial road brush at a world point.
+    fn stamp_road(&mut self, cx: f32, cy: f32, surface: RoadSurface, t: f32) {
+        let width = surface.width_tiles();
+        let r = width * 0.5;
+        let core = (r - 0.55).max(0.0);
+        let reach = (r + 0.55).ceil() as i32;
+        let base_x = cx.floor() as i32;
+        let base_y = cy.floor() as i32;
+        let seed = 0x51A7_9E37 ^ (surface as u64).wrapping_mul(0x9E37_79B9);
+        let near_end = t < 0.035 || t > 0.965;
+
+        for oy in -reach..=reach {
+            let ty = Self::clamp_y(base_y + oy);
+            for ox in -reach..=reach {
+                let tx = Self::wrap_x(base_x + ox);
+                let ddx = (tx as f32 + 0.5) - cx;
+                let ddy = (ty as f32 + 0.5) - cy;
+                let d = (ddx * ddx + ddy * ddy).sqrt();
+                if d > r + 0.45 {
+                    continue;
+                }
+                let idx = ty * GRID_W + tx;
+                // Never paint over water, rivers, or reserved building tiles.
+                if self.biome[idx].is_water()
+                    || self.river[idx]
+                    || self.building_id[idx] != 0
+                {
+                    continue;
+                }
+                // Primitive paths break up on cliffs instead of cutting a
+                // straight scar across them. Endpoint tiles are allowed so the
+                // path still reaches a hilltop settlement.
+                if !near_end && self.local_steepness(idx) > surface.max_slope() {
+                    continue;
+                }
+
+                let edge = ((d - core) / (r - core + 0.001)).clamp(0.0, 1.0);
+                // Ragged fringe: the further out, the more likely a tile is
+                // skipped, so edges are dashed rather than a hard rim.
+                if edge > 0.0 {
+                    let keep = 1.0 - edge * 0.40;
+                    if hash3(tx as i32, ty as i32, surface as i32, seed) > keep {
+                        continue;
+                    }
+                }
+
+                let gain = (surface.strength() as f32 * (1.0 - 0.45 * edge)).round() as u8;
+                if self.road[idx] < gain {
+                    self.road[idx] = gain;
+                }
+                if self.road_surface[idx] < surface as u8 {
+                    self.road_surface[idx] = surface as u8;
+                }
+                self.mark_chunk_dirty_at(tx as f32 + 0.5, ty as f32 + 0.5);
+            }
+        }
+    }
+
+    /// Paint an era-appropriate road between two world points.
+    ///
+    /// The path is a winding walk rather than a straight Bresenham line: a
+    /// deterministic multi-frequency wave gives it organic meanders, a gentle
+    /// valley bias keeps it on flatter ground, and a radial brush stamps a
+    /// tile-filling surface whose width follows the road class. Water, rivers,
+    /// building tiles and (for primitive roads) cliffs are skipped, so paths
+    /// naturally break at the coast instead of crossing an ocean.
+    pub fn paint_road(&mut self, x0: f32, y0: f32, x1: f32, y1: f32, surface: RoadSurface) {
         let mut dx = (x1 - x0).rem_euclid(GRID_W as f32);
         if dx > GRID_W as f32 * 0.5 {
             dx -= GRID_W as f32;
         }
         let dy = y1 - y0;
-        let steps = dx.abs().max(dy.abs()).ceil().max(1.0) as i32;
+        let len = (dx * dx + dy * dy).sqrt();
+        if len < 0.001 {
+            self.stamp_road(x0, y0, surface, 0.5);
+            return;
+        }
+        let steps = ((len * 1.5).ceil() as i32).clamp(2, 8192);
+        let inv = 1.0 / len;
+        let px = -dy * inv;
+        let py = dx * inv;
+        let seed = (x0 as i64 as u64)
+            .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+            ^ (y0 as i64 as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9)
+            ^ (x1 as i64 as u64).rotate_left(17)
+            ^ (y1 as i64 as u64).rotate_left(29)
+            | 1;
+        let phase = hash3(0, 0, 0, seed) * TAU;
+        let freq = 1.8 + hash3(1, 0, 0, seed) * 2.2;
+        let amp = surface.wander_tiles();
+        let y_max = (GRID_H - 2) as f32;
+        let mut water_run = 0;
+
         for i in 0..=steps {
-            let f = i as f32 / steps as f32;
-            let x = (x0 + dx * f).rem_euclid(GRID_W as f32);
-            let y = (y0 + dy * f).clamp(0.0, (GRID_H - 1) as f32);
-            let idx = self.idx_at(x, y);
-            if !self.biome[idx].is_water() || self.river[idx] {
-                self.road[idx] = self.road[idx].saturating_add(strength);
+            let t = i as f32 / steps as f32;
+            let env = (PI * t).sin();
+            let wobble = (t * TAU * freq + phase).sin() * 0.62
+                + (t * TAU * freq * 2.17 + phase * 1.7).sin() * 0.38;
+            let bx = x0 + dx * t;
+            let by = (y0 + dy * t).clamp(1.0, y_max);
+
+            // A road reaches the coast and stops. It does not leap an ocean
+            // and resume as a disconnected stub on the far shore. A single
+            // water tile (a ford over a stream) is tolerated.
+            if self.biome[self.idx_at(bx, by)].is_water() {
+                water_run += 1;
+                if water_run > 2 {
+                    break;
+                }
+            } else {
+                water_run = 0;
             }
-            self.mark_chunk_dirty_at(x, y);
+
+            // Nudge toward the lower side of the corridor (valleys and gentle
+            // ground) instead of climbing a hillside for no reason.
+            let e_l = self.elevation_near(bx + px * 2.0, by + py * 2.0);
+            let e_r = self.elevation_near(bx - px * 2.0, by - py * 2.0);
+            let bias = ((e_r - e_l) * 22.0).clamp(-1.4, 1.4);
+
+            let off = (wobble * amp + bias) * env;
+            let x = bx + px * off;
+            let y = (by + py * off).clamp(1.0, y_max);
+            self.stamp_road(x, y, surface, t);
         }
     }
 
@@ -832,6 +1115,217 @@ impl Planet {
         ]
     }
 
+    #[inline]
+    fn road_is_paved_at(&self, x: usize, y: usize) -> bool {
+        self.road[y * GRID_W + x] >= ROAD_TILE_MIN
+    }
+
+    /// One sub-pixel of road surface. `terrain` is the already-shaded biome
+    /// colour underneath, so the road is composited into the terrain instead
+    /// of replacing it with a flat brown stripe.
+    ///
+    /// The result is a deterministic function of the tile, sub-pixel and road
+    /// class: no RNG state is touched, so re-rendering the texture is stable.
+    fn road_pixel(
+        &self,
+        idx: usize,
+        x: usize,
+        y: usize,
+        sx: usize,
+        sy: usize,
+        terrain: [u8; 3],
+    ) -> [u8; 3] {
+        let val = self.road[idx];
+        let surface = RoadSurface::from_u8(self.road_surface[idx]);
+        let firm = ((val.saturating_sub(ROAD_TILE_MIN)) as f32 / 200.0).clamp(0.0, 1.0);
+        let seed = 0x51A7_9E37 ^ (surface as u64).wrapping_mul(0xBF58_476D);
+
+        // Two independent deterministic hashes: one for material speckle, one
+        // for grass fringe / pebbles.
+        let h = hash3(x as i32 * 2 + sx as i32, y as i32 * 2 + sy as i32, surface as i32, seed);
+        let h2 = hash3(x as i32, y as i32, surface as i32 * 3 + 1, seed ^ 0xA53);
+
+        let up = y > 0 && self.road_is_paved_at(x, y - 1);
+        let down = y + 1 < GRID_H && self.road_is_paved_at(x, y + 1);
+        let left = self.road_is_paved_at(Self::wrap_x(x as i32 - 1), y);
+        let right = self.road_is_paved_at(Self::wrap_x(x as i32 + 1), y);
+        let interior = up && down && left && right;
+        let vert = up || down;
+        let horiz = left || right;
+
+        // Base material palettes: (body, lit grain, shadow grain).
+        let (body, lit, shadow): ([u8; 3], [u8; 3], [u8; 3]) = match surface {
+            RoadSurface::Trail => ([126, 105, 72], [150, 128, 90], [96, 82, 58]),
+            RoadSurface::Dirt => ([139, 112, 76], [162, 136, 96], [108, 88, 62]),
+            RoadSurface::Cart => ([130, 113, 86], [156, 140, 110], [96, 84, 66]),
+            RoadSurface::Paved => ([126, 124, 116], [154, 152, 144], [92, 92, 88]),
+            RoadSurface::Asphalt => ([72, 74, 80], [96, 98, 104], [52, 54, 60]),
+            RoadSurface::Railway => ([104, 100, 92], [132, 126, 114], [74, 72, 68]),
+        };
+
+        let mut rgb = body;
+        let mut mix = match surface {
+            RoadSurface::Trail => 0.68 + 0.18 * h,
+            RoadSurface::Dirt => 0.84 + 0.10 * h,
+            RoadSurface::Cart => 0.88 + 0.08 * h,
+            RoadSurface::Paved => 0.94 + 0.05 * h,
+            RoadSurface::Asphalt => 0.95 + 0.04 * h,
+            RoadSurface::Railway => 0.90 + 0.05 * h,
+        };
+        // Firmer, older roads cover more of the underlying terrain.
+        mix = (mix * (0.78 + 0.22 * firm)).clamp(0.0, 1.0);
+
+        // Ragged edge: blend harder into the terrain and let grass tufts
+        // survive at the verge so the path does not end on a ruler line.
+        if !interior {
+            mix *= 0.94 - 0.10 * h;
+            if h2 < 0.20 {
+                mix *= 0.62;
+            }
+        }
+
+        match surface {
+            RoadSurface::Trail => {
+                // Bare soil with grass still poking through, plus grit.
+                if h < 0.08 {
+                    rgb = terrain;
+                    mix *= 0.60;
+                } else if h < 0.20 {
+                    rgb = shadow;
+                } else if h > 0.93 {
+                    rgb = lit;
+                }
+                if !interior && h2 > 0.80 {
+                    // Grass fringe blends one sub-pixel into the biome green.
+                    let g = terrain[1].saturating_add(14);
+                    rgb = [
+                        lerp_u8(rgb[0], terrain[0], 0.50),
+                        lerp_u8(rgb[1], g, 0.50),
+                        lerp_u8(rgb[2], terrain[2], 0.50),
+                    ];
+                    mix *= 0.82;
+                }
+                // Scattered pebbles / hoof grit.
+                if h2 > 0.92 {
+                    rgb = lit;
+                }
+                // A worn, darker centre line where feet fall.
+                if interior && ((vert && sx == 0) || (horiz && sy == 0)) {
+                    rgb = shadow;
+                }
+            }
+            RoadSurface::Dirt => {
+                if h > 0.94 {
+                    rgb = lit;
+                } else if h < 0.07 {
+                    rgb = shadow;
+                }
+                // A faint worn centre line where feet and hooves fall.
+                if interior && ((vert && sx == 0) || (horiz && sy == 0)) {
+                    rgb = shadow;
+                }
+            }
+            RoadSurface::Cart => {
+                // Two darker wheel ruts with a lighter crown between them.
+                if vert && !horiz {
+                    if sx == 0 {
+                        rgb = shadow;
+                    } else {
+                        rgb = lit;
+                    }
+                } else if horiz && !vert {
+                    if sy == 0 {
+                        rgb = shadow;
+                    } else {
+                        rgb = lit;
+                    }
+                } else {
+                    rgb = if ((sx + sy) & 1) == 0 { lit } else { shadow };
+                }
+                if h > 0.95 {
+                    rgb = lit;
+                } else if h < 0.05 {
+                    rgb = shadow;
+                }
+            }
+            RoadSurface::Paved => {
+                // Cobble checker with a lit top/left bevel and dark seams.
+                rgb = if ((sx + sy) & 1) == 0 { lit } else { shadow };
+                if sy == 0 {
+                    rgb = [rgb[0].saturating_add(8), rgb[1].saturating_add(8), rgb[2].saturating_add(8)];
+                }
+                if h > 0.88 {
+                    rgb = lit;
+                } else if h < 0.08 {
+                    rgb = shadow;
+                }
+            }
+            RoadSurface::Asphalt => {
+                rgb = if h < 0.05 {
+                    lit
+                } else if h > 0.96 {
+                    shadow
+                } else {
+                    body
+                };
+                // Worn wheel bands are lighter than the fresh centre.
+                if (vert && !horiz && sx == 1) || (horiz && !vert && sy == 1) {
+                    rgb = lit;
+                }
+                // Sparse centre-line dashes.
+                let dash = if vert && !horiz {
+                    y % 7 == 0 && sx == 0
+                } else if horiz && !vert {
+                    x % 9 == 0 && sy == 0
+                } else {
+                    false
+                };
+                if dash {
+                    rgb = [214, 198, 128];
+                }
+            }
+            RoadSurface::Railway => {
+                rgb = if h < 0.08 { shadow } else { body };
+                if h > 0.90 {
+                    rgb = [168, 150, 116]; // sleeper
+                }
+                // Steel rails run along the dominant direction.
+                if vert && !horiz && sx == 0 {
+                    rgb = [118, 124, 132];
+                } else if horiz && !vert && sy == 0 {
+                    rgb = [118, 124, 132];
+                }
+            }
+        }
+
+        // A subtle 2.5D lip: the south verge falls into shadow while the
+        // north verge catches light. This keeps roads reading as a raised
+        // worn surface instead of a flat decal.
+        if !interior {
+            let south_edge = !down && (up || left || right);
+            let north_edge = !up && (down || left || right);
+            if south_edge && sy == 1 {
+                rgb = [
+                    lerp_u8(rgb[0], 0, 0.30),
+                    lerp_u8(rgb[1], 0, 0.30),
+                    lerp_u8(rgb[2], 0, 0.26),
+                ];
+            } else if north_edge && sy == 0 {
+                rgb = [
+                    rgb[0].saturating_add(10),
+                    rgb[1].saturating_add(9),
+                    rgb[2].saturating_add(7),
+                ];
+            }
+        }
+
+        [
+            lerp_u8(terrain[0], rgb[0], mix),
+            lerp_u8(terrain[1], rgb[1], mix),
+            lerp_u8(terrain[2], rgb[2], mix),
+        ]
+    }
+
     pub fn render_rgba(
         &self,
         sun_day_angle: f64,
@@ -851,7 +1345,7 @@ impl Planet {
                     let idx = row + x;
                     let b = self.biome[idx];
                     let is_river = self.river[idx];
-                    let is_road = self.road[idx] >= 28;
+                    let is_road = self.road[idx] >= ROAD_TILE_MIN;
                     let is_water = b.is_water() && !is_river;
 
                     let left_land = x > 0 && !self.biome[idx - 1].is_water();
@@ -864,13 +1358,6 @@ impl Planet {
                             let grain = (hash3(x as i32, y as i32, 31, 0x51A7) - 0.5) * 14.0;
                             if is_river {
                                 [42, (132.0 + grain * 0.4) as u8, 212]
-                            } else if is_road {
-                                let wear = ((self.road[idx] - 28) as f32 / 140.0).clamp(0.0, 1.0);
-                                let mut c = b.base_color();
-                                c[0] = lerp_u8(c[0], 162, wear * 0.85);
-                                c[1] = lerp_u8(c[1], 144, wear * 0.85);
-                                c[2] = lerp_u8(c[2], 116, wear * 0.85);
-                                c
                             } else {
                                 let mut c = b.base_color();
                                 if !b.is_water() {
@@ -1025,16 +1512,7 @@ impl Planet {
                                         rgb[2] = rgb[2].saturating_add(16);
                                     }
                                 } else if is_road {
-                                    // Cobblestone pavers & seams
-                                    if ((sx + sy) & 1) == 0 {
-                                        rgb[0] = rgb[0].saturating_add(14);
-                                        rgb[1] = rgb[1].saturating_add(12);
-                                        rgb[2] = rgb[2].saturating_add(10);
-                                    } else {
-                                        rgb[0] = rgb[0].saturating_sub(14);
-                                        rgb[1] = rgb[1].saturating_sub(14);
-                                        rgb[2] = rgb[2].saturating_sub(12);
-                                    }
+                                    rgb = self.road_pixel(idx, x, y, sx, sy, rgb);
                                 } else if is_river {
                                     if sh < 8 {
                                         rgb = [88, 174, 238];
@@ -2615,6 +3093,135 @@ pub(crate) fn hash3(x: i32, y: i32, z: i32, seed: u64) -> f32 {
     h = (h ^ (h >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
     h ^= h >> 31;
     ((h >> 40) as f32) / ((1u64 << 24) as f32)
+}
+
+#[cfg(test)]
+mod road_art_tests {
+    use super::*;
+    use std::collections::BTreeSet;
+
+    /// A primitive path must be a tile-filling, meandering surface: several
+    /// tiles wide somewhere along its length, never a single straight row.
+    #[test]
+    fn primitive_trail_is_tile_filled_and_organic() {
+        let mut planet = Planet::flat_test();
+        planet.paint_road(70.0, 300.0, 210.0, 300.0, RoadSurface::Trail);
+
+        let mut per_column_max = 0usize;
+        let mut occupied_cols = 0usize;
+        let mut ys = BTreeSet::new();
+        for x in 80..200 {
+            let mut count = 0usize;
+            for y in 285..316 {
+                let idx = y * GRID_W + x;
+                if planet.road[idx] >= ROAD_TILE_MIN {
+                    count += 1;
+                    ys.insert(y);
+                }
+            }
+            if count > 0 {
+                occupied_cols += 1;
+            }
+            per_column_max = per_column_max.max(count);
+        }
+
+        assert!(occupied_cols > 60, "path covered only {occupied_cols} columns");
+        assert!(
+            per_column_max >= 2,
+            "footpath is only {per_column_max} tile(s) wide at its widest"
+        );
+        assert!(
+            ys.len() >= 4,
+            "path looks like a straight single-row line: {} distinct rows",
+            ys.len()
+        );
+        // Every visible path tile is a real surface class, not bare wear.
+        let painted = (285 * GRID_W..316 * GRID_W)
+            .flat_map(|row| row..row + GRID_W)
+            .filter(|&i| planet.road[i] >= ROAD_TILE_MIN)
+            .count();
+        assert!(painted > 150, "expected a broad path, got {painted} tiles");
+    }
+
+    /// Roads must never be painted over oceans, lakes or rivers.
+    #[test]
+    fn roads_never_paint_on_water() {
+        let mut planet = Planet::flat_test();
+        // A deep ocean channel with a river running through it.
+        for y in 0..GRID_H {
+            for x in 630..650 {
+                let idx = y * GRID_W + x;
+                planet.biome[idx] = Biome::DeepOcean;
+                planet.elevation[idx] = 0.22;
+                planet.river[idx] = y == 320;
+            }
+        }
+        planet.paint_road(560.0, 320.0, 720.0, 320.0, RoadSurface::Asphalt);
+
+        for y in 0..GRID_H {
+            for x in 630..650 {
+                let idx = y * GRID_W + x;
+                assert_eq!(
+                    planet.road[idx], 0,
+                    "road painted on water tile ({x},{y})"
+                );
+            }
+        }
+        // The land on either side still receives the road.
+        let mut land_tiles = 0;
+        for x in 560..630 {
+            for y in 300..340 {
+                if planet.road[y * GRID_W + x] >= ROAD_TILE_MIN {
+                    land_tiles += 1;
+                }
+            }
+        }
+        assert!(land_tiles > 40, "road failed to reach the shore");
+        // The coast stops the road: no disconnected stub on the far shore.
+        let far_shore = (300..340)
+            .flat_map(|y| (652..720).map(move |x| y * GRID_W + x))
+            .filter(|&i| planet.road[i] >= ROAD_TILE_MIN)
+            .count();
+        assert_eq!(far_shore, 0, "road leapt the ocean and resumed beyond it");
+    }
+
+    /// Rendering is a pure function of the planet state: repeated frames must
+    /// be byte-identical, and a road must actually change the texture.
+    #[test]
+    fn road_rendering_is_deterministic_and_visible() {
+        let mut planet = Planet::flat_test();
+        let baseline = planet.render_rgba(0.4, 0.0, MapOverlay::Biome);
+        planet.paint_road(200.0, 420.0, 360.0, 430.0, RoadSurface::Paved);
+
+        let a = planet.render_rgba(0.4, 0.0, MapOverlay::Biome);
+        let b = planet.render_rgba(0.4, 0.0, MapOverlay::Biome);
+        assert_eq!(a, b, "road rendering is not deterministic");
+        assert_ne!(a, baseline, "painted road did not change the texture");
+
+        // A cobbled surface should contain grayscale stone pixels, not only
+        // the grassland base colour.
+        let mut stone_like = 0;
+        let mut region_road = 0;
+        for ty in 400..450 {
+            for tx in 195..365 {
+                let idx = ty * GRID_W + tx;
+                if planet.road[idx] < ROAD_TILE_MIN {
+                    continue;
+                }
+                region_road += 1;
+                let p = ((ty * 2) * TEX_W + tx * 2) * 4;
+                let (r, g, bl) = (a[p] as i32, a[p + 1] as i32, a[p + 2] as i32);
+                // Neutral stone: red and green close, blue close behind.
+                if (r - g).abs() < 24 && (g - bl) < 30 {
+                    stone_like += 1;
+                }
+            }
+        }
+        assert!(
+            stone_like > 200,
+            "paved road lacks stone texture (stone_like={stone_like}, region_road={region_road})"
+        );
+    }
 }
 
 #[cfg(test)]

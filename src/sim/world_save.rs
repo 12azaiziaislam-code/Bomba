@@ -66,10 +66,10 @@ pub const WORLD_MAGIC: &[u8; 8] = b"GENWRLD1";
 /// v5 adds the institutional technology DAG carried by each tribe.
 /// v6 adds planetary surface maps, generic per-body structures, ship cargo
 /// and colony equipment/knowledge. v7 adds full climate episodes and the
-/// physical library/book knowledge layer. v1-v6 files remain readable;
-/// missing extensions start empty and old saves re-derive technology
-/// conservatively from real institutions.
-pub const WORLD_VERSION: u16 = 7;
+/// physical library/book knowledge layer. v8 adds the per-tile road surface
+/// class. v1-v7 files remain readable; old roads are re-derivable from their
+/// wear strength.
+pub const WORLD_VERSION: u16 = 8;
 const MIN_WORLD_VERSION: u16 = 1;
 /// First version whose buildings carry the extended multi-tile block.
 const BUILDING_STATE_VERSION: u16 = 3;
@@ -84,6 +84,8 @@ const SPACE_EXTENDED_VERSION: u16 = 6;
 const POLITY_PRISON_VERSION: u16 = 5;
 /// First version with the weather and physical-knowledge tail.
 const CLIMATE_KNOWLEDGE_VERSION: u16 = 7;
+/// First version with an explicit per-tile road surface class.
+const ROAD_SURFACE_VERSION: u16 = 8;
 const END_MAGIC: &[u8; 4] = b"ENDW";
 
 const MAX_BEINGS: usize = 200_000;
@@ -363,7 +365,7 @@ fn write_world(path: impl AsRef<Path>, sim: &Simulation, version: u16) -> std::i
     write_header(&mut e, sim)?;
     write_history(&mut e, sim)?;
     write_solar(&mut e, sim)?;
-    write_planet(&mut e, sim)?;
+    write_planet(&mut e, sim, version)?;
     write_fauna(&mut e, &sim.fauna)?;
     write_beings(&mut e, &sim.beings)?;
     write_civ(&mut e, sim, version)?;
@@ -415,7 +417,7 @@ pub fn load_world(path: impl AsRef<Path>, sim: &mut Simulation) -> std::io::Resu
     read_header(&mut d, sim, saved_seed)?;
     read_history(&mut d, sim)?;
     read_solar(&mut d, sim)?;
-    read_planet(&mut d, sim)?;
+    read_planet(&mut d, sim, version)?;
     read_fauna(&mut d, sim)?;
     let beings = read_beings(&mut d, sim, version)?;
     read_civ(&mut d, sim, version)?;
@@ -594,12 +596,13 @@ fn recompute_solar_positions(sim: &mut Simulation) {
 // Planet dynamic layers
 // ---------------------------------------------------------------------------
 
-fn write_planet<W: Write>(e: &mut Enc<W>, sim: &Simulation) -> std::io::Result<()> {
+fn write_planet<W: Write>(e: &mut Enc<W>, sim: &Simulation, version: u16) -> std::io::Result<()> {
     let expected = GRID_W * GRID_H;
     if sim.planet.temp.len() != expected
         || sim.planet.biomass.len() != expected
         || sim.planet.moisture.len() != expected
         || sim.planet.road.len() != expected
+        || sim.planet.road_surface.len() != expected
         || sim.planet.ore.len() != expected
     {
         return Err(invalid("planet layers are not grid sized"));
@@ -618,6 +621,10 @@ fn write_planet<W: Write>(e: &mut Enc<W>, sim: &Simulation) -> std::io::Result<(
     write_f32s(e, &sim.planet.fire)?;
     e.u32(sim.planet.road.len() as u32)?;
     e.bytes(&sim.planet.road)?;
+    if version >= ROAD_SURFACE_VERSION {
+        e.u32(sim.planet.road_surface.len() as u32)?;
+        e.bytes(&sim.planet.road_surface)?;
+    }
     Ok(())
 }
 
@@ -629,7 +636,7 @@ fn write_f32s<W: Write>(e: &mut Enc<W>, xs: &[f32]) -> std::io::Result<()> {
     Ok(())
 }
 
-fn read_planet<R: Read>(d: &mut Dec<R>, sim: &mut Simulation) -> std::io::Result<()> {
+fn read_planet<R: Read>(d: &mut Dec<R>, sim: &mut Simulation, version: u16) -> std::io::Result<()> {
     let expected = GRID_W * GRID_H;
     sim.planet.total_biomass = d.f64()?;
     sim.planet.mean_surface_temp_c = d.f32()?;
@@ -645,6 +652,30 @@ fn read_planet<R: Read>(d: &mut Dec<R>, sim: &mut Simulation) -> std::io::Result
         d.f32_exact(expected, "planet standing water layer size mismatch")?;
     sim.planet.fire = d.f32_exact(expected, "planet fire layer size mismatch")?;
     sim.planet.road = d.u8_exact(expected, "planet road layer size mismatch")?;
+    if version >= ROAD_SURFACE_VERSION {
+        sim.planet.road_surface =
+            d.u8_exact(expected, "planet road surface layer size mismatch")?;
+    } else {
+        // Older saves only stored wear. Re-derive a conservative class so
+        // their roads still render as something better than a bare stripe.
+        use crate::sim::planet::{RoadSurface, ROAD_TILE_MIN};
+        sim.planet.road_surface = sim
+            .planet
+            .road
+            .iter()
+            .map(|&r| {
+                if r < ROAD_TILE_MIN {
+                    RoadSurface::Trail as u8
+                } else if r >= 150 {
+                    RoadSurface::Paved as u8
+                } else if r >= 100 {
+                    RoadSurface::Cart as u8
+                } else {
+                    RoadSurface::Dirt as u8
+                }
+            })
+            .collect();
+    }
     Ok(())
 }
 
