@@ -1062,21 +1062,13 @@ pub fn draw_offworld_surface(
     painter: &egui::Painter,
     atlas: &SpriteAtlas,
     space: &SpaceProgram,
-    is_mars: bool,
+    body_idx: usize,
     map_rect: Rect,
     view_rect: Rect,
     zoom: f32,
 ) {
-    let buildings = if is_mars {
-        &space.mars_buildings
-    } else {
-        &space.moon_buildings
-    };
-    let colonists = if is_mars {
-        &space.mars_colonists
-    } else {
-        &space.moon_colonists
-    };
+    let buildings: Vec<_> = space.buildings_on_body(body_idx).collect();
+    let colonists: Vec<_> = space.colonists_on_body(body_idx).collect();
 
     let b_sz = Vec2::splat((zoom * 2.8).clamp(12.0, 42.0));
     for b in buildings {

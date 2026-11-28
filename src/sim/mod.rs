@@ -9,6 +9,7 @@ pub mod knowledge;
 pub mod language;
 pub mod persistence;
 pub mod planet;
+pub mod planetary_map;
 pub mod proto_language;
 pub mod social;
 pub mod solar_system;
@@ -83,7 +84,7 @@ impl Simulation {
         let hazards = HazardsSystem::new(seed);
         let weather = WeatherSystem::new(seed, &planet);
         let civ = CivilizationSystem::new(seed);
-        let space = SpaceProgram::new(seed);
+        let space = SpaceProgram::new(seed, &solar);
 
         let mut sim = Self {
             seed,

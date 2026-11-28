@@ -436,15 +436,14 @@ mod tests {
             "Expected at least 1 off-world colony"
         );
         assert!(
-            !sim.space.moon_colonists.is_empty() || !sim.space.mars_colonists.is_empty(),
-            "Expected offworld colonists walking on Moon/Mars"
+            !sim.space.surface_colonists.is_empty(),
+            "Expected offworld colonists walking on colony surfaces"
         );
         println!(
-            "Phase 5 Test -> Launches: {} | Colonies: {} | Moon Col: {} | Mars Col: {} | Space Pop: {}",
+            "Phase 5 Test -> Launches: {} | Colonies: {} | Surface Colonists: {} | Space Pop: {}",
             sim.space.total_launches,
             sim.space.colonies.len(),
-            sim.space.moon_colonists.len(),
-            sim.space.mars_colonists.len(),
+            sim.space.surface_colonists.len(),
             sim.space.total_space_population()
         );
     }
