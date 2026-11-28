@@ -595,6 +595,41 @@ impl Herd {
     pub fn head(&self) -> u32 {
         self.adults + self.young
     }
+
+    /// Rebuild a herd row from a save. Sub-day production accumulators restart
+    /// at zero; they are not observable and refill within one simulated day.
+    pub(crate) fn restore(
+        id: u32,
+        tribe_id: u32,
+        breed_id: u16,
+        x: f32,
+        y: f32,
+        adults: u32,
+        young: u32,
+        health: f32,
+        hunger: f32,
+        disease: f32,
+        age_days: f32,
+        last_products: LivestockProducts,
+    ) -> Self {
+        Self {
+            id,
+            tribe_id,
+            breed_id,
+            x,
+            y,
+            adults,
+            young,
+            health,
+            hunger,
+            disease,
+            age_days,
+            birth_accum: 0.0,
+            mature_accum: 0.0,
+            death_accum: 0.0,
+            last_products,
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -746,8 +781,39 @@ impl Agriculture {
         }
     }
 
+    /// Install persisted farmland. `breeds` stays the built-in catalogue, and
+    /// id counters are raised past every restored row so new fields/herds
+    /// cannot collide with loaded ones.
+    pub(crate) fn restore_state(
+        &mut self,
+        fields: Vec<Field>,
+        herds: Vec<Herd>,
+        barns: BTreeMap<u32, Barn>,
+        next_field_id: u32,
+        next_herd_id: u32,
+        stats: AgricultureStats,
+    ) {
+        let max_field = fields.iter().map(|f| f.id).max().unwrap_or(0);
+        let max_herd = herds.iter().map(|h| h.id).max().unwrap_or(0);
+        self.fields = fields;
+        self.herds = herds;
+        self.barns = barns;
+        self.next_field_id = next_field_id.max(max_field.saturating_add(1)).max(1);
+        self.next_herd_id = next_herd_id.max(max_herd.saturating_add(1)).max(1);
+        self.stats = stats;
+        self.log.clear();
+    }
+
     pub fn field(&self, id: u32) -> Option<&Field> {
         self.fields.iter().find(|f| f.id == id)
+    }
+
+    pub(crate) fn next_field_id(&self) -> u32 {
+        self.next_field_id
+    }
+
+    pub(crate) fn next_herd_id(&self) -> u32 {
+        self.next_herd_id
     }
 
     pub fn field_mut(&mut self, id: u32) -> Option<&mut Field> {

@@ -266,7 +266,7 @@ pub struct MineEntrance {
     stone_hauled: u64,
     /// Solid frontier adjacent to already excavated cells, capped at
     /// [`MAX_FACE`].
-    face: VecDeque<CellPos>,
+    pub(crate) face: VecDeque<CellPos>,
 }
 
 impl MineEntrance {
@@ -297,6 +297,43 @@ impl MineEntrance {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn restore(
+        id: u32,
+        tribe_id: u32,
+        region_id: u32,
+        world_x: i32,
+        world_y: i32,
+        shaft_x: u8,
+        shaft_y: u8,
+        level: u8,
+        created_day: f64,
+        stock: [u32; 5],
+        stone_stock: u32,
+        ore_hauled: [u64; 5],
+        stone_hauled: u64,
+        face: VecDeque<CellPos>,
+    ) -> Self {
+        let mut face = face;
+        face.truncate(MAX_FACE);
+        Self {
+            id,
+            tribe_id,
+            region_id,
+            world_x,
+            world_y,
+            shaft_x,
+            shaft_y,
+            level,
+            created_day,
+            stock,
+            stone_stock,
+            ore_hauled,
+            stone_hauled,
+            face,
+        }
+    }
+
     pub fn stock(&self) -> [u32; 5] {
         self.stock
     }
@@ -324,6 +361,30 @@ impl MineEntrance {
         }
         self.stone_stock = self.stone_stock.saturating_add(out.stone_units);
     }
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct RegionRestore {
+    pub id: u32,
+    pub region_x: i32,
+    pub region_y: i32,
+    /// Cells that differ from the deterministic generated baseline.
+    pub diffs: Vec<(CellPos, Cell)>,
+    pub initial_ore: [u32; 5],
+    pub ore_remaining: [u32; 5],
+    pub ore_mined: [u32; 5],
+    pub initial_stone: u64,
+    pub stone_remaining: u64,
+    pub stone_mined: u64,
+    pub solid_tiles: u32,
+    pub mined_tiles: u32,
+    pub collapsed_tiles: u32,
+    pub supports_built: u32,
+    pub natural_cave_tiles: u32,
+    pub water_pockets: u32,
+    pub gas_pockets: u32,
+    pub surface_elevation: f32,
+    pub surface_ore: f32,
 }
 
 pub struct UndergroundRegion {
@@ -465,6 +526,18 @@ impl UndergroundWorld {
         self.regions.len()
     }
 
+    pub(crate) fn tick(&self) -> u64 {
+        self.tick
+    }
+
+    pub(crate) fn next_region_id(&self) -> u32 {
+        self.next_region_id
+    }
+
+    pub(crate) fn next_entrance_id(&self) -> u32 {
+        self.next_entrance_id
+    }
+
     pub fn entrance_count(&self) -> usize {
         self.entrances.len()
     }
@@ -539,6 +612,64 @@ impl UndergroundWorld {
         self.regions.insert(id, region);
         self.region_index.insert(key, id);
         Some(id)
+    }
+
+    /// Rebuild a region deterministically, then apply the sparse cell edits
+    /// recorded in the save. Only cells that actually changed are stored, so a
+    /// pristine region costs just its small header.
+    pub(crate) fn restore_region(&mut self, planet: &Planet, state: RegionRestore) {
+        let mut region = generate_region(self.seed, state.id, state.region_x, state.region_y, planet);
+        region.id = state.id;
+        region.initial_ore = state.initial_ore;
+        region.ore_remaining = state.ore_remaining;
+        region.ore_mined = state.ore_mined;
+        region.initial_stone = state.initial_stone;
+        region.stone_remaining = state.stone_remaining;
+        region.stone_mined = state.stone_mined;
+        region.solid_tiles = state.solid_tiles;
+        region.mined_tiles = state.mined_tiles;
+        region.collapsed_tiles = state.collapsed_tiles;
+        region.supports_built = state.supports_built;
+        region.natural_cave_tiles = state.natural_cave_tiles;
+        region.water_pockets = state.water_pockets;
+        region.gas_pockets = state.gas_pockets;
+        region.surface_elevation = state.surface_elevation;
+        region.surface_ore = state.surface_ore;
+        region.unstable.clear();
+        region.support_cursor = 0;
+        region.last_touch = self.tick;
+        for (pos, cell) in state.diffs {
+            if pos.level() < LEVELS && pos.x() < REGION_W && pos.y() < REGION_H {
+                let idx = region.index(pos);
+                if idx < region.cells.len() {
+                    region.cells[idx] = cell;
+                }
+            }
+        }
+        self.region_index
+            .insert((state.region_x, state.region_y), state.id);
+        self.regions.insert(state.id, region);
+    }
+
+    pub(crate) fn insert_restored_entrance(&mut self, entrance: MineEntrance) {
+        self.entrance_at
+            .insert((entrance.world_x, entrance.world_y), entrance.id);
+        self.entrances.insert(entrance.id, entrance);
+    }
+
+    pub(crate) fn restore_counters(
+        &mut self,
+        next_region_id: u32,
+        next_entrance_id: u32,
+        tick: u64,
+    ) {
+        let max_region = self.regions.keys().copied().max().unwrap_or(0);
+        let max_entrance = self.entrances.keys().copied().max().unwrap_or(0);
+        self.next_region_id = next_region_id.max(max_region.saturating_add(1)).max(1);
+        self.next_entrance_id = next_entrance_id
+            .max(max_entrance.saturating_add(1))
+            .max(1);
+        self.tick = tick;
     }
 
     fn evict_one_region(&mut self) -> bool {
@@ -1182,7 +1313,7 @@ fn open_neighbor_count(region: &UndergroundRegion, pos: CellPos) -> usize {
     open
 }
 
-fn generate_region(
+pub(crate) fn generate_region(
     seed: u64,
     id: u32,
     region_x: i32,

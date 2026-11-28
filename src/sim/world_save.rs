@@ -9,13 +9,31 @@
 //! Format (little endian):
 //!   "GENWRLD1" | u16 version | header | history | solar | planet | fauna |
 //!   beings | civilization | world-extensions (v4+) | space | hazards |
-//!   weather | knowledge | "ENDW" (v7+; v4-v6 omit the weather/knowledge tail)
+//!   weather | knowledge | autonomy | infrastructure | agriculture |
+//!   underground | "ENDW"
+//! (v4-v6 omit the weather/knowledge tail; v1-v7 omit the v8 systems tail.)
 //!
 //! Every collection is bounded on read. A corrupt, truncated or future-version
 //! file returns `io::Error` instead of panicking.
+//!
+//! v8 size bounds (hard caps, real saves are far smaller):
+//!   autonomy  20_000 minds x ~0.75 KB  ~= 15 MB
+//!   infra      8_192 nodes + 32_768 links ~= 2.5 MB
+//!   agri      50_000 fields + 50_000 herds ~= 8.5 MB
+//!   caves     48 regions x 6_912 sparse cell diffs ~= 5.3 MB
+//! Underground stores only cells that differ from the deterministic generated
+//! baseline; pristine regions cost a fixed ~150-byte header.
 
 use crate::sim::beings::{BeingGenome, BeingsWorld, Personality};
-use crate::sim::brain::{ConnectionGene, NeuralBrain, NodeGene, NodeKind};
+use crate::sim::brain::{ConnectionGene, NeuralBrain, NodeGene, NodeKind as BrainNodeKind};
+use crate::sim::agriculture::{
+    AgricultureStats, Barn, CropKind, Field, GrowthStage, Herd, LivestockProducts, SoilNutrients,
+};
+use crate::sim::autonomy::{
+    Action as AutonomyAction, Aspiration, AutonomySystem, BeingMind, EventMemory, Goal, Memory,
+    MindRestore, NeedState, Outcome as AutonomyOutcome, PersonMemory, PlaceKind, PlaceMemory,
+    PlanStep, GOAL_COUNT, MAX_EVENTS, MAX_PLACES, MAX_PEOPLE, MAX_PLAN_STEPS,
+};
 use crate::sim::civilization::{
     Building, BuildingKind, BuildingRoom, BuildingRoomKind, CitizenRole, ConstructionStage,
     CultureStyle, GovType, MaterialStockpile, Orientation, TechEra, TileRect, TradeCaravan,
@@ -29,6 +47,9 @@ use crate::sim::economy::{
 use crate::sim::fauna::{FaunaState, Species};
 use crate::sim::hazards::{
     ActiveDisaster, DisasterKind, HazardsSystem, PathogenStrain, WorldEventLog,
+};
+use crate::sim::infrastructure::{
+    InfraLink, InfraNode, LinkKind, NetworkKind, NodeKind as InfraNodeKind, VehicleFleet, NET_COUNT,
 };
 use crate::sim::institutions::{Institutions, Laws, Polity, Regime};
 use crate::sim::knowledge::{Book, KnowledgeWorld, Library, ACADEMY_SHELVES};
@@ -46,6 +67,10 @@ use crate::sim::space::{
     SpaceColony, SpaceShip, MIN_COLONY_EQUIPMENT, MIN_COLONY_SUPPLIES,
 };
 use crate::sim::tech::{TechId, TechState};
+use crate::sim::underground::{
+    Cell, CellKind, CellPos, MineEntrance, OreKind, RegionRestore, LEVELS, MAX_ENTRANCES, MAX_FACE,
+    MAX_REGIONS, REGION_H, REGION_W,
+};
 use crate::sim::weather::{
     EpisodeKind, RegionPressure, WeatherEpisode, WeatherEvent, WeatherSystem,
 };
@@ -65,11 +90,12 @@ pub const WORLD_MAGIC: &[u8; 8] = b"GENWRLD1";
 /// v4 adds economy accounts, institutions and the conflict/war layer.
 /// v5 adds the institutional technology DAG carried by each tribe.
 /// v6 adds planetary surface maps, generic per-body structures, ship cargo
-/// and colony equipment/knowledge. v7 adds full climate episodes and the
-/// physical library/book knowledge layer. v1-v6 files remain readable;
-/// missing extensions start empty and old saves re-derive technology
-/// conservatively from real institutions.
-pub const WORLD_VERSION: u16 = 7;
+/// v7 adds full climate episodes and the
+/// physical library/book knowledge layer. v8 adds autonomy minds, the
+/// infrastructure graph, agriculture and underground mining state. v1-v7
+/// files remain readable; missing extensions start empty and old saves
+/// re-derive technology conservatively from real institutions.
+pub const WORLD_VERSION: u16 = 8;
 const MIN_WORLD_VERSION: u16 = 1;
 /// First version whose buildings carry the extended multi-tile block.
 const BUILDING_STATE_VERSION: u16 = 3;
@@ -84,6 +110,9 @@ const SPACE_EXTENDED_VERSION: u16 = 6;
 const POLITY_PRISON_VERSION: u16 = 5;
 /// First version with the weather and physical-knowledge tail.
 const CLIMATE_KNOWLEDGE_VERSION: u16 = 7;
+/// First version with autonomy minds, infrastructure, agriculture and the
+/// underground mining tail.
+const AUTONOMY_INFRA_AGRI_UNDERGROUND_VERSION: u16 = 8;
 const END_MAGIC: &[u8; 4] = b"ENDW";
 
 const MAX_BEINGS: usize = 200_000;
@@ -111,6 +140,19 @@ const MAX_POLITIES: usize = 4_096;
 const MAX_ACCOUNTS: usize = 1_000_000;
 const MAX_SHIPS: usize = 100_000;
 const MAX_COLONISTS: usize = 10_000;
+
+// v8 sections. These mirror each system's own hard capacity; they only guard
+// against a corrupt length prefix.
+const MAX_AUTONOMY_MINDS: usize = 20_000;
+const MAX_INFRA_NODES: usize = 8_192;
+const MAX_INFRA_LINKS: usize = 32_768;
+const MAX_INFRA_FLEETS: usize = 4_096;
+const MAX_AGRI_FIELDS: usize = 50_000;
+const MAX_AGRI_HERDS: usize = 50_000;
+const MAX_AGRI_BARNS: usize = 4_096;
+const MAX_UG_REGIONS: usize = MAX_REGIONS;
+const MAX_UG_CELL_DIFFS: usize = REGION_W * REGION_H * LEVELS;
+const MAX_UG_ENTRANCES: usize = MAX_ENTRANCES;
 
 // v3 sections. Caps are deliberately small relative to any real world; they
 // exist so a corrupt length prefix cannot trigger a giant allocation.
@@ -378,6 +420,12 @@ fn write_world(path: impl AsRef<Path>, sim: &Simulation, version: u16) -> std::i
         write_economy(&mut e, &sim.civ.economy)?;
         write_institutions(&mut e, &sim.civ.institutions)?;
     }
+    if version >= AUTONOMY_INFRA_AGRI_UNDERGROUND_VERSION {
+        write_autonomy(&mut e, &sim.beings.autonomy)?;
+        write_infrastructure(&mut e, &sim.civ.infrastructure)?;
+        write_agriculture(&mut e, &sim.civ.agri)?;
+        write_underground(&mut e, sim)?;
+    }
     e.bytes(END_MAGIC)?;
     e.w.flush()
 }
@@ -430,6 +478,12 @@ pub fn load_world(path: impl AsRef<Path>, sim: &mut Simulation) -> std::io::Resu
         read_economy(&mut d, sim)?;
         read_institutions(&mut d, sim)?;
     }
+    if version >= AUTONOMY_INFRA_AGRI_UNDERGROUND_VERSION {
+        read_autonomy(&mut d, sim)?;
+        read_infrastructure(&mut d, sim)?;
+        read_agriculture(&mut d, sim)?;
+        read_underground(&mut d, sim)?;
+    }
 
     let mut end = [0u8; 4];
     d.r.read_exact(&mut end)?;
@@ -440,6 +494,14 @@ pub fn load_world(path: impl AsRef<Path>, sim: &mut Simulation) -> std::io::Resu
     if version < 3 {
         migrate_legacy_world(sim);
     }
+
+    // Accommodate v1-v7 files (no minds) and truncated v8 autonomy rows.
+    sim.beings.autonomy.ensure_synced(
+        &sim.beings.ids,
+        &sim.beings.personality,
+        &sim.beings.culture,
+        sim.seed,
+    );
 
     sim.beings.spatial.rebuild(&sim.beings.x, &sim.beings.y);
     sim.fauna.spatial.rebuild(&sim.fauna.x, &sim.fauna.y);
@@ -1035,6 +1097,32 @@ fn read_beings<R: Read>(
     b.work_id.resize(len, None);
     b.work_x.resize(len, 0.0);
     b.work_y.resize(len, 0.0);
+    // These rows are not part of the checkpoint (or are derived). Rebuild them
+    // explicitly so a loaded world with more beings than the fresh default
+    // cannot leave short parallel vectors behind.
+    b.health.clear();
+    b.health.resize(len, 1.0);
+    b.wounds.clear();
+    b.wounds.resize(len, 0.0);
+    b.bleeding.clear();
+    b.bleeding.resize(len, 0.0);
+    b.pain.clear();
+    b.pain.resize(len, 0.0);
+    b.injuries.clear();
+    b.injuries
+        .resize_with(len, crate::sim::injury::InjurySet::default);
+    b.shock.clear();
+    b.shock.resize(len, 0.0);
+    b.morale.clear();
+    b.morale.resize(len, 0.55);
+    b.death_cause.clear();
+    b.death_cause.resize(len, None);
+    b.mine_entrance.clear();
+    b.mine_entrance.resize(len, None);
+    b.mine_x.clear();
+    b.mine_x.resize(len, 0.0);
+    b.mine_y.clear();
+    b.mine_y.resize(len, 0.0);
     b.language_tracker = read_language_tracker(d)?;
     let dict_n = d.count(MAX_DICTIONARY)?;
     b.dictionary.clear();
@@ -4122,18 +4210,18 @@ fn fauna_state_from_u8(v: u8) -> std::io::Result<FaunaState> {
         _ => return Err(invalid("invalid fauna state")),
     })
 }
-fn node_kind_to_u8(v: NodeKind) -> u8 {
+fn node_kind_to_u8(v: BrainNodeKind) -> u8 {
     match v {
-        NodeKind::Input => 0,
-        NodeKind::Hidden => 1,
-        NodeKind::Output => 2,
+        BrainNodeKind::Input => 0,
+        BrainNodeKind::Hidden => 1,
+        BrainNodeKind::Output => 2,
     }
 }
-fn node_kind_from_u8(v: u8) -> std::io::Result<NodeKind> {
+fn node_kind_from_u8(v: u8) -> std::io::Result<BrainNodeKind> {
     Ok(match v {
-        0 => NodeKind::Input,
-        1 => NodeKind::Hidden,
-        2 => NodeKind::Output,
+        0 => BrainNodeKind::Input,
+        1 => BrainNodeKind::Hidden,
+        2 => BrainNodeKind::Output,
         _ => return Err(invalid("invalid neuron kind")),
     })
 }
@@ -4249,12 +4337,1204 @@ fn offworld_bld_from_u8(v: u8) -> std::io::Result<OffworldBldKind> {
 }
 
 // ---------------------------------------------------------------------------
+// v8: autonomy, infrastructure, agriculture, underground
+// ---------------------------------------------------------------------------
+
+fn goal_to_u8(v: Goal) -> u8 {
+    v.index() as u8
+}
+fn goal_from_u8(v: u8) -> std::io::Result<Goal> {
+    Goal::ALL
+        .get(v as usize)
+        .copied()
+        .ok_or_else(|| invalid("invalid autonomy goal"))
+}
+
+fn aspiration_to_u8(v: Aspiration) -> u8 {
+    match v {
+        Aspiration::Steward => 0,
+        Aspiration::Scientist => 1,
+        Aspiration::Explorer => 2,
+        Aspiration::Leader => 3,
+        Aspiration::Revolutionary => 4,
+    }
+}
+fn aspiration_from_u8(v: u8) -> std::io::Result<Aspiration> {
+    Ok(match v {
+        0 => Aspiration::Steward,
+        1 => Aspiration::Scientist,
+        2 => Aspiration::Explorer,
+        3 => Aspiration::Leader,
+        4 => Aspiration::Revolutionary,
+        _ => return Err(invalid("invalid aspiration")),
+    })
+}
+
+fn autonomy_action_to_u8(v: AutonomyAction) -> u8 {
+    match v {
+        AutonomyAction::Rest => 0,
+        AutonomyAction::Study => 1,
+        AutonomyAction::Work => 2,
+        AutonomyAction::Forage => 3,
+        AutonomyAction::Build => 4,
+        AutonomyAction::Socialize => 5,
+        AutonomyAction::Explore => 6,
+        AutonomyAction::SeekStatus => 7,
+    }
+}
+fn autonomy_action_from_u8(v: u8) -> std::io::Result<AutonomyAction> {
+    Ok(match v {
+        0 => AutonomyAction::Rest,
+        1 => AutonomyAction::Study,
+        2 => AutonomyAction::Work,
+        3 => AutonomyAction::Forage,
+        4 => AutonomyAction::Build,
+        5 => AutonomyAction::Socialize,
+        6 => AutonomyAction::Explore,
+        7 => AutonomyAction::SeekStatus,
+        _ => return Err(invalid("invalid autonomy action")),
+    })
+}
+
+fn outcome_to_u8(v: AutonomyOutcome) -> u8 {
+    match v {
+        AutonomyOutcome::Ate => 0,
+        AutonomyOutcome::Rested => 1,
+        AutonomyOutcome::Worked => 2,
+        AutonomyOutcome::Studied => 3,
+        AutonomyOutcome::Taught => 4,
+        AutonomyOutcome::Traded => 5,
+        AutonomyOutcome::Built => 6,
+        AutonomyOutcome::Explored => 7,
+        AutonomyOutcome::Socialized => 8,
+        AutonomyOutcome::Discovery => 9,
+        AutonomyOutcome::ChildBorn => 10,
+        AutonomyOutcome::Promoted => 11,
+        AutonomyOutcome::Injured => 12,
+        AutonomyOutcome::Starved => 13,
+        AutonomyOutcome::Failed => 14,
+        AutonomyOutcome::Revolution => 15,
+    }
+}
+fn outcome_from_u8(v: u8) -> std::io::Result<AutonomyOutcome> {
+    Ok(match v {
+        0 => AutonomyOutcome::Ate,
+        1 => AutonomyOutcome::Rested,
+        2 => AutonomyOutcome::Worked,
+        3 => AutonomyOutcome::Studied,
+        4 => AutonomyOutcome::Taught,
+        5 => AutonomyOutcome::Traded,
+        6 => AutonomyOutcome::Built,
+        7 => AutonomyOutcome::Explored,
+        8 => AutonomyOutcome::Socialized,
+        9 => AutonomyOutcome::Discovery,
+        10 => AutonomyOutcome::ChildBorn,
+        11 => AutonomyOutcome::Promoted,
+        12 => AutonomyOutcome::Injured,
+        13 => AutonomyOutcome::Starved,
+        14 => AutonomyOutcome::Failed,
+        15 => AutonomyOutcome::Revolution,
+        _ => return Err(invalid("invalid outcome")),
+    })
+}
+
+fn place_kind_to_u8(v: PlaceKind) -> u8 {
+    match v {
+        PlaceKind::Home => 0,
+        PlaceKind::School => 1,
+        PlaceKind::Work => 2,
+        PlaceKind::Food => 3,
+        PlaceKind::Frontier => 4,
+        PlaceKind::Meeting => 5,
+        PlaceKind::Leader => 6,
+    }
+}
+fn place_kind_from_u8(v: u8) -> std::io::Result<PlaceKind> {
+    Ok(match v {
+        0 => PlaceKind::Home,
+        1 => PlaceKind::School,
+        2 => PlaceKind::Work,
+        3 => PlaceKind::Food,
+        4 => PlaceKind::Frontier,
+        5 => PlaceKind::Meeting,
+        6 => PlaceKind::Leader,
+        _ => return Err(invalid("invalid place kind")),
+    })
+}
+
+fn write_opt_pos<W: Write>(e: &mut Enc<W>, v: Option<(f32, f32)>) -> std::io::Result<()> {
+    match v {
+        Some((x, y)) => {
+            e.u8(1)?;
+            e.f32(x)?;
+            e.f32(y)
+        }
+        None => e.u8(0),
+    }
+}
+fn read_opt_pos<R: Read>(d: &mut Dec<R>) -> std::io::Result<Option<(f32, f32)>> {
+    match d.u8()? {
+        0 => Ok(None),
+        1 => Ok(Some((d.f32()?, d.f32()?))),
+        _ => Err(invalid("invalid option position")),
+    }
+}
+fn write_opt_outcome<W: Write>(
+    e: &mut Enc<W>,
+    v: Option<AutonomyOutcome>,
+) -> std::io::Result<()> {
+    match v {
+        Some(x) => {
+            e.u8(1)?;
+            e.u8(outcome_to_u8(x))
+        }
+        None => e.u8(0),
+    }
+}
+fn read_opt_outcome<R: Read>(d: &mut Dec<R>) -> std::io::Result<Option<AutonomyOutcome>> {
+    match d.u8()? {
+        0 => Ok(None),
+        1 => Ok(Some(outcome_from_u8(d.u8()?)?)),
+        _ => Err(invalid("invalid option outcome")),
+    }
+}
+
+fn write_autonomy<W: Write>(e: &mut Enc<W>, a: &AutonomySystem) -> std::io::Result<()> {
+    let n = a.len().min(MAX_AUTONOMY_MINDS);
+    e.u32(n as u32)?;
+    for i in 0..n {
+        let Some(m) = a.mind(i) else {
+            return Err(invalid("autonomy rows out of sync"));
+        };
+        e.u64(m.owner_id)?;
+        for g in &m.goals {
+            e.f32(*g)?;
+        }
+        e.u8(goal_to_u8(m.current_goal))?;
+        // Needs are slow-changing and cheap (six floats).
+        e.f32(m.needs.hunger)?;
+        e.f32(m.needs.safety)?;
+        e.f32(m.needs.belonging)?;
+        e.f32(m.needs.esteem)?;
+        e.f32(m.needs.curiosity)?;
+        e.f32(m.needs.grievance)?;
+        e.u32(m.plan_step.min(u32::MAX as usize) as u32)?;
+        e.f32(m.replan_in)?;
+        e.f32(m.ambition)?;
+        e.u8(aspiration_to_u8(m.aspiration))?;
+        e.f32(m.culture_openness)?;
+        e.f32(m.conviction)?;
+        e.f64(m.last_day)?;
+        e.u32(m.replans)?;
+        write_opt_pos(e, m.explore_target)?;
+        write_opt_outcome(e, m.last_outcome)?;
+
+        let place_count = m.memory.places.len().min(MAX_PLACES);
+        e.u32(place_count as u32)?;
+        for p in m.memory.places.iter().take(MAX_PLACES) {
+            e.u8(place_kind_to_u8(p.kind))?;
+            e.f32(p.x)?;
+            e.f32(p.y)?;
+            e.f32(p.confidence)?;
+            e.f64(p.last_seen)?;
+        }
+        let people_count = m.memory.people.len().min(MAX_PEOPLE);
+        e.u32(people_count as u32)?;
+        for p in m.memory.people.iter().take(MAX_PEOPLE) {
+            e.u64(p.id)?;
+            e.f32(p.x)?;
+            e.f32(p.y)?;
+            e.f32(p.affinity)?;
+            e.f64(p.last_seen)?;
+            match p.shared_goal {
+                Some(g) => {
+                    e.u8(1)?;
+                    e.u8(goal_to_u8(g))?;
+                }
+                None => e.u8(0)?,
+            }
+        }
+        let events_count = m.memory.events.len().min(MAX_EVENTS);
+        e.u32(events_count as u32)?;
+        for ev in m.memory.events.iter().take(MAX_EVENTS) {
+            e.f64(ev.day)?;
+            e.u8(outcome_to_u8(ev.outcome))?;
+            e.f32(ev.weight)?;
+        }
+        e.f64(m.memory.last_decay_day())?;
+
+        let plan_count = m.plan.len().min(MAX_PLAN_STEPS);
+        e.u32(plan_count as u32)?;
+        for step in m.plan.iter().take(MAX_PLAN_STEPS) {
+            e.u8(goal_to_u8(step.goal))?;
+            e.u8(autonomy_action_to_u8(step.action))?;
+            write_opt_pos(e, step.target)?;
+            e.f64(step.expires)?;
+        }
+    }
+    Ok(())
+}
+
+fn read_autonomy<R: Read>(d: &mut Dec<R>, sim: &mut Simulation) -> std::io::Result<()> {
+    let n = d.count(MAX_AUTONOMY_MINDS)?;
+    sim.beings.autonomy.clear();
+    for i in 0..n {
+        let owner_id = d.u64()?;
+        let mut goals = [1.0f32; GOAL_COUNT];
+        for g in &mut goals {
+            *g = d.f32()?;
+        }
+        let current_goal = goal_from_u8(d.u8()?)?;
+        let hunger = d.f32()?;
+        let safety = d.f32()?;
+        let belonging = d.f32()?;
+        let esteem = d.f32()?;
+        let curiosity = d.f32()?;
+        let grievance = d.f32()?;
+        let plan_step = d.u32()? as usize;
+        let replan_in = d.f32()?;
+        let ambition = d.f32()?;
+        let aspiration = aspiration_from_u8(d.u8()?)?;
+        let culture_openness = d.f32()?;
+        let conviction = d.f32()?;
+        let last_day = d.f64()?;
+        let replans = d.u32()?;
+        let explore_target = read_opt_pos(d)?;
+        let last_outcome = read_opt_outcome(d)?;
+
+        let place_count = d.count(MAX_PLACES)?;
+        let mut places = Vec::with_capacity(place_count);
+        for _ in 0..place_count {
+            places.push(PlaceMemory {
+                kind: place_kind_from_u8(d.u8()?)?,
+                x: d.f32()?,
+                y: d.f32()?,
+                confidence: d.f32()?,
+                last_seen: d.f64()?,
+            });
+        }
+        let people_count = d.count(MAX_PEOPLE)?;
+        let mut people = Vec::with_capacity(people_count);
+        for _ in 0..people_count {
+            let id = d.u64()?;
+            let x = d.f32()?;
+            let y = d.f32()?;
+            let affinity = d.f32()?;
+            let last_seen = d.f64()?;
+            let shared_goal = match d.u8()? {
+                0 => None,
+                1 => Some(goal_from_u8(d.u8()?)?),
+                _ => return Err(invalid("invalid shared goal tag")),
+            };
+            people.push(PersonMemory {
+                id,
+                x,
+                y,
+                affinity,
+                last_seen,
+                shared_goal,
+            });
+        }
+        let event_count = d.count(MAX_EVENTS)?;
+        let mut events = Vec::with_capacity(event_count);
+        for _ in 0..event_count {
+            events.push(EventMemory {
+                day: d.f64()?,
+                outcome: outcome_from_u8(d.u8()?)?,
+                weight: d.f32()?,
+            });
+        }
+        let last_decay_day = d.f64()?;
+        let plan_count = d.count(MAX_PLAN_STEPS)?;
+        let mut plan = Vec::with_capacity(plan_count);
+        for _ in 0..plan_count {
+            plan.push(PlanStep {
+                goal: goal_from_u8(d.u8()?)?,
+                action: autonomy_action_from_u8(d.u8()?)?,
+                target: read_opt_pos(d)?,
+                expires: d.f64()?,
+            });
+        }
+
+        let personality = sim
+            .beings
+            .personality
+            .get(i)
+            .copied()
+            .unwrap_or(Personality::Cautious);
+        let culture = sim
+            .beings
+            .culture
+            .get(i)
+            .copied()
+            .unwrap_or(CultureStyle::Timberland);
+        let mind = BeingMind::restore(
+            owner_id,
+            personality,
+            culture,
+            sim.seed,
+            MindRestore {
+                goals,
+                current_goal,
+                needs: NeedState {
+                    hunger,
+                    safety,
+                    belonging,
+                    esteem,
+                    curiosity,
+                    grievance,
+                },
+                memory: Memory::from_parts(places, people, events, last_decay_day),
+                plan,
+                plan_step,
+                replan_in,
+                ambition,
+                aspiration,
+                culture_openness,
+                conviction,
+                last_day,
+                replans,
+                explore_target,
+                last_outcome,
+            },
+        );
+        sim.beings.autonomy.push_restored(mind);
+    }
+    Ok(())
+}
+
+fn infra_node_kind_to_u8(v: InfraNodeKind) -> u8 {
+    match v {
+        InfraNodeKind::Settlement => 0,
+        InfraNodeKind::Home => 1,
+        InfraNodeKind::Farm => 2,
+        InfraNodeKind::Clinic => 3,
+        InfraNodeKind::Academy => 4,
+        InfraNodeKind::Workshop => 5,
+        InfraNodeKind::Market => 6,
+        InfraNodeKind::Lab => 7,
+        InfraNodeKind::Launchpad => 8,
+        InfraNodeKind::Waterworks => 9,
+        InfraNodeKind::PowerPlant => 10,
+        InfraNodeKind::TelecomTower => 11,
+        InfraNodeKind::Port => 12,
+        InfraNodeKind::RailDepot => 13,
+    }
+}
+fn infra_node_kind_from_u8(v: u8) -> std::io::Result<InfraNodeKind> {
+    Ok(match v {
+        0 => InfraNodeKind::Settlement,
+        1 => InfraNodeKind::Home,
+        2 => InfraNodeKind::Farm,
+        3 => InfraNodeKind::Clinic,
+        4 => InfraNodeKind::Academy,
+        5 => InfraNodeKind::Workshop,
+        6 => InfraNodeKind::Market,
+        7 => InfraNodeKind::Lab,
+        8 => InfraNodeKind::Launchpad,
+        9 => InfraNodeKind::Waterworks,
+        10 => InfraNodeKind::PowerPlant,
+        11 => InfraNodeKind::TelecomTower,
+        12 => InfraNodeKind::Port,
+        13 => InfraNodeKind::RailDepot,
+        _ => return Err(invalid("invalid infrastructure node kind")),
+    })
+}
+
+fn link_kind_to_u8(v: LinkKind) -> u8 {
+    match v {
+        LinkKind::DirtRoad => 0,
+        LinkKind::PavedRoad => 1,
+        LinkKind::Rail => 2,
+        LinkKind::Aqueduct => 3,
+        LinkKind::SewerPipe => 4,
+        LinkKind::PowerLine => 5,
+        LinkKind::TelecomCable => 6,
+        LinkKind::SeaLane => 7,
+    }
+}
+fn link_kind_from_u8(v: u8) -> std::io::Result<LinkKind> {
+    Ok(match v {
+        0 => LinkKind::DirtRoad,
+        1 => LinkKind::PavedRoad,
+        2 => LinkKind::Rail,
+        3 => LinkKind::Aqueduct,
+        4 => LinkKind::SewerPipe,
+        5 => LinkKind::PowerLine,
+        6 => LinkKind::TelecomCable,
+        7 => LinkKind::SeaLane,
+        _ => return Err(invalid("invalid infrastructure link kind")),
+    })
+}
+
+fn write_infrastructure<W: Write>(
+    e: &mut Enc<W>,
+    infra: &crate::sim::infrastructure::InfrastructureSystem,
+) -> std::io::Result<()> {
+    let node_n = infra.nodes.len().min(MAX_INFRA_NODES);
+    e.u32(node_n as u32)?;
+    for n in infra.nodes.iter().take(MAX_INFRA_NODES) {
+        e.u32(n.id)?;
+        e.u32(n.tribe_id)?;
+        e.u8(infra_node_kind_to_u8(n.kind))?;
+        e.f32(n.x)?;
+        e.f32(n.y)?;
+        e.opt_u32(n.building_id)?;
+        for v in n.demand {
+            e.f32(v)?;
+        }
+        for v in n.supply {
+            e.f32(v)?;
+        }
+        for v in n.service {
+            e.f32(v)?;
+        }
+        let mut mask = 0u8;
+        for net in NetworkKind::ALL {
+            if n.connected[net.index()] {
+                mask |= 1 << net.index();
+            }
+        }
+        e.u8(mask)?;
+        e.bool(n.rail_connected)?;
+    }
+
+    let link_n = infra.links.len().min(MAX_INFRA_LINKS);
+    e.u32(link_n as u32)?;
+    for l in infra.links.iter().take(MAX_INFRA_LINKS) {
+        e.u32(l.id)?;
+        e.u32(l.tribe_id)?;
+        e.u8(link_kind_to_u8(l.kind))?;
+        e.u32(l.a)?;
+        e.u32(l.b)?;
+        e.f32(l.length)?;
+        e.f32(l.capacity)?;
+        e.f32(l.flow)?;
+        e.f32(l.condition)?;
+        e.f32(l.progress)?;
+        e.bool(l.active)?;
+        e.f64(l.built_year)?;
+    }
+
+    let fleet_n = infra.fleets.len().min(MAX_INFRA_FLEETS);
+    e.u32(fleet_n as u32)?;
+    for (tribe, f) in infra.fleets.iter().take(MAX_INFRA_FLEETS) {
+        e.u32(*tribe)?;
+        e.u32(f.foot)?;
+        e.u32(f.horses)?;
+        e.u32(f.carts)?;
+        e.u32(f.boats)?;
+        e.u32(f.trains)?;
+        e.u32(f.trucks)?;
+    }
+    e.u32(infra.next_node_id())?;
+    e.u32(infra.next_link_id())?;
+    Ok(())
+}
+
+fn read_infrastructure<R: Read>(d: &mut Dec<R>, sim: &mut Simulation) -> std::io::Result<()> {
+    let node_n = d.count(MAX_INFRA_NODES)?;
+    let mut nodes = Vec::with_capacity(node_n);
+    for _ in 0..node_n {
+        let id = d.u32()?;
+        let tribe_id = d.u32()?;
+        let kind = infra_node_kind_from_u8(d.u8()?)?;
+        let x = sanitize(d.f32()?, -MAX_COORD, MAX_COORD);
+        let y = sanitize(d.f32()?, -MAX_COORD, MAX_COORD);
+        let building_id = d.opt_u32()?;
+        let mut demand = [0.0f32; NET_COUNT];
+        for v in &mut demand {
+            *v = sanitize(d.f32()?, 0.0, MAX_COORD);
+        }
+        let mut supply = [0.0f32; NET_COUNT];
+        for v in &mut supply {
+            *v = sanitize(d.f32()?, 0.0, MAX_COORD);
+        }
+        let mut service = [0.0f32; NET_COUNT];
+        for v in &mut service {
+            *v = sanitize(d.f32()?, 0.0, MAX_COORD);
+        }
+        let mask = d.u8()?;
+        let mut connected = [false; NET_COUNT];
+        for (i, c) in connected.iter_mut().enumerate() {
+            *c = mask & (1 << i) != 0;
+        }
+        let rail_connected = d.bool()?;
+        nodes.push(InfraNode {
+            id,
+            tribe_id,
+            kind,
+            x,
+            y,
+            building_id,
+            demand,
+            supply,
+            service,
+            connected,
+            rail_connected,
+        });
+    }
+
+    let link_n = d.count(MAX_INFRA_LINKS)?;
+    let mut links = Vec::with_capacity(link_n);
+    for _ in 0..link_n {
+        let id = d.u32()?;
+        let tribe_id = d.u32()?;
+        let kind = link_kind_from_u8(d.u8()?)?;
+        let a = d.u32()?;
+        let b = d.u32()?;
+        let length = sanitize(d.f32()?, 0.0, MAX_COORD);
+        let capacity = sanitize(d.f32()?, 0.0, MAX_COORD);
+        let flow = sanitize(d.f32()?, 0.0, MAX_COORD);
+        let condition = sanitize(d.f32()?, 0.0, 1.0);
+        let progress = sanitize(d.f32()?, 0.0, 1.0);
+        let active = d.bool()?;
+        let built_year = sanitize(d.f64()? as f32, -MAX_DAYS, MAX_DAYS) as f64;
+        links.push(InfraLink {
+            id,
+            tribe_id,
+            kind,
+            a,
+            b,
+            length,
+            capacity,
+            flow,
+            condition,
+            progress,
+            active,
+            built_year,
+        });
+    }
+
+    let fleet_n = d.count(MAX_INFRA_FLEETS)?;
+    let mut fleets = BTreeMap::new();
+    for _ in 0..fleet_n {
+        let tribe = d.u32()?;
+        fleets.insert(
+            tribe,
+            VehicleFleet {
+                tribe_id: tribe,
+                foot: d.u32()?,
+                horses: d.u32()?,
+                carts: d.u32()?,
+                boats: d.u32()?,
+                trains: d.u32()?,
+                trucks: d.u32()?,
+            },
+        );
+    }
+    let next_node_id = d.u32()?;
+    let next_link_id = d.u32()?;
+    sim.civ
+        .infrastructure
+        .restore_state(nodes, links, fleets, next_node_id, next_link_id);
+    Ok(())
+}
+
+fn crop_to_u8(v: CropKind) -> u8 {
+    CropKind::ALL
+        .iter()
+        .position(|c| *c == v)
+        .unwrap_or(0) as u8
+}
+fn crop_from_u8(v: u8) -> std::io::Result<CropKind> {
+    CropKind::ALL
+        .get(v as usize)
+        .copied()
+        .ok_or_else(|| invalid("invalid crop kind"))
+}
+fn growth_stage_to_u8(v: GrowthStage) -> u8 {
+    match v {
+        GrowthStage::Fallow => 0,
+        GrowthStage::Sown => 1,
+        GrowthStage::Growing => 2,
+        GrowthStage::Ripening => 3,
+        GrowthStage::Ready => 4,
+        GrowthStage::Harvested => 5,
+        GrowthStage::Failed => 6,
+    }
+}
+fn growth_stage_from_u8(v: u8) -> std::io::Result<GrowthStage> {
+    Ok(match v {
+        0 => GrowthStage::Fallow,
+        1 => GrowthStage::Sown,
+        2 => GrowthStage::Growing,
+        3 => GrowthStage::Ripening,
+        4 => GrowthStage::Ready,
+        5 => GrowthStage::Harvested,
+        6 => GrowthStage::Failed,
+        _ => return Err(invalid("invalid growth stage")),
+    })
+}
+fn write_opt_crop<W: Write>(e: &mut Enc<W>, v: Option<CropKind>) -> std::io::Result<()> {
+    match v {
+        Some(c) => {
+            e.u8(1)?;
+            e.u8(crop_to_u8(c))
+        }
+        None => e.u8(0),
+    }
+}
+fn read_opt_crop<R: Read>(d: &mut Dec<R>) -> std::io::Result<Option<CropKind>> {
+    match d.u8()? {
+        0 => Ok(None),
+        1 => Ok(Some(crop_from_u8(d.u8()?)?)),
+        _ => Err(invalid("invalid crop option")),
+    }
+}
+
+fn write_agriculture<W: Write>(
+    e: &mut Enc<W>,
+    agri: &crate::sim::agriculture::Agriculture,
+) -> std::io::Result<()> {
+    let field_n = agri.fields.len().min(MAX_AGRI_FIELDS);
+    e.u32(field_n as u32)?;
+    for f in agri.fields.iter().take(MAX_AGRI_FIELDS) {
+        e.u32(f.id)?;
+        e.u32(f.site_id)?;
+        e.u32(f.tribe_id)?;
+        e.f32(f.x)?;
+        e.f32(f.y)?;
+        e.f32(f.area)?;
+        write_opt_crop(e, f.crop)?;
+        e.u8(growth_stage_to_u8(f.stage))?;
+        e.f32(f.growth)?;
+        e.f32(f.health)?;
+        e.f32(f.yield_potential)?;
+        e.f32(f.soil.nitrogen)?;
+        e.f32(f.soil.phosphorus)?;
+        e.f32(f.soil.potassium)?;
+        e.f32(f.organic_matter)?;
+        e.f32(f.moisture)?;
+        e.f32(f.irrigation)?;
+        e.f32(f.pest)?;
+        e.f32(f.disease)?;
+        e.f32(f.drought_days)?;
+        e.f32(f.rest_days)?;
+        write_opt_crop(e, f.last_crop)?;
+        e.u8(f.same_crop_streak)?;
+        e.f32(f.rotation_bonus)?;
+        e.f32(f.biome_factor)?;
+        e.bool(f.auto_plant)?;
+        e.u32(f.harvests)?;
+        e.f32(f.last_yield)?;
+    }
+
+    let herd_n = agri.herds.len().min(MAX_AGRI_HERDS);
+    e.u32(herd_n as u32)?;
+    for h in agri.herds.iter().take(MAX_AGRI_HERDS) {
+        e.u32(h.id)?;
+        e.u32(h.tribe_id)?;
+        e.u16(h.breed_id)?;
+        e.f32(h.x)?;
+        e.f32(h.y)?;
+        e.u32(h.adults)?;
+        e.u32(h.young)?;
+        e.f32(h.health)?;
+        e.f32(h.hunger)?;
+        e.f32(h.disease)?;
+        e.f32(h.age_days)?;
+        e.f32(h.last_products.milk)?;
+        e.f32(h.last_products.meat)?;
+        e.f32(h.last_products.wool)?;
+        e.f32(h.last_products.eggs)?;
+        e.f32(h.last_products.hides)?;
+    }
+
+    let barn_n = agri.barns.len().min(MAX_AGRI_BARNS);
+    e.u32(barn_n as u32)?;
+    for (tribe, b) in agri.barns.iter().take(MAX_AGRI_BARNS) {
+        e.u32(*tribe)?;
+        e.f32(b.capacity)?;
+        e.f32(b.grain)?;
+        e.f32(b.feed)?;
+        e.f32(b.fibre)?;
+        e.f32(b.stored_wool)?;
+        e.f32(b.stored_hides)?;
+        e.f32(b.spoiled_total)?;
+    }
+    e.u32(agri.next_field_id())?;
+    e.u32(agri.next_herd_id())?;
+    let s = agri.stats;
+    e.f32(s.total_harvest)?;
+    e.f32(s.total_spoiled)?;
+    e.f32(s.total_milk)?;
+    e.f32(s.total_meat)?;
+    e.f32(s.total_wool)?;
+    e.f32(s.total_eggs)?;
+    e.f32(s.total_hides)?;
+    e.f32(s.drought_loss)?;
+    e.u32(s.crop_failures)?;
+    e.u32(s.irrigated_fields)?;
+    Ok(())
+}
+
+fn read_agriculture<R: Read>(d: &mut Dec<R>, sim: &mut Simulation) -> std::io::Result<()> {
+    let field_n = d.count(MAX_AGRI_FIELDS)?;
+    let mut fields = Vec::with_capacity(field_n);
+    for _ in 0..field_n {
+        let id = d.u32()?;
+        let site_id = d.u32()?;
+        let tribe_id = d.u32()?;
+        let x = sanitize(d.f32()?, 0.0, MAX_COORD);
+        let y = sanitize(d.f32()?, 0.0, MAX_COORD);
+        let area = sanitize(d.f32()?, 0.0, MAX_COORD);
+        let crop = read_opt_crop(d)?;
+        let stage = growth_stage_from_u8(d.u8()?)?;
+        let growth = sanitize(d.f32()?, 0.0, 1.0);
+        let health = sanitize(d.f32()?, 0.0, 1.0);
+        let yield_potential = sanitize(d.f32()?, 0.0, 10.0);
+        let soil = SoilNutrients {
+            nitrogen: sanitize(d.f32()?, 0.0, 1.0),
+            phosphorus: sanitize(d.f32()?, 0.0, 1.0),
+            potassium: sanitize(d.f32()?, 0.0, 1.0),
+        };
+        let organic_matter = sanitize(d.f32()?, 0.0, 1.0);
+        let moisture = sanitize(d.f32()?, 0.0, 1.0);
+        let irrigation = sanitize(d.f32()?, 0.0, 1.0);
+        let pest = sanitize(d.f32()?, 0.0, 1.0);
+        let disease = sanitize(d.f32()?, 0.0, 1.0);
+        let drought_days = sanitize(d.f32()?, 0.0, MAX_DAYS);
+        let rest_days = sanitize(d.f32()?, 0.0, MAX_DAYS);
+        let last_crop = read_opt_crop(d)?;
+        let same_crop_streak = d.u8()?;
+        let rotation_bonus = sanitize(d.f32()?, 0.0, 2.0);
+        let biome_factor = sanitize(d.f32()?, 0.0, 2.0);
+        let auto_plant = d.bool()?;
+        let harvests = d.u32()?;
+        let last_yield = sanitize(d.f32()?, 0.0, MAX_COORD);
+        fields.push(Field {
+            id,
+            site_id,
+            tribe_id,
+            x,
+            y,
+            area,
+            crop,
+            stage,
+            growth,
+            health,
+            yield_potential,
+            soil,
+            organic_matter,
+            moisture,
+            irrigation,
+            pest,
+            disease,
+            drought_days,
+            rest_days,
+            last_crop,
+            same_crop_streak,
+            rotation_bonus,
+            biome_factor,
+            auto_plant,
+            harvests,
+            last_yield,
+        });
+    }
+
+    let herd_n = d.count(MAX_AGRI_HERDS)?;
+    let mut herds = Vec::with_capacity(herd_n);
+    for _ in 0..herd_n {
+        let id = d.u32()?;
+        let tribe_id = d.u32()?;
+        let breed_id = d.u16()?;
+        let x = sanitize(d.f32()?, 0.0, MAX_COORD);
+        let y = sanitize(d.f32()?, 0.0, MAX_COORD);
+        let adults = d.u32()?;
+        let young = d.u32()?;
+        let health = sanitize(d.f32()?, 0.0, 1.0);
+        let hunger = sanitize(d.f32()?, 0.0, 1.0);
+        let disease = sanitize(d.f32()?, 0.0, 1.0);
+        let age_days = sanitize(d.f32()?, 0.0, MAX_DAYS);
+        let last_products = LivestockProducts {
+            milk: sanitize(d.f32()?, 0.0, MAX_COORD),
+            meat: sanitize(d.f32()?, 0.0, MAX_COORD),
+            wool: sanitize(d.f32()?, 0.0, MAX_COORD),
+            eggs: sanitize(d.f32()?, 0.0, MAX_COORD),
+            hides: sanitize(d.f32()?, 0.0, MAX_COORD),
+        };
+        herds.push(Herd::restore(
+            id,
+            tribe_id,
+            breed_id,
+            x,
+            y,
+            adults,
+            young,
+            health,
+            hunger,
+            disease,
+            age_days,
+            last_products,
+        ));
+    }
+
+    let barn_n = d.count(MAX_AGRI_BARNS)?;
+    let mut barns = BTreeMap::new();
+    for _ in 0..barn_n {
+        let tribe = d.u32()?;
+        barns.insert(
+            tribe,
+            Barn {
+                tribe_id: tribe,
+                capacity: sanitize(d.f32()?, 0.0, MAX_COORD),
+                grain: sanitize(d.f32()?, 0.0, MAX_COORD),
+                feed: sanitize(d.f32()?, 0.0, MAX_COORD),
+                fibre: sanitize(d.f32()?, 0.0, MAX_COORD),
+                stored_wool: sanitize(d.f32()?, 0.0, MAX_COORD),
+                stored_hides: sanitize(d.f32()?, 0.0, MAX_COORD),
+                spoiled_total: sanitize(d.f32()?, 0.0, MAX_COORD),
+            },
+        );
+    }
+    let next_field_id = d.u32()?;
+    let next_herd_id = d.u32()?;
+    let stats = AgricultureStats {
+        total_harvest: sanitize(d.f32()?, 0.0, MAX_COORD),
+        total_spoiled: sanitize(d.f32()?, 0.0, MAX_COORD),
+        total_milk: sanitize(d.f32()?, 0.0, MAX_COORD),
+        total_meat: sanitize(d.f32()?, 0.0, MAX_COORD),
+        total_wool: sanitize(d.f32()?, 0.0, MAX_COORD),
+        total_eggs: sanitize(d.f32()?, 0.0, MAX_COORD),
+        total_hides: sanitize(d.f32()?, 0.0, MAX_COORD),
+        drought_loss: sanitize(d.f32()?, 0.0, MAX_COORD),
+        crop_failures: d.u32()?,
+        irrigated_fields: d.u32()?,
+    };
+    sim.civ.agri.restore_state(
+        fields,
+        herds,
+        barns,
+        next_field_id,
+        next_herd_id,
+        stats,
+    );
+    Ok(())
+}
+
+fn cell_kind_to_u8(v: CellKind) -> u8 {
+    match v {
+        CellKind::Rock => 0,
+        CellKind::Air => 1,
+        CellKind::Rubble => 2,
+        CellKind::WaterPocket => 3,
+        CellKind::GasPocket => 4,
+    }
+}
+fn cell_kind_from_u8(v: u8) -> std::io::Result<CellKind> {
+    Ok(match v {
+        0 => CellKind::Rock,
+        1 => CellKind::Air,
+        2 => CellKind::Rubble,
+        3 => CellKind::WaterPocket,
+        4 => CellKind::GasPocket,
+        _ => return Err(invalid("invalid underground cell kind")),
+    })
+}
+fn ore_to_u8(v: OreKind) -> u8 {
+    v.index() as u8
+}
+fn ore_from_u8(v: u8) -> std::io::Result<OreKind> {
+    OreKind::from_index(v as usize).ok_or_else(|| invalid("invalid ore kind"))
+}
+
+fn write_cell<W: Write>(e: &mut Enc<W>, c: &Cell) -> std::io::Result<()> {
+    e.u8(cell_kind_to_u8(c.kind))?;
+    match c.ore {
+        Some(k) => {
+            e.u8(1)?;
+            e.u8(ore_to_u8(k))?;
+        }
+        None => e.u8(0)?,
+    }
+    e.u16(c.ore_units)?;
+    e.u16(c.hardness)?;
+    e.u16(c.progress)?;
+    e.u16(c.water_units)?;
+    e.u16(c.gas_units)?;
+    let mut flags = 0u8;
+    if c.support {
+        flags |= 1;
+    }
+    if c.natural {
+        flags |= 2;
+    }
+    e.u8(flags)?;
+    e.u8(c.stress)?;
+    Ok(())
+}
+fn read_cell<R: Read>(d: &mut Dec<R>) -> std::io::Result<Cell> {
+    let kind = cell_kind_from_u8(d.u8()?)?;
+    let ore = match d.u8()? {
+        0 => None,
+        1 => Some(ore_from_u8(d.u8()?)?),
+        _ => return Err(invalid("invalid ore option")),
+    };
+    let ore_units = d.u16()?;
+    let hardness = d.u16()?;
+    let progress = d.u16()?;
+    let water_units = d.u16()?;
+    let gas_units = d.u16()?;
+    let flags = d.u8()?;
+    let stress = d.u8()?;
+    Ok(Cell {
+        kind,
+        ore,
+        ore_units,
+        hardness,
+        progress,
+        water_units,
+        gas_units,
+        support: flags & 1 != 0,
+        natural: flags & 2 != 0,
+        stress,
+    })
+}
+
+fn write_underground<W: Write>(e: &mut Enc<W>, sim: &Simulation) -> std::io::Result<()> {
+    let ug = &sim.underground;
+    let region_n = ug.regions().count().min(MAX_UG_REGIONS);
+    e.u32(region_n as u32)?;
+    for r in ug.regions().take(MAX_UG_REGIONS) {
+        e.u32(r.id)?;
+        e.u32(r.region_x as u32)?;
+        e.u32(r.region_y as u32)?;
+        for v in r.initial_ore {
+            e.u32(v)?;
+        }
+        for v in r.ore_remaining {
+            e.u32(v)?;
+        }
+        for v in r.ore_mined {
+            e.u32(v)?;
+        }
+        e.u64(r.initial_stone)?;
+        e.u64(r.stone_remaining)?;
+        e.u64(r.stone_mined)?;
+        e.u32(r.solid_tiles)?;
+        e.u32(r.mined_tiles)?;
+        e.u32(r.collapsed_tiles)?;
+        e.u32(r.supports_built)?;
+        e.u32(r.natural_cave_tiles)?;
+        e.u32(r.water_pockets)?;
+        e.u32(r.gas_pockets)?;
+        e.f32(r.surface_elevation)?;
+        e.f32(r.surface_ore)?;
+
+        let baseline = crate::sim::underground::generate_region(
+            ug.seed,
+            r.id,
+            r.region_x,
+            r.region_y,
+            &sim.planet,
+        );
+        let mut diffs = Vec::new();
+        for (idx, cell) in r.cells.iter().enumerate() {
+            if baseline.cells.get(idx) != Some(cell) {
+                let level = idx / (REGION_W * REGION_H);
+                let rem = idx % (REGION_W * REGION_H);
+                diffs.push((level, rem % REGION_W, rem / REGION_W, *cell));
+            }
+        }
+        let diff_n = diffs.len().min(MAX_UG_CELL_DIFFS);
+        e.u32(diff_n as u32)?;
+        for (level, x, y, cell) in diffs.into_iter().take(MAX_UG_CELL_DIFFS) {
+            e.u8(level as u8)?;
+            e.u8(x as u8)?;
+            e.u8(y as u8)?;
+            write_cell(e, &cell)?;
+        }
+    }
+
+    let entrance_n = ug.entrances().count().min(MAX_UG_ENTRANCES);
+    e.u32(entrance_n as u32)?;
+    for ent in ug.entrances().take(MAX_UG_ENTRANCES) {
+        e.u32(ent.id)?;
+        e.u32(ent.tribe_id)?;
+        e.u32(ent.region_id)?;
+        e.u32(ent.world_x as u32)?;
+        e.u32(ent.world_y as u32)?;
+        e.u8(ent.shaft_x)?;
+        e.u8(ent.shaft_y)?;
+        e.u8(ent.level)?;
+        e.f64(ent.created_day)?;
+        for v in ent.stock() {
+            e.u32(v)?;
+        }
+        e.u32(ent.stone_stock())?;
+        for v in ent.hauled_ore() {
+            e.u64(v)?;
+        }
+        e.u64(ent.hauled_stone())?;
+        let face_n = ent.frontier_len().min(MAX_FACE);
+        e.u32(face_n as u32)?;
+        for pos in ent.face.iter().take(MAX_FACE) {
+            e.u8(pos.level)?;
+            e.u8(pos.x)?;
+            e.u8(pos.y)?;
+        }
+    }
+
+    e.u64(ug.tick())?;
+    e.u32(ug.next_region_id())?;
+    e.u32(ug.next_entrance_id())?;
+    for v in ug.total_mined_ore {
+        e.u64(v)?;
+    }
+    e.u64(ug.total_mined_stone)?;
+    e.u64(ug.total_water_released)?;
+    e.u64(ug.total_gas_released)?;
+    e.u64(ug.total_collapses)?;
+    Ok(())
+}
+
+fn read_underground<R: Read>(d: &mut Dec<R>, sim: &mut Simulation) -> std::io::Result<()> {
+    let region_n = d.count(MAX_UG_REGIONS)?;
+    for _ in 0..region_n {
+        let id = d.u32()?;
+        let region_x = d.u32()? as i32;
+        let region_y = d.u32()? as i32;
+        let mut initial_ore = [0u32; 5];
+        for v in &mut initial_ore {
+            *v = d.u32()?;
+        }
+        let mut ore_remaining = [0u32; 5];
+        for v in &mut ore_remaining {
+            *v = d.u32()?;
+        }
+        let mut ore_mined = [0u32; 5];
+        for v in &mut ore_mined {
+            *v = d.u32()?;
+        }
+        let initial_stone = d.u64()?;
+        let stone_remaining = d.u64()?;
+        let stone_mined = d.u64()?;
+        let solid_tiles = d.u32()?;
+        let mined_tiles = d.u32()?;
+        let collapsed_tiles = d.u32()?;
+        let supports_built = d.u32()?;
+        let natural_cave_tiles = d.u32()?;
+        let water_pockets = d.u32()?;
+        let gas_pockets = d.u32()?;
+        let surface_elevation = sanitize(d.f32()?, 0.0, 1.0);
+        let surface_ore = sanitize(d.f32()?, 0.0, 1.0);
+        let diff_n = d.count(MAX_UG_CELL_DIFFS)?;
+        let mut diffs = Vec::with_capacity(diff_n);
+        for _ in 0..diff_n {
+            let level = d.u8()? as usize;
+            let x = d.u8()? as usize;
+            let y = d.u8()? as usize;
+            let cell = read_cell(d)?;
+            if let Some(pos) = CellPos::new(level, x, y) {
+                diffs.push((pos, cell));
+            }
+        }
+        sim.underground.restore_region(
+            &sim.planet,
+            RegionRestore {
+                id,
+                region_x,
+                region_y,
+                diffs,
+                initial_ore,
+                ore_remaining,
+                ore_mined,
+                initial_stone,
+                stone_remaining,
+                stone_mined,
+                solid_tiles,
+                mined_tiles,
+                collapsed_tiles,
+                supports_built,
+                natural_cave_tiles,
+                water_pockets,
+                gas_pockets,
+                surface_elevation,
+                surface_ore,
+            },
+        );
+    }
+
+    let entrance_n = d.count(MAX_UG_ENTRANCES)?;
+    for _ in 0..entrance_n {
+        let id = d.u32()?;
+        let tribe_id = d.u32()?;
+        let region_id = d.u32()?;
+        let world_x = d.u32()? as i32;
+        let world_y = d.u32()? as i32;
+        let shaft_x = d.u8()?;
+        let shaft_y = d.u8()?;
+        let level = d.u8()?;
+        let created_day = d.f64()?;
+        let mut stock = [0u32; 5];
+        for v in &mut stock {
+            *v = d.u32()?;
+        }
+        let stone_stock = d.u32()?;
+        let mut ore_hauled = [0u64; 5];
+        for v in &mut ore_hauled {
+            *v = d.u64()?;
+        }
+        let stone_hauled = d.u64()?;
+        let face_n = d.count(MAX_FACE)?;
+        let mut face = VecDeque::with_capacity(face_n);
+        for _ in 0..face_n {
+            let l = d.u8()? as usize;
+            let x = d.u8()? as usize;
+            let y = d.u8()? as usize;
+            if let Some(pos) = CellPos::new(l, x, y) {
+                face.push_back(pos);
+            }
+        }
+        let entrance = MineEntrance::restore(
+            id,
+            tribe_id,
+            region_id,
+            world_x,
+            world_y,
+            shaft_x,
+            shaft_y,
+            level,
+            created_day,
+            stock,
+            stone_stock,
+            ore_hauled,
+            stone_hauled,
+            face,
+        );
+        sim.underground.insert_restored_entrance(entrance);
+    }
+
+    let tick = d.u64()?;
+    let next_region_id = d.u32()?;
+    let next_entrance_id = d.u32()?;
+    let mut total_mined_ore = [0u64; 5];
+    for v in &mut total_mined_ore {
+        *v = d.u64()?;
+    }
+    let total_mined_stone = d.u64()?;
+    let total_water_released = d.u64()?;
+    let total_gas_released = d.u64()?;
+    let total_collapses = d.u64()?;
+    sim.underground
+        .restore_counters(next_region_id, next_entrance_id, tick);
+    sim.underground.total_mined_ore = total_mined_ore;
+    sim.underground.total_mined_stone = total_mined_stone;
+    sim.underground.total_water_released = total_water_released;
+    sim.underground.total_gas_released = total_gas_released;
+    sim.underground.total_collapses = total_collapses;
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::sim::agriculture::LivestockKind;
     use crate::sim::brain::Discovery;
     use crate::sim::civilization::{Building, PendingOffer, Tribe};
     use crate::sim::social::{TribeLanguage, TribeRelation};
@@ -4911,6 +6191,359 @@ mod tests {
         assert_eq!(d.remaining_days, 6.5);
         assert_eq!(d.intensity, 0.8);
 
+        let _ = std::fs::remove_file(&path);
+    }
+
+    fn advance_frames(sim: &mut Simulation, frames: usize) {
+        sim.time_scale = 1_000.0;
+        sim.paused = false;
+        sim.cpu_pressure = 0.0;
+        for _ in 0..frames {
+            let steps = sim.advance(0.001);
+            assert!(steps >= 1);
+            assert!(sim.elapsed_days.is_finite());
+        }
+    }
+
+    #[test]
+    fn autonomy_minds_round_trip() {
+        let path = temp_path("autonomy");
+        let mut sim = sample_sim();
+        {
+            let m = sim.beings.autonomy.mind_mut(0).expect("mind 0");
+            m.goals[Goal::Learn.index()] = 2.17;
+            m.goals[Goal::Explore.index()] = 0.51;
+            m.current_goal = Goal::Learn;
+            m.ambition = 0.77;
+            m.aspiration = Aspiration::Scientist;
+            m.culture_openness = 0.66;
+            m.conviction = 0.42;
+            m.replan_in = 2.5;
+            m.plan_step = 1;
+            m.plan.push(PlanStep {
+                goal: Goal::Learn,
+                action: AutonomyAction::Study,
+                target: Some((140.0, 240.0)),
+                expires: 90.0,
+            });
+            m.plan.push(PlanStep {
+                goal: Goal::Wealth,
+                action: AutonomyAction::Work,
+                target: None,
+                expires: 91.0,
+            });
+            m.memory
+                .remember_place(PlaceKind::Home, 11.0, 22.0, 0.81, 9.5);
+            m.memory
+                .remember_person(777, 33.0, 44.0, 0.62, 8.0, Some(Goal::Family));
+            m.memory.record_event(7.5, AutonomyOutcome::Discovery, 1.4);
+        }
+        let expected_id = sim.beings.autonomy.ids()[0];
+
+        save_world(&path, &sim).expect("save world");
+        let mut loaded = Simulation::new_fresh(sim.seed);
+        load_world(&path, &mut loaded).expect("load world");
+
+        let m = loaded.beings.autonomy.mind(0).expect("restored mind");
+        assert_eq!(m.owner_id, expected_id);
+        assert!((m.goals[Goal::Learn.index()] - 2.17).abs() < 1e-5);
+        assert!((m.goals[Goal::Explore.index()] - 0.51).abs() < 1e-5);
+        assert_eq!(m.current_goal, Goal::Learn);
+        assert!((m.ambition - 0.77).abs() < 1e-5);
+        assert_eq!(m.aspiration, Aspiration::Scientist);
+        assert!((m.culture_openness - 0.66).abs() < 1e-5);
+        assert!((m.conviction - 0.42).abs() < 1e-5);
+        assert_eq!(m.plan.len(), 2);
+        assert_eq!(m.plan_step, 1);
+        assert_eq!(m.plan[0].action, AutonomyAction::Study);
+        assert_eq!(m.plan[0].target, Some((140.0, 240.0)));
+        assert_eq!(m.memory.places.len(), 1);
+        assert_eq!(m.memory.people.len(), 1);
+        assert_eq!(m.memory.events.len(), 1);
+        assert_eq!(m.memory.people[0].id, 777);
+        assert_eq!(m.memory.people[0].shared_goal, Some(Goal::Family));
+        assert_eq!(m.memory.events[0].outcome, AutonomyOutcome::Discovery);
+
+        advance_frames(&mut loaded, 20);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn infrastructure_round_trip() {
+        let path = temp_path("infrastructure");
+        let mut sim = sample_sim();
+        sim.civ.tribes.push(test_tribe());
+        sim.civ.infrastructure.nodes.push(InfraNode {
+            id: 501,
+            tribe_id: 7,
+            kind: InfraNodeKind::Settlement,
+            x: 100.0,
+            y: 200.0,
+            building_id: None,
+            demand: [0.0; NET_COUNT],
+            supply: [1.0, 2.0, 3.0, 4.0, 5.0, 6.0],
+            service: [0.1, 0.2, 0.3, 0.4, 0.5, 0.6],
+            connected: [true, false, true, false, true, false],
+            rail_connected: true,
+        });
+        sim.civ.infrastructure.nodes.push(InfraNode {
+            id: 502,
+            tribe_id: 7,
+            kind: InfraNodeKind::Workshop,
+            x: 120.0,
+            y: 210.0,
+            building_id: Some(70),
+            demand: [1.0; NET_COUNT],
+            supply: [0.0; NET_COUNT],
+            service: [0.0; NET_COUNT],
+            connected: [true; NET_COUNT],
+            rail_connected: false,
+        });
+        sim.civ.infrastructure.links.push(InfraLink {
+            id: 601,
+            tribe_id: 7,
+            kind: LinkKind::PavedRoad,
+            a: 501,
+            b: 502,
+            length: 28.5,
+            capacity: 90.0,
+            flow: 17.25,
+            condition: 0.37,
+            progress: 0.62,
+            active: true,
+            built_year: 3.25,
+        });
+        sim.civ.infrastructure.fleets.insert(
+            7,
+            VehicleFleet {
+                tribe_id: 7,
+                foot: 12,
+                horses: 3,
+                carts: 2,
+                boats: 1,
+                trains: 0,
+                trucks: 0,
+            },
+        );
+
+        save_world(&path, &sim).expect("save world");
+        let mut loaded = Simulation::new_fresh(sim.seed);
+        load_world(&path, &mut loaded).expect("load world");
+
+        assert_eq!(loaded.civ.infrastructure.nodes.len(), 2);
+        let n = &loaded.civ.infrastructure.nodes[1];
+        assert_eq!((n.id, n.kind, n.building_id), (502, InfraNodeKind::Workshop, Some(70)));
+        let l = &loaded.civ.infrastructure.links[0];
+        assert_eq!((l.id, l.a, l.b, l.kind), (601, 501, 502, LinkKind::PavedRoad));
+        assert!((l.condition - 0.37).abs() < 1e-6);
+        assert!((l.capacity - 90.0).abs() < 1e-6);
+        assert!((l.flow - 17.25).abs() < 1e-6);
+        assert_eq!(loaded.civ.infrastructure.fleets[&7].carts, 2);
+
+        advance_frames(&mut loaded, 20);
+        assert!(loaded.civ.infrastructure.nodes.iter().any(|n| n.id == 502));
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn agriculture_round_trip() {
+        let path = temp_path("agriculture");
+        let mut sim = sample_sim();
+        sim.civ.tribes.push(test_tribe());
+        sim.civ.agri.fields.push(Field {
+            id: 801,
+            site_id: 70,
+            tribe_id: 7,
+            x: 95.0,
+            y: 205.0,
+            area: 4.0,
+            crop: Some(CropKind::Wheat),
+            stage: GrowthStage::Growing,
+            growth: 0.63,
+            health: 0.88,
+            yield_potential: 1.25,
+            soil: SoilNutrients {
+                nitrogen: 0.41,
+                phosphorus: 0.22,
+                potassium: 0.39,
+            },
+            organic_matter: 0.34,
+            moisture: 0.57,
+            irrigation: 0.48,
+            pest: 0.07,
+            disease: 0.03,
+            drought_days: 1.5,
+            rest_days: 0.0,
+            last_crop: Some(CropKind::Beans),
+            same_crop_streak: 2,
+            rotation_bonus: 1.06,
+            biome_factor: 0.92,
+            auto_plant: true,
+            harvests: 4,
+            last_yield: 6.75,
+        });
+        let herd_id = sim
+            .civ
+            .agri
+            .add_herd(7, LivestockKind::Cattle, 9, 99.0, 207.0)
+            .expect("herd");
+        if let Some(h) = sim.civ.agri.herds.iter_mut().find(|h| h.id == herd_id) {
+            h.young = 2;
+            h.health = 0.74;
+            h.age_days = 512.0;
+            h.last_products.milk = 1.25;
+        }
+        sim.civ.agri.barns.insert(
+            7,
+            Barn {
+                tribe_id: 7,
+                capacity: 500.0,
+                grain: 123.5,
+                feed: 44.0,
+                fibre: 9.5,
+                stored_wool: 3.25,
+                stored_hides: 1.75,
+                spoiled_total: 2.5,
+            },
+        );
+
+        save_world(&path, &sim).expect("save world");
+        let mut loaded = Simulation::new_fresh(sim.seed);
+        load_world(&path, &mut loaded).expect("load world");
+
+        let f = &loaded.civ.agri.fields[0];
+        assert_eq!((f.id, f.site_id, f.tribe_id), (801, 70, 7));
+        assert_eq!(f.crop, Some(CropKind::Wheat));
+        assert_eq!(f.stage, GrowthStage::Growing);
+        assert!((f.soil.nitrogen - 0.41).abs() < 1e-6);
+        assert!((f.moisture - 0.57).abs() < 1e-6);
+        assert_eq!(f.harvests, 4);
+        let h = &loaded.civ.agri.herds[0];
+        assert_eq!((h.id, h.adults, h.young), (herd_id, 9, 2));
+        assert!((h.health - 0.74).abs() < 1e-6);
+        assert!((h.age_days - 512.0).abs() < 1e-4);
+        let b = &loaded.civ.agri.barns[&7];
+        assert!((b.grain - 123.5).abs() < 1e-6);
+        assert!((b.stored_hides - 1.75).abs() < 1e-6);
+
+        advance_frames(&mut loaded, 20);
+        // Farmland sync may retire a field whose site building is absent, but
+        // the step must complete without panic and keep state bounded.
+        assert!(loaded.civ.agri.fields.len() <= 1);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn underground_round_trip() {
+        let path = temp_path("underground");
+        let mut sim = sample_sim();
+        // Find any land tile so the entrance is valid on this seed.
+        let mut site = None;
+        'search: for y in 0..64i32 {
+            for x in 0..64i32 {
+                let wx = 100 + x;
+                let wy = 100 + y;
+                let idx = sim.planet.idx_at(wx as f32, wy as f32);
+                if !sim.planet.biome[idx].is_water() {
+                    site = Some((wx, wy));
+                    break 'search;
+                }
+            }
+        }
+        let (wx, wy) = site.expect("land tile");
+        let entrance_id = sim
+            .underground
+            .create_entrance(&sim.planet, wx, wy, 7, 12.5)
+            .expect("entrance");
+        let (region_id, shaft) = {
+            let e = sim.underground.entrance(entrance_id).unwrap();
+            (e.region_id, CellPos::new(e.level as usize, e.shaft_x as usize, e.shaft_y as usize).unwrap())
+        };
+        sim.underground.mine_cell_pos(region_id, shaft, 2.0);
+        let region = sim.underground.region(region_id).unwrap();
+        let before_cells = region.cells.clone();
+        let before_ore = region.ore_remaining;
+        let before_entrance = sim.underground.entrance(entrance_id).unwrap().clone();
+
+        save_world(&path, &sim).expect("save world");
+        let mut loaded = Simulation::new_fresh(sim.seed);
+        load_world(&path, &mut loaded).expect("load world");
+
+        assert_eq!(loaded.underground.region_count(), 1);
+        assert_eq!(loaded.underground.entrance_count(), 1);
+        let r = loaded.underground.region(region_id).expect("region");
+        assert_eq!(r.cells, before_cells);
+        assert_eq!(r.ore_remaining, before_ore);
+        let e = loaded.underground.entrance(entrance_id).expect("entrance");
+        assert_eq!(e.world_x, before_entrance.world_x);
+        assert_eq!(e.world_y, before_entrance.world_y);
+        assert_eq!(e.frontier_len(), before_entrance.frontier_len());
+        assert_eq!(e.stock(), before_entrance.stock());
+
+        advance_frames(&mut loaded, 20);
+        assert_eq!(loaded.underground.entrance_count(), 1);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn large_being_set_load_keeps_parallel_rows_aligned() {
+        let path = temp_path("large_beings");
+        let mut sim = sample_sim();
+        sim.beings.spawn_proto_beings(&sim.planet, 1_000);
+        let n = sim.beings.len();
+        assert!(n > 1_000, "expected a large world, got {n}");
+
+        save_world(&path, &sim).expect("save world");
+        let mut loaded = Simulation::new_fresh(sim.seed);
+        let loaded_n = load_world(&path, &mut loaded).expect("load world");
+        assert_eq!(loaded_n, n);
+
+        let b = &loaded.beings;
+        let rows = [
+            ("health", b.health.len()),
+            ("wounds", b.wounds.len()),
+            ("bleeding", b.bleeding.len()),
+            ("pain", b.pain.len()),
+            ("injuries", b.injuries.len()),
+            ("shock", b.shock.len()),
+            ("morale", b.morale.len()),
+            ("death_cause", b.death_cause.len()),
+            ("mine_entrance", b.mine_entrance.len()),
+            ("mine_x", b.mine_x.len()),
+            ("mine_y", b.mine_y.len()),
+            ("inside_building", b.inside_building.len()),
+            ("interior_room", b.interior_room.len()),
+            ("interior_activity", b.interior_activity.len()),
+            ("work_id", b.work_id.len()),
+            ("work_x", b.work_x.len()),
+            ("work_y", b.work_y.len()),
+            ("affection", b.affection.len()),
+            ("civic_trust", b.civic_trust.len()),
+        ];
+        for (name, len) in rows {
+            assert_eq!(len, n, "{name} row length drifted after load");
+        }
+        assert_eq!(loaded.beings.autonomy.len(), n);
+
+        advance_frames(&mut loaded, 5);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn v7_files_load_without_v8_tail() {
+        let path = temp_path("legacy_v7");
+        let sim = sample_sim();
+        write_world(&path, &sim, 7).expect("save v7 world");
+
+        let mut loaded = Simulation::new_fresh(sim.seed);
+        let n = load_world(&path, &mut loaded).expect("load v7 world");
+        assert_eq!(n, sim.beings.len());
+        // v7 never stored minds: they are re-derived for the living beings.
+        assert_eq!(loaded.beings.autonomy.len(), n);
+        assert!(loaded.civ.infrastructure.nodes.is_empty());
+        assert!(loaded.civ.agri.fields.is_empty());
+        assert_eq!(loaded.underground.region_count(), 0);
+        advance_frames(&mut loaded, 5);
         let _ = std::fs::remove_file(&path);
     }
 
