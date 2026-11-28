@@ -309,7 +309,7 @@ fn make_animal_sprite(sp: Species, frame: usize, outline: [u8; 4]) -> PixelCanva
             c.fill_rect(10, 4, 2, 4, fur);
             c.fill_rect(11, 3, 4, 3, fur);
             c.set(13, 4, [25, 22, 22, 255]); // Eye
-            // Antlers
+                                             // Antlers
             c.set(11, 2, antler);
             c.set(10, 1, antler);
             c.set(12, 1, antler);
@@ -398,7 +398,12 @@ fn make_animal_sprite(sp: Species, frame: usize, outline: [u8; 4]) -> PixelCanva
     c
 }
 
-fn make_humanoid_sprite(tier: usize, cult: CultureStyle, frame: usize, outline: [u8; 4]) -> PixelCanvas {
+fn make_humanoid_sprite(
+    tier: usize,
+    cult: CultureStyle,
+    frame: usize,
+    outline: [u8; 4],
+) -> PixelCanvas {
     let mut c = PixelCanvas::new(16, 22);
     // Neutral white-tinted base head/body that works cleanly with tint or direct pixel-art palette!
     let skin = match cult {
@@ -416,21 +421,57 @@ fn make_humanoid_sprite(tier: usize, cult: CultureStyle, frame: usize, outline: 
 
     let (tunic, trim, hat) = match (tier, cult) {
         (0, _) => ([168, 114, 68, 255], [120, 76, 42, 255], None), // Stone age pelts
-        (1, CultureStyle::Sunstone) => ([226, 188, 118, 255], [198, 110, 52, 255], Some([240, 232, 205, 255])),
+        (1, CultureStyle::Sunstone) => (
+            [226, 188, 118, 255],
+            [198, 110, 52, 255],
+            Some([240, 232, 205, 255]),
+        ),
         (1, CultureStyle::Timberland) => ([88, 148, 78, 255], [134, 88, 48, 255], None),
         (1, CultureStyle::Highland) => ([116, 132, 148, 255], [178, 152, 112, 255], None),
         (1, CultureStyle::Verdant) => ([92, 174, 108, 255], [225, 192, 85, 255], None),
-        (2, CultureStyle::Sunstone) => ([206, 86, 62, 255], [242, 204, 92, 255], Some([216, 186, 112, 255])),
-        (2, _) => ([145, 156, 174, 255], [96, 128, 198, 255], Some([172, 182, 198, 255])), // Armor / Scholar trim
-        (3, CultureStyle::Timberland) => ([54, 118, 86, 255], [220, 175, 75, 255], Some([64, 48, 36, 255])),
-        (3, CultureStyle::Sunstone) => ([182, 74, 58, 255], [242, 202, 92, 255], Some([195, 155, 88, 255])),
-        (3, CultureStyle::Verdant) => ([56, 116, 156, 255], [112, 228, 175, 255], Some([52, 68, 88, 255])),
-        (3, _) => ([68, 88, 136, 255], [218, 182, 82, 255], Some([48, 56, 72, 255])),
-        (_, _) => ([234, 240, 248, 255], [64, 205, 240, 255], Some([235, 242, 250, 255])), // Offworld Exo-suit!
+        (2, CultureStyle::Sunstone) => (
+            [206, 86, 62, 255],
+            [242, 204, 92, 255],
+            Some([216, 186, 112, 255]),
+        ),
+        (2, _) => (
+            [145, 156, 174, 255],
+            [96, 128, 198, 255],
+            Some([172, 182, 198, 255]),
+        ), // Armor / Scholar trim
+        (3, CultureStyle::Timberland) => (
+            [54, 118, 86, 255],
+            [220, 175, 75, 255],
+            Some([64, 48, 36, 255]),
+        ),
+        (3, CultureStyle::Sunstone) => (
+            [182, 74, 58, 255],
+            [242, 202, 92, 255],
+            Some([195, 155, 88, 255]),
+        ),
+        (3, CultureStyle::Verdant) => (
+            [56, 116, 156, 255],
+            [112, 228, 175, 255],
+            Some([52, 68, 88, 255]),
+        ),
+        (3, _) => (
+            [68, 88, 136, 255],
+            [218, 182, 82, 255],
+            Some([48, 56, 72, 255]),
+        ),
+        (_, _) => (
+            [234, 240, 248, 255],
+            [64, 205, 240, 255],
+            Some([235, 242, 250, 255]),
+        ), // Offworld Exo-suit!
     };
 
     let step = if frame == 0 { 0 } else { 1 };
-    let pants = if tier == 4 { [210, 220, 234, 255] } else { [62, 54, 50, 255] };
+    let pants = if tier == 4 {
+        [210, 220, 234, 255]
+    } else {
+        [62, 54, 50, 255]
+    };
 
     // Legs (animated walk!)
     c.fill_rect(5 + step, 15, 2, 5, pants);
@@ -439,7 +480,7 @@ fn make_humanoid_sprite(tier: usize, cult: CultureStyle, frame: usize, outline: 
     // Torso / Coat / Armor
     c.fill_rect(4, 9, 8, 6, tunic);
     c.fill_rect(4, 12, 8, 1, trim); // Belt / Sash
-    c.fill_rect(7, 9, 2, 4, trim);  // Collar / Trim
+    c.fill_rect(7, 9, 2, 4, trim); // Collar / Trim
 
     // Arms (animated swing)
     c.fill_rect(2, 10 + step, 2, 4, skin);
@@ -475,9 +516,21 @@ fn make_building_sprite(kind: BuildingKind, cult: CultureStyle, outline: [u8; 4]
     let mut c = PixelCanvas::new(28, 28);
     let (wall, roof, roof_hi) = match cult {
         CultureStyle::Timberland => ([138, 92, 54, 255], [96, 56, 32, 255], [142, 88, 52, 255]),
-        CultureStyle::Sunstone => ([226, 202, 152, 255], [204, 152, 82, 255], [238, 198, 128, 255]),
-        CultureStyle::Verdant => ([168, 134, 88, 255], [164, 146, 66, 255], [202, 184, 92, 255]),
-        CultureStyle::Highland => ([138, 144, 154, 255], [76, 88, 108, 255], [114, 128, 152, 255]),
+        CultureStyle::Sunstone => (
+            [226, 202, 152, 255],
+            [204, 152, 82, 255],
+            [238, 198, 128, 255],
+        ),
+        CultureStyle::Verdant => (
+            [168, 134, 88, 255],
+            [164, 146, 66, 255],
+            [202, 184, 92, 255],
+        ),
+        CultureStyle::Highland => (
+            [138, 144, 154, 255],
+            [76, 88, 108, 255],
+            [114, 128, 152, 255],
+        ),
     };
 
     match kind {
@@ -564,18 +617,22 @@ fn make_building_sprite(kind: BuildingKind, cult: CultureStyle, outline: [u8; 4]
             c.fill_rect(5, 6, 3, 14, [156, 164, 178, 255]); // Gantry tower
             c.fill_rect(8, 8, 5, 2, [156, 164, 178, 255]);
             c.fill_rect(13, 5, 4, 14, [238, 244, 250, 255]); // Rocket body
-            c.fill_rect(13, 2, 4, 3, [232, 68, 58, 255]);   // Nose cone
-            c.fill_rect(11, 16, 2, 3, [232, 68, 58, 255]);  // Fin L
-            c.fill_rect(17, 16, 2, 3, [232, 68, 58, 255]);  // Fin R
+            c.fill_rect(13, 2, 4, 3, [232, 68, 58, 255]); // Nose cone
+            c.fill_rect(11, 16, 2, 3, [232, 68, 58, 255]); // Fin L
+            c.fill_rect(17, 16, 2, 3, [232, 68, 58, 255]); // Fin R
         }
         BuildingKind::Market => {
             // Colorful Merchant Bazaar Stall with striped awning & crates!
             c.fill_rect(5, 13, 18, 10, wall);
             for stripe in 0..5 {
-                let sc = if stripe % 2 == 0 { [225, 78, 65, 255] } else { [244, 232, 185, 255] };
+                let sc = if stripe % 2 == 0 {
+                    [225, 78, 65, 255]
+                } else {
+                    [244, 232, 185, 255]
+                };
                 c.fill_rect(4 + stripe * 4, 7, 4, 6, sc);
             }
-            c.fill_rect(7, 17, 4, 4, [168, 118, 62, 255]);  // Crate 1
+            c.fill_rect(7, 17, 4, 4, [168, 118, 62, 255]); // Crate 1
             c.fill_rect(16, 17, 4, 4, [235, 195, 72, 255]); // Gold/Goods Crate
         }
     }
@@ -674,7 +731,7 @@ fn make_caravan_sprite(frame: usize, outline: [u8; 4]) -> PixelCanvas {
     // Pack animal / ox pulling ahead
     c.fill_rect(14, 7 + bob, 4, 4, [118, 82, 54, 255]);
     c.set(17, 6 + bob, [235, 230, 215, 255]); // Horn
-    // Wheels
+                                              // Wheels
     c.fill_circle(5, 12, 2, [82, 52, 32, 255]);
     c.fill_circle(11, 12, 2, [82, 52, 32, 255]);
     c.apply_outline(outline);
@@ -715,27 +772,47 @@ fn make_planet_sprite(body_idx: usize) -> PixelCanvas {
             let base: [u8; 3] = match body_idx {
                 0 => {
                     // Sun: swirling solar plasma!
-                    if n > 0.72 { [255, 242, 145] } else if n > 0.3 { [255, 195, 55] } else { [248, 138, 32] }
+                    if n > 0.72 {
+                        [255, 242, 145]
+                    } else if n > 0.3 {
+                        [255, 195, 55]
+                    } else {
+                        [248, 138, 32]
+                    }
                 }
                 1 => {
                     // Mercury: cratered grey rock
-                    if (dx + 6).pow(2) + (dy - 4).pow(2) < 16 { [118, 112, 108] } else { [164, 156, 148] }
+                    if (dx + 6).pow(2) + (dy - 4).pow(2) < 16 {
+                        [118, 112, 108]
+                    } else {
+                        [164, 156, 148]
+                    }
                 }
                 2 => {
                     // Venus: swirling golden-amber cloud bands
                     let band = (y as f32 * 0.45 + n * 1.4).sin() * 0.5 + 0.5;
-                    if band > 0.55 { [238, 204, 134] } else { [204, 158, 86] }
+                    if band > 0.55 {
+                        [238, 204, 134]
+                    } else {
+                        [204, 158, 86]
+                    }
                 }
                 3 => {
                     // Earth: blue oceans + green/tan continents + white cloud wisps!
-                    let cont = ((dx as f32 * 0.22 + dy as f32 * 0.14).sin() + (dy as f32 * 0.28).cos()) * 0.5;
+                    let cont = ((dx as f32 * 0.22 + dy as f32 * 0.14).sin()
+                        + (dy as f32 * 0.28).cos())
+                        * 0.5;
                     let cloud = ((x as f32 * 0.32 - y as f32 * 0.2).sin() + n) > 1.32;
                     if dy.abs() > 16 {
                         [236, 244, 250] // Polar ice
                     } else if cloud {
                         [242, 248, 255]
                     } else if cont > 0.12 {
-                        if n > 0.7 { [152, 178, 82] } else { [54, 146, 62] }
+                        if n > 0.7 {
+                            [152, 178, 82]
+                        } else {
+                            [54, 146, 62]
+                        }
                     } else {
                         [34, 102, 184]
                     }
@@ -744,7 +821,13 @@ fn make_planet_sprite(body_idx: usize) -> PixelCanvas {
                     // Moon: craters & Maria
                     let mare = (dx + 4).pow(2) + (dy + 3).pow(2) < 60;
                     let crater = (dx - 6).pow(2) + (dy - 5).pow(2) < 14;
-                    if crater { [126, 128, 134] } else if mare { [154, 158, 166] } else { [204, 208, 216] }
+                    if crater {
+                        [126, 128, 134]
+                    } else if mare {
+                        [154, 158, 166]
+                    } else {
+                        [204, 208, 216]
+                    }
                 }
                 5 => {
                     // Mars: rusty canyons + polar ice caps + craters
@@ -771,7 +854,11 @@ fn make_planet_sprite(body_idx: usize) -> PixelCanvas {
                 }
                 _ => {
                     // Saturn: golden cream bands
-                    if (y / 3) % 2 == 0 { [232, 212, 162] } else { [202, 178, 124] }
+                    if (y / 3) % 2 == 0 {
+                        [232, 212, 162]
+                    } else {
+                        [202, 178, 124]
+                    }
                 }
             };
 

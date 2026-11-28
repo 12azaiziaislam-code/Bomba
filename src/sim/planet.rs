@@ -148,7 +148,8 @@ impl Planet {
                     let b = classify_biome(e, m, t);
                     let cap = b.carrying_capacity();
 
-                    let ore_val = if matches!(b, Biome::Mountain | Biome::SnowPeak | Biome::Tundra) {
+                    let ore_val = if matches!(b, Biome::Mountain | Biome::SnowPeak | Biome::Tundra)
+                    {
                         fbm3(nx * 9.0, ny * 9.0, nz * 9.0, seed ^ 0xBEEF, 2)
                     } else if !b.is_water() && e > 0.56 {
                         0.35
@@ -185,7 +186,10 @@ impl Planet {
         for y in 40..(GRID_H - 40) {
             for x in 0..GRID_W {
                 let idx = y * GRID_W + x;
-                if elevation[idx] > 0.67 && moisture[idx] > 0.55 && hash3(x as i32, y as i32, 7, seed) > 0.985 {
+                if elevation[idx] > 0.67
+                    && moisture[idx] > 0.55
+                    && hash3(x as i32, y as i32, 7, seed) > 0.985
+                {
                     river_starts.push((x, y));
                 }
             }
@@ -205,7 +209,16 @@ impl Planet {
                 let mut best_nx = cx;
                 let mut best_ny = cy;
                 let mut best_e = elevation[cidx];
-                for &(ox, oy) in &[(-1, 0), (1, 0), (0, -1), (0, 1), (-1, -1), (1, 1), (-1, 1), (1, -1)] {
+                for &(ox, oy) in &[
+                    (-1, 0),
+                    (1, 0),
+                    (0, -1),
+                    (0, 1),
+                    (-1, -1),
+                    (1, 1),
+                    (-1, 1),
+                    (1, -1),
+                ] {
                     let ny = (cy + oy).clamp(1, (GRID_H - 2) as i32);
                     let nx = cx + ox;
                     let nidx = (ny as usize) * GRID_W + (nx.rem_euclid(GRID_W as i32) as usize);
@@ -290,8 +303,11 @@ impl Planet {
                         let temp_factor = ((t + 4.0) / 22.0).clamp(0.05, 1.15);
                         let cur = b_row[x];
                         if cur < cap {
-                            let regen =
-                                0.045 * cap * temp_factor * growth_dt * (1.0 - cur / cap.max(0.001));
+                            let regen = 0.045
+                                * cap
+                                * temp_factor
+                                * growth_dt
+                                * (1.0 - cur / cap.max(0.001));
                             b_row[x] = (cur + regen).min(cap);
                         }
                         row_bio += b_row[x] as f64;
@@ -397,21 +413,29 @@ impl Planet {
                                     let cap = b.carrying_capacity().max(0.01);
                                     let lush = (self.biomass[idx] / cap).clamp(0.0, 1.0);
                                     if self.temp[idx] < -3.0 && b != Biome::SnowPeak {
-                                        let frost = ((-self.temp[idx] - 3.0) / 14.0).clamp(0.0, 0.75);
+                                        let frost =
+                                            ((-self.temp[idx] - 3.0) / 14.0).clamp(0.0, 0.75);
                                         c[0] = lerp_u8(c[0], 228, frost);
                                         c[1] = lerp_u8(c[1], 236, frost);
                                         c[2] = lerp_u8(c[2], 244, frost);
                                     } else {
                                         let shade = (0.76 + 0.28 * lush) * self.hillshade[idx];
-                                        c[0] = (c[0] as f32 * shade + grain * 0.6).clamp(0.0, 255.0) as u8;
-                                        c[1] = (c[1] as f32 * shade + grain * 0.85).clamp(0.0, 255.0) as u8;
-                                        c[2] = (c[2] as f32 * shade + grain * 0.5).clamp(0.0, 255.0) as u8;
+                                        c[0] = (c[0] as f32 * shade + grain * 0.6).clamp(0.0, 255.0)
+                                            as u8;
+                                        c[1] = (c[1] as f32 * shade + grain * 0.85)
+                                            .clamp(0.0, 255.0)
+                                            as u8;
+                                        c[2] = (c[2] as f32 * shade + grain * 0.5).clamp(0.0, 255.0)
+                                            as u8;
                                     }
                                 } else {
                                     let depth = (self.elevation[idx] / 0.44).clamp(0.42, 1.06);
-                                    c[0] = (c[0] as f32 * depth + grain * 0.25).clamp(0.0, 255.0) as u8;
-                                    c[1] = (c[1] as f32 * depth + grain * 0.35).clamp(0.0, 255.0) as u8;
-                                    c[2] = (c[2] as f32 * depth + grain * 0.45).clamp(0.0, 255.0) as u8;
+                                    c[0] = (c[0] as f32 * depth + grain * 0.25).clamp(0.0, 255.0)
+                                        as u8;
+                                    c[1] = (c[1] as f32 * depth + grain * 0.35).clamp(0.0, 255.0)
+                                        as u8;
+                                    c[2] = (c[2] as f32 * depth + grain * 0.45).clamp(0.0, 255.0)
+                                        as u8;
                                 }
                                 c
                             }
@@ -571,7 +595,12 @@ impl OffworldMap {
     pub fn generate(seed: u64, kind: OffworldKind) -> Self {
         let len = OFFWORLD_W * OFFWORLD_H;
         let mut elevation = vec![0.5; len];
-        let s = seed ^ if kind == OffworldKind::Moon { 0x1100_4433 } else { 0x4A55_9911 };
+        let s = seed
+            ^ if kind == OffworldKind::Moon {
+                0x1100_4433
+            } else {
+                0x4A55_9911
+            };
 
         for y in 0..OFFWORLD_H {
             let lat = (y as f32 / (OFFWORLD_H - 1) as f32) * 2.0 - 1.0;
@@ -641,10 +670,18 @@ impl OffworldMap {
 
                 let mut base = match self.kind {
                     OffworldKind::Moon => {
-                        let b = if e < 0.36 { [110, 114, 124] } else { [174, 178, 188] };
+                        let b = if e < 0.36 {
+                            [110, 114, 124]
+                        } else {
+                            [174, 178, 188]
+                        };
                         if tf > 0.15 && e > 0.38 && e < 0.55 {
                             let k = ((tf - 0.15) * 0.7).clamp(0.0, 0.65);
-                            [lerp_u8(b[0], 78, k), lerp_u8(b[1], 162, k), lerp_u8(b[2], 96, k)]
+                            [
+                                lerp_u8(b[0], 78, k),
+                                lerp_u8(b[1], 162, k),
+                                lerp_u8(b[2], 96, k),
+                            ]
                         } else {
                             b
                         }
@@ -755,7 +792,12 @@ fn fbm3(x: f32, y: f32, z: f32, seed: u64, octaves: usize) -> f32 {
     let mut freq = 1.0;
     let mut norm = 0.0;
     for oct in 0..octaves {
-        sum += value_noise3(x * freq, y * freq, z * freq, seed.wrapping_add((oct as u64) * 1013)) * amp;
+        sum += value_noise3(
+            x * freq,
+            y * freq,
+            z * freq,
+            seed.wrapping_add((oct as u64) * 1013),
+        ) * amp;
         norm += amp;
         amp *= 0.5;
         freq *= 2.05;

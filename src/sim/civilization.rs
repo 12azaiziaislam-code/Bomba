@@ -2,6 +2,10 @@ use crate::sim::beings::{BeingsWorld, Personality};
 use crate::sim::brain::Discovery;
 use crate::sim::fauna::SpatialGrid;
 use crate::sim::planet::{Biome, Planet, GRID_H, GRID_W};
+use crate::sim::social::{
+    act_for_personality, act_term, concept_term, Concept, SocialStats, SpeechAct, TribeLanguage,
+    TribeRelation, Utterance,
+};
 use crate::ui::pixel_sprites::ReactionEmote;
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
@@ -75,7 +79,9 @@ impl CultureStyle {
     pub fn from_biome(b: Biome) -> Self {
         match b {
             Biome::Desert | Biome::Savanna => CultureStyle::Sunstone,
-            Biome::Mountain | Biome::Taiga | Biome::Tundra | Biome::SnowPeak => CultureStyle::Highland,
+            Biome::Mountain | Biome::Taiga | Biome::Tundra | Biome::SnowPeak => {
+                CultureStyle::Highland
+            }
             Biome::Forest => CultureStyle::Timberland,
             _ => CultureStyle::Verdant,
         }
@@ -156,7 +162,10 @@ pub enum BuildingKind {
 
 impl BuildingKind {
     pub fn is_home(self) -> bool {
-        matches!(self, BuildingKind::Hut | BuildingKind::House | BuildingKind::Estate)
+        matches!(
+            self,
+            BuildingKind::Hut | BuildingKind::House | BuildingKind::Estate
+        )
     }
 
     pub fn home_capacity(self) -> usize {
@@ -261,6 +270,7 @@ pub struct Tribe {
     pub labs: u16,
     pub markets: u16,
     pub has_launchpad: bool,
+    pub language: TribeLanguage,
 }
 
 const TRIBE_PREFIXES: [&str; 16] = [
@@ -288,6 +298,11 @@ pub struct CivilizationSystem {
     pub total_homes_built: u64,
     pub total_caravan_trades: u64,
     pub total_goods_manufactured: u64,
+    pub relations: Vec<TribeRelation>,
+    pub social_stats: SocialStats,
+    pub social_log: VecDeque<String>,
+    social_cooldown: f32,
+    last_utterance: Option<Utterance>,
 }
 
 impl CivilizationSystem {
@@ -309,6 +324,11 @@ impl CivilizationSystem {
             total_homes_built: 0,
             total_caravan_trades: 0,
             total_goods_manufactured: 0,
+            relations: Vec::new(),
+            social_stats: SocialStats::default(),
+            social_log: VecDeque::with_capacity(40),
+            social_cooldown: 2.0,
+            last_utterance: None,
         }
     }
 
@@ -323,16 +343,11 @@ impl CivilizationSystem {
         if self.trade_log.len() >= 28 {
             self.trade_log.pop_front();
         }
-        self.trade_log.push_back(format!("[Yr {:.1}] {}", year, msg));
+        self.trade_log
+            .push_back(format!("[Yr {:.1}] {}", year, msg));
     }
 
-    pub fn step(
-        &mut self,
-        planet: &mut Planet,
-        beings: &mut BeingsWorld,
-        dt_days: f32,
-        year: f64,
-    ) {
+    pub fn step(&mut self, planet: &mut Planet, beings: &mut BeingsWorld, dt_days: f32, year: f64) {
         if dt_days <= 0.0 || beings.len() == 0 {
             return;
         }
@@ -390,7 +405,11 @@ impl CivilizationSystem {
                 if let Some(t) = self.tribes.iter_mut().find(|tr| tr.id == tid) {
                     let mut valid_home = false;
                     if let Some(hid) = beings.home_id[i] {
-                        if let Some(b) = t.buildings.iter_mut().find(|bld| bld.id == hid && bld.kind.is_home()) {
+                        if let Some(b) = t
+                            .buildings
+                            .iter_mut()
+                            .find(|bld| bld.id == hid && bld.kind.is_home())
+                        {
                             b.residents += 1;
                             valid_home = true;
                         }
@@ -460,7 +479,10 @@ impl CivilizationSystem {
             if t.era > prev_era {
                 logs.push(format!("{} reached Era {}!", t.name, t.era.name()));
             } else if t.era < prev_era {
-                logs.push(format!("⚠ Dark Age in {} (lost unarchived knowledge!)", t.name));
+                logs.push(format!(
+                    "⚠ Dark Age in {} (lost unarchived knowledge!)",
+                    t.name
+                ));
             }
 
             // Emergent Citizen Roles & Real Physical Academy Schooling Assignments
@@ -481,19 +503,20 @@ impl CivilizationSystem {
                     beings.school_archive_mask[m_idx] = 0;
                 }
                 let disc = beings.discoveries[m_idx];
-                beings.role[m_idx] = if beings.carried_mats[m_idx] > 2.5 || beings.build_intent[m_idx] {
-                    CitizenRole::Builder
-                } else if (disc & (Discovery::Herbalism as u16)) != 0 && sick_in_tribe > 0 {
-                    CitizenRole::Healer
-                } else if beings.studying_at_school[m_idx]
-                    || beings.education_level[m_idx] > 0.45
-                    || disc.count_ones() >= 3
-                    || beings.personality[m_idx] == Personality::Curious
-                {
-                    CitizenRole::Scholar
-                } else {
-                    CitizenRole::Forager
-                };
+                beings.role[m_idx] =
+                    if beings.carried_mats[m_idx] > 2.5 || beings.build_intent[m_idx] {
+                        CitizenRole::Builder
+                    } else if (disc & (Discovery::Herbalism as u16)) != 0 && sick_in_tribe > 0 {
+                        CitizenRole::Healer
+                    } else if beings.studying_at_school[m_idx]
+                        || beings.education_level[m_idx] > 0.45
+                        || disc.count_ones() >= 3
+                        || beings.personality[m_idx] == Personality::Curious
+                    {
+                        CitizenRole::Scholar
+                    } else {
+                        CitizenRole::Forager
+                    };
             }
 
             // Citizens deposit part of their harvested Food / Wood / Ore / Materials into Village Treasury
@@ -541,7 +564,8 @@ impl CivilizationSystem {
                         let tx = (cx + ox).rem_euclid(GRID_W as i32) as usize;
                         let pidx = ty * GRID_W + tx;
                         if !planet.biome[pidx].is_water() {
-                            planet.biomass[pidx] = (planet.biomass[pidx] + 0.025 * dt_days).min(1.0);
+                            planet.biomass[pidx] =
+                                (planet.biomass[pidx] + 0.025 * dt_days).min(1.0);
                         }
                     }
                 }
@@ -570,11 +594,11 @@ impl CivilizationSystem {
                     if new_whole > prev_whole {
                         self.total_goods_manufactured += new_whole - prev_whole;
                     }
-                    if let Some(&b_idx) = members
-                        .iter()
-                        .find(|&&m| beings.goods_inv[m] < 4.0 && beings.role[m] == CitizenRole::Builder)
-                    {
-                        beings.goods_inv[b_idx] = (beings.goods_inv[b_idx] + crafted.min(1.5)).min(12.0);
+                    if let Some(&b_idx) = members.iter().find(|&&m| {
+                        beings.goods_inv[m] < 4.0 && beings.role[m] == CitizenRole::Builder
+                    }) {
+                        beings.goods_inv[b_idx] =
+                            (beings.goods_inv[b_idx] + crafted.min(1.5)).min(12.0);
                     }
                 }
             }
@@ -584,15 +608,21 @@ impl CivilizationSystem {
             }
 
             // Welfare & Tool Crafting (only if citizen/tribe knows FlintTools or Smelting!)
-            let healer_power = members.iter().filter(|&&m| beings.role[m] == CitizenRole::Healer).count() as f32
+            let healer_power = members
+                .iter()
+                .filter(|&&m| beings.role[m] == CitizenRole::Healer)
+                .count() as f32
                 + (t.clinics as f32) * 2.5;
-            let can_craft_tools = (t.known_discoveries & ((Discovery::FlintTools as u16) | (Discovery::Smelting as u16))) != 0;
+            let can_craft_tools = (t.known_discoveries
+                & ((Discovery::FlintTools as u16) | (Discovery::Smelting as u16)))
+                != 0;
 
             for &m_idx in &members {
                 if beings.energy[m_idx] < beings.max_energy[m_idx] * 0.48 && t.food_stock > 2.0 {
                     let ration = (18.0 * dt_days).min(t.food_stock);
                     t.food_stock -= ration;
-                    beings.energy[m_idx] = (beings.energy[m_idx] + ration * 1.15).min(beings.max_energy[m_idx]);
+                    beings.energy[m_idx] =
+                        (beings.energy[m_idx] + ration * 1.15).min(beings.max_energy[m_idx]);
                 }
                 if beings.infection_strain[m_idx].is_some() && healer_power > 0.5 && t.clinics > 0 {
                     beings.infection_days[m_idx] -= healer_power * 0.45 * dt_days;
@@ -650,18 +680,36 @@ impl CivilizationSystem {
                     t.materials -= 80.0;
                     t.has_launchpad = true;
                     built_kind = Some(BuildingKind::Launchpad);
-                } else if homeless_count > 0 && has_shelter && home_count < 64 && beings.carried_mats[m_idx] + t.materials >= 12.0 {
+                } else if homeless_count > 0
+                    && has_shelter
+                    && home_count < 64
+                    && beings.carried_mats[m_idx] + t.materials >= 12.0
+                {
                     let take = beings.carried_mats[m_idx].min(12.0);
                     beings.carried_mats[m_idx] -= take;
                     t.materials = (t.materials - (12.0 - take)).max(0.0);
-                    built_kind = Some(if has_arch { BuildingKind::Estate } else if has_masonry { BuildingKind::House } else { BuildingKind::Hut });
+                    built_kind = Some(if has_arch {
+                        BuildingKind::Estate
+                    } else if has_masonry {
+                        BuildingKind::House
+                    } else {
+                        BuildingKind::Hut
+                    });
                     self.total_homes_built += 1;
                     homeless_count = homeless_count.saturating_sub(3);
-                } else if has_agri && t.farms < 8 && t.materials >= 16.0 && (t.policy == TribePolicy::FocusFoodAndFarms || t.farms == 0) {
+                } else if has_agri
+                    && t.farms < 8
+                    && t.materials >= 16.0
+                    && (t.policy == TribePolicy::FocusFoodAndFarms || t.farms == 0)
+                {
                     t.materials -= 16.0;
                     t.farms += 1;
                     built_kind = Some(BuildingKind::FarmPlot);
-                } else if has_herb && t.clinics < 4 && t.materials >= 20.0 && (t.policy == TribePolicy::FocusDefenseAndMedicine || t.clinics == 0) {
+                } else if has_herb
+                    && t.clinics < 4
+                    && t.materials >= 20.0
+                    && (t.policy == TribePolicy::FocusDefenseAndMedicine || t.clinics == 0)
+                {
                     t.materials -= 20.0;
                     t.clinics += 1;
                     built_kind = Some(BuildingKind::Clinic);
@@ -673,7 +721,11 @@ impl CivilizationSystem {
                     t.materials -= 26.0;
                     t.workshops += 1;
                     built_kind = Some(BuildingKind::Workshop);
-                } else if (has_agri || has_writ) && t.markets < 3 && t.materials >= 18.0 && (t.farms > 0 || t.schools > 0) {
+                } else if (has_agri || has_writ)
+                    && t.markets < 3
+                    && t.materials >= 18.0
+                    && (t.farms > 0 || t.schools > 0)
+                {
                     t.materials -= 18.0;
                     t.markets += 1;
                     built_kind = Some(BuildingKind::Market);
@@ -687,13 +739,32 @@ impl CivilizationSystem {
                     if let Some((bx, by)) = find_build_spot(planet, t, &mut self.rng) {
                         let bid = self.next_building_id;
                         self.next_building_id += 1;
-                        t.buildings.push(Building { id: bid, kind: bk, x: bx, y: by, residents: 0 });
+                        t.buildings.push(Building {
+                            id: bid,
+                            kind: bk,
+                            x: bx,
+                            y: by,
+                            residents: 0,
+                        });
                         beings.trigger_emote(m_idx, ReactionEmote::Build, 3.2);
                         beings.brains[m_idx].apply_reward(0.65);
                         if bk == BuildingKind::Launchpad {
-                            logs.push(format!("🚀 {}'s engineers built an Orbital Launchpad!", t.name));
-                        } else if matches!(bk, BuildingKind::Academy | BuildingKind::Lab | BuildingKind::Clinic | BuildingKind::Market | BuildingKind::Workshop) {
-                            logs.push(format!("{} citizen #{} built {:?}", t.name, beings.ids[m_idx], bk));
+                            logs.push(format!(
+                                "🚀 {}'s engineers built an Orbital Launchpad!",
+                                t.name
+                            ));
+                        } else if matches!(
+                            bk,
+                            BuildingKind::Academy
+                                | BuildingKind::Lab
+                                | BuildingKind::Clinic
+                                | BuildingKind::Market
+                                | BuildingKind::Workshop
+                        ) {
+                            logs.push(format!(
+                                "{} citizen #{} built {:?}",
+                                t.name, beings.ids[m_idx], bk
+                            ));
                         }
                     }
                 }
@@ -715,15 +786,18 @@ impl CivilizationSystem {
                 let mut best_protector = (members[0], -1.0_f32);
 
                 for &m_idx in &members {
-                    let s_score = beings.brains[m_idx].complexity_score() + beings.discoveries[m_idx].count_ones() as f32 * 3.0;
+                    let s_score = beings.brains[m_idx].complexity_score()
+                        + beings.discoveries[m_idx].count_ones() as f32 * 3.0;
                     if s_score > best_scholar.1 {
                         best_scholar = (m_idx, s_score);
                     }
-                    let f_score = beings.food_eaten[m_idx] + beings.offspring_count[m_idx] as f32 * 2.0;
+                    let f_score =
+                        beings.food_eaten[m_idx] + beings.offspring_count[m_idx] as f32 * 2.0;
                     if f_score > best_provider.1 {
                         best_provider = (m_idx, f_score);
                     }
-                    let p_score = beings.prey_hunted[m_idx] as f32 * 4.0 + beings.genome[m_idx].immunity_gene * 10.0;
+                    let p_score = beings.prey_hunted[m_idx] as f32 * 4.0
+                        + beings.genome[m_idx].immunity_gene * 10.0;
                     if p_score > best_protector.1 {
                         best_protector = (m_idx, p_score);
                     }
@@ -734,13 +808,49 @@ impl CivilizationSystem {
                 let mut v_prot = 0u32;
 
                 for &m_idx in &members {
-                    let pers_prov = if beings.personality[m_idx] == Personality::Industrious { 1.4 } else { 0.0 };
-                    let pers_prot = if matches!(beings.personality[m_idx], Personality::Brave | Personality::Cautious) { 1.4 } else { 0.0 };
-                    let pers_schol = if beings.personality[m_idx] == Personality::Curious { 1.4 } else { 0.0 };
+                    let pers_prov = if beings.personality[m_idx] == Personality::Industrious {
+                        1.4
+                    } else {
+                        0.0
+                    };
+                    let pers_prot = if matches!(
+                        beings.personality[m_idx],
+                        Personality::Brave | Personality::Cautious
+                    ) {
+                        1.4
+                    } else {
+                        0.0
+                    };
+                    let pers_schol = if beings.personality[m_idx] == Personality::Curious {
+                        1.4
+                    } else {
+                        0.0
+                    };
 
-                    let w_prov = 1.1 + pers_prov + hunger_ratio * 4.0 + if beings.energy[m_idx] < 60.0 { 1.5 } else { 0.0 };
-                    let w_prot = 0.9 + pers_prot + sick_ratio * 4.5 + if beings.infection_strain[m_idx].is_some() { 1.8 } else { 0.0 };
-                    let w_schol = 0.8 + pers_schol + (beings.brains[m_idx].hidden_count() as f32 * 0.15) + if hunger_ratio < 0.18 && sick_ratio < 0.15 { 0.8 } else { 0.0 };
+                    let w_prov = 1.1
+                        + pers_prov
+                        + hunger_ratio * 4.0
+                        + if beings.energy[m_idx] < 60.0 {
+                            1.5
+                        } else {
+                            0.0
+                        };
+                    let w_prot = 0.9
+                        + pers_prot
+                        + sick_ratio * 4.5
+                        + if beings.infection_strain[m_idx].is_some() {
+                            1.8
+                        } else {
+                            0.0
+                        };
+                    let w_schol = 0.8
+                        + pers_schol
+                        + (beings.brains[m_idx].hidden_count() as f32 * 0.15)
+                        + if hunger_ratio < 0.18 && sick_ratio < 0.15 {
+                            0.8
+                        } else {
+                            0.0
+                        };
 
                     if w_prov >= w_prot && w_prov >= w_schol {
                         v_prov += 1;
@@ -751,14 +861,27 @@ impl CivilizationSystem {
                     }
                 }
 
-                let (winner_idx, winner_arch, new_policy) = if v_prot >= v_prov && v_prot >= v_schol {
-                    (best_protector.0, "Protector", TribePolicy::FocusDefenseAndMedicine)
+                let (winner_idx, winner_arch, new_policy) = if v_prot >= v_prov && v_prot >= v_schol
+                {
+                    (
+                        best_protector.0,
+                        "Protector",
+                        TribePolicy::FocusDefenseAndMedicine,
+                    )
                 } else if v_prov >= v_schol {
                     (best_provider.0, "Provider", TribePolicy::FocusFoodAndFarms)
                 } else if t.era >= TechEra::Engineering {
-                    (best_scholar.0, "Scholar", TribePolicy::FocusIndustryAndSpace)
+                    (
+                        best_scholar.0,
+                        "Scholar",
+                        TribePolicy::FocusIndustryAndSpace,
+                    )
                 } else {
-                    (best_scholar.0, "Scholar", TribePolicy::FocusResearchAndSchools)
+                    (
+                        best_scholar.0,
+                        "Scholar",
+                        TribePolicy::FocusResearchAndSchools,
+                    )
                 };
 
                 t.leader_id = Some(beings.ids[winner_idx]);
@@ -791,8 +914,386 @@ impl CivilizationSystem {
             self.push_log(year, msg);
         }
 
-        // 3. Inter-Village Trade Caravans traveling across Earth roads!
+        // 3. Language, diplomacy, war, gifts, teaching and wills.
+        self.process_social(beings, dt_days, year);
+
+        // 4. Inter-Village Trade Caravans traveling across Earth roads!
         self.step_caravans(planet, dt_days, year);
+    }
+
+    fn relation_index(&self, a: u32, b: u32) -> Option<usize> {
+        let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
+        self.relations.iter().position(|r| (r.a, r.b) == (lo, hi))
+    }
+
+    pub fn get_relation(&self, a: u32, b: u32) -> TribeRelation {
+        let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
+        self.relation_index(lo, hi)
+            .map(|i| self.relations[i])
+            .unwrap_or_else(|| TribeRelation::new(lo, hi))
+    }
+
+    fn relation_mut(&mut self, a: u32, b: u32) -> &mut TribeRelation {
+        let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
+        if let Some(i) = self.relation_index(lo, hi) {
+            return &mut self.relations[i];
+        }
+        self.relations.push(TribeRelation::new(lo, hi));
+        let i = self.relations.len() - 1;
+        &mut self.relations[i]
+    }
+
+    fn push_social(&mut self, year: f64, message: String) {
+        if self.social_log.len() >= 36 {
+            self.social_log.pop_front();
+        }
+        let line = format!("[Yr {:.1}] {}", year, message);
+        self.social_log.push_back(line.clone());
+        self.push_log(year, line);
+    }
+
+    fn process_social(&mut self, beings: &mut BeingsWorld, dt_days: f32, year: f64) {
+        if self.tribes.len() < 2 || dt_days <= 0.0 {
+            return;
+        }
+        self.social_cooldown -= dt_days;
+        let ready = self.social_cooldown <= 0.0;
+        if ready {
+            self.social_cooldown = 3.0;
+        }
+
+        // Wills are processed before death so a citizen can dispose of an
+        // estate deliberately. This is not a UI event: wealth and goods move.
+        let mut will_msgs: Vec<String> = Vec::new();
+        let mut wills: Vec<(usize, u32, f32)> = Vec::new();
+        for t in &self.tribes {
+            for i in 0..beings.len() {
+                if beings.tribe_id[i] != Some(t.id) || beings.has_will[i] {
+                    continue;
+                }
+                if beings.age_days[i] > 245.0 || beings.energy[i] < beings.max_energy[i] * 0.06 {
+                    wills.push((i, t.id, beings.wealth[i]));
+                }
+            }
+        }
+        for (i, tid, _wealth) in wills {
+            if let Some(t) = self.tribes.iter_mut().find(|t| t.id == tid) {
+                let estate = beings.wealth[i]
+                    + beings.food_inv[i] * 0.4
+                    + beings.goods_inv[i] * 0.8
+                    + beings.wood_inv[i] * 0.5
+                    + beings.ore_inv[i] * 0.6;
+                t.materials = (t.materials + estate * 0.4).min(4000.0);
+                t.food_stock = (t.food_stock + beings.food_inv[i]).min(4000.0);
+                t.goods_stock = (t.goods_stock + beings.goods_inv[i]).min(4000.0);
+                t.wood_stock = (t.wood_stock + beings.wood_inv[i]).min(4000.0);
+                t.ore_stock = (t.ore_stock + beings.ore_inv[i]).min(4000.0);
+                beings.wealth[i] = 0.0;
+                beings.food_inv[i] = 0.0;
+                beings.goods_inv[i] = 0.0;
+                beings.wood_inv[i] = 0.0;
+                beings.ore_inv[i] = 0.0;
+                beings.has_will[i] = true;
+                self.social_stats.wills += 1;
+                let word = t.language.surface(act_term(SpeechAct::Will));
+                let message = format!(
+                    "{} #{} left a will ({}) to {}: {:.1} estate",
+                    beings.names[i], beings.ids[i], word, t.name, estate
+                );
+                // Defer the log write until the mutable tribe borrow ends.
+                will_msgs.push(message);
+            }
+        }
+        for message in will_msgs {
+            self.push_social(year, message);
+        }
+
+        // War raids are a real material cost, not a cosmetic flag.
+        let mut raids: Vec<(u32, u32)> = Vec::new();
+        for r in &self.relations {
+            if r.at_war && (year * 365.25 - r.last_raid_day).abs() > 28.0 {
+                raids.push((r.a, r.b));
+            }
+        }
+        for (a, b) in raids {
+            let (src, dst) = if self.rng.gen_bool(0.5) {
+                (a, b)
+            } else {
+                (b, a)
+            };
+            let src_idx = self.tribes.iter().position(|t| t.id == src);
+            let dst_idx = self.tribes.iter().position(|t| t.id == dst);
+            if let (Some(si), Some(di)) = (src_idx, dst_idx) {
+                let stolen_food = self.tribes[di].food_stock.min(9.0);
+                let stolen_goods = self.tribes[di].goods_stock.min(4.0);
+                self.tribes[di].food_stock -= stolen_food;
+                self.tribes[di].goods_stock -= stolen_goods;
+                self.tribes[si].food_stock =
+                    (self.tribes[si].food_stock + stolen_food * 0.7).min(4000.0);
+                self.tribes[si].goods_stock =
+                    (self.tribes[si].goods_stock + stolen_goods * 0.7).min(4000.0);
+                self.tribes[di].approval = (self.tribes[di].approval - 0.035).max(0.05);
+                self.social_stats.raids += 1;
+                let name_a = self.tribes[si].name.clone();
+                let name_b = self.tribes[di].name.clone();
+                self.push_social(
+                    year,
+                    format!("⚔ {} raided {} and seized supplies", name_a, name_b),
+                );
+            }
+            if let Some(pos) = self
+                .relations
+                .iter()
+                .position(|r| (r.a == a && r.b == b) || (r.a == b && r.b == a))
+            {
+                self.relations[pos].last_raid_day = year * 365.25;
+            }
+        }
+
+        if !ready {
+            return;
+        }
+
+        // One diplomatic exchange per tribe per social tick. The speaker is
+        // chosen by the brain's dialogue drive, personality, and role.
+        let mut events: Vec<(u32, u32, SpeechAct, Concept, i16, f32)> = Vec::new();
+        for t in &self.tribes {
+            let target = self.tribes.iter().filter(|o| o.id != t.id).min_by(|a, b| {
+                let da = SpatialGrid::wrapped_dx(t.center_x, a.center_x).powi(2)
+                    + (t.center_y - a.center_y).powi(2);
+                let db = SpatialGrid::wrapped_dx(t.center_x, b.center_x).powi(2)
+                    + (t.center_y - b.center_y).powi(2);
+                da.total_cmp(&db)
+            });
+            let Some(target) = target else { continue };
+            let rel = self.get_relation(t.id, target.id);
+            let mut best: Option<(usize, f32)> = None;
+            for i in 0..beings.len() {
+                if beings.tribe_id[i] != Some(t.id) {
+                    continue;
+                }
+                let drive = beings.last_outputs[i][10] * 0.7
+                    + if beings.personality[i] == Personality::Social {
+                        0.3
+                    } else {
+                        0.0
+                    }
+                    + if t.leader_id == Some(beings.ids[i]) {
+                        0.2
+                    } else {
+                        0.0
+                    };
+                if best.map(|(_, d)| drive > d).unwrap_or(true) {
+                    best = Some((i, drive));
+                }
+            }
+            let Some((speaker_idx, _)) = best else {
+                continue;
+            };
+            let speaker_personality = beings.personality[speaker_idx];
+            let ready_for_peace = rel.at_war
+                && (t.food_stock < 18.0
+                    || t.member_count < 8
+                    || target.member_count < 8
+                    || rel.wars > 1);
+            let act =
+                act_for_personality(speaker_personality, rel.at_war, rel.trust, ready_for_peace);
+            let topic = if rel.at_war {
+                Concept::Peace
+            } else if t.food_stock < 25.0 {
+                Concept::Food
+            } else if t.known_discoveries != target.known_discoveries {
+                Concept::Knowledge
+            } else {
+                Concept::Wealth
+            };
+            let value = if act == SpeechAct::Offer {
+                (t.food_stock * 0.08).clamp(1.0, 12.0).round() as i16
+            } else {
+                0
+            };
+            let comprehension = t.language.comprehension(&target.language);
+            events.push((t.id, target.id, act, topic, value, comprehension));
+        }
+
+        for (from_id, to_id, act, topic, value, comprehension) in events {
+            let Some(from_idx) = self.tribes.iter().position(|t| t.id == from_id) else {
+                continue;
+            };
+            let Some(to_idx) = self.tribes.iter().position(|t| t.id == to_id) else {
+                continue;
+            };
+            if from_idx == to_idx {
+                continue;
+            }
+            let speaker_name = self.tribes[from_idx].name.clone();
+            let target_name = self.tribes[to_idx].name.clone();
+            let words = {
+                let lang = &self.tribes[from_idx].language;
+                [
+                    lang.term_word(act_term(act)),
+                    lang.term_word(concept_term(topic)),
+                    u16::MAX,
+                ]
+            };
+            let utterance = Utterance {
+                speaker_tribe: from_id,
+                target_tribe: to_id,
+                act,
+                topic,
+                value,
+                comprehension,
+                words,
+            };
+            self.last_utterance = Some(utterance);
+            self.tribes[from_idx].language.speakers += 1;
+            if comprehension < 0.22 {
+                // They are speaking different dialects; they learn a little
+                // from the attempt but the act does not yet land.
+                let to_lang = self.tribes[to_idx].language.clone();
+                let learned = self.tribes[from_idx]
+                    .language
+                    .learn_from(&to_lang, 1, &mut self.rng);
+                let from_lang = self.tribes[from_idx].language.clone();
+                let learned_back =
+                    self.tribes[to_idx]
+                        .language
+                        .learn_from(&from_lang, 1, &mut self.rng);
+                self.social_stats.utterances += 1;
+                self.push_social(
+                    year,
+                    format!(
+                        "{} → {}: \"{}\" ({}) — not understood; learned {} + {} terms",
+                        speaker_name,
+                        target_name,
+                        utterance.surface_text(),
+                        utterance.meaning_text(),
+                        learned,
+                        learned_back
+                    ),
+                );
+                continue;
+            }
+            self.tribes[to_idx].language.understand(comprehension);
+            let from_lang = self.tribes[from_idx].language.clone();
+            let learned = self.tribes[to_idx]
+                .language
+                .learn_from(&from_lang, 3, &mut self.rng);
+            if learned == 0 && self.rng.gen_bool(0.35) {
+                self.tribes[to_idx].language.drift(&mut self.rng);
+            }
+            self.social_stats.utterances += 1;
+            if comprehension > 0.35 {
+                self.social_stats.understood += 1;
+            }
+            let accepted =
+                comprehension > 0.35 && self.rng.gen_bool((0.35 + comprehension * 0.5) as f64);
+
+            match act {
+                SpeechAct::DeclareWar if accepted => {
+                    let rel = self.relation_mut(from_id, to_id);
+                    rel.at_war = true;
+                    rel.wars += 1;
+                    rel.trust = (rel.trust - 0.45).max(0.0);
+                    self.social_stats.wars += 1;
+                    self.push_social(
+                        year,
+                        format!(
+                            "⚔ {} declared war on {} ({})",
+                            speaker_name,
+                            target_name,
+                            utterance.meaning_text()
+                        ),
+                    );
+                }
+                SpeechAct::ProposePeace if accepted => {
+                    let rel = self.relation_mut(from_id, to_id);
+                    rel.at_war = false;
+                    rel.truce_days = 160.0;
+                    rel.trust = (rel.trust + 0.25).min(1.0);
+                    self.social_stats.peaces += 1;
+                    self.push_social(
+                        year,
+                        format!("🕊 {} and {} agreed to a truce", speaker_name, target_name),
+                    );
+                }
+                SpeechAct::Gift | SpeechAct::Offer if accepted => {
+                    let amount = value.max(2) as f32;
+                    let food = self.tribes[from_idx].food_stock.min(amount);
+                    if food > 0.5 {
+                        self.tribes[from_idx].food_stock -= food;
+                        self.tribes[to_idx].food_stock =
+                            (self.tribes[to_idx].food_stock + food).min(4000.0);
+                        self.social_stats.gifts += 1;
+                        let trust = (self.get_relation(from_id, to_id).trust + 0.08).min(1.0);
+                        self.relation_mut(from_id, to_id).trust = trust;
+                        self.push_social(
+                            year,
+                            format!(
+                                "🎁 {} sent {:.0} food to {}",
+                                speaker_name, food, target_name
+                            ),
+                        );
+                    }
+                }
+                SpeechAct::Teach | SpeechAct::Discuss if accepted => {
+                    let src_mask = self.tribes[from_idx].known_discoveries;
+                    let dst_mask = self.tribes[to_idx].known_discoveries;
+                    let missing = src_mask & !dst_mask;
+                    if missing != 0 {
+                        let bit = 1u16 << missing.trailing_zeros();
+                        if let Some(d) = Discovery::ALL.iter().find(|&&d| d as u16 == bit) {
+                            if (dst_mask & d.prereq_mask()) == d.prereq_mask() {
+                                self.tribes[to_idx].known_discoveries |= bit;
+                                self.social_stats.teachings += 1;
+                                self.push_social(
+                                    year,
+                                    format!(
+                                        "📖 {} taught {} ({})",
+                                        speaker_name,
+                                        d.name(),
+                                        target_name
+                                    ),
+                                );
+                            }
+                        }
+                    }
+                }
+                SpeechAct::Threaten if accepted => {
+                    let trust = (self.get_relation(from_id, to_id).trust - 0.10).max(0.0);
+                    self.relation_mut(from_id, to_id).trust = trust;
+                }
+                _ => {}
+            }
+            self.push_social(
+                year,
+                format!(
+                    "{} → {}: \"{}\" ({}) [{}%]",
+                    speaker_name,
+                    target_name,
+                    utterance.surface_text(),
+                    utterance.meaning_text(),
+                    (comprehension * 100.0).round() as u32
+                ),
+            );
+        }
+
+        // Report shared vocabulary, not just utterance counts.
+        let mut shared = 0.0;
+        let mut pairs = 0.0;
+        for a in &self.tribes {
+            for b in &self.tribes {
+                if a.id < b.id {
+                    shared += a.language.comprehension(&b.language) as f64;
+                    pairs += 1.0;
+                }
+            }
+        }
+        self.social_stats.shared_terms = if pairs > 0.0 {
+            (shared / pairs) as f32
+        } else {
+            0.0
+        };
     }
 
     fn step_caravans(&mut self, planet: &mut Planet, dt_days: f32, year: f64) {
@@ -821,6 +1322,15 @@ impl CivilizationSystem {
         self.caravans = kept;
 
         for c in arrived {
+            if self.get_relation(c.from_tribe, c.to_tribe).at_war {
+                self.push_trade_log(
+                    year,
+                    format!("Caravan {} -> {} turned back: war", c.from_name, c.to_name),
+                );
+                continue;
+            }
+            let mut payment_ore = 0.0_f32;
+            let mut payment_goods = 0.0_f32;
             if let Some(dest) = self.tribes.iter_mut().find(|t| t.id == c.to_tribe) {
                 match c.cargo {
                     TradeCargo::Food => dest.food_stock = (dest.food_stock + c.amount).min(4000.0),
@@ -828,28 +1338,52 @@ impl CivilizationSystem {
                         dest.ore_stock = (dest.ore_stock + c.amount).min(4000.0);
                         dest.materials = (dest.materials + c.amount * 0.5).min(4000.0);
                     }
-                    TradeCargo::Goods => dest.goods_stock = (dest.goods_stock + c.amount).min(4000.0),
+                    TradeCargo::Goods => {
+                        dest.goods_stock = (dest.goods_stock + c.amount).min(4000.0)
+                    }
                 }
+                // Pay with what the destination can actually spare. No value
+                // is created out of thin air at the end of the route.
+                payment_ore = dest.ore_stock.min(c.amount * 0.35);
+                dest.ore_stock -= payment_ore;
+                payment_goods = dest.goods_stock.min(c.amount * 0.25);
+                dest.goods_stock -= payment_goods;
                 if c.knowledge_bit != 0 {
-                    dest.known_discoveries |= c.knowledge_bit;
-                    if dest.schools > 0 {
-                        dest.archived_discoveries |= c.knowledge_bit;
+                    if let Some(d) = Discovery::ALL
+                        .iter()
+                        .find(|&&d| d as u16 == c.knowledge_bit)
+                    {
+                        if (dest.known_discoveries & d.prereq_mask()) == d.prereq_mask() {
+                            dest.known_discoveries |= c.knowledge_bit;
+                            if dest.schools > 0 {
+                                dest.archived_discoveries |= c.knowledge_bit;
+                            }
+                        }
                     }
                 }
             }
             if let Some(src) = self.tribes.iter_mut().find(|t| t.id == c.from_tribe) {
-                src.food_stock = (src.food_stock + 4.5).min(4000.0);
-                src.goods_stock = (src.goods_stock + 2.5).min(4000.0);
+                src.ore_stock = (src.ore_stock + payment_ore).min(4000.0);
+                src.goods_stock = (src.goods_stock + payment_goods).min(4000.0);
             }
             self.total_caravan_trades += 1;
             self.push_trade_log(
                 year,
-                format!("Caravan: {} -> {} delivered {:.0} {}", c.from_name, c.to_name, c.amount, c.cargo.name()),
+                format!(
+                    "Caravan: {} -> {} delivered {:.0} {} for {:.0} ore/{:.0} goods",
+                    c.from_name,
+                    c.to_name,
+                    c.amount,
+                    c.cargo.name(),
+                    payment_ore,
+                    payment_goods
+                ),
             );
         }
 
         self.caravan_spawn_cooldown -= dt_days;
-        if self.caravan_spawn_cooldown <= 0.0 && self.tribes.len() >= 2 && self.caravans.len() < 12 {
+        if self.caravan_spawn_cooldown <= 0.0 && self.tribes.len() >= 2 && self.caravans.len() < 12
+        {
             self.caravan_spawn_cooldown = 16.0;
             let tc = self.tribes.len();
             let a_idx = self.rng.gen_range(0..tc);
@@ -864,6 +1398,10 @@ impl CivilizationSystem {
                 self.tribes[a_idx].known_discoveries,
                 self.tribes[b_idx].known_discoveries,
             );
+            if self.get_relation(from_id, to_id).at_war {
+                self.caravan_spawn_cooldown = 4.0;
+                return;
+            }
             let mut chosen: Option<(TradeCargo, f32)> = None;
             {
                 let src = &mut self.tribes[a_idx];
@@ -880,7 +1418,11 @@ impl CivilizationSystem {
             }
             if let Some((cargo, amount)) = chosen {
                 let diff = fdisc & !tdisc;
-                let kbit = if diff != 0 { 1u16 << diff.trailing_zeros() } else { 0 };
+                let kbit = if diff != 0 {
+                    1u16 << diff.trailing_zeros()
+                } else {
+                    0
+                };
                 let cid = self.next_caravan_id;
                 self.next_caravan_id += 1;
                 self.caravans.push(TradeCaravan {
@@ -1001,8 +1543,12 @@ impl CivilizationSystem {
                     labs: 0,
                     markets: 0,
                     has_launchpad: false,
+                    language: TribeLanguage::new(&mut self.rng),
                 });
-                self.push_log(year, format!("Village '{}' ({}) founded", name, culture.name()));
+                self.push_log(
+                    year,
+                    format!("Village '{}' ({}) founded", name, culture.name()),
+                );
                 break;
             }
         }

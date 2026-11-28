@@ -94,7 +94,8 @@ impl HazardsSystem {
         if self.event_log.len() >= 32 {
             self.event_log.pop_front();
         }
-        self.event_log.push_back(WorldEventLog { year, message: msg });
+        self.event_log
+            .push_back(WorldEventLog { year, message: msg });
     }
 
     pub fn spawn_disaster(&mut self, planet: &Planet, kind: DisasterKind, year: f64) {
@@ -114,7 +115,13 @@ impl HazardsSystem {
         let (radius, duration, intensity, vx, vy) = match kind {
             DisasterKind::Volcano => (42.0, 45.0, 0.95, 0.0, 0.0),
             DisasterKind::Drought => (84.0, 75.0, 0.70, 0.18, 0.0),
-            DisasterKind::Blizzard => (74.0, 50.0, 0.80, self.rng.gen_range(-1.1..1.1), self.rng.gen_range(-0.5..0.5)),
+            DisasterKind::Blizzard => (
+                74.0,
+                50.0,
+                0.80,
+                self.rng.gen_range(-1.1..1.1),
+                self.rng.gen_range(-0.5..0.5),
+            ),
             DisasterKind::Meteor => (58.0, 22.0, 1.00, 0.0, 0.0),
         };
 
@@ -140,11 +147,7 @@ impl HazardsSystem {
         let id = self.next_strain_id;
         self.next_strain_id += 1;
         let prefixes = ["Blight", "Fever", "Pox", "Spore", "Plague", "Flu"];
-        let name = format!(
-            "{}-{}",
-            prefixes[(id as usize) % prefixes.len()],
-            id
-        );
+        let name = format!("{}-{}", prefixes[(id as usize) % prefixes.len()], id);
         let strain = PathogenStrain {
             id,
             name: name.clone(),
@@ -224,15 +227,18 @@ impl HazardsSystem {
                     match d.kind {
                         DisasterKind::Volcano | DisasterKind::Meteor => {
                             planet.temp[idx] += 36.0 * falloff * d.intensity;
-                            planet.biomass[idx] = (planet.biomass[idx] - 0.30 * falloff * dt_days).max(0.0);
+                            planet.biomass[idx] =
+                                (planet.biomass[idx] - 0.30 * falloff * dt_days).max(0.0);
                         }
                         DisasterKind::Drought => {
                             planet.temp[idx] += 14.0 * falloff * d.intensity;
-                            planet.biomass[idx] = (planet.biomass[idx] - 0.07 * falloff * dt_days).max(0.0);
+                            planet.biomass[idx] =
+                                (planet.biomass[idx] - 0.07 * falloff * dt_days).max(0.0);
                         }
                         DisasterKind::Blizzard => {
                             planet.temp[idx] -= 26.0 * falloff * d.intensity;
-                            planet.biomass[idx] = (planet.biomass[idx] - 0.03 * falloff * dt_days).max(0.0);
+                            planet.biomass[idx] =
+                                (planet.biomass[idx] - 0.03 * falloff * dt_days).max(0.0);
                         }
                     }
                 }

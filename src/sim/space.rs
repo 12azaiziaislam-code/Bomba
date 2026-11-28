@@ -26,10 +26,10 @@ impl MissionKind {
 
     pub fn target_body_index(self) -> usize {
         match self {
-            MissionKind::MoonOutpost => 4,      // Moon
-            MissionKind::MarsColony => 5,       // Mars
-            MissionKind::AsteroidMine => 6,     // Jupiter
-            MissionKind::GasGiantStation => 7,  // Saturn
+            MissionKind::MoonOutpost => 4,     // Moon
+            MissionKind::MarsColony => 5,      // Mars
+            MissionKind::AsteroidMine => 6,    // Jupiter
+            MissionKind::GasGiantStation => 7, // Saturn
         }
     }
 }
@@ -150,7 +150,8 @@ impl SpaceProgram {
         if self.space_log.len() >= 24 {
             self.space_log.pop_front();
         }
-        self.space_log.push_back(format!("[Yr {:.1}] {}", year, msg));
+        self.space_log
+            .push_back(format!("[Yr {:.1}] {}", year, msg));
     }
 
     pub fn moon_terraforming(&self) -> f32 {
@@ -265,7 +266,12 @@ impl SpaceProgram {
 
                     self.push_log(
                         year,
-                        format!("🚀 {} launched '{}' toward {}!", tribe.name, kind.name(), target_name),
+                        format!(
+                            "🚀 {} launched '{}' toward {}!",
+                            tribe.name,
+                            kind.name(),
+                            target_name
+                        ),
                     );
                     break;
                 }
@@ -305,15 +311,30 @@ impl SpaceProgram {
                     let col = &mut self.colonies[col_idx];
                     col.population += ship.colonists as f64;
                     col.domes += 1;
-                    (col.surface_x, col.surface_y, col.color, col.domes, col.name.clone())
+                    (
+                        col.surface_x,
+                        col.surface_y,
+                        col.color,
+                        col.domes,
+                        col.name.clone(),
+                    )
                 };
                 let ang = self.rng.gen_range(0.0..std::f32::consts::TAU);
                 let dist = self.rng.gen_range(8.0..26.0);
                 let bx = (sx + ang.cos() * dist).rem_euclid(OFFWORLD_W as f32);
                 let by = (sy + ang.sin() * dist).clamp(12.0, (OFFWORLD_H - 12) as f32);
                 if b_idx == 4 {
-                    let bkind = if domes % 3 == 0 { OffworldBldKind::ResearchLab } else { OffworldBldKind::Biodome };
-                    self.moon_buildings.push(OffworldBuilding { kind: bkind, x: bx, y: by, color: col_rgb });
+                    let bkind = if domes % 3 == 0 {
+                        OffworldBldKind::ResearchLab
+                    } else {
+                        OffworldBldKind::Biodome
+                    };
+                    self.moon_buildings.push(OffworldBuilding {
+                        kind: bkind,
+                        x: bx,
+                        y: by,
+                        color: col_rgb,
+                    });
                     self.spawn_offworld_colonists(4, sx, sy, col_rgb, 6);
                 } else if b_idx == 5 {
                     let bkind = if domes % 3 == 0 {
@@ -323,10 +344,18 @@ impl SpaceProgram {
                     } else {
                         OffworldBldKind::Biodome
                     };
-                    self.mars_buildings.push(OffworldBuilding { kind: bkind, x: bx, y: by, color: col_rgb });
+                    self.mars_buildings.push(OffworldBuilding {
+                        kind: bkind,
+                        x: bx,
+                        y: by,
+                        color: col_rgb,
+                    });
                     self.spawn_offworld_colonists(5, sx, sy, col_rgb, 6);
                 }
-                let msg = format!("🛰 Supply ship '{}' expanded {} on {}", ship.name, cname, body_name);
+                let msg = format!(
+                    "🛰 Supply ship '{}' expanded {} on {}",
+                    ship.name, cname, body_name
+                );
                 self.push_log(year, msg);
             } else {
                 let cid = self.next_colony_id;
@@ -336,13 +365,38 @@ impl SpaceProgram {
                 let sy = self.rng.gen_range(35.0..(OFFWORLD_H - 35) as f32);
 
                 if b_idx == 4 {
-                    self.moon_buildings.push(OffworldBuilding { kind: OffworldBldKind::LandingPad, x: sx, y: sy, color: ship.color });
-                    self.moon_buildings.push(OffworldBuilding { kind: OffworldBldKind::Biodome, x: sx + 8.0, y: sy - 4.0, color: ship.color });
+                    self.moon_buildings.push(OffworldBuilding {
+                        kind: OffworldBldKind::LandingPad,
+                        x: sx,
+                        y: sy,
+                        color: ship.color,
+                    });
+                    self.moon_buildings.push(OffworldBuilding {
+                        kind: OffworldBldKind::Biodome,
+                        x: sx + 8.0,
+                        y: sy - 4.0,
+                        color: ship.color,
+                    });
                     self.spawn_offworld_colonists(4, sx, sy, ship.color, 14);
                 } else if b_idx == 5 {
-                    self.mars_buildings.push(OffworldBuilding { kind: OffworldBldKind::LandingPad, x: sx, y: sy, color: ship.color });
-                    self.mars_buildings.push(OffworldBuilding { kind: OffworldBldKind::Biodome, x: sx + 8.0, y: sy - 4.0, color: ship.color });
-                    self.mars_buildings.push(OffworldBuilding { kind: OffworldBldKind::TerraTower, x: sx - 8.0, y: sy + 5.0, color: ship.color });
+                    self.mars_buildings.push(OffworldBuilding {
+                        kind: OffworldBldKind::LandingPad,
+                        x: sx,
+                        y: sy,
+                        color: ship.color,
+                    });
+                    self.mars_buildings.push(OffworldBuilding {
+                        kind: OffworldBldKind::Biodome,
+                        x: sx + 8.0,
+                        y: sy - 4.0,
+                        color: ship.color,
+                    });
+                    self.mars_buildings.push(OffworldBuilding {
+                        kind: OffworldBldKind::TerraTower,
+                        x: sx - 8.0,
+                        y: sy + 5.0,
+                        color: ship.color,
+                    });
                     self.spawn_offworld_colonists(5, sx, sy, ship.color, 14);
                 }
 
@@ -361,7 +415,10 @@ impl SpaceProgram {
                     terraforming: 0.03,
                     science_output: 1.5,
                 });
-                self.push_log(year, format!("🪐 Colony '{}' established on {}!", cname, body_name));
+                self.push_log(
+                    year,
+                    format!("🪐 Colony '{}' established on {}!", cname, body_name),
+                );
             }
         }
 
@@ -376,7 +433,8 @@ impl SpaceProgram {
                 col.domes += 1;
             }
             if matches!(col.body_idx, 4 | 5) && col.terraforming < 1.0 {
-                col.terraforming = (col.terraforming + 0.00011 * dt_days * (col.domes as f32)).min(1.0);
+                col.terraforming =
+                    (col.terraforming + 0.00011 * dt_days * (col.domes as f32)).min(1.0);
                 let body = &mut solar.bodies[col.body_idx];
                 body.habitability = (body.habitability + 0.00008 * dt_days).min(0.95);
                 if col.body_idx == 5 && body.mean_temp_c < 14.0 {
@@ -388,7 +446,11 @@ impl SpaceProgram {
 
         // Animate off-world astronauts walking on Moon & Mars surfaces!
         let step_dt = dt_days.min(0.5);
-        for c in self.moon_colonists.iter_mut().chain(self.mars_colonists.iter_mut()) {
+        for c in self
+            .moon_colonists
+            .iter_mut()
+            .chain(self.mars_colonists.iter_mut())
+        {
             let dx = c.home_x - c.x;
             let dy = c.home_y - c.y;
             if dx * dx + dy * dy > 32.0 * 32.0 {
@@ -396,7 +458,9 @@ impl SpaceProgram {
                 c.vx = dx / len;
                 c.vy = dy / len;
             } else {
-                let h = ((c.id.wrapping_mul(2654435761) ^ (c.walk_phase.to_bits() as u64)) & 1023) as f32 / 1024.0;
+                let h = ((c.id.wrapping_mul(2654435761) ^ (c.walk_phase.to_bits() as u64)) & 1023)
+                    as f32
+                    / 1024.0;
                 let rot = (h - 0.5) * 0.35;
                 let (s, cs) = rot.sin_cos();
                 let nvx = c.vx * cs - c.vy * s;
@@ -410,8 +474,19 @@ impl SpaceProgram {
         }
     }
 
-    fn spawn_offworld_colonists(&mut self, body_idx: usize, sx: f32, sy: f32, color: [u8; 3], count: usize) {
-        let target = if body_idx == 4 { &mut self.moon_colonists } else { &mut self.mars_colonists };
+    fn spawn_offworld_colonists(
+        &mut self,
+        body_idx: usize,
+        sx: f32,
+        sy: f32,
+        color: [u8; 3],
+        count: usize,
+    ) {
+        let target = if body_idx == 4 {
+            &mut self.moon_colonists
+        } else {
+            &mut self.mars_colonists
+        };
         if target.len() >= 180 {
             return;
         }
@@ -436,6 +511,9 @@ impl SpaceProgram {
     }
 
     pub fn total_space_population(&self) -> usize {
-        self.colonies.iter().map(|c| c.population.round() as usize).sum()
+        self.colonies
+            .iter()
+            .map(|c| c.population.round() as usize)
+            .sum()
     }
 }

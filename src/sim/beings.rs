@@ -1,10 +1,8 @@
-use crate::sim::brain::{Discovery, NeuralBrain, NUM_OUTPUTS};
+use crate::sim::brain::{Discovery, NeuralBrain, NUM_INPUTS, NUM_OUTPUTS};
 use crate::sim::civilization::{CitizenRole, CultureStyle, TechEra};
 use crate::sim::fauna::{FaunaWorld, SpatialGrid};
 use crate::sim::hazards::HazardsSystem;
-use crate::sim::language::{
-    quantize_word, CommContext, LanguageTracker, Lexicon, WordEntryStats,
-};
+use crate::sim::language::{quantize_word, CommContext, LanguageTracker, Lexicon, WordEntryStats};
 use crate::sim::planet::{Biome, Planet, GRID_H, GRID_W};
 use crate::ui::pixel_sprites::ReactionEmote;
 use rand::rngs::StdRng;
@@ -15,9 +13,9 @@ use std::f32::consts::TAU;
 use std::time::Instant;
 
 const FIRST_NAMES: [&str; 32] = [
-    "Arin", "Lyra", "Tarek", "Nora", "Kael", "Zara", "Sora", "Vael", "Mira", "Omar", "Elia", "Rami",
-    "Dara", "Yuna", "Zayd", "Lina", "Cael", "Maya", "Orin", "Hana", "Jude", "Rhea", "Sami", "Tala",
-    "Nilo", "Eira", "Bram", "Kira", "Aiden", "Leila", "Idris", "Nadia",
+    "Arin", "Lyra", "Tarek", "Nora", "Kael", "Zara", "Sora", "Vael", "Mira", "Omar", "Elia",
+    "Rami", "Dara", "Yuna", "Zayd", "Lina", "Cael", "Maya", "Orin", "Hana", "Jude", "Rhea", "Sami",
+    "Tala", "Nilo", "Eira", "Bram", "Kira", "Aiden", "Leila", "Idris", "Nadia",
 ];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -127,6 +125,8 @@ pub struct BeingSnapshot {
     pub spoken_ctx: CommContext,
     pub heard_word: Option<u8>,
     pub heard_meaning: f32,
+    pub heard_trust: f32,
+    pub social_need: f32,
     pub mem_food_str: f32,
     pub food_eaten: f32,
     pub prey_hunted: u32,
@@ -174,6 +174,13 @@ struct BeingDecision {
     going_to_school: bool,
     harvest_drive: f32,
     invent_teach_drive: f32,
+    dialogue_drive: f32,
+    dialogue_topic: f32,
+    give_drive: f32,
+    fight_flee: f32,
+    migrate_drive: f32,
+    rest_drive: f32,
+    freshly_thought: bool,
     outputs: [f32; NUM_OUTPUTS],
 }
 
@@ -203,8 +210,10 @@ impl BeingSpatialGrid {
         self.next.resize(xs.len(), -1);
         self.next.fill(-1);
         for i in 0..xs.len() {
-            let cx = ((xs[i] / self.cell_size).floor() as i32).rem_euclid(self.cols as i32) as usize;
-            let cy = ((ys[i] / self.cell_size).floor() as i32).clamp(0, (self.rows - 1) as i32) as usize;
+            let cx =
+                ((xs[i] / self.cell_size).floor() as i32).rem_euclid(self.cols as i32) as usize;
+            let cy =
+                ((ys[i] / self.cell_size).floor() as i32).clamp(0, (self.rows - 1) as i32) as usize;
             let cell = cy * self.cols + cx;
             self.next[i] = self.heads[cell];
             self.heads[cell] = i as i32;
@@ -304,6 +313,8 @@ pub struct BeingsWorld {
     pub spoken_ctx: Vec<CommContext>,
     pub heard_word: Vec<Option<u8>>,
     pub heard_meaning: Vec<f32>,
+    pub heard_trust: Vec<f32>,
+    pub social_need: Vec<f32>,
     pub mem_food_x: Vec<f32>,
     pub mem_food_y: Vec<f32>,
     pub mem_food_str: Vec<f32>,
@@ -328,6 +339,7 @@ pub struct BeingsWorld {
     pub school_archive_mask: Vec<u16>,
     pub discoveries: Vec<u16>,
     pub build_intent: Vec<bool>,
+    pub has_will: Vec<bool>,
     pub emote: Vec<ReactionEmote>,
     pub emote_timer: Vec<f32>,
 
@@ -371,6 +383,13 @@ pub struct BeingsWorld {
     pub signaling_ratio: f32,
     pub last_step_ms: f32,
     pub nursery_enabled: bool,
+    /// Camera focus used for cognition LOD: (x, y, radius in tiles).
+    pub cognition_focus: (f32, f32, f32),
+    pub step_count: u64,
+    pub full_think_count: usize,
+    pub skipped_think_count: usize,
+    pub avg_social_need: f32,
+    pub avg_heard_trust: f32,
 }
 
 impl BeingsWorld {
@@ -397,6 +416,8 @@ impl BeingsWorld {
             spoken_ctx: Vec::with_capacity(2048),
             heard_word: Vec::with_capacity(2048),
             heard_meaning: Vec::with_capacity(2048),
+            heard_trust: Vec::with_capacity(2048),
+            social_need: Vec::with_capacity(2048),
             mem_food_x: Vec::with_capacity(2048),
             mem_food_y: Vec::with_capacity(2048),
             mem_food_str: Vec::with_capacity(2048),
@@ -417,6 +438,7 @@ impl BeingsWorld {
             school_archive_mask: Vec::with_capacity(2048),
             discoveries: Vec::with_capacity(2048),
             build_intent: Vec::with_capacity(2048),
+            has_will: Vec::with_capacity(2048),
             emote: Vec::with_capacity(2048),
             emote_timer: Vec::with_capacity(2048),
             tribe_id: Vec::with_capacity(2048),
@@ -454,6 +476,12 @@ impl BeingsWorld {
             signaling_ratio: 0.0,
             last_step_ms: 0.0,
             nursery_enabled: true,
+            cognition_focus: (GRID_W as f32 * 0.5, GRID_H as f32 * 0.5, 1_000_000.0),
+            step_count: 0,
+            full_think_count: 0,
+            skipped_think_count: 0,
+            avg_social_need: 0.35,
+            avg_heard_trust: 0.5,
         };
         w.spawn_proto_beings(planet, initial_count);
         w.recompute_stats();
@@ -499,8 +527,24 @@ impl BeingsWorld {
                 let ang = self.rng.gen_range(0.0..TAU);
                 let name = FIRST_NAMES[self.rng.gen_range(0..FIRST_NAMES.len())].to_string();
                 self.push_being(
-                    name, pers, cult, TechEra::StoneAndFire, px, py, ang, 88.0, 125.0, 1, g, b, lex,
-                    0.0, 0, None, None, "Awakened with zero technology".to_string(),
+                    name,
+                    pers,
+                    cult,
+                    TechEra::StoneAndFire,
+                    px,
+                    py,
+                    ang,
+                    88.0,
+                    125.0,
+                    1,
+                    g,
+                    b,
+                    lex,
+                    0.0,
+                    0,
+                    None,
+                    None,
+                    "Awakened with zero technology".to_string(),
                 );
                 spawned += 1;
             }
@@ -556,6 +600,13 @@ impl BeingsWorld {
         self.spoken_ctx.push(CommContext::Gather);
         self.heard_word.push(None);
         self.heard_meaning.push(0.0);
+        self.heard_trust.push(0.5);
+        self.social_need
+            .push(if personality == Personality::Social {
+                0.55
+            } else {
+                0.35
+            });
         self.mem_food_x.push(px);
         self.mem_food_y.push(py);
         self.mem_food_str.push(0.0);
@@ -576,6 +627,7 @@ impl BeingsWorld {
         self.school_archive_mask.push(0);
         self.discoveries.push(discoveries);
         self.build_intent.push(false);
+        self.has_will.push(false);
         self.emote.push(ReactionEmote::None);
         self.emote_timer.push(0.0);
         self.tribe_id.push(tribe_id);
@@ -599,9 +651,13 @@ impl BeingsWorld {
         hazards: &mut HazardsSystem,
         dt_days: f32,
         year: f64,
+        day_phase: f32,
         max_beings: usize,
     ) {
         let t0 = Instant::now();
+        self.step_count = self.step_count.wrapping_add(1);
+        self.full_think_count = 0;
+        self.skipped_think_count = 0;
         let n = self.ids.len();
         if n == 0 {
             if self.nursery_enabled {
@@ -667,6 +723,14 @@ impl BeingsWorld {
         let fsp = &fauna.species;
         let planet_ref: &Planet = planet;
         let hazards_ref: &HazardsSystem = hazards;
+        let last_outputs = &self.last_outputs;
+        let social_needs = &self.social_need;
+        let heard_trusts = &self.heard_trust;
+        let has_tools = &self.has_tool;
+        let wealths = &self.wealth;
+        let (focus_x, focus_y, focus_radius) = self.cognition_focus;
+        let focus_r2 = focus_radius * focus_radius;
+        let tick = self.step_count;
 
         let mut decisions: Vec<BeingDecision> = Vec::with_capacity(n);
         self.brains
@@ -677,6 +741,65 @@ impl BeingsWorld {
                 let qy = ys[i];
                 let ang = angles[i];
                 let range = genomes[i].sensor_range;
+
+                // Cognition LOD: agents near the camera think every tick,
+                // distant agents refresh their brain every 2-4 ticks and keep
+                // acting on their last intention. This is the main safeguard
+                // that lets the population grow without melting the CPU.
+                let dxf = SpatialGrid::wrapped_dx(qx, focus_x);
+                let dyf = qy - focus_y;
+                let d2f = dxf * dxf + dyf * dyf;
+                let interval = if d2f <= focus_r2 {
+                    1
+                } else if d2f <= focus_r2 * 4.0 {
+                    2
+                } else if d2f <= focus_r2 * 16.0 {
+                    4
+                } else {
+                    8
+                };
+                let due = ((tick as usize).wrapping_add(i) & (interval - 1)) == 0;
+                if !due {
+                    let out = last_outputs[i];
+                    let sprint = out[3] > 0.35 && energies[i] > 20.0;
+                    let mut base_speed =
+                        (out[1] * 0.55 + 0.55).clamp(0.15, 1.15) * 9.0 * genomes[i].speed_gene;
+                    if infected[i].is_some() {
+                        base_speed *= 0.82;
+                    }
+                    let speed = if sprint { base_speed * 1.6 } else { base_speed };
+                    return BeingDecision {
+                        angle: wrap_angle(ang + out[0] * 2.8 * sim_dt),
+                        speed,
+                        eat_hunt: out[2],
+                        sprint,
+                        reproduce: out[4] > 0.1,
+                        speaking: false,
+                        spoken_word: 0,
+                        spoken_ctx: CommContext::Gather,
+                        heard_word: None,
+                        heard_meaning: 0.0,
+                        heard_pos: None,
+                        nearest_kin_idx: None,
+                        prey_target: None,
+                        pred_near_d2: 999.0,
+                        pred_spotted: false,
+                        hazard_here: 0.0,
+                        going_home: false,
+                        going_to_school: false,
+                        harvest_drive: out[8],
+                        invent_teach_drive: out[9],
+                        dialogue_drive: out[10],
+                        dialogue_topic: out[11],
+                        give_drive: out[12],
+                        fight_flee: out[13],
+                        migrate_drive: out[14],
+                        rest_drive: out[15],
+                        freshly_thought: false,
+                        outputs: out,
+                    };
+                }
+
                 let (sin_a, cos_a) = ang.sin_cos();
 
                 let local_food = planet_ref.biomass[planet_ref.idx_at(qx, qy)];
@@ -696,12 +819,14 @@ impl BeingsWorld {
                     - planet_ref.biomass[planet_ref.idx_at(right_x, right_y)])
                 .clamp(-1.0, 1.0);
 
-                let water_ahead =
-                    if planet_ref.is_water_at(fwd_x, fwd_y) || qy < 14.0 || qy > (GRID_H - 15) as f32 {
-                        1.0
-                    } else {
-                        0.0
-                    };
+                let water_ahead = if planet_ref.is_water_at(fwd_x, fwd_y)
+                    || qy < 14.0
+                    || qy > (GRID_H - 15) as f32
+                {
+                    1.0
+                } else {
+                    0.0
+                };
 
                 let mut prey_dist_norm = 0.0;
                 let mut prey_ang_norm = 0.0;
@@ -733,8 +858,16 @@ impl BeingsWorld {
                     }
                 }
 
-                let (kin_res, speaker_res, _nearby_kin, nearby_sick) = b_spatial.nearest_kin(
-                    i, qx, qy, range, xs, ys, speaking, spoken_word, infected,
+                let (kin_res, speaker_res, nearby_kin, nearby_sick) = b_spatial.nearest_kin(
+                    i,
+                    qx,
+                    qy,
+                    range,
+                    xs,
+                    ys,
+                    speaking,
+                    spoken_word,
+                    infected,
                 );
                 let (kin_dist_norm, kin_ang_norm, nearest_kin_idx) = match kin_res {
                     Some((k_idx, kdx, kdy, kd)) => (
@@ -753,7 +886,9 @@ impl BeingsWorld {
                     let (dom_ctx, conf) = lexicons[i].dominant_meaning(w as usize);
                     heard_meaning = match dom_ctx {
                         CommContext::Food | CommContext::Gather => conf,
-                        CommContext::Predator | CommContext::Disease | CommContext::Disaster => -conf,
+                        CommContext::Predator | CommContext::Disease | CommContext::Disaster => {
+                            -conf
+                        }
                     };
                     heard_pos = Some((xs[sp_idx], ys[sp_idx], dom_ctx, conf));
                 }
@@ -766,11 +901,32 @@ impl BeingsWorld {
                     0.0
                 };
 
-                let sickness = if infected[i].is_some() { 1.0 } else { (nearby_sick as f32 * 0.2).min(0.75) };
+                let sickness = if infected[i].is_some() {
+                    1.0
+                } else {
+                    (nearby_sick as f32 * 0.2).min(0.75)
+                };
                 let hazard_here = hazards_ref.hazard_at(qx, qy);
                 let tech_norm = (discoveries[i].count_ones() as f32) / 14.0;
 
-                let inputs = [
+                let (home_dist, home_dir) = if home_ids[i].is_some() {
+                    let hdx = SpatialGrid::wrapped_dx(qx, hxs[i]);
+                    let hdy = hys[i] - qy;
+                    let d = (hdx * hdx + hdy * hdy).sqrt();
+                    let dir = if d > 1e-3 {
+                        (hdy.atan2(hdx) - ang).cos()
+                    } else {
+                        1.0
+                    };
+                    ((d / 60.0).clamp(0.0, 1.0), dir.clamp(-1.0, 1.0))
+                } else {
+                    (1.0, 0.0)
+                };
+                let season = (year * std::f64::consts::TAU).sin() as f32;
+                let heard_trust_v = heard_trusts[i].clamp(0.0, 1.0);
+                let novelty = (1.0 - mem_fstr[i]).clamp(0.0, 1.0);
+
+                let inputs: [f32; NUM_INPUTS] = [
                     1.0,
                     (energies[i] / max_energies[i]).clamp(0.0, 1.0),
                     (ages[i] / 280.0).clamp(0.0, 1.0),
@@ -791,12 +947,25 @@ impl BeingsWorld {
                     hazard_here.clamp(0.0, 1.0),
                     (carried_mats[i] / 12.0).clamp(0.0, 1.0),
                     tech_norm,
+                    home_dist,
+                    home_dir,
+                    social_needs[i].clamp(0.0, 1.0),
+                    (nearby_kin as f32 / 8.0).clamp(0.0, 1.0),
+                    day_phase.clamp(0.0, 1.0),
+                    season,
+                    0.0,
+                    0.0,
+                    heard_trust_v,
+                    if has_tools[i] { 1.0 } else { 0.0 },
+                    (wealths[i] / 100.0).clamp(0.0, 1.0),
+                    novelty,
                 ];
 
                 let out = brain.forward(&inputs);
                 let mut new_ang = wrap_angle(ang + out[0] * 2.8 * sim_dt);
                 let sprint = out[3] > 0.35 && energies[i] > 20.0;
-                let mut base_speed = (out[1] * 0.55 + 0.55).clamp(0.15, 1.15) * 9.0 * genomes[i].speed_gene;
+                let mut base_speed =
+                    (out[1] * 0.55 + 0.55).clamp(0.15, 1.15) * 9.0 * genomes[i].speed_gene;
                 if infected[i].is_some() {
                     base_speed *= 0.82;
                 }
@@ -804,7 +973,10 @@ impl BeingsWorld {
 
                 let wants_home_rest = home_ids[i].is_some()
                     && ((energies[i] < max_energies[i] * 0.36 && local_food < 0.12)
-                        || (out[4] > 0.12 && energies[i] > max_energies[i] * 0.78 && ages[i] > 10.0)
+                        || (out[4] > 0.12
+                            && energies[i] > max_energies[i] * 0.78
+                            && ages[i] > 10.0)
+                        || out[15] > 0.55
                         || hazard_here > 0.25);
 
                 let mut going_home = false;
@@ -826,7 +998,9 @@ impl BeingsWorld {
                     && hazard_here < 0.20
                     && energies[i] > max_energies[i] * 0.46
                     && (school_masks[i] & !discoveries[i]) != 0
-                    && (out[9] > -0.10 || personalities[i] == Personality::Curious || ages[i] < 45.0)
+                    && (out[9] > -0.10
+                        || personalities[i] == Personality::Curious
+                        || ages[i] < 45.0)
                 {
                     let seat_a = (ids[i] % 16) as f32 * (TAU / 16.0);
                     let seat_r = 2.6 + ((ids[i] / 16) % 3) as f32 * 2.0;
@@ -850,7 +1024,11 @@ impl BeingsWorld {
                     }
                 }
 
-                let speak_thresh = if personalities[i] == Personality::Social { 0.22 } else { 0.36 };
+                let speak_thresh = if personalities[i] == Personality::Social {
+                    0.22
+                } else {
+                    0.36
+                };
                 let is_speaking = out[7] > speak_thresh;
                 let word = quantize_word(out[5], out[6]) as u8;
                 let ctx = if hazard_here > 0.15 {
@@ -886,6 +1064,13 @@ impl BeingsWorld {
                     going_to_school,
                     harvest_drive: out[8],
                     invent_teach_drive: out[9],
+                    dialogue_drive: out[10],
+                    dialogue_topic: out[11],
+                    give_drive: out[12],
+                    fight_flee: out[13],
+                    migrate_drive: out[14],
+                    rest_drive: out[15],
+                    freshly_thought: true,
                     outputs: out,
                 }
             })
@@ -894,8 +1079,24 @@ impl BeingsWorld {
         let mut dead = vec![false; n];
         let mut prey_killed = Vec::new();
         let mut newborns: Vec<(
-            String, Personality, CultureStyle, TechEra, f32, f32, f32, f32, f32, u32,
-            BeingGenome, NeuralBrain, Lexicon, f32, u16, Option<u32>, Option<u32>, String,
+            String,
+            Personality,
+            CultureStyle,
+            TechEra,
+            f32,
+            f32,
+            f32,
+            f32,
+            f32,
+            u32,
+            BeingGenome,
+            NeuralBrain,
+            Lexicon,
+            f32,
+            u16,
+            Option<u32>,
+            Option<u32>,
+            String,
         )> = Vec::new();
 
         for i in 0..n {
@@ -908,6 +1109,22 @@ impl BeingsWorld {
             self.heard_meaning[i] = dec.heard_meaning;
             self.last_outputs[i] = dec.outputs;
             self.build_intent[i] = false;
+            if dec.freshly_thought {
+                self.full_think_count += 1;
+            } else {
+                self.skipped_think_count += 1;
+            }
+
+            // A slow social hunger: isolation raises it, conversation and
+            // companionship lower it. It feeds directly into the brain.
+            let social_delta = if dec.speaking || dec.heard_word.is_some() {
+                -0.30 * sim_dt
+            } else if dec.nearest_kin_idx.is_some() {
+                0.002 * sim_dt
+            } else {
+                0.018 * sim_dt
+            };
+            self.social_need[i] = (self.social_need[i] + social_delta).clamp(0.0, 1.0);
 
             if self.emote_timer[i] > 0.0 {
                 self.emote_timer[i] -= sim_dt;
@@ -939,7 +1156,8 @@ impl BeingsWorld {
             if !planet.is_water_at(nx, ny) {
                 self.x[i] = nx;
                 self.y[i] = ny;
-                self.walk_phase[i] = (self.walk_phase[i] + dec.speed * sim_dt * 1.1).rem_euclid(TAU);
+                self.walk_phase[i] =
+                    (self.walk_phase[i] + dec.speed * sim_dt * 1.1).rem_euclid(TAU);
                 // Citizens near a village gradually wear dirt/cobblestone roads!
                 if self.tribe_id[i].is_some() && self.rng.gen_bool(0.14) {
                     planet.wear_road_at(nx, ny);
@@ -996,7 +1214,8 @@ impl BeingsWorld {
             self.energy[i] -= (2.6 + brain_tax + sprint_tax) * home_discount * sim_dt;
 
             // Smart Visual Reactions!
-            if (dec.pred_spotted || dec.hazard_here > 0.25) && self.emote[i] == ReactionEmote::None {
+            if (dec.pred_spotted || dec.hazard_here > 0.25) && self.emote[i] == ReactionEmote::None
+            {
                 self.emote[i] = ReactionEmote::Alert;
                 self.emote_timer[i] = 2.5;
             }
@@ -1020,7 +1239,9 @@ impl BeingsWorld {
                     self.carried_mats[i] = (self.carried_mats[i] + amt).min(18.0);
                     if matches!(b, Biome::Forest | Biome::Taiga) {
                         self.wood_inv[i] = (self.wood_inv[i] + amt * 1.05).min(16.0);
-                    } else if matches!(b, Biome::Mountain | Biome::SnowPeak) || planet.ore[pidx] > 0.25 {
+                    } else if matches!(b, Biome::Mountain | Biome::SnowPeak)
+                        || planet.ore[pidx] > 0.25
+                    {
                         self.ore_inv[i] = (self.ore_inv[i] + amt * 1.15).min(16.0);
                     } else {
                         self.wood_inv[i] = (self.wood_inv[i] + amt * 0.4).min(16.0);
@@ -1052,14 +1273,25 @@ impl BeingsWorld {
                 }
                 if !taught {
                     let cur_disc = self.discoveries[i];
-                    let curious_mult = if self.personality[i] == Personality::Curious { 1.65 } else { 1.0 };
+                    let curious_mult = if self.personality[i] == Personality::Curious {
+                        1.65
+                    } else {
+                        1.0
+                    };
                     let brain_mult = (self.brains[i].complexity_score() / 20.0).clamp(0.5, 2.2);
-                    let mat_mult = if self.carried_mats[i] > 2.0 { 1.35 } else { 0.85 };
-                    let prob = (0.0045 * curious_mult * brain_mult * mat_mult * sim_dt).clamp(0.0, 0.08);
+                    let mat_mult = if self.carried_mats[i] > 2.0 {
+                        1.35
+                    } else {
+                        0.85
+                    };
+                    let prob =
+                        (0.0045 * curious_mult * brain_mult * mat_mult * sim_dt).clamp(0.0, 0.08);
                     if self.rng.gen_bool(prob as f64) {
                         for d in Discovery::ALL {
                             let bit = d as u16;
-                            if (cur_disc & bit) == 0 && (cur_disc & d.prereq_mask()) == d.prereq_mask() {
+                            if (cur_disc & bit) == 0
+                                && (cur_disc & d.prereq_mask()) == d.prereq_mask()
+                            {
                                 self.discoveries[i] |= bit;
                                 self.total_inventions += 1;
                                 reward += 0.90;
@@ -1084,7 +1316,9 @@ impl BeingsWorld {
                         self.food_inv[i] = (self.food_inv[i] + 1.2).min(14.0);
                         self.goods_inv[k_idx] = (self.goods_inv[k_idx] + 1.2).min(14.0);
                         traded = Some(format!("Sold Goods for {}'s Food", self.names[k_idx]));
-                    } else if self.food_inv[i] >= 1.4 && (self.ore_inv[k_idx] >= 1.2 || self.wood_inv[k_idx] >= 1.2) {
+                    } else if self.food_inv[i] >= 1.4
+                        && (self.ore_inv[k_idx] >= 1.2 || self.wood_inv[k_idx] >= 1.2)
+                    {
                         self.food_inv[i] -= 1.4;
                         self.food_inv[k_idx] = (self.food_inv[k_idx] + 1.4).min(14.0);
                         if self.ore_inv[k_idx] >= 1.2 {
@@ -1102,9 +1336,12 @@ impl BeingsWorld {
                         self.ore_inv[i] = (self.ore_inv[i] + 1.2).min(16.0);
                         self.wood_inv[k_idx] = (self.wood_inv[k_idx] + 1.2).min(16.0);
                         traded = Some(format!("Bartered Wood for {}'s Ore", self.names[k_idx]));
-                    } else if self.food_inv[i] >= 1.6 && self.energy[k_idx] < self.max_energy[k_idx] * 0.62 {
+                    } else if self.food_inv[i] >= 1.6
+                        && self.energy[k_idx] < self.max_energy[k_idx] * 0.62
+                    {
                         self.food_inv[i] -= 1.2;
-                        self.energy[k_idx] = (self.energy[k_idx] + 22.0).min(self.max_energy[k_idx]);
+                        self.energy[k_idx] =
+                            (self.energy[k_idx] + 22.0).min(self.max_energy[k_idx]);
                         traded = Some(format!("Sold ration to hungry {}", self.names[k_idx]));
                     }
                     if let Some(deal_note) = traded {
@@ -1142,8 +1379,10 @@ impl BeingsWorld {
                     self.emote_timer[i] = 2.5;
                 }
                 if let Some(strain) = hazards.strains.iter().find(|s| s.id == strain_id) {
-                    let match_imm = 1.0 - (strain.antigen - self.genome[i].immunity_gene).abs() * 1.4;
-                    let resist = (match_imm * 0.60 + self.recovered_immunity[i] * 0.55).clamp(0.05, 0.99);
+                    let match_imm =
+                        1.0 - (strain.antigen - self.genome[i].immunity_gene).abs() * 1.4;
+                    let resist =
+                        (match_imm * 0.60 + self.recovered_immunity[i] * 0.55).clamp(0.05, 0.99);
                     self.energy[i] -= strain.virulence * (1.0 - resist * 0.65) * 4.0 * sim_dt;
                     self.infection_days[i] -= sim_dt;
                     reward -= 0.10;
@@ -1160,11 +1399,15 @@ impl BeingsWorld {
             } else if let Some((k_idx, dist)) = dec.nearest_kin_idx {
                 if dist < 5.0 {
                     if let Some(strain_id) = self.infection_strain[k_idx] {
-                        if let Some(strain) = hazards.strains.iter_mut().find(|s| s.id == strain_id) {
-                            let match_imm = 1.0 - (strain.antigen - self.genome[i].immunity_gene).abs() * 1.4;
-                            let resist = (match_imm * 0.60 + self.recovered_immunity[i] * 0.55).clamp(0.05, 0.99);
+                        if let Some(strain) = hazards.strains.iter_mut().find(|s| s.id == strain_id)
+                        {
+                            let match_imm =
+                                1.0 - (strain.antigen - self.genome[i].immunity_gene).abs() * 1.4;
+                            let resist = (match_imm * 0.60 + self.recovered_immunity[i] * 0.55)
+                                .clamp(0.05, 0.99);
                             if resist < 0.78 {
-                                let prob = (strain.infectivity * (1.0 - resist) * sim_dt * 1.1).clamp(0.0, 0.35);
+                                let prob = (strain.infectivity * (1.0 - resist) * sim_dt * 1.1)
+                                    .clamp(0.0, 0.35);
                                 if self.rng.gen_bool(prob as f64) {
                                     self.infection_strain[i] = Some(strain_id);
                                     self.infection_days[i] = strain.duration_days;
@@ -1186,7 +1429,8 @@ impl BeingsWorld {
                     if let Some(h_idx) = dec.prey_target {
                         if h_idx < fauna.len() && fauna.species[h_idx].is_herbivore_prey() {
                             prey_killed.push(h_idx);
-                            self.energy[i] = (self.energy[i] + 48.0 * tool_mult).min(self.max_energy[i]);
+                            self.energy[i] =
+                                (self.energy[i] + 48.0 * tool_mult).min(self.max_energy[i]);
                             self.food_inv[i] = (self.food_inv[i] + 2.4).min(14.0);
                             self.prey_hunted[i] += 1;
                             self.food_eaten[i] += 1.0;
@@ -1217,8 +1461,15 @@ impl BeingsWorld {
 
             if !self.inside_home[i] && dec.pred_near_d2 < 5.5 {
                 let (_, _, nearby_kin, _) = self.spatial.nearest_kin(
-                    i, self.x[i], self.y[i], 14.0, &self.x, &self.y, &self.speaking,
-                    &self.spoken_word, &self.infection_strain,
+                    i,
+                    self.x[i],
+                    self.y[i],
+                    14.0,
+                    &self.x,
+                    &self.y,
+                    &self.speaking,
+                    &self.spoken_word,
+                    &self.infection_strain,
                 );
                 let group_shield = (1.0 / (1.0 + nearby_kin as f32 * 0.45)).max(0.28);
                 let tool_def = if self.has_tool[i] { 0.65 } else { 1.0 };
@@ -1231,7 +1482,9 @@ impl BeingsWorld {
 
             self.brains[i].apply_reward(reward);
 
-            let can_reproduce_here = self.home_id[i].is_none() || self.inside_home[i] || self.energy[i] > self.max_energy[i] * 0.90;
+            let can_reproduce_here = self.home_id[i].is_none()
+                || self.inside_home[i]
+                || self.energy[i] > self.max_energy[i] * 0.90;
             if dec.reproduce
                 && can_reproduce_here
                 && self.energy[i] > self.max_energy[i] * 0.76
@@ -1248,8 +1501,13 @@ impl BeingsWorld {
                     (self.home_x[i], self.home_y[i])
                 } else {
                     let ox = (self.x[i] + self.rng.gen_range(-2.0..2.0)).rem_euclid(GRID_W as f32);
-                    let oy = (self.y[i] + self.rng.gen_range(-2.0..2.0)).clamp(10.0, (GRID_H - 11) as f32);
-                    if !planet.is_water_at(ox, oy) { (ox, oy) } else { (self.x[i], self.y[i]) }
+                    let oy = (self.y[i] + self.rng.gen_range(-2.0..2.0))
+                        .clamp(10.0, (GRID_H - 11) as f32);
+                    if !planet.is_water_at(ox, oy) {
+                        (ox, oy)
+                    } else {
+                        (self.x[i], self.y[i])
+                    }
                 };
 
                 let child_name = FIRST_NAMES[self.rng.gen_range(0..FIRST_NAMES.len())].to_string();
@@ -1263,23 +1521,45 @@ impl BeingsWorld {
                 let child_lex = self.lexicons[i].inherit(&mut self.rng);
                 let child_rec_imm = (self.recovered_immunity[i] * 0.45).clamp(0.0, 0.5);
                 // Children only retain simple domestic skills from parents (must learn advanced tech!)
-                let child_disc = self.discoveries[i] & ((Discovery::Fire as u16) | (Discovery::FlintTools as u16) | (Discovery::ShelterCraft as u16));
+                let child_disc = self.discoveries[i]
+                    & ((Discovery::Fire as u16)
+                        | (Discovery::FlintTools as u16)
+                        | (Discovery::ShelterCraft as u16));
                 let child_gen = self.generation[i] + 1;
                 let birth_msg = if self.inside_home[i] {
-                    format!("[Yr {:.1}] Born at Home #{} (Gen {})", year, self.home_id[i].unwrap_or(0), child_gen)
+                    format!(
+                        "[Yr {:.1}] Born at Home #{} (Gen {})",
+                        year,
+                        self.home_id[i].unwrap_or(0),
+                        child_gen
+                    )
                 } else {
                     format!("[Yr {:.1}] Born (Gen {})", year, child_gen)
                 };
                 if self.inside_home[i] && self.bios[i].len() < 8 {
-                    self.bios[i].push_back(format!("[Yr {:.1}] Had child {} at home", year, child_name));
+                    self.bios[i]
+                        .push_back(format!("[Yr {:.1}] Had child {} at home", year, child_name));
                 }
 
                 newborns.push((
-                    child_name, child_pers, self.culture[i], self.era[i], bx, by,
+                    child_name,
+                    child_pers,
+                    self.culture[i],
+                    self.era[i],
+                    bx,
+                    by,
                     wrap_angle(self.angle[i] + std::f32::consts::PI),
-                    self.max_energy[i] * 0.48, self.max_energy[i], child_gen,
-                    child_genome, child_brain, child_lex, child_rec_imm, child_disc,
-                    self.tribe_id[i], self.home_id[i], birth_msg,
+                    self.max_energy[i] * 0.48,
+                    self.max_energy[i],
+                    child_gen,
+                    child_genome,
+                    child_brain,
+                    child_lex,
+                    child_rec_imm,
+                    child_disc,
+                    self.tribe_id[i],
+                    self.home_id[i],
+                    birth_msg,
                 ));
             }
 
@@ -1322,6 +1602,8 @@ impl BeingsWorld {
                 self.spoken_ctx.swap_remove(i);
                 self.heard_word.swap_remove(i);
                 self.heard_meaning.swap_remove(i);
+                self.heard_trust.swap_remove(i);
+                self.social_need.swap_remove(i);
                 self.mem_food_x.swap_remove(i);
                 self.mem_food_y.swap_remove(i);
                 self.mem_food_str.swap_remove(i);
@@ -1342,6 +1624,7 @@ impl BeingsWorld {
                 self.school_archive_mask.swap_remove(i);
                 self.discoveries.swap_remove(i);
                 self.build_intent.swap_remove(i);
+                self.has_will.swap_remove(i);
                 self.emote.swap_remove(i);
                 self.emote_timer.swap_remove(i);
                 self.tribe_id.swap_remove(i);
@@ -1360,8 +1643,31 @@ impl BeingsWorld {
             }
         }
 
-        for (nm, pers, cult, er, px, py, ang, e, max_e, gen, g, b, lex, rec_imm, disc, tid, hid, bmsg) in newborns {
-            self.push_being(nm, pers, cult, er, px, py, ang, e, max_e, gen, g, b, lex, rec_imm, disc, tid, hid, bmsg);
+        for (
+            nm,
+            pers,
+            cult,
+            er,
+            px,
+            py,
+            ang,
+            e,
+            max_e,
+            gen,
+            g,
+            b,
+            lex,
+            rec_imm,
+            disc,
+            tid,
+            hid,
+            bmsg,
+        ) in newborns
+        {
+            self.push_being(
+                nm, pers, cult, er, px, py, ang, e, max_e, gen, g, b, lex, rec_imm, disc, tid, hid,
+                bmsg,
+            );
             self.total_births += 1;
         }
 
@@ -1396,6 +1702,8 @@ impl BeingsWorld {
             self.avg_immunity = 0.0;
             self.infected_count = 0;
             self.signaling_ratio = 0.0;
+            self.avg_social_need = 0.0;
+            self.avg_heard_trust = 0.0;
             return;
         }
         let mut sum_h = 0usize;
@@ -1403,6 +1711,8 @@ impl BeingsWorld {
         let mut sum_comp = 0.0f32;
         let mut max_comp = 0.0f32;
         let mut sum_imm = 0.0f32;
+        let mut sum_social = 0.0f32;
+        let mut sum_trust = 0.0f32;
         let mut sig_active = 0usize;
         let mut infected = 0usize;
         let mut max_gen = self.max_generation;
@@ -1416,6 +1726,8 @@ impl BeingsWorld {
                 max_comp = comp;
             }
             sum_imm += (self.genome[i].immunity_gene + self.recovered_immunity[i] * 0.5).min(1.0);
+            sum_social += self.social_need[i];
+            sum_trust += self.heard_trust[i];
             if self.speaking[i] {
                 sig_active += 1;
             }
@@ -1434,6 +1746,8 @@ impl BeingsWorld {
         self.avg_complexity = sum_comp / nf;
         self.max_complexity = max_comp;
         self.avg_immunity = sum_imm / nf;
+        self.avg_social_need = sum_social / nf;
+        self.avg_heard_trust = sum_trust / nf;
         self.infected_count = infected;
         self.signaling_ratio = sig_active as f32 / nf;
     }
@@ -1503,6 +1817,8 @@ impl BeingsWorld {
             spoken_ctx: self.spoken_ctx[idx],
             heard_word: self.heard_word[idx],
             heard_meaning: self.heard_meaning[idx],
+            heard_trust: self.heard_trust[idx],
+            social_need: self.social_need[idx],
             mem_food_str: self.mem_food_str[idx],
             food_eaten: self.food_eaten[idx],
             prey_hunted: self.prey_hunted[idx],

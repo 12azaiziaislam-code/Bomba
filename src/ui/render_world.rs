@@ -32,12 +32,19 @@ pub fn draw_trees(
     if zoom < 4.5 {
         return;
     }
-    let min_tx = (((view_rect.left() - map_rect.left()) / zoom).floor() as i32 - 2).clamp(0, GRID_W as i32 - 1) as usize;
-    let max_tx = (((view_rect.right() - map_rect.left()) / zoom).ceil() as i32 + 2).clamp(0, GRID_W as i32 - 1) as usize;
-    let min_ty = (((view_rect.top() - map_rect.top()) / zoom).floor() as i32 - 2).clamp(0, GRID_H as i32 - 1) as usize;
-    let max_ty = (((view_rect.bottom() - map_rect.top()) / zoom).ceil() as i32 + 2).clamp(0, GRID_H as i32 - 1) as usize;
+    let min_tx = (((view_rect.left() - map_rect.left()) / zoom).floor() as i32 - 2)
+        .clamp(0, GRID_W as i32 - 1) as usize;
+    let max_tx = (((view_rect.right() - map_rect.left()) / zoom).ceil() as i32 + 2)
+        .clamp(0, GRID_W as i32 - 1) as usize;
+    let min_ty = (((view_rect.top() - map_rect.top()) / zoom).floor() as i32 - 2)
+        .clamp(0, GRID_H as i32 - 1) as usize;
+    let max_ty = (((view_rect.bottom() - map_rect.top()) / zoom).ceil() as i32 + 2)
+        .clamp(0, GRID_H as i32 - 1) as usize;
 
-    let sz = Vec2::new((zoom * 1.45).clamp(7.0, 26.0), (zoom * 1.8).clamp(9.0, 32.0));
+    let sz = Vec2::new(
+        (zoom * 1.45).clamp(7.0, 26.0),
+        (zoom * 1.8).clamp(9.0, 32.0),
+    );
     for ty in min_ty..=max_ty {
         let row = ty * GRID_W;
         for tx in min_tx..=max_tx {
@@ -56,7 +63,10 @@ pub fn draw_trees(
             }
             let ox = ((h % 3) as f32 - 1.0) * 0.28 + 0.5;
             let oy = (((h / 3) % 3) as f32 - 1.0) * 0.28 + 0.5;
-            let pos = Pos2::new(map_rect.left() + (tx as f32 + ox) * zoom, map_rect.top() + (ty as f32 + oy) * zoom);
+            let pos = Pos2::new(
+                map_rect.left() + (tx as f32 + ox) * zoom,
+                map_rect.top() + (ty as f32 + oy) * zoom,
+            );
             let tex = match b {
                 Biome::Taiga => &atlas.trees[1],
                 Biome::Savanna => &atlas.trees[2],
@@ -68,12 +78,7 @@ pub fn draw_trees(
     }
 }
 
-pub fn draw_disasters(
-    painter: &egui::Painter,
-    hazards: &HazardsSystem,
-    map_rect: Rect,
-    zoom: f32,
-) {
+pub fn draw_disasters(painter: &egui::Painter, hazards: &HazardsSystem, map_rect: Rect, zoom: f32) {
     for d in &hazards.disasters {
         let dx = map_rect.left() + d.x * zoom;
         let dy = map_rect.top() + d.y * zoom;
@@ -81,9 +86,23 @@ pub fn draw_disasters(
         let c = d.kind.color();
         let fade = (d.remaining_days / d.total_days.max(1.0)).clamp(0.25, 1.0);
         let pos = Pos2::new(dx, dy);
-        painter.circle_filled(pos, rp, Color32::from_rgba_unmultiplied(c[0], c[1], c[2], (34.0 * fade) as u8));
-        painter.circle_stroke(pos, rp, Stroke::new(1.5, Color32::from_rgba_unmultiplied(c[0], c[1], c[2], 185)));
-        painter.text(pos, egui::Align2::CENTER_CENTER, d.kind.name(), egui::FontId::proportional(11.0), Color32::from_rgb(c[0], c[1], c[2]));
+        painter.circle_filled(
+            pos,
+            rp,
+            Color32::from_rgba_unmultiplied(c[0], c[1], c[2], (34.0 * fade) as u8),
+        );
+        painter.circle_stroke(
+            pos,
+            rp,
+            Stroke::new(1.5, Color32::from_rgba_unmultiplied(c[0], c[1], c[2], 185)),
+        );
+        painter.text(
+            pos,
+            egui::Align2::CENTER_CENTER,
+            d.kind.name(),
+            egui::FontId::proportional(11.0),
+            Color32::from_rgb(c[0], c[1], c[2]),
+        );
     }
 }
 
@@ -112,11 +131,18 @@ pub fn draw_villages_and_buildings(
             continue;
         }
 
-        let stroke_w = if selected_tribe_id == Some(t.id) { 2.2 } else { 1.1 };
+        let stroke_w = if selected_tribe_id == Some(t.id) {
+            2.2
+        } else {
+            1.1
+        };
         painter.circle_stroke(
             pos,
             rp,
-            Stroke::new(stroke_w, Color32::from_rgba_unmultiplied(t.color[0], t.color[1], t.color[2], 130)),
+            Stroke::new(
+                stroke_w,
+                Color32::from_rgba_unmultiplied(t.color[0], t.color[1], t.color[2], 130),
+            ),
         );
 
         if zoom >= 2.2 {
@@ -129,7 +155,12 @@ pub fn draw_villages_and_buildings(
                     continue;
                 }
                 let tex = atlas.building_tex(b.kind, t.culture);
-                painter.image(tex.id(), Rect::from_center_size(bp, b_sz), UV_NORMAL, Color32::WHITE);
+                painter.image(
+                    tex.id(),
+                    Rect::from_center_size(bp, b_sz),
+                    UV_NORMAL,
+                    Color32::WHITE,
+                );
 
                 // Animated warm firelight on Hearths & drifting chimney smoke on Houses/Workshops!
                 if b.kind == BuildingKind::Hearth {
@@ -139,17 +170,29 @@ pub fn draw_villages_and_buildings(
                         b_sz.x * 0.45 * pulse,
                         Color32::from_rgba_unmultiplied(255, 165, 55, 45),
                     );
-                } else if matches!(b.kind, BuildingKind::House | BuildingKind::Workshop) && zoom >= 6.0 {
+                } else if matches!(b.kind, BuildingKind::House | BuildingKind::Workshop)
+                    && zoom >= 6.0
+                {
                     let phase = (anim_time * 0.9 + b.id as f32 * 0.7).fract();
-                    let smoke_p = bp + Vec2::new(b_sz.x * 0.18 + phase * 5.0, -b_sz.y * 0.42 - phase * 12.0);
+                    let smoke_p =
+                        bp + Vec2::new(b_sz.x * 0.18 + phase * 5.0, -b_sz.y * 0.42 - phase * 12.0);
                     let a = ((1.0 - phase) * 110.0) as u8;
-                    painter.circle_filled(smoke_p, (2.2 + phase * 3.0).min(6.0), Color32::from_rgba_unmultiplied(215, 220, 230, a));
+                    painter.circle_filled(
+                        smoke_p,
+                        (2.2 + phase * 3.0).min(6.0),
+                        Color32::from_rgba_unmultiplied(215, 220, 230, a),
+                    );
                 }
             }
         } else {
             let sz = (zoom * 1.6).clamp(5.0, 10.0);
             painter.rect_filled(Rect::from_center_size(pos, Vec2::splat(sz)), 0.0, col);
-            painter.rect_stroke(Rect::from_center_size(pos, Vec2::splat(sz)), 0.0, Stroke::new(1.0, Color32::WHITE), egui::StrokeKind::Outside);
+            painter.rect_stroke(
+                Rect::from_center_size(pos, Vec2::splat(sz)),
+                0.0,
+                Stroke::new(1.0, Color32::WHITE),
+                egui::StrokeKind::Outside,
+            );
         }
 
         let badge = if t.has_launchpad {
@@ -179,7 +222,10 @@ pub fn draw_earth_liftoffs(
         let bx = map_rect.left() + lo.x * zoom;
         let by = map_rect.top() + (lo.y - lo.altitude) * zoom;
         let pos = Pos2::new(bx, by);
-        let sz = Vec2::new((zoom * 1.5).clamp(10.0, 24.0), (zoom * 2.2).clamp(15.0, 36.0));
+        let sz = Vec2::new(
+            (zoom * 1.5).clamp(10.0, 24.0),
+            (zoom * 2.2).clamp(15.0, 36.0),
+        );
         let jitter = (anim_time * 40.0).sin() * 1.2;
         let trail_col = Color32::from_rgba_unmultiplied(lo.color[0], lo.color[1], lo.color[2], 140);
         painter.circle_filled(pos + Vec2::new(jitter, sz.y * 0.45), sz.x * 0.38, trail_col);
@@ -210,7 +256,10 @@ pub fn draw_wildlife(
     anim_time: f32,
 ) {
     let sprite_mode = zoom >= 3.2;
-    let sz = Vec2::new((zoom * 1.45).clamp(7.0, 24.0), (zoom * 1.3).clamp(6.5, 21.0));
+    let sz = Vec2::new(
+        (zoom * 1.45).clamp(7.0, 24.0),
+        (zoom * 1.3).clamp(6.5, 21.0),
+    );
 
     for i in 0..fauna.len() {
         let sx = map_rect.left() + fauna.x[i] * zoom;
@@ -227,20 +276,47 @@ pub fn draw_wildlife(
 
         if !sprite_mode {
             let (col, r) = match sp {
-                Species::Deer => (Color32::from_rgb(205, 155, 92), (zoom * 0.45).clamp(1.5, 3.0)),
-                Species::Bison => (Color32::from_rgb(138, 92, 56), (zoom * 0.55).clamp(1.8, 3.5)),
-                Species::Boar => (Color32::from_rgb(156, 102, 82), (zoom * 0.42).clamp(1.4, 2.8)),
-                Species::Wolf => (Color32::from_rgb(190, 200, 215), (zoom * 0.48).clamp(1.6, 3.2)),
+                Species::Deer => (
+                    Color32::from_rgb(205, 155, 92),
+                    (zoom * 0.45).clamp(1.5, 3.0),
+                ),
+                Species::Bison => (
+                    Color32::from_rgb(138, 92, 56),
+                    (zoom * 0.55).clamp(1.8, 3.5),
+                ),
+                Species::Boar => (
+                    Color32::from_rgb(156, 102, 82),
+                    (zoom * 0.42).clamp(1.4, 2.8),
+                ),
+                Species::Wolf => (
+                    Color32::from_rgb(190, 200, 215),
+                    (zoom * 0.48).clamp(1.6, 3.2),
+                ),
                 Species::Bear => (Color32::from_rgb(112, 68, 42), (zoom * 0.6).clamp(1.9, 3.8)),
-                Species::Eagle => (Color32::from_rgb(240, 225, 180), (zoom * 0.42).clamp(1.4, 2.8)),
-                Species::Fish => (Color32::from_rgb(90, 220, 235), (zoom * 0.36).clamp(1.2, 2.5)),
+                Species::Eagle => (
+                    Color32::from_rgb(240, 225, 180),
+                    (zoom * 0.42).clamp(1.4, 2.8),
+                ),
+                Species::Fish => (
+                    Color32::from_rgb(90, 220, 235),
+                    (zoom * 0.36).clamp(1.2, 2.5),
+                ),
             };
             painter.circle_filled(pos, r, col);
         } else {
             let frame = ((anim_time * 7.0 + fauna.ids[i] as f32 * 0.37) as usize) % 2;
             let tex = atlas.wildlife_tex(sp, frame);
-            let uv = if fauna.vx[i] < 0.0 { UV_FLIP_X } else { UV_NORMAL };
-            painter.image(tex.id(), Rect::from_center_size(pos, sz), uv, Color32::WHITE);
+            let uv = if fauna.vx[i] < 0.0 {
+                UV_FLIP_X
+            } else {
+                UV_NORMAL
+            };
+            painter.image(
+                tex.id(),
+                Rect::from_center_size(pos, sz),
+                uv,
+                Color32::WHITE,
+            );
 
             if fauna.state[i] == FaunaState::Fleeing && zoom >= 8.0 {
                 let e_sz = Vec2::splat((zoom * 0.72).clamp(7.0, 13.0));
@@ -271,7 +347,10 @@ pub fn draw_humanoids(
 ) {
     let sprite_mode = zoom >= 2.8;
     let show_words = show_signals_and_vision && zoom >= 10.5;
-    let sz = Vec2::new((zoom * 1.45).clamp(8.0, 26.0), (zoom * 1.95).clamp(11.0, 34.0));
+    let sz = Vec2::new(
+        (zoom * 1.45).clamp(8.0, 26.0),
+        (zoom * 1.95).clamp(11.0, 34.0),
+    );
     let mut word_labels_drawn = 0usize;
 
     for i in 0..beings.len() {
@@ -292,7 +371,10 @@ pub fn draw_humanoids(
             painter.circle_stroke(
                 pos,
                 sz.x * 0.62,
-                Stroke::new(1.0, Color32::from_rgba_unmultiplied(c_col.r(), c_col.g(), c_col.b(), 52)),
+                Stroke::new(
+                    1.0,
+                    Color32::from_rgba_unmultiplied(c_col.r(), c_col.g(), c_col.b(), 52),
+                ),
             );
             if show_words && word_labels_drawn < 28 {
                 let w_txt = SYLLABLES[beings.spoken_word[i] as usize];
@@ -308,16 +390,28 @@ pub fn draw_humanoids(
         }
 
         if is_sick {
-            painter.circle_stroke(pos, sz.x * 0.52, Stroke::new(1.5, Color32::from_rgb(255, 65, 175)));
+            painter.circle_stroke(
+                pos,
+                sz.x * 0.52,
+                Stroke::new(1.5, Color32::from_rgb(255, 65, 175)),
+            );
         }
 
         if !sprite_mode {
             let r = (zoom * 0.6).clamp(2.2, 4.0);
             painter.circle_filled(pos, r, Color32::from_rgb(255, 210, 85));
         } else {
-            let frame = if beings.walk_phase[i].sin() >= 0.0 { 0 } else { 1 };
+            let frame = if beings.walk_phase[i].sin() >= 0.0 {
+                0
+            } else {
+                1
+            };
             let tex = atlas.humanoid_tex(beings.era[i], beings.culture[i], frame);
-            let uv = if beings.angle[i].cos() < 0.0 { UV_FLIP_X } else { UV_NORMAL };
+            let uv = if beings.angle[i].cos() < 0.0 {
+                UV_FLIP_X
+            } else {
+                UV_NORMAL
+            };
             let alpha = if beings.inside_home[i] { 150 } else { 255 };
             painter.image(
                 tex.id(),
@@ -331,7 +425,12 @@ pub fn draw_humanoids(
                 if let Some(em_tex) = atlas.emote_tex(beings.emote[i]) {
                     let e_sz = Vec2::splat((zoom * 0.9).clamp(8.0, 16.0));
                     let e_pos = pos - Vec2::new(0.0, sz.y * 0.58);
-                    painter.image(em_tex.id(), Rect::from_center_size(e_pos, e_sz), UV_NORMAL, Color32::WHITE);
+                    painter.image(
+                        em_tex.id(),
+                        Rect::from_center_size(e_pos, e_sz),
+                        UV_NORMAL,
+                        Color32::WHITE,
+                    );
                 }
             }
         }
@@ -340,7 +439,11 @@ pub fn draw_humanoids(
             painter.circle_stroke(pos, sz.x * 0.78, Stroke::new(2.2, Color32::WHITE));
             if show_signals_and_vision {
                 let sr_px = beings.genome[i].sensor_range * zoom;
-                painter.circle_stroke(pos, sr_px, Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 230, 120, 70)));
+                painter.circle_stroke(
+                    pos,
+                    sr_px,
+                    Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 230, 120, 70)),
+                );
             }
         }
     }
@@ -355,8 +458,16 @@ pub fn draw_offworld_surface(
     view_rect: Rect,
     zoom: f32,
 ) {
-    let buildings = if is_mars { &space.mars_buildings } else { &space.moon_buildings };
-    let colonists = if is_mars { &space.mars_colonists } else { &space.moon_colonists };
+    let buildings = if is_mars {
+        &space.mars_buildings
+    } else {
+        &space.moon_buildings
+    };
+    let colonists = if is_mars {
+        &space.mars_colonists
+    } else {
+        &space.moon_colonists
+    };
 
     let b_sz = Vec2::splat((zoom * 2.8).clamp(12.0, 42.0));
     for b in buildings {
@@ -367,27 +478,66 @@ pub fn draw_offworld_surface(
         let b_col = Color32::from_rgb(b.color[0], b.color[1], b.color[2]);
         match b.kind {
             OffworldBldKind::LandingPad => {
-                let tex = atlas.building_tex(BuildingKind::Launchpad, crate::sim::civilization::CultureStyle::Highland);
-                painter.image(tex.id(), Rect::from_center_size(pos, b_sz), UV_NORMAL, Color32::WHITE);
+                let tex = atlas.building_tex(
+                    BuildingKind::Launchpad,
+                    crate::sim::civilization::CultureStyle::Highland,
+                );
+                painter.image(
+                    tex.id(),
+                    Rect::from_center_size(pos, b_sz),
+                    UV_NORMAL,
+                    Color32::WHITE,
+                );
             }
             OffworldBldKind::Biodome => {
-                let tex = atlas.building_tex(BuildingKind::Lab, crate::sim::civilization::CultureStyle::Highland);
-                painter.image(tex.id(), Rect::from_center_size(pos, b_sz), UV_NORMAL, Color32::WHITE);
+                let tex = atlas.building_tex(
+                    BuildingKind::Lab,
+                    crate::sim::civilization::CultureStyle::Highland,
+                );
+                painter.image(
+                    tex.id(),
+                    Rect::from_center_size(pos, b_sz),
+                    UV_NORMAL,
+                    Color32::WHITE,
+                );
                 painter.circle_stroke(pos, b_sz.x * 0.58, Stroke::new(1.3, b_col));
             }
             OffworldBldKind::TerraTower => {
-                let tex = atlas.building_tex(BuildingKind::Workshop, crate::sim::civilization::CultureStyle::Highland);
-                painter.image(tex.id(), Rect::from_center_size(pos, b_sz), UV_NORMAL, Color32::WHITE);
-                painter.circle_filled(pos, b_sz.x * 0.75, Color32::from_rgba_unmultiplied(80, 235, 130, 35));
+                let tex = atlas.building_tex(
+                    BuildingKind::Workshop,
+                    crate::sim::civilization::CultureStyle::Highland,
+                );
+                painter.image(
+                    tex.id(),
+                    Rect::from_center_size(pos, b_sz),
+                    UV_NORMAL,
+                    Color32::WHITE,
+                );
+                painter.circle_filled(
+                    pos,
+                    b_sz.x * 0.75,
+                    Color32::from_rgba_unmultiplied(80, 235, 130, 35),
+                );
             }
             OffworldBldKind::ResearchLab => {
-                let tex = atlas.building_tex(BuildingKind::Academy, crate::sim::civilization::CultureStyle::Highland);
-                painter.image(tex.id(), Rect::from_center_size(pos, b_sz), UV_NORMAL, Color32::WHITE);
+                let tex = atlas.building_tex(
+                    BuildingKind::Academy,
+                    crate::sim::civilization::CultureStyle::Highland,
+                );
+                painter.image(
+                    tex.id(),
+                    Rect::from_center_size(pos, b_sz),
+                    UV_NORMAL,
+                    Color32::WHITE,
+                );
             }
         }
     }
 
-    let c_sz = Vec2::new((zoom * 1.5).clamp(8.0, 24.0), (zoom * 2.0).clamp(11.0, 32.0));
+    let c_sz = Vec2::new(
+        (zoom * 1.5).clamp(8.0, 24.0),
+        (zoom * 2.0).clamp(11.0, 32.0),
+    );
     for c in colonists {
         let pos = Pos2::new(map_rect.left() + c.x * zoom, map_rect.top() + c.y * zoom);
         if !view_rect.expand(25.0).contains(pos) {
@@ -398,7 +548,12 @@ pub fn draw_offworld_surface(
         let uv = if c.vx < 0.0 { UV_FLIP_X } else { UV_NORMAL };
         let badge_col = Color32::from_rgb(c.color[0], c.color[1], c.color[2]);
         painter.circle_stroke(pos, c_sz.x * 0.56, Stroke::new(1.3, badge_col));
-        painter.image(tex.id(), Rect::from_center_size(pos, c_sz), uv, Color32::WHITE);
+        painter.image(
+            tex.id(),
+            Rect::from_center_size(pos, c_sz),
+            uv,
+            Color32::WHITE,
+        );
     }
 }
 
@@ -410,7 +565,10 @@ pub fn draw_caravans(
     view_rect: Rect,
     zoom: f32,
 ) {
-    let sz = Vec2::new((zoom * 2.0).clamp(12.0, 34.0), (zoom * 1.6).clamp(10.0, 28.0));
+    let sz = Vec2::new(
+        (zoom * 2.0).clamp(12.0, 34.0),
+        (zoom * 1.6).clamp(10.0, 28.0),
+    );
     for c in &civ.caravans {
         let sx = map_rect.left() + c.x * zoom;
         let sy = map_rect.top() + c.y * zoom;
@@ -424,7 +582,12 @@ pub fn draw_caravans(
         let pos = Pos2::new(sx, sy);
         let frame = if c.walk_phase.sin() >= 0.0 { 0 } else { 1 };
         let uv = if c.vx < 0.0 { UV_FLIP_X } else { UV_NORMAL };
-        painter.image(atlas.caravan[frame].id(), Rect::from_center_size(pos, sz), uv, Color32::WHITE);
+        painter.image(
+            atlas.caravan[frame].id(),
+            Rect::from_center_size(pos, sz),
+            uv,
+            Color32::WHITE,
+        );
         if zoom >= 4.0 {
             painter.text(
                 pos - Vec2::new(0.0, sz.y * 0.62),

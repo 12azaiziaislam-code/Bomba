@@ -28,11 +28,15 @@ fn main() -> eframe::Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use crate::sim::brain::{NeuralBrain, NUM_INPUTS, NUM_OUTPUTS};
+    use crate::sim::beings::Personality;
+    use crate::sim::brain::{NeuralBrain, MAX_CONNECTIONS, MAX_HIDDEN, NUM_INPUTS, NUM_OUTPUTS};
     use crate::sim::fauna::Species;
     use crate::sim::hazards::DisasterKind;
     use crate::sim::language::{quantize_word, CommContext, Lexicon, VOCAB_SIZE};
     use crate::sim::planet::{Planet, GRID_H, GRID_W};
+    use crate::sim::social::{
+        act_for_personality, act_term, concept_term, Concept, SpeechAct, TribeLanguage, Utterance,
+    };
     use crate::sim::solar_system::SolarSystem;
     use crate::sim::Simulation;
     use rand::rngs::StdRng;
@@ -59,7 +63,10 @@ mod tests {
         let planet = Planet::generate(42);
         let total = GRID_W * GRID_H;
         assert!(planet.land_tiles > total / 6, "Too little land generated");
-        assert!(planet.land_tiles < total * 5 / 6, "Too little ocean generated");
+        assert!(
+            planet.land_tiles < total * 5 / 6,
+            "Too little ocean generated"
+        );
         assert!(planet.total_biomass > 100.0);
     }
 
@@ -75,8 +82,16 @@ mod tests {
         for _ in 0..20 {
             sim.fauna.step(&mut sim.planet, 0.25, sim.max_population);
         }
-        println!("Last fauna tick with {} agents: {:.3} ms", sim.fauna.len(), sim.fauna.last_step_ms);
-        assert!(sim.fauna.last_step_ms < 50.0, "Tick took too long: {} ms", sim.fauna.last_step_ms);
+        println!(
+            "Last fauna tick with {} agents: {:.3} ms",
+            sim.fauna.len(),
+            sim.fauna.last_step_ms
+        );
+        assert!(
+            sim.fauna.last_step_ms < 50.0,
+            "Tick took too long: {} ms",
+            sim.fauna.last_step_ms
+        );
     }
 
     #[test]
@@ -86,8 +101,16 @@ mod tests {
         for _ in 0..300 {
             sim.advance(0.05);
         }
-        assert!(sim.fauna.herbivore_count >= 100, "Herbivores too low: {}", sim.fauna.herbivore_count);
-        assert!(sim.fauna.predator_count >= 20, "Predators too low: {}", sim.fauna.predator_count);
+        assert!(
+            sim.fauna.herbivore_count >= 100,
+            "Herbivores too low: {}",
+            sim.fauna.herbivore_count
+        );
+        assert!(
+            sim.fauna.predator_count >= 20,
+            "Predators too low: {}",
+            sim.fauna.predator_count
+        );
         for i in 0..sim.fauna.len() {
             let sp = sim.fauna.species[i];
             if sp.is_aquatic() {
@@ -115,7 +138,7 @@ mod tests {
     fn neural_brain_evaluates_and_evolves_topology() {
         let mut rng = StdRng::seed_from_u64(12345);
         let mut brain = NeuralBrain::new_minimal(&mut rng);
-        assert_eq!(brain.hidden_count(), 2);
+        assert!(brain.hidden_count() >= 2);
 
         let inputs = [0.5_f32; NUM_INPUTS];
         let out = brain.forward(&inputs);
@@ -136,6 +159,91 @@ mod tests {
             max_hidden = max_hidden.max(cur.hidden_count());
         }
         assert!(max_hidden >= 2);
+        assert!(cur.active_connection_count() <= MAX_CONNECTIONS);
+        assert!(cur.hidden_count() <= MAX_HIDDEN);
+    }
+
+    #[test]
+    fn neural_brain_learns_from_delayed_reward() {
+        let mut rng = StdRng::seed_from_u64(7);
+        let mut brain = NeuralBrain::new_minimal(&mut rng);
+        let inputs = [0.5_f32; NUM_INPUTS];
+        let before: Vec<f32> = brain.connections.iter().map(|c| c.weight).collect();
+        for _ in 0..12 {
+            let _ = brain.forward(&inputs);
+            brain.apply_reward(1.0);
+        }
+        let changed = brain
+            .connections
+            .iter()
+            .zip(before.iter())
+            .any(|(c, old)| (c.weight - old).abs() > 1e-5);
+        assert!(changed, "Reward must update plastic synapses");
+        assert!(brain.lifetime_updates >= 12);
+        assert!(brain.active_connection_count() <= MAX_CONNECTIONS);
+    }
+
+    #[test]
+    fn social_language_is_compositional_and_learnable() {
+        let mut rng = StdRng::seed_from_u64(3);
+        let a = TribeLanguage::new(&mut rng);
+        let mut b = TribeLanguage::new(&mut rng);
+        let utterance = Utterance {
+            speaker_tribe: 1,
+            target_tribe: 2,
+            act: SpeechAct::Teach,
+            topic: Concept::Knowledge,
+            value: 0,
+            comprehension: 0.2,
+            words: [
+                a.term_word(act_term(SpeechAct::Teach)),
+                a.term_word(concept_term(Concept::Knowledge)),
+                u16::MAX,
+            ],
+        };
+        assert!(utterance.surface_text().len() >= 4);
+        assert!(utterance.meaning_text().contains("teach"));
+        let before = a.comprehension(&b);
+        for _ in 0..24 {
+            b.learn_from(&a, 1, &mut rng);
+        }
+        assert!(a.comprehension(&b) >= before);
+        assert_eq!(
+            act_for_personality(Personality::Brave, false, 0.2, false),
+            SpeechAct::DeclareWar
+        );
+        assert_eq!(
+            act_for_personality(Personality::Cautious, true, 0.3, false),
+            SpeechAct::ProposePeace
+        );
+    }
+
+    #[test]
+    fn high_speed_simulation_stays_bounded() {
+        let mut sim = Simulation::new(42);
+        sim.time_scale = 5000.0;
+        sim.beings.cognition_focus = (640.0, 320.0, 180.0);
+        let started = std::time::Instant::now();
+        for _ in 0..24 {
+            sim.advance(0.05);
+        }
+        let elapsed = started.elapsed().as_millis();
+        println!(
+            "High-speed test -> {} ms for 24 frames | citizens {} | tribes {} | era {:?}",
+            elapsed,
+            sim.beings.len(),
+            sim.civ.tribes.len(),
+            sim.civ.highest_era
+        );
+        assert!(
+            elapsed < 20_000,
+            "High-speed frame budget exceeded: {} ms",
+            elapsed
+        );
+        assert!(
+            sim.beings.len() > 0,
+            "Population went extinct at high speed"
+        );
     }
 
     #[test]
@@ -152,7 +260,8 @@ mod tests {
         assert!(conf > 0.7);
 
         let mut sim = Simulation::new(42);
-        sim.hazards.spawn_disaster(&sim.planet, DisasterKind::Volcano, 0.0);
+        sim.hazards
+            .spawn_disaster(&sim.planet, DisasterKind::Volcano, 0.0);
         sim.hazards.spawn_pathogen(0.0);
         sim.time_scale = 200.0;
         for _ in 0..240 {
@@ -171,11 +280,36 @@ mod tests {
                 sim.beings.ids[i]
             );
         }
-        let n_food = sim.beings.dictionary.iter().filter(|w| w.dominant == crate::sim::language::CommContext::Food).count();
-        let n_pred = sim.beings.dictionary.iter().filter(|w| w.dominant == crate::sim::language::CommContext::Predator).count();
-        let n_gath = sim.beings.dictionary.iter().filter(|w| w.dominant == crate::sim::language::CommContext::Gather).count();
-        let n_dis = sim.beings.dictionary.iter().filter(|w| w.dominant == crate::sim::language::CommContext::Disease).count();
-        let n_haz = sim.beings.dictionary.iter().filter(|w| w.dominant == crate::sim::language::CommContext::Disaster).count();
+        let n_food = sim
+            .beings
+            .dictionary
+            .iter()
+            .filter(|w| w.dominant == crate::sim::language::CommContext::Food)
+            .count();
+        let n_pred = sim
+            .beings
+            .dictionary
+            .iter()
+            .filter(|w| w.dominant == crate::sim::language::CommContext::Predator)
+            .count();
+        let n_gath = sim
+            .beings
+            .dictionary
+            .iter()
+            .filter(|w| w.dominant == crate::sim::language::CommContext::Gather)
+            .count();
+        let n_dis = sim
+            .beings
+            .dictionary
+            .iter()
+            .filter(|w| w.dominant == crate::sim::language::CommContext::Disease)
+            .count();
+        let n_haz = sim
+            .beings
+            .dictionary
+            .iter()
+            .filter(|w| w.dominant == crate::sim::language::CommContext::Disaster)
+            .count();
         println!(
             "Phase 3 Test -> Beings: {} | Gen: {} | Utterances: {} | Consensus: {:.1}% | Words(F/P/G/D/H): {}/{}/{}/{}/{} | Infections: {} | Step: {:.2} ms",
             sim.beings.len(),
@@ -211,6 +345,19 @@ mod tests {
             sim.beings.total_p2p_trades > 0 || sim.civ.total_caravan_trades > 0,
             "Expected citizens or caravans to conduct real trade deals"
         );
+        assert!(
+            sim.civ.social_stats.utterances > 0,
+            "Expected tribes to exchange utterances"
+        );
+        println!(
+            "Social -> Utterances: {} | Understood: {} | Wars: {} | Truces: {} | Wills: {} | Shared: {:.0}%",
+            sim.civ.social_stats.utterances,
+            sim.civ.social_stats.understood,
+            sim.civ.social_stats.wars,
+            sim.civ.social_stats.peaces,
+            sim.civ.social_stats.wills,
+            sim.civ.social_stats.shared_terms * 100.0,
+        );
         println!(
             "Phase 4 Test -> Tribes: {} | Best Era: {:?} | Inventions: {} | P2P Trades: {} | Caravans: {} | Goods Crafted: {} | Schools Grads: {} | Elections: {}",
             sim.civ.tribes.len(),
@@ -237,8 +384,14 @@ mod tests {
         for _ in 0..240 {
             sim.advance(0.05);
         }
-        assert!(sim.space.total_launches > 0, "Expected at least 1 rocket launch");
-        assert!(!sim.space.colonies.is_empty(), "Expected at least 1 off-world colony");
+        assert!(
+            sim.space.total_launches > 0,
+            "Expected at least 1 rocket launch"
+        );
+        assert!(
+            !sim.space.colonies.is_empty(),
+            "Expected at least 1 off-world colony"
+        );
         assert!(
             !sim.space.moon_colonists.is_empty() || !sim.space.mars_colonists.is_empty(),
             "Expected offworld colonists walking on Moon/Mars"

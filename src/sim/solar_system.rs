@@ -1,6 +1,6 @@
 use glam::DVec2;
-use rand::{Rng, SeedableRng};
 use rand::rngs::StdRng;
+use rand::{Rng, SeedableRng};
 use std::f64::consts::TAU;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -221,7 +221,8 @@ impl SolarSystem {
         }
         for body in &mut self.bodies {
             if body.orbital_period_days > 0.0 {
-                body.angle = (body.angle + (TAU / body.orbital_period_days) * dt_days).rem_euclid(TAU);
+                body.angle =
+                    (body.angle + (TAU / body.orbital_period_days) * dt_days).rem_euclid(TAU);
             }
         }
         for ast in &mut self.asteroids {

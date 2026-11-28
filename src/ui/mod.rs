@@ -14,7 +14,9 @@ use crate::sim::planet::{
 };
 use crate::sim::solar_system::BodyKind;
 use crate::sim::Simulation;
-use eframe::egui::{self, Color32, ColorImage, Pos2, Rect, Stroke, TextureHandle, TextureOptions, Vec2};
+use eframe::egui::{
+    self, Color32, ColorImage, Pos2, Rect, Stroke, TextureHandle, TextureOptions, Vec2,
+};
 use glam::DVec2;
 use pixel_sprites::SpriteAtlas;
 use rand::Rng;
@@ -196,40 +198,57 @@ impl GenesisApp {
         } else {
             (1.0 - ((self.sim.time_scale - 1.0) / 3.0) as f32).clamp(0.0, 1.0)
         };
-        let rgba = self.sim.planet.render_rgba(
-            self.sim.solar.earth_day_angle,
-            dn_strength,
-            self.overlay,
-        );
+        let rgba =
+            self.sim
+                .planet
+                .render_rgba(self.sim.solar.earth_day_angle, dn_strength, self.overlay);
         let img = ColorImage::from_rgba_unmultiplied([TEX_W, TEX_H], &rgba);
         match &mut self.earth_texture {
             Some(tex) => tex.set(img, TextureOptions::NEAREST),
             None => {
-                self.earth_texture = Some(ctx.load_texture("earth_surface", img, TextureOptions::NEAREST));
+                self.earth_texture =
+                    Some(ctx.load_texture("earth_surface", img, TextureOptions::NEAREST));
             }
         }
     }
 
     fn update_offworld_textures(&mut self, ctx: &egui::Context, dt: f32) {
         self.offworld_dirty_timer += dt;
-        if self.moon_texture.is_some() && self.mars_texture.is_some() && self.offworld_dirty_timer < 0.25 {
+        if self.moon_texture.is_some()
+            && self.mars_texture.is_some()
+            && self.offworld_dirty_timer < 0.25
+        {
             return;
         }
         self.offworld_dirty_timer = 0.0;
         if self.view_mode == ViewMode::MoonSurface || self.moon_texture.is_none() {
-            let rgba = self.sim.space.moon_map.render_rgba(self.sim.space.moon_terraforming());
+            let rgba = self
+                .sim
+                .space
+                .moon_map
+                .render_rgba(self.sim.space.moon_terraforming());
             let img = ColorImage::from_rgba_unmultiplied([OFFWORLD_TEX_W, OFFWORLD_TEX_H], &rgba);
             match &mut self.moon_texture {
                 Some(t) => t.set(img, TextureOptions::NEAREST),
-                None => self.moon_texture = Some(ctx.load_texture("moon_surface", img, TextureOptions::NEAREST)),
+                None => {
+                    self.moon_texture =
+                        Some(ctx.load_texture("moon_surface", img, TextureOptions::NEAREST))
+                }
             }
         }
         if self.view_mode == ViewMode::MarsSurface || self.mars_texture.is_none() {
-            let rgba = self.sim.space.mars_map.render_rgba(self.sim.space.mars_terraforming());
+            let rgba = self
+                .sim
+                .space
+                .mars_map
+                .render_rgba(self.sim.space.mars_terraforming());
             let img = ColorImage::from_rgba_unmultiplied([OFFWORLD_TEX_W, OFFWORLD_TEX_H], &rgba);
             match &mut self.mars_texture {
                 Some(t) => t.set(img, TextureOptions::NEAREST),
-                None => self.mars_texture = Some(ctx.load_texture("mars_surface", img, TextureOptions::NEAREST)),
+                None => {
+                    self.mars_texture =
+                        Some(ctx.load_texture("mars_surface", img, TextureOptions::NEAREST))
+                }
             }
         }
     }
@@ -273,7 +292,11 @@ impl eframe::App for GenesisApp {
                 ui.heading("GENESIS 2D");
                 ui.separator();
 
-                let pause_label = if self.sim.paused { "▶ Resume" } else { "⏸ Pause" };
+                let pause_label = if self.sim.paused {
+                    "▶ Resume"
+                } else {
+                    "⏸ Pause"
+                };
                 if ui.button(pause_label).clicked() {
                     self.sim.paused = !self.sim.paused;
                 }
@@ -306,16 +329,28 @@ impl eframe::App for GenesisApp {
                 ));
 
                 ui.separator();
-                if ui.selectable_label(self.view_mode == ViewMode::SolarSystem, "☀ Solar").clicked() {
+                if ui
+                    .selectable_label(self.view_mode == ViewMode::SolarSystem, "☀ Solar")
+                    .clicked()
+                {
                     self.enter_solar_system();
                 }
-                if ui.selectable_label(self.view_mode == ViewMode::EarthSurface, "🌍 Earth").clicked() {
+                if ui
+                    .selectable_label(self.view_mode == ViewMode::EarthSurface, "🌍 Earth")
+                    .clicked()
+                {
                     self.enter_earth_surface();
                 }
-                if ui.selectable_label(self.view_mode == ViewMode::MoonSurface, "🌙 Moon").clicked() {
+                if ui
+                    .selectable_label(self.view_mode == ViewMode::MoonSurface, "🌙 Moon")
+                    .clicked()
+                {
                     self.enter_moon_surface();
                 }
-                if ui.selectable_label(self.view_mode == ViewMode::MarsSurface, "🔴 Mars").clicked() {
+                if ui
+                    .selectable_label(self.view_mode == ViewMode::MarsSurface, "🔴 Mars")
+                    .clicked()
+                {
                     self.enter_mars_surface();
                 }
             });
@@ -334,7 +369,10 @@ impl eframe::App for GenesisApp {
                         .spacing([10.0, 3.0])
                         .show(ui, |ui| {
                             ui.label("Render FPS / Substeps:");
-                            ui.monospace(format!("{:.1} (x{})", self.fps_smooth, self.last_substeps));
+                            ui.monospace(format!(
+                                "{:.1} (x{})",
+                                self.fps_smooth, self.last_substeps
+                            ));
                             ui.end_row();
 
                             ui.label("Step (Wild / AI):");
@@ -361,12 +399,20 @@ impl eframe::App for GenesisApp {
                             ui.end_row();
 
                             ui.label("Mean Temp / Land:");
-                            let land_pct = (self.sim.planet.land_tiles as f32 / (GRID_W * GRID_H) as f32) * 100.0;
-                            ui.monospace(format!("{:.1}°C / {:.0}%", self.sim.planet.mean_surface_temp_c, land_pct));
+                            let land_pct = (self.sim.planet.land_tiles as f32
+                                / (GRID_W * GRID_H) as f32)
+                                * 100.0;
+                            ui.monospace(format!(
+                                "{:.1}°C / {:.0}%",
+                                self.sim.planet.mean_surface_temp_c, land_pct
+                            ));
                             ui.end_row();
 
                             ui.label("Seed / Biomass:");
-                            ui.monospace(format!("{} / {:.0}", self.sim.seed, self.sim.planet.total_biomass));
+                            ui.monospace(format!(
+                                "{} / {:.0}",
+                                self.sim.seed, self.sim.planet.total_biomass
+                            ));
                             ui.end_row();
                         });
 
@@ -379,7 +425,10 @@ impl eframe::App for GenesisApp {
                         .spacing([10.0, 3.0])
                         .show(ui, |ui| {
                             ui.label("Max Gen / Home Births:");
-                            ui.monospace(format!("G{} / {}", self.sim.beings.max_generation, self.sim.beings.home_births));
+                            ui.monospace(format!(
+                                "G{} / {}",
+                                self.sim.beings.max_generation, self.sim.beings.home_births
+                            ));
                             ui.end_row();
 
                             ui.label("Hidden / Links / Comp:");
@@ -421,7 +470,11 @@ impl eframe::App for GenesisApp {
                             ui.label("Villages / Best Era:");
                             ui.colored_label(
                                 Color32::from_rgb(130, 210, 255),
-                                format!("{} ({})", self.sim.civ.tribes.len(), self.sim.civ.highest_era.name()),
+                                format!(
+                                    "{} ({})",
+                                    self.sim.civ.tribes.len(),
+                                    self.sim.civ.highest_era.name()
+                                ),
                             );
                             ui.end_row();
 
@@ -485,19 +538,35 @@ impl eframe::App for GenesisApp {
                     let cur_yr = self.sim.years();
                     ui.horizontal_wrapped(|ui| {
                         if ui.button("🌋 Volcano").clicked() {
-                            self.sim.hazards.spawn_disaster(&self.sim.planet, DisasterKind::Volcano, cur_yr);
+                            self.sim.hazards.spawn_disaster(
+                                &self.sim.planet,
+                                DisasterKind::Volcano,
+                                cur_yr,
+                            );
                             self.enter_earth_surface();
                         }
                         if ui.button("☄ Meteor").clicked() {
-                            self.sim.hazards.spawn_disaster(&self.sim.planet, DisasterKind::Meteor, cur_yr);
+                            self.sim.hazards.spawn_disaster(
+                                &self.sim.planet,
+                                DisasterKind::Meteor,
+                                cur_yr,
+                            );
                             self.enter_earth_surface();
                         }
                         if ui.button("❄ Blizzard").clicked() {
-                            self.sim.hazards.spawn_disaster(&self.sim.planet, DisasterKind::Blizzard, cur_yr);
+                            self.sim.hazards.spawn_disaster(
+                                &self.sim.planet,
+                                DisasterKind::Blizzard,
+                                cur_yr,
+                            );
                             self.enter_earth_surface();
                         }
                         if ui.button("☀ Drought").clicked() {
-                            self.sim.hazards.spawn_disaster(&self.sim.planet, DisasterKind::Drought, cur_yr);
+                            self.sim.hazards.spawn_disaster(
+                                &self.sim.planet,
+                                DisasterKind::Drought,
+                                cur_yr,
+                            );
                             self.enter_earth_surface();
                         }
                         if ui.button("🦠 Outbreak").clicked() {
@@ -517,7 +586,8 @@ impl eframe::App for GenesisApp {
                         if let Some(first_tribe) = self.sim.civ.tribes.first().cloned() {
                             if ui.button("🏘 Zoom Village").clicked() {
                                 self.view_mode = ViewMode::EarthSurface;
-                                self.earth_center = Vec2::new(first_tribe.center_x, first_tribe.center_y);
+                                self.earth_center =
+                                    Vec2::new(first_tribe.center_x, first_tribe.center_y);
                                 self.earth_zoom = 11.0;
                                 self.selected_tribe_id = Some(first_tribe.id);
                                 self.inspector_tab = InspectorTab::Civilization;
@@ -530,19 +600,40 @@ impl eframe::App for GenesisApp {
                             self.sim.beings.spawn_proto_beings(&self.sim.planet, 100);
                         }
                         if ui.button("+600 Wildlife").clicked() {
-                            self.sim.fauna.spawn_batch(&self.sim.planet, Species::Deer, 200);
-                            self.sim.fauna.spawn_batch(&self.sim.planet, Species::Bison, 120);
-                            self.sim.fauna.spawn_batch(&self.sim.planet, Species::Boar, 100);
-                            self.sim.fauna.spawn_batch(&self.sim.planet, Species::Wolf, 80);
-                            self.sim.fauna.spawn_batch(&self.sim.planet, Species::Fish, 100);
+                            self.sim
+                                .fauna
+                                .spawn_batch(&self.sim.planet, Species::Deer, 200);
+                            self.sim
+                                .fauna
+                                .spawn_batch(&self.sim.planet, Species::Bison, 120);
+                            self.sim
+                                .fauna
+                                .spawn_batch(&self.sim.planet, Species::Boar, 100);
+                            self.sim
+                                .fauna
+                                .spawn_batch(&self.sim.planet, Species::Wolf, 80);
+                            self.sim
+                                .fauna
+                                .spawn_batch(&self.sim.planet, Species::Fish, 100);
                         }
                     });
 
-                    ui.add(egui::Slider::new(&mut self.sim.max_beings, 200..=3500).text("Max Humans"));
-                    ui.add(egui::Slider::new(&mut self.sim.max_population, 1000..=14000).text("Max Wildlife"));
+                    ui.add(
+                        egui::Slider::new(&mut self.sim.max_beings, 200..=3500).text("Max Humans"),
+                    );
+                    ui.add(
+                        egui::Slider::new(&mut self.sim.max_population, 1000..=14000)
+                            .text("Max Wildlife"),
+                    );
 
-                    ui.checkbox(&mut self.sim.beings.nursery_enabled, "Nursery (Prevent Extinction)");
-                    ui.checkbox(&mut self.show_signals_and_vision, "Show Words, Signals & Vision");
+                    ui.checkbox(
+                        &mut self.sim.beings.nursery_enabled,
+                        "Nursery (Prevent Extinction)",
+                    );
+                    ui.checkbox(
+                        &mut self.show_signals_and_vision,
+                        "Show Words, Signals & Vision",
+                    );
                     ui.checkbox(&mut self.show_tribes, "Show Villages, Homes & Buildings");
 
                     ui.horizontal(|ui| {
@@ -735,6 +826,18 @@ impl eframe::App for GenesisApp {
                 });
             });
 
+        // Cognition LOD follows the camera. Off-screen agents think less often,
+        // which is what keeps large populations playable at high speeds.
+        self.sim.beings.cognition_focus = if self.view_mode == ViewMode::EarthSurface {
+            (
+                self.earth_center.x,
+                self.earth_center.y,
+                (420.0 / self.earth_zoom).clamp(45.0, 900.0),
+            )
+        } else {
+            (0.0, 0.0, 1_000_000.0)
+        };
+
         // Central 2D Viewport
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE.fill(Color32::from_rgb(6, 9, 16)))
@@ -744,8 +847,12 @@ impl eframe::App for GenesisApp {
                 match self.view_mode {
                     ViewMode::SolarSystem => self.render_solar_system(ui, rect, &response),
                     ViewMode::EarthSurface => self.render_earth_surface(ui, rect, &response),
-                    ViewMode::MoonSurface => self.render_offworld_surface(ui, rect, &response, false),
-                    ViewMode::MarsSurface => self.render_offworld_surface(ui, rect, &response, true),
+                    ViewMode::MoonSurface => {
+                        self.render_offworld_surface(ui, rect, &response, false)
+                    }
+                    ViewMode::MarsSurface => {
+                        self.render_offworld_surface(ui, rect, &response, true)
+                    }
                 }
             });
 
@@ -766,7 +873,12 @@ impl GenesisApp {
         });
         ui.horizontal(|ui| {
             ui.checkbox(&mut self.follow_selected_being, "Follow");
-            ui.small(format!("{} | {} | {:?}", snap.personality.name(), snap.culture.name(), snap.emote));
+            ui.small(format!(
+                "{} | {} | {:?}",
+                snap.personality.name(),
+                snap.culture.name(),
+                snap.emote
+            ));
         });
 
         egui::Grid::new("being_info_grid")
@@ -782,12 +894,20 @@ impl GenesisApp {
                     Some(tid) => format!("T#{} ({})", tid, snap.role.name()),
                     None => "Nomad".to_string(),
                 };
-                ui.monospace(format!("{}{}", tribe_txt, if snap.has_tool { " ⚒" } else { "" }));
+                ui.monospace(format!(
+                    "{}{}",
+                    tribe_txt,
+                    if snap.has_tool { " ⚒" } else { "" }
+                ));
                 ui.end_row();
 
                 ui.label("Home / Carrying:");
                 let home_txt = match snap.home_id {
-                    Some(hid) => format!("Home #{}{}", hid, if snap.inside_home { " (In)" } else { "" }),
+                    Some(hid) => format!(
+                        "Home #{}{}",
+                        hid,
+                        if snap.inside_home { " (In)" } else { "" }
+                    ),
                     None => "No Home".to_string(),
                 };
                 ui.monospace(format!("{} | {:.1} mats", home_txt, snap.carried_mats));
@@ -800,7 +920,11 @@ impl GenesisApp {
                         "{:.1}g | {:.0}%{}",
                         snap.wealth,
                         snap.education_level * 100.0,
-                        if snap.studying_at_school { " 📖Studying" } else { "" }
+                        if snap.studying_at_school {
+                            " 📖Studying"
+                        } else {
+                            ""
+                        }
                     ),
                 );
                 ui.end_row();
@@ -813,31 +937,53 @@ impl GenesisApp {
                 ui.end_row();
 
                 ui.label("Age / Fitness:");
-                ui.monospace(format!("{:.1}d / {:.1} (Era {})", snap.age_days, snap.fitness, snap.era as usize));
+                ui.monospace(format!(
+                    "{:.1}d / {:.1} (Era {})",
+                    snap.age_days, snap.fitness, snap.era as usize
+                ));
                 ui.end_row();
 
                 ui.label("Health / Immunity:");
                 if let Some(sid) = snap.infected_strain {
-                    ui.colored_label(Color32::from_rgb(255, 95, 170), format!("SICK (Strain #{})", sid));
+                    ui.colored_label(
+                        Color32::from_rgb(255, 95, 170),
+                        format!("SICK (Strain #{})", sid),
+                    );
                 } else {
                     ui.colored_label(
                         Color32::from_rgb(110, 225, 140),
-                        format!("Healthy ({:.0}% / +{:.0}%)", snap.immunity_gene * 100.0, snap.recovered_immunity * 100.0),
+                        format!(
+                            "Healthy ({:.0}% / +{:.0}%)",
+                            snap.immunity_gene * 100.0,
+                            snap.recovered_immunity * 100.0
+                        ),
                     );
                 }
                 ui.end_row();
 
                 ui.label("Food / Hunt / Kids:");
-                ui.monospace(format!("{:.1} / {} / {}", snap.food_eaten, snap.prey_hunted, snap.offspring_count));
+                ui.monospace(format!(
+                    "{:.1} / {} / {}",
+                    snap.food_eaten, snap.prey_hunted, snap.offspring_count
+                ));
                 ui.end_row();
 
                 ui.label("Plasticity / Memory:");
-                ui.monospace(format!("{:.3} ({}u) | {:.0}%", snap.brain.plasticity, snap.brain.lifetime_updates, snap.mem_food_str * 100.0));
+                ui.monospace(format!(
+                    "{:.3} ({}u) | {:.0}%",
+                    snap.brain.plasticity,
+                    snap.brain.lifetime_updates,
+                    snap.mem_food_str * 100.0
+                ));
                 ui.end_row();
 
                 ui.label("Speech / Heard:");
                 let sp_txt = if snap.speaking {
-                    format!("{} ({})", SYLLABLES[snap.spoken_word as usize], snap.spoken_ctx.name())
+                    format!(
+                        "{} ({})",
+                        SYLLABLES[snap.spoken_word as usize],
+                        snap.spoken_ctx.name()
+                    )
                 } else {
                     "Silent".to_string()
                 };
@@ -850,7 +996,10 @@ impl GenesisApp {
             });
 
         let pct = (snap.energy / snap.max_energy).clamp(0.0, 1.0);
-        ui.add(egui::ProgressBar::new(pct).text(format!("Energy {:.0}/{:.0}", snap.energy, snap.max_energy)));
+        ui.add(
+            egui::ProgressBar::new(pct)
+                .text(format!("Energy {:.0}/{:.0}", snap.energy, snap.max_energy)),
+        );
 
         let known_list: Vec<&str> = Discovery::ALL
             .iter()
@@ -860,7 +1009,11 @@ impl GenesisApp {
         ui.small(format!(
             "Personal Discoveries ({}/14): {}",
             known_list.len(),
-            if known_list.is_empty() { "None yet".to_string() } else { known_list.join(", ") }
+            if known_list.is_empty() {
+                "None yet".to_string()
+            } else {
+                known_list.join(", ")
+            }
         ));
 
         let mut top_words: Vec<(usize, CommContext, f32)> = (0..16)
@@ -872,9 +1025,15 @@ impl GenesisApp {
         top_words.sort_by(|a, b| b.2.total_cmp(&a.2));
         ui.small(format!(
             "Lexicon: {}→{}({:.0}%), {}→{}({:.0}%), {}→{}({:.0}%)",
-            SYLLABLES[top_words[0].0], top_words[0].1.name(), top_words[0].2 * 100.0,
-            SYLLABLES[top_words[1].0], top_words[1].1.name(), top_words[1].2 * 100.0,
-            SYLLABLES[top_words[2].0], top_words[2].1.name(), top_words[2].2 * 100.0,
+            SYLLABLES[top_words[0].0],
+            top_words[0].1.name(),
+            top_words[0].2 * 100.0,
+            SYLLABLES[top_words[1].0],
+            top_words[1].1.name(),
+            top_words[1].2 * 100.0,
+            SYLLABLES[top_words[2].0],
+            top_words[2].1.name(),
+            top_words[2].2 * 100.0,
         ));
 
         ui.add_space(3.0);
@@ -908,7 +1067,10 @@ impl GenesisApp {
 
     fn draw_language_tab(&self, ui: &mut egui::Ui) {
         ui.heading("Emergent Lexicon (16 Syllables)");
-        ui.label(format!("Total Utterances: {}", self.sim.beings.language_tracker.total_utterances));
+        ui.label(format!(
+            "Total Utterances: {}",
+            self.sim.beings.language_tracker.total_utterances
+        ));
         ui.label(format!(
             "Global Consensus: {:.1}% ({} established words)",
             self.sim.beings.language_tracker.consensus_score * 100.0,
@@ -940,7 +1102,9 @@ impl GenesisApp {
     fn draw_civilization_tab(&mut self, ui: &mut egui::Ui) {
         ui.heading("Villages, Cultures & Governments");
         if self.sim.civ.tribes.is_empty() {
-            ui.small("No villages founded yet. Groups of 8+ humanoids form settlements organically.");
+            ui.small(
+                "No villages founded yet. Groups of 8+ humanoids form settlements organically.",
+            );
             return;
         }
 
@@ -950,7 +1114,10 @@ impl GenesisApp {
             let selected = clicked_tid == Some(t.id);
             let label = format!(
                 "{} ({}) | Pop {} | E{}{}",
-                t.name, t.culture.name(), t.member_count, t.era as usize,
+                t.name,
+                t.culture.name(),
+                t.member_count,
+                t.era as usize,
                 if t.has_launchpad { " 🚀" } else { "" }
             );
             ui.horizontal(|ui| {
@@ -983,7 +1150,10 @@ impl GenesisApp {
                         ui.end_row();
 
                         ui.label("Founded / Pop:");
-                        ui.monospace(format!("Yr {:.1} / {} citizens", t.founded_year, t.member_count));
+                        ui.monospace(format!(
+                            "Yr {:.1} / {} citizens",
+                            t.founded_year, t.member_count
+                        ));
                         ui.end_row();
 
                         ui.label("Government:");
@@ -995,12 +1165,19 @@ impl GenesisApp {
                         ui.end_row();
 
                         ui.label("Leader / Approval:");
-                        let lid = t.leader_id.map(|id| format!("#{}", id)).unwrap_or("-".into());
+                        let lid = t
+                            .leader_id
+                            .map(|id| format!("#{}", id))
+                            .unwrap_or("-".into());
                         ui.monospace(format!("{} ({:.0}%)", lid, t.approval * 100.0));
                         ui.end_row();
 
                         ui.label("Tax / Next Vote:");
-                        ui.monospace(format!("{:.0}% / {:.0}d", t.tax_rate * 100.0, t.election_timer_days));
+                        ui.monospace(format!(
+                            "{:.0}% / {:.0}d",
+                            t.tax_rate * 100.0,
+                            t.election_timer_days
+                        ));
                         ui.end_row();
 
                         ui.label("Food / Mats:");
@@ -1010,7 +1187,10 @@ impl GenesisApp {
                         ui.label("Wood / Ore / Goods:");
                         ui.colored_label(
                             Color32::from_rgb(245, 200, 95),
-                            format!("{:.0} / {:.0} / {:.0}", t.wood_stock, t.ore_stock, t.goods_stock),
+                            format!(
+                                "{:.0} / {:.0} / {:.0}",
+                                t.wood_stock, t.ore_stock, t.goods_stock
+                            ),
                         );
                         ui.end_row();
 
@@ -1029,23 +1209,114 @@ impl GenesisApp {
                     "Active Tech ({}/14, Archived: {}/14): {}",
                     known_names.len(),
                     t.archived_discoveries.count_ones(),
-                    if known_names.is_empty() { "None".to_string() } else { known_names.join(", ") }
+                    if known_names.is_empty() {
+                        "None".to_string()
+                    } else {
+                        known_names.join(", ")
+                    }
                 ));
 
                 ui.small(format!(
                     "Buildings: Total:{} (Farms:{} Clinics:{} Schools:{} Work:{} Mkt:{} Labs:{}{})",
-                    t.buildings.len(), t.farms, t.clinics, t.schools, t.workshops, t.markets, t.labs,
+                    t.buildings.len(),
+                    t.farms,
+                    t.clinics,
+                    t.schools,
+                    t.workshops,
+                    t.markets,
+                    t.labs,
                     if t.has_launchpad { " 🚀Pad" } else { "" }
                 ));
 
                 if let Some(el) = &t.last_election {
                     ui.add_space(4.0);
-                    ui.label(format!("Last Election (Yr {:.1}, {} votes):", el.year, el.turnout));
+                    ui.label(format!(
+                        "Last Election (Yr {:.1}, {} votes):",
+                        el.year, el.turnout
+                    ));
                     ui.small(format!(
                         "Winner: #{} ({}) | Prov:{} Schol:{} Prot:{}",
-                        el.winner_id, el.winner_archetype, el.votes_provider, el.votes_scholar, el.votes_protector
+                        el.winner_id,
+                        el.winner_archetype,
+                        el.votes_provider,
+                        el.votes_scholar,
+                        el.votes_protector
                     ));
                 }
+            }
+        }
+
+        if !self.sim.civ.relations.is_empty() || !self.sim.civ.social_log.is_empty() {
+            ui.add_space(6.0);
+            ui.heading("Diplomacy, War & Language");
+            ui.separator();
+            let stats = self.sim.civ.social_stats;
+            ui.small(format!(
+                "Utterances {} | understood {} | wars {} | truces {} | gifts {} | teachings {} | wills {} | raids {}",
+                stats.utterances, stats.understood, stats.wars, stats.peaces,
+                stats.gifts, stats.teachings, stats.wills, stats.raids
+            ));
+            ui.small(format!(
+                "Shared vocabulary across neighbours: {:.0}%",
+                stats.shared_terms * 100.0
+            ));
+            for r in self.sim.civ.relations.iter().take(8) {
+                let a = self
+                    .sim
+                    .civ
+                    .tribes
+                    .iter()
+                    .find(|t| t.id == r.a)
+                    .map(|t| t.name.as_str())
+                    .unwrap_or("?");
+                let b = self
+                    .sim
+                    .civ
+                    .tribes
+                    .iter()
+                    .find(|t| t.id == r.b)
+                    .map(|t| t.name.as_str())
+                    .unwrap_or("?");
+                ui.small(format!(
+                    "{} ↔ {} | trust {:.0}% | {} | wars {}",
+                    a,
+                    b,
+                    r.trust * 100.0,
+                    if r.at_war {
+                        "AT WAR"
+                    } else if r.truce_days > 0.0 {
+                        "truce"
+                    } else {
+                        "peace"
+                    },
+                    r.wars
+                ));
+            }
+            if let Some(t) = self
+                .selected_tribe_id
+                .and_then(|id| self.sim.civ.tribes.iter().find(|t| t.id == id))
+            {
+                ui.small(format!(
+                    "Dialect sample: food='{}' water='{}' war='{}' peace='{}' will='{}'",
+                    t.language.surface(crate::sim::social::concept_term(
+                        crate::sim::social::Concept::Food
+                    )),
+                    t.language.surface(crate::sim::social::concept_term(
+                        crate::sim::social::Concept::Water
+                    )),
+                    t.language.surface(crate::sim::social::act_term(
+                        crate::sim::social::SpeechAct::DeclareWar
+                    )),
+                    t.language.surface(crate::sim::social::act_term(
+                        crate::sim::social::SpeechAct::ProposePeace
+                    )),
+                    t.language.surface(crate::sim::social::act_term(
+                        crate::sim::social::SpeechAct::Will
+                    )),
+                ));
+            }
+            for line in self.sim.civ.social_log.iter().rev().take(8) {
+                ui.small(line);
             }
         }
 
@@ -1059,7 +1330,11 @@ impl GenesisApp {
             for c in self.sim.civ.caravans.iter().take(4) {
                 ui.small(format!(
                     "🚚 #{} {} -> {}: {:.0} {}",
-                    c.id, c.from_name, c.to_name, c.amount, c.cargo.name()
+                    c.id,
+                    c.from_name,
+                    c.to_name,
+                    c.amount,
+                    c.cargo.name()
                 ));
             }
             for line in self.sim.civ.trade_log.iter().rev().take(6) {
@@ -1086,7 +1361,13 @@ impl GenesisApp {
                 let c = d.kind.color();
                 ui.colored_label(
                     Color32::from_rgb(c[0], c[1], c[2]),
-                    format!("• {} at ({:.0},{:.0}) — {:.0}d left", d.kind.name(), d.x, d.y, d.remaining_days),
+                    format!(
+                        "• {} at ({:.0},{:.0}) — {:.0}d left",
+                        d.kind.name(),
+                        d.x,
+                        d.y,
+                        d.remaining_days
+                    ),
                 );
             }
         }
@@ -1136,7 +1417,12 @@ impl GenesisApp {
                     Color32::from_rgb(ship.color[0], ship.color[1], ship.color[2]),
                     format!(
                         "🚀 {} (#{}, {}) -> {} ({:.0}% | {} crew)",
-                        ship.name, ship.id, ship.kind.name(), target_name, ship.progress * 100.0, ship.colonists
+                        ship.name,
+                        ship.id,
+                        ship.kind.name(),
+                        target_name,
+                        ship.progress * 100.0,
+                        ship.colonists
                     ),
                 );
             }
@@ -1151,7 +1437,11 @@ impl GenesisApp {
                 let bname = self.sim.solar.bodies[c.body_idx].name;
                 ui.label(format!(
                     "🪐 {} on {} | Pop {:.0} | Domes: {} | Terra: {:.0}%",
-                    c.name, bname, c.population, c.domes, c.terraforming * 100.0
+                    c.name,
+                    bname,
+                    c.population,
+                    c.domes,
+                    c.terraforming * 100.0
                 ));
             }
         }
@@ -1170,16 +1460,38 @@ impl GenesisApp {
         let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
         let painter = ui.painter_at(rect);
         painter.rect_filled(rect, 4.0, Color32::from_rgb(16, 20, 30));
-        painter.rect_stroke(rect, 4.0, Stroke::new(1.0, Color32::from_rgb(45, 55, 75)), egui::StrokeKind::Inside);
+        painter.rect_stroke(
+            rect,
+            4.0,
+            Stroke::new(1.0, Color32::from_rgb(45, 55, 75)),
+            egui::StrokeKind::Inside,
+        );
 
         let n = self.sim.history.len();
         if n < 2 {
             return;
         }
 
-        let max_pop = self.sim.history.iter().map(|s| s.herbivores.max(s.predators).max(s.beings)).max().unwrap_or(100).max(50) as f32;
-        let max_comp = self.sim.history.iter().map(|s| s.avg_complexity).fold(12.0_f32, f32::max);
-        let max_bio = self.sim.history.iter().map(|s| s.biomass).fold(100.0_f32, f32::max);
+        let max_pop = self
+            .sim
+            .history
+            .iter()
+            .map(|s| s.herbivores.max(s.predators).max(s.beings))
+            .max()
+            .unwrap_or(100)
+            .max(50) as f32;
+        let max_comp = self
+            .sim
+            .history
+            .iter()
+            .map(|s| s.avg_complexity)
+            .fold(12.0_f32, f32::max);
+        let max_bio = self
+            .sim
+            .history
+            .iter()
+            .map(|s| s.biomass)
+            .fold(100.0_f32, f32::max);
 
         let to_pos = |i: usize, norm_y: f32| -> Pos2 {
             let x = rect.left() + 4.0 + (i as f32 / (n - 1) as f32) * (rect.width() - 8.0);
@@ -1187,19 +1499,73 @@ impl GenesisApp {
             Pos2::new(x, y)
         };
 
-        let bio_pts: Vec<Pos2> = self.sim.history.iter().enumerate().map(|(i, s)| to_pos(i, s.biomass / max_bio)).collect();
-        let h_pts: Vec<Pos2> = self.sim.history.iter().enumerate().map(|(i, s)| to_pos(i, s.herbivores as f32 / max_pop)).collect();
-        let p_pts: Vec<Pos2> = self.sim.history.iter().enumerate().map(|(i, s)| to_pos(i, s.predators as f32 / max_pop)).collect();
-        let b_pts: Vec<Pos2> = self.sim.history.iter().enumerate().map(|(i, s)| to_pos(i, s.beings as f32 / max_pop)).collect();
-        let inf_pts: Vec<Pos2> = self.sim.history.iter().enumerate().map(|(i, s)| to_pos(i, s.infected as f32 / max_pop)).collect();
-        let c_pts: Vec<Pos2> = self.sim.history.iter().enumerate().map(|(i, s)| to_pos(i, s.avg_complexity / max_comp)).collect();
+        let bio_pts: Vec<Pos2> = self
+            .sim
+            .history
+            .iter()
+            .enumerate()
+            .map(|(i, s)| to_pos(i, s.biomass / max_bio))
+            .collect();
+        let h_pts: Vec<Pos2> = self
+            .sim
+            .history
+            .iter()
+            .enumerate()
+            .map(|(i, s)| to_pos(i, s.herbivores as f32 / max_pop))
+            .collect();
+        let p_pts: Vec<Pos2> = self
+            .sim
+            .history
+            .iter()
+            .enumerate()
+            .map(|(i, s)| to_pos(i, s.predators as f32 / max_pop))
+            .collect();
+        let b_pts: Vec<Pos2> = self
+            .sim
+            .history
+            .iter()
+            .enumerate()
+            .map(|(i, s)| to_pos(i, s.beings as f32 / max_pop))
+            .collect();
+        let inf_pts: Vec<Pos2> = self
+            .sim
+            .history
+            .iter()
+            .enumerate()
+            .map(|(i, s)| to_pos(i, s.infected as f32 / max_pop))
+            .collect();
+        let c_pts: Vec<Pos2> = self
+            .sim
+            .history
+            .iter()
+            .enumerate()
+            .map(|(i, s)| to_pos(i, s.avg_complexity / max_comp))
+            .collect();
 
-        painter.add(egui::Shape::line(bio_pts, Stroke::new(1.0, Color32::from_rgba_unmultiplied(100, 210, 110, 110))));
-        painter.add(egui::Shape::line(h_pts, Stroke::new(1.2, Color32::from_rgba_unmultiplied(80, 235, 220, 150))));
-        painter.add(egui::Shape::line(p_pts, Stroke::new(1.2, Color32::from_rgba_unmultiplied(255, 105, 80, 150))));
-        painter.add(egui::Shape::line(inf_pts, Stroke::new(1.4, Color32::from_rgb(255, 95, 180))));
-        painter.add(egui::Shape::line(c_pts, Stroke::new(1.6, Color32::from_rgb(195, 135, 255))));
-        painter.add(egui::Shape::line(b_pts, Stroke::new(2.0, Color32::from_rgb(255, 210, 75))));
+        painter.add(egui::Shape::line(
+            bio_pts,
+            Stroke::new(1.0, Color32::from_rgba_unmultiplied(100, 210, 110, 110)),
+        ));
+        painter.add(egui::Shape::line(
+            h_pts,
+            Stroke::new(1.2, Color32::from_rgba_unmultiplied(80, 235, 220, 150)),
+        ));
+        painter.add(egui::Shape::line(
+            p_pts,
+            Stroke::new(1.2, Color32::from_rgba_unmultiplied(255, 105, 80, 150)),
+        ));
+        painter.add(egui::Shape::line(
+            inf_pts,
+            Stroke::new(1.4, Color32::from_rgb(255, 95, 180)),
+        ));
+        painter.add(egui::Shape::line(
+            c_pts,
+            Stroke::new(1.6, Color32::from_rgb(195, 135, 255)),
+        ));
+        painter.add(egui::Shape::line(
+            b_pts,
+            Stroke::new(2.0, Color32::from_rgb(255, 210, 75)),
+        ));
     }
 
     fn render_solar_system(&mut self, ui: &mut egui::Ui, rect: Rect, response: &egui::Response) {
@@ -1228,7 +1594,10 @@ impl GenesisApp {
         let painter = ui.painter_at(rect);
         let center_screen = rect.center();
         for &(sx, sy, r, alpha) in &self.stars {
-            let p = Pos2::new(rect.left() + sx * rect.width(), rect.top() + sy * rect.height());
+            let p = Pos2::new(
+                rect.left() + sx * rect.width(),
+                rect.top() + sy * rect.height(),
+            );
             let tw = ((self.anim_time * 2.0 + sx * 20.0).sin() * 35.0) as i32;
             let a = (alpha as i32 + tw).clamp(40, 255) as u8;
             painter.circle_filled(p, r, Color32::from_rgba_unmultiplied(220, 232, 255, a));
@@ -1236,7 +1605,10 @@ impl GenesisApp {
 
         let world_to_screen = |w: DVec2| -> Pos2 {
             let rel = (w - self.solar_center) * self.solar_zoom;
-            Pos2::new(center_screen.x + rel.x as f32, center_screen.y + rel.y as f32)
+            Pos2::new(
+                center_screen.x + rel.x as f32,
+                center_screen.y + rel.y as f32,
+            )
         };
 
         for body in &self.sim.solar.bodies {
@@ -1261,32 +1633,72 @@ impl GenesisApp {
             let pos = DVec2::new(ast.angle.cos(), ast.angle.sin()) * ast.orbit_radius;
             let sp = world_to_screen(pos);
             if rect.contains(sp) {
-                painter.rect_filled(Rect::from_center_size(sp, Vec2::splat(ast.size * 1.4)), 0.0, Color32::from_rgba_unmultiplied(155, 148, 138, 170));
+                painter.rect_filled(
+                    Rect::from_center_size(sp, Vec2::splat(ast.size * 1.4)),
+                    0.0,
+                    Color32::from_rgba_unmultiplied(155, 148, 138, 170),
+                );
             }
         }
 
         let atlas = self.atlas.as_ref();
         let mut clicked_body = None;
-        let click_pos = if response.clicked() { response.interact_pointer_pos() } else { None };
+        let click_pos = if response.clicked() {
+            response.interact_pointer_pos()
+        } else {
+            None
+        };
 
         for (i, body) in self.sim.solar.bodies.iter().enumerate() {
             let sp = world_to_screen(body.pos);
-            let radius_px = ((body.visual_radius * self.solar_zoom) as f32)
-                .max(if body.kind == BodyKind::Moon { 4.5 } else { 7.0 });
+            let radius_px = ((body.visual_radius * self.solar_zoom) as f32).max(
+                if body.kind == BodyKind::Moon {
+                    4.5
+                } else {
+                    7.0
+                },
+            );
 
             if body.kind == BodyKind::Star {
-                painter.circle_filled(sp, radius_px * 1.9, Color32::from_rgba_unmultiplied(255, 190, 60, 25));
-                painter.circle_filled(sp, radius_px * 1.35, Color32::from_rgba_unmultiplied(255, 210, 80, 65));
+                painter.circle_filled(
+                    sp,
+                    radius_px * 1.9,
+                    Color32::from_rgba_unmultiplied(255, 190, 60, 25),
+                );
+                painter.circle_filled(
+                    sp,
+                    radius_px * 1.35,
+                    Color32::from_rgba_unmultiplied(255, 210, 80, 65),
+                );
             }
 
             if let Some(at) = atlas {
                 // Draw back half of Saturn's pixel rings
                 if body.has_rings {
-                    painter.circle_stroke(sp, radius_px * 1.75, Stroke::new((radius_px * 0.22).max(1.8), Color32::from_rgba_unmultiplied(218, 198, 150, 145)));
-                    painter.circle_stroke(sp, radius_px * 1.42, Stroke::new((radius_px * 0.14).max(1.2), Color32::from_rgba_unmultiplied(185, 165, 125, 125)));
+                    painter.circle_stroke(
+                        sp,
+                        radius_px * 1.75,
+                        Stroke::new(
+                            (radius_px * 0.22).max(1.8),
+                            Color32::from_rgba_unmultiplied(218, 198, 150, 145),
+                        ),
+                    );
+                    painter.circle_stroke(
+                        sp,
+                        radius_px * 1.42,
+                        Stroke::new(
+                            (radius_px * 0.14).max(1.2),
+                            Color32::from_rgba_unmultiplied(185, 165, 125, 125),
+                        ),
+                    );
                 }
                 let p_sz = Vec2::splat(radius_px * 2.35);
-                painter.image(at.planets[i].id(), Rect::from_center_size(sp, p_sz), UV_NORMAL, Color32::WHITE);
+                painter.image(
+                    at.planets[i].id(),
+                    Rect::from_center_size(sp, p_sz),
+                    UV_NORMAL,
+                    Color32::WHITE,
+                );
 
                 // Live Mars Terraforming pixel-art ocean & vegetation overlay!
                 if body.name == "Mars" {
@@ -1302,21 +1714,44 @@ impl GenesisApp {
                     }
                 }
             } else {
-                painter.circle_filled(sp, radius_px, Color32::from_rgb(body.color[0], body.color[1], body.color[2]));
+                painter.circle_filled(
+                    sp,
+                    radius_px,
+                    Color32::from_rgb(body.color[0], body.color[1], body.color[2]),
+                );
             }
 
-            let body_col_count = self.sim.space.colonies.iter().filter(|c| c.body_idx == i).count();
+            let body_col_count = self
+                .sim
+                .space
+                .colonies
+                .iter()
+                .filter(|c| c.body_idx == i)
+                .count();
             if body_col_count > 0 {
-                painter.circle_stroke(sp, radius_px + 3.5, Stroke::new(1.5, Color32::from_rgb(100, 245, 185)));
+                painter.circle_stroke(
+                    sp,
+                    radius_px + 3.5,
+                    Stroke::new(1.5, Color32::from_rgb(100, 245, 185)),
+                );
                 for k in 0..body_col_count.min(6) {
-                    let a = (k as f32 / body_col_count.min(6) as f32) * std::f32::consts::TAU + self.anim_time * 0.6;
+                    let a = (k as f32 / body_col_count.min(6) as f32) * std::f32::consts::TAU
+                        + self.anim_time * 0.6;
                     let dp = sp + Vec2::new(a.cos(), a.sin()) * (radius_px + 6.0);
-                    painter.rect_filled(Rect::from_center_size(dp, Vec2::splat(4.0)), 0.0, Color32::from_rgb(130, 250, 200));
+                    painter.rect_filled(
+                        Rect::from_center_size(dp, Vec2::splat(4.0)),
+                        0.0,
+                        Color32::from_rgb(130, 250, 200),
+                    );
                 }
             }
 
             if self.selected_body_idx == Some(i) {
-                painter.circle_stroke(sp, radius_px + 7.0, Stroke::new(1.5, Color32::from_rgb(120, 230, 255)));
+                painter.circle_stroke(
+                    sp,
+                    radius_px + 7.0,
+                    Stroke::new(1.5, Color32::from_rgb(120, 230, 255)),
+                );
             }
             if body.kind != BodyKind::Moon || self.solar_zoom > 180.0 || body_col_count > 0 {
                 let lbl = if body_col_count > 0 {
@@ -1324,7 +1759,13 @@ impl GenesisApp {
                 } else {
                     body.name.to_string()
                 };
-                painter.text(sp + Vec2::new(0.0, radius_px + 10.0), egui::Align2::CENTER_TOP, lbl, egui::FontId::proportional(12.0), Color32::from_gray(225));
+                painter.text(
+                    sp + Vec2::new(0.0, radius_px + 10.0),
+                    egui::Align2::CENTER_TOP,
+                    lbl,
+                    egui::FontId::proportional(12.0),
+                    Color32::from_gray(225),
+                );
             }
             if let Some(cp) = click_pos {
                 if cp.distance(sp) <= (radius_px + 10.0) {
@@ -1339,7 +1780,15 @@ impl GenesisApp {
             let tp = world_to_screen(self.sim.solar.bodies[ship.target_body_idx].pos);
             painter.line_segment(
                 [sp, tp],
-                Stroke::new(1.0, Color32::from_rgba_unmultiplied(ship.color[0], ship.color[1], ship.color[2], 70)),
+                Stroke::new(
+                    1.0,
+                    Color32::from_rgba_unmultiplied(
+                        ship.color[0],
+                        ship.color[1],
+                        ship.color[2],
+                        70,
+                    ),
+                ),
             );
             if let Some(at) = atlas {
                 painter.image(
@@ -1361,9 +1810,18 @@ impl GenesisApp {
         if let Some(idx) = clicked_body {
             if self.selected_body_idx == Some(idx) {
                 match self.sim.solar.bodies[idx].name {
-                    "Earth" => { self.enter_earth_surface(); return; }
-                    "Moon" => { self.enter_moon_surface(); return; }
-                    "Mars" => { self.enter_mars_surface(); return; }
+                    "Earth" => {
+                        self.enter_earth_surface();
+                        return;
+                    }
+                    "Moon" => {
+                        self.enter_moon_surface();
+                        return;
+                    }
+                    "Mars" => {
+                        self.enter_mars_surface();
+                        return;
+                    }
                     _ => {}
                 }
             }
@@ -1375,8 +1833,10 @@ impl GenesisApp {
         if response.dragged() {
             self.follow_selected_being = false;
             let delta = response.drag_delta();
-            self.earth_center.x = (self.earth_center.x - delta.x / self.earth_zoom).rem_euclid(GRID_W as f32);
-            self.earth_center.y = (self.earth_center.y - delta.y / self.earth_zoom).clamp(0.0, GRID_H as f32);
+            self.earth_center.x =
+                (self.earth_center.x - delta.x / self.earth_zoom).rem_euclid(GRID_W as f32);
+            self.earth_center.y =
+                (self.earth_center.y - delta.y / self.earth_zoom).clamp(0.0, GRID_H as f32);
         }
 
         if response.hovered() {
@@ -1405,20 +1865,42 @@ impl GenesisApp {
         if let Some(tex) = &self.earth_texture {
             painter.image(tex.id(), map_rect, UV_NORMAL, Color32::WHITE);
         }
-        painter.rect_stroke(map_rect, 0.0, Stroke::new(1.0, Color32::from_rgb(70, 115, 165)), egui::StrokeKind::Outside);
+        painter.rect_stroke(
+            map_rect,
+            0.0,
+            Stroke::new(1.0, Color32::from_rgb(70, 115, 165)),
+            egui::StrokeKind::Outside,
+        );
 
         if let Some(at) = &self.atlas {
-            draw_trees(&painter, at, &self.sim.planet, map_rect, rect, self.earth_zoom);
+            draw_trees(
+                &painter,
+                at,
+                &self.sim.planet,
+                map_rect,
+                rect,
+                self.earth_zoom,
+            );
             draw_disasters(&painter, &self.sim.hazards, map_rect, self.earth_zoom);
             if self.show_tribes {
-                draw_villages_and_buildings(&painter, at, &self.sim.civ, self.selected_tribe_id, map_rect, rect, self.earth_zoom, self.anim_time);
+                draw_villages_and_buildings(
+                    &painter,
+                    at,
+                    &self.sim.civ,
+                    self.selected_tribe_id,
+                    map_rect,
+                    rect,
+                    self.earth_zoom,
+                    self.anim_time,
+                );
             }
         }
 
         if response.clicked() {
             if let Some(cp) = response.interact_pointer_pos() {
                 let wx = ((cp.x - map_rect.left()) / self.earth_zoom).rem_euclid(GRID_W as f32);
-                let wy = ((cp.y - map_rect.top()) / self.earth_zoom).clamp(0.0, (GRID_H - 1) as f32);
+                let wy =
+                    ((cp.y - map_rect.top()) / self.earth_zoom).clamp(0.0, (GRID_H - 1) as f32);
                 let tx = (wx.floor() as usize).min(GRID_W - 1);
                 let ty = (wy.floor() as usize).min(GRID_H - 1);
                 self.selected_tile = Some((tx, ty));
@@ -1448,10 +1930,35 @@ impl GenesisApp {
         }
 
         if let Some(at) = &self.atlas {
-            draw_wildlife(&painter, at, &self.sim.fauna, self.selected_fauna_id, map_rect, rect, self.earth_zoom, self.anim_time);
+            draw_wildlife(
+                &painter,
+                at,
+                &self.sim.fauna,
+                self.selected_fauna_id,
+                map_rect,
+                rect,
+                self.earth_zoom,
+                self.anim_time,
+            );
             draw_caravans(&painter, at, &self.sim.civ, map_rect, rect, self.earth_zoom);
-            draw_humanoids(&painter, at, &self.sim.beings, self.selected_being_id, self.show_signals_and_vision, map_rect, rect, self.earth_zoom);
-            draw_earth_liftoffs(&painter, at, &self.sim.space, map_rect, self.earth_zoom, self.anim_time);
+            draw_humanoids(
+                &painter,
+                at,
+                &self.sim.beings,
+                self.selected_being_id,
+                self.show_signals_and_vision,
+                map_rect,
+                rect,
+                self.earth_zoom,
+            );
+            draw_earth_liftoffs(
+                &painter,
+                at,
+                &self.sim.space,
+                map_rect,
+                self.earth_zoom,
+                self.anim_time,
+            );
         }
     }
 
@@ -1464,8 +1971,10 @@ impl GenesisApp {
     ) {
         if response.dragged() {
             let delta = response.drag_delta();
-            self.offworld_center.x = (self.offworld_center.x - delta.x / self.offworld_zoom).rem_euclid(OFFWORLD_W as f32);
-            self.offworld_center.y = (self.offworld_center.y - delta.y / self.offworld_zoom).clamp(0.0, OFFWORLD_H as f32);
+            self.offworld_center.x = (self.offworld_center.x - delta.x / self.offworld_zoom)
+                .rem_euclid(OFFWORLD_W as f32);
+            self.offworld_center.y = (self.offworld_center.y - delta.y / self.offworld_zoom)
+                .clamp(0.0, OFFWORLD_H as f32);
         }
 
         if response.hovered() {
@@ -1491,15 +2000,36 @@ impl GenesisApp {
         );
         let map_rect = Rect::from_min_size(top_left, Vec2::new(map_w_px, map_h_px));
 
-        let tex_opt = if is_mars { &self.mars_texture } else { &self.moon_texture };
+        let tex_opt = if is_mars {
+            &self.mars_texture
+        } else {
+            &self.moon_texture
+        };
         if let Some(tex) = tex_opt {
             painter.image(tex.id(), map_rect, UV_NORMAL, Color32::WHITE);
         }
-        let border_col = if is_mars { Color32::from_rgb(205, 105, 65) } else { Color32::from_rgb(160, 170, 190) };
-        painter.rect_stroke(map_rect, 0.0, Stroke::new(1.2, border_col), egui::StrokeKind::Outside);
+        let border_col = if is_mars {
+            Color32::from_rgb(205, 105, 65)
+        } else {
+            Color32::from_rgb(160, 170, 190)
+        };
+        painter.rect_stroke(
+            map_rect,
+            0.0,
+            Stroke::new(1.2, border_col),
+            egui::StrokeKind::Outside,
+        );
 
         if let Some(at) = &self.atlas {
-            draw_offworld_surface(&painter, at, &self.sim.space, is_mars, map_rect, rect, self.offworld_zoom);
+            draw_offworld_surface(
+                &painter,
+                at,
+                &self.sim.space,
+                is_mars,
+                map_rect,
+                rect,
+                self.offworld_zoom,
+            );
         }
     }
 }
@@ -1509,7 +2039,12 @@ fn draw_neural_graph(ui: &mut egui::Ui, brain: &NeuralBrain) {
     let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
     let painter = ui.painter_at(rect);
     painter.rect_filled(rect, 5.0, Color32::from_rgb(12, 16, 24));
-    painter.rect_stroke(rect, 5.0, Stroke::new(1.0, Color32::from_rgb(50, 62, 85)), egui::StrokeKind::Inside);
+    painter.rect_stroke(
+        rect,
+        5.0,
+        Stroke::new(1.0, Color32::from_rgb(50, 62, 85)),
+        egui::StrokeKind::Inside,
+    );
 
     let x_left = rect.left() + 58.0;
     let x_right = rect.right() - 62.0;
@@ -1573,10 +2108,22 @@ fn draw_neural_graph(ui: &mut egui::Ui, brain: &NeuralBrain) {
 
         match node.kind {
             NodeKind::Input => {
-                painter.text(p - Vec2::new(6.0, 0.0), egui::Align2::RIGHT_CENTER, INPUT_LABELS[i], egui::FontId::proportional(8.8), Color32::from_gray(195));
+                painter.text(
+                    p - Vec2::new(6.0, 0.0),
+                    egui::Align2::RIGHT_CENTER,
+                    INPUT_LABELS[i],
+                    egui::FontId::proportional(8.8),
+                    Color32::from_gray(195),
+                );
             }
             NodeKind::Output => {
-                painter.text(p + Vec2::new(6.0, 0.0), egui::Align2::LEFT_CENTER, OUTPUT_LABELS[i - NUM_INPUTS], egui::FontId::proportional(8.8), Color32::from_gray(215));
+                painter.text(
+                    p + Vec2::new(6.0, 0.0),
+                    egui::Align2::LEFT_CENTER,
+                    OUTPUT_LABELS[i - NUM_INPUTS],
+                    egui::FontId::proportional(8.8),
+                    Color32::from_gray(215),
+                );
             }
             NodeKind::Hidden => {}
         }

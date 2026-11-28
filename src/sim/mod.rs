@@ -5,6 +5,7 @@ pub mod fauna;
 pub mod hazards;
 pub mod language;
 pub mod planet;
+pub mod social;
 pub mod solar_system;
 pub mod space;
 
@@ -96,7 +97,8 @@ impl Simulation {
 
         let year = self.years();
         self.solar.step(target_days);
-        self.planet.update(target_days as f32, self.solar.earth_season_factor);
+        self.planet
+            .update(target_days as f32, self.solar.earth_season_factor);
         self.hazards.step(
             &mut self.planet,
             target_days as f32,
@@ -108,13 +110,15 @@ impl Simulation {
         let dt_day = target_days / (sub_steps as f64);
 
         for _ in 0..sub_steps {
-            self.fauna.step(&mut self.planet, dt_day as f32, self.max_population);
+            self.fauna
+                .step(&mut self.planet, dt_day as f32, self.max_population);
             self.beings.step(
                 &mut self.planet,
                 &mut self.fauna,
                 &mut self.hazards,
                 dt_day as f32,
                 year,
+                (self.elapsed_days % 1.0) as f32,
                 self.max_beings,
             );
             self.elapsed_days += dt_day;
@@ -136,13 +140,26 @@ impl Simulation {
     pub fn boost_leading_tribe_era(&mut self) {
         if let Some(t) = self.civ.tribes.iter_mut().max_by_key(|t| t.member_count) {
             let next_mask: u16 = match t.era {
-                civilization::TechEra::StoneAndFire => (Discovery::Fire as u16) | (Discovery::FlintTools as u16) | (Discovery::ShelterCraft as u16) | (Discovery::Agriculture as u16),
+                civilization::TechEra::StoneAndFire => {
+                    (Discovery::Fire as u16)
+                        | (Discovery::FlintTools as u16)
+                        | (Discovery::ShelterCraft as u16)
+                        | (Discovery::Agriculture as u16)
+                }
                 civilization::TechEra::Agriculture => Discovery::Herbalism as u16,
-                civilization::TechEra::Medicine => (Discovery::Masonry as u16) | (Discovery::Smelting as u16),
+                civilization::TechEra::Medicine => {
+                    (Discovery::Masonry as u16) | (Discovery::Smelting as u16)
+                }
                 civilization::TechEra::Metallurgy => Discovery::Writing as u16,
-                civilization::TechEra::WritingAndSchools => (Discovery::Architecture as u16) | (Discovery::Engineering as u16),
-                civilization::TechEra::Engineering => (Discovery::Electricity as u16) | (Discovery::Computing as u16),
-                civilization::TechEra::Computing | civilization::TechEra::Aerospace => (Discovery::Chemistry as u16) | (Discovery::Rocketry as u16),
+                civilization::TechEra::WritingAndSchools => {
+                    (Discovery::Architecture as u16) | (Discovery::Engineering as u16)
+                }
+                civilization::TechEra::Engineering => {
+                    (Discovery::Electricity as u16) | (Discovery::Computing as u16)
+                }
+                civilization::TechEra::Computing | civilization::TechEra::Aerospace => {
+                    (Discovery::Chemistry as u16) | (Discovery::Rocketry as u16)
+                }
             };
             let tid = t.id;
             t.archived_discoveries |= next_mask;

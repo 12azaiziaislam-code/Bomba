@@ -96,8 +96,10 @@ impl SpatialGrid {
         self.next.fill(-1);
 
         for i in 0..xs.len() {
-            let cx = ((xs[i] / self.cell_size).floor() as i32).rem_euclid(self.cols as i32) as usize;
-            let cy = ((ys[i] / self.cell_size).floor() as i32).clamp(0, (self.rows - 1) as i32) as usize;
+            let cx =
+                ((xs[i] / self.cell_size).floor() as i32).rem_euclid(self.cols as i32) as usize;
+            let cy =
+                ((ys[i] / self.cell_size).floor() as i32).clamp(0, (self.rows - 1) as i32) as usize;
             let cell = cy * self.cols + cx;
             self.next[i] = self.heads[cell];
             self.heads[cell] = i as i32;
@@ -219,7 +221,12 @@ pub struct FaunaWorld {
 }
 
 impl FaunaWorld {
-    pub fn new(seed: u64, planet: &Planet, initial_herbivores: usize, initial_predators: usize) -> Self {
+    pub fn new(
+        seed: u64,
+        planet: &Planet,
+        initial_herbivores: usize,
+        initial_predators: usize,
+    ) -> Self {
         let mut world = Self {
             ids: Vec::with_capacity(12000),
             species: Vec::with_capacity(12000),
@@ -270,12 +277,20 @@ impl FaunaWorld {
             } else if sp.is_aerial() {
                 true
             } else {
-                !b.is_water() && match sp {
-                    Species::Deer => matches!(b, Biome::Forest | Biome::Grassland | Biome::Taiga),
-                    Species::Bison => matches!(b, Biome::Grassland | Biome::Savanna | Biome::Beach),
-                    Species::Bear => matches!(b, Biome::Taiga | Biome::Forest | Biome::Mountain | Biome::Tundra),
-                    _ => true,
-                }
+                !b.is_water()
+                    && match sp {
+                        Species::Deer => {
+                            matches!(b, Biome::Forest | Biome::Grassland | Biome::Taiga)
+                        }
+                        Species::Bison => {
+                            matches!(b, Biome::Grassland | Biome::Savanna | Biome::Beach)
+                        }
+                        Species::Bear => matches!(
+                            b,
+                            Biome::Taiga | Biome::Forest | Biome::Mountain | Biome::Tundra
+                        ),
+                        _ => true,
+                    }
             };
             let ok = ok || (!b.is_water() && !sp.is_aquatic() && attempts > count * 15);
 
@@ -423,8 +438,10 @@ impl FaunaWorld {
                     }
                 }
 
-                let jitter_hash = (ids[i].wrapping_mul(2654435761) ^ (energies[i].to_bits() as u64)) & 1023;
-                let j_angle = ((jitter_hash as f32 / 1024.0) - 0.5) * if sp.is_aerial() { 0.35 } else { 0.50 };
+                let jitter_hash =
+                    (ids[i].wrapping_mul(2654435761) ^ (energies[i].to_bits() as u64)) & 1023;
+                let j_angle = ((jitter_hash as f32 / 1024.0) - 0.5)
+                    * if sp.is_aerial() { 0.35 } else { 0.50 };
                 let (sin_a, cos_a) = j_angle.sin_cos();
                 let mut rx = dvx * cos_a - dvy * sin_a;
                 let mut ry = dvx * sin_a + dvy * cos_a;
@@ -549,14 +566,31 @@ impl FaunaWorld {
                 {
                     self.energy[i] *= 0.52;
                     let ox = (self.x[i] + self.rng.gen_range(-1.2..1.2)).rem_euclid(GRID_W as f32);
-                    let oy = (self.y[i] + self.rng.gen_range(-1.2..1.2)).clamp(6.0, (GRID_H - 7) as f32);
-                    let (bx, by) = if !planet.is_water_at(ox, oy) { (ox, oy) } else { (self.x[i], self.y[i]) };
+                    let oy =
+                        (self.y[i] + self.rng.gen_range(-1.2..1.2)).clamp(6.0, (GRID_H - 7) as f32);
+                    let (bx, by) = if !planet.is_water_at(ox, oy) {
+                        (ox, oy)
+                    } else {
+                        (self.x[i], self.y[i])
+                    };
                     cur_herb += 1;
-                    newborns.push((sp, bx, by, -self.vx[i], -self.vy[i], self.max_energy[i] * 0.45, self.max_energy[i], self.generation[i] + 1));
+                    newborns.push((
+                        sp,
+                        bx,
+                        by,
+                        -self.vx[i],
+                        -self.vy[i],
+                        self.max_energy[i] * 0.45,
+                        self.max_energy[i],
+                        self.generation[i] + 1,
+                    ));
                 }
             } else if sp.is_predator() {
                 if let Some(target_idx) = dec.prey_target {
-                    if target_idx < n && !killed[target_idx] && self.species[target_idx].is_herbivore_prey() {
+                    if target_idx < n
+                        && !killed[target_idx]
+                        && self.species[target_idx].is_herbivore_prey()
+                    {
                         killed[target_idx] = true;
                         self.energy[i] = (self.energy[i] + 68.0).min(self.max_energy[i]);
                     }
@@ -568,10 +602,24 @@ impl FaunaWorld {
                 {
                     self.energy[i] *= 0.50;
                     let ox = (self.x[i] + self.rng.gen_range(-1.2..1.2)).rem_euclid(GRID_W as f32);
-                    let oy = (self.y[i] + self.rng.gen_range(-1.2..1.2)).clamp(6.0, (GRID_H - 7) as f32);
-                    let (bx, by) = if !planet.is_water_at(ox, oy) { (ox, oy) } else { (self.x[i], self.y[i]) };
+                    let oy =
+                        (self.y[i] + self.rng.gen_range(-1.2..1.2)).clamp(6.0, (GRID_H - 7) as f32);
+                    let (bx, by) = if !planet.is_water_at(ox, oy) {
+                        (ox, oy)
+                    } else {
+                        (self.x[i], self.y[i])
+                    };
                     cur_pred += 1;
-                    newborns.push((sp, bx, by, -self.vx[i], -self.vy[i], self.max_energy[i] * 0.45, self.max_energy[i], self.generation[i] + 1));
+                    newborns.push((
+                        sp,
+                        bx,
+                        by,
+                        -self.vx[i],
+                        -self.vy[i],
+                        self.max_energy[i] * 0.45,
+                        self.max_energy[i],
+                        self.generation[i] + 1,
+                    ));
                 }
             } else {
                 // Fish & Eagles regenerate energy naturally in their domains
@@ -584,7 +632,16 @@ impl FaunaWorld {
                 {
                     self.energy[i] *= 0.55;
                     cur_other += 1;
-                    newborns.push((sp, self.x[i], self.y[i], -self.vx[i], -self.vy[i], self.max_energy[i] * 0.5, self.max_energy[i], self.generation[i] + 1));
+                    newborns.push((
+                        sp,
+                        self.x[i],
+                        self.y[i],
+                        -self.vx[i],
+                        -self.vy[i],
+                        self.max_energy[i] * 0.5,
+                        self.max_energy[i],
+                        self.generation[i] + 1,
+                    ));
                 }
             }
 
