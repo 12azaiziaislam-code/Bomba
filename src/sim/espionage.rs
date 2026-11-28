@@ -250,6 +250,9 @@ impl EspionageSystem {
         }
         c += match t.gov_type {
             GovType::TribalCouncil => 0.0,
+            GovType::Chiefdom => 0.02,
+            GovType::Kingdom => 0.04,
+            GovType::Empire => 0.06,
             GovType::Republic => 0.07,
             GovType::Technocracy => 0.15,
             GovType::EmergencyRule => 0.11,
@@ -278,6 +281,9 @@ impl EspionageSystem {
         }
         s += match t.gov_type {
             GovType::TribalCouncil => 0.0,
+            GovType::Chiefdom => 0.03,
+            GovType::Kingdom => 0.06,
+            GovType::Empire => 0.09,
             GovType::Republic => 0.09,
             GovType::Technocracy => 0.16,
             GovType::EmergencyRule => 0.12,
@@ -952,6 +958,7 @@ mod tests {
     };
     use crate::sim::knowledge::Library;
     use crate::sim::planet::Planet;
+    use crate::sim::tech::TechState;
     use crate::sim::social::{Concept, TribeLanguage};
     use rand::rngs::StdRng;
 
@@ -994,6 +1001,7 @@ mod tests {
             materials: 100.0,
             known_discoveries: known,
             archived_discoveries: 0,
+            tech: TechState::new(),
             era: TechEra::from_discoveries(known),
             tools_crafted: 0,
             buildings: vec![building(100 + id, BuildingKind::Academy, x, 200.0)],

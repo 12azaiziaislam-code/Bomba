@@ -124,7 +124,7 @@ impl Default for RegionPressure {
 pub struct WeatherSystem {
     rng: StdRng,
     seed: u64,
-    phase: f32,
+    pub(crate) phase: f32,
     /// Prevailing wind components (normalized-ish), used by fire spread.
     pub wind_x: f32,
     pub wind_y: f32,
@@ -147,11 +147,11 @@ pub struct WeatherSystem {
     /// Fractional days not yet integrated (bounded, so it cannot grow forever).
     pub pending_days: f32,
 
-    ignition_cooldown_days: f32,
-    drought_cooldown_days: f32,
-    storm_cooldown_days: f32,
-    drought_log_cooldown_days: f32,
-    flood_log_cooldown_days: f32,
+    pub(crate) ignition_cooldown_days: f32,
+    pub(crate) drought_cooldown_days: f32,
+    pub(crate) storm_cooldown_days: f32,
+    pub(crate) drought_log_cooldown_days: f32,
+    pub(crate) flood_log_cooldown_days: f32,
 }
 
 impl WeatherSystem {

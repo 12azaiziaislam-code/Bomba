@@ -601,6 +601,9 @@ impl ConflictSystem {
 
         let gov = match ta.gov_type {
             GovType::EmergencyRule => 0.22,
+            GovType::Empire => 0.20,
+            GovType::Kingdom => 0.15,
+            GovType::Chiefdom => 0.12,
             GovType::TribalCouncil => 0.10,
             GovType::Republic => 0.05,
             GovType::Technocracy => 0.04,
@@ -1619,6 +1622,8 @@ mod tests {
     use crate::sim::hazards::HazardsSystem;
     use crate::sim::planet::Planet;
     use crate::sim::social::{TribeLanguage, NUM_TERMS};
+    use crate::sim::solar_system::SolarSystem;
+    use crate::sim::tech::TechState;
     use crate::sim::space::SpaceProgram;
     use crate::sim::weather::WeatherSystem;
 
@@ -1648,6 +1653,7 @@ mod tests {
             materials: 50.0,
             known_discoveries: discoveries,
             archived_discoveries: discoveries,
+            tech: TechState::new(),
             era,
             tools_crafted: 0,
             buildings: vec![Building::completed(
@@ -1879,7 +1885,7 @@ mod tests {
         let mut planet = Planet::generate(5);
         let mut weather = WeatherSystem::new(5, &planet);
         let mut hazards = HazardsSystem::new(5);
-        let mut space = SpaceProgram::new(5);
+        let mut space = SpaceProgram::new(5, &SolarSystem::new(5));
         let mut beings = BeingsWorld::new(5, &planet, 120);
         for i in 0..beings.len() {
             beings.x[i] = 215.0;

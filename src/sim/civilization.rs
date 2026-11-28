@@ -1,3 +1,4 @@
+use crate::sim::autonomy::{Aspiration, Goal, Outcome};
 use crate::sim::beings::{BeingsWorld, Personality};
 use crate::sim::brain::Discovery;
 use crate::sim::economy::{
@@ -18,79 +19,14 @@ use crate::sim::social::{
     act_term, concept_term, Concept, SocialStats, SpeechAct, TribeLanguage, TribeRelation,
     Utterance, NUM_POLICY_FEATURES,
 };
+use crate::sim::tech::{TechContext, TechId, TechState};
+use crate::sim::underground::{self, OreKind, UndergroundWorld, SUPPORT_WOOD_COST};
 use crate::ui::pixel_sprites::ReactionEmote;
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
 use std::collections::{HashMap, VecDeque};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub enum TechEra {
-    StoneAndFire = 0,
-    Agriculture = 1,
-    Medicine = 2,
-    Metallurgy = 3,
-    WritingAndSchools = 4,
-    Engineering = 5,
-    Computing = 6,
-    Aerospace = 7,
-}
-
-impl TechEra {
-    pub fn name(self) -> &'static str {
-        match self {
-            TechEra::StoneAndFire => "0: Stone & Fire",
-            TechEra::Agriculture => "1: Agriculture",
-            TechEra::Medicine => "2: Medicine",
-            TechEra::Metallurgy => "3: Metallurgy",
-            TechEra::WritingAndSchools => "4: Academies",
-            TechEra::Engineering => "5: Engineering",
-            TechEra::Computing => "6: Computing",
-            TechEra::Aerospace => "7: Aerospace",
-        }
-    }
-
-    /// A discovery only counts as an era transition when its complete
-    /// prerequisite chain is also present. A lucky teaching event or an old
-    /// book cannot hand a village Rocketry while it still lacks Writing,
-    /// Engineering and Chemistry.
-    pub fn from_discoveries(mask: u16) -> Self {
-        let era_ready = |d: Discovery| discovery_chain_ready(mask, d);
-        if (mask & (Discovery::Rocketry as u16)) != 0 && era_ready(Discovery::Rocketry) {
-            TechEra::Aerospace
-        } else if (mask & (Discovery::Computing as u16)) != 0 && era_ready(Discovery::Computing) {
-            TechEra::Computing
-        } else if (mask & (Discovery::Engineering as u16)) != 0 && era_ready(Discovery::Engineering)
-        {
-            TechEra::Engineering
-        } else if (mask & (Discovery::Writing as u16)) != 0 && era_ready(Discovery::Writing) {
-            TechEra::WritingAndSchools
-        } else if (mask & (Discovery::Smelting as u16)) != 0 && era_ready(Discovery::Smelting) {
-            TechEra::Metallurgy
-        } else if (mask & (Discovery::Herbalism as u16)) != 0 && era_ready(Discovery::Herbalism) {
-            TechEra::Medicine
-        } else if (mask & (Discovery::Agriculture as u16)) != 0 && era_ready(Discovery::Agriculture)
-        {
-            TechEra::Agriculture
-        } else {
-            TechEra::StoneAndFire
-        }
-    }
-}
-
-/// Recursively verify every direct and transitive prerequisite for a discovery.
-fn discovery_chain_ready(mask: u16, discovery: Discovery) -> bool {
-    let required = discovery.prereq_mask();
-    if (mask & required) != required {
-        return false;
-    }
-    Discovery::ALL.iter().all(|&dependency| {
-        let bit = dependency as u16;
-        if (required & bit) == 0 {
-            return true;
-        }
-        discovery_chain_ready(mask, dependency)
-    })
-}
+pub use crate::sim::tech::TechEra;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CultureStyle {
@@ -1681,9 +1617,14 @@ pub struct Tribe {
     pub ore_stock: f32,
     pub goods_stock: f32,
     pub materials: f32,
-    /// Real collective discoveries currently alive in citizens + preserved in Academies
+    /// Legacy individual-knowledge cache. Books, teaching and the UI still use
+    /// these bits, but they never authorise an era, a building tier or a
+    /// launch. The authoritative institutional DAG is `tech`.
     pub known_discoveries: u16,
     pub archived_discoveries: u16,
+    pub tech: TechState,
+    /// Cached derived era. Recomputed every tick from `tech` plus the
+    /// operational institutions in this village.
     pub era: TechEra,
     pub tools_crafted: u32,
     pub buildings: Vec<Building>,
@@ -1698,6 +1639,52 @@ pub struct Tribe {
 }
 
 impl Tribe {
+    /// Count only completed, operational buildings of a kind. Planned sites do
+    /// not satisfy technology gates.
+    pub fn operational_buildings(&self, kind: BuildingKind) -> u16 {
+        self.buildings
+            .iter()
+            .filter(|b| b.kind == kind && b.is_operational())
+            .count() as u16
+    }
+
+    /// Real institutional snapshot used by the technology DAG. Literacy is
+    /// supplied by the caller from living citizens.
+    pub fn tech_context(&self, literacy: f32) -> TechContext {
+        let schools = self.operational_buildings(BuildingKind::Academy);
+        let universities = self.operational_buildings(BuildingKind::Lab);
+        let workshops = self.operational_buildings(BuildingKind::Workshop);
+        let clinics = self.operational_buildings(BuildingKind::Clinic);
+        let farms = self.operational_buildings(BuildingKind::FarmPlot);
+        let launchpads = self.operational_buildings(BuildingKind::Launchpad);
+        TechContext {
+            population: self.member_count,
+            schools,
+            universities,
+            workshops,
+            clinics,
+            farms,
+            launchpads,
+            literacy: literacy.clamp(0.0, 1.0),
+            materials: self.materials,
+            goods: self.goods_stock,
+            industry_score: TechContext::industry_score(
+                workshops,
+                universities,
+                self.goods_stock,
+                self.ore_stock,
+            ),
+        }
+    }
+
+    /// Spaceflight requires the complete DAG and operational launch
+    /// infrastructure, not an era label or a legacy discovery bit.
+    pub fn launch_ready(&self) -> bool {
+        let ctx = self.tech_context(1.0);
+        self.tech.permits_launch(&ctx)
+            && self.operational_buildings(BuildingKind::Launchpad) > 0
+    }
+
     /// Materials already promised to construction queues but not yet
     /// physically delivered. These are still in the treasury.
     pub fn materials_committed(&self) -> f32 {
@@ -1750,6 +1737,7 @@ pub struct CivilizationSystem {
     pub knowledge: KnowledgeWorld,
     pub economy: Economy,
     pub institutions: Institutions,
+    /// Minimal shared cutaway layouts for every completed building.
     pub interiors: Vec<BuildingInterior>,
     pub espionage: EspionageSystem,
     pub public_events: Vec<PublicEvent>,
@@ -1819,7 +1807,14 @@ impl CivilizationSystem {
             .push_back(format!("[Yr {:.1}] {}", year, msg));
     }
 
-    pub fn step(&mut self, planet: &mut Planet, beings: &mut BeingsWorld, dt_days: f32, year: f64) {
+    pub fn step(
+        &mut self,
+        planet: &mut Planet,
+        beings: &mut BeingsWorld,
+        underground: &mut UndergroundWorld,
+        dt_days: f32,
+        year: f64,
+    ) {
         if dt_days <= 0.0 || beings.len() == 0 {
             return;
         }
@@ -1862,12 +1857,14 @@ impl CivilizationSystem {
                         beings.tribe_id[i] = None;
                         beings.home_id[i] = None;
                         beings.work_id[i] = None;
+                        beings.mine_entrance[i] = None;
                         beings.leave_building(i);
                     }
                 } else {
                     beings.tribe_id[i] = None;
                     beings.home_id[i] = None;
                     beings.work_id[i] = None;
+                    beings.mine_entrance[i] = None;
                     beings.leave_building(i);
                 }
             }
@@ -1959,6 +1956,7 @@ impl CivilizationSystem {
             let mut hungry_in_tribe = 0usize;
             let mut homeless_count = 0usize;
             let mut sum_complexity = 0.0_f32;
+            let mut sum_education = 0.0_f32;
             let mut living_disc_union = 0_u16;
 
             for i in 0..n {
@@ -1975,12 +1973,15 @@ impl CivilizationSystem {
                         homeless_count += 1;
                     }
                     sum_complexity += beings.brains[i].complexity_score();
+                    sum_education += beings.education_level[i];
                 }
             }
             if members.is_empty() {
                 continue;
             }
             let avg_comp = sum_complexity / members.len() as f32;
+            let avg_education = sum_education / members.len() as f32;
+            let literacy = (0.15 + avg_education * 0.85).clamp(0.0, 1.0);
 
             // Real Cultural Knowledge: books are the long-term archive. An
             // Academy preserves only oral basics without physical copies.
@@ -1993,7 +1994,11 @@ impl CivilizationSystem {
             t.archived_discoveries = book_archive | oral_archive;
             let prev_era = t.era;
             t.known_discoveries = living_disc_union | t.archived_discoveries;
-            t.era = TechEra::from_discoveries(t.known_discoveries);
+            // Era is a function of completed institutional technology plus the
+            // schools, laboratories, workshops and launch site that really
+            // exist. It is not a lookup of the highest discovery bit.
+            let tech_ctx = t.tech_context(literacy);
+            t.era = t.tech.era(&tech_ctx);
             if t.era > new_highest {
                 new_highest = t.era;
             }
@@ -2001,7 +2006,7 @@ impl CivilizationSystem {
                 logs.push(format!("{} reached Era {}!", t.name, t.era.name()));
             } else if t.era < prev_era {
                 logs.push(format!(
-                    "⚠ Dark Age in {} (lost unarchived knowledge!)",
+                    "⚠ Dark Age in {} (lost institutions or technology!)",
                     t.name
                 ));
             }
@@ -2070,11 +2075,19 @@ impl CivilizationSystem {
                     beings.school_archive_mask[m_idx] = 0;
                 }
                 let disc = beings.discoveries[m_idx];
-                let role = if beings.carried_mats[m_idx] > 2.5 || beings.build_intent[m_idx] {
+                let aspiration = beings.aspiration_of(m_idx);
+                let learned_learn = beings.goal_weight_of(m_idx, Goal::Learn);
+                let preferred = beings.preferred_role_of(m_idx);
+                let role = if beings.carried_mats[m_idx] > 2.5
+                    || beings.build_intent[m_idx]
+                {
                     CitizenRole::Builder
                 } else if (disc & (Discovery::Herbalism as u16)) != 0 && sick_in_tribe > 0 {
                     CitizenRole::Healer
-                } else if beings.studying_at_school[m_idx]
+                } else if aspiration == Aspiration::Scientist
+                    || (aspiration == Aspiration::Leader && beings.education_level[m_idx] > 0.35)
+                    || learned_learn > 1.25
+                    || beings.studying_at_school[m_idx]
                     || beings.education_level[m_idx] > 0.45
                     || (t.labs > 0 && beings.education_level[m_idx] > 0.30)
                     || (t.schools > 0 && beings.education_level[m_idx] > 0.36)
@@ -2083,7 +2096,7 @@ impl CivilizationSystem {
                 {
                     CitizenRole::Scholar
                 } else {
-                    CitizenRole::Forager
+                    preferred.unwrap_or(CitizenRole::Forager)
                 };
                 beings.role[m_idx] = role;
 
@@ -2222,6 +2235,7 @@ impl CivilizationSystem {
                 }
             }
             t.materials = treasury.clamp(0.0, 4000.0);
+            t.has_launchpad = t.operational_buildings(BuildingKind::Launchpad) > 0;
 
             // Citizens deposit part of their harvested Food / Wood / Ore / Materials into Village Treasury
             let era_mult = 1.0 + (t.era as usize as f32) * 0.25;
@@ -2278,6 +2292,139 @@ impl CivilizationSystem {
                 }
             }
             t.food_stock = (t.food_stock + food_income * t.tax_rate).min(4000.0);
+
+            // Underground mines: real excavation by individual foragers,
+            // finite ore veins, timber supports and a haul back to the
+            // treasury. Nothing here spawns resources from a role label.
+            if t.member_count >= 8 {
+                let mut eid = underground.entrance_for_tribe(t.id).map(|e| e.id);
+                if eid.is_none() {
+                    if let Some((sx, sy)) = underground.pick_mine_site(
+                        planet,
+                        t.center_x,
+                        t.center_y,
+                        t.territory_radius * 0.75,
+                        t.id as u64,
+                    ) {
+                        eid = underground.create_entrance(planet, sx, sy, t.id, year * 365.25);
+                        if let Some(id) = eid {
+                            if let Some(e) = underground.entrance(id) {
+                                logs.push(format!(
+                                    "{} opened a mine at ({}, {})",
+                                    t.name, e.world_x, e.world_y
+                                ));
+                            }
+                        }
+                    }
+                }
+                if let Some(id) = eid {
+                    let (ex, ey, rid) = underground
+                        .entrance(id)
+                        .map(|e| (e.world_x as f32, e.world_y as f32, e.region_id))
+                        .unwrap_or((t.center_x, t.center_y, 0));
+                    let mut assigned = 0usize;
+                    let mut active_miners = 0usize;
+                    for &m_idx in &members {
+                        let keep = beings.mine_entrance[m_idx] == Some(id);
+                        if keep {
+                            assigned += 1;
+                            let dx = SpatialGrid::wrapped_dx(beings.x[m_idx], ex);
+                            let dy = beings.y[m_idx] - ey;
+                            let at_mine = dx * dx + dy * dy <= 14.0 * 14.0
+                                && beings.inside_building[m_idx].is_none();
+                            if at_mine
+                                && beings.energy[m_idx] > beings.max_energy[m_idx] * 0.16
+                            {
+                                active_miners += 1;
+                                let tool = if beings.has_tool[m_idx] { 1.6 } else { 1.0 };
+                                let shift = dt_days.clamp(0.05, 1.5);
+                                if let Some(out) =
+                                    underground.dig_from_entrance(id, 1.35 * tool * shift)
+                                {
+                                    beings.energy[m_idx] =
+                                        (beings.energy[m_idx] - 0.55 * shift).max(0.0);
+                                    if out.completed {
+                                        if beings.emote[m_idx] == ReactionEmote::None {
+                                            beings.trigger_emote(
+                                                m_idx,
+                                                ReactionEmote::Harvest,
+                                                1.8,
+                                            );
+                                        }
+                                        if out.water_released > 0 {
+                                            beings.energy[m_idx] = (beings.energy[m_idx]
+                                                - out.water_released as f32 * 0.05)
+                                                .max(0.0);
+                                            beings.add_bio(
+                                                m_idx,
+                                                year,
+                                                "Breached a flooded pocket in the mine"
+                                                    .to_string(),
+                                            );
+                                        }
+                                        if out.gas_released > 0 {
+                                            beings.energy[m_idx] = (beings.energy[m_idx]
+                                                - out.gas_released as f32 * 0.10)
+                                                .max(0.0);
+                                            beings.add_bio(
+                                                m_idx,
+                                                year,
+                                                "Was caught in a gas pocket".to_string(),
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+                        } else if assigned < 3
+                            && beings.role[m_idx] == CitizenRole::Forager
+                            && beings.inside_building[m_idx].is_none()
+                            && beings.energy[m_idx] > beings.max_energy[m_idx] * 0.30
+                        {
+                            let dx = SpatialGrid::wrapped_dx(beings.x[m_idx], ex);
+                            let dy = beings.y[m_idx] - ey;
+                            let reach = t.territory_radius * 1.4;
+                            if dx * dx + dy * dy <= reach * reach {
+                                beings.mine_entrance[m_idx] = Some(id);
+                                beings.mine_x[m_idx] = ex;
+                                beings.mine_y[m_idx] = ey;
+                                assigned += 1;
+                            }
+                        }
+                        if beings.mine_entrance[m_idx] != Some(id) {
+                            beings.mine_entrance[m_idx] = None;
+                        }
+                    }
+                    if active_miners > 0 {
+                        let cap = (36.0 * dt_days.max(0.05)).ceil() as u32;
+                        let haul = underground.haul_from_entrance(id, cap);
+                        if haul.total() > 0 {
+                            bank_mine_haul(t, haul);
+                        }
+                    }
+                    // Timbering is a real wood cost. Two beams per tick is a
+                    // hard bound; no wood means unsupported tunnels can fall.
+                    let mut built = 0;
+                    while built < 2 && t.wood_stock >= SUPPORT_WOOD_COST {
+                        let Some(pos) = underground.next_support_site(rid) else {
+                            break;
+                        };
+                        if underground.install_support(rid, pos) {
+                            t.wood_stock -= SUPPORT_WOOD_COST;
+                            built += 1;
+                        } else {
+                            break;
+                        }
+                    }
+                } else {
+                    for &m_idx in &members {
+                        beings.mine_entrance[m_idx] = None;
+                    }
+                }
+            } else {
+                for &m_idx in &members {
+                    beings.mine_entrance[m_idx] = None;
+                }
+            }
 
             // Real Manufacturing: Workshops & Labs convert Wood + Ore -> Finished Goods!
             if t.workshops > 0 || t.labs > 0 {
@@ -2397,15 +2544,19 @@ impl CivilizationSystem {
                 let disc = beings.discoveries[m_idx];
                 let mut built_kind: Option<BuildingKind> = None;
 
-                let has_shelter = (disc & (Discovery::ShelterCraft as u16)) != 0;
-                let has_masonry = (disc & (Discovery::Masonry as u16)) != 0;
-                let has_arch = (disc & (Discovery::Architecture as u16)) != 0;
-                let has_agri = (disc & (Discovery::Agriculture as u16)) != 0;
-                let has_herb = (disc & (Discovery::Herbalism as u16)) != 0;
-                let has_writ = (disc & (Discovery::Writing as u16)) != 0;
-                let has_smelt = (disc & (Discovery::Smelting as u16)) != 0;
-                let has_comp = (disc & (Discovery::Computing as u16)) != 0;
-                let has_rocket = (disc & (Discovery::Rocketry as u16)) != 0;
+                // Building tiers are unlocked by completed institutional
+                // technology, not by one citizen's raw discovery bit.
+                let has_shelter = t.tech.is_complete(TechId::Shelter)
+                    || (disc & (Discovery::ShelterCraft as u16)) != 0;
+                let has_masonry = t.tech.is_complete(TechId::Masonry);
+                let has_arch = t.tech.is_complete(TechId::Mathematics)
+                    || t.tech.is_complete(TechId::Engineering);
+                let has_agri = t.tech.is_complete(TechId::Agriculture);
+                let has_herb = t.tech.is_complete(TechId::Herbalism);
+                let has_school = t.tech.is_complete(TechId::Schooling);
+                let has_workshop = t.tech.is_complete(TechId::Masonry);
+                let has_university = t.tech.is_complete(TechId::Universities);
+                let has_launch_infra = t.tech.is_complete(TechId::LaunchInfrastructure);
 
                 let home_count = t.buildings.iter().filter(|b| b.kind.is_home()).count();
 
@@ -2454,8 +2605,13 @@ impl CivilizationSystem {
                 // Otherwise pick what structure this citizen knows how to
                 // build. This only checks affordability; material is moved to
                 // the site later by the delivery queue.
-                if has_rocket
+                if has_launch_infra
+                    && t.tech.is_complete(TechId::Rocketry)
                     && !t.has_launchpad
+                    && !t
+                        .buildings
+                        .iter()
+                        .any(|b| b.kind == BuildingKind::Launchpad)
                     && structure_allowed(BuildingKind::Launchpad)
                     && t.materials_available() >= 80.0
                 {
@@ -2492,21 +2648,21 @@ impl CivilizationSystem {
                 {
                     t.clinics += 1;
                     built_kind = Some(BuildingKind::Clinic);
-                } else if has_writ
+                } else if has_school
                     && structure_allowed(BuildingKind::Academy)
                     && t.schools < 4
                     && t.materials_available() >= 24.0
                 {
                     t.schools += 1;
                     built_kind = Some(BuildingKind::Academy);
-                } else if has_smelt
+                } else if has_workshop
                     && structure_allowed(BuildingKind::Workshop)
                     && t.workshops < 4
                     && t.materials_available() >= 26.0
                 {
                     t.workshops += 1;
                     built_kind = Some(BuildingKind::Workshop);
-                } else if (has_agri || has_writ)
+                } else if (has_agri || has_school)
                     && structure_allowed(BuildingKind::Market)
                     && t.markets < 3
                     && t.materials_available() >= 18.0
@@ -2514,7 +2670,7 @@ impl CivilizationSystem {
                 {
                     t.markets += 1;
                     built_kind = Some(BuildingKind::Market);
-                } else if has_comp
+                } else if has_university
                     && structure_allowed(BuildingKind::Lab)
                     && t.labs < 3
                     && t.materials_available() >= 35.0
@@ -2554,11 +2710,89 @@ impl CivilizationSystem {
                 }
             }
 
+            // Institutional research. Scholars, schools, laboratories and
+            // workshops generate bounded research points; a node only
+            // completes when its full prerequisite/institution/industry chain
+            // is present. Caravans and teachers can add capped progress but
+            // never take this path.
+            let research_ctx = t.tech_context(literacy);
+            let scholars = members
+                .iter()
+                .filter(|&&m| beings.role[m] == CitizenRole::Scholar)
+                .count() as f32;
+            let education = members
+                .iter()
+                .map(|&m| beings.education_level[m])
+                .sum::<f32>()
+                / members.len() as f32;
+            let research_rate = (0.04
+                + scholars * 0.018
+                + research_ctx.schools as f32 * 0.05
+                + research_ctx.universities as f32 * 0.11
+                + research_ctx.workshops as f32 * 0.008)
+                * (0.35 + education.clamp(0.0, 1.0))
+                * (1.0 + (members.len() as f32 / 80.0).min(0.6));
+            if research_rate > 0.0 && dt_days > 0.0 {
+                let points = (research_rate * dt_days).min(500.0);
+                if let Some(target) = t.tech.next_research(&research_ctx) {
+                    if let Some(done) = t.tech.add_research(target, points, &research_ctx) {
+                        t.materials =
+                            (t.materials - done.node().materials).clamp(0.0, 4000.0);
+                        let legacy_bit = done.legacy_bit();
+                        if legacy_bit != 0 {
+                            t.known_discoveries |= legacy_bit;
+                            t.archived_discoveries |= legacy_bit;
+                            for &m_idx in &members {
+                                beings.discoveries[m_idx] |= legacy_bit;
+                            }
+                        }
+                        logs.push(format!(
+                            "🔬 {} completed {} (materials {:.0})",
+                            t.name,
+                            done.name(),
+                            done.node().materials
+                        ));
+                    }
+                }
+            }
+            let tech_ctx = t.tech_context(literacy);
+            let era_after_research = t.tech.era(&tech_ctx);
+            if era_after_research > t.era {
+                logs.push(format!(
+                    "{} advanced to Era {} via {}",
+                    t.name,
+                    era_after_research.name(),
+                    t.tech
+                        .active_research(&tech_ctx)
+                        .map(|id| id.name())
+                        .unwrap_or("institutions")
+                ));
+            } else if era_after_research < t.era {
+                logs.push(format!(
+                    "⚠ {} lost the institutions for Era {}",
+                    t.name,
+                    t.era.name()
+                ));
+            }
+            t.era = era_after_research;
+            if t.era > new_highest {
+                new_highest = t.era;
+            }
+
             // Elections (driven by citizen Personality + crisis + neural traits!)
             let hunger_ratio = hungry_in_tribe as f32 / members.len() as f32;
             let sick_ratio = sick_in_tribe as f32 / members.len() as f32;
             let target_approval = (0.92 - hunger_ratio * 0.6 - sick_ratio * 0.5).clamp(0.15, 0.98);
             t.approval = t.approval * 0.96 + target_approval * 0.04;
+            for &m_idx in &members {
+                beings.autonomy.observe_society(
+                    m_idx,
+                    t.approval,
+                    hunger_ratio,
+                    sick_ratio,
+                    dt_days,
+                );
+            }
 
             t.election_timer_days -= dt_days;
             if t.election_timer_days <= 0.0 {
@@ -2570,18 +2804,30 @@ impl CivilizationSystem {
                 let mut best_protector = (members[0], -1.0_f32);
 
                 for &m_idx in &members {
+                    let lead = beings.leadership_score_of(m_idx);
+                    let asp = beings.aspiration_of(m_idx);
                     let s_score = beings.brains[m_idx].complexity_score()
-                        + beings.discoveries[m_idx].count_ones() as f32 * 3.0;
+                        + beings.discoveries[m_idx].count_ones() as f32 * 3.0
+                        + lead * 2.0
+                        + if asp == Aspiration::Scientist { 2.0 } else { 0.0 };
                     if s_score > best_scholar.1 {
                         best_scholar = (m_idx, s_score);
                     }
-                    let f_score =
-                        beings.food_eaten[m_idx] + beings.offspring_count[m_idx] as f32 * 2.0;
+                    let f_score = beings.food_eaten[m_idx]
+                        + beings.offspring_count[m_idx] as f32 * 2.0
+                        + lead * 1.5
+                        + if asp == Aspiration::Steward { 1.5 } else { 0.0 };
                     if f_score > best_provider.1 {
                         best_provider = (m_idx, f_score);
                     }
                     let p_score = beings.prey_hunted[m_idx] as f32 * 4.0
-                        + beings.genome[m_idx].immunity_gene * 10.0;
+                        + beings.genome[m_idx].immunity_gene * 10.0
+                        + lead
+                        + if asp == Aspiration::Revolutionary {
+                            2.5
+                        } else {
+                            0.0
+                        };
                     if p_score > best_protector.1 {
                         best_protector = (m_idx, p_score);
                     }
@@ -2671,6 +2917,17 @@ impl CivilizationSystem {
                 t.leader_id = Some(beings.ids[winner_idx]);
                 t.policy = new_policy;
                 t.tax_rate = if t.approval < 0.45 { 0.42 } else { 0.62 };
+                // Winning office is a real status outcome: it raises learned
+                // ambition and is remembered by the winner.
+                beings
+                    .autonomy
+                    .record(winner_idx, Outcome::Promoted, year * 365.25, 1.5);
+                let asp_name = beings.aspiration_of(winner_idx).name();
+                beings.add_bio(
+                    winner_idx,
+                    year,
+                    format!("Elected leader of {} ({})", t.name, asp_name),
+                );
                 if !authoritarian.contains(&t.id) {
                     if sick_ratio > 0.45 || hunger_ratio > 0.55 {
                         t.gov_type = GovType::EmergencyRule;
@@ -2764,6 +3021,44 @@ impl CivilizationSystem {
                 materials: t.materials,
                 at_war,
             });
+        }
+
+        // Underground collapse pass. Runs once per civilization tick, returns
+        // a capped event list, injures miners at that entrance and lowers the
+        // surface slightly for shallow failures.
+        let collapse_events = underground.step(dt_days);
+        for ev in collapse_events {
+            planet.surface_subsidence(ev.world_x as f32, ev.world_y as f32, ev.severity);
+            let Some(eid) = ev.entrance else {
+                continue;
+            };
+            let tribe_id = underground.entrance(eid).map(|e| e.tribe_id);
+            let mut victims = 0usize;
+            for i in 0..beings.len() {
+                if beings.mine_entrance[i] != Some(eid) {
+                    continue;
+                }
+                let dx = SpatialGrid::wrapped_dx(beings.x[i], ev.world_x as f32);
+                let dy = beings.y[i] - ev.world_y as f32;
+                if dx * dx + dy * dy <= 40.0 * 40.0 {
+                    beings.energy[i] = (beings.energy[i] - 6.0 - ev.severity * 8.0).max(0.0);
+                    victims += 1;
+                    if victims <= 3 {
+                        beings.add_bio(i, year, "Survived a tunnel collapse".to_string());
+                    }
+                }
+            }
+            if let Some(tid) = tribe_id {
+                if let Some(t) = self.tribes.iter_mut().find(|t| t.id == tid) {
+                    t.approval = (t.approval - 0.01 * ev.severity).max(0.0);
+                }
+                logs.push(format!(
+                    "Tunnel collapse at a mine of tribe {} (severity {:.2}, {} miners hurt)",
+                    tid, ev.severity, victims
+                ));
+            } else if victims > 0 {
+                logs.push(format!("Tunnel collapse injured {} miners", victims));
+            }
         }
 
         self.highest_era = new_highest;
@@ -3381,6 +3676,14 @@ impl CivilizationSystem {
                     t.gov_type = Self::gov_from_regime(regime);
                     if let Some(id) = leader_id {
                         t.leader_id = Some(id);
+                        if let Some(idx) = beings.index_of_id(id) {
+                            beings.autonomy.record(
+                                idx,
+                                Outcome::Promoted,
+                                year * 365.25,
+                                1.0,
+                            );
+                        }
                     }
                     if regime.is_authoritarian() {
                         t.tax_rate = (t.tax_rate + 0.12).min(0.88);
@@ -3392,9 +3695,23 @@ impl CivilizationSystem {
                 self.push_log(year, format!("🏛 {} is now a {}", name, regime.name()));
             }
             InstitutionEvent::Coup {
-                tribe_id, success, ..
+                tribe_id,
+                success,
+                new_leader,
+                ..
             } => {
                 if success {
+                    if let Some(id) = new_leader {
+                        if let Some(idx) = beings.index_of_id(id) {
+                            beings.autonomy.record(
+                                idx,
+                                Outcome::Promoted,
+                                year * 365.25,
+                                2.0,
+                            );
+                            beings.add_bio(idx, year, "Seized power in a coup".to_string());
+                        }
+                    }
                     self.push_log(
                         year,
                         format!("👑 A coup seized power in {}", self.tribe_name(tribe_id)),
@@ -3402,8 +3719,38 @@ impl CivilizationSystem {
                 }
             }
             InstitutionEvent::Revolution {
-                tribe_id, success, ..
+                tribe_id,
+                success,
+                new_leader,
+                ..
             } => {
+                for i in 0..beings.len() {
+                    if beings.tribe_id[i] == Some(tribe_id) {
+                        beings.autonomy.record(
+                            i,
+                            Outcome::Revolution,
+                            year * 365.25,
+                            if success { 1.0 } else { -0.6 },
+                        );
+                    }
+                }
+                if success {
+                    if let Some(id) = new_leader {
+                        if let Some(idx) = beings.index_of_id(id) {
+                            beings.autonomy.record(
+                                idx,
+                                Outcome::Promoted,
+                                year * 365.25,
+                                2.0,
+                            );
+                            beings.add_bio(
+                                idx,
+                                year,
+                                "Rose from the revolution to lead".to_string(),
+                            );
+                        }
+                    }
+                }
                 self.push_log(
                     year,
                     format!(
@@ -4492,30 +4839,35 @@ impl CivilizationSystem {
                     }
                 }
                 SpeechAct::Teach | SpeechAct::Discuss if accepted => {
-                    let src_mask = self.tribes[from_idx].known_discoveries;
-                    let dst_mask = self.tribes[to_idx].known_discoveries;
-                    let missing = src_mask & !dst_mask;
-                    if missing != 0 {
-                        let bit = 1u16 << missing.trailing_zeros();
-                        if let Some(d) = Discovery::ALL.iter().find(|&&d| d as u16 == bit) {
-                            if (dst_mask & d.prereq_mask()) == d.prereq_mask() {
-                                self.tribes[to_idx].known_discoveries |= bit;
-                                if (beings.discoveries[listener_idx] & d.prereq_mask())
-                                    == d.prereq_mask()
-                                {
-                                    beings.discoveries[listener_idx] |= bit;
-                                }
-                                self.social_stats.teachings += 1;
-                                self.push_social(
-                                    year,
-                                    format!(
-                                        "📖 {} taught {} ({})",
-                                        speaker_name,
-                                        d.name(),
-                                        target_name
-                                    ),
-                                );
-                            }
+                    // Diffusion is knowledge transfer, not a completed
+                    // technology. It can only add capped research progress to
+                    // a node whose real prerequisites and era gate already
+                    // exist in the receiving village; the receiver must still
+                    // build schools, laboratories and industry to finish it.
+                    let source_tech = self.tribes[from_idx].tech.completed_mask();
+                    let target_ctx = self.tribes[to_idx].tech_context(0.5);
+                    let candidate = TechId::ALL
+                        .into_iter()
+                        .find(|id| {
+                            (source_tech & id.bit()) != 0
+                                && !self.tribes[to_idx].tech.is_complete(*id)
+                        });
+                    if let Some(id) = candidate {
+                        let amount = id.node().cost * 0.25;
+                        if self.tribes[to_idx]
+                            .tech
+                            .diffuse(id, amount, &target_ctx)
+                        {
+                            self.social_stats.teachings += 1;
+                            self.push_social(
+                                year,
+                                format!(
+                                    "📖 {} shared knowledge of {} with {} (research progress only)",
+                                    speaker_name,
+                                    id.name(),
+                                    target_name
+                                ),
+                            );
                         }
                     }
                 }
@@ -4677,6 +5029,7 @@ impl CivilizationSystem {
             }
             let mut payment_ore = 0.0_f32;
             let mut payment_goods = 0.0_f32;
+            let mut knowledge_note: Option<String> = None;
             if let Some(dest) = self.tribes.iter_mut().find(|t| t.id == c.to_tribe) {
                 match c.cargo {
                     TradeCargo::Food => dest.food_stock = (dest.food_stock + c.amount).min(4000.0),
@@ -4695,30 +5048,23 @@ impl CivilizationSystem {
                 payment_goods = dest.goods_stock.min(c.amount * 0.25);
                 dest.goods_stock -= payment_goods;
                 if c.knowledge_bit != 0 {
-                    if let Some(d) = Discovery::ALL
-                        .iter()
-                        .find(|&&d| d as u16 == c.knowledge_bit)
-                    {
-                        if (dest.known_discoveries & d.prereq_mask()) == d.prereq_mask() {
-                            dest.known_discoveries |= c.knowledge_bit;
-                            // If the destination has a shelf, the caravan's
-                            // knowledge is copied into a physical volume
-                            // instead of remaining an abstract bit.
-                            let lang = dest.language.clone();
-                            let tid = dest.id;
-                            self.knowledge.write_book(
-                                tid,
-                                0,
-                                "traveling scribe".to_string(),
-                                Concept::Knowledge,
-                                c.knowledge_bit,
-                                &lang,
-                                0.45,
-                                year * 365.25,
-                            );
+                    if let Some(id) = TechId::from_legacy_bit(c.knowledge_bit) {
+                        // A caravan carries know-how, not an instant finished
+                        // technology. The destination receives capped research
+                        // progress only if its own DAG/era prerequisites exist.
+                        let dest_ctx = dest.tech_context(0.5);
+                        if dest.tech.diffuse(id, id.node().cost * 0.30, &dest_ctx) {
+                            knowledge_note = Some(format!(
+                                "Caravan knowledge: {} gained research notes on {}",
+                                dest.name,
+                                id.name()
+                            ));
                         }
                     }
                 }
+            }
+            if let Some(note) = knowledge_note {
+                self.push_trade_log(year, note);
             }
             if let Some(src) = self.tribes.iter_mut().find(|t| t.id == c.from_tribe) {
                 src.ore_stock = (src.ore_stock + payment_ore).min(4000.0);
@@ -4800,6 +5146,18 @@ impl CivilizationSystem {
                 });
             }
         }
+    }
+
+    /// Re-derive cached era labels after loading a world or changing the
+    /// technology schema. Legacy saved era bytes are not trusted.
+    pub fn recompute_derived_state(&mut self) {
+        let mut highest = TechEra::StoneAndFire;
+        for t in &mut self.tribes {
+            t.has_launchpad = t.operational_buildings(BuildingKind::Launchpad) > 0;
+            t.era = t.tech.era(&t.tech_context(0.5));
+            highest = highest.max(t.era);
+        }
+        self.highest_era = highest;
     }
 
     fn try_found_tribe(&mut self, planet: &mut Planet, beings: &mut BeingsWorld, year: f64) {
@@ -4893,7 +5251,8 @@ impl CivilizationSystem {
                     materials: 20.0,
                     known_discoveries: init_disc,
                     archived_discoveries: 0,
-                    era: TechEra::from_discoveries(init_disc),
+                    tech: TechState::new(),
+                    era: TechEra::StoneAndFire,
                     tools_crafted: 0,
                     buildings,
                     farms: 0,
@@ -4970,6 +5329,42 @@ fn role_fits_workplace(role: CitizenRole, kind: BuildingKind) -> bool {
             BuildingKind::Workshop | BuildingKind::Market | BuildingKind::FarmPlot
         ),
         CitizenRole::Forager => matches!(kind, BuildingKind::FarmPlot | BuildingKind::Market),
+    }
+}
+
+/// Convert a physically hauled mine load into treasury/industry stocks. The
+/// totals are the exact units taken from the entrance stockpile; this function
+/// only applies conversion factors, it does not create units.
+fn bank_mine_haul(t: &mut Tribe, haul: underground::EntranceHaul) {
+    for (i, units) in haul.ore.iter().copied().enumerate() {
+        if units == 0 {
+            continue;
+        }
+        let Some(kind) = OreKind::from_index(i) else {
+            continue;
+        };
+        let units = units as f32;
+        match kind {
+            OreKind::Iron => {
+                t.ore_stock = (t.ore_stock + units * 0.16).min(4000.0);
+            }
+            OreKind::Copper => {
+                t.ore_stock = (t.ore_stock + units * 0.14).min(4000.0);
+            }
+            OreKind::Coal => {
+                t.materials = (t.materials + units * 0.12).min(4000.0);
+            }
+            OreKind::Gold => {
+                t.goods_stock = (t.goods_stock + units * 0.10).min(4000.0);
+                t.materials = (t.materials + units * 0.04).min(4000.0);
+            }
+            OreKind::Stone => {
+                t.materials = (t.materials + units * 0.10).min(4000.0);
+            }
+        }
+    }
+    if haul.stone > 0 {
+        t.materials = (t.materials + haul.stone as f32 * 0.10).min(4000.0);
     }
 }
 
@@ -5169,6 +5564,235 @@ mod tests {
         stalled.advance_construction(5.0);
         assert_eq!(stalled.construction_left, left);
         assert_eq!(stalled.stockpile.used, 0.0);
+    }
+
+    use crate::sim::beings::BirthRecord;
+    use crate::sim::planet::Planet;
+
+    fn test_building(id: u32, kind: BuildingKind, x: f32, y: f32) -> Building {
+        Building::completed(
+            id,
+            kind,
+            TileRect::new(x as i32 - 1, y as i32 - 1, 2, 2),
+            Orientation::South,
+        )
+    }
+
+    fn test_tribe() -> Tribe {
+        Tribe {
+            id: 1,
+            name: "Auria".to_string(),
+            culture: CultureStyle::Timberland,
+            color: [70, 120, 90],
+            center_x: 120.0,
+            center_y: 120.0,
+            territory_radius: 40.0,
+            founded_year: 1.0,
+            member_count: 6,
+            gov_type: GovType::Republic,
+            policy: TribePolicy::FocusResearchAndSchools,
+            leader_id: None,
+            approval: 0.82,
+            tax_rate: 0.5,
+            election_timer_days: 100.0,
+            last_election: None,
+            food_stock: 120.0,
+            wood_stock: 40.0,
+            ore_stock: 30.0,
+            goods_stock: 20.0,
+            materials: 80.0,
+            known_discoveries: (Discovery::Agriculture as u16)
+                | (Discovery::Writing as u16)
+                | (Discovery::Masonry as u16),
+            archived_discoveries: 0,
+            tech: TechState::new(),
+            era: TechEra::WritingAndSchools,
+            tools_crafted: 0,
+            buildings: vec![
+                test_building(10, BuildingKind::House, 112.0, 118.0),
+                test_building(11, BuildingKind::Workshop, 126.0, 118.0),
+                test_building(12, BuildingKind::Academy, 120.0, 126.0),
+                test_building(13, BuildingKind::Market, 128.0, 124.0),
+            ],
+            farms: 1,
+            clinics: 1,
+            schools: 1,
+            workshops: 1,
+            labs: 0,
+            markets: 1,
+            has_launchpad: false,
+            language: {
+                let mut rng = StdRng::seed_from_u64(55);
+                TribeLanguage::new(&mut rng)
+            },
+        }
+    }
+
+    fn test_beings(tribe: &Tribe) -> BeingsWorld {
+        let planet = Planet::generate(0xB0BA);
+        let mut beings = BeingsWorld::new(0xBEEF, &planet, 12);
+        assert!(beings.len() >= 4, "test needs a few spawned citizens");
+        for i in 0..beings.len() {
+            beings.tribe_id[i] = Some(tribe.id);
+            beings.age_days[i] = 30.0;
+            beings.x[i] = tribe.center_x;
+            beings.y[i] = tribe.center_y;
+        }
+        beings
+    }
+
+    #[test]
+    fn interiors_have_rooms_furniture_and_real_occupants() {
+        let tribe = test_tribe();
+        let mut civ = CivilizationSystem::new(3);
+        civ.tribes.push(tribe.clone());
+        civ.sync_interiors();
+        let house = civ.interior(10).expect("house interior");
+        let workshop = civ.interior(11).expect("workshop interior");
+        let academy = civ.interior(12).expect("academy interior");
+        assert!(!house.rooms.is_empty() && !house.furniture.is_empty());
+        assert!(house.rooms.iter().any(|r| r.kind == RoomKind::Sleeping));
+        assert!(workshop.rooms.iter().any(|r| r.kind == RoomKind::WorkshopFloor));
+        assert!(workshop
+            .furniture
+            .iter()
+            .any(|f| f.kind == FurnitureKind::Anvil));
+        assert!(academy.rooms.iter().any(|r| r.kind == RoomKind::Scriptorium));
+        assert!(academy
+            .furniture
+            .iter()
+            .any(|f| f.kind == FurnitureKind::Shelf));
+
+        let mut beings = test_beings(&tribe);
+        beings.x[0] = 112.0;
+        beings.y[0] = 118.0;
+        beings.home_id[0] = Some(10);
+        beings.inside_home[0] = true;
+        beings.energy[0] = beings.max_energy[0] * 0.8;
+        beings.role[0] = CitizenRole::Forager;
+
+        beings.x[1] = 126.0;
+        beings.y[1] = 118.0;
+        beings.work_id[1] = Some(11);
+        beings.work_x[1] = 126.0;
+        beings.work_y[1] = 118.0;
+        beings.has_work_target[1] = true;
+        beings.working[1] = true;
+        beings.role[1] = CitizenRole::Builder;
+
+        beings.x[2] = 120.0;
+        beings.y[2] = 126.0;
+        beings.school_building_id[2] = Some(12);
+        beings.studying_at_school[2] = true;
+        beings.role[2] = CitizenRole::Scholar;
+
+        let home_people = civ.interior_occupants(10, &beings);
+        assert!(home_people.iter().any(|o| o.being_id == beings.ids[0]));
+        assert!(home_people
+            .iter()
+            .all(|o| matches!(o.activity, IndoorActivity::Resting | IndoorActivity::Sleeping)));
+
+        let workers = civ.interior_occupants(11, &beings);
+        let worker = workers
+            .iter()
+            .find(|o| o.being_id == beings.ids[1])
+            .expect("workshop worker should be inside");
+        assert_eq!(worker.activity, IndoorActivity::Crafting);
+        assert_eq!(worker.room_kind, RoomKind::WorkshopFloor);
+        assert!(!worker.covert);
+
+        let students = civ.interior_occupants(12, &beings);
+        let student = students
+            .iter()
+            .find(|o| o.being_id == beings.ids[2])
+            .expect("academy student should be inside");
+        assert_eq!(student.activity, IndoorActivity::Studying);
+        assert!(matches!(
+            student.room_kind,
+            RoomKind::Classroom | RoomKind::Scriptorium | RoomKind::Study
+        ));
+    }
+
+    #[test]
+    fn public_life_events_occur_and_raise_affection() {
+        let tribe = test_tribe();
+        let mut civ = CivilizationSystem::new(17);
+        civ.tribes.push(tribe.clone());
+        let mut beings = test_beings(&tribe);
+        for i in 0..beings.len() {
+            beings.affection[i] = 0.20;
+            beings.civic_trust[i] = 0.30;
+        }
+        let before_affection: f32 = beings.affection.iter().sum();
+        let before_trust: f32 = beings.civic_trust.iter().sum();
+        civ.event_cooldown_days = 0.0;
+        let mut logs = Vec::new();
+        civ.step_public_life(&mut beings, 1.0, 2.0, &mut logs);
+        assert!(
+            !civ.public_events.is_empty(),
+            "a settled tribe with a market should hold a public event"
+        );
+        let event = &civ.public_events[0];
+        assert!(event.attendees >= 4);
+        assert!(event.joy > 0.0);
+        assert!(!civ.event_log.is_empty());
+        assert!(!logs.is_empty());
+        let after_affection: f32 = beings.affection.iter().sum();
+        let after_trust: f32 = beings.civic_trust.iter().sum();
+        assert!(
+            after_affection > before_affection + 0.01,
+            "public life must raise real affection"
+        );
+        assert!(
+            after_trust > before_trust + 0.01,
+            "public life must raise civic trust"
+        );
+
+        // A recorded birth becomes a visible welcoming event and boosts the
+        // parent's affection even though no new event cooldown has elapsed.
+        let parent_id = beings.ids[0];
+        let parent_affection = beings.affection[0];
+        beings.recent_births.push_back(BirthRecord {
+            child_name: "Nora".to_string(),
+            parent_id,
+            parent_name: beings.names[0].clone(),
+            tribe_id: Some(tribe.id),
+            home_id: Some(10),
+            x: 112.0,
+            y: 118.0,
+            year: 2.1,
+            at_home: true,
+        });
+        let prev_events = civ.public_events.len();
+        civ.step_public_life(&mut beings, 0.2, 2.1, &mut logs);
+        assert!(
+            civ.public_events
+                .iter()
+                .any(|e| e.kind == PublicEventKind::Birth)
+        );
+        assert!(civ.public_events.len() >= prev_events);
+        assert!(beings.affection[0] > parent_affection);
+    }
+
+    #[test]
+    fn interiors_are_rebuilt_when_a_building_kind_changes() {
+        let mut tribe = test_tribe();
+        let mut civ = CivilizationSystem::new(4);
+        civ.tribes.push(tribe.clone());
+        civ.sync_interiors();
+        assert!(civ
+            .interior(10)
+            .expect("house")
+            .rooms
+            .iter()
+            .any(|r| r.kind == RoomKind::Kitchen));
+        // Simulate a Hut -> House upgrade in place.
+        tribe.buildings[0].kind = BuildingKind::Estate;
+        civ.tribes[0] = tribe;
+        civ.sync_interiors();
+        let rebuilt = civ.interior(10).expect("estate");
+        assert_eq!(rebuilt.kind, BuildingKind::Estate);
+        assert!(rebuilt.rooms.iter().any(|r| r.kind == RoomKind::Study));
     }
 
     #[test]

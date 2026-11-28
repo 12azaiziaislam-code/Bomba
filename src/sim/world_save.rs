@@ -1,4 +1,4 @@
-//! Versioned full-world checkpoint.
+﻿//! Versioned full-world checkpoint.
 //!
 //! Unlike `persistence` (which stores only learned being state), this module
 //! stores the dynamic world: time, planet layers, beings, fauna, civilization,
@@ -8,7 +8,8 @@
 //!
 //! Format (little endian):
 //!   "GENWRLD1" | u16 version | header | history | solar | planet | fauna |
-//!   beings | civilization | world-extensions (v4+) | space | hazards | "ENDW"
+//!   beings | civilization | world-extensions (v4+) | space | hazards |
+//!   weather | knowledge | "ENDW" (v7+; v4-v6 omit the weather/knowledge tail)
 //!
 //! Every collection is bounded on read. A corrupt, truncated or future-version
 //! file returns `io::Error` instead of panicking.
@@ -21,12 +22,16 @@ use crate::sim::civilization::{
     TradeCargo, Tribe, TribePolicy,
 };
 use crate::sim::conflict::{CasusBelli, ConflictSystem, Treaty, TreatyKind, TribeWarState, War};
-use crate::sim::economy::{AccountId, EconomyStats, Money, TaxPolicy};
+use crate::sim::economy::{
+    AccountId, Economy, EconomyStats, Firm, FirmKind, Inventory, ItemId, Ledger, Market, Money,
+    PriceBook, TaxPolicy, TradeRoute, TribeEconomy,
+};
 use crate::sim::fauna::{FaunaState, Species};
 use crate::sim::hazards::{
     ActiveDisaster, DisasterKind, HazardsSystem, PathogenStrain, WorldEventLog,
 };
-use crate::sim::institutions::{Laws, Polity, Regime};
+use crate::sim::institutions::{Institutions, Laws, Polity, Regime};
+use crate::sim::knowledge::{Book, KnowledgeWorld, Library, ACADEMY_SHELVES};
 use crate::sim::language::{CommContext, LanguageTracker, Lexicon, WordEntryStats, SYLLABLES};
 use crate::sim::planet::{GRID_H, GRID_W};
 use crate::sim::proto_language::{
@@ -37,15 +42,19 @@ use crate::sim::social::{
     NUM_ACTS, NUM_POLICY_FEATURES, NUM_TERMS,
 };
 use crate::sim::space::{
-    EarthLiftoff, MissionKind, OffworldBldKind, OffworldBuilding, OffworldColonist, SpaceColony,
-    SpaceShip,
+    ColonyStatus, EarthLiftoff, MissionKind, OffworldBldKind, OffworldBuilding, OffworldColonist,
+    SpaceColony, SpaceShip, MIN_COLONY_EQUIPMENT, MIN_COLONY_SUPPLIES,
+};
+use crate::sim::tech::{TechId, TechState};
+use crate::sim::weather::{
+    EpisodeKind, RegionPressure, WeatherEpisode, WeatherEvent, WeatherSystem,
 };
 use crate::sim::{Simulation, TelemetrySample};
 use crate::ui::pixel_sprites::ReactionEmote;
 use glam::DVec2;
 use rand::rngs::StdRng;
 use rand::SeedableRng;
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::fs::File;
 use std::io::{BufReader, BufWriter, ErrorKind, Read, Write};
 use std::path::Path;
@@ -54,13 +63,27 @@ pub const WORLD_MAGIC: &[u8; 8] = b"GENWRLD1";
 /// v2 adds per-being proto-language lexicons and last heard/spoken sounds.
 /// v3 adds real multi-tile building state (footprints, rooms, stockpiles).
 /// v4 adds economy accounts, institutions and the conflict/war layer.
-/// v1-v3 files remain readable; missing extensions start empty.
-pub const WORLD_VERSION: u16 = 4;
+/// v5 adds the institutional technology DAG carried by each tribe.
+/// v6 adds planetary surface maps, generic per-body structures, ship cargo
+/// and colony equipment/knowledge. v7 adds full climate episodes and the
+/// physical library/book knowledge layer. v1-v6 files remain readable;
+/// missing extensions start empty and old saves re-derive technology
+/// conservatively from real institutions.
+pub const WORLD_VERSION: u16 = 7;
 const MIN_WORLD_VERSION: u16 = 1;
 /// First version whose buildings carry the extended multi-tile block.
 const BUILDING_STATE_VERSION: u16 = 3;
 /// First version with economy, institutions and conflict state.
 const WORLD_EXTENSION_VERSION: u16 = 4;
+/// First version whose tribes carry the institutional technology DAG.
+const TECH_STATE_VERSION: u16 = 5;
+/// First version with generic planetary surfaces, ship cargo and colony
+/// equipment/knowledge fields.
+const SPACE_EXTENDED_VERSION: u16 = 6;
+/// First version whose polities persist prison counts.
+const POLITY_PRISON_VERSION: u16 = 5;
+/// First version with the weather and physical-knowledge tail.
+const CLIMATE_KNOWLEDGE_VERSION: u16 = 7;
 const END_MAGIC: &[u8; 4] = b"ENDW";
 
 const MAX_BEINGS: usize = 200_000;
@@ -89,8 +112,42 @@ const MAX_ACCOUNTS: usize = 1_000_000;
 const MAX_SHIPS: usize = 100_000;
 const MAX_COLONISTS: usize = 10_000;
 
+// v3 sections. Caps are deliberately small relative to any real world; they
+// exist so a corrupt length prefix cannot trigger a giant allocation.
+const MAX_WEATHER_EPISODES: usize = 10_000;
+const MAX_WEATHER_REGIONS: usize = 4_096;
+const MAX_BURNING_CELLS: usize = 100_000;
+const MAX_LIBRARIES: usize = 10_000;
+const MAX_TOTAL_BOOKS: usize = 200_000;
+const MAX_BOOKS_PER_LIBRARY: usize = 2_048;
+const MAX_BOOK_WORDS: usize = 64;
+const MAX_BOOK_SCRIPT: usize = 64;
+const MAX_ECON_TRIBES: usize = 4_096;
+const MAX_MARKET_BOOKS: usize = 256;
+const MAX_INVENTORY_ITEMS: usize = 1_024;
+const MAX_FIRMS: usize = 100_000;
+const MAX_ROUTES: usize = 100_000;
+const MAX_NEXT_ID: u32 = 100_000_000;
+/// Cents. Chosen so even a fully corrupt ledger cannot overflow i64 sums.
+const MAX_MONEY: i64 = 1_000_000_000_000;
+const MAX_COORD: f32 = 100_000_000.0;
+const MAX_DAYS: f32 = 10_000_000.0;
+
 fn invalid(msg: &str) -> std::io::Error {
     std::io::Error::new(ErrorKind::InvalidData, msg.to_string())
+}
+
+/// Unvalidated file floats may be NaN/inf or absurd. Keep them usable.
+fn sanitize(v: f32, lo: f32, hi: f32) -> f32 {
+    if v.is_finite() {
+        v.clamp(lo, hi)
+    } else {
+        lo
+    }
+}
+
+fn clamp_money(v: i64) -> i64 {
+    v.clamp(-MAX_MONEY, MAX_MONEY)
 }
 
 // ---------------------------------------------------------------------------
@@ -118,6 +175,9 @@ impl<W: Write> Enc<W> {
         self.w.write_all(&v.to_le_bytes())
     }
     fn i16(&mut self, v: i16) -> std::io::Result<()> {
+        self.w.write_all(&v.to_le_bytes())
+    }
+    fn i64(&mut self, v: i64) -> std::io::Result<()> {
         self.w.write_all(&v.to_le_bytes())
     }
     fn f32(&mut self, v: f32) -> std::io::Result<()> {
@@ -180,6 +240,11 @@ impl<R: Read> Dec<R> {
         let mut b = [0u8; 2];
         self.r.read_exact(&mut b)?;
         Ok(i16::from_le_bytes(b))
+    }
+    fn i64(&mut self) -> std::io::Result<i64> {
+        let mut b = [0u8; 8];
+        self.r.read_exact(&mut b)?;
+        Ok(i64::from_le_bytes(b))
     }
     fn f32(&mut self) -> std::io::Result<f32> {
         let mut b = [0u8; 4];
@@ -276,6 +341,12 @@ pub fn read_world_seed(path: impl AsRef<Path>) -> std::io::Result<u64> {
 
 /// Saves the complete dynamic world to `path`.
 pub fn save_world(path: impl AsRef<Path>, sim: &Simulation) -> std::io::Result<()> {
+    write_world(path, sim, WORLD_VERSION)
+}
+
+/// Shared writer. `version` is a parameter so tests can emit a genuine v2
+/// file (no v3 tail) and verify migration/backward compatibility.
+fn write_world(path: impl AsRef<Path>, sim: &Simulation, version: u16) -> std::io::Result<()> {
     let path = path.as_ref();
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
@@ -288,17 +359,25 @@ pub fn save_world(path: impl AsRef<Path>, sim: &Simulation) -> std::io::Result<(
     };
 
     e.bytes(WORLD_MAGIC)?;
-    e.u16(WORLD_VERSION)?;
+    e.u16(version)?;
     write_header(&mut e, sim)?;
     write_history(&mut e, sim)?;
     write_solar(&mut e, sim)?;
     write_planet(&mut e, sim)?;
     write_fauna(&mut e, &sim.fauna)?;
     write_beings(&mut e, &sim.beings)?;
-    write_civ(&mut e, sim)?;
-    write_world_extensions(&mut e, sim)?;
-    write_space(&mut e, sim)?;
+    write_civ(&mut e, sim, version)?;
+    if version >= WORLD_EXTENSION_VERSION {
+        write_world_extensions(&mut e, sim)?;
+    }
+    write_space(&mut e, sim, version)?;
     write_hazards(&mut e, &sim.hazards)?;
+    if version >= CLIMATE_KNOWLEDGE_VERSION {
+        write_weather(&mut e, &sim.weather)?;
+        write_knowledge(&mut e, &sim.civ.knowledge)?;
+        write_economy(&mut e, &sim.civ.economy)?;
+        write_institutions(&mut e, &sim.civ.institutions)?;
+    }
     e.bytes(END_MAGIC)?;
     e.w.flush()
 }
@@ -340,9 +419,17 @@ pub fn load_world(path: impl AsRef<Path>, sim: &mut Simulation) -> std::io::Resu
     read_fauna(&mut d, sim)?;
     let beings = read_beings(&mut d, sim, version)?;
     read_civ(&mut d, sim, version)?;
-    read_world_extensions(&mut d, sim, version)?;
-    read_space(&mut d, sim)?;
+    if version >= WORLD_EXTENSION_VERSION {
+        read_world_extensions(&mut d, sim, version)?;
+    }
+    read_space(&mut d, sim, version)?;
     read_hazards(&mut d, sim)?;
+    if version >= CLIMATE_KNOWLEDGE_VERSION {
+        read_weather(&mut d, sim)?;
+        read_knowledge(&mut d, sim)?;
+        read_economy(&mut d, sim)?;
+        read_institutions(&mut d, sim)?;
+    }
 
     let mut end = [0u8; 4];
     d.r.read_exact(&mut end)?;
@@ -350,9 +437,30 @@ pub fn load_world(path: impl AsRef<Path>, sim: &mut Simulation) -> std::io::Resu
         return Err(invalid("truncated or corrupt world file"));
     }
 
+    if version < 3 {
+        migrate_legacy_world(sim);
+    }
+
     sim.beings.spatial.rebuild(&sim.beings.x, &sim.beings.y);
     sim.fauna.spatial.rebuild(&sim.fauna.x, &sim.fauna.y);
     Ok(beings)
+}
+
+/// v1/v2 files have no economy/institutions/library/climate payload. Keep the
+/// freshly generated defaults but seed the per-tribe records so the next step
+/// does not have to special-case the first tick after a load.
+fn migrate_legacy_world(sim: &mut Simulation) {
+    for i in 0..sim.civ.tribes.len() {
+        let (id, tax_rate, leader_id) = {
+            let t = &sim.civ.tribes[i];
+            (t.id, t.tax_rate, t.leader_id)
+        };
+        sim.civ.economy.ensure_tribe(id, tax_rate);
+        sim.civ.institutions.ensure_polity(id, leader_id);
+        sim.civ
+            .knowledge
+            .sync_libraries(id, &sim.civ.tribes[i].buildings);
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1344,11 +1452,11 @@ fn read_being_stats<R: Read>(d: &mut Dec<R>, b: &mut BeingsWorld) -> std::io::Re
 // Civilization
 // ---------------------------------------------------------------------------
 
-fn write_civ<W: Write>(e: &mut Enc<W>, sim: &Simulation) -> std::io::Result<()> {
+fn write_civ<W: Write>(e: &mut Enc<W>, sim: &Simulation, version: u16) -> std::io::Result<()> {
     let c = &sim.civ;
     e.u32(c.tribes.len() as u32)?;
     for t in &c.tribes {
-        write_tribe(e, t)?;
+        write_tribe(e, t, version)?;
     }
     e.u32(c.caravans.len() as u32)?;
     for c in &c.caravans {
@@ -1629,6 +1737,7 @@ fn write_world_extensions<W: Write>(e: &mut Enc<W>, sim: &Simulation) -> std::io
         e.f32(polity.repression)?;
         e.u16(polity.courts)?;
         e.u16(polity.police)?;
+        e.u16(polity.prisons)?;
         e.f32(polity.inequality)?;
         e.f32(polity.crime)?;
         write_opt_u64(e, polity.leader_id)?;
@@ -1772,6 +1881,11 @@ fn read_world_extensions<R: Read>(
         let repression = d.f32()?;
         let courts = d.u16()?;
         let police = d.u16()?;
+        let prisons = if version >= POLITY_PRISON_VERSION {
+            d.u16()?
+        } else {
+            0
+        };
         let inequality = d.f32()?;
         let crime = d.f32()?;
         let leader_id = read_opt_u64(d)?;
@@ -1797,7 +1911,7 @@ fn read_world_extensions<R: Read>(
             repression,
             courts,
             police,
-            prisons: 0,
+            prisons,
             inequality,
             crime,
             leader_id,
@@ -1920,7 +2034,28 @@ fn read_world_extensions<R: Read>(
     Ok(())
 }
 
-fn write_tribe<W: Write>(e: &mut Enc<W>, t: &Tribe) -> std::io::Result<()> {
+// ---------------------------------------------------------------------------
+// Institutional technology DAG (v5)
+// ---------------------------------------------------------------------------
+
+fn write_tech<W: Write>(e: &mut Enc<W>, tech: &TechState) -> std::io::Result<()> {
+    e.u64(tech.completed_mask())?;
+    for id in TechId::ALL {
+        e.f32(tech.progress(id))?;
+    }
+    Ok(())
+}
+
+fn read_tech<R: Read>(d: &mut Dec<R>) -> std::io::Result<TechState> {
+    let completed = d.u64()?;
+    let mut progress = [0.0f32; TechId::COUNT];
+    for id in TechId::ALL {
+        progress[id.index()] = d.f32()?;
+    }
+    Ok(TechState::from_parts(completed, progress))
+}
+
+fn write_tribe<W: Write>(e: &mut Enc<W>, t: &Tribe, version: u16) -> std::io::Result<()> {
     e.u32(t.id)?;
     e.str(&t.name)?;
     e.u8(culture_to_u8(t.culture))?;
@@ -1968,6 +2103,9 @@ fn write_tribe<W: Write>(e: &mut Enc<W>, t: &Tribe) -> std::io::Result<()> {
     e.u16(t.known_discoveries)?;
     e.u16(t.archived_discoveries)?;
     e.u8(era_to_u8(t.era))?;
+    if version >= TECH_STATE_VERSION {
+        write_tech(e, &t.tech)?;
+    }
     e.u32(t.tools_crafted)?;
     e.u32(t.buildings.len() as u32)?;
     for b in &t.buildings {
@@ -1979,9 +2117,10 @@ fn write_tribe<W: Write>(e: &mut Enc<W>, t: &Tribe) -> std::io::Result<()> {
         e.f32(b.construction_left)?;
         e.f32(b.construction_total)?;
         e.f32(b.footprint_tiles)?;
-        // Version 3: real multi-tile building state.
-        e.u32(b.footprint.x as u32)?;
-        e.u32(b.footprint.y as u32)?;
+        if version >= BUILDING_STATE_VERSION {
+            // Version 3: real multi-tile building state.
+            e.u32(b.footprint.x as u32)?;
+            e.u32(b.footprint.y as u32)?;
         e.u32(b.footprint.w)?;
         e.u32(b.footprint.h)?;
         e.u8(orientation_to_u8(b.orientation))?;
@@ -2013,6 +2152,7 @@ fn write_tribe<W: Write>(e: &mut Enc<W>, t: &Tribe) -> std::io::Result<()> {
                 e.u8(building_kind_to_u8(kind))?;
             }
             None => e.u8(0)?,
+        }
         }
     }
     e.u16(t.farms)?;
@@ -2083,6 +2223,11 @@ fn read_tribe<R: Read>(d: &mut Dec<R>, version: u16) -> std::io::Result<Tribe> {
     let known_discoveries = d.u16()?;
     let archived_discoveries = d.u16()?;
     let era = era_from_u8(d.u8()?)?;
+    let tech = if version >= TECH_STATE_VERSION {
+        read_tech(d)?
+    } else {
+        TechState::new()
+    };
     let tools_crafted = d.u32()?;
     let bn = d.count(MAX_BUILDINGS)?;
     let mut buildings = Vec::with_capacity(bn);
@@ -2203,6 +2348,7 @@ fn read_tribe<R: Read>(d: &mut Dec<R>, version: u16) -> std::io::Result<Tribe> {
         materials,
         known_discoveries,
         archived_discoveries,
+        tech,
         era,
         tools_crafted,
         buildings,
@@ -2327,7 +2473,7 @@ fn read_log<R: Read>(d: &mut Dec<R>) -> std::io::Result<VecDeque<String>> {
 // Space program
 // ---------------------------------------------------------------------------
 
-fn write_space<W: Write>(e: &mut Enc<W>, sim: &Simulation) -> std::io::Result<()> {
+fn write_space<W: Write>(e: &mut Enc<W>, sim: &Simulation, version: u16) -> std::io::Result<()> {
     let s = &sim.space;
     e.u32(s.active_liftoffs.len() as u32)?;
     for l in &s.active_liftoffs {
@@ -2357,6 +2503,13 @@ fn write_space<W: Write>(e: &mut Enc<W>, sim: &Simulation) -> std::io::Result<()
         e.f64(sh.progress)?;
         e.f64(sh.duration_days)?;
         e.usize64(sh.colonists)?;
+        if version >= SPACE_EXTENDED_VERSION {
+            e.f32(sh.cargo_supplies)?;
+            e.f32(sh.cargo_equipment)?;
+            e.u16(sh.knowledge)?;
+            e.f32(sh.risk)?;
+            e.u32(sh.landing_site as u32)?;
+        }
     }
     e.u32(s.colonies.len() as u32)?;
     for c in &s.colonies {
@@ -2373,17 +2526,37 @@ fn write_space<W: Write>(e: &mut Enc<W>, sim: &Simulation) -> std::io::Result<()
         e.u32(c.domes)?;
         e.f32(c.terraforming)?;
         e.f32(c.science_output)?;
+        if version >= SPACE_EXTENDED_VERSION {
+            e.f32(c.supplies)?;
+            e.f32(c.equipment)?;
+            e.f32(c.industry)?;
+            e.f32(c.knowledge)?;
+            e.u8(colony_status_to_u8(c.status))?;
+            e.f64(c.last_resupply_year)?;
+            e.f32(c.resource_access)?;
+            e.f32(c.hazard_risk)?;
+        }
     }
     write_log(e, &s.space_log)?;
-    write_buildings_offworld(e, &s.moon_buildings)?;
-    write_buildings_offworld(e, &s.mars_buildings)?;
-    write_colonists(e, &s.moon_colonists)?;
-    write_colonists(e, &s.mars_colonists)?;
+    if version >= SPACE_EXTENDED_VERSION {
+        write_surface_buildings(e, &s.surface_buildings)?;
+        write_surface_colonists(e, &s.surface_colonists)?;
+    } else {
+        // Legacy Moon/Mars-only arrays, written empty by the new writer.
+        e.u32(0)?;
+        e.u32(0)?;
+        e.u32(0)?;
+        e.u32(0)?;
+    }
     e.u64(s.total_launches)?;
     Ok(())
 }
 
-fn read_space<R: Read>(d: &mut Dec<R>, sim: &mut Simulation) -> std::io::Result<()> {
+fn read_space<R: Read>(
+    d: &mut Dec<R>,
+    sim: &mut Simulation,
+    version: u16,
+) -> std::io::Result<()> {
     let body_count = sim.solar.bodies.len();
     let n = d.count(MAX_LOG)?;
     let mut liftoffs = Vec::with_capacity(n);
@@ -2421,6 +2594,26 @@ fn read_space<R: Read>(d: &mut Dec<R>, sim: &mut Simulation) -> std::io::Result<
         let start_pos = read_dvec2(d)?;
         let pos = read_dvec2(d)?;
         let vel_dir = read_dvec2(d)?;
+        let progress = d.f64()?;
+        let duration_days = d.f64()?.max(0.001);
+        let colonists = d.u64()? as usize;
+        let (cargo_supplies, cargo_equipment, knowledge, risk, landing_site) = if version >= SPACE_EXTENDED_VERSION {
+            (
+                d.f32()?,
+                d.f32()?,
+                d.u16()?,
+                d.f32()?,
+                d.u32()? as usize,
+            )
+        } else {
+            (
+                (colonists as f32 * 4.0 + 40.0).max(MIN_COLONY_SUPPLIES),
+                45.0,
+                0,
+                0.05,
+                0,
+            )
+        };
         ships.push(SpaceShip {
             id,
             name,
@@ -2431,9 +2624,14 @@ fn read_space<R: Read>(d: &mut Dec<R>, sim: &mut Simulation) -> std::io::Result<
             start_pos,
             pos,
             vel_dir,
-            progress: d.f64()?,
-            duration_days: d.f64()?.max(0.001),
-            colonists: d.u64()? as usize,
+            progress,
+            duration_days,
+            colonists,
+            cargo_supplies,
+            cargo_equipment,
+            knowledge,
+            risk,
+            landing_site,
         });
     }
     let n = d.count(MAX_COLONIES)?;
@@ -2446,6 +2644,37 @@ fn read_space<R: Read>(d: &mut Dec<R>, sim: &mut Simulation) -> std::io::Result<
         let mut color = [0u8; 3];
         d.r.read_exact(&mut color)?;
         let body_idx = (d.u32()? as usize).min(body_count.saturating_sub(1));
+        let founded_year = d.f64()?;
+        let surface_x = d.f32()?;
+        let surface_y = d.f32()?;
+        let population = d.f64()?;
+        let domes = d.u32()?;
+        let terraforming = d.f32()?;
+        let science_output = d.f32()?;
+        let (supplies, equipment, industry, knowledge, status, last_resupply_year, resource_access, hazard_risk) =
+            if version >= SPACE_EXTENDED_VERSION {
+                (
+                    d.f32()?,
+                    d.f32()?,
+                    d.f32()?,
+                    d.f32()?,
+                    colony_status_from_u8(d.u8()?)?,
+                    d.f64()?,
+                    d.f32()?,
+                    d.f32()?,
+                )
+            } else {
+                (
+                    (population as f32 * 6.0).max(MIN_COLONY_SUPPLIES),
+                    MIN_COLONY_EQUIPMENT * 2.0,
+                    0.35,
+                    0.45,
+                    ColonyStatus::Outpost,
+                    founded_year,
+                    0.40,
+                    0.30,
+                )
+            };
         colonies.push(SpaceColony {
             id,
             name,
@@ -2453,30 +2682,48 @@ fn read_space<R: Read>(d: &mut Dec<R>, sim: &mut Simulation) -> std::io::Result<
             culture,
             color,
             body_idx,
-            founded_year: d.f64()?,
-            surface_x: d.f32()?,
-            surface_y: d.f32()?,
-            population: d.f64()?,
-            domes: d.u32()?,
-            terraforming: d.f32()?,
-            science_output: d.f32()?,
+            founded_year,
+            surface_x,
+            surface_y,
+            population,
+            domes,
+            terraforming,
+            science_output,
+            supplies,
+            equipment,
+            industry,
+            knowledge,
+            status,
+            last_resupply_year,
+            resource_access,
+            hazard_risk,
         });
     }
     let space_log = read_log(d)?;
-    let moon_buildings = read_buildings_offworld(d)?;
-    let mars_buildings = read_buildings_offworld(d)?;
-    let moon_colonists = read_colonists(d)?;
-    let mars_colonists = read_colonists(d)?;
+    let (surface_buildings, surface_colonists) = if version >= SPACE_EXTENDED_VERSION {
+        (
+            read_surface_buildings(d, body_count)?,
+            read_surface_colonists(d, body_count)?,
+        )
+    } else {
+        let moon_buildings = read_buildings_offworld(d, 4)?;
+        let mars_buildings = read_buildings_offworld(d, 5)?;
+        let moon_colonists = read_colonists(d, 4)?;
+        let mars_colonists = read_colonists(d, 5)?;
+        let mut buildings = moon_buildings;
+        buildings.extend(mars_buildings);
+        let mut colonists = moon_colonists;
+        colonists.extend(mars_colonists);
+        (buildings, colonists)
+    };
     let total_launches = d.u64()?;
     let s = &mut sim.space;
     s.active_liftoffs = liftoffs;
     s.ships_in_transit = ships;
     s.colonies = colonies;
     s.space_log = space_log;
-    s.moon_buildings = moon_buildings;
-    s.mars_buildings = mars_buildings;
-    s.moon_colonists = moon_colonists;
-    s.mars_colonists = mars_colonists;
+    s.surface_buildings = surface_buildings;
+    s.surface_colonists = surface_colonists;
     s.total_launches = total_launches;
     Ok(())
 }
@@ -2490,12 +2737,13 @@ fn read_dvec2<R: Read>(d: &mut Dec<R>) -> std::io::Result<DVec2> {
     Ok(DVec2::new(d.f64()?, d.f64()?))
 }
 
-fn write_buildings_offworld<W: Write>(
+fn write_surface_buildings<W: Write>(
     e: &mut Enc<W>,
     bs: &[OffworldBuilding],
 ) -> std::io::Result<()> {
     e.u32(bs.len() as u32)?;
     for b in bs {
+        e.u32(b.body_idx as u32)?;
         e.u8(offworld_bld_to_u8(b.kind))?;
         e.f32(b.x)?;
         e.f32(b.y)?;
@@ -2504,7 +2752,35 @@ fn write_buildings_offworld<W: Write>(
     Ok(())
 }
 
-fn read_buildings_offworld<R: Read>(d: &mut Dec<R>) -> std::io::Result<Vec<OffworldBuilding>> {
+fn read_surface_buildings<R: Read>(
+    d: &mut Dec<R>,
+    body_count: usize,
+) -> std::io::Result<Vec<OffworldBuilding>> {
+    let n = d.count(MAX_LOG)?;
+    let mut out = Vec::with_capacity(n);
+    for _ in 0..n {
+        let body_idx = (d.u32()? as usize).min(body_count.saturating_sub(1));
+        let kind = offworld_bld_from_u8(d.u8()?)?;
+        let x = d.f32()?;
+        let y = d.f32()?;
+        let mut color = [0u8; 3];
+        d.r.read_exact(&mut color)?;
+        out.push(OffworldBuilding {
+            body_idx,
+            kind,
+            x,
+            y,
+            color,
+        });
+    }
+    Ok(out)
+}
+
+/// v1/v2 files stored a Moon list followed by a Mars list without body ids.
+fn read_buildings_offworld<R: Read>(
+    d: &mut Dec<R>,
+    body_idx: usize,
+) -> std::io::Result<Vec<OffworldBuilding>> {
     let n = d.count(MAX_LOG)?;
     let mut out = Vec::with_capacity(n);
     for _ in 0..n {
@@ -2513,14 +2789,24 @@ fn read_buildings_offworld<R: Read>(d: &mut Dec<R>) -> std::io::Result<Vec<Offwo
         let y = d.f32()?;
         let mut color = [0u8; 3];
         d.r.read_exact(&mut color)?;
-        out.push(OffworldBuilding { kind, x, y, color });
+        out.push(OffworldBuilding {
+            body_idx,
+            kind,
+            x,
+            y,
+            color,
+        });
     }
     Ok(out)
 }
 
-fn write_colonists<W: Write>(e: &mut Enc<W>, cs: &[OffworldColonist]) -> std::io::Result<()> {
+fn write_surface_colonists<W: Write>(
+    e: &mut Enc<W>,
+    cs: &[OffworldColonist],
+) -> std::io::Result<()> {
     e.u32(cs.len() as u32)?;
     for c in cs {
+        e.u32(c.body_idx as u32)?;
         e.u64(c.id)?;
         e.f32(c.x)?;
         e.f32(c.y)?;
@@ -2534,7 +2820,44 @@ fn write_colonists<W: Write>(e: &mut Enc<W>, cs: &[OffworldColonist]) -> std::io
     Ok(())
 }
 
-fn read_colonists<R: Read>(d: &mut Dec<R>) -> std::io::Result<Vec<OffworldColonist>> {
+fn read_surface_colonists<R: Read>(
+    d: &mut Dec<R>,
+    body_count: usize,
+) -> std::io::Result<Vec<OffworldColonist>> {
+    let n = d.count(MAX_COLONISTS)?;
+    let mut out = Vec::with_capacity(n);
+    for _ in 0..n {
+        let body_idx = (d.u32()? as usize).min(body_count.saturating_sub(1));
+        let id = d.u64()?;
+        let x = d.f32()?;
+        let y = d.f32()?;
+        let vx = d.f32()?;
+        let vy = d.f32()?;
+        let home_x = d.f32()?;
+        let home_y = d.f32()?;
+        let walk_phase = d.f32()?;
+        let mut color = [0u8; 3];
+        d.r.read_exact(&mut color)?;
+        out.push(OffworldColonist {
+            body_idx,
+            id,
+            x,
+            y,
+            vx,
+            vy,
+            home_x,
+            home_y,
+            walk_phase,
+            color,
+        });
+    }
+    Ok(out)
+}
+
+fn read_colonists<R: Read>(
+    d: &mut Dec<R>,
+    body_idx: usize,
+) -> std::io::Result<Vec<OffworldColonist>> {
     let n = d.count(MAX_COLONISTS)?;
     let mut out = Vec::with_capacity(n);
     for _ in 0..n {
@@ -2549,6 +2872,7 @@ fn read_colonists<R: Read>(d: &mut Dec<R>) -> std::io::Result<Vec<OffworldColoni
         let mut color = [0u8; 3];
         d.r.read_exact(&mut color)?;
         out.push(OffworldColonist {
+            body_idx,
             id,
             x,
             y,
@@ -2648,6 +2972,885 @@ fn read_hazards<R: Read>(d: &mut Dec<R>, sim: &mut Simulation) -> std::io::Resul
     h.total_disasters_occurred = total_disasters_occurred;
     h.total_infections = total_infections;
     Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Weather / climate (v3)
+// ---------------------------------------------------------------------------
+
+fn write_weather<W: Write>(e: &mut Enc<W>, w: &WeatherSystem) -> std::io::Result<()> {
+    e.f32(w.phase)?;
+    e.f32(w.ignition_cooldown_days)?;
+    e.f32(w.drought_cooldown_days)?;
+    e.f32(w.storm_cooldown_days)?;
+    e.f32(w.drought_log_cooldown_days)?;
+    e.f32(w.flood_log_cooldown_days)?;
+    e.f32(w.wind_x)?;
+    e.f32(w.wind_y)?;
+
+    let n = w.episodes.len().min(MAX_WEATHER_EPISODES);
+    e.u32(n as u32)?;
+    for ep in w.episodes.iter().take(n) {
+        e.u8(episode_to_u8(ep.kind))?;
+        e.f32(ep.x)?;
+        e.f32(ep.y)?;
+        e.f32(ep.radius)?;
+        e.f32(ep.intensity)?;
+        e.f32(ep.remaining_days)?;
+    }
+    e.u32(w.event_log.len().min(MAX_LOG) as u32)?;
+    for ev in w.event_log.iter().take(MAX_LOG) {
+        e.f64(ev.year)?;
+        e.str(&ev.message)?;
+    }
+
+    let pn = w.pressures.len().min(MAX_WEATHER_REGIONS);
+    e.u32(pn as u32)?;
+    for p in w.pressures.iter().take(pn) {
+        e.f32(p.habitability)?;
+        e.f32(p.food_pressure)?;
+        e.f32(p.drought)?;
+        e.f32(p.flood)?;
+        e.f32(p.fire)?;
+        e.f32(p.soil_moisture)?;
+        e.f32(p.soil_fertility)?;
+        e.f32(p.biomass_fraction)?;
+        e.f32(p.migration_pressure)?;
+    }
+    e.u32(w.burning.len().min(MAX_BURNING_CELLS) as u32)?;
+    for idx in w.burning.iter().take(MAX_BURNING_CELLS) {
+        e.u32(*idx)?;
+    }
+
+    e.f32(w.mean_rainfall)?;
+    e.f32(w.mean_soil_moisture)?;
+    e.f32(w.global_food_pressure)?;
+    e.u64(w.total_fires)?;
+    e.f32(w.total_flood_days)?;
+    e.f32(w.total_drought_days)?;
+    e.f32(w.last_step_ms)?;
+    e.usize64(w.last_steps)?;
+    e.f32(w.pending_days)
+}
+
+fn read_weather<R: Read>(d: &mut Dec<R>, sim: &mut Simulation) -> std::io::Result<()> {
+    let phase = sanitize(d.f32()?, -1.0e9, 1.0e9);
+    let ignition = sanitize(d.f32()?, 0.0, MAX_DAYS);
+    let drought = sanitize(d.f32()?, 0.0, MAX_DAYS);
+    let storm = sanitize(d.f32()?, 0.0, MAX_DAYS);
+    let drought_log = sanitize(d.f32()?, 0.0, MAX_DAYS);
+    let flood_log = sanitize(d.f32()?, 0.0, MAX_DAYS);
+    let wind_x = sanitize(d.f32()?, -16.0, 16.0);
+    let wind_y = sanitize(d.f32()?, -16.0, 16.0);
+
+    let n = d.count(MAX_WEATHER_EPISODES)?;
+    let mut episodes = Vec::with_capacity(n.min(256));
+    for _ in 0..n {
+        episodes.push(WeatherEpisode {
+            kind: episode_from_u8(d.u8()?)?,
+            x: sanitize(d.f32()?, 0.0, GRID_W as f32),
+            y: sanitize(d.f32()?, 0.0, GRID_H as f32),
+            // A huge radius would make apply_episode_anomalies loop for a
+            // very long time, so bound it to the map size.
+            radius: sanitize(d.f32()?, 1.0, GRID_W.max(GRID_H) as f32),
+            intensity: sanitize(d.f32()?, 0.0, 1.0),
+            remaining_days: sanitize(d.f32()?, 0.0, MAX_DAYS),
+        });
+    }
+    let log_n = d.count(MAX_LOG)?;
+    let mut event_log = VecDeque::with_capacity(log_n.min(256));
+    for _ in 0..log_n {
+        event_log.push_back(WeatherEvent {
+            year: d.f64()?,
+            message: d.str()?,
+        });
+    }
+
+    let expected = sim.weather.pressures.len();
+    let pn = d.count(MAX_WEATHER_REGIONS)?;
+    if pn != expected {
+        return Err(invalid("weather region count does not match this world"));
+    }
+    let mut pressures = Vec::with_capacity(pn);
+    for _ in 0..pn {
+        pressures.push(RegionPressure {
+            habitability: sanitize(d.f32()?, 0.0, 1.0),
+            food_pressure: sanitize(d.f32()?, 0.0, 1.0),
+            drought: sanitize(d.f32()?, 0.0, 1.0),
+            flood: sanitize(d.f32()?, 0.0, 1.0),
+            fire: sanitize(d.f32()?, 0.0, 1.0),
+            soil_moisture: sanitize(d.f32()?, 0.0, 1.0),
+            soil_fertility: sanitize(d.f32()?, 0.0, 1.0),
+            biomass_fraction: sanitize(d.f32()?, 0.0, 1.0),
+            migration_pressure: sanitize(d.f32()?, 0.0, 1.0),
+        });
+    }
+    let cells = GRID_W * GRID_H;
+    let bn = d.count(MAX_BURNING_CELLS)?;
+    let mut burning = VecDeque::with_capacity(bn.min(1_024));
+    for _ in 0..bn {
+        let idx = d.u32()? as usize;
+        if idx >= cells {
+            return Err(invalid("burning tile index outside planet grid"));
+        }
+        burning.push_back(idx as u32);
+    }
+
+    let mean_rainfall = sanitize(d.f32()?, 0.0, 8.0);
+    let mean_soil_moisture = sanitize(d.f32()?, 0.0, 8.0);
+    let global_food_pressure = sanitize(d.f32()?, 0.0, 1.0);
+    let total_fires = d.u64()?;
+    let total_flood_days = sanitize(d.f32()?, 0.0, MAX_DAYS);
+    let total_drought_days = sanitize(d.f32()?, 0.0, MAX_DAYS);
+    let last_step_ms = sanitize(d.f32()?, 0.0, 1.0e9);
+    let last_steps = (d.u64()?).min(1_000_000) as usize;
+    let pending_days = sanitize(d.f32()?, 0.0, 32.0);
+
+    let w = &mut sim.weather;
+    w.phase = phase;
+    w.ignition_cooldown_days = ignition;
+    w.drought_cooldown_days = drought;
+    w.storm_cooldown_days = storm;
+    w.drought_log_cooldown_days = drought_log;
+    w.flood_log_cooldown_days = flood_log;
+    w.wind_x = wind_x;
+    w.wind_y = wind_y;
+    w.episodes = episodes;
+    w.event_log = event_log;
+    w.pressures = pressures;
+    w.burning = burning;
+    w.mean_rainfall = mean_rainfall;
+    w.mean_soil_moisture = mean_soil_moisture;
+    w.global_food_pressure = global_food_pressure;
+    w.total_fires = total_fires;
+    w.total_flood_days = total_flood_days;
+    w.total_drought_days = total_drought_days;
+    w.last_step_ms = last_step_ms;
+    w.last_steps = last_steps;
+    w.pending_days = pending_days;
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Physical knowledge: libraries and books (v3)
+// ---------------------------------------------------------------------------
+
+fn write_knowledge<W: Write>(e: &mut Enc<W>, k: &KnowledgeWorld) -> std::io::Result<()> {
+    let n = k.libraries.len().min(MAX_LIBRARIES);
+    e.u32(n as u32)?;
+    let mut books_written = 0usize;
+    for lib in k.libraries.iter().take(n) {
+        e.u32(lib.id)?;
+        e.u32(lib.tribe_id)?;
+        e.u32(lib.building_id)?;
+        e.f32(lib.x)?;
+        e.f32(lib.y)?;
+        e.usize64(lib.shelves)?;
+        let room = MAX_TOTAL_BOOKS.saturating_sub(books_written);
+        let bn = lib.books.len().min(MAX_BOOKS_PER_LIBRARY).min(room);
+        e.u32(bn as u32)?;
+        for book in lib.books.iter().take(bn) {
+            write_book(e, book)?;
+        }
+        books_written += bn;
+        e.usize64(lib.readers)?;
+        e.u64(lib.total_reads)?;
+        e.f32(lib.write_cooldown)?;
+        e.u32(lib.lost_books)?;
+        e.u32(lib.stolen_volumes)?;
+    }
+    e.u32(k.next_library_id)?;
+    e.u32(k.next_book_id)?;
+    e.u64(k.total_books_written)?;
+    e.u64(k.total_books_copied)?;
+    e.u64(k.total_books_lost)?;
+    e.u64(k.total_deciphered)?;
+    e.u64(k.total_reads)
+}
+
+fn read_knowledge<R: Read>(d: &mut Dec<R>, sim: &mut Simulation) -> std::io::Result<()> {
+    let n = d.count(MAX_LIBRARIES)?;
+    let mut libraries = Vec::with_capacity(n.min(256));
+    let mut books_total = 0usize;
+    let mut max_library_id = 0u32;
+    let mut max_book_id = 0u32;
+    for _ in 0..n {
+        let id = d.u32()?;
+        if id > MAX_NEXT_ID {
+            return Err(invalid("library id outside world limit"));
+        }
+        max_library_id = max_library_id.max(id);
+        let tribe_id = d.u32()?;
+        let building_id = d.u32()?;
+        let x = sanitize(d.f32()?, -MAX_COORD, MAX_COORD);
+        let y = sanitize(d.f32()?, -MAX_COORD, MAX_COORD);
+        let shelves = (d.u64()?).min(MAX_BOOKS_PER_LIBRARY as u64) as usize;
+        let bn = d.count(MAX_BOOKS_PER_LIBRARY)?;
+        books_total = books_total.saturating_add(bn);
+        if books_total > MAX_TOTAL_BOOKS {
+            return Err(invalid("too many books in world file"));
+        }
+        let mut books = Vec::with_capacity(bn.min(128));
+        for _ in 0..bn {
+            let book = read_book(d)?;
+            max_book_id = max_book_id.max(book.id);
+            books.push(book);
+        }
+        let readers = (d.u64()?).min(MAX_BEINGS as u64) as usize;
+        let total_reads = d.u64()?;
+        let write_cooldown = sanitize(d.f32()?, 0.0, MAX_DAYS);
+        let lost_books = d.u32()?;
+        let stolen_volumes = d.u32()?;
+        libraries.push(Library {
+            id,
+            tribe_id,
+            building_id,
+            x,
+            y,
+            shelves,
+            books,
+            readers,
+            total_reads,
+            write_cooldown,
+            lost_books,
+            stolen_volumes,
+        });
+    }
+    let next_library_id = next_id_from_file(d.u32()?, max_library_id);
+    let next_book_id = next_id_from_file(d.u32()?, max_book_id);
+    let k = &mut sim.civ.knowledge;
+    k.libraries = libraries;
+    k.next_library_id = next_library_id;
+    k.next_book_id = next_book_id;
+    k.total_books_written = d.u64()?;
+    k.total_books_copied = d.u64()?;
+    k.total_books_lost = d.u64()?;
+    k.total_deciphered = d.u64()?;
+    k.total_reads = d.u64()?;
+    Ok(())
+}
+
+fn write_book<W: Write>(e: &mut Enc<W>, b: &Book) -> std::io::Result<()> {
+    e.u32(b.id)?;
+    e.u32(b.tribe_id)?;
+    e.u64(b.author_id)?;
+    e.str(&b.author_name)?;
+    e.u8(concept_to_u8(b.topic))?;
+    e.u16(b.discovery)?;
+    e.f32(b.quality)?;
+    e.f32(b.condition)?;
+    e.u16(b.copies)?;
+    e.f64(b.written_day)?;
+    e.u32(b.words.len().min(MAX_BOOK_WORDS) as u32)?;
+    for w in b.words.iter().take(MAX_BOOK_WORDS) {
+        e.u16(*w)?;
+    }
+    write_tribe_language(e, &b.language)?;
+    e.u32(b.script.len().min(MAX_BOOK_SCRIPT) as u32)?;
+    for s in b.script.iter().take(MAX_BOOK_SCRIPT) {
+        write_sound(e, *s)?;
+    }
+    e.f32(b.decipher)?;
+    e.bool(b.translated)?;
+    match b.stolen_from {
+        Some(t) => {
+            e.u8(1)?;
+            e.u32(t)
+        }
+        None => e.u8(0),
+    }
+}
+
+fn read_book<R: Read>(d: &mut Dec<R>) -> std::io::Result<Book> {
+    let id = d.u32()?;
+    if id > MAX_NEXT_ID {
+        return Err(invalid("book id outside world limit"));
+    }
+    let tribe_id = d.u32()?;
+    let author_id = d.u64()?;
+    let author_name = d.str()?;
+    let topic = concept_from_u8(d.u8()?)?;
+    let discovery = d.u16()?;
+    let quality = sanitize(d.f32()?, 0.0, 1.0);
+    let condition = sanitize(d.f32()?, 0.0, 1.0);
+    let copies = d.u16()?.min(24);
+    let written_day = d.f64()?;
+    let written_day = if written_day.is_finite() {
+        written_day.clamp(-1.0e12, 1.0e12)
+    } else {
+        0.0
+    };
+    let wn = d.count(MAX_BOOK_WORDS)?;
+    let mut words = Vec::with_capacity(wn);
+    for _ in 0..wn {
+        words.push(d.u16()?);
+    }
+    let language = read_tribe_language(d)?;
+    let sn = d.count(MAX_BOOK_SCRIPT)?;
+    let mut script = Vec::with_capacity(sn);
+    for _ in 0..sn {
+        script.push(read_sound(d)?);
+    }
+    let decipher = sanitize(d.f32()?, 0.0, 1.0);
+    let translated = d.bool()?;
+    let stolen_from = match d.u8()? {
+        0 => None,
+        1 => Some(d.u32()?),
+        _ => return Err(invalid("invalid stolen book tag")),
+    };
+    Ok(Book {
+        id,
+        tribe_id,
+        author_id,
+        author_name,
+        topic,
+        discovery,
+        quality,
+        condition,
+        copies,
+        written_day,
+        words,
+        language,
+        script,
+        decipher,
+        translated,
+        stolen_from,
+    })
+}
+
+fn write_tribe_language<W: Write>(e: &mut Enc<W>, l: &TribeLanguage) -> std::io::Result<()> {
+    for w in &l.words {
+        e.u16(*w)?;
+    }
+    e.u32(l.changes)?;
+    e.u64(l.speakers)?;
+    e.u64(l.understood)
+}
+
+fn read_tribe_language<R: Read>(d: &mut Dec<R>) -> std::io::Result<TribeLanguage> {
+    let mut words = [0u16; NUM_TERMS];
+    for w in &mut words {
+        *w = d.u16()?;
+    }
+    Ok(TribeLanguage {
+        words,
+        changes: d.u32()?,
+        speakers: d.u64()?,
+        understood: d.u64()?,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Economy: ledger, markets, firms and routes (v3)
+// ---------------------------------------------------------------------------
+
+fn write_economy<W: Write>(e: &mut Enc<W>, eco: &Economy) -> std::io::Result<()> {
+    let an = eco.ledger.accounts.len().min(MAX_ACCOUNTS);
+    e.u32(an as u32)?;
+    for (account, balance) in eco.ledger.accounts.iter().take(an) {
+        write_account(e, *account)?;
+        e.i64(*balance)?;
+    }
+    e.i64(eco.ledger.minted)?;
+    e.i64(eco.ledger.burned)?;
+
+    let tn = eco.tribes.len().min(MAX_ECON_TRIBES);
+    e.u32(tn as u32)?;
+    for (tribe_id, t) in eco.tribes.iter().take(tn) {
+        e.u32(*tribe_id)?;
+        e.u32(t.population)?;
+        e.f32(t.tax_rate)?;
+        e.f32(t.food_security)?;
+        e.i64(t.last_tax)?;
+        e.f32(t.route_cooldown)?;
+        match t.last_price_move {
+            Some((item, before, after)) => {
+                e.u8(1)?;
+                e.u16(item.0)?;
+                e.f32(before)?;
+                e.f32(after)?;
+            }
+            None => e.u8(0)?,
+        }
+        write_market(e, &t.market)?;
+    }
+
+    let fn_ = eco.firms.len().min(MAX_FIRMS);
+    e.u32(fn_ as u32)?;
+    for f in eco.firms.iter().take(fn_) {
+        e.u32(f.id)?;
+        e.u32(f.tribe_id)?;
+        e.u8(firm_kind_to_u8(f.kind))?;
+        write_inventory(e, &f.inventory)?;
+        e.u16(f.workers)?;
+        e.i64(f.wage)?;
+        e.f32(f.productivity)?;
+        e.f32(f.output_sold)?;
+    }
+
+    let rn = eco.routes.len().min(MAX_ROUTES);
+    e.u32(rn as u32)?;
+    for r in eco.routes.iter().take(rn) {
+        e.u32(r.id)?;
+        e.u32(r.from_tribe)?;
+        e.u32(r.to_tribe)?;
+        e.u16(r.item.0)?;
+        e.f32(r.quantity)?;
+        e.f32(r.unit_price)?;
+        e.f32(r.days_left)?;
+        e.u8(r.trips_left)?;
+        e.bool(r.active)?;
+    }
+
+    write_log(e, &eco.log)?;
+    e.f32(eco.stats.goods_crafted)?;
+    e.f32(eco.stats.food_grown)?;
+    e.i64(eco.stats.taxes_collected)?;
+    e.u64(eco.stats.route_trades)?;
+    e.f32(eco.stats.market_volume)?;
+    e.f32(eco.tax_policy.income_rate)?;
+    e.f32(eco.tax_policy.sales_rate)?;
+    e.f32(eco.tax_policy.tariff_rate)?;
+    e.u32(eco.next_firm_id)?;
+    e.u32(eco.next_route_id)
+}
+
+fn read_economy<R: Read>(d: &mut Dec<R>, sim: &mut Simulation) -> std::io::Result<()> {
+    let an = d.count(MAX_ACCOUNTS)?;
+    let mut accounts = BTreeMap::new();
+    let mut account_total: i128 = 0;
+    for _ in 0..an {
+        let account = read_account(d)?;
+        let balance = d.i64()?;
+        if !(0..=MAX_MONEY).contains(&balance) {
+            return Err(invalid("ledger balance outside world limit"));
+        }
+        account_total += balance as i128;
+        accounts.insert(account, balance);
+    }
+    let minted = d.i64()?;
+    let burned = d.i64()?;
+    if !(0..=MAX_MONEY).contains(&minted) || !(0..=MAX_MONEY).contains(&burned) {
+        return Err(invalid("ledger supply outside world limit"));
+    }
+    if account_total != minted as i128 - burned as i128 {
+        return Err(invalid("ledger does not balance"));
+    }
+
+    let tn = d.count(MAX_ECON_TRIBES)?;
+    let mut tribes = BTreeMap::new();
+    for _ in 0..tn {
+        let tribe_id = d.u32()?;
+        let population = d.u32()?;
+        let tax_rate = sanitize(d.f32()?, 0.0, 1.0);
+        let food_security = sanitize(d.f32()?, 0.0, 3.0);
+        let last_tax = clamp_money(d.i64()?);
+        let route_cooldown = sanitize(d.f32()?, -MAX_DAYS, MAX_DAYS);
+        let last_price_move = match d.u8()? {
+            0 => None,
+            1 => Some((
+                ItemId(d.u16()?),
+                sanitize(d.f32()?, 0.0, 1.0e9),
+                sanitize(d.f32()?, 0.0, 1.0e9),
+            )),
+            _ => return Err(invalid("invalid price move tag")),
+        };
+        let market = read_market(d, tribe_id)?;
+        tribes.insert(
+            tribe_id,
+            TribeEconomy {
+                tribe_id,
+                market,
+                population,
+                tax_rate,
+                food_security,
+                last_tax,
+                route_cooldown,
+                last_price_move,
+            },
+        );
+    }
+
+    let fn_ = d.count(MAX_FIRMS)?;
+    let mut firms = Vec::with_capacity(fn_.min(1_024));
+    let mut max_firm_id = 0u32;
+    for _ in 0..fn_ {
+        let id = d.u32()?;
+        if id > MAX_NEXT_ID {
+            return Err(invalid("firm id outside world limit"));
+        }
+        max_firm_id = max_firm_id.max(id);
+        let tribe_id = d.u32()?;
+        let kind = firm_kind_from_u8(d.u8()?)?;
+        let inventory = read_inventory(d)?;
+        firms.push(Firm {
+            id,
+            tribe_id,
+            kind,
+            inventory,
+            workers: d.u16()?,
+            wage: clamp_money(d.i64()?),
+            productivity: sanitize(d.f32()?, 0.0, 100.0),
+            output_sold: sanitize(d.f32()?, 0.0, 1.0e12),
+        });
+    }
+
+    let rn = d.count(MAX_ROUTES)?;
+    let mut routes = Vec::with_capacity(rn.min(1_024));
+    let mut max_route_id = 0u32;
+    for _ in 0..rn {
+        let id = d.u32()?;
+        if id > MAX_NEXT_ID {
+            return Err(invalid("route id outside world limit"));
+        }
+        max_route_id = max_route_id.max(id);
+        routes.push(TradeRoute {
+            id,
+            from_tribe: d.u32()?,
+            to_tribe: d.u32()?,
+            item: ItemId(d.u16()?),
+            quantity: sanitize(d.f32()?, 0.0, 1.0e9),
+            unit_price: sanitize(d.f32()?, 0.0, 1.0e6),
+            days_left: sanitize(d.f32()?, 0.0, MAX_DAYS),
+            trips_left: d.u8()?,
+            active: d.bool()?,
+        });
+    }
+
+    let log = read_log(d)?;
+    let stats = EconomyStats {
+        goods_crafted: sanitize(d.f32()?, 0.0, 1.0e12),
+        food_grown: sanitize(d.f32()?, 0.0, 1.0e12),
+        taxes_collected: clamp_money(d.i64()?),
+        route_trades: d.u64()?,
+        market_volume: sanitize(d.f32()?, 0.0, 1.0e12),
+    };
+    let tax_policy = TaxPolicy {
+        income_rate: sanitize(d.f32()?, 0.0, 1.0),
+        sales_rate: sanitize(d.f32()?, 0.0, 1.0),
+        tariff_rate: sanitize(d.f32()?, 0.0, 1.0),
+    };
+    let next_firm_id = next_id_from_file(d.u32()?, max_firm_id);
+    let next_route_id = next_id_from_file(d.u32()?, max_route_id);
+
+    let eco = &mut sim.civ.economy;
+    eco.ledger = Ledger {
+        accounts,
+        minted,
+        burned,
+    };
+    eco.tribes = tribes;
+    eco.firms = firms;
+    eco.routes = routes;
+    eco.log = log;
+    eco.stats = stats;
+    eco.tax_policy = tax_policy;
+    eco.next_firm_id = next_firm_id;
+    eco.next_route_id = next_route_id;
+    Ok(())
+}
+
+fn write_market<W: Write>(e: &mut Enc<W>, m: &Market) -> std::io::Result<()> {
+    e.f32(m.sales_tax)?;
+    write_inventory(e, &m.stock)?;
+    let n = m.books.len().min(MAX_MARKET_BOOKS);
+    e.u32(n as u32)?;
+    for (item, b) in m.books.iter().take(n) {
+        e.u16(item.0)?;
+        e.f32(b.base_price)?;
+        e.f32(b.price)?;
+        e.f32(b.last_price)?;
+        e.f32(b.supply)?;
+        e.f32(b.demand)?;
+        e.f32(b.volume)?;
+        e.u64(b.trades)?;
+    }
+    Ok(())
+}
+
+fn read_market<R: Read>(d: &mut Dec<R>, tribe_id: u32) -> std::io::Result<Market> {
+    let sales_tax = sanitize(d.f32()?, 0.0, 0.5);
+    let stock = read_inventory(d)?;
+    let n = d.count(MAX_MARKET_BOOKS)?;
+    let mut books = BTreeMap::new();
+    for _ in 0..n {
+        let item = ItemId(d.u16()?);
+        let base_price = sanitize(d.f32()?, 0.05, 1.0e6);
+        books.insert(
+            item,
+            PriceBook {
+                item,
+                base_price,
+                price: sanitize(d.f32()?, 0.05, 1.0e6),
+                last_price: sanitize(d.f32()?, 0.05, 1.0e6),
+                supply: sanitize(d.f32()?, 0.0, 1.0e9),
+                demand: sanitize(d.f32()?, 0.0, 1.0e9),
+                volume: sanitize(d.f32()?, 0.0, 1.0e12),
+                trades: d.u64()?,
+            },
+        );
+    }
+    Ok(Market {
+        tribe_id,
+        books,
+        stock,
+        sales_tax,
+    })
+}
+
+fn write_inventory<W: Write>(e: &mut Enc<W>, inv: &Inventory) -> std::io::Result<()> {
+    e.f32(inv.capacity)?;
+    let n = inv.iter().count().min(MAX_INVENTORY_ITEMS);
+    e.u32(n as u32)?;
+    for (item, qty) in inv.iter().take(n) {
+        e.u16(item.0)?;
+        e.f32(qty)?;
+    }
+    Ok(())
+}
+
+fn read_inventory<R: Read>(d: &mut Dec<R>) -> std::io::Result<Inventory> {
+    let raw_cap = d.f32()?;
+    let capacity = if raw_cap.is_infinite() && raw_cap > 0.0 {
+        f32::INFINITY
+    } else {
+        sanitize(raw_cap, 0.0, 1.0e9)
+    };
+    let mut inv = Inventory::new(capacity);
+    let n = d.count(MAX_INVENTORY_ITEMS)?;
+    for _ in 0..n {
+        let item = ItemId(d.u16()?);
+        let qty = sanitize(d.f32()?, 0.0, 1.0e9);
+        if qty > 0.0 {
+            inv.add(item, qty);
+        }
+    }
+    Ok(inv)
+}
+
+// ---------------------------------------------------------------------------
+// Institutions (v3)
+// ---------------------------------------------------------------------------
+
+fn write_institutions<W: Write>(e: &mut Enc<W>, ins: &Institutions) -> std::io::Result<()> {
+    let n = ins.polities.len().min(MAX_POLITIES);
+    e.u32(n as u32)?;
+    for (tribe_id, p) in ins.polities.iter().take(n) {
+        e.u32(*tribe_id)?;
+        e.u8(regime_to_u8(p.regime))?;
+        e.f32(p.laws.property_rights)?;
+        e.f32(p.laws.tax_progressivity)?;
+        e.f32(p.laws.speech_freedom)?;
+        e.f32(p.laws.court_independence)?;
+        e.f32(p.laws.conscription)?;
+        e.f32(p.legitimacy)?;
+        e.f32(p.corruption)?;
+        e.f32(p.repression)?;
+        e.u16(p.courts)?;
+        e.u16(p.police)?;
+        e.u16(p.prisons)?;
+        e.f32(p.inequality)?;
+        e.f32(p.crime)?;
+        write_opt_u64(e, p.leader_id)?;
+        e.f32(p.leader_ambition)?;
+        e.f32(p.leader_wealth)?;
+        e.f32(p.coup_cooldown)?;
+        e.f32(p.revolution_cooldown)?;
+        e.u32(p.coups)?;
+        e.u32(p.revolutions)?;
+        e.u64(p.thefts)?;
+        e.i64(p.treasury)?;
+        match &p.last_event {
+            Some(s) => {
+                e.u8(1)?;
+                e.str(s)?;
+            }
+            None => e.u8(0)?,
+        }
+        for v in &p.reported_laws {
+            e.f32(*v)?;
+        }
+    }
+    write_log(e, &ins.log)?;
+    e.u64(ins.total_thefts)?;
+    e.u64(ins.total_coups)?;
+    e.u64(ins.total_revolutions)?;
+    e.f32(ins.accum_days)
+}
+
+fn read_institutions<R: Read>(d: &mut Dec<R>, sim: &mut Simulation) -> std::io::Result<()> {
+    let n = d.count(MAX_POLITIES)?;
+    let mut polities = BTreeMap::new();
+    for _ in 0..n {
+        let tribe_id = d.u32()?;
+        let regime = regime_from_u8(d.u8()?)?;
+        let laws = Laws {
+            property_rights: sanitize(d.f32()?, 0.0, 1.0),
+            tax_progressivity: sanitize(d.f32()?, 0.0, 1.0),
+            speech_freedom: sanitize(d.f32()?, 0.0, 1.0),
+            court_independence: sanitize(d.f32()?, 0.0, 1.0),
+            conscription: sanitize(d.f32()?, 0.0, 1.0),
+        };
+        let legitimacy = sanitize(d.f32()?, 0.0, 1.0);
+        let corruption = sanitize(d.f32()?, 0.0, 1.0);
+        let repression = sanitize(d.f32()?, 0.0, 1.0);
+        let courts = d.u16()?;
+        let police = d.u16()?;
+        let prisons = d.u16()?;
+        let inequality = sanitize(d.f32()?, 0.0, 1.0);
+        let crime = sanitize(d.f32()?, 0.0, 1.0);
+        let leader_id = read_opt_u64(d)?;
+        let leader_ambition = sanitize(d.f32()?, 0.0, 1.0);
+        let leader_wealth = sanitize(d.f32()?, 0.0, 1.0e12);
+        let coup_cooldown = sanitize(d.f32()?, 0.0, MAX_DAYS);
+        let revolution_cooldown = sanitize(d.f32()?, 0.0, MAX_DAYS);
+        let coups = d.u32()?;
+        let revolutions = d.u32()?;
+        let thefts = d.u64()?;
+        let treasury = clamp_money(d.i64()?);
+        let last_event = match d.u8()? {
+            0 => None,
+            1 => Some(d.str()?),
+            _ => return Err(invalid("invalid polity event tag")),
+        };
+        let mut reported_laws = [0.0f32; 5];
+        for v in &mut reported_laws {
+            *v = sanitize(d.f32()?, 0.0, 1.0);
+        }
+        polities.insert(
+            tribe_id,
+            Polity {
+                tribe_id,
+                regime,
+                laws,
+                legitimacy,
+                corruption,
+                repression,
+                courts,
+                police,
+                prisons,
+                inequality,
+                crime,
+                leader_id,
+                leader_ambition,
+                leader_wealth,
+                coup_cooldown,
+                revolution_cooldown,
+                coups,
+                revolutions,
+                thefts,
+                treasury,
+                last_event,
+                reported_laws,
+            },
+        );
+    }
+    let log = read_log(d)?;
+    let total_thefts = d.u64()?;
+    let total_coups = d.u64()?;
+    let total_revolutions = d.u64()?;
+    let accum_days = sanitize(d.f32()?, 0.0, MAX_DAYS);
+    let ins = &mut sim.civ.institutions;
+    ins.polities = polities;
+    ins.log = log;
+    ins.total_thefts = total_thefts;
+    ins.total_coups = total_coups;
+    ins.total_revolutions = total_revolutions;
+    ins.accum_days = accum_days;
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// v3 tags and small helpers
+// ---------------------------------------------------------------------------
+
+fn next_id_from_file(raw: u32, max_seen: u32) -> u32 {
+    let floor = max_seen.saturating_add(1).max(1);
+    let cap = MAX_NEXT_ID.saturating_add(1);
+    raw.max(floor).min(cap)
+}
+
+fn write_account<W: Write>(e: &mut Enc<W>, a: AccountId) -> std::io::Result<()> {
+    match a {
+        AccountId::Treasury(id) => {
+            e.u8(0)?;
+            e.u64(id as u64)
+        }
+        AccountId::Firm(id) => {
+            e.u8(1)?;
+            e.u64(id as u64)
+        }
+        AccountId::Being(id) => {
+            e.u8(2)?;
+            e.u64(id)
+        }
+        AccountId::Household(id) => {
+            e.u8(3)?;
+            e.u64(id as u64)
+        }
+    }
+}
+
+fn read_account<R: Read>(d: &mut Dec<R>) -> std::io::Result<AccountId> {
+    let tag = d.u8()?;
+    let raw = d.u64()?;
+    if tag != 2 && raw > u32::MAX as u64 {
+        return Err(invalid("account id outside world limit"));
+    }
+    Ok(match tag {
+        0 => AccountId::Treasury(raw as u32),
+        1 => AccountId::Firm(raw as u32),
+        2 => AccountId::Being(raw),
+        3 => AccountId::Household(raw as u32),
+        _ => return Err(invalid("invalid ledger account kind")),
+    })
+}
+
+fn concept_to_u8(v: Concept) -> u8 {
+    v as u8
+}
+
+fn concept_from_u8(v: u8) -> std::io::Result<Concept> {
+    if v as usize >= crate::sim::social::NUM_CONCEPTS {
+        return Err(invalid("invalid knowledge topic"));
+    }
+    Ok(Concept::from_index(v as usize))
+}
+
+fn episode_to_u8(v: EpisodeKind) -> u8 {
+    match v {
+        EpisodeKind::Drought => 0,
+        EpisodeKind::Storm => 1,
+    }
+}
+
+fn episode_from_u8(v: u8) -> std::io::Result<EpisodeKind> {
+    Ok(match v {
+        0 => EpisodeKind::Drought,
+        1 => EpisodeKind::Storm,
+        _ => return Err(invalid("invalid weather episode kind")),
+    })
+}
+
+fn firm_kind_to_u8(v: FirmKind) -> u8 {
+    match v {
+        FirmKind::Farm => 0,
+        FirmKind::LoggingCamp => 1,
+        FirmKind::Mine => 2,
+        FirmKind::Workshop => 3,
+        FirmKind::Toolworks => 4,
+    }
+}
+
+fn firm_kind_from_u8(v: u8) -> std::io::Result<FirmKind> {
+    Ok(match v {
+        0 => FirmKind::Farm,
+        1 => FirmKind::LoggingCamp,
+        2 => FirmKind::Mine,
+        3 => FirmKind::Workshop,
+        4 => FirmKind::Toolworks,
+        _ => return Err(invalid("invalid firm kind")),
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -2990,6 +4193,8 @@ fn mission_to_u8(v: MissionKind) -> u8 {
         MissionKind::MarsColony => 1,
         MissionKind::AsteroidMine => 2,
         MissionKind::GasGiantStation => 3,
+        MissionKind::BodyOutpost => 4,
+        MissionKind::SupplyRun => 5,
     }
 }
 fn mission_from_u8(v: u8) -> std::io::Result<MissionKind> {
@@ -2998,7 +4203,28 @@ fn mission_from_u8(v: u8) -> std::io::Result<MissionKind> {
         1 => MissionKind::MarsColony,
         2 => MissionKind::AsteroidMine,
         3 => MissionKind::GasGiantStation,
+        4 => MissionKind::BodyOutpost,
+        5 => MissionKind::SupplyRun,
         _ => return Err(invalid("invalid mission kind")),
+    })
+}
+fn colony_status_to_u8(v: ColonyStatus) -> u8 {
+    match v {
+        ColonyStatus::Outpost => 0,
+        ColonyStatus::Growing => 1,
+        ColonyStatus::Stable => 2,
+        ColonyStatus::Starving => 3,
+        ColonyStatus::Abandoned => 4,
+    }
+}
+fn colony_status_from_u8(v: u8) -> std::io::Result<ColonyStatus> {
+    Ok(match v {
+        0 => ColonyStatus::Outpost,
+        1 => ColonyStatus::Growing,
+        2 => ColonyStatus::Stable,
+        3 => ColonyStatus::Starving,
+        4 => ColonyStatus::Abandoned,
+        _ => return Err(invalid("invalid colony status")),
     })
 }
 fn offworld_bld_to_u8(v: OffworldBldKind) -> u8 {
@@ -3026,7 +4252,8 @@ fn offworld_bld_from_u8(v: u8) -> std::io::Result<OffworldBldKind> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::sim::civilization::{Building, Tribe};
+    use crate::sim::brain::Discovery;
+    use crate::sim::civilization::{Building, PendingOffer, Tribe};
     use crate::sim::social::{TribeLanguage, TribeRelation};
     use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -3095,6 +4322,7 @@ mod tests {
             materials: 50.0,
             known_discoveries: 3,
             archived_discoveries: 1,
+            tech: TechState::new(),
             era: TechEra::Agriculture,
             tools_crafted: 2,
             buildings: vec![Building::completed(
@@ -3219,6 +4447,541 @@ mod tests {
             3
         );
         assert_eq!(loaded.conflict.event_log.back().unwrap(), "test war");
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn economy_and_institutions_round_trip() {
+        let path = temp_path("economy_institutions");
+        let mut sim = sample_sim();
+
+        {
+            let eco = &mut sim.civ.economy;
+            let te = eco.ensure_tribe(7, 0.31);
+            te.population = 42;
+            te.food_security = 1.25;
+            te.last_tax = 777;
+            te.route_cooldown = 4.5;
+            te.last_price_move = Some((ItemId(3), 2.5, 2.75));
+            te.market.sales_tax = 0.07;
+            let b = te.market.book_mut(ItemId(0)).unwrap();
+            b.price = 1.75;
+            b.last_price = 1.5;
+            b.supply = 12.5;
+            b.demand = 18.25;
+            b.volume = 99.0;
+            b.trades = 7;
+            te.market.stock.add(ItemId(0), 30.0);
+            te.market.stock.add(ItemId(2), 5.5);
+        }
+        {
+            let led = &mut sim.civ.economy.ledger;
+            led.mint(AccountId::Treasury(7), 12_345);
+            led.mint(AccountId::Household(7), 900);
+            led.transfer(AccountId::Household(7), AccountId::Being(42), 250);
+            led.burn(AccountId::Household(7), 50);
+        }
+        let firm_id = sim
+            .civ
+            .economy
+            .found_firm(7, FirmKind::Workshop, 5, 275, 4_000);
+        {
+            let f = sim
+                .civ
+                .economy
+                .firms
+                .iter_mut()
+                .find(|f| f.id == firm_id)
+                .unwrap();
+            f.productivity = 1.4;
+            f.output_sold = 12.5;
+            f.inventory.add(ItemId(1), 8.0);
+        }
+        sim.civ.economy.routes.push(TradeRoute {
+            id: 3,
+            from_tribe: 7,
+            to_tribe: 9,
+            item: ItemId(3),
+            quantity: 6.5,
+            unit_price: 2.25,
+            days_left: 5.5,
+            trips_left: 2,
+            active: true,
+        });
+        sim.civ.economy.next_firm_id = 50;
+        sim.civ.economy.next_route_id = 60;
+        sim.civ.economy.log.push_back("market boom".to_string());
+        sim.civ.economy.stats = EconomyStats {
+            goods_crafted: 12.5,
+            food_grown: 90.0,
+            taxes_collected: 321,
+            route_trades: 9,
+            market_volume: 77.5,
+        };
+        sim.civ.economy.tax_policy = TaxPolicy {
+            income_rate: 0.12,
+            sales_rate: 0.05,
+            tariff_rate: 0.08,
+        };
+
+        {
+            let p = sim.civ.institutions.ensure_polity(7, Some(5));
+            p.regime = Regime::Dictatorship;
+            p.laws = Laws {
+                property_rights: 0.33,
+                tax_progressivity: 0.44,
+                speech_freedom: 0.11,
+                court_independence: 0.22,
+                conscription: 0.55,
+            };
+            p.legitimacy = 0.41;
+            p.corruption = 0.72;
+            p.repression = 0.63;
+            p.courts = 2;
+            p.police = 3;
+            p.inequality = 0.58;
+            p.crime = 0.29;
+            p.leader_id = Some(5);
+            p.leader_ambition = 0.81;
+            p.leader_wealth = 42.5;
+            p.coup_cooldown = 120.0;
+            p.revolution_cooldown = 240.0;
+            p.coups = 1;
+            p.revolutions = 2;
+            p.thefts = 13;
+            p.treasury = 4_200;
+            p.last_event = Some("Coup installed #5 as dictator".to_string());
+            p.reported_laws = [0.3, 0.4, 0.1, 0.2, 0.5];
+        }
+        sim.civ.institutions.log.push_back("regime changed".to_string());
+        sim.civ.institutions.total_thefts = 13;
+        sim.civ.institutions.total_coups = 1;
+        sim.civ.institutions.total_revolutions = 2;
+        sim.civ.institutions.accum_days = 2.75;
+
+        save_world(&path, &sim).expect("save world");
+        let mut loaded = Simulation::new_fresh(sim.seed);
+        load_world(&path, &mut loaded).expect("load world");
+
+        let eco = &loaded.civ.economy;
+        assert!(eco.ledger.check());
+        assert_eq!(eco.ledger.balance(AccountId::Treasury(7)), 12_345);
+        assert_eq!(eco.ledger.balance(AccountId::Being(42)), 250);
+        assert_eq!(eco.ledger.balance(AccountId::Firm(firm_id)), 4_000);
+        assert_eq!(eco.ledger.minted(), sim.civ.economy.ledger.minted());
+        assert_eq!(eco.ledger.burned(), 50);
+        assert_eq!(eco.ledger.accounts().count(), sim.civ.economy.ledger.accounts().count());
+
+        let te = &eco.tribes[&7];
+        assert_eq!(te.population, 42);
+        assert_eq!(te.tax_rate, 0.31);
+        assert_eq!(te.food_security, 1.25);
+        assert_eq!(te.last_tax, 777);
+        assert_eq!(te.route_cooldown, 4.5);
+        assert_eq!(te.last_price_move, Some((ItemId(3), 2.5, 2.75)));
+        assert_eq!(te.market.sales_tax, 0.07);
+        let book = te.market.book(ItemId(0)).unwrap();
+        assert_eq!(book.price, 1.75);
+        assert_eq!(book.last_price, 1.5);
+        assert_eq!(book.supply, 12.5);
+        assert_eq!(book.demand, 18.25);
+        assert_eq!(book.volume, 99.0);
+        assert_eq!(book.trades, 7);
+        assert_eq!(te.market.stock.amount(ItemId(0)), 30.0);
+        assert_eq!(te.market.stock.amount(ItemId(2)), 5.5);
+
+        assert_eq!(eco.firms.len(), 1);
+        let f = &eco.firms[0];
+        assert_eq!(f.id, firm_id);
+        assert_eq!(f.kind, FirmKind::Workshop);
+        assert_eq!(f.workers, 5);
+        assert_eq!(f.wage, 275);
+        assert_eq!(f.productivity, 1.4);
+        assert_eq!(f.output_sold, 12.5);
+        assert_eq!(f.inventory.amount(ItemId(1)), 8.0);
+
+        assert_eq!(eco.routes.len(), 1);
+        let r = &eco.routes[0];
+        assert_eq!(r.id, 3);
+        assert_eq!(r.from_tribe, 7);
+        assert_eq!(r.to_tribe, 9);
+        assert_eq!(r.item, ItemId(3));
+        assert_eq!(r.quantity, 6.5);
+        assert_eq!(r.unit_price, 2.25);
+        assert_eq!(r.days_left, 5.5);
+        assert_eq!(r.trips_left, 2);
+        assert!(r.active);
+
+        assert_eq!(eco.log.back().unwrap(), "market boom");
+        assert_eq!(eco.next_firm_id, 50);
+        assert_eq!(eco.next_route_id, 60);
+        assert_eq!(eco.stats.goods_crafted, 12.5);
+        assert_eq!(eco.stats.food_grown, 90.0);
+        assert_eq!(eco.stats.taxes_collected, 321);
+        assert_eq!(eco.stats.route_trades, 9);
+        assert_eq!(eco.stats.market_volume, 77.5);
+        assert_eq!(eco.tax_policy, TaxPolicy {
+            income_rate: 0.12,
+            sales_rate: 0.05,
+            tariff_rate: 0.08,
+        });
+
+        let ins = &loaded.civ.institutions;
+        assert_eq!(ins.accum_days, 2.75);
+        assert_eq!(ins.total_thefts, 13);
+        assert_eq!(ins.total_coups, 1);
+        assert_eq!(ins.total_revolutions, 2);
+        assert_eq!(ins.log.back().unwrap(), "regime changed");
+        let p = &ins.polities[&7];
+        assert_eq!(p.regime, Regime::Dictatorship);
+        assert_eq!(p.laws.property_rights, 0.33);
+        assert_eq!(p.laws.tax_progressivity, 0.44);
+        assert_eq!(p.laws.speech_freedom, 0.11);
+        assert_eq!(p.laws.court_independence, 0.22);
+        assert_eq!(p.laws.conscription, 0.55);
+        assert_eq!(p.legitimacy, 0.41);
+        assert_eq!(p.corruption, 0.72);
+        assert_eq!(p.repression, 0.63);
+        assert_eq!(p.courts, 2);
+        assert_eq!(p.police, 3);
+        assert_eq!(p.inequality, 0.58);
+        assert_eq!(p.crime, 0.29);
+        assert_eq!(p.leader_id, Some(5));
+        assert_eq!(p.leader_ambition, 0.81);
+        assert_eq!(p.leader_wealth, 42.5);
+        assert_eq!(p.coup_cooldown, 120.0);
+        assert_eq!(p.revolution_cooldown, 240.0);
+        assert_eq!(p.coups, 1);
+        assert_eq!(p.revolutions, 2);
+        assert_eq!(p.thefts, 13);
+        assert_eq!(p.treasury, 4_200);
+        assert_eq!(p.last_event.as_deref(), Some("Coup installed #5 as dictator"));
+        assert_eq!(p.reported_laws, [0.3, 0.4, 0.1, 0.2, 0.5]);
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn knowledge_and_weather_round_trip() {
+        let path = temp_path("knowledge_weather");
+        let mut sim = sample_sim();
+
+        let language = test_tribe().language;
+        let building = Building::completed(
+            90,
+            BuildingKind::Academy,
+            TileRect::new(100, 200, 2, 2),
+            Orientation::South,
+        );
+        let mut lib = Library::from_building(5, 7, &building).unwrap();
+        let mut book = Book::new(
+            3,
+            7,
+            11,
+            "Ada".to_string(),
+            Concept::Tools,
+            Discovery::Writing as u16,
+            &language,
+            0.82,
+            12.5,
+        );
+        book.copies = 3;
+        book.condition = 0.66;
+        book.decipher = 0.4;
+        book.translated = false;
+        lib.books.push(book);
+        lib.readers = 2;
+        lib.total_reads = 17;
+        lib.write_cooldown = 3.5;
+        lib.lost_books = 4;
+        sim.civ.knowledge.libraries.push(lib);
+        sim.civ.knowledge.next_library_id = 8;
+        sim.civ.knowledge.next_book_id = 9;
+        sim.civ.knowledge.total_books_written = 4;
+        sim.civ.knowledge.total_books_copied = 2;
+        sim.civ.knowledge.total_books_lost = 1;
+        sim.civ.knowledge.total_deciphered = 3;
+        sim.civ.knowledge.total_reads = 17;
+
+        sim.weather.phase = 12.25;
+        sim.weather.ignition_cooldown_days = 40.0;
+        sim.weather.drought_cooldown_days = 300.0;
+        sim.weather.storm_cooldown_days = 200.0;
+        sim.weather.drought_log_cooldown_days = 70.0;
+        sim.weather.flood_log_cooldown_days = 50.0;
+        sim.weather.wind_x = 0.3;
+        sim.weather.wind_y = -0.4;
+        sim.weather.episodes.push(WeatherEpisode {
+            kind: EpisodeKind::Drought,
+            x: 500.0,
+            y: 300.0,
+            radius: 120.0,
+            intensity: 0.6,
+            remaining_days: 9.5,
+        });
+        sim.weather.event_log.push_back(WeatherEvent {
+            year: 3.25,
+            message: "A drought began".to_string(),
+        });
+        sim.weather.pressures[7].habitability = 0.33;
+        sim.weather.pressures[7].food_pressure = 0.44;
+        sim.weather.pressures[7].drought = 0.55;
+        sim.weather.pressures[7].flood = 0.11;
+        sim.weather.pressures[7].fire = 0.22;
+        sim.weather.pressures[7].soil_moisture = 0.66;
+        sim.weather.pressures[7].soil_fertility = 0.77;
+        sim.weather.pressures[7].biomass_fraction = 0.88;
+        sim.weather.pressures[7].migration_pressure = 0.19;
+        sim.weather.burning.push_back(123);
+        sim.weather.mean_rainfall = 0.42;
+        sim.weather.mean_soil_moisture = 0.51;
+        sim.weather.global_food_pressure = 0.17;
+        sim.weather.total_fires = 6;
+        sim.weather.total_flood_days = 3.5;
+        sim.weather.total_drought_days = 8.5;
+        sim.weather.last_step_ms = 1.75;
+        sim.weather.last_steps = 1;
+        sim.weather.pending_days = 0.25;
+
+        save_world(&path, &sim).expect("save world");
+        let mut loaded = Simulation::new_fresh(sim.seed);
+        load_world(&path, &mut loaded).expect("load world");
+
+        let k = &loaded.civ.knowledge;
+        assert_eq!(k.libraries.len(), 1);
+        assert_eq!(k.next_library_id, 8);
+        assert_eq!(k.next_book_id, 9);
+        assert_eq!(k.total_books_written, 4);
+        assert_eq!(k.total_books_copied, 2);
+        assert_eq!(k.total_books_lost, 1);
+        assert_eq!(k.total_deciphered, 3);
+        assert_eq!(k.total_reads, 17);
+        let lib = &k.libraries[0];
+        assert_eq!(lib.id, 5);
+        assert_eq!(lib.tribe_id, 7);
+        assert_eq!(lib.building_id, 90);
+        assert_eq!(lib.shelves, ACADEMY_SHELVES);
+        assert_eq!(lib.readers, 2);
+        assert_eq!(lib.total_reads, 17);
+        assert_eq!(lib.write_cooldown, 3.5);
+        assert_eq!(lib.lost_books, 4);
+        assert_eq!(lib.books.len(), 1);
+        let b = &lib.books[0];
+        assert_eq!(b.id, 3);
+        assert_eq!(b.author_id, 11);
+        assert_eq!(b.author_name, "Ada");
+        assert_eq!(b.topic, Concept::Tools);
+        assert_eq!(b.discovery, Discovery::Writing as u16);
+        assert_eq!(b.quality, 0.82);
+        assert_eq!(b.condition, 0.66);
+        assert_eq!(b.copies, 3);
+        assert_eq!(b.written_day, 12.5);
+        assert_eq!(b.words, sim.civ.knowledge.libraries[0].books[0].words);
+        assert_eq!(b.language.words, language.words);
+        assert_eq!(b.script_text(), sim.civ.knowledge.libraries[0].books[0].script_text());
+        assert_eq!(b.spoken_title(), sim.civ.knowledge.libraries[0].books[0].spoken_title());
+        assert_eq!(b.decipher, 0.4);
+        assert!(!b.translated);
+
+        let w = &loaded.weather;
+        assert_eq!(w.phase, 12.25);
+        assert_eq!(w.ignition_cooldown_days, 40.0);
+        assert_eq!(w.drought_cooldown_days, 300.0);
+        assert_eq!(w.storm_cooldown_days, 200.0);
+        assert_eq!(w.drought_log_cooldown_days, 70.0);
+        assert_eq!(w.flood_log_cooldown_days, 50.0);
+        assert_eq!(w.wind_x, 0.3);
+        assert_eq!(w.wind_y, -0.4);
+        assert_eq!(w.episodes.len(), 1);
+        assert_eq!(w.episodes[0].kind, EpisodeKind::Drought);
+        assert_eq!(w.episodes[0].radius, 120.0);
+        assert_eq!(w.episodes[0].intensity, 0.6);
+        assert_eq!(w.event_log.back().unwrap().message, "A drought began");
+        assert_eq!(w.pressures.len(), sim.weather.pressures.len());
+        assert_eq!(w.pressures[7].habitability, 0.33);
+        assert_eq!(w.pressures[7].migration_pressure, 0.19);
+        assert_eq!(w.burning.back(), Some(&123));
+        assert_eq!(w.mean_rainfall, 0.42);
+        assert_eq!(w.total_drought_days, 8.5);
+        assert_eq!(w.last_steps, 1);
+        assert_eq!(w.pending_days, 0.25);
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn conflict_health_and_death_round_trip() {
+        let path = temp_path("conflict_health");
+        let mut sim = sample_sim();
+        sim.civ.relations.push(TribeRelation {
+            a: 7,
+            b: 9,
+            trust: -0.35,
+            at_war: true,
+            truce_days: 3.5,
+            trade_pact: false,
+            wars: 4,
+            last_raid_day: -2.25,
+        });
+        sim.civ.pending_offers.push(PendingOffer {
+            from_tribe: 7,
+            to_tribe: 9,
+            value: -12,
+            topic: Concept::Peace,
+            created_day: 14.5,
+        });
+        sim.civ.social_stats.wars = 4;
+        sim.civ.social_stats.peaces = 2;
+        sim.civ.social_stats.raids = 3;
+        sim.civ.social_stats.negotiations = 5;
+
+        sim.beings.infection_strain[0] = Some(2);
+        sim.beings.infection_days[0] = 3.25;
+        sim.beings.recovered_immunity[0] = 0.6;
+        sim.beings.total_births = 123;
+        sim.beings.total_deaths = 77;
+        sim.beings.infected_count = 1;
+        sim.hazards.strains.push(PathogenStrain {
+            id: 2,
+            name: "Red Fever".to_string(),
+            antigen: 0.4,
+            infectivity: 0.7,
+            virulence: 0.3,
+            duration_days: 9.5,
+            active_cases: 5,
+            total_cases: 31,
+        });
+        sim.hazards.disasters.push(ActiveDisaster {
+            kind: DisasterKind::Volcano,
+            x: 640.0,
+            y: 320.0,
+            vx: 0.5,
+            vy: -0.25,
+            radius: 40.0,
+            remaining_days: 6.5,
+            total_days: 10.0,
+            intensity: 0.8,
+        });
+
+        save_world(&path, &sim).expect("save world");
+        let mut loaded = Simulation::new_fresh(sim.seed);
+        load_world(&path, &mut loaded).expect("load world");
+
+        assert_eq!(loaded.civ.relations.len(), 1);
+        let r = &loaded.civ.relations[0];
+        assert!(r.at_war);
+        assert_eq!(r.truce_days, 3.5);
+        assert_eq!(r.wars, 4);
+        assert_eq!(r.last_raid_day, -2.25);
+        assert_eq!(loaded.civ.pending_offers.len(), 1);
+        let o = &loaded.civ.pending_offers[0];
+        assert_eq!(o.from_tribe, 7);
+        assert_eq!(o.to_tribe, 9);
+        assert_eq!(o.value, -12);
+        assert_eq!(o.topic, Concept::Peace);
+        assert_eq!(o.created_day, 14.5);
+        assert_eq!(loaded.civ.social_stats.wars, 4);
+        assert_eq!(loaded.civ.social_stats.peaces, 2);
+        assert_eq!(loaded.civ.social_stats.raids, 3);
+        assert_eq!(loaded.civ.social_stats.negotiations, 5);
+
+        assert_eq!(loaded.beings.infection_strain[0], Some(2));
+        assert_eq!(loaded.beings.infection_days[0], 3.25);
+        assert_eq!(loaded.beings.recovered_immunity[0], 0.6);
+        assert_eq!(loaded.beings.total_births, 123);
+        assert_eq!(loaded.beings.total_deaths, 77);
+        assert_eq!(loaded.beings.infected_count, 1);
+        assert_eq!(loaded.hazards.strains.len(), 1);
+        let s = &loaded.hazards.strains[0];
+        assert_eq!(s.id, 2);
+        assert_eq!(s.name, "Red Fever");
+        assert_eq!(s.antigen, 0.4);
+        assert_eq!(s.infectivity, 0.7);
+        assert_eq!(s.active_cases, 5);
+        assert_eq!(s.total_cases, 31);
+        assert_eq!(loaded.hazards.disasters.len(), 1);
+        let d = &loaded.hazards.disasters[0];
+        assert_eq!(d.kind, DisasterKind::Volcano);
+        assert_eq!(d.x, 640.0);
+        assert_eq!(d.radius, 40.0);
+        assert_eq!(d.remaining_days, 6.5);
+        assert_eq!(d.intensity, 0.8);
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn v2_files_load_and_migrate_new_systems() {
+        let path = temp_path("legacy_v2");
+        let mut sim = sample_sim();
+        let mut tribe = test_tribe();
+        tribe.buildings.push(Building::completed(
+            71,
+            BuildingKind::Academy,
+            TileRect::new(102, 202, 2, 2),
+            Orientation::South,
+        ));
+        sim.civ.tribes.push(tribe);
+        write_world(&path, &sim, 2).expect("save v2 world");
+
+        let mut loaded = Simulation::new_fresh(sim.seed);
+        let n = load_world(&path, &mut loaded).expect("load v2 world");
+        assert_eq!(n, sim.beings.len());
+        assert_eq!(loaded.civ.tribes.len(), 1);
+        assert_eq!(loaded.civ.tribes[0].name, "Auria");
+
+        // v2 never stored these; migration must leave them usable rather than
+        // missing or half-initialised.
+        assert!(loaded.civ.economy.tribes.contains_key(&7));
+        assert_eq!(loaded.civ.economy.tribes[&7].tax_rate, 0.5);
+        assert!(loaded.civ.institutions.polities.contains_key(&7));
+        assert_eq!(loaded.civ.institutions.polities[&7].regime, Regime::TribalCouncil);
+        assert_eq!(loaded.civ.knowledge.libraries.len(), 1);
+        assert_eq!(loaded.civ.knowledge.libraries[0].building_id, 71);
+        assert!(loaded.civ.knowledge.libraries[0].books.is_empty());
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn oversized_counts_and_truncated_v3_tail_are_rejected() {
+        let mut d = Dec {
+            r: std::io::Cursor::new(u32::MAX.to_le_bytes().to_vec()),
+        };
+        assert!(d.count(MAX_BEINGS).is_err());
+
+        let path = temp_path("truncated_v3");
+        let sim = sample_sim();
+        save_world(&path, &sim).unwrap();
+        let len = std::fs::metadata(&path).unwrap().len();
+        let f = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+        f.set_len(len.saturating_sub(16)).unwrap();
+        drop(f);
+        let mut loaded = Simulation::new_fresh(sim.seed);
+        assert!(load_world(&path, &mut loaded).is_err());
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn loaded_world_still_advances_at_high_speed() {
+        let path = temp_path("high_speed");
+        let mut sim = sample_sim();
+        sim.civ.tribes.push(test_tribe());
+        save_world(&path, &sim).unwrap();
+
+        let mut loaded = Simulation::load_world(&path).unwrap();
+        loaded.time_scale = 1_000.0;
+        loaded.paused = false;
+        loaded.cpu_pressure = 0.0;
+        let steps = loaded.advance(0.001);
+        assert!(steps >= 1);
+        assert!(loaded.elapsed_days > sim.elapsed_days);
+        assert!(loaded.civ.economy.ledger.check());
+        assert!(loaded.civ.economy.tribes.len() <= MAX_ECON_TRIBES);
+        assert!(loaded.civ.institutions.polities.len() <= MAX_POLITIES);
+        assert!(loaded.civ.knowledge.libraries.len() <= MAX_LIBRARIES);
+        assert!(loaded.weather.burning.len() <= MAX_BURNING_CELLS);
 
         let _ = std::fs::remove_file(&path);
     }

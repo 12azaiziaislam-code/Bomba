@@ -419,9 +419,15 @@ mod tests {
             sim.cpu_pressure = 0.0;
             sim.advance(0.05);
         }
-        for _ in 0..8 {
-            sim.boost_leading_tribe_era();
-        }
+        assert_eq!(
+            sim.space.total_launches, 0,
+            "No rocket may launch before the full prerequisite chain"
+        );
+        // Clearly marked scripted scenario: install a village that already
+        // satisfies every real prerequisite (completed DAG + operational
+        // schools, labs, workshops and launchpad). Normal gameplay cannot
+        // call this helper.
+        sim.install_scripted_space_scenario();
         for _ in 0..240 {
             // This is a functional space scenario, not a CPU benchmark.
             sim.cpu_pressure = 0.0;
@@ -436,15 +442,14 @@ mod tests {
             "Expected at least 1 off-world colony"
         );
         assert!(
-            !sim.space.moon_colonists.is_empty() || !sim.space.mars_colonists.is_empty(),
-            "Expected offworld colonists walking on Moon/Mars"
+            !sim.space.surface_colonists.is_empty(),
+            "Expected offworld colonists walking on colony surfaces"
         );
         println!(
-            "Phase 5 Test -> Launches: {} | Colonies: {} | Moon Col: {} | Mars Col: {} | Space Pop: {}",
+            "Phase 5 Test -> Launches: {} | Colonies: {} | Surface Colonists: {} | Space Pop: {}",
             sim.space.total_launches,
             sim.space.colonies.len(),
-            sim.space.moon_colonists.len(),
-            sim.space.mars_colonists.len(),
+            sim.space.surface_colonists.len(),
             sim.space.total_space_population()
         );
     }

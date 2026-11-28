@@ -1372,6 +1372,9 @@ impl MediaSystem {
 pub fn baseline_censorship(gov: GovType) -> f32 {
     match gov {
         GovType::TribalCouncil => 0.04,
+        GovType::Chiefdom => 0.08,
+        GovType::Kingdom => 0.20,
+        GovType::Empire => 0.35,
         GovType::Republic => 0.16,
         GovType::Technocracy => 0.40,
         GovType::EmergencyRule => 0.78,
@@ -1464,6 +1467,7 @@ mod tests {
     use crate::sim::brain::Discovery;
     use crate::sim::civilization::{CultureStyle, Tribe, TribePolicy};
     use crate::sim::social::TribeLanguage;
+    use crate::sim::tech::TechState;
     use rand::rngs::StdRng;
     use rand::SeedableRng;
 
@@ -1493,6 +1497,7 @@ mod tests {
             materials: 300.0,
             known_discoveries: discoveries,
             archived_discoveries: discoveries,
+            tech: TechState::new(),
             era: TechEra::from_discoveries(discoveries),
             tools_crafted: 0,
             buildings: Vec::new(),

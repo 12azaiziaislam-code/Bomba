@@ -30,6 +30,16 @@ pub struct CelestialBody {
     pub mean_temp_c: f32,
     /// Habitability index 0.0..1.0
     pub habitability: f32,
+    /// Real semi-major axis in astronomical units (Moon: distance from Earth).
+    pub semi_major_au: f64,
+    /// Real mean radius in kilometres.
+    pub radius_km: f32,
+    /// Real mass in Earth masses.
+    pub mass_earth: f32,
+    /// Surface pressure in bar (0.0 for vacuum worlds).
+    pub surface_pressure_bar: f32,
+    /// Whether a solid or cloud-deck surface exists for a lander.
+    pub has_surface: bool,
     /// RGB color for 2D rendering
     pub color: [u8; 3],
     pub has_rings: bool,
@@ -56,7 +66,26 @@ pub struct SolarSystem {
     pub earth_season_factor: f32,
 }
 
+impl CelestialBody {
+    /// Approximate escape velocity in km/s from real mass and radius.
+    pub fn escape_velocity_kms(&self) -> f32 {
+        let radius_ratio = (self.radius_km / 6371.0).max(0.01);
+        (11.186 * (self.mass_earth / radius_ratio).max(0.0).sqrt()).clamp(0.0, 90.0)
+    }
+
+    pub fn is_landable(&self) -> bool {
+        matches!(
+            self.kind,
+            BodyKind::Terrestrial | BodyKind::Moon | BodyKind::GasGiant
+        )
+    }
+}
+
 impl SolarSystem {
+    pub fn body_index(&self, name: &str) -> Option<usize> {
+        self.bodies.iter().position(|b| b.name == name)
+    }
+
     pub fn new(seed: u64) -> Self {
         let bodies = vec![
             CelestialBody {
@@ -70,6 +99,11 @@ impl SolarSystem {
                 gravity_g: 27.9,
                 mean_temp_c: 5500.0,
                 habitability: 0.0,
+                semi_major_au: 0.0,
+                radius_km: 696_340.0,
+                mass_earth: 332_946.0,
+                surface_pressure_bar: 0.0,
+                has_surface: false,
                 color: [255, 210, 75],
                 has_rings: false,
                 atmosphere: "Plasma (H/He)",
@@ -86,6 +120,11 @@ impl SolarSystem {
                 gravity_g: 0.38,
                 mean_temp_c: 167.0,
                 habitability: 0.02,
+                semi_major_au: 0.387,
+                radius_km: 2_439.7,
+                mass_earth: 0.055,
+                surface_pressure_bar: 0.0,
+                has_surface: true,
                 color: [168, 160, 152],
                 has_rings: false,
                 atmosphere: "Exosphere (Trace)",
@@ -102,6 +141,11 @@ impl SolarSystem {
                 gravity_g: 0.90,
                 mean_temp_c: 464.0,
                 habitability: 0.04,
+                semi_major_au: 0.723,
+                radius_km: 6_051.8,
+                mass_earth: 0.815,
+                surface_pressure_bar: 92.0,
+                has_surface: true,
                 color: [228, 186, 118],
                 has_rings: false,
                 atmosphere: "Dense CO2 (92 bar)",
@@ -118,6 +162,11 @@ impl SolarSystem {
                 gravity_g: 1.00,
                 mean_temp_c: 15.0,
                 habitability: 1.00,
+                semi_major_au: 1.0,
+                radius_km: 6_371.0,
+                mass_earth: 1.0,
+                surface_pressure_bar: 1.013,
+                has_surface: true,
                 color: [68, 148, 232],
                 has_rings: false,
                 atmosphere: "N2 78% / O2 21%",
@@ -134,6 +183,11 @@ impl SolarSystem {
                 gravity_g: 0.165,
                 mean_temp_c: -20.0,
                 habitability: 0.12,
+                semi_major_au: 0.00257,
+                radius_km: 1_737.4,
+                mass_earth: 0.0123,
+                surface_pressure_bar: 0.0,
+                has_surface: true,
                 color: [200, 202, 206],
                 has_rings: false,
                 atmosphere: "None (Vacuum)",
@@ -150,6 +204,11 @@ impl SolarSystem {
                 gravity_g: 0.38,
                 mean_temp_c: -63.0,
                 habitability: 0.32,
+                semi_major_au: 1.524,
+                radius_km: 3_389.5,
+                mass_earth: 0.107,
+                surface_pressure_bar: 0.006,
+                has_surface: true,
                 color: [212, 102, 68],
                 has_rings: false,
                 atmosphere: "Thin CO2 (0.006 bar)",
@@ -166,6 +225,11 @@ impl SolarSystem {
                 gravity_g: 2.53,
                 mean_temp_c: -110.0,
                 habitability: 0.01,
+                semi_major_au: 5.203,
+                radius_km: 69_911.0,
+                mass_earth: 317.8,
+                surface_pressure_bar: 1000.0,
+                has_surface: false,
                 color: [216, 178, 136],
                 has_rings: false,
                 atmosphere: "H2 / He Gas Giant",
@@ -182,6 +246,11 @@ impl SolarSystem {
                 gravity_g: 1.06,
                 mean_temp_c: -140.0,
                 habitability: 0.01,
+                semi_major_au: 9.537,
+                radius_km: 58_232.0,
+                mass_earth: 95.2,
+                surface_pressure_bar: 1000.0,
+                has_surface: false,
                 color: [228, 208, 158],
                 has_rings: true,
                 atmosphere: "H2 / He + Ice Rings",
