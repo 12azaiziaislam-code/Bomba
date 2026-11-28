@@ -11,11 +11,43 @@
 //! tribe's era can fall.
 use crate::sim::brain::Discovery;
 use crate::sim::civilization::{Building, BuildingKind};
+use crate::sim::language::{EventPhrase, Morphology, TribeGrammar, WordOrder};
 use crate::sim::proto_language::SoundSeq;
 use crate::sim::social::{
     act_term, concept_term, word_text, Concept, SpeechAct, TribeLanguage, NUM_TERMS,
 };
 use rand::Rng;
+
+/// The grammar of the edition at the moment of writing. A book is not only
+/// words: its word order and its affixes are frozen too, so a later reader
+/// whose community reanalyzed the language has to decipher the syntax as well.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GrammarStamp {
+    pub order: WordOrder,
+    pub morphology: Morphology,
+    pub confidence: f32,
+}
+
+impl GrammarStamp {
+    pub fn from_grammar(grammar: &TribeGrammar) -> Self {
+        Self {
+            order: grammar.word_order(),
+            morphology: grammar.morphology,
+            confidence: grammar.confidence(),
+        }
+    }
+
+    /// 0..1 agreement with a reader's current grammar.
+    pub fn match_score(&self, reader: &TribeGrammar) -> f32 {
+        let order = if self.order == reader.word_order() {
+            1.0
+        } else {
+            0.0
+        };
+        let morph = self.morphology.match_score(&reader.morphology);
+        (0.55 * order + 0.45 * morph).clamp(0.0, 1.0)
+    }
+}
 
 /// Bookshelves an Academy can hold (counted in physical volumes).
 pub const ACADEMY_SHELVES: usize = 28;
@@ -71,11 +103,19 @@ pub struct Book {
     /// 0..1 observational corroboration accumulated by readers who checked
     /// the claim against the world. Enough evidence cancels the errors.
     pub verified: f32,
+    /// The edition's words in the writer's grammatical order. This is the
+    /// surface a reader actually has to parse.
+    pub phrase: Vec<u16>,
+    /// Word order and morphology frozen at writing time.
+    pub grammar: GrammarStamp,
 }
 
 impl Book {
     /// Write a new edition. No English text is stored: `words` are drawn from
     /// `language`, and `script` is the corresponding phonetic sequence.
+    ///
+    /// The writer has no learned grammar handle here, so the edition is stamped
+    /// with the grammar bootstrapped from the tribe's own phonology.
     pub fn new(
         id: u32,
         tribe_id: u32,
@@ -87,11 +127,52 @@ impl Book {
         quality: f32,
         written_day: f64,
     ) -> Self {
+        let grammar = TribeGrammar::bootstrap(tribe_id, language);
+        Self::new_with_grammar(
+            id,
+            tribe_id,
+            author_id,
+            author_name,
+            topic,
+            discovery,
+            language,
+            &grammar,
+            quality,
+            written_day,
+        )
+    }
+
+    /// Write a new edition using a community's learned grammar. Word order and
+    /// morphology are snapshotted with the text.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_with_grammar(
+        id: u32,
+        tribe_id: u32,
+        author_id: u64,
+        author_name: String,
+        topic: Concept,
+        discovery: u16,
+        language: &TribeLanguage,
+        grammar: &TribeGrammar,
+        quality: f32,
+        written_day: f64,
+    ) -> Self {
         let words = encode_words(language, topic, discovery, author_id, id);
         let script = words
             .iter()
             .map(|w| SoundSeq::from_word(*w))
             .collect::<Vec<_>>();
+        // The title itself is a composed phrase: "know-past <topic> <claim>".
+        let phrase = grammar
+            .compose(&EventPhrase {
+                verb: words.first().copied(),
+                noun: words.get(1).copied(),
+                modifier: words.get(2).copied(),
+                particle: words.get(3).copied(),
+                plural: false,
+                past: true,
+            })
+            .words;
         Self {
             id,
             tribe_id,
@@ -111,6 +192,8 @@ impl Book {
             stolen_from: None,
             errors: ((1.0 - quality.clamp(0.0, 1.0)) * 0.12).clamp(0.0, 0.20),
             verified: 0.0,
+            phrase,
+            grammar: GrammarStamp::from_grammar(grammar),
         }
     }
 
@@ -130,6 +213,34 @@ impl Book {
             .map(|s| s.text())
             .collect::<Vec<_>>()
             .join(" ")
+    }
+
+    /// The grammatical surface of the edition: words in the writer's order.
+    pub fn phrase_text(&self) -> String {
+        self.phrase
+            .iter()
+            .map(|w| word_text(*w))
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+
+    /// 0..1 agreement between the edition's frozen grammar and a reader's
+    /// current community grammar.
+    pub fn grammar_match(&self, reader: &TribeGrammar) -> f32 {
+        self.grammar.match_score(reader)
+    }
+
+    /// Readability including syntactic drift: the words may still be
+    /// recognisable while the sentence structure is no longer.
+    pub fn readability_with_grammar(
+        &self,
+        language: &TribeLanguage,
+        literacy: f32,
+        reader: &TribeGrammar,
+    ) -> f32 {
+        let base = self.readability(language, literacy);
+        let syntax = self.grammar_match(reader);
+        (base * (0.70 + 0.30 * syntax)).clamp(0.0, 1.0)
     }
 
     /// Fraction of the edition's vocabulary that still means the same thing
@@ -270,6 +381,19 @@ impl Book {
         );
         self.script = self.words.iter().map(|w| SoundSeq::from_word(*w)).collect();
         self.language = language.clone();
+        // The translation is re-composed in the translator's sound system.
+        let grammar = TribeGrammar::bootstrap(self.tribe_id, language);
+        self.phrase = grammar
+            .compose(&EventPhrase {
+                verb: self.words.first().copied(),
+                noun: self.words.get(1).copied(),
+                modifier: self.words.get(2).copied(),
+                particle: self.words.get(3).copied(),
+                plural: false,
+                past: true,
+            })
+            .words;
+        self.grammar = GrammarStamp::from_grammar(&grammar);
         self.decipher = 1.0;
         self.translated = true;
         // Translation is also an editing pass: many scribal errors are caught.
@@ -676,6 +800,35 @@ impl KnowledgeWorld {
         quality: f32,
         written_day: f64,
     ) -> Option<u32> {
+        let grammar = TribeGrammar::bootstrap(tribe_id, language);
+        self.write_book_with_grammar(
+            tribe_id,
+            author_id,
+            author_name,
+            topic,
+            discovery,
+            language,
+            &grammar,
+            quality,
+            written_day,
+        )
+    }
+
+    /// Write an edition stamped with a community's learned grammar, so the
+    /// written word order and affixes are the ones the tribe actually uses.
+    #[allow(clippy::too_many_arguments)]
+    pub fn write_book_with_grammar(
+        &mut self,
+        tribe_id: u32,
+        author_id: u64,
+        author_name: String,
+        topic: Concept,
+        discovery: u16,
+        language: &TribeLanguage,
+        grammar: &TribeGrammar,
+        quality: f32,
+        written_day: f64,
+    ) -> Option<u32> {
         let lib = self
             .libraries
             .iter_mut()
@@ -683,7 +836,7 @@ impl KnowledgeWorld {
             .min_by_key(|l| l.used_shelves())?;
         let id = self.next_book_id;
         self.next_book_id += 1;
-        let book = Book::new(
+        let book = Book::new_with_grammar(
             id,
             tribe_id,
             author_id,
@@ -691,6 +844,7 @@ impl KnowledgeWorld {
             topic,
             discovery,
             language,
+            grammar,
             quality,
             written_day,
         );
@@ -969,5 +1123,55 @@ mod tests {
         assert!(book.verified > 0.7);
         assert!(book.error_rate() < 0.02);
         assert_eq!(book.read(&lang, 1.0), Some(Discovery::Writing as u16));
+    }
+
+    #[test]
+    fn books_freeze_word_order_and_morphology() {
+        use crate::sim::language::{UsageCue, MAX_PHRASE_WORDS};
+        let mut rng = StdRng::seed_from_u64(31);
+        let lang = TribeLanguage::new(&mut rng);
+        let mut writer = TribeGrammar::bootstrap(7, &lang);
+        let verb = lang.term_word(0);
+        let noun = lang.term_word(1);
+        // This community habitually puts the predicate before the object.
+        for _ in 0..20 {
+            writer.observe_sequence(&[verb, noun], &[UsageCue::Event, UsageCue::Referent], 2.0);
+        }
+
+        let mut world = KnowledgeWorld::new();
+        world.sync_libraries(7, &[academy(40, 100.0, 120.0)]);
+        let id = world
+            .write_book_with_grammar(
+                7,
+                501,
+                "Arin".to_string(),
+                Concept::Knowledge,
+                Discovery::Writing as u16,
+                &lang,
+                &writer,
+                0.9,
+                12.0,
+            )
+            .expect("grammatical edition should be shelved");
+        let book = world.book(7, id).expect("book exists");
+        assert_eq!(book.grammar.order, writer.word_order());
+        assert!(!book.phrase.is_empty());
+        assert!(book.phrase.len() <= MAX_PHRASE_WORDS);
+        assert!(!book.phrase_text().contains("Writing"));
+        let readable = book.readability_with_grammar(&lang, 1.0, &writer);
+        assert!(readable > 0.5, "same grammar should stay readable: {readable}");
+
+        // A reader whose community reanalyzed the order still recognises the
+        // words, but parses the sentence less well.
+        let mut reader = TribeGrammar::bootstrap(7, &lang);
+        for _ in 0..20 {
+            reader.observe_sequence(&[noun, verb], &[UsageCue::Referent, UsageCue::Event], 2.0);
+        }
+        assert!(book.grammar_match(&reader) < 0.75);
+        let drifted = book.readability_with_grammar(&lang, 1.0, &reader);
+        assert!(
+            drifted < readable,
+            "syntactic drift must cost comprehension: {drifted} vs {readable}"
+        );
     }
 }

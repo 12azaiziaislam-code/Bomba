@@ -9,8 +9,21 @@ use rand::Rng;
 
 pub const MAX_SEQ: usize = 6;
 pub const PHONEMES: [&str; 12] = ["a", "e", "i", "o", "u", "k", "t", "m", "n", "s", "r", "l"];
+/// The first five phonemes are vowels; the rest are consonants. Morphology is
+/// generated from this split, never from a fixed affix table.
+pub const VOWEL_COUNT: usize = 5;
 pub const CONTEXT_DIM: usize = 8;
 pub const MAX_ENTRIES: usize = 96;
+
+#[inline]
+pub fn is_vowel(p: u8) -> bool {
+    (p as usize) < VOWEL_COUNT
+}
+
+#[inline]
+pub fn is_consonant(p: u8) -> bool {
+    (p as usize) < PHONEMES.len() && !is_vowel(p)
+}
 
 /// The eight axes a creature samples from its real situation before speaking.
 /// Positive values mean "more of" the axis (full, abundant, close predator,
@@ -65,6 +78,57 @@ impl SoundSeq {
         phones[0] = (((word >> 4) & 0x0f) as usize % PHONEMES.len()) as u8;
         phones[1] = ((word & 0x0f) as usize % PHONEMES.len()) as u8;
         Self { len: 2, phones }
+    }
+
+    /// Build a sound from an explicit phoneme list. Rejects empty or over-long
+    /// forms and out-of-inventory phonemes, so callers that generate affixes
+    /// cannot produce an unpronounceable sequence.
+    pub fn from_phones(phones: &[u8]) -> Option<Self> {
+        if phones.is_empty() || phones.len() > MAX_SEQ {
+            return None;
+        }
+        if phones.iter().any(|&p| p as usize >= PHONEMES.len()) {
+            return None;
+        }
+        let mut out = [0u8; MAX_SEQ];
+        out[..phones.len()].copy_from_slice(phones);
+        Some(Self {
+            len: phones.len() as u8,
+            phones: out,
+        })
+    }
+
+    #[inline]
+    pub fn phonemes(self) -> impl Iterator<Item = u8> {
+        (0..self.len as usize).map(move |i| self.phones[i])
+    }
+
+    #[inline]
+    pub fn last(self) -> u8 {
+        self.phones[(self.len as usize).saturating_sub(1)]
+    }
+
+    /// Concatenate two forms, bounded by `MAX_SEQ`. Affixation never produces
+    /// an unbounded word: excess phonemes are dropped from the end.
+    pub fn concat(self, other: Self) -> Self {
+        let mut phones = [0u8; MAX_SEQ];
+        let mut len = 0usize;
+        for p in self.phonemes().chain(other.phonemes()) {
+            if len >= MAX_SEQ {
+                break;
+            }
+            phones[len] = p;
+            len += 1;
+        }
+        Self {
+            len: len.max(1) as u8,
+            phones,
+        }
+    }
+
+    /// Same underlying form (no similarity slack). Used by grammar comparison.
+    pub fn same_form(self, other: Self) -> bool {
+        self.len == other.len && self.phones[..self.len as usize] == other.phones[..other.len as usize]
     }
 
     pub fn similarity(self, other: Self) -> u8 {

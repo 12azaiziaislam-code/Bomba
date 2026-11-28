@@ -1,5 +1,8 @@
 use rand::Rng;
 
+use crate::sim::proto_language::{is_consonant, is_vowel, SoundSeq, MAX_SEQ, PHONEMES};
+use crate::sim::social::{word_text, TribeLanguage};
+
 pub const VOCAB_SIZE: usize = 16;
 pub const NUM_MEANINGS: usize = 5;
 
@@ -166,6 +169,10 @@ pub struct WordEntryStats {
     pub total_uses: u64,
     pub dominant: CommContext,
     pub purity: f32,
+    /// Word class inferred from grounded usage (v9 saves persist this).
+    pub class: WordClass,
+    /// Evidence-weighted confidence in `class`.
+    pub class_confidence: f32,
 }
 
 /// Global scientific tracker recording emergent vocabulary & consensus across the planet.
@@ -175,6 +182,13 @@ pub struct LanguageTracker {
     pub total_utterances: u64,
     pub consensus_score: f32,
     pub established_words: usize,
+    /// Pan-tribe grounded evidence for each word's syntactic class. Fed by
+    /// every real utterance (`record`), so classes are bootstrapped from the
+    /// situations words are used in, not from a table.
+    pub classes: [ClassEvidence; VOCAB_SIZE],
+    /// Learned grammar conventions per tribe, evolved by contact and
+    /// transmission. Bounded; persisted since v9.
+    pub grammars: GrammarBook,
 }
 
 impl LanguageTracker {
@@ -184,13 +198,53 @@ impl LanguageTracker {
             total_utterances: 0,
             consensus_score: 0.0,
             established_words: 0,
+            classes: [ClassEvidence::default(); VOCAB_SIZE],
+            grammars: GrammarBook::new(),
         }
     }
 
+    /// A spoken word is also a piece of grammatical evidence: a word used
+    /// while a resource is present names an entity, one used while a predator
+    /// or disaster unfolds describes a state/event. This is semantic
+    /// bootstrapping, not a class table.
     pub fn record(&mut self, word: usize, ctx: CommContext) {
         let w = word.min(VOCAB_SIZE - 1);
         self.counts[w][ctx as usize] += 1.0;
         self.total_utterances += 1;
+        self.classes[w].observe(cue_from_context(ctx), 0.30);
+    }
+
+    /// Learn one tribe's grammar from an observed multi-word utterance whose
+    /// per-word roles are grounded in the world. `words` and `cues` are
+    /// parallel; excess cues default to `UsageCue::Referent`.
+    pub fn observe_tribe_utterance(
+        &mut self,
+        tribe_id: u32,
+        language: &TribeLanguage,
+        words: &[u16],
+        cues: &[UsageCue],
+        weight: f32,
+    ) {
+        let grammar = self.grammars.ensure(tribe_id, language);
+        grammar.observe_sequence(words, cues, weight);
+        grammar.regenerate_morphology(language);
+    }
+
+    /// Compose a grammatical phrase for `tribe_id` using that tribe's learned
+    /// conventions (bootstrapping a fresh grammar from its phonology the first
+    /// time the tribe speaks).
+    pub fn compose_phrase(
+        &mut self,
+        tribe_id: u32,
+        language: &TribeLanguage,
+        phrase: &EventPhrase,
+    ) -> SpokenPhrase {
+        let grammar = self.grammars.ensure(tribe_id, language);
+        grammar.compose(phrase)
+    }
+
+    pub fn grammar(&self, tribe_id: u32) -> Option<&TribeGrammar> {
+        self.grammars.get(tribe_id)
     }
 
     pub fn decay_and_summarize(&mut self) -> Vec<WordEntryStats> {
@@ -206,6 +260,17 @@ impl LanguageTracker {
                 ctx_totals[m] += self.counts[w][m];
             }
         }
+
+        // Class evidence fades much more slowly than raw co-occurrence: a
+        // convention learned over a lifetime should not vanish because one
+        // quiet week passed.
+        for c in &mut self.classes {
+            for cue in &mut c.cues {
+                *cue *= 0.9995;
+            }
+            c.exposures *= 0.9995;
+        }
+        self.grammars.compact();
 
         for w in 0..VOCAB_SIZE {
             let mut sum = 0.0_f64;
@@ -238,11 +303,15 @@ impl LanguageTracker {
                 total_weight += sum;
             }
 
+            let (class, class_confidence) = self.classes[w].infer();
+
             entries.push(WordEntryStats {
                 syllable: SYLLABLES[w],
                 total_uses: sum.round() as u64,
                 dominant: CommContext::from_index(best_m),
                 purity,
+                class,
+                class_confidence,
             });
         }
 
@@ -254,6 +323,925 @@ impl LanguageTracker {
             0.0
         };
         entries
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Emergent grammar: word classes, order, morphology and composition
+// ---------------------------------------------------------------------------
+//
+// Nothing here is a hand-written grammar. A learner records what it observed
+// when a word was used: was a concrete referent present (argument), was an
+// event unfolding (predicate), did the word directly qualify a neighbour
+// (attributive), or did it carry relation/time at a clause edge (structural)?
+// Those grounded cues decide the word class. Word order is the ranking of
+// class-to-class precedence observed in real two-word utterances. Affixes are
+// generated from the tribe's own sound distribution, not chosen from a list.
+
+/// A syntactic role inferred from a grounded situation rather than declared.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UsageCue {
+    /// A concrete referent was present while the word was used.
+    Referent = 0,
+    /// An action, threat or change was unfolding.
+    Event = 1,
+    /// The word directly qualified an adjacent word.
+    Qualifier = 2,
+    /// The word carried relation/time/emphasis at a clause edge.
+    Relator = 3,
+}
+
+pub const NUM_CUES: usize = 4;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WordClass {
+    Noun = 0,
+    Verb = 1,
+    Modifier = 2,
+    Particle = 3,
+}
+
+pub const NUM_CLASSES: usize = 4;
+
+impl WordClass {
+    pub const ALL: [WordClass; NUM_CLASSES] = [
+        WordClass::Noun,
+        WordClass::Verb,
+        WordClass::Modifier,
+        WordClass::Particle,
+    ];
+
+    pub fn from_index(i: usize) -> Self {
+        Self::ALL[i.min(NUM_CLASSES - 1)]
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            WordClass::Noun => "noun",
+            WordClass::Verb => "verb",
+            WordClass::Modifier => "adjective",
+            WordClass::Particle => "particle",
+        }
+    }
+
+    /// Single-letter shorthand used in order names such as `V-N-M-P`.
+    pub fn letter(self) -> char {
+        match self {
+            WordClass::Noun => 'N',
+            WordClass::Verb => 'V',
+            WordClass::Modifier => 'M',
+            WordClass::Particle => 'P',
+        }
+    }
+}
+
+/// Semantic bootstrapping from the situation a word was heard in. A resource
+/// or kin word used while the referent is actually present names a thing; an
+/// alarm used while a predator, illness or disaster is unfolding describes a
+/// state or event.
+pub fn cue_from_context(ctx: CommContext) -> UsageCue {
+    match ctx {
+        CommContext::Food | CommContext::Gather => UsageCue::Referent,
+        CommContext::Predator | CommContext::Disaster | CommContext::Disease => UsageCue::Event,
+    }
+}
+
+/// Grounded evidence that a word occupies one syntactic class.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ClassEvidence {
+    /// Cue channel counts in `UsageCue` order.
+    pub cues: [f32; NUM_CUES],
+    /// Total grounded observations, used to weight the inference.
+    pub exposures: f32,
+}
+
+pub const MAX_CLASS_EVIDENCE: f32 = 600.0;
+
+impl ClassEvidence {
+    pub fn observe(&mut self, cue: UsageCue, weight: f32) {
+        let w = weight.clamp(0.0, 4.0);
+        if w <= 0.0 {
+            return;
+        }
+        self.cues[cue as usize] = (self.cues[cue as usize] + w).min(MAX_CLASS_EVIDENCE);
+        self.exposures = (self.exposures + w).min(MAX_CLASS_EVIDENCE * 2.0);
+    }
+
+    pub fn total(&self) -> f32 {
+        self.cues.iter().sum()
+    }
+
+    /// Deterministic argmax over the grounded cues with an evidence-weighted
+    /// confidence. Random, ungrounded words score near zero.
+    pub fn infer(&self) -> (WordClass, f32) {
+        let total = self.total();
+        if total <= 1e-4 {
+            return (WordClass::Noun, 0.0);
+        }
+        let mut best = 0usize;
+        let mut best_v = -1.0f32;
+        for (i, v) in self.cues.iter().enumerate() {
+            if *v > best_v + 1e-6 {
+                best_v = *v;
+                best = i;
+            }
+        }
+        let second = self
+            .cues
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| *i != best)
+            .map(|(_, v)| *v)
+            .fold(0.0f32, f32::max);
+        let margin = ((best_v - second) / total).clamp(0.0, 1.0);
+        let exposure = 1.0 - (-self.exposures / 8.0).exp();
+        (WordClass::from_index(best), (margin * exposure).clamp(0.0, 1.0))
+    }
+
+    fn decay(&mut self, keep: f32) {
+        for cue in &mut self.cues {
+            *cue *= keep;
+        }
+        self.exposures *= keep;
+    }
+}
+
+/// The observed phrase-template of a speech community: a permutation of the
+/// four classes. It is read off the precedence matrix, never assigned.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WordOrder {
+    pub slots: [WordClass; NUM_CLASSES],
+}
+
+impl Default for WordOrder {
+    fn default() -> Self {
+        // No evidence yet: the least marked surface. Every real community
+        // overwrites this as soon as it has uttered two-word phrases.
+        Self {
+            slots: [
+                WordClass::Noun,
+                WordClass::Verb,
+                WordClass::Modifier,
+                WordClass::Particle,
+            ],
+        }
+    }
+}
+
+impl WordOrder {
+    pub fn name(self) -> String {
+        self.slots
+            .iter()
+            .map(|c| c.letter().to_string())
+            .collect::<Vec<_>>()
+            .join("-")
+    }
+
+    pub fn position(self, class: WordClass) -> usize {
+        self.slots.iter().position(|c| *c == class).unwrap_or(NUM_CLASSES)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MorphKind {
+    Plural,
+    Past,
+}
+
+/// A tribe's sound inventory learned from the words it actually uses. Affixes
+/// are generated from the most frequent nucleus and onset, so a community whose
+/// phonology drifts also drifts its morphology.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Phonology {
+    pub onset: [u16; PHONEMES.len()],
+    pub vowel: [u16; PHONEMES.len()],
+    pub consonant: [u16; PHONEMES.len()],
+    pub coda: [u16; PHONEMES.len()],
+    pub forms: u16,
+}
+
+impl Phonology {
+    pub const EMPTY: Self = Self {
+        onset: [0; PHONEMES.len()],
+        vowel: [0; PHONEMES.len()],
+        consonant: [0; PHONEMES.len()],
+        coda: [0; PHONEMES.len()],
+        forms: 0,
+    };
+
+    pub fn from_words(words: impl IntoIterator<Item = u16>) -> Self {
+        let mut p = Self::EMPTY;
+        for w in words {
+            p.observe(SoundSeq::from_word(w));
+        }
+        p
+    }
+
+    pub fn from_language(lang: &TribeLanguage) -> Self {
+        Self::from_words(lang.words.iter().copied())
+    }
+
+    pub fn observe(&mut self, sound: SoundSeq) {
+        if sound.len == 0 {
+            return;
+        }
+        let phones: Vec<u8> = sound.phonemes().collect();
+        let first = phones[0] as usize;
+        let last = phones[phones.len() - 1] as usize;
+        self.onset[first] = self.onset[first].saturating_add(1);
+        self.coda[last] = self.coda[last].saturating_add(1);
+        for p in phones {
+            let i = p as usize;
+            if is_vowel(p) {
+                self.vowel[i] = self.vowel[i].saturating_add(1);
+            } else {
+                self.consonant[i] = self.consonant[i].saturating_add(1);
+            }
+        }
+        self.forms = self.forms.saturating_add(1);
+    }
+
+    /// Stable fingerprint of the inventory's *rankings*, which is what
+    /// morphology depends on. Two tribes can share a fingerprint while their
+    /// word forms differ, as long as the same sounds dominate.
+    pub fn fingerprint(&self) -> u64 {
+        let v = self.top_vowel(0, &[]);
+        let c1 = self.top_consonant(&[]);
+        let c2 = self.top_consonant(&[c1]);
+        (v as u64) | ((c1 as u64) << 8) | ((c2 as u64) << 16) | ((self.forms as u64) << 32)
+    }
+
+    fn top_vowel(&self, rank: usize, skip: &[u8]) -> u8 {
+        let mut order: Vec<(u16, u8)> = (0..PHONEMES.len() as u8)
+            .filter(|p| is_vowel(*p) && !skip.contains(p))
+            .map(|p| (self.vowel[p as usize], p))
+            .collect();
+        order.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+        order
+            .get(rank.min(order.len().saturating_sub(1)))
+            .map(|(_, p)| *p)
+            .unwrap_or(0)
+    }
+
+    fn top_consonant(&self, skip: &[u8]) -> u8 {
+        let mut order: Vec<(u16, u8)> = (0..PHONEMES.len() as u8)
+            .filter(|p| is_consonant(*p) && !skip.contains(p))
+            .map(|p| (self.consonant[p as usize], p))
+            .collect();
+        order.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+        order.first().map(|(_, p)| *p).unwrap_or(5)
+    }
+
+    /// Generate the tribe's affixes from its own phonology.
+    pub fn derive_morphology(&self, prefix: bool) -> Morphology {
+        let v1 = self.top_vowel(0, &[]);
+        let c1 = self.top_consonant(&[]);
+        let c2 = self.top_consonant(&[c1]);
+        let plural = SoundSeq::from_phones(&[c1, v1]);
+        let mut past = SoundSeq::from_phones(&[c2, v1]);
+        if past == plural {
+            let v2 = self.top_vowel(0, &[v1]);
+            past = SoundSeq::from_phones(&[c1, v2]);
+        }
+        if past == plural {
+            let v2 = self.top_vowel(1, &[v1]);
+            past = SoundSeq::from_phones(&[c2, v2]);
+        }
+        let confidence = (self.forms as f32 / 16.0).clamp(0.0, 1.0);
+        Morphology {
+            plural: plural.unwrap_or_else(Morphology::neutral_plural),
+            past: past.unwrap_or_else(Morphology::neutral_past),
+            prefix,
+            confidence,
+        }
+    }
+}
+
+/// Affix forms generated from a tribe's phonology. A marked word is bounded by
+/// `MAX_SEQ`; morphology can therefore never make an utterance unbounded.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Morphology {
+    pub plural: SoundSeq,
+    pub past: SoundSeq,
+    /// True when marks precede the stem (dependent-before-head order).
+    pub prefix: bool,
+    pub confidence: f32,
+}
+
+impl Morphology {
+    pub fn neutral_plural() -> SoundSeq {
+        SoundSeq::from_phones(&[0]).unwrap_or(SoundSeq {
+            len: 1,
+            phones: [0; MAX_SEQ],
+        })
+    }
+
+    pub fn neutral_past() -> SoundSeq {
+        SoundSeq::from_phones(&[1]).unwrap_or(SoundSeq {
+            len: 1,
+            phones: [0; MAX_SEQ],
+        })
+    }
+
+    pub fn neutral() -> Self {
+        Self {
+            plural: Self::neutral_plural(),
+            past: Self::neutral_past(),
+            prefix: false,
+            confidence: 0.0,
+        }
+    }
+
+    pub fn marker(&self, kind: MorphKind) -> SoundSeq {
+        match kind {
+            MorphKind::Plural => self.plural,
+            MorphKind::Past => self.past,
+        }
+    }
+
+    /// Attach the generated marker in the direction the community's order
+    /// convention implies.
+    pub fn apply(&self, stem: SoundSeq, kind: MorphKind) -> SoundSeq {
+        let marker = self.marker(kind);
+        if self.prefix {
+            marker.concat(stem)
+        } else {
+            stem.concat(marker)
+        }
+    }
+
+    /// 0..1 agreement with another morphology, used for book legibility.
+    pub fn match_score(&self, other: &Morphology) -> f32 {
+        let plural = if self.plural.same_form(other.plural) { 1.0f32 } else { 0.0 };
+        let past = if self.past.same_form(other.past) { 1.0f32 } else { 0.0 };
+        let side = if self.prefix == other.prefix { 1.0f32 } else { 0.0 };
+        (0.4 * plural + 0.4 * past + 0.2 * side).clamp(0.0, 1.0)
+    }
+}
+
+/// Map a social-language word to the tracker's 16-slot vocabulary. A word is
+/// indexed by its leading syllable, which is the head of the two-syllable
+/// form, so 256 written words share the 16 analytic slots the tracker models.
+#[inline]
+pub fn word_slot(word: u16) -> usize {
+    ((word >> 4) & 0x0f) as usize
+}
+
+pub const MAX_ORDER_EVIDENCE: f32 = 240.0;
+pub const MAX_PHRASE_WORDS: usize = 4;
+pub const MAX_TRIBE_GRAMMARS: usize = 512;
+
+/// One tribe's learned conventions.
+#[derive(Clone, Debug)]
+pub struct TribeGrammar {
+    pub tribe_id: u32,
+    pub classes: [ClassEvidence; VOCAB_SIZE],
+    /// `order[a][b]` counts grounded observations of class `a` before class
+    /// `b`. The word-order convention is the ranking of this matrix.
+    pub order: [[f32; NUM_CLASSES]; NUM_CLASSES],
+    pub morphology: Morphology,
+    pub phonology: Phonology,
+    pub observations: u32,
+    pub changes: u32,
+}
+
+impl TribeGrammar {
+    /// First contact with a tribe: only its sound system is known, so the
+    /// affixes are already phonetic but no word order has been observed.
+    pub fn bootstrap(tribe_id: u32, language: &TribeLanguage) -> Self {
+        let phonology = Phonology::from_language(language);
+        Self {
+            tribe_id,
+            classes: [ClassEvidence::default(); VOCAB_SIZE],
+            order: [[0.0; NUM_CLASSES]; NUM_CLASSES],
+            morphology: phonology.derive_morphology(false),
+            phonology,
+            observations: 0,
+            changes: 0,
+        }
+    }
+
+    pub fn observe_word(&mut self, word: u16, cue: UsageCue, weight: f32) {
+        let slot = word_slot(word);
+        self.classes[slot].observe(cue, weight);
+        self.observations = self.observations.saturating_add(1);
+    }
+
+    /// Observe a grounded multi-word utterance. `cues[i]` describes the real
+    /// situation behind `words[i]`; adjacent pairs feed the precedence matrix.
+    pub fn observe_sequence(&mut self, words: &[u16], cues: &[UsageCue], weight: f32) {
+        if words.is_empty() {
+            return;
+        }
+        let before = self.word_order();
+        let w = weight.clamp(0.0, 4.0);
+        for (i, word) in words.iter().enumerate().take(MAX_PHRASE_WORDS) {
+            let cue = cues.get(i).copied().unwrap_or(UsageCue::Referent);
+            self.observe_word(*word, cue, w);
+        }
+        for pair in words.windows(2).take(MAX_PHRASE_WORDS.saturating_sub(1)) {
+            let (a, _) = self.class_of(pair[0]);
+            let (b, _) = self.class_of(pair[1]);
+            if a != b {
+                let cell = &mut self.order[a as usize][b as usize];
+                *cell = (*cell + w).min(MAX_ORDER_EVIDENCE);
+            }
+        }
+        self.realign_morphology();
+        // A convention that actually changed surface order is a real language
+        // change, not just another observation.
+        if self.observations >= 4 && self.word_order() != before {
+            self.changes = self.changes.saturating_add(1);
+        }
+    }
+
+    pub fn class_of(&self, word: u16) -> (WordClass, f32) {
+        self.classes[word_slot(word)].infer()
+    }
+
+    /// Precedence score per class; a higher score means "comes earlier".
+    fn order_scores(&self) -> [(f32, usize); NUM_CLASSES] {
+        let mut scored = [(0.0f32, 0usize); NUM_CLASSES];
+        for c in 0..NUM_CLASSES {
+            let mut score = 0.0;
+            for b in 0..NUM_CLASSES {
+                if b != c {
+                    score += self.order[c][b] - self.order[b][c];
+                }
+            }
+            scored[c] = (score, c);
+        }
+        scored
+    }
+
+    /// The emergent phrase template. Ties resolve deterministically so the
+    /// same evidence always yields the same grammar.
+    pub fn word_order(&self) -> WordOrder {
+        let mut scored = self.order_scores();
+        scored.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
+        WordOrder {
+            slots: [
+                WordClass::from_index(scored[0].1),
+                WordClass::from_index(scored[1].1),
+                WordClass::from_index(scored[2].1),
+                WordClass::from_index(scored[3].1),
+            ],
+        }
+    }
+
+    fn modifier_leads_noun(&self) -> bool {
+        self.order[WordClass::Modifier as usize][WordClass::Noun as usize]
+            > self.order[WordClass::Noun as usize][WordClass::Modifier as usize] + 0.5
+    }
+
+    /// Affixes follow the head/dependent order the tribe actually uses:
+    /// dependent-before-head communities mark by prefix, head-first ones by
+    /// suffix. This makes morphological drift a consequence of syntactic drift.
+    pub fn realign_morphology(&mut self) {
+        let prefix = self.modifier_leads_noun();
+        if prefix != self.morphology.prefix {
+            self.morphology.prefix = prefix;
+            self.changes = self.changes.saturating_add(1);
+        }
+    }
+
+    /// Re-read the sound system from the living language. A new dominant
+    /// nucleus/onset produces new affixes and counts as a language change.
+    pub fn regenerate_morphology(&mut self, language: &TribeLanguage) {
+        let phonology = Phonology::from_language(language);
+        if phonology.fingerprint() != self.phonology.fingerprint() || self.phonology.forms == 0 {
+            let prefix = self.modifier_leads_noun();
+            self.morphology = phonology.derive_morphology(prefix);
+            self.phonology = phonology;
+            self.changes = self.changes.saturating_add(1);
+        } else {
+            self.phonology = phonology;
+        }
+    }
+
+    fn order_margin(&self) -> f32 {
+        let mut best = 0.0f32;
+        let mut total = 0.0f32;
+        for row in &self.order {
+            for v in row {
+                total += *v;
+                if *v > best {
+                    best = *v;
+                }
+            }
+        }
+        if total > 0.0 {
+            (best / total).clamp(0.0, 1.0)
+        } else {
+            0.0
+        }
+    }
+
+    /// How well supported this grammar is by grounded usage.
+    pub fn confidence(&self) -> f32 {
+        let exposure = 1.0 - (-(self.observations as f32) / 16.0).exp();
+        let mut class_sum = 0.0f32;
+        let mut class_n = 0usize;
+        for c in &self.classes {
+            if c.total() > 0.0 {
+                class_sum += c.infer().1;
+                class_n += 1;
+            }
+        }
+        let class_conf = if class_n > 0 {
+            class_sum / class_n as f32
+        } else {
+            0.0
+        };
+        (exposure * (0.55 * class_conf + 0.45 * self.order_margin())).clamp(0.0, 1.0)
+    }
+
+    /// Next-generation reanalysis: one precedence pair is reinforced and, now
+    /// and then, a marker phoneme shifts. Repeated over generations this is how
+    /// an order convention drifts instead of freezing.
+    pub fn drift<R: Rng>(&mut self, rng: &mut R) {
+        let a = rng.gen_range(0..NUM_CLASSES);
+        let offset = rng.gen_range(1..NUM_CLASSES);
+        let b = (a + offset) % NUM_CLASSES;
+        let strength = rng.gen_range(0.8..2.6);
+        let cell = &mut self.order[a][b];
+        *cell = (*cell + strength).min(MAX_ORDER_EVIDENCE);
+        if rng.gen_bool(0.35) {
+            let kind = if rng.gen_bool(0.5) {
+                MorphKind::Plural
+            } else {
+                MorphKind::Past
+            };
+            let mut phones: Vec<u8> = self.morphology.marker(kind).phonemes().collect();
+            if !phones.is_empty() {
+                let i = rng.gen_range(0..phones.len());
+                let mut p = rng.gen_range(0..PHONEMES.len()) as u8;
+                if p == phones[i] {
+                    p = (p + 1) % PHONEMES.len() as u8;
+                }
+                phones[i] = p;
+                if let Some(new_marker) = SoundSeq::from_phones(&phones) {
+                    match kind {
+                        MorphKind::Plural => self.morphology.plural = new_marker,
+                        MorphKind::Past => self.morphology.past = new_marker,
+                    }
+                }
+            }
+        }
+        self.changes = self.changes.saturating_add(1);
+    }
+
+    /// A learner acquires a model's grammar. Attention/fidelity decide how
+    /// much of the convention survives; a child re-regularizes what it heard.
+    pub fn learn_from<R: Rng>(&mut self, model: &TribeGrammar, attention: f32, rng: &mut R) -> usize {
+        let a = rng.gen_range(0..NUM_CLASSES);
+        let offset = rng.gen_range(1..NUM_CLASSES);
+        let b = (a + offset) % NUM_CLASSES;
+        let mut adopted = 0usize;
+        if model.order[a][b] > self.order[a][b] + 0.5 && rng.gen_bool(attention.clamp(0.0, 1.0) as f64) {
+            self.order[a][b] = self.order[a][b] * 0.45 + model.order[a][b] * 0.55;
+            adopted += 1;
+        }
+        if rng.gen_bool((attention * 0.35).clamp(0.0, 0.6) as f64) {
+            if !model.morphology.plural.same_form(self.morphology.plural) {
+                self.morphology.plural = model.morphology.plural;
+                adopted += 1;
+            }
+            if !model.morphology.past.same_form(self.morphology.past) {
+                self.morphology.past = model.morphology.past;
+                adopted += 1;
+            }
+        }
+        if adopted > 0 {
+            self.changes = self.changes.saturating_add(adopted as u32);
+            self.realign_morphology();
+        }
+        adopted
+    }
+
+    /// Vertical transmission. Most of the parent's analysis survives, but the
+    /// child drops weak cues (over-regularization) and reanalyzes once.
+    pub fn inherit<R: Rng>(&self, tribe_id: u32, rng: &mut R, fidelity: f32) -> Self {
+        let mut child = self.clone();
+        child.tribe_id = tribe_id;
+        let keep = (0.45 + 0.50 * fidelity.clamp(0.0, 1.0)).clamp(0.35, 0.95);
+        for c in &mut child.classes {
+            c.decay(keep);
+            let max = c.cues.iter().cloned().fold(0.0f32, f32::max);
+            if max > 0.0 {
+                if let Some((i, min)) = c
+                    .cues
+                    .iter()
+                    .cloned()
+                    .enumerate()
+                    .min_by(|a, b| a.1.total_cmp(&b.1))
+                {
+                    if min < max * 0.35 {
+                        c.cues[i] = 0.0;
+                    }
+                }
+            }
+        }
+        for row in &mut child.order {
+            for v in row {
+                *v *= keep;
+            }
+        }
+        child.morphology.confidence *= 0.8;
+        child.observations = 0;
+        child.changes = 0;
+        child.drift(rng);
+        child
+    }
+
+    /// Compose an event into this tribe's grammatical surface. Slots follow the
+    /// learned order, absent roles are skipped, and tense/number are realised
+    /// with the generated affixes.
+    pub fn compose(&self, phrase: &EventPhrase) -> SpokenPhrase {
+        let order = self.word_order();
+        let mut words = Vec::with_capacity(MAX_PHRASE_WORDS);
+        let mut sounds = Vec::with_capacity(MAX_PHRASE_WORDS);
+        let mut complete = 0usize;
+        let mut wanted = 0usize;
+        for class in order.slots {
+            let (word, morph) = match class {
+                WordClass::Noun => {
+                    if phrase.noun.is_some() {
+                        wanted += 1;
+                    }
+                    (
+                        phrase.noun,
+                        if phrase.plural {
+                            Some(MorphKind::Plural)
+                        } else {
+                            None
+                        },
+                    )
+                }
+                WordClass::Verb => {
+                    if phrase.verb.is_some() {
+                        wanted += 1;
+                    }
+                    (
+                        phrase.verb,
+                        if phrase.past { Some(MorphKind::Past) } else { None },
+                    )
+                }
+                WordClass::Modifier => {
+                    if phrase.modifier.is_some() {
+                        wanted += 1;
+                    }
+                    (phrase.modifier, None)
+                }
+                WordClass::Particle => {
+                    if phrase.particle.is_some() {
+                        wanted += 1;
+                    }
+                    (phrase.particle, None)
+                }
+            };
+            if let Some(w) = word {
+                if words.len() >= MAX_PHRASE_WORDS {
+                    break;
+                }
+                let stem = SoundSeq::from_word(w);
+                words.push(w);
+                sounds.push(match morph {
+                    Some(kind) => self.morphology.apply(stem, kind),
+                    None => stem,
+                });
+                complete += 1;
+            }
+        }
+        let completeness = if wanted > 0 {
+            complete as f32 / wanted as f32
+        } else {
+            0.0
+        };
+        SpokenPhrase {
+            words,
+            sounds,
+            order,
+            confidence: (self.confidence() * (0.55 + 0.45 * completeness)).clamp(0.0, 1.0),
+        }
+    }
+}
+
+/// A phrase to express. All roles are optional so the same machinery covers
+/// "hunt food" (verb + noun) and "danger near" (noun + modifier).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct EventPhrase {
+    pub verb: Option<u16>,
+    pub noun: Option<u16>,
+    pub modifier: Option<u16>,
+    pub particle: Option<u16>,
+    pub plural: bool,
+    pub past: bool,
+}
+
+impl EventPhrase {
+    pub fn two(verb: u16, noun: u16) -> Self {
+        Self {
+            verb: Some(verb),
+            noun: Some(noun),
+            ..Self::default()
+        }
+    }
+}
+
+/// The surface result of composition: ordered words plus their phonetic forms.
+#[derive(Clone, Debug)]
+pub struct SpokenPhrase {
+    pub words: Vec<u16>,
+    pub sounds: Vec<SoundSeq>,
+    pub order: WordOrder,
+    pub confidence: f32,
+}
+
+impl SpokenPhrase {
+    pub fn len(&self) -> usize {
+        self.words.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.words.is_empty()
+    }
+
+    /// Phonetic surface, including the generated morphology.
+    pub fn text(&self) -> String {
+        self.sounds
+            .iter()
+            .map(|s| s.text())
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+
+    /// The underlying social-language words (unmarked stems).
+    pub fn words_text(&self) -> String {
+        self.words
+            .iter()
+            .map(|w| word_text(*w))
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+}
+
+/// Bounded registry of per-tribe grammars. This is the unit that persists with
+/// the world, so conventions survive a reload instead of being re-invented.
+#[derive(Clone, Debug, Default)]
+pub struct GrammarBook {
+    pub tribes: Vec<TribeGrammar>,
+    pub dropped: u64,
+    pub inheritances: u64,
+}
+
+impl GrammarBook {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn get(&self, tribe_id: u32) -> Option<&TribeGrammar> {
+        self.tribes.iter().find(|g| g.tribe_id == tribe_id)
+    }
+
+    pub fn get_mut(&mut self, tribe_id: u32) -> Option<&mut TribeGrammar> {
+        self.tribes.iter_mut().find(|g| g.tribe_id == tribe_id)
+    }
+
+    pub fn ensure(&mut self, tribe_id: u32, language: &TribeLanguage) -> &mut TribeGrammar {
+        if let Some(i) = self.tribes.iter().position(|g| g.tribe_id == tribe_id) {
+            return &mut self.tribes[i];
+        }
+        self.prune_for_room();
+        self.tribes
+            .push(TribeGrammar::bootstrap(tribe_id, language));
+        let last = self.tribes.len() - 1;
+        &mut self.tribes[last]
+    }
+
+    /// Evict the least-supported grammar so the registry stays bounded. Ties
+    /// resolve by tribe id, keeping the choice deterministic.
+    fn prune_for_room(&mut self) {
+        while self.tribes.len() >= MAX_TRIBE_GRAMMARS {
+            let victim = self
+                .tribes
+                .iter()
+                .enumerate()
+                .min_by(|(_, a), (_, b)| {
+                    a.confidence()
+                        .total_cmp(&b.confidence())
+                        .then(a.observations.cmp(&b.observations))
+                        .then(a.tribe_id.cmp(&b.tribe_id))
+                })
+                .map(|(i, _)| i)
+                .unwrap_or(0);
+            self.tribes.remove(victim);
+            self.dropped = self.dropped.saturating_add(1);
+        }
+    }
+
+    pub fn observe(
+        &mut self,
+        tribe_id: u32,
+        language: &TribeLanguage,
+        words: &[u16],
+        cues: &[UsageCue],
+        weight: f32,
+    ) {
+        let grammar = self.ensure(tribe_id, language);
+        grammar.observe_sequence(words, cues, weight);
+    }
+
+    /// Horizontal transmission: a neighbouring tribe's convention spreads in
+    /// proportion to how much attention its speakers command.
+    pub fn learn_between<R: Rng>(
+        &mut self,
+        model_tribe: u32,
+        learner_tribe: u32,
+        language: &TribeLanguage,
+        attention: f32,
+        rng: &mut R,
+    ) -> usize {
+        let Some(model) = self.get(model_tribe).cloned() else {
+            return 0;
+        };
+        let learner = self.ensure(learner_tribe, language);
+        learner.learn_from(&model, attention, rng)
+    }
+
+    /// A child tribe starts from its parent's grammar with reanalysis.
+    pub fn inherit_tribe<R: Rng>(
+        &mut self,
+        parent_tribe: u32,
+        child_tribe: u32,
+        language: &TribeLanguage,
+        fidelity: f32,
+        rng: &mut R,
+    ) {
+        if let Some(parent) = self.get(parent_tribe).cloned() {
+            self.prune_for_room();
+            let child = parent.inherit(child_tribe, rng, fidelity);
+            self.tribes.push(child);
+            self.inheritances = self.inheritances.saturating_add(1);
+        } else {
+            self.ensure(child_tribe, language);
+        }
+    }
+
+    /// Generational drift for every community that still exists.
+    pub fn drift_all<R: Rng>(&mut self, rng: &mut R, chance: f32) {
+        for g in &mut self.tribes {
+            if rng.gen_bool(chance.clamp(0.0, 1.0) as f64) {
+                g.drift(rng);
+            }
+        }
+    }
+
+    /// Re-read every community's sound system after the tribe languages drift.
+    pub fn refresh_phonology(&mut self, languages: &[(u32, TribeLanguage)]) {
+        for (tribe_id, lang) in languages {
+            if let Some(g) = self.get_mut(*tribe_id) {
+                g.regenerate_morphology(lang);
+            }
+        }
+    }
+
+    /// Language loss: conventions nobody uses any more lose confidence, and
+    /// empty grammars are forgotten.
+    pub fn decay(&mut self, dt_days: f32) {
+        let d = dt_days.clamp(0.0, 30.0);
+        if d <= 0.0 {
+            return;
+        }
+        let keep = (1.0 - 0.002 * d).clamp(0.6, 1.0);
+        for g in &mut self.tribes {
+            for row in &mut g.order {
+                for v in row {
+                    *v *= keep;
+                }
+            }
+            for c in &mut g.classes {
+                c.decay(keep);
+            }
+            g.morphology.confidence *= keep;
+        }
+        self.tribes.retain(|g| {
+            g.observations > 0 || g.confidence() > 0.02 || g.changes > 0
+        });
+    }
+
+    pub fn compact(&mut self) {
+        if self.tribes.len() > MAX_TRIBE_GRAMMARS {
+            self.prune_for_room();
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.tribes.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.tribes.is_empty()
     }
 }
 
@@ -311,5 +1299,267 @@ mod tests {
         let ce: f32 = child.evidence.iter().sum();
         assert!(ce < pe);
         assert!(child.evidence.iter().all(|e| e.is_finite()));
+    }
+
+    // -- grammar -----------------------------------------------------------
+
+    fn tribe_lang(seed: u64) -> TribeLanguage {
+        let mut rng = StdRng::seed_from_u64(seed);
+        TribeLanguage::new(&mut rng)
+    }
+
+    /// Every term is the same form, so the tribe's phonology is exactly known.
+    fn uniform_lang(word: u16) -> TribeLanguage {
+        TribeLanguage {
+            words: [word; crate::sim::social::NUM_TERMS],
+            changes: 0,
+            speakers: 0,
+            understood: 0,
+        }
+    }
+
+    #[test]
+    fn word_classes_are_inferred_from_grounded_usage() {
+        let lang = tribe_lang(11);
+        let mut g = TribeGrammar::bootstrap(1, &lang);
+        let noun = 0x12u16;
+        let verb = 0x34u16;
+        let adjective = 0x56u16;
+        let particle = 0x78u16;
+        for _ in 0..12 {
+            g.observe_word(noun, UsageCue::Referent, 1.0);
+            g.observe_word(verb, UsageCue::Event, 1.0);
+            g.observe_word(adjective, UsageCue::Qualifier, 1.0);
+            g.observe_word(particle, UsageCue::Relator, 1.0);
+        }
+        let (c, conf) = g.class_of(noun);
+        assert_eq!(c, WordClass::Noun);
+        assert!(conf > 0.5, "grounded noun evidence must be confident: {conf}");
+        assert_eq!(g.class_of(verb).0, WordClass::Verb);
+        assert_eq!(g.class_of(adjective).0, WordClass::Modifier);
+        assert_eq!(g.class_of(particle).0, WordClass::Particle);
+
+        // A word nobody has grounded carries no class confidence at all.
+        let (_, unknown) = g.class_of(0x9Au16);
+        assert_eq!(unknown, 0.0);
+        assert!(g.confidence() > 0.0);
+    }
+
+    #[test]
+    fn ambiguous_usage_yields_weak_class_confidence() {
+        let lang = tribe_lang(12);
+        let mut g = TribeGrammar::bootstrap(2, &lang);
+        // The same form is used both to name things and to describe events, so
+        // no class dominates and the learner stays unsure.
+        for _ in 0..20 {
+            g.observe_word(0x21, UsageCue::Referent, 1.0);
+            g.observe_word(0x21, UsageCue::Event, 1.0);
+        }
+        let (_, conf) = g.class_of(0x21);
+        assert!(conf < 0.12, "mixed evidence must not be confident: {conf}");
+    }
+
+    #[test]
+    fn word_order_emerges_per_tribe_and_can_drift() {
+        let lang = tribe_lang(13);
+        let verb = 0x3Au16;
+        let noun = 0x4Bu16;
+
+        let mut verb_first = TribeGrammar::bootstrap(10, &lang);
+        let mut noun_first = TribeGrammar::bootstrap(11, &lang);
+        for _ in 0..24 {
+            verb_first.observe_sequence(&[verb, noun], &[UsageCue::Event, UsageCue::Referent], 2.0);
+            noun_first.observe_sequence(&[noun, verb], &[UsageCue::Referent, UsageCue::Event], 2.0);
+        }
+        let a = verb_first.word_order();
+        let b = noun_first.word_order();
+        assert!(
+            a.position(WordClass::Verb) < a.position(WordClass::Noun),
+            "tribe A should put the predicate first: {}",
+            a.name()
+        );
+        assert!(
+            b.position(WordClass::Noun) < b.position(WordClass::Verb),
+            "tribe B should put the referent first: {}",
+            b.name()
+        );
+        assert_ne!(a.name(), b.name());
+
+        // Composition must obey each tribe's own convention.
+        let phrase = EventPhrase::two(verb, noun);
+        assert_eq!(verb_first.compose(&phrase).words, vec![verb, noun]);
+        assert_eq!(noun_first.compose(&phrase).words, vec![noun, verb]);
+
+        // Contact: repeated exposure to the neighbour's utterances can flip a
+        // convention. This is horizontal transmission, not a hard-coded swap.
+        let model = verb_first.clone();
+        let before = noun_first.word_order();
+        for _ in 0..60 {
+            noun_first.observe_sequence(&[verb, noun], &[UsageCue::Event, UsageCue::Referent], 2.0);
+        }
+        let after = noun_first.word_order();
+        assert_ne!(
+            before.name(),
+            after.name(),
+            "heavy contact should be able to change the order convention"
+        );
+        assert_eq!(after, model.word_order());
+        assert!(noun_first.changes > 0);
+
+        // Phonetic/generational drift keeps a grammar from freezing.
+        let mut rng = StdRng::seed_from_u64(99);
+        let changes_before = verb_first.changes;
+        for _ in 0..10 {
+            verb_first.drift(&mut rng);
+        }
+        assert!(verb_first.changes > changes_before);
+        assert!(verb_first.morphology.plural.len >= 1);
+    }
+
+    #[test]
+    fn morphology_is_generated_from_the_tribes_phonology() {
+        // `SoundSeq::from_word(0x70)` is "ma": onset m, nucleus a.
+        let ma_lang = uniform_lang(0x70);
+        let mut g = TribeGrammar::bootstrap(21, &ma_lang);
+        assert_eq!(g.morphology.plural.text(), "ma");
+        assert_eq!(g.morphology.past.text(), "ka");
+        assert!(!g.morphology.prefix);
+
+        // The sound system shifts to "ke": the affixes are re-generated from
+        // the new dominant nucleus/onset instead of being looked up.
+        let ke_lang = uniform_lang(0x51);
+        g.regenerate_morphology(&ke_lang);
+        assert_eq!(g.morphology.plural.text(), "ke");
+        assert_ne!(g.morphology.plural.text(), "ma");
+        assert!(g.changes > 0);
+
+        // Affix direction follows the observed order convention.
+        let noun = 0x11u16;
+        let modifier = 0x22u16;
+        for _ in 0..16 {
+            g.observe_sequence(&[modifier, noun], &[UsageCue::Qualifier, UsageCue::Referent], 1.5);
+        }
+        assert!(
+            g.word_order().position(WordClass::Modifier) < g.word_order().position(WordClass::Noun)
+        );
+        assert!(g.morphology.prefix, "dependent-first order should prefix marks");
+
+        // Marking is bounded no matter how long the stem is.
+        let long_stem = SoundSeq::from_phones(&[5, 0, 6, 1, 7, 2]).unwrap();
+        let marked = g.morphology.apply(long_stem, MorphKind::Plural);
+        assert!(marked.len as usize <= MAX_SEQ);
+        assert!(marked.phonemes().all(|p| (p as usize) < PHONEMES.len()));
+    }
+
+    #[test]
+    fn phrases_compose_role_tense_and_number() {
+        let lang = uniform_lang(0x70);
+        let mut g = TribeGrammar::bootstrap(31, &lang);
+        let verb = 0x10u16;
+        let noun = 0x20u16;
+        let modifier = 0x30u16;
+        let particle = 0x40u16;
+        for _ in 0..16 {
+            g.observe_sequence(&[verb, noun], &[UsageCue::Event, UsageCue::Referent], 2.0);
+            g.observe_word(modifier, UsageCue::Qualifier, 1.0);
+            g.observe_word(particle, UsageCue::Relator, 1.0);
+        }
+
+        // "hunt food", past + plural.
+        let phrase = EventPhrase {
+            verb: Some(verb),
+            noun: Some(noun),
+            past: true,
+            plural: true,
+            ..EventPhrase::default()
+        };
+        let spoken = g.compose(&phrase);
+        assert_eq!(spoken.words[0], verb);
+        assert_eq!(spoken.words[1], noun);
+        assert!(spoken.sounds[0].text().ends_with(&g.morphology.past.text()));
+        assert!(spoken.sounds[1].text().ends_with(&g.morphology.plural.text()));
+        assert!(!spoken.text().is_empty());
+        assert!(spoken.confidence > 0.0);
+
+        // "danger near": a noun qualified by an adjective, no verb.
+        let warning = EventPhrase {
+            noun: Some(noun),
+            modifier: Some(modifier),
+            ..EventPhrase::default()
+        };
+        let spoken = g.compose(&warning);
+        assert_eq!(spoken.words.len(), 2);
+        assert!(spoken.words.contains(&modifier));
+
+        // Every role present is still bounded.
+        let full = EventPhrase {
+            verb: Some(verb),
+            noun: Some(noun),
+            modifier: Some(modifier),
+            particle: Some(particle),
+            plural: true,
+            past: true,
+        };
+        let spoken = g.compose(&full);
+        assert!(spoken.len() <= MAX_PHRASE_WORDS);
+        assert_eq!(spoken.sounds.len(), spoken.words.len());
+    }
+
+    #[test]
+    fn grammar_is_inherited_with_reanalysis_and_stays_finite() {
+        let lang = tribe_lang(41);
+        let mut rng = StdRng::seed_from_u64(5);
+        let verb = 0x31u16;
+        let noun = 0x42u16;
+        let mut parent = TribeGrammar::bootstrap(50, &lang);
+        for _ in 0..30 {
+            parent.observe_sequence(&[verb, noun], &[UsageCue::Event, UsageCue::Referent], 2.0);
+        }
+        let parent_order = parent.word_order();
+        let child = parent.inherit(51, &mut rng, 0.85);
+        assert_eq!(child.tribe_id, 51);
+        assert_eq!(child.observations, 0);
+        assert!(child.changes > 0, "a learner always reanalyzes once");
+        assert!(child.classes.iter().all(|c| c.cues.iter().all(|v| v.is_finite())));
+        assert!(child.order.iter().flatten().all(|v| v.is_finite()));
+        // The inherited analysis keeps the parent's core convention even
+        // though the child reanalyzed one precedence claim.
+        assert!(
+            child.word_order().position(WordClass::Verb)
+                < child.word_order().position(WordClass::Noun),
+            "core order must survive transmission: parent {} child {}",
+            parent_order.name(),
+            child.word_order().name()
+        );
+
+        // A low-fidelity learner does not simply freeze the parent's grammar.
+        let mut changed = false;
+        for seed in 0..16 {
+            let mut r = StdRng::seed_from_u64(seed);
+            let c = parent.inherit(60 + seed as u32, &mut r, 0.30);
+            if c.word_order() != parent_order || c.morphology.plural != parent.morphology.plural {
+                changed = true;
+            }
+        }
+        assert!(changed, "imperfect transmission must allow variant grammars");
+    }
+
+    #[test]
+    fn grammar_registry_is_bounded_and_deterministic() {
+        let lang = uniform_lang(0x70);
+        let mut book = GrammarBook::new();
+        for id in 0..(MAX_TRIBE_GRAMMARS as u32 * 2 + 7) {
+            book.ensure(id, &lang);
+        }
+        assert_eq!(book.len(), MAX_TRIBE_GRAMMARS);
+        assert!(book.dropped > 0);
+
+        let ids: Vec<u32> = book.tribes.iter().map(|g| g.tribe_id).collect();
+        let mut again = GrammarBook::new();
+        for id in 0..(MAX_TRIBE_GRAMMARS as u32 * 2 + 7) {
+            again.ensure(id, &lang);
+        }
+        let ids_again: Vec<u32> = again.tribes.iter().map(|g| g.tribe_id).collect();
+        assert_eq!(ids, ids_again, "eviction must be deterministic");
     }
 }
