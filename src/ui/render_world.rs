@@ -634,7 +634,7 @@ pub fn draw_villages_and_buildings(
                     // the citizens currently occupying them are visible indoors.
                     // Only reveal the interior at true close-up; at medium zoom
                     // the facade/roof must remain intact instead of a flat box.
-                    if b.is_operational() && zoom >= 12.0 {
+                    if b.is_operational() && zoom >= 20.0 {
                         draw_building_interior(
                             painter,
                             atlas,
@@ -891,7 +891,7 @@ pub fn draw_humanoids(
     // white boxes in live matches. Keep the proven legacy sprite path until
     // the layer atlas offsets are corrected.
     let layered_mode = false;
-    let show_words = show_signals_and_vision && zoom >= 10.5;
+    let show_words = show_signals_and_vision && zoom >= 14.0;
     let sz = Vec2::new(
         (zoom * 1.55).clamp(11.0, 32.0),
         (zoom * 2.05).clamp(15.0, 44.0),
@@ -921,7 +921,11 @@ pub fn draw_humanoids(
         );
         let is_sick = beings.infection_strain[i].is_some();
 
-        if show_signals_and_vision && zoom >= 7.0 && beings.speaking[i] {
+        if show_signals_and_vision
+            && zoom >= 7.0
+            && beings.speaking[i]
+            && (selected_being_id == Some(beings.ids[i]) || zoom >= 18.0)
+        {
             let c_col = context_color(beings.spoken_ctx[i]);
             painter.circle_stroke(
                 pos,
@@ -931,7 +935,7 @@ pub fn draw_humanoids(
                     Color32::from_rgba_unmultiplied(c_col.r(), c_col.g(), c_col.b(), 52),
                 ),
             );
-            if show_words && word_labels_drawn < 28 {
+            if show_words && word_labels_drawn < 10 {
                 if let Some(sound) = beings.last_sound[i] {
                     let w_txt = sound.text();
                     let bubble_w = (w_txt.chars().count() as f32 * 6.2 + 8.0).max(18.0);

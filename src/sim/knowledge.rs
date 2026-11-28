@@ -595,7 +595,12 @@ mod tests {
 
     fn academy(id: u32, x: f32, y: f32) -> Building {
         let kind = BuildingKind::Academy;
-        Building::completed(id, kind, TileRect::new(x as i32, y as i32, 3, 3), Orientation::South)
+        Building::completed(
+            id,
+            kind,
+            TileRect::new(x as i32, y as i32, 3, 3),
+            Orientation::South,
+        )
     }
 
     fn language(seed: u64) -> TribeLanguage {

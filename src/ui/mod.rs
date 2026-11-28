@@ -2248,50 +2248,45 @@ impl GenesisApp {
             .iter()
             .filter(|lex| lex.is_empty())
             .count();
-        ui.heading("Invented Proto-Language (open sounds)");
+        ui.heading("Language");
         ui.label(format!(
-            "Citizens: {} | Carrying a last spoken sound: {} | Silent lexicons: {}",
+            "Citizens {}  |  Spoken sounds {}  |  Associations {}",
             beings.len(),
             speakers_with_sound,
-            silent_lexicons
+            held_total
         ));
-        ui.label(format!(
-            "Sound associations held: {} ({} invented, {} learned by hearing)",
-            held_total, invented_total, learned_total
+        ui.small(format!(
+            "{} invented, {} learned by hearing, {} silent lexicons.",
+            invented_total, learned_total, silent_lexicons
         ));
-        ui.small("Each citizen invents sound sequences from its own energy, food, predator, social, hazard, kin, tech and sickness state. Nearby listeners ground heard sounds against their own situation.");
-        ui.separator();
-        ui.heading("Legacy Diplomacy Tracker (16 Syllables)");
-        ui.label(format!(
-            "Total Utterances: {}",
-            self.sim.beings.language_tracker.total_utterances
-        ));
-        ui.label(format!(
-            "Global Consensus: {:.1}% ({} established words)",
-            self.sim.beings.language_tracker.consensus_score * 100.0,
-            self.sim.beings.language_tracker.established_words
-        ));
-        ui.separator();
+        ui.small("Citizens invent sounds from their own needs, danger and social context; listeners learn what they can ground.");
 
-        egui::Grid::new("dict_grid")
-            .num_columns(4)
-            .spacing([8.0, 4.0])
-            .striped(true)
-            .show(ui, |ui| {
-                ui.strong("Word");
-                ui.strong("Meaning");
-                ui.strong("Purity");
-                ui.strong("Uses");
-                ui.end_row();
-
-                for entry in &self.sim.beings.dictionary {
-                    ui.monospace(entry.syllable);
-                    ui.colored_label(context_color(entry.dominant), entry.dominant.name());
-                    ui.monospace(format!("{:.0}%", entry.purity * 100.0));
-                    ui.monospace(format!("{}", entry.total_uses));
+        ui.collapsing("Legacy 16-syllable tracker", |ui| {
+            ui.small(format!(
+                "Utterances {} | Consensus {:.1}% | Established {}",
+                self.sim.beings.language_tracker.total_utterances,
+                self.sim.beings.language_tracker.consensus_score * 100.0,
+                self.sim.beings.language_tracker.established_words
+            ));
+            egui::Grid::new("dict_grid")
+                .num_columns(4)
+                .spacing([8.0, 3.0])
+                .striped(true)
+                .show(ui, |ui| {
+                    ui.strong("Word");
+                    ui.strong("Meaning");
+                    ui.strong("Purity");
+                    ui.strong("Uses");
                     ui.end_row();
-                }
-            });
+                    for entry in self.sim.beings.dictionary.iter().take(8) {
+                        ui.monospace(entry.syllable);
+                        ui.colored_label(context_color(entry.dominant), entry.dominant.name());
+                        ui.monospace(format!("{:.0}%", entry.purity * 100.0));
+                        ui.monospace(format!("{}", entry.total_uses));
+                        ui.end_row();
+                    }
+                });
+        });
     }
 
     fn draw_civilization_tab(&mut self, ui: &mut egui::Ui) {

@@ -838,13 +838,7 @@ impl Economy {
     pub fn market_volume(&self, tribe_id: u32) -> f32 {
         self.tribes
             .get(&tribe_id)
-            .map(|t| {
-                t.market
-                    .books
-                    .values()
-                    .map(|b| b.volume)
-                    .sum::<f32>()
-            })
+            .map(|t| t.market.books.values().map(|b| b.volume).sum::<f32>())
             .unwrap_or(0.0)
     }
 
@@ -883,11 +877,10 @@ impl Economy {
                 batches: 0.0,
             };
         };
-        let capacity = (workshops as f32 * 1.45 + labs as f32 * 2.5)
-            * era_mult.max(0.2)
-            * dt_days.max(0.0)
-            / recipe.labor_days.max(0.01)
-            * 0.45;
+        let capacity =
+            (workshops as f32 * 1.45 + labs as f32 * 2.5) * era_mult.max(0.2) * dt_days.max(0.0)
+                / recipe.labor_days.max(0.01)
+                * 0.45;
         let wood_per = recipe
             .inputs
             .iter()
@@ -1039,8 +1032,7 @@ impl Economy {
     ) -> u32 {
         let id = self.next_firm_id;
         self.next_firm_id += 1;
-        self.ledger
-            .mint(AccountId::Firm(id), capital.max(0));
+        self.ledger.mint(AccountId::Firm(id), capital.max(0));
         self.firms
             .push(Firm::new(id, tribe_id, kind, workers, wage));
         id
@@ -1060,10 +1052,7 @@ impl Economy {
     pub fn run_firms(&mut self, dt_days: f32) -> f32 {
         let mut produced_total = 0.0;
         for i in 0..self.firms.len() {
-            let recipe = self
-                .firms[i]
-                .kind
-                .recipe();
+            let recipe = self.firms[i].kind.recipe();
             let Some(recipe) = self.recipe(recipe).cloned() else {
                 continue;
             };
@@ -1084,12 +1073,7 @@ impl Economy {
 
     // -- trade routes -------------------------------------------------------
 
-    pub fn plan_route(
-        &mut self,
-        from_tribe: u32,
-        to_tribe: u32,
-        item: ItemId,
-    ) -> Option<u32> {
+    pub fn plan_route(&mut self, from_tribe: u32, to_tribe: u32, item: ItemId) -> Option<u32> {
         if from_tribe == to_tribe || self.routes.len() >= 64 {
             return None;
         }
@@ -1230,8 +1214,8 @@ impl Economy {
             let t = self.ensure_tribe(input.tribe_id, input.tax_rate);
             t.population = input.population;
             t.tax_rate = input.tax_rate.clamp(0.0, 1.0);
-            t.food_security = input.food_stock
-                / (input.population.max(1) as f32 * 0.07 * 30.0 + 1.0);
+            t.food_security =
+                input.food_stock / (input.population.max(1) as f32 * 0.07 * 30.0 + 1.0);
             t.food_security = t.food_security.clamp(0.0, 3.0);
         }
 
@@ -1239,7 +1223,11 @@ impl Economy {
             let pop = input.population.max(1) as f32;
             let era_mult = 1.0 + input.era as f32 * 0.22;
             let war_demand = if input.at_war { 0.06 } else { 0.0 };
-            let promise = if input.goods_stock < 5.0 { pop * 0.010 } else { 0.0 };
+            let promise = if input.goods_stock < 5.0 {
+                pop * 0.010
+            } else {
+                0.0
+            };
             let food_supply = input.farms as f32 * 1.1 * era_mult
                 + pop * 0.004
                 + input.food_stock.max(0.0) * 0.003;
@@ -1250,11 +1238,9 @@ impl Economy {
                 + 0.02
                 + input.ore_stock.max(0.0) * 0.002
                 + input.materials.max(0.0) * 0.0005;
-            let ore_demand = input.workshops as f32 * 0.22
-                + input.labs as f32 * 0.12
-                + war_demand * 0.5;
-            let goods_supply =
-                input.workshops as f32 * 0.20 * era_mult + input.labs as f32 * 0.16;
+            let ore_demand =
+                input.workshops as f32 * 0.22 + input.labs as f32 * 0.12 + war_demand * 0.5;
+            let goods_supply = input.workshops as f32 * 0.20 * era_mult + input.labs as f32 * 0.16;
             let goods_demand = pop * 0.014 + input.markets as f32 * 0.08 + war_demand;
             let tools_supply = input.workshops as f32 * 0.06;
             let tools_demand = pop * 0.004 + input.workshops as f32 * 0.01 + war_demand;
@@ -1503,26 +1489,39 @@ mod tests {
         economy.ledger.mint(AccountId::Treasury(2), 5_000);
         // Cheap in tribe 1, scarce in tribe 2.
         for _ in 0..5 {
-            economy.ensure_tribe(1, 0.1).market.record_supply(ITEM_GOODS, 30.0);
-            economy.ensure_tribe(1, 0.1).market.record_demand(ITEM_GOODS, 3.0);
-            economy.ensure_tribe(2, 0.1).market.record_supply(ITEM_GOODS, 2.0);
-            economy.ensure_tribe(2, 0.1).market.record_demand(ITEM_GOODS, 30.0);
+            economy
+                .ensure_tribe(1, 0.1)
+                .market
+                .record_supply(ITEM_GOODS, 30.0);
+            economy
+                .ensure_tribe(1, 0.1)
+                .market
+                .record_demand(ITEM_GOODS, 3.0);
+            economy
+                .ensure_tribe(2, 0.1)
+                .market
+                .record_supply(ITEM_GOODS, 2.0);
+            economy
+                .ensure_tribe(2, 0.1)
+                .market
+                .record_demand(ITEM_GOODS, 30.0);
             economy.ensure_tribe(1, 0.1).market.step(1.0);
             economy.ensure_tribe(2, 0.1).market.step(1.0);
         }
-        economy.ensure_tribe(1, 0.1).market.stock.add(ITEM_GOODS, 10.0);
-        let route = economy.plan_route(1, 2, ITEM_GOODS).expect("price gap route");
+        economy
+            .ensure_tribe(1, 0.1)
+            .market
+            .stock
+            .add(ITEM_GOODS, 10.0);
+        let route = economy
+            .plan_route(1, 2, ITEM_GOODS)
+            .expect("price gap route");
         let idx = economy.routes.iter().position(|r| r.id == route).unwrap();
         let before_total = economy.ledger.total();
         let report = economy.execute_route(idx).expect("route executes");
         assert!(report.quantity > 0.0);
         assert!(report.money > 0);
         assert_eq!(economy.ledger.total(), before_total);
-        assert!(economy
-            .ensure_tribe(2, 0.1)
-            .market
-            .stock
-            .amount(ITEM_GOODS)
-            > 0.0);
+        assert!(economy.ensure_tribe(2, 0.1).market.stock.amount(ITEM_GOODS) > 0.0);
     }
 }

@@ -2190,7 +2190,11 @@ impl CivilizationSystem {
                 beings.wealth[thief] += moved;
                 if self.rng.gen_bool(0.22) {
                     let name = self.tribe_name(tribe_id);
-                    beings.add_bio(thief, year, format!("Stole {:.1} wealth in {}", moved, name));
+                    beings.add_bio(
+                        thief,
+                        year,
+                        format!("Stole {:.1} wealth in {}", moved, name),
+                    );
                 }
                 if moved > 0.8 {
                     self.push_log(
@@ -2248,12 +2252,11 @@ impl CivilizationSystem {
                         t.approval = (t.approval + 0.08).min(0.99);
                     }
                 }
-                self.push_log(
-                    year,
-                    format!("🏛 {} is now a {}", name, regime.name()),
-                );
+                self.push_log(year, format!("🏛 {} is now a {}", name, regime.name()));
             }
-            InstitutionEvent::Coup { tribe_id, success, .. } => {
+            InstitutionEvent::Coup {
+                tribe_id, success, ..
+            } => {
                 if success {
                     self.push_log(
                         year,
@@ -2262,9 +2265,7 @@ impl CivilizationSystem {
                 }
             }
             InstitutionEvent::Revolution {
-                tribe_id,
-                success,
-                ..
+                tribe_id, success, ..
             } => {
                 self.push_log(
                     year,

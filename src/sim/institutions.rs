@@ -1,4 +1,4 @@
-﻿//! Institutions and political economy: regimes, laws, courts, police,
+//! Institutions and political economy: regimes, laws, courts, police,
 //! corruption, inequality, crime, ambitious leaders, coups and revolutions.
 //!
 //! Nothing here is an authored event. A polity becomes a dictatorship when a
@@ -240,9 +240,7 @@ impl Polity {
             thefts: 0,
             treasury: 0,
             last_event: None,
-            reported_laws: [
-                0.45, 0.20, 0.65, 0.20, 0.10,
-            ],
+            reported_laws: [0.45, 0.20, 0.65, 0.20, 0.10],
         }
     }
 }
@@ -299,10 +297,7 @@ impl InstitutionEvent {
                 victim_id,
                 amount,
                 ..
-            } => format!(
-                "Theft: #{thief_id} stole {:.2} from #{victim_id}",
-                amount
-            ),
+            } => format!("Theft: #{thief_id} stole {:.2} from #{victim_id}", amount),
             InstitutionEvent::Coup {
                 success: true,
                 new_leader,
@@ -311,9 +306,7 @@ impl InstitutionEvent {
                 "Coup succeeded; leader #{} now rules",
                 new_leader.unwrap_or(0)
             ),
-            InstitutionEvent::Coup { success: false, .. } => {
-                "A coup attempt failed".to_string()
-            }
+            InstitutionEvent::Coup { success: false, .. } => "A coup attempt failed".to_string(),
             InstitutionEvent::Revolution {
                 success: true,
                 new_regime,
@@ -332,7 +325,10 @@ impl InstitutionEvent {
                 format!("A courthouse was funded ({} wealth)", money_to_units(*cost))
             }
             InstitutionEvent::PoliceHired { cost, .. } => {
-                format!("A police company was hired ({} wealth)", money_to_units(*cost))
+                format!(
+                    "A police company was hired ({} wealth)",
+                    money_to_units(*cost)
+                )
             }
             InstitutionEvent::CorruptionScandal { stolen, .. } => format!(
                 "Corruption scandal: {} wealth diverted",
@@ -394,10 +390,7 @@ impl Institutions {
     }
 
     pub fn crime_pressure(&self, tribe_id: u32) -> f32 {
-        self.polities
-            .get(&tribe_id)
-            .map(|p| p.crime)
-            .unwrap_or(0.0)
+        self.polities.get(&tribe_id).map(|p| p.crime).unwrap_or(0.0)
     }
 
     pub fn corruption(&self, tribe_id: u32) -> f32 {
@@ -481,21 +474,18 @@ impl Institutions {
 
         let property_target =
             (0.30 + polity.police as f32 * 0.05 + polity.courts as f32 * 0.04).clamp(0.1, 0.95);
-        polity.laws.property_rights +=
-            (property_target - polity.laws.property_rights) * 0.08;
+        polity.laws.property_rights += (property_target - polity.laws.property_rights) * 0.08;
 
         let speech_target = if polity.regime.is_authoritarian() {
             0.12
         } else {
             0.68
         };
-        polity.laws.speech_freedom +=
-            (speech_target - polity.laws.speech_freedom) * 0.10;
+        polity.laws.speech_freedom += (speech_target - polity.laws.speech_freedom) * 0.10;
 
-        let court_target = (0.15 + polity.courts as f32 * 0.08 - polity.corruption * 0.25)
-            .clamp(0.05, 0.95);
-        polity.laws.court_independence +=
-            (court_target - polity.laws.court_independence) * 0.10;
+        let court_target =
+            (0.15 + polity.courts as f32 * 0.08 - polity.corruption * 0.25).clamp(0.05, 0.95);
+        polity.laws.court_independence += (court_target - polity.laws.court_independence) * 0.10;
 
         let progressivity_target = if polity.regime.is_authoritarian() {
             0.10
@@ -506,11 +496,14 @@ impl Institutions {
             (progressivity_target - polity.laws.tax_progressivity) * 0.10;
 
         let conscription_target = if inputs.at_war { 0.45 } else { 0.08 };
-        polity.laws.conscription +=
-            (conscription_target - polity.laws.conscription) * 0.10;
+        polity.laws.conscription += (conscription_target - polity.laws.conscription) * 0.10;
     }
 
-    fn choose_thief(inputs: &SocietyInputs, victim: &WealthSnapshot, rng: &mut StdRng) -> Option<u64> {
+    fn choose_thief(
+        inputs: &SocietyInputs,
+        victim: &WealthSnapshot,
+        rng: &mut StdRng,
+    ) -> Option<u64> {
         let mut candidates: Vec<&WealthSnapshot> = inputs
             .members
             .iter()
@@ -540,11 +533,7 @@ impl Institutions {
             if !self.rng.gen_bool(probability as f64) {
                 continue;
             }
-            let victim_wealth: f32 = inputs
-                .members
-                .iter()
-                .map(|m| m.wealth.max(0.0))
-                .sum();
+            let victim_wealth: f32 = inputs.members.iter().map(|m| m.wealth.max(0.0)).sum();
             if victim_wealth < 0.5 {
                 continue;
             }
@@ -651,14 +640,12 @@ impl Institutions {
             let avg = inputs.avg_wealth().max(0.5);
             let candidate = {
                 let polity = self.polities.get(&inputs.tribe_id).unwrap();
-                let leader_quality = polity.leader_ambition > 0.65
-                    && polity.leader_wealth > avg * 1.4;
+                let leader_quality =
+                    polity.leader_ambition > 0.65 && polity.leader_wealth > avg * 1.4;
                 if leader_quality {
                     polity.leader_id
                 } else {
-                    inputs
-                        .richest_excluding(polity.leader_id)
-                        .map(|(id, _)| id)
+                    inputs.richest_excluding(polity.leader_id).map(|(id, _)| id)
                 }
             };
             if let Some(candidate) = candidate {
@@ -678,10 +665,8 @@ impl Institutions {
                         polity.laws.court_independence *= 0.5;
                         polity.coups += 1;
                         polity.revolution_cooldown = polity.revolution_cooldown.max(30.0);
-                        polity.last_event = Some(format!(
-                            "Coup installed #{} as dictator",
-                            candidate
-                        ));
+                        polity.last_event =
+                            Some(format!("Coup installed #{} as dictator", candidate));
                     } else {
                         polity.legitimacy = (polity.legitimacy - 0.08).max(0.02);
                         polity.repression = (polity.repression + 0.12).min(0.95);
@@ -781,11 +766,7 @@ impl Institutions {
         None
     }
 
-    fn budget_institutions(
-        &mut self,
-        inputs: &SocietyInputs,
-        events: &mut Vec<InstitutionEvent>,
-    ) {
+    fn budget_institutions(&mut self, inputs: &SocietyInputs, events: &mut Vec<InstitutionEvent>) {
         let polity = self.ensure_polity(inputs.tribe_id, inputs.leader_id);
         polity.treasury = inputs.treasury;
         let court_cost = 900 as Money;
@@ -889,11 +870,13 @@ impl Institutions {
 
             let coup_roll = self.rng.gen_range(0.0..1.0_f32);
             let revolution_roll = self.rng.gen_range(0.0..1.0_f32);
-            if let Some(event) =
-                self.evaluate_power_shift(input, coup_roll, revolution_roll)
-            {
+            if let Some(event) = self.evaluate_power_shift(input, coup_roll, revolution_roll) {
                 match &event {
-                    InstitutionEvent::Coup { success: true, new_leader, .. } => {
+                    InstitutionEvent::Coup {
+                        success: true,
+                        new_leader,
+                        ..
+                    } => {
                         events.push(event.clone());
                         events.push(InstitutionEvent::RegimeChanged {
                             tribe_id: input.tribe_id,
@@ -936,10 +919,7 @@ mod tests {
             wealth: 90.0,
         }];
         for id in 2..=12 {
-            members.push(WealthSnapshot {
-                id,
-                wealth: 0.6,
-            });
+            members.push(WealthSnapshot { id, wealth: 0.6 });
         }
         SocietyInputs {
             tribe_id: 1,
