@@ -419,6 +419,13 @@ pub struct BeingsWorld {
     pub work_id: Vec<Option<u32>>,
     pub work_x: Vec<f32>,
     pub work_y: Vec<f32>,
+    /// Mine entrance assignment. The entrance itself lives in
+    /// [`crate::sim::underground::UndergroundWorld`]; these vectors let the
+    /// movement layer route the individual to the portal when the shift is
+    /// active. `None` means no mining shift.
+    pub mine_entrance: Vec<Option<u32>>,
+    pub mine_x: Vec<f32>,
+    pub mine_y: Vec<f32>,
     pub role: Vec<CitizenRole>,
     pub has_tool: Vec<bool>,
     pub bios: Vec<VecDeque<String>>,
@@ -534,6 +541,9 @@ impl BeingsWorld {
             work_id: Vec::with_capacity(2048),
             work_x: Vec::with_capacity(2048),
             work_y: Vec::with_capacity(2048),
+            mine_entrance: Vec::with_capacity(2048),
+            mine_x: Vec::with_capacity(2048),
+            mine_y: Vec::with_capacity(2048),
             role: Vec::with_capacity(2048),
             has_tool: Vec::with_capacity(2048),
             bios: Vec::with_capacity(2048),
@@ -742,6 +752,9 @@ impl BeingsWorld {
         self.work_id.push(None);
         self.work_x.push(px);
         self.work_y.push(py);
+        self.mine_entrance.push(None);
+        self.mine_x.push(px);
+        self.mine_y.push(py);
         self.role.push(CitizenRole::Forager);
         self.has_tool.push(false);
         self.bios.push(bio);
@@ -846,6 +859,9 @@ impl BeingsWorld {
         let work_ids = &self.work_id;
         let work_xs = &self.work_x;
         let work_ys = &self.work_y;
+        let mine_entrances = &self.mine_entrance;
+        let mine_xs = &self.mine_x;
+        let mine_ys = &self.mine_y;
         let lexicons = &self.lexicons;
         let speaking = &self.speaking;
         let spoken_word = &self.spoken_word;
@@ -912,13 +928,19 @@ impl BeingsWorld {
                     }
                     let speed = if sprint { base_speed * 1.6 } else { base_speed };
                     let mut cached_angle = wrap_angle(ang + out[0] * 2.8 * sim_dt);
-                    let going_to_work = work_ids[i].is_some()
+                    let mining = mine_entrances[i].is_some();
+                    let going_to_work = (work_ids[i].is_some() || mining)
                         && day_phase > 0.20
                         && day_phase < 0.82
                         && energies[i] > max_energies[i] * 0.35;
                     if going_to_work {
-                        let wdx = SpatialGrid::wrapped_dx(qx, work_xs[i]);
-                        let wdy = work_ys[i] - qy;
+                        let (tx, ty) = if mining {
+                            (mine_xs[i], mine_ys[i])
+                        } else {
+                            (work_xs[i], work_ys[i])
+                        };
+                        let wdx = SpatialGrid::wrapped_dx(qx, tx);
+                        let wdy = ty - qy;
                         if wdx * wdx + wdy * wdy > 1.8 * 1.8 {
                             cached_angle = wdy.atan2(wdx);
                         }
@@ -1182,14 +1204,19 @@ impl BeingsWorld {
                         speed *= 0.20;
                     }
                     going_to_school = true;
-                } else if work_ids[i].is_some()
+                } else if (work_ids[i].is_some() || mine_entrances[i].is_some())
                     && day_phase > 0.20
                     && day_phase < 0.82
                     && energies[i] > max_energies[i] * 0.35
                     && hazard_here < 0.20
                 {
-                    let wdx = SpatialGrid::wrapped_dx(qx, work_xs[i]);
-                    let wdy = work_ys[i] - qy;
+                    let (tx, ty) = if mine_entrances[i].is_some() {
+                        (mine_xs[i], mine_ys[i])
+                    } else {
+                        (work_xs[i], work_ys[i])
+                    };
+                    let wdx = SpatialGrid::wrapped_dx(qx, tx);
+                    let wdy = ty - qy;
                     let wd2 = wdx * wdx + wdy * wdy;
                     if wd2 > 1.8 * 1.8 {
                         new_ang = wdy.atan2(wdx);
@@ -1955,6 +1982,9 @@ impl BeingsWorld {
                 self.work_id.swap_remove(i);
                 self.work_x.swap_remove(i);
                 self.work_y.swap_remove(i);
+                self.mine_entrance.swap_remove(i);
+                self.mine_x.swap_remove(i);
+                self.mine_y.swap_remove(i);
                 self.role.swap_remove(i);
                 self.has_tool.swap_remove(i);
                 self.bios.swap_remove(i);

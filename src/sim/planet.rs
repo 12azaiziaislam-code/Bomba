@@ -439,6 +439,54 @@ impl Planet {
         self.biome[self.idx_at(x, y)].is_water()
     }
 
+    /// Surface desirability for an underground mine entrance. This is a pure
+    /// query used by [`crate::sim::underground::UndergroundWorld::pick_mine_site`]:
+    /// high, rocky and ore-bearing land scores best; water and already occupied
+    /// building tiles score zero. The actual deposit is still a finite grid of
+    /// cells underground, not this surface hint.
+    pub fn mining_prospect_score(&self, x: f32, y: f32) -> f32 {
+        let idx = self.idx_at(x, y);
+        if self.biome[idx].is_water() || self.building_id[idx] != 0 {
+            return 0.0;
+        }
+        let rock = ((self.elevation[idx] - 0.34).max(0.0) * 2.0).min(1.0);
+        let ore = self.ore[idx].clamp(0.0, 1.0);
+        let rugged = match self.biome[idx] {
+            Biome::Mountain | Biome::SnowPeak => 0.30,
+            Biome::Tundra | Biome::Taiga => 0.14,
+            _ => 0.0,
+        };
+        (rock * 0.72 + ore * 0.85 + rugged).clamp(0.0, 2.0)
+    }
+
+    /// Apply a small, real surface subsidence after a shallow tunnel collapse.
+    /// Elevation is lowered and biomass is killed in a 3x3 footprint. The
+    /// biome classification is intentionally not changed mid-simulation; the
+    /// lowered terrain and dead biomass are the physical consequences.
+    pub fn surface_subsidence(&mut self, x: f32, y: f32, severity: f32) {
+        let severity = severity.clamp(0.0, 2.0);
+        if severity <= 0.0 {
+            return;
+        }
+        let cx = x.floor() as i32;
+        let cy = y.floor() as i32;
+        let mut lost_biomass = 0.0_f64;
+        for oy in -1..=1 {
+            for ox in -1..=1 {
+                let idx = self.idx_at((cx + ox) as f32, (cy + oy) as f32);
+                let dist = ((ox * ox + oy * oy) as f32).sqrt();
+                let drop = 0.0022 * severity / (1.0 + dist);
+                self.elevation[idx] = (self.elevation[idx] - drop).max(0.28);
+                if !self.biome[idx].is_water() {
+                    let before = self.biomass[idx];
+                    self.biomass[idx] = (before - 0.10 * severity / (1.0 + dist)).max(0.0);
+                    lost_biomass += (before - self.biomass[idx]) as f64;
+                }
+            }
+        }
+        self.total_biomass = (self.total_biomass - lost_biomass).max(0.0);
+    }
+
     pub fn footprint_blocked(&self, cx: f32, cy: f32, size: f32) -> bool {
         self.footprint_blocked_rect(crate::sim::civilization::TileRect::from_center_size(
             cx, cy, size,

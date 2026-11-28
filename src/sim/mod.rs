@@ -13,6 +13,7 @@ pub mod proto_language;
 pub mod social;
 pub mod solar_system;
 pub mod space;
+pub mod underground;
 pub mod weather;
 pub mod world_save;
 
@@ -26,6 +27,7 @@ use solar_system::SolarSystem;
 use space::SpaceProgram;
 use std::collections::VecDeque;
 use std::time::Instant;
+use underground::UndergroundWorld;
 use weather::WeatherSystem;
 
 #[derive(Clone, Copy, Debug)]
@@ -49,6 +51,7 @@ pub struct Simulation {
     pub weather: WeatherSystem,
     pub civ: CivilizationSystem,
     pub space: SpaceProgram,
+    pub underground: UndergroundWorld,
 
     pub elapsed_days: f64,
     pub total_ticks: u64,
@@ -84,6 +87,7 @@ impl Simulation {
         let weather = WeatherSystem::new(seed, &planet);
         let civ = CivilizationSystem::new(seed);
         let space = SpaceProgram::new(seed);
+        let underground = UndergroundWorld::new(seed);
 
         let mut sim = Self {
             seed,
@@ -95,6 +99,7 @@ impl Simulation {
             weather,
             civ,
             space,
+            underground,
             elapsed_days: 0.0,
             total_ticks: 0,
             time_scale: 0.2,
@@ -206,8 +211,13 @@ impl Simulation {
             self.total_ticks += 1;
         }
 
-        self.civ
-            .step(&mut self.planet, &mut self.beings, target_days as f32, year);
+        self.civ.step(
+            &mut self.planet,
+            &mut self.beings,
+            &mut self.underground,
+            target_days as f32,
+            year,
+        );
         self.space
             .step(&mut self.solar, &mut self.civ, target_days as f32, year);
 
