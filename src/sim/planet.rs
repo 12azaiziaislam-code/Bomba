@@ -1126,7 +1126,7 @@ pub(crate) fn classify_biome(elev: f32, moist: f32, temp: f32) -> Biome {
 }
 
 #[inline]
-fn lerp_u8(a: u8, b: u8, t: f32) -> u8 {
+pub(crate) fn lerp_u8(a: u8, b: u8, t: f32) -> u8 {
     (a as f32 + (b as f32 - a as f32) * t).clamp(0.0, 255.0) as u8
 }
 
@@ -1143,7 +1143,7 @@ fn heat_color(t: f32) -> [u8; 3] {
     }
 }
 
-fn fbm3(x: f32, y: f32, z: f32, seed: u64, octaves: usize) -> f32 {
+pub(crate) fn fbm3(x: f32, y: f32, z: f32, seed: u64, octaves: usize) -> f32 {
     let mut sum = 0.0;
     let mut amp = 0.5;
     let mut freq = 1.0;
@@ -1197,7 +1197,7 @@ fn smooth(t: f32) -> f32 {
 }
 
 #[inline]
-fn hash3(x: i32, y: i32, z: i32, seed: u64) -> f32 {
+pub(crate) fn hash3(x: i32, y: i32, z: i32, seed: u64) -> f32 {
     let mut h = seed
         ^ (x as i64 as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
         ^ (y as i64 as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9)

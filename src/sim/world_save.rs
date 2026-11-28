@@ -1,4 +1,4 @@
-//! Versioned full-world checkpoint.
+﻿//! Versioned full-world checkpoint.
 //!
 //! Unlike `persistence` (which stores only learned being state), this module
 //! stores the dynamic world: time, planet layers, beings, fauna, civilization,
@@ -37,8 +37,8 @@ use crate::sim::social::{
     NUM_ACTS, NUM_POLICY_FEATURES, NUM_TERMS,
 };
 use crate::sim::space::{
-    EarthLiftoff, MissionKind, OffworldBldKind, OffworldBuilding, OffworldColonist, SpaceColony,
-    SpaceShip,
+    ColonyStatus, EarthLiftoff, MissionKind, OffworldBldKind, OffworldBuilding, OffworldColonist,
+    SpaceColony, SpaceShip, MIN_COLONY_EQUIPMENT, MIN_COLONY_SUPPLIES,
 };
 use crate::sim::tech::{TechId, TechState};
 use crate::sim::{Simulation, TelemetrySample};
@@ -56,9 +56,10 @@ pub const WORLD_MAGIC: &[u8; 8] = b"GENWRLD1";
 /// v3 adds real multi-tile building state (footprints, rooms, stockpiles).
 /// v4 adds economy accounts, institutions and the conflict/war layer.
 /// v5 adds the institutional technology DAG carried by each tribe.
-/// v1-v4 files remain readable; missing extensions start empty and old saves
-/// re-derive technology conservatively from real institutions.
-pub const WORLD_VERSION: u16 = 5;
+/// v6 adds planetary surface maps, generic per-body structures, ship cargo
+/// and colony equipment/knowledge. v1-v5 files remain readable; missing
+/// extensions start empty and old saves re-derive technology conservatively.
+pub const WORLD_VERSION: u16 = 6;
 const MIN_WORLD_VERSION: u16 = 1;
 /// First version whose buildings carry the extended multi-tile block.
 const BUILDING_STATE_VERSION: u16 = 3;
@@ -66,6 +67,9 @@ const BUILDING_STATE_VERSION: u16 = 3;
 const WORLD_EXTENSION_VERSION: u16 = 4;
 /// First version whose tribes carry the institutional technology DAG.
 const TECH_STATE_VERSION: u16 = 5;
+/// First version with generic planetary surfaces, ship cargo and colony
+/// equipment/knowledge fields.
+const SPACE_EXTENDED_VERSION: u16 = 6;
 /// First version whose polities persist prison counts.
 const POLITY_PRISON_VERSION: u16 = 5;
 const END_MAGIC: &[u8; 4] = b"ENDW";
@@ -348,7 +352,7 @@ pub fn load_world(path: impl AsRef<Path>, sim: &mut Simulation) -> std::io::Resu
     let beings = read_beings(&mut d, sim, version)?;
     read_civ(&mut d, sim, version)?;
     read_world_extensions(&mut d, sim, version)?;
-    read_space(&mut d, sim)?;
+    read_space(&mut d, sim, version)?;
     read_hazards(&mut d, sim)?;
 
     let mut end = [0u8; 4];
@@ -2398,6 +2402,11 @@ fn write_space<W: Write>(e: &mut Enc<W>, sim: &Simulation) -> std::io::Result<()
         e.f64(sh.progress)?;
         e.f64(sh.duration_days)?;
         e.usize64(sh.colonists)?;
+        e.f32(sh.cargo_supplies)?;
+        e.f32(sh.cargo_equipment)?;
+        e.u16(sh.knowledge)?;
+        e.f32(sh.risk)?;
+        e.u32(sh.landing_site as u32)?;
     }
     e.u32(s.colonies.len() as u32)?;
     for c in &s.colonies {
@@ -2414,17 +2423,27 @@ fn write_space<W: Write>(e: &mut Enc<W>, sim: &Simulation) -> std::io::Result<()
         e.u32(c.domes)?;
         e.f32(c.terraforming)?;
         e.f32(c.science_output)?;
+        e.f32(c.supplies)?;
+        e.f32(c.equipment)?;
+        e.f32(c.industry)?;
+        e.f32(c.knowledge)?;
+        e.u8(colony_status_to_u8(c.status))?;
+        e.f64(c.last_resupply_year)?;
+        e.f32(c.resource_access)?;
+        e.f32(c.hazard_risk)?;
     }
     write_log(e, &s.space_log)?;
-    write_buildings_offworld(e, &s.moon_buildings)?;
-    write_buildings_offworld(e, &s.mars_buildings)?;
-    write_colonists(e, &s.moon_colonists)?;
-    write_colonists(e, &s.mars_colonists)?;
+    write_surface_buildings(e, &s.surface_buildings)?;
+    write_surface_colonists(e, &s.surface_colonists)?;
     e.u64(s.total_launches)?;
     Ok(())
 }
 
-fn read_space<R: Read>(d: &mut Dec<R>, sim: &mut Simulation) -> std::io::Result<()> {
+fn read_space<R: Read>(
+    d: &mut Dec<R>,
+    sim: &mut Simulation,
+    version: u16,
+) -> std::io::Result<()> {
     let body_count = sim.solar.bodies.len();
     let n = d.count(MAX_LOG)?;
     let mut liftoffs = Vec::with_capacity(n);
@@ -2462,6 +2481,26 @@ fn read_space<R: Read>(d: &mut Dec<R>, sim: &mut Simulation) -> std::io::Result<
         let start_pos = read_dvec2(d)?;
         let pos = read_dvec2(d)?;
         let vel_dir = read_dvec2(d)?;
+        let progress = d.f64()?;
+        let duration_days = d.f64()?.max(0.001);
+        let colonists = d.u64()? as usize;
+        let (cargo_supplies, cargo_equipment, knowledge, risk, landing_site) = if version >= SPACE_EXTENDED_VERSION {
+            (
+                d.f32()?,
+                d.f32()?,
+                d.u16()?,
+                d.f32()?,
+                d.u32()? as usize,
+            )
+        } else {
+            (
+                (colonists as f32 * 4.0 + 40.0).max(MIN_COLONY_SUPPLIES),
+                45.0,
+                0,
+                0.05,
+                0,
+            )
+        };
         ships.push(SpaceShip {
             id,
             name,
@@ -2472,9 +2511,14 @@ fn read_space<R: Read>(d: &mut Dec<R>, sim: &mut Simulation) -> std::io::Result<
             start_pos,
             pos,
             vel_dir,
-            progress: d.f64()?,
-            duration_days: d.f64()?.max(0.001),
-            colonists: d.u64()? as usize,
+            progress,
+            duration_days,
+            colonists,
+            cargo_supplies,
+            cargo_equipment,
+            knowledge,
+            risk,
+            landing_site,
         });
     }
     let n = d.count(MAX_COLONIES)?;
@@ -2487,6 +2531,37 @@ fn read_space<R: Read>(d: &mut Dec<R>, sim: &mut Simulation) -> std::io::Result<
         let mut color = [0u8; 3];
         d.r.read_exact(&mut color)?;
         let body_idx = (d.u32()? as usize).min(body_count.saturating_sub(1));
+        let founded_year = d.f64()?;
+        let surface_x = d.f32()?;
+        let surface_y = d.f32()?;
+        let population = d.f64()?;
+        let domes = d.u32()?;
+        let terraforming = d.f32()?;
+        let science_output = d.f32()?;
+        let (supplies, equipment, industry, knowledge, status, last_resupply_year, resource_access, hazard_risk) =
+            if version >= SPACE_EXTENDED_VERSION {
+                (
+                    d.f32()?,
+                    d.f32()?,
+                    d.f32()?,
+                    d.f32()?,
+                    colony_status_from_u8(d.u8()?)?,
+                    d.f64()?,
+                    d.f32()?,
+                    d.f32()?,
+                )
+            } else {
+                (
+                    (population as f32 * 6.0).max(MIN_COLONY_SUPPLIES),
+                    MIN_COLONY_EQUIPMENT * 2.0,
+                    0.35,
+                    0.45,
+                    ColonyStatus::Outpost,
+                    founded_year,
+                    0.40,
+                    0.30,
+                )
+            };
         colonies.push(SpaceColony {
             id,
             name,
@@ -2494,30 +2569,48 @@ fn read_space<R: Read>(d: &mut Dec<R>, sim: &mut Simulation) -> std::io::Result<
             culture,
             color,
             body_idx,
-            founded_year: d.f64()?,
-            surface_x: d.f32()?,
-            surface_y: d.f32()?,
-            population: d.f64()?,
-            domes: d.u32()?,
-            terraforming: d.f32()?,
-            science_output: d.f32()?,
+            founded_year,
+            surface_x,
+            surface_y,
+            population,
+            domes,
+            terraforming,
+            science_output,
+            supplies,
+            equipment,
+            industry,
+            knowledge,
+            status,
+            last_resupply_year,
+            resource_access,
+            hazard_risk,
         });
     }
     let space_log = read_log(d)?;
-    let moon_buildings = read_buildings_offworld(d)?;
-    let mars_buildings = read_buildings_offworld(d)?;
-    let moon_colonists = read_colonists(d)?;
-    let mars_colonists = read_colonists(d)?;
+    let (surface_buildings, surface_colonists) = if version >= SPACE_EXTENDED_VERSION {
+        (
+            read_surface_buildings(d, body_count)?,
+            read_surface_colonists(d, body_count)?,
+        )
+    } else {
+        let moon_buildings = read_buildings_offworld(d, 4)?;
+        let mars_buildings = read_buildings_offworld(d, 5)?;
+        let moon_colonists = read_colonists(d, 4)?;
+        let mars_colonists = read_colonists(d, 5)?;
+        let mut buildings = moon_buildings;
+        buildings.extend(mars_buildings);
+        let mut colonists = moon_colonists;
+        colonists.extend(mars_colonists);
+        (buildings, colonists)
+    };
     let total_launches = d.u64()?;
     let s = &mut sim.space;
     s.active_liftoffs = liftoffs;
     s.ships_in_transit = ships;
     s.colonies = colonies;
     s.space_log = space_log;
-    s.moon_buildings = moon_buildings;
-    s.mars_buildings = mars_buildings;
-    s.moon_colonists = moon_colonists;
-    s.mars_colonists = mars_colonists;
+    s.surface_buildings = surface_buildings;
+    s.surface_colonists = surface_colonists;
     s.total_launches = total_launches;
     Ok(())
 }
@@ -2531,12 +2624,13 @@ fn read_dvec2<R: Read>(d: &mut Dec<R>) -> std::io::Result<DVec2> {
     Ok(DVec2::new(d.f64()?, d.f64()?))
 }
 
-fn write_buildings_offworld<W: Write>(
+fn write_surface_buildings<W: Write>(
     e: &mut Enc<W>,
     bs: &[OffworldBuilding],
 ) -> std::io::Result<()> {
     e.u32(bs.len() as u32)?;
     for b in bs {
+        e.u32(b.body_idx as u32)?;
         e.u8(offworld_bld_to_u8(b.kind))?;
         e.f32(b.x)?;
         e.f32(b.y)?;
@@ -2545,7 +2639,35 @@ fn write_buildings_offworld<W: Write>(
     Ok(())
 }
 
-fn read_buildings_offworld<R: Read>(d: &mut Dec<R>) -> std::io::Result<Vec<OffworldBuilding>> {
+fn read_surface_buildings<R: Read>(
+    d: &mut Dec<R>,
+    body_count: usize,
+) -> std::io::Result<Vec<OffworldBuilding>> {
+    let n = d.count(MAX_LOG)?;
+    let mut out = Vec::with_capacity(n);
+    for _ in 0..n {
+        let body_idx = (d.u32()? as usize).min(body_count.saturating_sub(1));
+        let kind = offworld_bld_from_u8(d.u8()?)?;
+        let x = d.f32()?;
+        let y = d.f32()?;
+        let mut color = [0u8; 3];
+        d.r.read_exact(&mut color)?;
+        out.push(OffworldBuilding {
+            body_idx,
+            kind,
+            x,
+            y,
+            color,
+        });
+    }
+    Ok(out)
+}
+
+/// v1/v2 files stored a Moon list followed by a Mars list without body ids.
+fn read_buildings_offworld<R: Read>(
+    d: &mut Dec<R>,
+    body_idx: usize,
+) -> std::io::Result<Vec<OffworldBuilding>> {
     let n = d.count(MAX_LOG)?;
     let mut out = Vec::with_capacity(n);
     for _ in 0..n {
@@ -2554,14 +2676,24 @@ fn read_buildings_offworld<R: Read>(d: &mut Dec<R>) -> std::io::Result<Vec<Offwo
         let y = d.f32()?;
         let mut color = [0u8; 3];
         d.r.read_exact(&mut color)?;
-        out.push(OffworldBuilding { kind, x, y, color });
+        out.push(OffworldBuilding {
+            body_idx,
+            kind,
+            x,
+            y,
+            color,
+        });
     }
     Ok(out)
 }
 
-fn write_colonists<W: Write>(e: &mut Enc<W>, cs: &[OffworldColonist]) -> std::io::Result<()> {
+fn write_surface_colonists<W: Write>(
+    e: &mut Enc<W>,
+    cs: &[OffworldColonist],
+) -> std::io::Result<()> {
     e.u32(cs.len() as u32)?;
     for c in cs {
+        e.u32(c.body_idx as u32)?;
         e.u64(c.id)?;
         e.f32(c.x)?;
         e.f32(c.y)?;
@@ -2575,7 +2707,44 @@ fn write_colonists<W: Write>(e: &mut Enc<W>, cs: &[OffworldColonist]) -> std::io
     Ok(())
 }
 
-fn read_colonists<R: Read>(d: &mut Dec<R>) -> std::io::Result<Vec<OffworldColonist>> {
+fn read_surface_colonists<R: Read>(
+    d: &mut Dec<R>,
+    body_count: usize,
+) -> std::io::Result<Vec<OffworldColonist>> {
+    let n = d.count(MAX_COLONISTS)?;
+    let mut out = Vec::with_capacity(n);
+    for _ in 0..n {
+        let body_idx = (d.u32()? as usize).min(body_count.saturating_sub(1));
+        let id = d.u64()?;
+        let x = d.f32()?;
+        let y = d.f32()?;
+        let vx = d.f32()?;
+        let vy = d.f32()?;
+        let home_x = d.f32()?;
+        let home_y = d.f32()?;
+        let walk_phase = d.f32()?;
+        let mut color = [0u8; 3];
+        d.r.read_exact(&mut color)?;
+        out.push(OffworldColonist {
+            body_idx,
+            id,
+            x,
+            y,
+            vx,
+            vy,
+            home_x,
+            home_y,
+            walk_phase,
+            color,
+        });
+    }
+    Ok(out)
+}
+
+fn read_colonists<R: Read>(
+    d: &mut Dec<R>,
+    body_idx: usize,
+) -> std::io::Result<Vec<OffworldColonist>> {
     let n = d.count(MAX_COLONISTS)?;
     let mut out = Vec::with_capacity(n);
     for _ in 0..n {
@@ -2590,6 +2759,7 @@ fn read_colonists<R: Read>(d: &mut Dec<R>) -> std::io::Result<Vec<OffworldColoni
         let mut color = [0u8; 3];
         d.r.read_exact(&mut color)?;
         out.push(OffworldColonist {
+            body_idx,
             id,
             x,
             y,
@@ -3031,6 +3201,8 @@ fn mission_to_u8(v: MissionKind) -> u8 {
         MissionKind::MarsColony => 1,
         MissionKind::AsteroidMine => 2,
         MissionKind::GasGiantStation => 3,
+        MissionKind::BodyOutpost => 4,
+        MissionKind::SupplyRun => 5,
     }
 }
 fn mission_from_u8(v: u8) -> std::io::Result<MissionKind> {
@@ -3039,7 +3211,28 @@ fn mission_from_u8(v: u8) -> std::io::Result<MissionKind> {
         1 => MissionKind::MarsColony,
         2 => MissionKind::AsteroidMine,
         3 => MissionKind::GasGiantStation,
+        4 => MissionKind::BodyOutpost,
+        5 => MissionKind::SupplyRun,
         _ => return Err(invalid("invalid mission kind")),
+    })
+}
+fn colony_status_to_u8(v: ColonyStatus) -> u8 {
+    match v {
+        ColonyStatus::Outpost => 0,
+        ColonyStatus::Growing => 1,
+        ColonyStatus::Stable => 2,
+        ColonyStatus::Starving => 3,
+        ColonyStatus::Abandoned => 4,
+    }
+}
+fn colony_status_from_u8(v: u8) -> std::io::Result<ColonyStatus> {
+    Ok(match v {
+        0 => ColonyStatus::Outpost,
+        1 => ColonyStatus::Growing,
+        2 => ColonyStatus::Stable,
+        3 => ColonyStatus::Starving,
+        4 => ColonyStatus::Abandoned,
+        _ => return Err(invalid("invalid colony status")),
     })
 }
 fn offworld_bld_to_u8(v: OffworldBldKind) -> u8 {

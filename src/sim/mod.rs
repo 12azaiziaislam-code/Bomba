@@ -13,6 +13,7 @@ pub mod language;
 pub mod media;
 pub mod persistence;
 pub mod planet;
+pub mod planetary_map;
 pub mod prerequisites;
 pub mod proto_language;
 pub mod social;
@@ -101,7 +102,7 @@ impl Simulation {
         let weather = WeatherSystem::new(seed, &planet);
         let civ = CivilizationSystem::new(seed);
         let conflict = ConflictSystem::new(seed);
-        let space = SpaceProgram::new(seed);
+        let space = SpaceProgram::new(seed, &solar);
 
         let mut sim = Self {
             seed,

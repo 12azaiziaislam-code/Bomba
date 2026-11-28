@@ -1560,6 +1560,7 @@ mod tests {
     use crate::sim::hazards::HazardsSystem;
     use crate::sim::planet::Planet;
     use crate::sim::social::{TribeLanguage, NUM_TERMS};
+    use crate::sim::solar_system::SolarSystem;
     use crate::sim::tech::TechState;
     use crate::sim::space::SpaceProgram;
     use crate::sim::weather::WeatherSystem;
@@ -1822,7 +1823,7 @@ mod tests {
         let mut planet = Planet::generate(5);
         let mut weather = WeatherSystem::new(5, &planet);
         let mut hazards = HazardsSystem::new(5);
-        let mut space = SpaceProgram::new(5);
+        let mut space = SpaceProgram::new(5, &SolarSystem::new(5));
         let mut beings = BeingsWorld::new(5, &planet, 120);
         for i in 0..beings.len() {
             beings.x[i] = 215.0;

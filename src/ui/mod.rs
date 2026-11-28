@@ -9,8 +9,10 @@ use crate::sim::brain::{
 use crate::sim::fauna::{SpatialGrid, Species};
 use crate::sim::hazards::DisasterKind;
 use crate::sim::planet::{
-    MapOverlay, GRID_H, GRID_W, OFFWORLD_H, OFFWORLD_TEX_H, OFFWORLD_TEX_W, OFFWORLD_W, TEX_H,
-    TEX_W,
+    MapOverlay, GRID_H, GRID_W, TEX_H, TEX_W,
+};
+use crate::sim::planetary_map::{
+    PLANETARY_H, PLANETARY_TEX_H, PLANETARY_TEX_W, PLANETARY_W,
 };
 use crate::sim::solar_system::BodyKind;
 use crate::sim::tech::TechId;
@@ -35,8 +37,7 @@ const UV_NORMAL: Rect = Rect::from_min_max(Pos2::new(0.0, 0.0), Pos2::new(1.0, 1
 pub enum ViewMode {
     SolarSystem,
     EarthSurface,
-    MoonSurface,
-    MarsSurface,
+    BodySurface,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -76,6 +77,7 @@ pub struct GenesisApp {
     // Planet surface camera
     earth_center: Vec2,
     earth_zoom: f32,
+    surface_body_idx: usize,
     offworld_center: Vec2,
     offworld_zoom: f32,
     selected_being_id: Option<u64>,
@@ -83,6 +85,7 @@ pub struct GenesisApp {
     selected_tribe_id: Option<u32>,
     selected_building_id: Option<u32>,
     selected_tile: Option<(usize, usize)>,
+    selected_surface_tile: Option<(usize, usize)>,
     follow_selected_being: bool,
 
     // Visual options & textures
@@ -92,8 +95,8 @@ pub struct GenesisApp {
     show_tribes: bool,
     atlas: Option<SpriteAtlas>,
     earth_texture: Option<TextureHandle>,
-    moon_texture: Option<TextureHandle>,
-    mars_texture: Option<TextureHandle>,
+    body_texture: Option<TextureHandle>,
+    body_texture_idx: Option<usize>,
     tex_dirty_timer: f32,
     save_timer: f32,
     offworld_dirty_timer: f32,
@@ -157,13 +160,15 @@ impl GenesisApp {
             selected_body_idx: Some(3),
             earth_center: Vec2::new(GRID_W as f32 * 0.5, GRID_H as f32 * 0.5),
             earth_zoom: 0.95,
-            offworld_center: Vec2::new(OFFWORLD_W as f32 * 0.5, OFFWORLD_H as f32 * 0.5),
+            surface_body_idx: 4,
+            offworld_center: Vec2::new(PLANETARY_W as f32 * 0.5, PLANETARY_H as f32 * 0.5),
             offworld_zoom: 2.8,
             selected_being_id: None,
             selected_fauna_id: None,
             selected_tribe_id: None,
             selected_building_id: None,
             selected_tile: None,
+            selected_surface_tile: None,
             follow_selected_being: false,
             overlay: MapOverlay::Biome,
             show_day_night,
@@ -171,8 +176,8 @@ impl GenesisApp {
             show_tribes,
             atlas: None,
             earth_texture: None,
-            moon_texture: None,
-            mars_texture: None,
+            body_texture: None,
+            body_texture_idx: None,
             tex_dirty_timer: 1.0,
             save_timer: 0.0,
             offworld_dirty_timer: 1.0,
@@ -237,18 +242,22 @@ impl GenesisApp {
         self.tex_dirty_timer = 1.0;
     }
 
-    fn enter_moon_surface(&mut self) {
-        self.view_mode = ViewMode::MoonSurface;
-        self.offworld_center = Vec2::new(OFFWORLD_W as f32 * 0.5, OFFWORLD_H as f32 * 0.5);
+    fn enter_body_surface(&mut self, body_idx: usize) {
+        if body_idx == self.sim.solar.earth_index {
+            self.enter_earth_surface();
+            return;
+        }
+        if !self.sim.space.body_has_surface(body_idx) {
+            return;
+        }
+        self.view_mode = ViewMode::BodySurface;
+        self.surface_body_idx = body_idx;
+        self.sim.space.set_active_surface(body_idx);
+        self.offworld_center = Vec2::new(PLANETARY_W as f32 * 0.5, PLANETARY_H as f32 * 0.5);
         self.offworld_zoom = 2.8;
         self.offworld_dirty_timer = 1.0;
-    }
-
-    fn enter_mars_surface(&mut self) {
-        self.view_mode = ViewMode::MarsSurface;
-        self.offworld_center = Vec2::new(OFFWORLD_W as f32 * 0.5, OFFWORLD_H as f32 * 0.5);
-        self.offworld_zoom = 2.8;
-        self.offworld_dirty_timer = 1.0;
+        self.body_texture_idx = None;
+        self.selected_surface_tile = None;
     }
 
     fn enter_solar_system(&mut self) {
@@ -343,43 +352,28 @@ impl GenesisApp {
 
     fn update_offworld_textures(&mut self, ctx: &egui::Context, dt: f32) {
         self.offworld_dirty_timer += dt;
-        if self.moon_texture.is_some()
-            && self.mars_texture.is_some()
-            && self.offworld_dirty_timer < 0.25
-        {
+        if self.body_texture_idx == Some(self.surface_body_idx) && self.offworld_dirty_timer < 0.25 {
             return;
         }
         self.offworld_dirty_timer = 0.0;
-        if self.view_mode == ViewMode::MoonSurface || self.moon_texture.is_none() {
-            let rgba = self
-                .sim
-                .space
-                .moon_map
-                .render_rgba(self.sim.space.moon_terraforming());
-            let img = ColorImage::from_rgba_unmultiplied([OFFWORLD_TEX_W, OFFWORLD_TEX_H], &rgba);
-            match &mut self.moon_texture {
-                Some(t) => t.set(img, TextureOptions::NEAREST),
-                None => {
-                    self.moon_texture =
-                        Some(ctx.load_texture("moon_surface", img, TextureOptions::NEAREST))
-                }
+        let idx = self.surface_body_idx;
+        let Some(map) = self.sim.space.surface_map(idx) else {
+            return;
+        };
+        let terra = self.sim.space.body_terraforming(idx);
+        let rgba = map.render_rgba(terra);
+        let img = ColorImage::from_rgba_unmultiplied([PLANETARY_TEX_W, PLANETARY_TEX_H], &rgba);
+        match &mut self.body_texture {
+            Some(t) => t.set(img, TextureOptions::NEAREST),
+            None => {
+                self.body_texture = Some(ctx.load_texture(
+                    format!("body_surface_{idx}"),
+                    img,
+                    TextureOptions::NEAREST,
+                ))
             }
         }
-        if self.view_mode == ViewMode::MarsSurface || self.mars_texture.is_none() {
-            let rgba = self
-                .sim
-                .space
-                .mars_map
-                .render_rgba(self.sim.space.mars_terraforming());
-            let img = ColorImage::from_rgba_unmultiplied([OFFWORLD_TEX_W, OFFWORLD_TEX_H], &rgba);
-            match &mut self.mars_texture {
-                Some(t) => t.set(img, TextureOptions::NEAREST),
-                None => {
-                    self.mars_texture =
-                        Some(ctx.load_texture("mars_surface", img, TextureOptions::NEAREST))
-                }
-            }
-        }
+        self.body_texture_idx = Some(idx);
     }
 }
 
@@ -421,7 +415,7 @@ impl eframe::App for GenesisApp {
                 }
                 self.update_earth_texture(ctx, dt);
             }
-            ViewMode::MoonSurface | ViewMode::MarsSurface => {
+            ViewMode::BodySurface => {
                 self.update_offworld_textures(ctx, dt);
             }
             ViewMode::SolarSystem => {}
@@ -493,17 +487,24 @@ impl eframe::App for GenesisApp {
                 {
                     self.enter_earth_surface();
                 }
-                if ui
-                    .selectable_label(self.view_mode == ViewMode::MoonSurface, "🌙 Moon")
-                    .clicked()
-                {
-                    self.enter_moon_surface();
-                }
-                if ui
-                    .selectable_label(self.view_mode == ViewMode::MarsSurface, "🔴 Mars")
-                    .clicked()
-                {
-                    self.enter_mars_surface();
+                let mut chosen_surface = None;
+                ui.menu_button("🪐 Surfaces", |ui| {
+                    for (idx, body) in self.sim.solar.bodies.iter().enumerate() {
+                        if idx == self.sim.solar.earth_index
+                            || !self.sim.space.body_has_surface(idx)
+                        {
+                            continue;
+                        }
+                        let selected = self.view_mode == ViewMode::BodySurface
+                            && self.surface_body_idx == idx;
+                        if ui.selectable_label(selected, body.name).clicked() {
+                            chosen_surface = Some(idx);
+                            ui.close_menu();
+                        }
+                    }
+                });
+                if let Some(idx) = chosen_surface {
+                    self.enter_body_surface(idx);
                 }
             });
         });
@@ -932,13 +933,108 @@ impl eframe::App for GenesisApp {
                                     ui.label(format!("Atmosphere: {}", body.atmosphere));
                                     ui.label(format!("Habitability: {:.0}%", body.habitability * 100.0));
 
+                                    ui.label(format!("Mass: {:.3} M⊕ | Radius: {:.0} km", body.mass_earth, body.radius_km));
+                                    ui.label(format!("Semi-major axis: {:.3} AU", body.semi_major_au));
+
                                     ui.add_space(6.0);
-                                    if body.name == "Earth" && ui.button("🌍 Enter Earth Surface (1280x640)").clicked() {
-                                        self.enter_earth_surface();
-                                    } else if body.name == "Moon" && ui.button("🌙 Enter Moon Surface (400x200)").clicked() {
-                                        self.enter_moon_surface();
-                                    } else if body.name == "Mars" && ui.button("🔴 Enter Mars Surface (400x200)").clicked() {
-                                        self.enter_mars_surface();
+                                    let mut enter_body: Option<usize> = None;
+                                    if body.name == "Earth" {
+                                        if ui.button("🌍 Enter Earth Surface (1280x640)").clicked() {
+                                            enter_body = Some(usize::MAX);
+                                        }
+                                    } else if self.sim.space.body_has_surface(idx) {
+                                        if ui
+                                            .button(format!(
+                                                "🪐 Enter {} Surface ({}x{})",
+                                                body.name, PLANETARY_W, PLANETARY_H
+                                            ))
+                                            .clicked()
+                                        {
+                                            enter_body = Some(idx);
+                                        }
+                                    }
+                                    if let Some(b) = enter_body {
+                                        if b == usize::MAX {
+                                            self.enter_earth_surface();
+                                        } else {
+                                            self.enter_body_surface(b);
+                                        }
+                                    }
+
+                                    if let Some(summary) =
+                                        self.sim.space.body_surface_summary(idx)
+                                    {
+                                        ui.add_space(5.0);
+                                        ui.label(format!(
+                                            "Surface: {} | Habitability {:.0}% | Hazard {:.0}%",
+                                            summary.class.name(),
+                                            summary.mean_habitability * 100.0,
+                                            summary.mean_hazard * 100.0
+                                        ));
+                                        ui.small(format!(
+                                            "Resources: {}",
+                                            summary
+                                                .resources
+                                                .iter()
+                                                .take(4)
+                                                .map(|r| r.kind.name())
+                                                .collect::<Vec<_>>()
+                                                .join(", ")
+                                        ));
+                                        ui.small(format!(
+                                            "Hazards: {}",
+                                            summary
+                                                .hazards
+                                                .iter()
+                                                .take(3)
+                                                .map(|h| h.kind.name())
+                                                .collect::<Vec<_>>()
+                                                .join(", ")
+                                        ));
+                                        ui.small(format!(
+                                            "Surveyed landing sites: {}",
+                                            summary.landing_site_count
+                                        ));
+                                        if idx != self.sim.solar.earth_index {
+                                            if let Some(plan) =
+                                                self.sim.space.travel_plan(&self.sim.solar, idx, 12)
+                                            {
+                                                ui.small(format!(
+                                                    "Travel: {:.0} d | {:.0} t | fuel {:.0} | supplies {:.0} | equip {:.0} | risk {:.0}%",
+                                                    plan.duration_days,
+                                                    plan.launch_mass_tons,
+                                                    plan.fuel_units,
+                                                    plan.supply_units,
+                                                    plan.equipment_units,
+                                                    plan.risk * 100.0
+                                                ));
+                                            }
+                                            if let Some(tribe) = self
+                                                .sim
+                                                .civ
+                                                .tribes
+                                                .iter()
+                                                .max_by_key(|t| t.member_count)
+                                            {
+                                                let check = self.sim.space.assess_launch(
+                                                    &self.sim.solar,
+                                                    tribe,
+                                                    idx,
+                                                    12,
+                                                );
+                                                if check.can_launch {
+                                                    ui.colored_label(
+                                                        Color32::from_rgb(120, 240, 160),
+                                                        "Launch ready from the leading tribe",
+                                                    );
+                                                } else {
+                                                    ui.small(format!(
+                                                        "Launch blocked: {}",
+                                                        check.blockers.join("; ")
+                                                    ));
+                                                }
+                                            }
+                                        }
                                     }
 
                                     let body_cols: Vec<_> = self
@@ -958,8 +1054,12 @@ impl eframe::App for GenesisApp {
                                                 format!("🪐 {} (#{}, {})", c.name, c.id, c.culture.name()),
                                             );
                                             ui.small(format!(
-                                                "Founder: {} | Yr {:.1} | Pop: {:.0} | Domes: {} | Terra: {:.0}% | Sci: {:.1}",
-                                                c.founder_tribe, c.founded_year, c.population, c.domes, c.terraforming * 100.0, c.science_output
+                                                "Founder: {} | Yr {:.1} | Pop: {:.0} | Domes: {} | Terra: {:.0}% | {}",
+                                                c.founder_tribe, c.founded_year, c.population, c.domes, c.terraforming * 100.0, c.status.name()
+                                            ));
+                                            ui.small(format!(
+                                                "Supplies: {:.0} ({:.0} d) | Equipment: {:.0} | Industry: {:.0}%",
+                                                c.supplies, c.supply_days_left(), c.equipment, c.industry * 100.0
                                             ));
                                         }
                                     }
@@ -971,23 +1071,101 @@ impl eframe::App for GenesisApp {
                             ui.add_space(8.0);
                             self.draw_space_summary(ui);
                         }
-                        ViewMode::MoonSurface | ViewMode::MarsSurface => {
-                            let is_mars = self.view_mode == ViewMode::MarsSurface;
-                            let title = if is_mars { "🔴 Mars Surface" } else { "🌙 Moon Surface" };
-                            ui.heading(title);
+                        ViewMode::BodySurface => {
+                            let b_idx = self.surface_body_idx;
+                            let body_name = self
+                                .sim
+                                .solar
+                                .bodies
+                                .get(b_idx)
+                                .map(|b| b.name)
+                                .unwrap_or("Unknown");
+                            ui.heading(format!("🪐 {} Surface", body_name));
                             if ui.button("☀ Back to Solar System").clicked() {
                                 self.enter_solar_system();
                             }
                             ui.separator();
-                            let b_idx = if is_mars { 5 } else { 4 };
-                            let terra = if is_mars { self.sim.space.mars_terraforming() } else { self.sim.space.moon_terraforming() };
-                            let col_cnt = self.sim.space.colonies.iter().filter(|c| c.body_idx == b_idx).count();
-                            let bld_cnt = if is_mars { self.sim.space.mars_buildings.len() } else { self.sim.space.moon_buildings.len() };
-                            let ast_cnt = if is_mars { self.sim.space.mars_colonists.len() } else { self.sim.space.moon_colonists.len() };
+                            let terra = self.sim.space.body_terraforming(b_idx);
+                            let col_cnt = self
+                                .sim
+                                .space
+                                .colonies
+                                .iter()
+                                .filter(|c| c.body_idx == b_idx)
+                                .count();
+                            let bld_cnt = self.sim.space.buildings_on_body(b_idx).count();
+                            let ast_cnt = self.sim.space.colonists_on_body(b_idx).count();
                             ui.label(format!("Active Colonies: {}", col_cnt));
                             ui.label(format!("Biodomes & Structures: {}", bld_cnt));
                             ui.label(format!("Visible Astronauts: {}", ast_cnt));
-                            ui.add(egui::ProgressBar::new(terra).text(format!("Terraforming: {:.1}%", terra * 100.0)));
+                            ui.add(egui::ProgressBar::new(terra).text(format!(
+                                "Terraforming: {:.1}%",
+                                terra * 100.0
+                            )));
+
+                            if let Some(map) = self.sim.space.surface_map(b_idx) {
+                                ui.add_space(6.0);
+                                ui.label(format!("Class: {}", map.summary.class.name()));
+                                ui.label(format!(
+                                    "Habitability: {:.0}% | Hazard: {:.0}% | Water/Ice: {:.0}%",
+                                    map.summary.mean_habitability * 100.0,
+                                    map.summary.mean_hazard * 100.0,
+                                    map.summary.water_coverage * 100.0
+                                ));
+                                ui.strong("Landing Sites");
+                                for site in &map.landing_sites {
+                                    ui.small(format!(
+                                        "• {} at ({},{}) — {} | quality {:.0}% | hazard {:.0}%",
+                                        site.name,
+                                        site.x,
+                                        site.y,
+                                        site.site_type.name(),
+                                        site.quality * 100.0,
+                                        site.hazard * 100.0
+                                    ));
+                                }
+                                ui.strong("Resources");
+                                for r in map.resources().iter().take(5) {
+                                    ui.small(format!(
+                                        "• {} — {} tiles | avg {:.0}% | max {:.0}%",
+                                        r.kind.name(),
+                                        r.tiles,
+                                        r.avg_richness * 100.0,
+                                        r.max_richness * 100.0
+                                    ));
+                                }
+                                ui.strong("Hazards");
+                                for h in map.hazards().iter().take(4) {
+                                    ui.small(format!(
+                                        "• {} — {:.0}% of surface | severity {:.0}%",
+                                        h.kind.name(),
+                                        h.coverage * 100.0,
+                                        h.mean_severity * 100.0
+                                    ));
+                                }
+                            }
+                            if let Some((tx, ty)) = self.selected_surface_tile {
+                                if let Some(info) =
+                                    self.sim.space.inspect_surface_tile(b_idx, tx, ty)
+                                {
+                                    ui.add_space(6.0);
+                                    ui.strong(format!("Selected Tile ({}, {})", tx, ty));
+                                    ui.small(format!(
+                                        "{} | {} | richness {:.0}%",
+                                        info.primary_resource.name(),
+                                        info.secondary_resource.name(),
+                                        info.resource_richness * 100.0
+                                    ));
+                                    ui.small(format!(
+                                        "Hazard: {} {:.0}% | Habitability {:.0}% | Temp {:.0} °C | Ice {:.0}%",
+                                        info.hazard_kind.name(),
+                                        info.hazard * 100.0,
+                                        info.habitability * 100.0,
+                                        info.temperature_c,
+                                        info.ice * 100.0
+                                    ));
+                                }
+                            }
                             ui.add_space(8.0);
                             self.draw_space_summary(ui);
                         }
@@ -1100,12 +1278,7 @@ impl eframe::App for GenesisApp {
                 match self.view_mode {
                     ViewMode::SolarSystem => self.render_solar_system(ui, rect, &response),
                     ViewMode::EarthSurface => self.render_earth_surface(ui, rect, &response),
-                    ViewMode::MoonSurface => {
-                        self.render_offworld_surface(ui, rect, &response, false)
-                    }
-                    ViewMode::MarsSurface => {
-                        self.render_offworld_surface(ui, rect, &response, true)
-                    }
+                    ViewMode::BodySurface => self.render_body_surface(ui, rect, &response),
                 }
             });
 
@@ -3155,12 +3328,13 @@ impl GenesisApp {
             for c in &self.sim.space.colonies {
                 let bname = self.sim.solar.bodies[c.body_idx].name;
                 ui.label(format!(
-                    "🪐 {} on {} | Pop {:.0} | Domes: {} | Terra: {:.0}%",
+                    "🪐 {} on {} | Pop {:.0} | {} | Supplies {:.0} ({:.0} d)",
                     c.name,
                     bname,
                     c.population,
-                    c.domes,
-                    c.terraforming * 100.0
+                    c.status.name(),
+                    c.supplies,
+                    c.supply_days_left()
                 ));
             }
         }
@@ -3528,20 +3702,13 @@ impl GenesisApp {
 
         if let Some(idx) = clicked_body {
             if self.selected_body_idx == Some(idx) {
-                match self.sim.solar.bodies[idx].name {
-                    "Earth" => {
-                        self.enter_earth_surface();
-                        return;
-                    }
-                    "Moon" => {
-                        self.enter_moon_surface();
-                        return;
-                    }
-                    "Mars" => {
-                        self.enter_mars_surface();
-                        return;
-                    }
-                    _ => {}
+                if idx == self.sim.solar.earth_index {
+                    self.enter_earth_surface();
+                    return;
+                }
+                if self.sim.space.body_has_surface(idx) {
+                    self.enter_body_surface(idx);
+                    return;
                 }
             }
             self.selected_body_idx = Some(idx);
@@ -3786,19 +3953,18 @@ impl GenesisApp {
         }
     }
 
-    fn render_offworld_surface(
+    fn render_body_surface(
         &mut self,
         ui: &mut egui::Ui,
         rect: Rect,
         response: &egui::Response,
-        is_mars: bool,
     ) {
         if response.dragged() {
             let delta = response.drag_delta();
             self.offworld_center.x = (self.offworld_center.x - delta.x / self.offworld_zoom)
-                .rem_euclid(OFFWORLD_W as f32);
+                .rem_euclid(PLANETARY_W as f32);
             self.offworld_center.y = (self.offworld_center.y - delta.y / self.offworld_zoom)
-                .clamp(0.0, OFFWORLD_H as f32);
+                .clamp(0.0, PLANETARY_H as f32);
         }
 
         if response.hovered() {
@@ -3816,31 +3982,46 @@ impl GenesisApp {
 
         let painter = ui.painter_at(rect);
         let center_screen = rect.center();
-        let map_w_px = OFFWORLD_W as f32 * self.offworld_zoom;
-        let map_h_px = OFFWORLD_H as f32 * self.offworld_zoom;
+        let map_w_px = PLANETARY_W as f32 * self.offworld_zoom;
+        let map_h_px = PLANETARY_H as f32 * self.offworld_zoom;
         let top_left = Pos2::new(
             center_screen.x - self.offworld_center.x * self.offworld_zoom,
             center_screen.y - self.offworld_center.y * self.offworld_zoom,
         );
         let map_rect = Rect::from_min_size(top_left, Vec2::new(map_w_px, map_h_px));
 
-        let tex_opt = if is_mars {
-            &self.mars_texture
-        } else {
-            &self.moon_texture
-        };
-        if let Some(tex) = tex_opt {
+        if response.clicked() {
+            if let Some(pos) = response.interact_pointer_pos() {
+                if map_rect.contains(pos) {
+                    let tx = ((pos.x - map_rect.left()) / self.offworld_zoom)
+                        .floor()
+                        .clamp(0.0, (PLANETARY_W - 1) as f32) as usize;
+                    let ty = ((pos.y - map_rect.top()) / self.offworld_zoom)
+                        .floor()
+                        .clamp(0.0, (PLANETARY_H - 1) as f32) as usize;
+                    self.selected_surface_tile = Some((tx, ty));
+                    self.sim.space.set_active_surface(self.surface_body_idx);
+                }
+            }
+        }
+
+        if let Some(tex) = &self.body_texture {
             painter.image(tex.id(), map_rect, UV_NORMAL, Color32::WHITE);
         }
-        let border_col = if is_mars {
-            Color32::from_rgb(205, 105, 65)
-        } else {
-            Color32::from_rgb(160, 170, 190)
-        };
+        let body_color = self
+            .sim
+            .solar
+            .bodies
+            .get(self.surface_body_idx)
+            .map(|b| b.color)
+            .unwrap_or([160, 170, 190]);
         painter.rect_stroke(
             map_rect,
             0.0,
-            Stroke::new(1.2, border_col),
+            Stroke::new(
+                1.2,
+                Color32::from_rgb(body_color[0], body_color[1], body_color[2]),
+            ),
             egui::StrokeKind::Outside,
         );
 
@@ -3849,7 +4030,7 @@ impl GenesisApp {
                 &painter,
                 at,
                 &self.sim.space,
-                is_mars,
+                self.surface_body_idx,
                 map_rect,
                 rect,
                 self.offworld_zoom,
