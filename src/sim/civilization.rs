@@ -9,6 +9,7 @@ use crate::sim::institutions::{
     InstitutionEvent, Institutions, Regime, SocietyInputs, WealthSnapshot,
 };
 use crate::sim::knowledge::{KnowledgeWorld, LIBRARY_WORK_RADIUS, ORAL_TRADITION_MASK};
+use crate::sim::media::MediaSystem;
 use crate::sim::planet::{Biome, Planet, GRID_H, GRID_W};
 use crate::sim::social::{
     act_term, concept_term, Concept, SocialStats, SpeechAct, TribeLanguage, TribeRelation,
@@ -1365,6 +1366,10 @@ pub struct CivilizationSystem {
     next_event_id: u32,
     event_cooldown_days: f32,
     public_rng: StdRng,
+    /// Communication infrastructure, stories, public opinion, protests and
+    /// scandals. Effects are local to settlements and travel through their
+    /// media networks.
+    pub media: MediaSystem,
 }
 
 impl CivilizationSystem {
@@ -1402,6 +1407,7 @@ impl CivilizationSystem {
             next_event_id: 1,
             event_cooldown_days: 3.0,
             public_rng: StdRng::seed_from_u64(seed ^ 0xF3E5_71A2),
+            media: MediaSystem::new(seed),
         }
     }
 
@@ -2345,6 +2351,20 @@ impl CivilizationSystem {
 
         // 4. Inter-Village Trade Caravans traveling across Earth roads!
         self.step_caravans(planet, dt_days, year);
+
+        // 5. Media, public opinion, protests and scandals. Runs after social
+        // relations so war/peace stories reflect this tick's diplomacy.
+        let mut media_events = Vec::new();
+        self.media.step(
+            &mut self.tribes,
+            &self.relations,
+            dt_days,
+            year,
+            &mut media_events,
+        );
+        for msg in media_events {
+            self.push_log(year, msg);
+        }
     }
 
     /// Physical knowledge layer: decay, fire, reading, writing, copying and

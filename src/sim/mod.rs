@@ -8,6 +8,7 @@ pub mod hazards;
 pub mod institutions;
 pub mod knowledge;
 pub mod language;
+pub mod media;
 pub mod persistence;
 pub mod planet;
 pub mod proto_language;
