@@ -216,6 +216,15 @@ impl TradeCargo {
 }
 
 #[derive(Clone, Debug)]
+pub struct PendingOffer {
+    pub from_tribe: u32,
+    pub to_tribe: u32,
+    pub value: i16,
+    pub topic: Concept,
+    pub created_day: f64,
+}
+
+#[derive(Clone, Debug)]
 pub struct TradeCaravan {
     pub id: u32,
     pub from_tribe: u32,
@@ -301,6 +310,7 @@ pub struct CivilizationSystem {
     pub relations: Vec<TribeRelation>,
     pub social_stats: SocialStats,
     pub social_log: VecDeque<String>,
+    pub pending_offers: Vec<PendingOffer>,
     social_cooldown: f32,
     last_utterance: Option<Utterance>,
 }
@@ -327,6 +337,7 @@ impl CivilizationSystem {
             relations: Vec::new(),
             social_stats: SocialStats::default(),
             social_log: VecDeque::with_capacity(40),
+            pending_offers: Vec::new(),
             social_cooldown: 2.0,
             last_utterance: None,
         }
@@ -966,6 +977,51 @@ impl CivilizationSystem {
             self.social_cooldown = 3.0;
         }
 
+        // A counteroffer waits at least one social tick, then the receiving
+        // tribe evaluates it against its actual food and trust.
+        if ready && !self.pending_offers.is_empty() {
+            let now_day = year * 365.25;
+            let pending = std::mem::take(&mut self.pending_offers);
+            let mut keep = Vec::new();
+            for p in pending {
+                if now_day - p.created_day < 1.0 {
+                    keep.push(p);
+                    continue;
+                }
+                let fi = self.tribes.iter().position(|t| t.id == p.from_tribe);
+                let ti = self.tribes.iter().position(|t| t.id == p.to_tribe);
+                if let (Some(fi), Some(ti)) = (fi, ti) {
+                    let trust = self.get_relation(p.from_tribe, p.to_tribe).trust;
+                    let accept = self.tribes[ti].food_stock < 45.0
+                        || trust > 0.52
+                        || self.rng.gen_bool(0.30);
+                    if accept {
+                        let give = self.tribes[fi].food_stock.min(p.value as f32);
+                        if give > 0.5 {
+                            self.tribes[fi].food_stock -= give;
+                            self.tribes[ti].food_stock =
+                                (self.tribes[ti].food_stock + give).min(4000.0);
+                            let t =
+                                (self.get_relation(p.from_tribe, p.to_tribe).trust + 0.10).min(1.0);
+                            self.relation_mut(p.from_tribe, p.to_tribe).trust = t;
+                            self.social_stats.negotiations += 1;
+                            let a = self.tribes[fi].name.clone();
+                            let b = self.tribes[ti].name.clone();
+                            self.push_social(
+                                year,
+                                format!("🤝 {} accepted {}'s counteroffer: {:.0} food", b, a, give),
+                            );
+                        }
+                    } else {
+                        let a = self.tribes[fi].name.clone();
+                        let b = self.tribes[ti].name.clone();
+                        self.push_social(year, format!("{} rejected {}'s counteroffer", b, a));
+                    }
+                }
+            }
+            self.pending_offers = keep;
+        }
+
         // Wills are processed before death so a citizen can dispose of an
         // estate deliberately. This is not a UI event: wealth and goods move.
         let mut will_msgs: Vec<String> = Vec::new();
@@ -1375,8 +1431,27 @@ impl CivilizationSystem {
             // A reply is a second speech act, not a UI toast. It creates a
             // two-turn exchange and transfers the reply words back.
             if comprehension > 0.22 {
+                let mut reply_value = 0i16;
                 let reply_act = match act {
-                    SpeechAct::Offer | SpeechAct::Gift => {
+                    SpeechAct::Offer => {
+                        if accepted {
+                            SpeechAct::Accept
+                        } else {
+                            // Counteroffer: cheaper, and evaluated on a later
+                            // social tick instead of being rejected forever.
+                            let counter = ((value as f32) * 0.7).max(1.0) as i16;
+                            self.pending_offers.push(PendingOffer {
+                                from_tribe: to_id,
+                                to_tribe: from_id,
+                                value: counter,
+                                topic,
+                                created_day: year * 365.25,
+                            });
+                            reply_value = counter;
+                            SpeechAct::Offer
+                        }
+                    }
+                    SpeechAct::Gift => {
                         if accepted {
                             SpeechAct::Accept
                         } else {
@@ -1417,7 +1492,7 @@ impl CivilizationSystem {
                     act: reply_act,
                     topic,
                     object: reply_obj,
-                    value: 0,
+                    value: reply_value,
                     comprehension: 0.0,
                     words: [rw0, rw1, rw2],
                 };

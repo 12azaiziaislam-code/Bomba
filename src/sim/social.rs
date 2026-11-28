@@ -287,6 +287,7 @@ pub struct SocialStats {
     pub wills: u64,
     pub teachings: u64,
     pub raids: u64,
+    pub negotiations: u64,
     pub shared_terms: f32,
 }
 

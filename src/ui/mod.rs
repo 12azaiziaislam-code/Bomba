@@ -1277,9 +1277,10 @@ impl GenesisApp {
             ui.separator();
             let stats = self.sim.civ.social_stats;
             ui.small(format!(
-                "Utterances {} | understood {} | wars {} | truces {} | gifts {} | teachings {} | wills {} | raids {}",
+                "Utterances {} | understood {} | wars {} | truces {} | gifts {} | teachings {} | wills {} | raids {} | negotiated {} | pending {}",
                 stats.utterances, stats.understood, stats.wars, stats.peaces,
-                stats.gifts, stats.teachings, stats.wills, stats.raids
+                stats.gifts, stats.teachings, stats.wills, stats.raids,
+                stats.negotiations, self.sim.civ.pending_offers.len()
             ));
             ui.small(format!(
                 "Shared vocabulary across neighbours: {:.0}%",
