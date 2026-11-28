@@ -25,7 +25,7 @@ use crate::sim::Simulation;
 use eframe::egui::{
     self, Color32, ColorImage, Pos2, Rect, RichText, Stroke, TextureHandle, TextureOptions, Vec2,
 };
-use glam::DVec2;
+use glam::{DVec2, Vec3};
 use menu::MenuSettings;
 use outfit_variants::Season;
 use pixel_sprites::SpriteAtlas;
@@ -84,6 +84,9 @@ pub struct GenesisApp {
     // Solar system camera
     solar_center: DVec2,
     solar_zoom: f64,
+    /// Smoothed camera targets so panning and zooming ease instead of snapping.
+    solar_center_target: DVec2,
+    solar_zoom_target: f64,
     follow_earth: bool,
     selected_body_idx: Option<usize>,
 
@@ -161,6 +164,8 @@ impl GenesisApp {
             inspector_tab: InspectorTab::Entity,
             solar_center: DVec2::ZERO,
             solar_zoom: 120.0,
+            solar_center_target: DVec2::ZERO,
+            solar_zoom_target: 120.0,
             follow_earth: false,
             selected_body_idx: Some(3),
             earth_center: Vec2::new(GRID_W as f32 * 0.5, GRID_H as f32 * 0.5),
@@ -272,7 +277,9 @@ impl GenesisApp {
     fn enter_solar_system(&mut self) {
         self.view_mode = ViewMode::SolarSystem;
         self.solar_zoom = 130.0;
+        self.solar_zoom_target = 130.0;
         self.solar_center = DVec2::ZERO;
+        self.solar_center_target = DVec2::ZERO;
         self.follow_earth = false;
     }
 
@@ -3860,30 +3867,73 @@ impl GenesisApp {
     }
 
     fn render_solar_system(&mut self, ui: &mut egui::Ui, rect: Rect, response: &egui::Response) {
-        if self.follow_earth {
-            self.solar_center = self.sim.solar.earth_pos();
+        let dt = ui.ctx().input(|i| i.stable_dt).clamp(0.001, 0.1);
+        let center_screen = rect.center();
+
+        // --- Smooth, cursor-anchored camera --------------------------------
+        if response.hovered() {
+            let scroll = ui.ctx().input(|i| i.smooth_scroll_delta.y);
+            if scroll.abs() > 0.1 {
+                let before = self.solar_zoom_target;
+                let factor = (1.0 + scroll as f64 * 0.0025).clamp(0.75, 1.35);
+                let after = (before * factor).clamp(34.0, 1400.0);
+                if let Some(ptr) = response.hover_pos() {
+                    let anchor = DVec2::new(
+                        (ptr.x - center_screen.x) as f64,
+                        (ptr.y - center_screen.y) as f64,
+                    );
+                    // Keep the world point under the cursor stationary.
+                    self.solar_center_target +=
+                        anchor * (1.0 / before - 1.0 / after);
+                }
+                self.solar_zoom_target = after;
+                if self.solar_zoom_target > 850.0 {
+                    let earth_pos = self.sim.solar.earth_pos();
+                    if (self.solar_center_target - earth_pos).length() < 0.30 {
+                        self.enter_earth_surface();
+                        return;
+                    }
+                }
+            }
         }
         if response.dragged() {
             self.follow_earth = false;
             let delta = response.drag_delta();
-            self.solar_center.x -= (delta.x as f64) / self.solar_zoom;
-            self.solar_center.y -= (delta.y as f64) / self.solar_zoom;
+            self.solar_center_target.x -= (delta.x as f64) / self.solar_zoom_target;
+            self.solar_center_target.y -= (delta.y as f64) / self.solar_zoom_target;
         }
-        if response.hovered() {
-            let scroll = ui.ctx().input(|i| i.smooth_scroll_delta.y);
-            if scroll.abs() > 0.1 {
-                let factor = (1.0 + scroll as f64 * 0.0025).clamp(0.75, 1.35);
-                self.solar_zoom = (self.solar_zoom * factor).clamp(30.0, 1200.0);
-                let earth_pos = self.sim.solar.earth_pos();
-                if self.solar_zoom > 850.0 && (self.solar_center - earth_pos).length() < 0.45 {
-                    self.enter_earth_surface();
-                    return;
-                }
-            }
+        if self.follow_earth {
+            self.solar_center_target = self.sim.solar.earth_pos();
         }
+        // Exponential smoothing is frame-rate independent and bounded.
+        let ease = (1.0 - (-dt as f64 * 14.0).exp()).clamp(0.0, 1.0);
+        self.solar_zoom += (self.solar_zoom_target - self.solar_zoom) * ease;
+        self.solar_center += (self.solar_center_target - self.solar_center) * ease;
+        let zoom = self.solar_zoom;
 
         let painter = ui.painter_at(rect);
-        let center_screen = rect.center();
+
+        // Deep-space backdrop with a faint galactic band.
+        painter.rect_filled(rect, 0.0, Color32::from_rgb(3, 5, 11));
+        let band_dir = Vec2::new(0.82, -0.57);
+        let band_n = Vec2::new(-band_dir.y, band_dir.x);
+        for k in 0..10 {
+            let off = (k as f32 - 4.5) * 9.0;
+            let a = (26.0 - (k as f32 - 4.5).abs() * 4.5).clamp(4.0, 22.0) as u8;
+            let c = center_screen + band_n * off;
+            let pts = vec![
+                c - band_dir * rect.width() * 0.8 - band_n * 14.0,
+                c + band_dir * rect.width() * 0.8 - band_n * 14.0,
+                c + band_dir * rect.width() * 0.8 + band_n * 14.0,
+                c - band_dir * rect.width() * 0.8 + band_n * 14.0,
+            ];
+            painter.add(egui::Shape::convex_polygon(
+                pts,
+                Color32::from_rgba_unmultiplied(120, 140, 210, a),
+                Stroke::NONE,
+            ));
+        }
+
         for &(sx, sy, r, alpha) in &self.stars {
             let p = Pos2::new(
                 rect.left() + sx * rect.width(),
@@ -3895,35 +3945,78 @@ impl GenesisApp {
         }
 
         let world_to_screen = |w: DVec2| -> Pos2 {
-            let rel = (w - self.solar_center) * self.solar_zoom;
+            let rel = (w - self.solar_center) * zoom;
             Pos2::new(
                 center_screen.x + rel.x as f32,
                 center_screen.y + rel.y as f32,
             )
         };
 
-        for body in &self.sim.solar.bodies {
+        let sun_world = self.sim.solar.bodies[0].pos;
+        let sun_screen = world_to_screen(sun_world);
+
+        // --- Orbit paths (subtle ellipses, highlighted for selection) -------
+        let mut orbit_points = Vec::with_capacity(160);
+        for (i, body) in self.sim.solar.bodies.iter().enumerate() {
             if body.orbit_radius <= 0.0 {
+                continue;
+            }
+            if body.kind == BodyKind::Moon && zoom < 190.0 && self.selected_body_idx != Some(i) {
                 continue;
             }
             let parent_pos = match body.parent_id {
                 Some(pid) => self.sim.solar.bodies[pid].pos,
                 None => DVec2::ZERO,
             };
-            let p_screen = world_to_screen(parent_pos);
-            let r_px = (body.orbit_radius * self.solar_zoom) as f32;
-            let ring_col = if body.name == "Earth" {
-                Color32::from_rgba_unmultiplied(80, 170, 255, 75)
+            let selected = self.selected_body_idx == Some(i);
+            let r_px = (body.orbit_radius * zoom) as f32;
+            if r_px < 2.0 {
+                continue;
+            }
+            let segments = (48.0 + r_px * 0.12).clamp(48.0, 240.0) as usize;
+            orbit_points.clear();
+            for k in 0..=segments {
+                let ang = k as f64 / segments as f64 * std::f64::consts::TAU;
+                let r = body.visual_radius_at(ang);
+                let wp = parent_pos + DVec2::new(ang.cos(), ang.sin()) * r;
+                let sp = world_to_screen(wp);
+                // Skip off-screen orbit work early once we leave the viewport.
+                orbit_points.push(sp);
+            }
+            let (col, w) = if selected {
+                (Color32::from_rgba_unmultiplied(120, 220, 255, 190), 1.7)
+            } else if body.name == "Earth" {
+                (Color32::from_rgba_unmultiplied(86, 166, 255, 110), 1.2)
+            } else if body.kind == BodyKind::Moon {
+                (Color32::from_rgba_unmultiplied(150, 160, 190, 70), 0.9)
             } else {
-                Color32::from_rgba_unmultiplied(130, 145, 180, 38)
+                (Color32::from_rgba_unmultiplied(130, 148, 182, 58), 1.0)
             };
-            painter.circle_stroke(p_screen, r_px, Stroke::new(1.0, ring_col));
+            painter.add(egui::Shape::line(orbit_points.clone(), Stroke::new(w, col)));
         }
 
+        // Gas-giant moon orbits appear only when zoomed close.
+        if zoom > 320.0 {
+            for sat in &self.sim.solar.satellites {
+                let parent = &self.sim.solar.bodies[sat.parent_id];
+                let r_px = (sat.orbit_radius * zoom) as f32;
+                if r_px < 5.0 {
+                    continue;
+                }
+                let c = world_to_screen(parent.pos);
+                painter.circle_stroke(
+                    c,
+                    r_px,
+                    Stroke::new(0.8, Color32::from_rgba_unmultiplied(160, 170, 200, 42)),
+                );
+            }
+        }
+
+        // --- Asteroid belt --------------------------------------------------
         for ast in &self.sim.solar.asteroids {
             let pos = DVec2::new(ast.angle.cos(), ast.angle.sin()) * ast.orbit_radius;
             let sp = world_to_screen(pos);
-            if rect.contains(sp) {
+            if rect.expand(4.0).contains(sp) {
                 painter.rect_filled(
                     Rect::from_center_size(sp, Vec2::splat(ast.size * 1.4)),
                     0.0,
@@ -3933,82 +4026,148 @@ impl GenesisApp {
         }
 
         let atlas = self.atlas.as_ref();
-        let mut clicked_body = None;
+        let mut clicked_body: Option<usize> = None;
         let click_pos = if response.clicked() {
             response.interact_pointer_pos()
         } else {
             None
         };
+        let hover_pos = response.hover_pos();
+        let mut label_candidates: Vec<(u8, Pos2, String, Color32)> = Vec::new();
 
         for (i, body) in self.sim.solar.bodies.iter().enumerate() {
             let sp = world_to_screen(body.pos);
-            let radius_px = ((body.visual_radius * self.solar_zoom) as f32).max(
-                if body.kind == BodyKind::Moon {
-                    4.5
+            let radius_px = ((body.visual_radius * zoom) as f32).max(match body.kind {
+                BodyKind::Star => 16.0,
+                BodyKind::Moon => {
+                    if zoom > 260.0 {
+                        2.8
+                    } else {
+                        2.0
+                    }
+                }
+                _ => 4.0,
+            });
+
+            let sun_dir = {
+                let d = sun_screen - sp;
+                if d.length_sq() > 1.0 {
+                    d.normalized()
                 } else {
-                    7.0
-                },
-            );
+                    Vec2::new(-1.0, 0.0)
+                }
+            };
 
             if body.kind == BodyKind::Star {
-                painter.circle_filled(
-                    sp,
-                    radius_px * 1.9,
-                    Color32::from_rgba_unmultiplied(255, 190, 60, 25),
+                // Animated corona: layered translucent shells plus soft rays.
+                let pulse = 1.0 + 0.03 * (self.anim_time * 1.3).sin();
+                for (k, a) in [(2.6, 12u8), (1.95, 26), (1.45, 58), (1.18, 120)] {
+                    painter.circle_filled(
+                        sp,
+                        radius_px * k * pulse,
+                        Color32::from_rgba_unmultiplied(255, 196 + a / 4, 90, a),
+                    );
+                }
+                for ray in 0..12 {
+                    let ang = ray as f32 / 12.0 * std::f32::consts::TAU
+                        + self.anim_time * 0.07;
+                    let len = radius_px * (1.5 + 0.9 * ((self.anim_time * 0.6 + ray as f32).sin() * 0.5 + 0.5));
+                    painter.line_segment(
+                        [
+                            sp + Vec2::new(ang.cos(), ang.sin()) * radius_px * 1.05,
+                            sp + Vec2::new(ang.cos(), ang.sin()) * len,
+                        ],
+                        Stroke::new(1.2, Color32::from_rgba_unmultiplied(255, 205, 110, 28)),
+                    );
+                }
+            }
+
+            // Saturn's rings: a squashed ellipse drawn behind the disc.
+            if body.has_rings {
+                let tilt = body.axial_tilt_deg.to_radians();
+                let squash = (0.34 + 0.12 * tilt.sin().abs()).clamp(0.2, 0.6);
+                let mut ring_pts = Vec::with_capacity(65);
+                for k in 0..=64 {
+                    let a = k as f32 / 64.0 * std::f32::consts::TAU;
+                    ring_pts.push(
+                        sp + Vec2::new(a.cos() * radius_px * 2.15, a.sin() * radius_px * 2.15 * squash),
+                    );
+                }
+                painter.add(egui::Shape::line(
+                    ring_pts,
+                    Stroke::new(
+                        (radius_px * 0.16).max(1.6),
+                        Color32::from_rgba_unmultiplied(222, 202, 154, 150),
+                    ),
+                ));
+                let mut inner_pts = Vec::with_capacity(49);
+                for k in 0..=48 {
+                    let a = k as f32 / 48.0 * std::f32::consts::TAU;
+                    inner_pts.push(
+                        sp + Vec2::new(a.cos() * radius_px * 1.72, a.sin() * radius_px * 1.72 * squash),
+                    );
+                }
+                painter.add(egui::Shape::line(
+                    inner_pts,
+                    Stroke::new(
+                        (radius_px * 0.08).max(1.0),
+                        Color32::from_rgba_unmultiplied(180, 162, 124, 110),
+                    ),
+                ));
+            }
+
+            let tex = atlas.map(|at| at.planets[i].id());
+            solar_shaded_disc(
+                &painter,
+                tex,
+                sp,
+                radius_px,
+                sun_dir,
+                body.color,
+                Color32::WHITE,
+            );
+
+            // Live Mars terraforming pixel-art ocean & vegetation overlay.
+            if let (Some(at), true) = (atlas, body.name == "Mars") {
+                let terra = self.sim.space.mars_terraforming();
+                if terra > 0.04 {
+                    let a = (terra.min(1.0) * 190.0) as u8;
+                    painter.image(
+                        at.mars_terra_overlay.id(),
+                        Rect::from_center_size(sp, Vec2::splat(radius_px * 2.0)),
+                        UV_NORMAL,
+                        Color32::from_rgba_unmultiplied(255, 255, 255, a),
+                    );
+                }
+            }
+
+            // Axial tilt hint: a subtle spin-axis line when the body is large.
+            if radius_px > 7.0 && body.kind != BodyKind::Star {
+                let (ax, ay) = body.axis_hint();
+                let half = radius_px * 1.28;
+                painter.line_segment(
+                    [
+                        sp + Vec2::new(-ax, -ay) * half,
+                        sp + Vec2::new(ax, ay) * half * 0.55,
+                    ],
+                    Stroke::new(1.0, Color32::from_rgba_unmultiplied(220, 235, 255, 70)),
                 );
                 painter.circle_filled(
-                    sp,
-                    radius_px * 1.35,
-                    Color32::from_rgba_unmultiplied(255, 210, 80, 65),
+                    sp + Vec2::new(-ax, -ay) * half,
+                    1.4,
+                    Color32::from_rgba_unmultiplied(220, 235, 255, 110),
                 );
             }
 
-            if let Some(at) = atlas {
-                // Draw back half of Saturn's pixel rings
-                if body.has_rings {
-                    painter.circle_stroke(
-                        sp,
-                        radius_px * 1.75,
-                        Stroke::new(
-                            (radius_px * 0.22).max(1.8),
-                            Color32::from_rgba_unmultiplied(218, 198, 150, 145),
-                        ),
-                    );
-                    painter.circle_stroke(
-                        sp,
-                        radius_px * 1.42,
-                        Stroke::new(
-                            (radius_px * 0.14).max(1.2),
-                            Color32::from_rgba_unmultiplied(185, 165, 125, 125),
-                        ),
-                    );
-                }
-                let p_sz = Vec2::splat(radius_px * 2.35);
-                painter.image(
-                    at.planets[i].id(),
-                    Rect::from_center_size(sp, p_sz),
-                    UV_NORMAL,
-                    Color32::WHITE,
-                );
-
-                // Live Mars Terraforming pixel-art ocean & vegetation overlay!
-                if body.name == "Mars" {
-                    let terra = self.sim.space.mars_terraforming();
-                    if terra > 0.04 {
-                        let a = (terra.min(1.0) * 230.0) as u8;
-                        painter.image(
-                            at.mars_terra_overlay.id(),
-                            Rect::from_center_size(sp, p_sz),
-                            UV_NORMAL,
-                            Color32::from_rgba_unmultiplied(255, 255, 255, a),
-                        );
-                    }
-                }
-            } else {
-                painter.circle_filled(
+            // Hover / focus ring.
+            let hovered = hover_pos
+                .map(|hp| hp.distance(sp) <= radius_px + 9.0)
+                .unwrap_or(false);
+            if hovered && self.selected_body_idx != Some(i) {
+                painter.circle_stroke(
                     sp,
-                    radius_px,
-                    Color32::from_rgb(body.color[0], body.color[1], body.color[2]),
+                    radius_px + 5.0,
+                    Stroke::new(1.2, Color32::from_rgba_unmultiplied(210, 230, 255, 90)),
                 );
             }
 
@@ -4041,23 +4200,38 @@ impl GenesisApp {
                 painter.circle_stroke(
                     sp,
                     radius_px + 7.0,
-                    Stroke::new(1.5, Color32::from_rgb(120, 230, 255)),
+                    Stroke::new(1.6, Color32::from_rgb(120, 230, 255)),
                 );
+                // Small selection ticks make the focus state read at a glance.
+                for k in 0..4 {
+                    let a = k as f32 * std::f32::consts::FRAC_PI_2
+                        + std::f32::consts::FRAC_PI_4;
+                    let d = Vec2::new(a.cos(), a.sin());
+                    painter.line_segment(
+                        [sp + d * (radius_px + 9.0), sp + d * (radius_px + 13.0)],
+                        Stroke::new(1.4, Color32::from_rgb(120, 230, 255)),
+                    );
+                }
             }
-            if body.kind != BodyKind::Moon || self.solar_zoom > 180.0 || body_col_count > 0 {
+
+            if body.kind != BodyKind::Moon || zoom > 210.0 || body_col_count > 0 {
                 let lbl = if body_col_count > 0 {
-                    format!("{} [{} Col]", body.name, body_col_count)
+                    format!("{}  [{}]", body.name, body_col_count)
                 } else {
                     body.name.to_string()
                 };
-                painter.text(
-                    sp + Vec2::new(0.0, radius_px + 10.0),
-                    egui::Align2::CENTER_TOP,
-                    lbl,
-                    egui::FontId::proportional(12.0),
-                    Color32::from_gray(225),
-                );
+                let (prio, col) = if Some(i) == self.selected_body_idx {
+                    (0u8, Color32::from_rgb(150, 240, 255))
+                } else if body.kind == BodyKind::Star {
+                    (4, Color32::from_rgb(255, 224, 160))
+                } else if body.kind == BodyKind::Moon {
+                    (3, Color32::from_rgb(200, 206, 216))
+                } else {
+                    (2, Color32::from_rgb(225, 232, 244))
+                };
+                label_candidates.push((prio, sp + Vec2::new(0.0, radius_px + 9.0), lbl, col));
             }
+
             if let Some(cp) = click_pos {
                 if cp.distance(sp) <= (radius_px + 10.0) {
                     clicked_body = Some(i);
@@ -4065,7 +4239,33 @@ impl GenesisApp {
             }
         }
 
-        // Pixel-art Spacecrafts flying between worlds
+        // --- Gas-giant moons -------------------------------------------------
+        for sat in &self.sim.solar.satellites {
+            let sp = world_to_screen(sat.pos);
+            if !rect.expand(20.0).contains(sp) {
+                continue;
+            }
+            let r = ((sat.visual_radius * zoom) as f32).max(1.3);
+            let sun_dir = {
+                let d = sun_screen - sp;
+                if d.length_sq() > 1.0 {
+                    d.normalized()
+                } else {
+                    Vec2::new(-1.0, 0.0)
+                }
+            };
+            solar_shaded_disc(&painter, None, sp, r, sun_dir, sat.color, Color32::WHITE);
+            if zoom > 520.0 {
+                label_candidates.push((
+                    5,
+                    sp + Vec2::new(0.0, r + 5.0),
+                    sat.name.to_string(),
+                    Color32::from_rgba_unmultiplied(190, 198, 212, 210),
+                ));
+            }
+        }
+
+        // --- Spacecraft in transit ------------------------------------------
         for ship in &self.sim.space.ships_in_transit {
             let sp = world_to_screen(ship.pos);
             let tp = world_to_screen(self.sim.solar.bodies[ship.target_body_idx].pos);
@@ -4098,6 +4298,26 @@ impl GenesisApp {
             );
         }
 
+        // --- De-cluttered labels --------------------------------------------
+        // Draw high-priority labels first and skip any that would collide.
+        label_candidates.sort_by_key(|(prio, _, _, _)| *prio);
+        let mut placed: Vec<Rect> = Vec::new();
+        for (_, pos, text, col) in label_candidates {
+            let width = text.chars().count() as f32 * 6.4 + 6.0;
+            let r = Rect::from_center_size(pos, Vec2::new(width, 14.0));
+            if placed.iter().any(|p| p.intersects(r)) {
+                continue;
+            }
+            placed.push(r);
+            painter.text(
+                pos,
+                egui::Align2::CENTER_TOP,
+                text,
+                egui::FontId::proportional(12.0),
+                col,
+            );
+        }
+
         if let Some(idx) = clicked_body {
             if self.selected_body_idx == Some(idx) {
                 if idx == self.sim.solar.earth_index {
@@ -4112,7 +4332,6 @@ impl GenesisApp {
             self.selected_body_idx = Some(idx);
         }
     }
-
     fn render_earth_surface(&mut self, ui: &mut egui::Ui, rect: Rect, response: &egui::Response) {
         if response.dragged() {
             self.follow_selected_being = false;
@@ -4476,7 +4695,160 @@ impl GenesisApp {
                 self.offworld_zoom,
             );
         }
+
+        // Landing-site beacons drawn on top of the surface sprite layer so the
+        // surveyed pads stay legible at every zoom level.
+        let body_name = self
+            .sim
+            .solar
+            .bodies
+            .get(self.surface_body_idx)
+            .map(|b| b.name)
+            .unwrap_or("World");
+        let sites = self.sim.space.landing_sites(self.surface_body_idx);
+        for (n, site) in sites.iter().enumerate() {
+            let pos = Pos2::new(
+                map_rect.left() + site.x as f32 * self.offworld_zoom,
+                map_rect.top() + site.y as f32 * self.offworld_zoom,
+            );
+            if !rect.expand(20.0).contains(pos) {
+                continue;
+            }
+            let rad = (self.offworld_zoom * 2.6).clamp(4.0, 13.0);
+            painter.circle_filled(
+                pos,
+                rad,
+                Color32::from_rgba_unmultiplied(80, 220, 150, 40),
+            );
+            painter.circle_stroke(
+                pos,
+                rad,
+                Stroke::new(1.4, Color32::from_rgb(140, 250, 190)),
+            );
+            painter.circle_filled(pos, (rad * 0.22).max(1.2), Color32::from_rgb(235, 255, 244));
+            painter.text(
+                pos + Vec2::new(0.0, -rad - 3.0),
+                egui::Align2::CENTER_BOTTOM,
+                format!("{} {}", n + 1, site.name),
+                egui::FontId::proportional(10.0),
+                Color32::from_rgb(190, 255, 215),
+            );
+        }
+
+        // A compact survey caption keeps the surface view self-explanatory.
+        let terra = self.sim.space.body_terraforming(self.surface_body_idx);
+        let stage = crate::sim::planet::OffworldMap::terraform_stage(terra);
+        let caption = format!(
+            "{}  ·  {}  ·  {} landing sites  ·  terraform {:.0}%",
+            body_name,
+            stage.name(),
+            sites.len(),
+            terra * 100.0
+        );
+        let cap_pos = Pos2::new(rect.left() + 10.0, rect.top() + 8.0);
+        let galley = painter.layout_no_wrap(
+            caption,
+            egui::FontId::proportional(11.0),
+            Color32::from_rgb(215, 226, 240),
+        );
+        painter.rect_filled(
+            Rect::from_min_size(
+                cap_pos - Vec2::new(5.0, 3.0),
+                galley.size() + Vec2::new(10.0, 6.0),
+            ),
+            4.0,
+            Color32::from_rgba_unmultiplied(8, 12, 20, 170),
+        );
+        painter.galley(cap_pos, galley, Color32::from_rgb(215, 226, 240));
     }
+}
+
+/// Draw a planet/lunar disc with a per-vertex terminator. Textured bodies use
+/// the sprite atlas; untextured bodies fall back to their albedo colour. The
+/// lighting model is a soft Lambert term with limb darkening, so the lit side
+/// always faces the Sun and the far side falls into shadow.
+fn solar_shaded_disc(
+    painter: &egui::Painter,
+    texture: Option<egui::TextureId>,
+    center: Pos2,
+    radius: f32,
+    sun_dir: Vec2,
+    color: [u8; 3],
+    tint: Color32,
+) {
+    let radius = radius.max(0.6);
+    let mut mesh = egui::Mesh::default();
+    let segments = (radius * 1.4).clamp(16.0, 56.0) as usize;
+
+    // Light direction in view space, biased toward the camera so the disc keeps
+    // a believable lit hemisphere rather than a flat sticker.
+    let sun3 = {
+        let v = Vec3::new(sun_dir.x, sun_dir.y, 0.55).normalize();
+        v
+    };
+    let ambient = 0.16f32;
+    let diffuse = 0.92f32;
+    let shade = |n: Vec3| -> Color32 {
+        let l = (ambient + diffuse * n.dot(sun3).max(0.0)).clamp(0.0, 1.15);
+        let base = if texture.is_some() {
+            (l * 255.0).clamp(0.0, 255.0)
+        } else {
+            l.clamp(0.0, 1.3)
+        };
+        if texture.is_some() {
+            Color32::from_rgba_unmultiplied(
+                (base * tint.r() as f32 / 255.0) as u8,
+                (base * tint.g() as f32 / 255.0) as u8,
+                (base * tint.b() as f32 / 255.0) as u8,
+                tint.a(),
+            )
+        } else {
+            Color32::from_rgba_unmultiplied(
+                (color[0] as f32 * base).clamp(0.0, 255.0) as u8,
+                (color[1] as f32 * base).clamp(0.0, 255.0) as u8,
+                (color[2] as f32 * base).clamp(0.0, 255.0) as u8,
+                tint.a(),
+            )
+        }
+    };
+
+    if let Some(tex) = texture {
+        mesh.texture_id = tex;
+    }
+    let center_uv = if texture.is_some() {
+        Pos2::new(0.5, 0.5)
+    } else {
+        egui::epaint::WHITE_UV
+    };
+    let center_normal = Vec3::new(0.0, 0.0, 1.0);
+    mesh.vertices.push(egui::epaint::Vertex {
+        pos: center,
+        uv: center_uv,
+        color: shade(center_normal),
+    });
+
+    for k in 0..=segments {
+        let a = k as f32 / segments as f32 * std::f32::consts::TAU;
+        let (s, c) = a.sin_cos();
+        let n = Vec3::new(c, s, 0.72).normalize();
+        let pos = center + Vec2::new(c, s) * radius;
+        let uv = if texture.is_some() {
+            Pos2::new(0.5 + c * 0.5, 0.5 + s * 0.5)
+        } else {
+            egui::epaint::WHITE_UV
+        };
+        mesh.vertices.push(egui::epaint::Vertex {
+            pos,
+            uv,
+            color: shade(n),
+        });
+    }
+    for k in 0..segments {
+        let a = 1 + k as u32;
+        let b = 1 + (k as u32 + 1) % segments as u32;
+        mesh.add_triangle(0, a, b);
+    }
+    painter.add(egui::Shape::mesh(mesh));
 }
 
 fn draw_neural_graph(ui: &mut egui::Ui, brain: &NeuralBrain) {

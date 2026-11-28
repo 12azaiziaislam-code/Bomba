@@ -1382,6 +1382,8 @@ pub struct OffworldMap {
     pub lava: Vec<f32>,
     /// Bitmask of `FEATURE_*` flags.
     pub feature: Vec<u8>,
+    /// 0..1 atmospheric cloud/haze veil drawn over the surface (Venus, Titan).
+    pub cloud: Vec<f32>,
     pub atmosphere: f32,
     /// Deterministic, hazard-aware sites suitable for a first landing.
     pub landing_sites: Vec<OffworldSite>,
@@ -1401,6 +1403,7 @@ impl OffworldMap {
         let mut ore = vec![0.0f32; len];
         let mut lava = vec![0.0f32; len];
         let mut feature = vec![0u8; len];
+        let mut cloud = vec![0.0f32; len];
 
         for y in 0..OFFWORLD_H {
             let lat = (y as f32 / (OFFWORLD_H - 1) as f32) * 2.0 - 1.0;
@@ -1555,6 +1558,24 @@ impl OffworldMap {
                 lava[idx] = lava_v.clamp(0.0, 1.0);
                 ore[idx] = ore_v.clamp(0.0, 1.0);
                 feature[idx] = f;
+                cloud[idx] = match kind {
+                    OffworldKind::Venus => {
+                        // Banded sulfuric-acid deck: bright, slowly swirling.
+                        let swirl = fbm3(nx * 1.5, ny * 4.2, nz * 1.5, s ^ 0x0C0D, 3);
+                        let band = ((lat * 9.0 + swirl * 3.4).sin() * 0.5 + 0.5)
+                            .clamp(0.0, 1.0);
+                        (0.42 + 0.48 * (0.5 * band + 0.5 * swirl)).clamp(0.0, 1.0)
+                    }
+                    OffworldKind::Titan => {
+                        // Thick orange photochemical haze, thinner at the poles.
+                        (0.30 + detail * 0.30) * (1.0 - lat_abs * 0.35)
+                    }
+                    OffworldKind::Mars => {
+                        // Occasional thin dust veil, mostly equatorial.
+                        0.05 + 0.05 * (1.0 - lat_abs)
+                    }
+                    _ => 0.0,
+                };
             }
         }
 
@@ -1669,6 +1690,7 @@ impl OffworldMap {
             ore,
             lava,
             feature,
+            cloud,
             atmosphere: (kind.atmosphere_density() + p.seed_atmo * 0.2).clamp(0.0, 1.0),
             landing_sites,
             resources,
@@ -1714,6 +1736,7 @@ impl OffworldMap {
                     self.lava[idx],
                     self.ore[idx],
                     self.feature[idx],
+                    self.cloud[idx],
                     lat_abs,
                     self.atmosphere,
                     tf,
@@ -1749,6 +1772,10 @@ impl OffworldMap {
         if overlay == OffworldOverlay::LandingSites {
             for site in &self.landing_sites {
                 paint_landing_marker(&mut out, site);
+            }
+        } else if overlay == OffworldOverlay::Resources {
+            for site in &self.resources {
+                paint_resource_marker(&mut out, site);
             }
         }
 
@@ -2110,6 +2137,7 @@ fn render_surface_pixel(
     lava: f32,
     ore: f32,
     feature: u8,
+    cloud: f32,
     lat_abs: f32,
     atmosphere: f32,
     tf: f32,
@@ -2128,18 +2156,21 @@ fn render_surface_pixel(
         base = scale3(base, 1.16);
     }
 
-    // Dune seas show wind-aligned striations.
+    // Dune seas show wind-aligned striations with crest highlights.
     if feature & FEATURE_DUNE != 0 {
-        let stripe = ((x as f32 * 0.92
+        let wave = (x as f32 * 0.92
             + y as f32 * 0.31
             + 1.5 * (x as f32 * 0.08).sin())
-        .sin()
-            * 6.0) as i32;
+        .sin();
+        let stripe = (wave * 7.0) as i32;
         base = [
             (base[0] as i32 + stripe).clamp(0, 255) as u8,
             (base[1] as i32 + stripe).clamp(0, 255) as u8,
             (base[2] as i32 + stripe).clamp(0, 255) as u8,
         ];
+        if wave > 0.72 {
+            base = blend3(base, [230, 196, 150], 0.14);
+        }
     }
 
     // Ice shells, caps and volatile-rich crater floors.
@@ -2152,8 +2183,22 @@ fn render_surface_pixel(
     if feature & FEATURE_RIDGE != 0 {
         if kind == OffworldKind::Europa && tf > 0.10 {
             base = blend3(base, water_tint(kind), (0.25 + tf * 0.45).min(0.8));
+        } else if kind == OffworldKind::Europa {
+            // Double ridge: bright crest with a shadowed fracture beside it.
+            base = blend3(base, ice_tint(kind), 0.55);
+            if (x * 7 + y * 11) % 9 < 3 {
+                base = blend3(base, [96, 126, 158], 0.35);
+            }
         } else {
             base = blend3(base, ice_tint(kind), 0.42);
+        }
+    }
+
+    // Fine chaotic fractures across Europa's ice shell.
+    if kind == OffworldKind::Europa {
+        let crack = (x as f32 * 0.19 + (y as f32 * 0.27).sin() * 3.1).sin().abs();
+        if crack > 0.94 {
+            base = blend3(base, [108, 138, 170], 0.30);
         }
     }
 
@@ -2162,9 +2207,13 @@ fn render_surface_pixel(
         base = blend3(base, [58, 34, 30], 0.46);
     }
 
-    // Titan's hydrocarbon seas.
+    // Titan's hydrocarbon seas: dark liquid with a faint wind glint.
     if feature & FEATURE_SEA != 0 {
         base = blend3(base, [26, 44, 60], 0.78);
+        let glint = (x as f32 * 0.21 + y as f32 * 0.13).sin();
+        if glint > 0.96 {
+            base = blend3(base, [96, 122, 138], 0.40);
+        }
     }
 
     // Terraforming: water first, then vegetation belts.
@@ -2198,6 +2247,21 @@ fn render_surface_pixel(
     let haze = (atmosphere * 0.12 + limb * atmosphere * 0.26).clamp(0.0, 0.55);
     if haze > 0.0 {
         base = blend3(base, haze_tint(kind), haze);
+    }
+
+    // Cloud veils: Venus' banded sulfuric deck and Titan's orange haze.
+    if cloud > 0.02 {
+        let swirl = (x as f32 * 0.035
+            + (y as f32 * 0.055).sin() * 2.6
+            + cloud * 4.0)
+            .sin()
+            * 0.5
+            + 0.5;
+        let veil = (cloud * (0.16 + 0.22 * swirl)).min(0.62);
+        base = blend3(base, haze_tint(kind), veil);
+        if kind == OffworldKind::Venus && swirl > 0.74 {
+            base = blend3(base, [250, 236, 198], 0.20 * cloud);
+        }
     }
 
     // Directional lighting with a very soft terminator.
@@ -2246,21 +2310,66 @@ fn paint_landing_marker(out: &mut [u8], site: &OffworldSite) {
     let cx = site.x * TEX_SCALE as f32;
     let cy = site.y * TEX_SCALE as f32;
     let r = 6.0f32;
-    let x0 = (cx - r - 2.0).floor().max(0.0) as usize;
-    let x1 = (cx + r + 2.0).ceil().min((OFFWORLD_TEX_W - 1) as f32) as usize;
-    let y0 = (cy - r - 2.0).floor().max(0.0) as usize;
-    let y1 = (cy + r + 2.0).ceil().min((OFFWORLD_TEX_H - 1) as f32) as usize;
+    let x0 = (cx - r - 3.0).floor().max(0.0) as usize;
+    let x1 = (cx + r + 3.0).ceil().min((OFFWORLD_TEX_W - 1) as f32) as usize;
+    let y0 = (cy - r - 3.0).floor().max(0.0) as usize;
+    let y1 = (cy + r + 3.0).ceil().min((OFFWORLD_TEX_H - 1) as f32) as usize;
     for py in y0..=y1 {
         for px in x0..=x1 {
             let dx = px as f32 - cx;
             let dy = py as f32 - cy;
             let d = (dx * dx + dy * dy).sqrt();
-            let (rgb, alpha) = if d < 1.6 {
-                ([240, 255, 244], 1.0)
-            } else if (d - r).abs() < 1.15 {
+            let (rgb, alpha) = if d < 1.7 {
+                ([244, 255, 248], 1.0)
+            } else if (d - 2.8).abs() < 0.9 {
                 ([120, 255, 166], 0.95)
-            } else if d < r + 2.5 {
+            } else if (d - r).abs() < 1.15 {
+                ([96, 240, 150], 0.90)
+            } else if (d - r - 2.4).abs() < 0.7 {
                 ([90, 210, 140], 0.35)
+            } else if d < r + 3.3 {
+                ([90, 210, 140], 0.16)
+            } else {
+                continue;
+            };
+            // Small cross-hair ticks make the pad read at a glance.
+            let tick = (dx.abs() < 0.6 && dy.abs() < 4.6) || (dy.abs() < 0.6 && dx.abs() < 4.6);
+            let (rgb, alpha) = if tick && d > 3.2 {
+                ([210, 255, 225], 0.85)
+            } else {
+                (rgb, alpha)
+            };
+            let p = (py * OFFWORLD_TEX_W + px) * 4;
+            let base = [out[p], out[p + 1], out[p + 2]];
+            let mixed = blend3(base, rgb, alpha);
+            out[p] = mixed[0];
+            out[p + 1] = mixed[1];
+            out[p + 2] = mixed[2];
+        }
+    }
+}
+
+/// Amber diamond used by the resource overlay so nodes are readable on any
+/// terrain instead of relying on noise sparkles alone.
+fn paint_resource_marker(out: &mut [u8], site: &OffworldSite) {
+    let cx = site.x * TEX_SCALE as f32;
+    let cy = site.y * TEX_SCALE as f32;
+    let r = 4.0f32;
+    let x0 = (cx - r - 1.5).floor().max(0.0) as usize;
+    let x1 = (cx + r + 1.5).ceil().min((OFFWORLD_TEX_W - 1) as f32) as usize;
+    let y0 = (cy - r - 1.5).floor().max(0.0) as usize;
+    let y1 = (cy + r + 1.5).ceil().min((OFFWORLD_TEX_H - 1) as f32) as usize;
+    for py in y0..=y1 {
+        for px in x0..=x1 {
+            let dx = (px as f32 - cx).abs();
+            let dy = (py as f32 - cy).abs();
+            let diamond = dx + dy;
+            let (rgb, alpha) = if diamond < 1.6 {
+                ([255, 250, 214], 0.95)
+            } else if (diamond - 3.6).abs() < 0.9 {
+                ([255, 200, 76], 0.92)
+            } else if diamond < 5.2 {
+                ([255, 190, 70], 0.45)
             } else {
                 continue;
             };
@@ -2451,6 +2560,7 @@ mod offworld_art_tests {
             assert_eq!(a.ore, b.ore, "{} ore", kind.name());
             assert_eq!(a.lava, b.lava, "{} lava", kind.name());
             assert_eq!(a.feature, b.feature, "{} features", kind.name());
+            assert_eq!(a.cloud, b.cloud, "{} cloud veil", kind.name());
             assert_eq!(a.landing_sites, b.landing_sites, "{} landings", kind.name());
             assert_eq!(a.resources, b.resources, "{} resources", kind.name());
             assert_eq!(
@@ -2578,6 +2688,30 @@ mod offworld_art_tests {
                 state_bytes
             );
         }
+    }
+
+    #[test]
+    fn offworld_atmospheres_and_ice_read_correctly() {
+        let venus = OffworldMap::generate(17, OffworldKind::Venus);
+        let titan = OffworldMap::generate(17, OffworldKind::Titan);
+        let moon = OffworldMap::generate(17, OffworldKind::Moon);
+        assert!(mean(&venus.cloud) > 0.35, "Venus needs a cloud deck");
+        assert!(mean(&titan.cloud) > 0.15, "Titan needs its haze");
+        assert!(mean(&moon.cloud) < 0.01, "airless Moon has no clouds");
+
+        // Polar ice is concentrated at the caps, not smeared equatorially.
+        let mars = OffworldMap::generate(17, OffworldKind::Mars);
+        let cap_rows = 20;
+        let cap: f32 = (0..cap_rows)
+            .map(|y| {
+                let row = y * OFFWORLD_W;
+                mean(&mars.ice[row..row + OFFWORLD_W])
+            })
+            .sum::<f32>()
+            / cap_rows as f32;
+        let mid = OFFWORLD_H / 2 * OFFWORLD_W;
+        let equator = mean(&mars.ice[mid..mid + OFFWORLD_W]);
+        assert!(cap > equator * 3.0, "Mars caps {cap:.2} vs equator {equator:.2}");
     }
 
     #[test]
