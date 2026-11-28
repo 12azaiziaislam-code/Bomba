@@ -1528,34 +1528,10 @@ pub fn draw_villages_and_buildings(
             ),
         );
 
-        // Era-appropriate roads: dirt paths grow into cobble, asphalt and
-        // finally dark modern avenues. They connect the plaza to each building.
-        let road_col = match t.era as u8 {
-            0..=1 => Color32::from_rgb(122, 94, 62),
-            2..=3 => Color32::from_rgb(112, 108, 98),
-            4..=5 => Color32::from_rgb(70, 70, 76),
-            _ => Color32::from_rgb(44, 48, 58),
-        };
-        let road_w = (zoom * 0.18).clamp(0.8, 2.4);
-        for b in &t.buildings {
-            let bx = map_rect.left() + b.x * zoom;
-            let by = map_rect.top() + b.y * zoom;
-            let bp = Pos2::new(bx, by);
-            if !view_rect.expand(60.0).contains(bp) {
-                continue;
-            }
-            // A gentle deterministic bend keeps paths organic instead of a
-            // cartwheel of straight lines from the plaza.
-            let d = bp - pos;
-            let len = d.length().max(1.0);
-            let perp = Vec2::new(-d.y, d.x) / len;
-            let bend = (((b.id.wrapping_mul(2654435761)) & 255) as f32 / 255.0 - 0.5) * len * 0.16;
-            let mid = pos + d * 0.5 + perp * bend;
-            painter.add(egui::Shape::line(
-                vec![pos, mid, bp],
-                Stroke::new(road_w, road_col),
-            ));
-        }
+        // Roads are baked into the terrain texture (tile-filling dirt, cart,
+        // cobble and asphalt surfaces). Do not draw screen-space "threads"
+        // between the plaza and buildings on top of them: the simulation's
+        // infrastructure links and citizen wear already produce real paths.
 
         if zoom >= 2.2 {
             // Back-to-front within the tribe. Height participates in the key,

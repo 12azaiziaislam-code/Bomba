@@ -1211,12 +1211,20 @@ impl InfrastructureSystem {
         for (kind, ax, ay, bx, by) in completed {
             self.stats.links_built += 1;
             if kind.network() == NetworkKind::Road {
-                let strength = match kind {
-                    LinkKind::Rail => 150,
-                    LinkKind::PavedRoad => 120,
-                    _ => 70,
+                use crate::sim::planet::RoadSurface;
+                let surface = match kind {
+                    LinkKind::Rail => Some(RoadSurface::Railway),
+                    LinkKind::PavedRoad => Some(if t.era >= TechEra::Computing {
+                        RoadSurface::Asphalt
+                    } else {
+                        RoadSurface::Paved
+                    }),
+                    LinkKind::DirtRoad => Some(RoadSurface::from_era(t.era)),
+                    _ => None,
                 };
-                planet.paint_road_line(ax, ay, bx, by, strength);
+                if let Some(surface) = surface {
+                    planet.paint_road(ax, ay, bx, by, surface);
+                }
                 events.push(format!(
                     "{}'s {} link completed ({} tiles)",
                     t.name,
