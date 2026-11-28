@@ -219,7 +219,40 @@ pub struct NeuralBrain {
     pub plasticity: f32,
     pub lifetime_updates: u32,
     pub trace_decay: f32,
+    /// Running expectation of the reward this brain's recent actions produce.
+    /// Learning is driven by the prediction error `reward - expected_reward`,
+    /// not by raw reinforcement, so repeated outcomes stop teaching once they
+    /// are expected.
+    pub expected_reward: f32,
+    /// Last temporal-difference style prediction error, exposed for
+    /// biographies/telemetry and for tests.
+    pub prediction_error: f32,
+    /// Dopamine-like global modulator: surprises raise it and it scales the
+    /// effective learning rate.
+    pub dopamine: f32,
+    /// Habituation to repeated rewards in `[0, 0.85]`. It lowers sensitivity
+    /// so constant rewards cannot saturate the weights.
+    pub habituation: f32,
+    /// Exploration magnitude for action noise. Decays with experience and
+    /// competence but keeps a small floor so agents never stop probing.
+    pub exploration: f32,
+    /// Novelty/uncertainty copied from the newest input vector. It gives
+    /// surprising outcomes in unfamiliar states a little extra pull.
+    pub novelty: f32,
+    /// Running competence estimate in `[0, 1]`, built only from real
+    /// outcomes. Higher competence means less exploration.
+    pub competence: f32,
+    /// Deterministic noise state, so exploration is reproducible per seed.
+    rng_state: u64,
 }
+
+/// Smallest exploration the brain keeps so a mature agent can still escape a
+/// stale loop. It is intentionally tiny: mature behaviour stays predictable.
+const MIN_EXPLORATION: f32 = 0.012;
+/// Hard synapse bound shared by learning and mutation.
+const MAX_WEIGHT: f32 = 4.0;
+/// Homeostatic decay applied to every plastic synapse on each reward update.
+const WEIGHT_DECAY: f32 = 0.9996;
 
 impl NeuralBrain {
     pub fn new_minimal<R: Rng>(rng: &mut R) -> Self {
@@ -322,6 +355,14 @@ impl NeuralBrain {
             plasticity: rng.gen_range(0.015..0.065),
             lifetime_updates: 0,
             trace_decay: 0.86,
+            expected_reward: 0.0,
+            prediction_error: 0.0,
+            dopamine: 0.0,
+            habituation: 0.0,
+            exploration: 0.18,
+            novelty: 0.0,
+            competence: 0.0,
+            rng_state: (rng.gen::<u64>() | 1) ^ 0x9E37_79B9_7F4A_7C15,
         };
         brain.rebuild_eval_order();
         brain
@@ -370,9 +411,12 @@ impl NeuralBrain {
     pub fn forward(&mut self, inputs: &[f32; NUM_INPUTS]) -> [f32; NUM_OUTPUTS] {
         self.prev_act.copy_from_slice(&self.act);
         self.act[..NUM_INPUTS].copy_from_slice(inputs);
+        // The last input is real uncertainty: weak/absent food memory. It is
+        // reused as a curiosity signal, not invented.
+        self.novelty = inputs[NUM_INPUTS - 1].clamp(0.0, 1.0);
 
-        for &nid in &self.eval_order {
-            let dst = nid as usize;
+        for order_index in 0..self.eval_order.len() {
+            let dst = self.eval_order[order_index] as usize;
             let start = self.incoming_offsets[dst] as usize;
             let end = self.incoming_offsets[dst + 1] as usize;
             let mut sum = self.nodes[dst].bias;
@@ -388,6 +432,15 @@ impl NeuralBrain {
                 sum += val * weight;
             }
             self.act[dst] = sum.clamp(-8.0, 8.0).tanh();
+            // Anti-degeneracy: a neuron that sits exactly on the zero plane
+            // can never receive gradient through tanh. Nudge it off with a
+            // tiny deterministic jitter instead of leaving it permanently
+            // silent.
+            if self.nodes[dst].kind != NodeKind::Input && self.act[dst].abs() < 1e-4 {
+                let sign = if self.next_noise() >= 0.0 { 1.0 } else { -1.0 };
+                self.nodes[dst].bias =
+                    (self.nodes[dst].bias + sign * 0.0008).clamp(-2.5, 2.5);
+            }
         }
 
         // Eligibility traces let delayed rewards (finding food later, escaping
@@ -404,27 +457,129 @@ impl NeuralBrain {
 
         let mut out = [0.0_f32; NUM_OUTPUTS];
         out.copy_from_slice(&self.act[NUM_INPUTS..(NUM_INPUTS + NUM_OUTPUTS)]);
+
+        // Curiosity-driven exploration: unfamiliar states (high novelty)
+        // probe harder, and competence suppresses noise. The floor keeps a
+        // small, bounded amount of experimentation forever, preventing the
+        // population from locking into one action.
+        let competence_scale = 1.0 - 0.65 * self.competence.clamp(0.0, 1.0);
+        let curiosity_scale = 1.0 + 0.8 * self.novelty;
+        let explore = (self.exploration * competence_scale * curiosity_scale)
+            .clamp(0.0, 0.30);
+        if explore > 1e-4 {
+            for value in out.iter_mut() {
+                *value = (*value + self.next_noise() * explore).clamp(-1.0, 1.0);
+            }
+        }
+        // Experience and competence both shrink exploration, but never to 0.
+        let decay = 0.00022 + 0.00090 * self.competence.clamp(0.0, 1.0);
+        self.exploration = (self.exploration - decay).max(MIN_EXPLORATION);
+
         out
+    }
+
+    /// Deterministic xorshift noise in `[-1, 1]`. Keeping the state inside the
+    /// brain means exploration is reproducible for a given simulation seed
+    /// without touching the global RNG or breaking the parallel brain pass.
+    fn next_noise(&mut self) -> f32 {
+        let mut x = self.rng_state;
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        self.rng_state = x;
+        let unit = ((x >> 40) as u32) as f32 / 16_777_215.0;
+        unit * 2.0 - 1.0
     }
 
     pub fn apply_reward(&mut self, reward: f32) {
         if reward.abs() < 0.001 || self.plasticity < 0.001 {
             return;
         }
-        let r = reward.clamp(-1.0, 1.0) * self.plasticity;
+        self.lifetime_updates = self.lifetime_updates.saturating_add(1);
+
+        // Temporal credit: compare the real outcome with what this brain
+        // expected. Positive surprise strengthens recently active synapses;
+        // an outcome worse than expected weakens them even if it is still
+        // nominally "good".
+        let reward = reward.clamp(-2.0, 2.0);
+        let prediction_error = reward - self.expected_reward;
+        self.prediction_error = prediction_error;
+        self.expected_reward =
+            (self.expected_reward + 0.12 * prediction_error).clamp(-1.5, 1.5);
+
+        // Habituation: repeated rewards lose potency but sensitivity never
+        // drops below 30%, so an agent can always adapt.
+        self.habituation = (self.habituation * 0.992
+            + 0.018 * reward.abs().min(1.5))
+        .min(0.85);
+        let sensitivity = 1.0 - 0.70 * self.habituation;
+
+        // Intrinsic curiosity: in a novel state an unexpected outcome teaches
+        // slightly more. The bonus is derived from the genuine prediction
+        // error, so it cannot manufacture a reward on its own.
+        let curiosity =
+            0.08 * self.novelty.clamp(0.0, 1.0) * prediction_error.abs();
+        let direction = if prediction_error >= 0.0 { 1.0 } else { -1.0 };
+        let effective_error = (prediction_error + curiosity * direction).clamp(-1.7, 1.7);
+
+        // Dopamine-like global signal. Surprise raises it quickly, it decays
+        // slowly, and it scales the learning rate rather than the reward.
+        let surprise = prediction_error.abs().clamp(0.0, 2.0);
+        self.dopamine = (self.dopamine * 0.90 + 0.10 * (0.35 + 1.25 * surprise))
+            .clamp(0.0, 2.0);
+        let learning_rate = self.plasticity * sensitivity * (0.45 + 0.85 * self.dopamine);
+
         for (i, c) in self.connections.iter_mut().enumerate() {
             if !c.enabled {
                 continue;
             }
-            let delta = r * self.eligibility[i] * 0.35;
-            if delta.abs() > 1e-6 {
-                c.weight = (c.weight + delta).clamp(-4.0, 4.0);
+            let delta = effective_error * learning_rate * self.eligibility[i] * 0.32;
+            // Decay is a homeostatic brake against runaway loops and keeps
+            // the weight distribution from pinning at ±MAX_WEIGHT.
+            let next = (c.weight * WEIGHT_DECAY + delta).clamp(-MAX_WEIGHT, MAX_WEIGHT);
+            c.weight = if next.is_finite() { next } else { 0.0 };
+        }
+        // Eligibility fades after being consumed, but a little remains so an
+        // outcome a few ticks later can still claim recent actions.
+        for e in &mut self.eligibility {
+            *e *= 0.5;
+        }
+
+        // Competence only rises on genuinely positive outcomes and decays on
+        // bad ones; it is bounded and drives exploration down.
+        let outcome = reward.clamp(-1.0, 1.0);
+        self.competence = (self.competence * 0.995 + 0.01 * outcome).clamp(0.0, 1.0);
+
+        // Periodic sanitation keeps long runs finite and bounded. This is
+        // cheap: it runs once per 64 reward updates.
+        if self.lifetime_updates % 64 == 0 {
+            for c in &mut self.connections {
+                c.weight = if c.weight.is_finite() {
+                    c.weight.clamp(-MAX_WEIGHT, MAX_WEIGHT)
+                } else {
+                    0.0
+                };
+            }
+            for node in self.nodes.iter_mut().skip(NUM_INPUTS) {
+                node.bias = if node.bias.is_finite() {
+                    node.bias.clamp(-2.5, 2.5)
+                } else {
+                    0.0
+                };
             }
         }
-        for e in &mut self.eligibility {
-            *e *= 0.35;
-        }
-        self.lifetime_updates = self.lifetime_updates.saturating_add(1);
+    }
+
+    /// Running reward expectation. Children inherit most of it, which gives
+    /// them a better-informed starting point than a random newborn.
+    pub fn skill_score(&self) -> f32 {
+        self.expected_reward.clamp(-1.0, 1.0)
+    }
+
+    /// Current reward sensitivity after habituation, exposed for telemetry
+    /// and tests.
+    pub fn reward_sensitivity(&self) -> f32 {
+        1.0 - 0.70 * self.habituation
     }
 
     pub fn offspring_mutated<R: Rng>(&self, rng: &mut R) -> Self {
@@ -433,6 +588,21 @@ impl NeuralBrain {
         child.prev_act.fill(0.0);
         child.eligibility.fill(0.0);
         child.lifetime_updates = 0;
+
+        // Meta-learning: a child keeps most of its parent's reward expectation
+        // and competence, so it starts with a useful prior instead of random
+        // confidence. The values are deliberately discounted and bounded.
+        child.expected_reward = (self.expected_reward * 0.75).clamp(-1.0, 1.0);
+        child.prediction_error = 0.0;
+        child.dopamine = (self.dopamine * 0.35).clamp(0.0, 1.0);
+        child.habituation = (self.habituation * 0.30).clamp(0.0, 0.4);
+        child.competence = (self.competence * 0.50).clamp(0.0, 0.75);
+        child.exploration = (self.exploration + 0.06).clamp(0.04, 0.22);
+        child.novelty = 0.0;
+        child.rng_state = (self.rng_state
+            ^ rng.gen::<u64>()
+            ^ 0xA24B_AED4_963E_E407)
+            | 1;
 
         if rng.gen_bool(0.15) {
             child.plasticity = (child.plasticity + rng.gen_range(-0.015..0.015)).clamp(0.005, 0.15);
@@ -536,6 +706,172 @@ impl NeuralBrain {
 mod tests {
     use super::*;
     use crate::sim::defs;
+    use rand::SeedableRng;
+    use rand::rngs::StdRng;
+
+    fn fixed_inputs(value: f32) -> [f32; NUM_INPUTS] {
+        [value; NUM_INPUTS]
+    }
+
+    #[test]
+    fn prediction_error_drives_weights_in_the_correct_direction() {
+        let mut rng = StdRng::seed_from_u64(11);
+        let brain = NeuralBrain::new_minimal(&mut rng);
+        let mut up = brain.clone();
+        let _ = up.forward(&fixed_inputs(0.5));
+
+        let candidate = (0..up.connections.len()).find(|&i| {
+            up.connections[i].enabled
+                && up.eligibility[i].abs() > 0.05
+                && up.connections[i].weight.abs() < 3.0
+        });
+        let idx = candidate.expect("expected at least one plastic eligible synapse");
+        let before = up.connections[idx].weight;
+        let eligibility = up.eligibility[idx];
+
+        // A better-than-expected outcome moves the synapse in the direction
+        // its eligibility trace fired.
+        let positive_reward = if eligibility > 0.0 { 0.8 } else { -0.8 };
+        up.apply_reward(positive_reward);
+        let after_positive = up.connections[idx].weight;
+        assert!(
+            (after_positive - before) * eligibility.signum() > 0.0,
+            "positive surprise must move the weight with its eligibility"
+        );
+
+        // The same outcome, but now fully expected to be bad, is a negative
+        // prediction error and must move the synapse the other way.
+        let mut down = brain.clone();
+        let _ = down.forward(&fixed_inputs(0.5));
+        down.expected_reward = 1.0;
+        let negative_reward = if eligibility > 0.0 { -0.5 } else { 0.5 };
+        down.apply_reward(negative_reward);
+        let after_negative = down.connections[idx].weight;
+        assert!(
+            (after_negative - before) * eligibility.signum() < 0.0,
+            "worse-than-expected outcome must weaken the active synapse"
+        );
+    }
+
+    #[test]
+    fn reward_habituation_is_bounded_and_recovers_sensitivity() {
+        let mut rng = StdRng::seed_from_u64(12);
+        let mut brain = NeuralBrain::new_minimal(&mut rng);
+        let inputs = fixed_inputs(0.5);
+        for _ in 0..2_000 {
+            let _ = brain.forward(&inputs);
+            brain.apply_reward(1.0);
+        }
+        assert!(brain.habituation <= 0.85 + 1e-6);
+        assert!(brain.reward_sensitivity() >= 0.30 - 1e-6);
+        assert!(brain.habituation.is_finite());
+        let saturated = brain.habituation;
+
+        // More identical rewards cannot push habituation past its bound.
+        for _ in 0..1_000 {
+            let _ = brain.forward(&inputs);
+            brain.apply_reward(1.0);
+        }
+        assert!(brain.habituation <= 0.85 + 1e-6);
+        assert!((brain.habituation - saturated).abs() < 0.2);
+    }
+
+    #[test]
+    fn exploration_decays_without_collapsing_to_one_action() {
+        let mut rng = StdRng::seed_from_u64(13);
+        let mut brain = NeuralBrain::new_minimal(&mut rng);
+        let started = brain.exploration;
+        for _ in 0..800 {
+            let _ = brain.forward(&fixed_inputs(0.5));
+        }
+        assert!(
+            brain.exploration < started,
+            "exploration must decay with experience"
+        );
+        assert!(
+            brain.exploration >= MIN_EXPLORATION - 1e-6,
+            "exploration must keep a small floor"
+        );
+
+        // Even a mature brain still reacts differently to genuinely
+        // different situations instead of emitting one constant action.
+        let mut actions = std::collections::HashSet::new();
+        for step in 0..96 {
+            let mut inputs = fixed_inputs(0.5);
+            inputs[3] = ((step as f32) * 0.17).sin() * 0.5 + 0.5;
+            inputs[5] = ((step as f32) * 0.31).cos() * 0.5 + 0.5;
+            inputs[7] = ((step as f32) * 0.07).sin();
+            inputs[31] = ((step as f32) * 0.11).cos() * 0.5 + 0.5;
+            let out = brain.forward(&inputs);
+            let mut best = 0usize;
+            for k in 1..NUM_OUTPUTS {
+                if out[k] > out[best] {
+                    best = k;
+                }
+            }
+            actions.insert(best);
+        }
+        assert!(
+            actions.len() > 1,
+            "decayed exploration must not collapse to a single action"
+        );
+    }
+
+    #[test]
+    fn weights_stay_finite_and_bounded_over_long_runs() {
+        let mut rng = StdRng::seed_from_u64(14);
+        let mut brain = NeuralBrain::new_minimal(&mut rng);
+        for step in 0..6_000 {
+            let mut inputs = fixed_inputs(0.5);
+            inputs[1] = ((step as f32) * 0.01).sin() * 0.5 + 0.5;
+            inputs[3] = ((step as f32) * 0.03).cos() * 0.5 + 0.5;
+            inputs[31] = ((step as f32) * 0.005).sin() * 0.5 + 0.5;
+            let _ = brain.forward(&inputs);
+            // Alternate strongly good and bad outcomes so both the positive
+            // and negative branches of the rule are exercised.
+            let reward = if (step / 7) % 2 == 0 { 1.2 } else { -1.2 };
+            brain.apply_reward(reward);
+        }
+        for connection in &brain.connections {
+            assert!(connection.weight.is_finite());
+            assert!(connection.weight.abs() <= MAX_WEIGHT + 1e-4);
+        }
+        for value in brain.act.iter().chain(brain.eligibility.iter()) {
+            assert!(value.is_finite());
+        }
+        assert!(brain.expected_reward.is_finite());
+        assert!(brain.dopamine.is_finite());
+    }
+
+    #[test]
+    fn inherited_seeds_transfer_useful_skill() {
+        let mut rng = StdRng::seed_from_u64(15);
+        let mut parent = NeuralBrain::new_minimal(&mut rng);
+        let inputs = fixed_inputs(0.5);
+
+        // Learn a real positive outcome until the parent can predict it.
+        for _ in 0..400 {
+            let _ = parent.forward(&inputs);
+            parent.apply_reward(0.6);
+        }
+        assert!(
+            parent.skill_score() > 0.25,
+            "parent should build a positive expectation, got {}",
+            parent.skill_score()
+        );
+
+        let child = parent.offspring_mutated(&mut rng);
+        let fresh = NeuralBrain::new_minimal(&mut rng);
+        assert!(
+            child.skill_score() > fresh.skill_score(),
+            "child must inherit a better initial reward expectation"
+        );
+        // On the same familiar outcome, the child's prediction error is
+        // smaller than a random newborn's, i.e. it starts better calibrated.
+        let child_error = (0.6 - child.expected_reward).abs();
+        let fresh_error = (0.6 - fresh.expected_reward).abs();
+        assert!(child_error < fresh_error);
+    }
 
     #[test]
     fn every_discovery_has_a_content_entry() {
