@@ -12,6 +12,13 @@ pub const PHONEMES: [&str; 12] = ["a", "e", "i", "o", "u", "k", "t", "m", "n", "
 pub const CONTEXT_DIM: usize = 8;
 pub const MAX_ENTRIES: usize = 96;
 
+/// The eight axes a creature samples from its real situation before speaking.
+/// Positive values mean "more of" the axis (full, abundant, close predator,
+/// lonely, dangerous, crowded with kin, advanced, sick); negative means less.
+pub const CONTEXT_AXES: [&str; CONTEXT_DIM] = [
+    "energy", "food", "predator", "social", "hazard", "kin", "tech", "sickness",
+];
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SoundSeq {
     pub len: u8,
@@ -26,6 +33,21 @@ impl SoundSeq {
             *p = rng.gen_range(0..PHONEMES.len()) as u8;
         }
         Self { len, phones }
+    }
+
+    /// Validated constructor used by save/load. A corrupt length or phoneme
+    /// index is rejected instead of panicking later in `text()`.
+    pub fn from_parts(len: u8, phones: [u8; MAX_SEQ]) -> Option<Self> {
+        if len == 0 || len as usize > MAX_SEQ {
+            return None;
+        }
+        if phones[..len as usize]
+            .iter()
+            .any(|&p| p as usize >= PHONEMES.len())
+        {
+            return None;
+        }
+        Some(Self { len, phones })
     }
 
     pub fn text(self) -> String {
@@ -54,14 +76,46 @@ impl SoundSeq {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ContextVec {
     pub v: [i16; CONTEXT_DIM],
 }
 
 impl ContextVec {
+    pub const ZERO: Self = Self {
+        v: [0; CONTEXT_DIM],
+    };
+
     pub fn new(v: [i16; CONTEXT_DIM]) -> Self {
         Self { v }
+    }
+
+    /// Strongest axis and its signed value. Used by the inspector to describe
+    /// what a creature was experiencing when it invented a sound.
+    pub fn dominant_axis(self) -> (usize, i16) {
+        let mut best = 0usize;
+        let mut best_abs = 0i16;
+        for (i, v) in self.v.iter().enumerate() {
+            let a = v.saturating_abs();
+            if a > best_abs {
+                best_abs = a;
+                best = i;
+            }
+        }
+        (best, self.v[best])
+    }
+
+    pub fn summary(self) -> String {
+        let (axis, value) = self.dominant_axis();
+        if value.abs() < 120 {
+            "neutral".to_string()
+        } else {
+            format!(
+                "{} {}",
+                CONTEXT_AXES[axis],
+                if value > 0 { "high" } else { "low" }
+            )
+        }
     }
 
     pub fn distance(self, other: Self) -> f32 {
@@ -112,6 +166,26 @@ impl ProtoLexicon {
 
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
+    }
+
+    /// Cultural transmission to a child: most of the parent's private sounds
+    /// survive, but occasional phoneme drift keeps lineages from freezing.
+    pub fn inherit<R: Rng>(&self, rng: &mut R) -> Self {
+        let mut child = Self::new();
+        for e in self.entries.iter().take(MAX_ENTRIES) {
+            let mut sound = e.sound;
+            if rng.gen_bool(0.10) {
+                let i = rng.gen_range(0..sound.len as usize);
+                sound.phones[i] = rng.gen_range(0..PHONEMES.len()) as u8;
+            }
+            child.entries.push(LexEntry {
+                sound,
+                context: e.context,
+                strength: (e.strength * 0.80).max(0.20),
+                uses: 0,
+            });
+        }
+        child
     }
 
     /// Produce a sound for this internal context. If no learned sound fits,
@@ -223,12 +297,56 @@ mod tests {
     }
 
     #[test]
+    fn two_creatures_converge_on_the_same_invented_sound() {
+        let mut rng = StdRng::seed_from_u64(17);
+        let ctx = ContextVec::new([420, 700, -600, 200, -800, 300, -150, -900]);
+        let mut speaker = ProtoLexicon::new();
+        let mut listener = ProtoLexicon::new();
+
+        let invented = speaker.say(ctx, &mut rng);
+        for _ in 0..8 {
+            listener.hear(invented, ctx, 1.0);
+        }
+
+        let reply = listener.say(ctx, &mut rng);
+        assert_eq!(
+            reply.text(),
+            invented.text(),
+            "listener should reuse the grounded sound"
+        );
+        assert!(speaker.nearest(reply).is_some());
+        assert!(listener.nearest(invented).is_some());
+    }
+
+    #[test]
+    fn unknown_sound_has_no_human_translation() {
+        let mut rng = StdRng::seed_from_u64(23);
+        let mut lex = ProtoLexicon::new();
+        let ctx = ContextVec::new([-900, -500, 800, 0, 0, 0, 0, 0]);
+        let known = lex.say(ctx, &mut rng);
+        assert!(lex.nearest(known).is_some());
+
+        let mut unknown = known;
+        // Make every phoneme different so the similarity gate cannot match.
+        for p in unknown.phones.iter_mut().take(unknown.len as usize) {
+            *p = (*p + 5) % PHONEMES.len() as u8;
+        }
+        assert!(lex.nearest(unknown).is_none());
+    }
+
+    #[test]
     fn invented_language_is_bounded() {
         let mut rng = StdRng::seed_from_u64(6);
         let mut lex = ProtoLexicon::new();
         for i in 0..500 {
             let ctx = ContextVec::new([i as i16 % 100, 0, 0, 0, 0, 0, 0, 0]);
             let _ = lex.say(ctx, &mut rng);
+        }
+        assert!(lex.len() <= MAX_ENTRIES);
+        for i in 0..500 {
+            let sound = SoundSeq::random(&mut rng);
+            let ctx = ContextVec::new([0, i as i16 % 100, 0, 0, 0, 0, 0, 0]);
+            lex.hear(sound, ctx, 0.8);
         }
         assert!(lex.len() <= MAX_ENTRIES);
     }

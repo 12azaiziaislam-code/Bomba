@@ -2,7 +2,7 @@ use crate::sim::beings::BeingsWorld;
 use crate::sim::civilization::{BuildingKind, CivilizationSystem};
 use crate::sim::fauna::{FaunaState, FaunaWorld, Species};
 use crate::sim::hazards::HazardsSystem;
-use crate::sim::language::{CommContext, SYLLABLES};
+use crate::sim::language::CommContext;
 use crate::sim::planet::{Biome, Planet, GRID_H, GRID_W};
 use crate::sim::space::{OffworldBldKind, SpaceProgram};
 use crate::sim::weather::WeatherSystem;
@@ -488,15 +488,27 @@ pub fn draw_humanoids(
                 ),
             );
             if show_words && word_labels_drawn < 28 {
-                let w_txt = SYLLABLES[beings.spoken_word[i] as usize];
-                painter.text(
-                    pos - Vec2::new(0.0, sz.y * 0.62),
-                    egui::Align2::CENTER_BOTTOM,
-                    w_txt,
-                    egui::FontId::proportional(9.5),
-                    c_col,
-                );
-                word_labels_drawn += 1;
+                if let Some(sound) = beings.last_sound[i] {
+                    let w_txt = sound.text();
+                    let bubble_w = (w_txt.chars().count() as f32 * 6.2 + 8.0).max(18.0);
+                    let bubble = Rect::from_center_size(
+                        pos - Vec2::new(0.0, sz.y * 0.62 + 5.0),
+                        Vec2::new(bubble_w, 13.0),
+                    );
+                    painter.rect_filled(
+                        bubble,
+                        3.0,
+                        Color32::from_rgba_unmultiplied(8, 12, 18, 205),
+                    );
+                    painter.text(
+                        bubble.center(),
+                        egui::Align2::CENTER_CENTER,
+                        w_txt,
+                        egui::FontId::proportional(9.5),
+                        c_col,
+                    );
+                    word_labels_drawn += 1;
+                }
             }
         }
 
