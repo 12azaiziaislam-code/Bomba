@@ -3389,6 +3389,7 @@ impl BeingsWorld {
 
             self.brains[i].apply_reward(reward);
 
+            let mut reproduction_reward = 0.0_f32;
             let can_reproduce_here = self.home_id[i].is_none()
                 || self.inside_home[i]
                 || self.energy[i] > self.max_energy[i] * 0.90;
@@ -3400,6 +3401,9 @@ impl BeingsWorld {
             {
                 self.energy[i] *= 0.50;
                 self.offspring_count[i] += 1;
+                // Reproduction is a real, costly outcome and closes the
+                // brain's reward loop: the parent learns from the birth.
+                reproduction_reward = 0.45;
 
                 let (bx, by) = if self.inside_home[i] {
                     self.home_births += 1;
@@ -3500,6 +3504,10 @@ impl BeingsWorld {
                     child_policy,
                     child_mind,
                 ));
+            }
+
+            if reproduction_reward > 0.0 {
+                self.brains[i].apply_reward(reproduction_reward);
             }
 
             let old_age = self.age_days[i] > 280.0 * self.genome[i].longevity_gene;
