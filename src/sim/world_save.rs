@@ -995,7 +995,13 @@ fn read_beings<R: Read>(
         for v in &mut assoc {
             *v = d.f32()?;
         }
-        b.lexicons.push(Lexicon { assoc });
+        b.lexicons.push(Lexicon {
+            // Evidence is not serialized (v7 format unchanged); rebuild a
+            // conservative estimate from the stored associations so a loaded
+            // citizen keeps roughly the confidence it had.
+            evidence: assoc.map(|a| a * 30.0),
+            assoc,
+        });
         b.speaking.push(d.bool()?);
         b.spoken_word.push(d.u8()?);
         b.spoken_ctx.push(comm_ctx_from_u8(d.u8()?)?);
@@ -1381,6 +1387,7 @@ fn read_proto_lexicon<R: Read>(d: &mut Dec<R>) -> std::io::Result<ProtoLexicon> 
             context,
             strength,
             uses,
+            confidence: strength * 0.5,
         });
     }
     let invented = d.u64()?;
@@ -3403,6 +3410,10 @@ fn read_book<R: Read>(d: &mut Dec<R>) -> std::io::Result<Book> {
         decipher,
         translated,
         stolen_from,
+        // Not stored in the v7 format: re-derive a conservative error level
+        // from edition quality so old saves remain readable.
+        errors: ((1.0 - quality) * 0.08).clamp(0.0, 0.20),
+        verified: 0.0,
     })
 }
 

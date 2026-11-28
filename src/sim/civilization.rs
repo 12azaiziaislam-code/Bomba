@@ -3552,6 +3552,26 @@ impl CivilizationSystem {
             if !self.rng.gen_bool(chance as f64) {
                 continue;
             }
+            let title = self.knowledge.libraries[li].books[bi].spoken_title();
+            // Can the scholar check the written claim against lived
+            // experience? A weak reader may be misled by a corrupt edition;
+            // the failed attempt is itself evidence that corrects the book.
+            let observation = (0.20 + beings.education_level[si] * 0.60).clamp(0.0, 0.90);
+            let read = self.knowledge.libraries[li].books[bi].read_checked(
+                &language,
+                literacy,
+                observation,
+                &mut self.rng,
+            );
+            if read.is_none() {
+                self.knowledge.libraries[li].total_reads += 1;
+                self.knowledge.total_reads += 1;
+                read_events.push(format!(
+                    "📕 {} scholar #{} rejected a corrupt claim in '{}'",
+                    self.tribes[tidx].name, beings.ids[si], title
+                ));
+                continue;
+            }
             beings.discoveries[si] |= bit;
             beings.education_level[si] = (beings.education_level[si] + 0.10).min(1.0);
             let dname = Discovery::ALL
@@ -3559,7 +3579,6 @@ impl CivilizationSystem {
                 .find(|&&d| (d as u16) == bit)
                 .map(|d| d.name())
                 .unwrap_or("knowledge");
-            let title = self.knowledge.libraries[li].books[bi].spoken_title();
             beings.add_bio(si, year, format!("Read {} from a library volume", dname));
             beings.trigger_emote(si, ReactionEmote::Study, 3.2);
             self.knowledge.libraries[li].total_reads += 1;

@@ -43,6 +43,11 @@ impl CommContext {
 pub struct Lexicon {
     /// Flattened [word * NUM_MEANINGS + meaning] weights in 0.0..1.0
     pub assoc: [f32; VOCAB_SIZE * NUM_MEANINGS],
+    /// Grounded evidence per word->meaning link. Confidence is derived from
+    /// these counts, so a word heard once is not as trustworthy as one heard
+    /// in the presence of the same referent many times. Not serialized; it is
+    /// rebuilt from `assoc` on load.
+    pub evidence: [f32; VOCAB_SIZE * NUM_MEANINGS],
 }
 
 impl Lexicon {
@@ -51,10 +56,14 @@ impl Lexicon {
         for v in &mut assoc {
             *v = rng.gen_range(0.02..0.18);
         }
-        Self { assoc }
+        Self {
+            assoc,
+            evidence: [0.0; VOCAB_SIZE * NUM_MEANINGS],
+        }
     }
 
-    /// Strengthens word -> meaning link when speaker or listener gets grounded feedback.
+    /// Strengthens word -> meaning link when speaker or listener gets grounded
+    /// feedback. The same call records one piece of real evidence.
     pub fn reinforce(&mut self, word: usize, ctx: CommContext, strength: f32) {
         let w = word.min(VOCAB_SIZE - 1);
         let base = w * NUM_MEANINGS;
@@ -62,10 +71,56 @@ impl Lexicon {
         for m in 0..NUM_MEANINGS {
             if m == c {
                 self.assoc[base + m] = (self.assoc[base + m] + strength).clamp(0.0, 1.0);
+                self.evidence[base + m] += strength.max(0.0) * 12.0;
             } else {
                 // Gentle lateral inhibition sharpens word meaning over time
                 self.assoc[base + m] = (self.assoc[base + m] - strength * 0.25).clamp(0.0, 1.0);
             }
+        }
+        // Evidence is bounded so a long-lived speaker cannot saturate forever.
+        for ev in &mut self.evidence[base..base + NUM_MEANINGS] {
+            *ev = ev.min(400.0);
+        }
+    }
+
+    /// Evidence-weighted confidence that `word` means its dominant context.
+    /// This couples separation between meanings with the amount of grounded
+    /// exposure, so random initial weights score near zero.
+    pub fn confidence(&self, word: usize) -> f32 {
+        let base = word.min(VOCAB_SIZE - 1) * NUM_MEANINGS;
+        let mut best = 0.0_f32;
+        let mut second = 0.0_f32;
+        let mut ev = 0.0_f32;
+        for m in 0..NUM_MEANINGS {
+            let a = self.assoc[base + m];
+            ev += self.evidence[base + m];
+            if a >= best {
+                second = best;
+                best = a;
+            } else if a > second {
+                second = a;
+            }
+        }
+        let separation = if best > 1e-4 {
+            ((best - second) / best).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let exposure = 1.0 - (-ev / 14.0).exp();
+        (separation * exposure).clamp(0.0, 1.0)
+    }
+
+    /// Long silence: associations and their evidence fade together. A word
+    /// that is never grounded again eventually returns to a guess.
+    pub fn decay(&mut self, dt_days: f32) {
+        let d = dt_days.clamp(0.0, 30.0);
+        if d <= 0.0 {
+            return;
+        }
+        let keep = (1.0 - 0.012 * d).clamp(0.55, 1.0);
+        for (assoc, ev) in self.assoc.iter_mut().zip(self.evidence.iter_mut()) {
+            *assoc = (*assoc * keep).clamp(0.0, 1.0);
+            *ev *= keep;
         }
     }
 
@@ -89,6 +144,9 @@ impl Lexicon {
         for v in &mut child.assoc {
             // Inherit ~85% of learned cultural associations + tiny noise
             *v = (*v * 0.88 + rng.gen_range(-0.02..0.02)).clamp(0.0, 1.0);
+        }
+        for ev in &mut child.evidence {
+            *ev *= 0.55;
         }
         child
     }
@@ -196,5 +254,62 @@ impl LanguageTracker {
             0.0
         };
         entries
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rand::rngs::StdRng;
+    use rand::SeedableRng;
+
+    #[test]
+    fn grounded_evidence_raises_word_confidence() {
+        let mut rng = StdRng::seed_from_u64(4);
+        let mut lex = Lexicon::new(&mut rng);
+        let word = 3usize;
+        let before = lex.confidence(word);
+        assert!(before < 0.05, "random weights must not look confident");
+        for _ in 0..30 {
+            lex.reinforce(word, CommContext::Food, 0.08);
+        }
+        let after = lex.confidence(word);
+        assert!(
+            after > before + 0.5,
+            "grounded exposure should raise confidence: {before} -> {after}"
+        );
+        assert_eq!(lex.dominant_meaning(word).0, CommContext::Food);
+    }
+
+    #[test]
+    fn confidence_falls_when_a_word_is_never_grounded() {
+        let mut rng = StdRng::seed_from_u64(5);
+        let mut lex = Lexicon::new(&mut rng);
+        for _ in 0..30 {
+            lex.reinforce(2, CommContext::Predator, 0.08);
+        }
+        let trained = lex.confidence(2);
+        for _ in 0..8 {
+            lex.decay(30.0);
+        }
+        let faded = lex.confidence(2);
+        assert!(
+            faded < trained * 0.5,
+            "no exposure should erode confidence: {trained} -> {faded}"
+        );
+    }
+
+    #[test]
+    fn child_inheritance_keeps_less_evidence_than_the_parent() {
+        let mut rng = StdRng::seed_from_u64(6);
+        let mut parent = Lexicon::new(&mut rng);
+        for _ in 0..20 {
+            parent.reinforce(1, CommContext::Gather, 0.06);
+        }
+        let child = parent.inherit(&mut rng);
+        let pe: f32 = parent.evidence.iter().sum();
+        let ce: f32 = child.evidence.iter().sum();
+        assert!(ce < pe);
+        assert!(child.evidence.iter().all(|e| e.is_finite()));
     }
 }
