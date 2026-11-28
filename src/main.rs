@@ -38,7 +38,6 @@ fn main() -> eframe::Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use crate::sim::beings::Personality;
     use crate::sim::brain::{NeuralBrain, MAX_CONNECTIONS, MAX_HIDDEN, NUM_INPUTS, NUM_OUTPUTS};
     use crate::sim::fauna::Species;
     use crate::sim::hazards::DisasterKind;
