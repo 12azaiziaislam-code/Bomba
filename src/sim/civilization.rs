@@ -2103,17 +2103,59 @@ impl CivilizationSystem {
                 .filter(|b| b.construction_left <= 0.0 && b.kind == BuildingKind::Launchpad)
                 .map(|b| (b.id, b.x, b.y))
                 .collect();
-            let pick_place = |list: &[(u32, f32, f32)], idx: usize| -> Option<(u32, f32, f32)> {
-                if list.is_empty() {
-                    None
-                } else {
-                    Some(list[idx % list.len()])
-                }
+            let pick_near = |list: &[(u32, f32, f32)], x: f32, y: f32| -> Option<(u32, f32, f32)> {
+                list.iter().copied().min_by(|a, b| {
+                    let da = {
+                        let dx = SpatialGrid::wrapped_dx(x, a.1);
+                        let dy = y - a.2;
+                        dx * dx + dy * dy
+                    };
+                    let db = {
+                        let dx = SpatialGrid::wrapped_dx(x, b.1);
+                        let dy = y - b.2;
+                        dx * dx + dy * dy
+                    };
+                    da.total_cmp(&db).then_with(|| a.0.cmp(&b.0))
+                })
             };
+
+            let hunger_ratio = hungry_in_tribe as f32 / members.len() as f32;
+            let sick_ratio = sick_in_tribe as f32 / members.len() as f32;
+            let construction_sites = t
+                .buildings
+                .iter()
+                .filter(|b| b.construction_left > 0.0)
+                .count() as f32;
+            let mut sum_learn_goal = 0.0_f32;
+            let mut sum_family_goal = 0.0_f32;
+            let mut sum_wealth_goal = 0.0_f32;
+            let mut sum_status_goal = 0.0_f32;
+            let mut sum_survive_goal = 0.0_f32;
+            let mut sum_explore_goal = 0.0_f32;
+            for &m in &members {
+                sum_learn_goal += beings.goal_weight_of(m, Goal::Learn);
+                sum_family_goal += beings.goal_weight_of(m, Goal::Family);
+                sum_wealth_goal += beings.goal_weight_of(m, Goal::Wealth);
+                sum_status_goal += beings.goal_weight_of(m, Goal::Status);
+                sum_survive_goal += beings.goal_weight_of(m, Goal::Survive);
+                sum_explore_goal += beings.goal_weight_of(m, Goal::Explore);
+            }
+            let inv_members = 1.0 / members.len().max(1) as f32;
+            let learned_learn_need = (sum_learn_goal * inv_members - 1.0).max(0.0);
+            let learned_family_need = (sum_family_goal * inv_members - 1.0).max(0.0);
+            let learned_wealth_need = (sum_wealth_goal * inv_members - 1.0).max(0.0);
+            let learned_status_need = (sum_status_goal * inv_members - 1.0).max(0.0);
+            let learned_survive_need = (sum_survive_goal * inv_members - 1.0).max(0.0);
+            let learned_explore_need = (sum_explore_goal * inv_members - 1.0).max(0.0);
 
             for &m_idx in &members {
                 beings.era[m_idx] = t.era;
-                if let Some((sid, ax, ay)) = pick_place(&school_buildings, m_idx) {
+                // School is an opportunity, chosen by proximity, not a
+                // round-robin index. Attendance still comes from the being's
+                // own autonomy plan.
+                if let Some((sid, ax, ay)) =
+                    pick_near(&school_buildings, beings.home_x[m_idx], beings.home_y[m_idx])
+                {
                     beings.has_school_target[m_idx] = true;
                     beings.school_building_id[m_idx] = Some(sid);
                     beings.school_x[m_idx] = ax;
@@ -2124,46 +2166,85 @@ impl CivilizationSystem {
                     beings.school_building_id[m_idx] = None;
                     beings.school_archive_mask[m_idx] = 0;
                 }
-                let disc = beings.discoveries[m_idx];
-                let aspiration = beings.aspiration_of(m_idx);
-                let learned_learn = beings.goal_weight_of(m_idx, Goal::Learn);
-                let preferred = beings.preferred_role_of(m_idx);
-                let role = if beings.carried_mats[m_idx] > 2.5
-                    || beings.build_intent[m_idx]
-                {
-                    CitizenRole::Builder
-                } else if (disc & (Discovery::Herbalism as u16)) != 0 && sick_in_tribe > 0 {
-                    CitizenRole::Healer
-                } else if aspiration == Aspiration::Scientist
-                    || (aspiration == Aspiration::Leader && beings.education_level[m_idx] > 0.35)
-                    || learned_learn > 1.25
-                    || beings.studying_at_school[m_idx]
-                    || beings.education_level[m_idx] > 0.45
-                    || (t.labs > 0 && beings.education_level[m_idx] > 0.30)
-                    || (t.schools > 0 && beings.education_level[m_idx] > 0.36)
-                    || disc.count_ones() >= 3
-                    || beings.personality[m_idx] == Personality::Curious
-                {
-                    CitizenRole::Scholar
-                } else {
-                    preferred.unwrap_or(CitizenRole::Forager)
-                };
-                beings.role[m_idx] = role;
+
+                // Occupation is a decision: learned practice and goals score
+                // each role; real facilities and current community needs are
+                // opportunity/urgency terms, never a fixed ladder.
+                let learn_gap = (beings.school_archive_mask[m_idx] & !beings.discoveries[m_idx]) != 0;
+                let has_clinic = !clinic_buildings.is_empty();
+                let has_school = !school_buildings.is_empty();
+                let has_workshop = !workshop_buildings.is_empty();
+                let has_farm_or_market =
+                    !farm_buildings.is_empty() || !market_buildings.is_empty();
+                let mut best_role = CitizenRole::Forager;
+                let mut best_role_score = f32::NEG_INFINITY;
+                for role in crate::sim::autonomy::ALL_ROLES {
+                    let mut score = beings.role_score_of(m_idx, role);
+                    score += match role {
+                        CitizenRole::Scholar => {
+                            let mut s = 0.10 * beings.education_level[m_idx];
+                            if has_school {
+                                s += 0.28;
+                            }
+                            if learn_gap {
+                                s += 0.20;
+                            }
+                            s + learned_learn_need * 0.45
+                        }
+                        CitizenRole::Healer => {
+                            let mut s = sick_ratio * 0.70;
+                            if has_clinic {
+                                s += 0.22;
+                            }
+                            if (beings.discoveries[m_idx] & (Discovery::Herbalism as u16)) != 0 {
+                                s += 0.15;
+                            }
+                            s
+                        }
+                        CitizenRole::Builder => {
+                            let mut s = 0.10;
+                            if construction_sites > 0.0 {
+                                s += 0.30;
+                            }
+                            if beings.carried_mats[m_idx] > 2.5 || beings.build_intent[m_idx] {
+                                s += 0.55;
+                            }
+                            if has_workshop {
+                                s += 0.12;
+                            }
+                            s + learned_wealth_need * 0.25
+                        }
+                        CitizenRole::Forager => {
+                            let mut s = hunger_ratio * 0.55;
+                            if has_farm_or_market {
+                                s += 0.18;
+                            }
+                            s + learned_family_need * 0.15
+                        }
+                    };
+                    if score > best_role_score + 1e-5 {
+                        best_role = role;
+                        best_role_score = score;
+                    }
+                }
+                beings.role[m_idx] = best_role;
 
                 let work = if beings.age_days[m_idx] < 12.0 {
                     None
                 } else {
-                    match role {
-                        CitizenRole::Scholar => pick_place(&school_buildings, m_idx),
-                        CitizenRole::Healer => pick_place(&clinic_buildings, m_idx)
-                            .or_else(|| pick_place(&farm_buildings, m_idx)),
-                        CitizenRole::Builder => pick_place(&workshop_buildings, m_idx)
-                            .or_else(|| pick_place(&launch_buildings, m_idx))
-                            .or_else(|| pick_place(&farm_buildings, m_idx))
-                            .or_else(|| pick_place(&market_buildings, m_idx)),
-                        CitizenRole::Forager => pick_place(&farm_buildings, m_idx)
-                            .or_else(|| pick_place(&market_buildings, m_idx))
-                            .or_else(|| pick_place(&workshop_buildings, m_idx)),
+                    let hx = beings.home_x[m_idx];
+                    let hy = beings.home_y[m_idx];
+                    match best_role {
+                        CitizenRole::Scholar => pick_near(&school_buildings, hx, hy),
+                        CitizenRole::Healer => pick_near(&clinic_buildings, hx, hy)
+                            .or_else(|| pick_near(&farm_buildings, hx, hy)),
+                        CitizenRole::Builder => pick_near(&workshop_buildings, hx, hy)
+                            .or_else(|| pick_near(&launch_buildings, hx, hy))
+                            .or_else(|| pick_near(&farm_buildings, hx, hy))
+                            .or_else(|| pick_near(&market_buildings, hx, hy)),
+                        CitizenRole::Forager => pick_near(&farm_buildings, hx, hy)
+                            .or_else(|| pick_near(&market_buildings, hx, hy))
+                            .or_else(|| pick_near(&workshop_buildings, hx, hy)),
                     }
                 };
                 if let Some((wid, wx, wy)) = work {
@@ -2207,23 +2288,32 @@ impl CivilizationSystem {
                     continue;
                 }
                 let role = beings.role[m_idx];
-                let mut chosen = None;
-                for pass in 0..2 {
-                    for (pos, slot) in work_slots.iter().enumerate() {
-                        if used_slots[pos] >= slot.3 {
-                            continue;
-                        }
-                        if pass == 0 && !role_fits_workplace(role, slot.4) {
-                            continue;
-                        }
-                        chosen = Some(pos);
-                        break;
+                let bx = beings.x[m_idx];
+                let by = beings.y[m_idx];
+                let mut chosen: Option<(usize, f32)> = None;
+                for (pos, slot) in work_slots.iter().enumerate() {
+                    if used_slots[pos] >= slot.3 {
+                        continue;
                     }
-                    if chosen.is_some() {
-                        break;
+                    // Compatibility is institutional (a clinic job needs a
+                    // healer), not a human preference. Among compatible jobs
+                    // the citizen takes the least costly commute; if none are
+                    // compatible, the nearest vacancy is still better than
+                    // idleness.
+                    let fit = if role_fits_workplace(role, slot.4) {
+                        4.0
+                    } else {
+                        1.0
+                    };
+                    let dx = SpatialGrid::wrapped_dx(bx, slot.1);
+                    let dy = by - slot.2;
+                    let commute = 1.0 / (1.0 + (dx * dx + dy * dy).sqrt() * 0.02);
+                    let score = fit + commute;
+                    if chosen.map(|c| score > c.1 + 1e-5).unwrap_or(true) {
+                        chosen = Some((pos, score));
                     }
                 }
-                if let Some(pos) = chosen {
+                if let Some((pos, _)) = chosen {
                     used_slots[pos] += 1;
                     beings.work_id[m_idx] = Some(work_slots[pos].0);
                     beings.work_x[m_idx] = work_slots[pos].1;
@@ -2619,11 +2709,79 @@ impl CivilizationSystem {
                     .filter(|b| b.kind == BuildingKind::Barn && b.construction_left <= 0.0)
                     .count();
 
-                // Upgrade Hut -> House -> Estate as a real construction task:
-                // extra material is delivered to the existing site and spent
-                // by builder labour before the kind changes.
+                // Building choice is a scored decision, not a fixed ladder.
+                // Each candidate is valued by the needs it satisfies and the
+                // community's learned goals, then discounted by its real
+                // material cost. Technology, space and capacity remain hard
+                // constraints.
+                let home_capacity_total: usize = t
+                    .buildings
+                    .iter()
+                    .filter(|b| b.kind.is_home() && b.construction_left <= 0.0)
+                    .map(|b| b.kind.home_capacity())
+                    .sum();
+                let housing_shortage = (members.len().saturating_sub(home_capacity_total)
+                    as f32
+                    / members.len().max(1) as f32)
+                    .clamp(0.0, 1.0);
+                let food_per_member = t.food_stock / members.len().max(1) as f32;
+                let food_shortage = (1.0 - food_per_member / 18.0).clamp(0.0, 1.0);
+                let avg_member_education = sum_education / members.len() as f32;
+                let education_shortage = (0.62 - avg_member_education).clamp(0.0, 1.0);
+                let sick_need = sick_ratio.clamp(0.0, 1.0);
+
+                struct BuildCandidate {
+                    kind: BuildingKind,
+                    need: f32,
+                    value: f32,
+                    cost: f32,
+                    upgrade: Option<(usize, BuildingKind, f32, f32)>,
+                }
+                let mut candidates: Vec<BuildCandidate> = Vec::with_capacity(18);
+                let mut push = |kind: BuildingKind,
+                                need: f32,
+                                value: f32,
+                                cost: f32,
+                                upgrade: Option<(usize, BuildingKind, f32, f32)>| {
+                    candidates.push(BuildCandidate {
+                        kind,
+                        need: need.clamp(0.0, 2.0),
+                        value: value.clamp(0.0, 2.0),
+                        cost,
+                        upgrade,
+                    });
+                };
+
+                // Housing: the need is a real shortage, the value combines
+                // Family goals with status and survival. Higher tiers are
+                // worth more to a status-seeking people but cost more.
+                if has_shelter && home_count < 64 {
+                    let house_need = housing_shortage + 0.10;
+                    let house_value =
+                        0.35 + learned_family_need * 0.45 + learned_survive_need * 0.20;
+                    push(BuildingKind::Hut, house_need, house_value, 12.0, None);
+                    if has_masonry && structure_allowed(BuildingKind::House) {
+                        push(
+                            BuildingKind::House,
+                            house_need,
+                            house_value + 0.08 + learned_status_need * 0.10,
+                            22.0,
+                            None,
+                        );
+                    }
+                    if has_arch && structure_allowed(BuildingKind::Estate) {
+                        push(
+                            BuildingKind::Estate,
+                            house_need,
+                            house_value + 0.16 + learned_status_need * 0.18,
+                            40.0,
+                            None,
+                        );
+                    }
+                }
+                // Upgrade an existing home in place when it is cheaper than a
+                // new house and the people value better shelter/status.
                 if (has_masonry || has_arch) && structure_allowed(BuildingKind::House) {
-                    let mut upgrade: Option<(usize, BuildingKind, f32, f32)> = None;
                     for (idx, bld) in t.buildings.iter().enumerate() {
                         if bld.upgrade_to.is_some() || bld.construction_left > 0.0 {
                             continue;
@@ -2637,33 +2795,89 @@ impl CivilizationSystem {
                         };
                         if let Some(next) = next {
                             if let Some(cost) = bld.kind.upgrade_cost(next) {
-                                if t.materials_available() + 1e-3 >= cost {
-                                    let days = if next == BuildingKind::Estate {
-                                        4.0
-                                    } else {
-                                        3.0
-                                    };
-                                    upgrade = Some((idx, next, cost, days));
-                                    break;
-                                }
+                                let days = if next == BuildingKind::Estate { 4.0 } else { 3.0 };
+                                push(
+                                    next,
+                                    housing_shortage + 0.18 + learned_status_need * 0.25,
+                                    bld.kind.home_capacity() as f32 * 0.10
+                                        + 0.45
+                                        + learned_family_need * 0.30,
+                                    cost,
+                                    Some((idx, next, cost, days)),
+                                );
                             }
-                        }
-                    }
-                    if let Some((idx, next, cost, days)) = upgrade {
-                        let b = &mut t.buildings[idx];
-                        if b.begin_upgrade(next, cost, days) {
-                            beings.carried_mats[m_idx] =
-                                (beings.carried_mats[m_idx] - 4.0).max(0.0);
-                            beings.trigger_emote(m_idx, ReactionEmote::Build, 3.0);
-                            beings.brains[m_idx].apply_reward(0.45);
-                            continue;
                         }
                     }
                 }
 
-                // Otherwise pick what structure this citizen knows how to
-                // build. This only checks affordability; material is moved to
-                // the site later by the delivery queue.
+                if has_agri && structure_allowed(BuildingKind::FarmPlot) && t.farms < 8 {
+                    push(
+                        BuildingKind::FarmPlot,
+                        hunger_ratio + food_shortage * 0.8 + learned_survive_need * 0.20,
+                        0.55 + learned_family_need * 0.25 + learned_wealth_need * 0.20,
+                        16.0,
+                        None,
+                    );
+                }
+                if has_agri && barn_count < 6 && t.farms >= 2 {
+                    push(
+                        BuildingKind::Barn,
+                        food_shortage * 0.8 + learned_wealth_need * 0.20,
+                        0.45 + learned_wealth_need * 0.35,
+                        12.0,
+                        None,
+                    );
+                }
+                if has_herb && structure_allowed(BuildingKind::Clinic) && t.clinics < 4 {
+                    push(
+                        BuildingKind::Clinic,
+                        sick_need * 1.1 + learned_survive_need * 0.20,
+                        0.55 + learned_family_need * 0.30 + learned_survive_need * 0.25,
+                        20.0,
+                        None,
+                    );
+                }
+                if has_school && structure_allowed(BuildingKind::Academy) && t.schools < 4 {
+                    push(
+                        BuildingKind::Academy,
+                        education_shortage * 1.1 + learned_learn_need * 0.35,
+                        0.55 + learned_learn_need * 0.50,
+                        24.0,
+                        None,
+                    );
+                }
+                if has_workshop && structure_allowed(BuildingKind::Workshop) && t.workshops < 4 {
+                    push(
+                        BuildingKind::Workshop,
+                        (1.0 - (t.materials / 400.0)).clamp(0.0, 1.0) * 0.4
+                            + learned_wealth_need * 0.45,
+                        0.50 + learned_wealth_need * 0.45 + learned_status_need * 0.15,
+                        26.0,
+                        None,
+                    );
+                }
+                if (has_agri || has_school)
+                    && structure_allowed(BuildingKind::Market)
+                    && t.markets < 3
+                    && (t.farms > 0 || t.schools > 0)
+                {
+                    push(
+                        BuildingKind::Market,
+                        0.25 + learned_wealth_need * 0.40,
+                        0.50 + learned_wealth_need * 0.50,
+                        18.0,
+                        None,
+                    );
+                }
+                if has_university && structure_allowed(BuildingKind::Lab) && t.labs < 3 {
+                    push(
+                        BuildingKind::Lab,
+                        education_shortage * 1.2 + learned_learn_need * 0.45,
+                        0.60 + learned_learn_need * 0.60,
+                        35.0,
+                        None,
+                    );
+                }
                 if has_launch_infra
                     && t.tech.is_complete(TechId::Rocketry)
                     && !t.has_launchpad
@@ -2672,76 +2886,57 @@ impl CivilizationSystem {
                         .iter()
                         .any(|b| b.kind == BuildingKind::Launchpad)
                     && structure_allowed(BuildingKind::Launchpad)
-                    && t.materials_available() >= 80.0
                 {
-                    t.has_launchpad = true;
-                    built_kind = Some(BuildingKind::Launchpad);
-                } else if homeless_count > 0
-                    && has_shelter
-                    && home_count < 64
-                    && beings.carried_mats[m_idx] + t.materials_available() >= 12.0
-                {
-                    let urban = structure_allowed(BuildingKind::House);
-                    built_kind = Some(if has_arch && urban {
-                        BuildingKind::Estate
-                    } else if has_masonry && urban {
-                        BuildingKind::House
+                    push(
+                        BuildingKind::Launchpad,
+                        0.25 + learned_explore_need * 0.45 + learned_status_need * 0.35,
+                        0.55 + learned_status_need * 0.55 + learned_explore_need * 0.35,
+                        80.0,
+                        None,
+                    );
+                }
+
+                let spendable = t.materials_available() + beings.carried_mats[m_idx].max(0.0);
+                let mut best_candidate: Option<usize> = None;
+                let mut best_utility = f32::NEG_INFINITY;
+                for (ci, cand) in candidates.iter().enumerate() {
+                    if cand.cost > spendable + 1e-3 {
+                        continue;
+                    }
+                    let utility = build_utility(cand.need, cand.value, cand.cost);
+                    if utility > best_utility + 1e-5 {
+                        best_utility = utility;
+                        best_candidate = Some(ci);
+                    }
+                }
+                if let Some(ci) = best_candidate {
+                    let cand = &candidates[ci];
+                    if let Some((idx, next, cost, days)) = cand.upgrade {
+                        let b = &mut t.buildings[idx];
+                        if b.begin_upgrade(next, cost, days) {
+                            beings.carried_mats[m_idx] =
+                                (beings.carried_mats[m_idx] - 4.0).max(0.0);
+                            beings.trigger_emote(m_idx, ReactionEmote::Build, 3.0);
+                            beings.brains[m_idx].apply_reward(0.45);
+                            continue;
+                        }
                     } else {
-                        BuildingKind::Hut
-                    });
-                    self.total_homes_built += 1;
-                    homeless_count = homeless_count.saturating_sub(3);
-                } else if has_agri
-                    && structure_allowed(BuildingKind::FarmPlot)
-                    && t.farms < 8
-                    && t.materials_available() >= 16.0
-                    && (t.policy == TribePolicy::FocusFoodAndFarms || t.farms == 0)
-                {
-                    t.farms += 1;
-                    built_kind = Some(BuildingKind::FarmPlot);
-                } else if has_agri
-                    && barn_count < 6
-                    && t.farms >= 2
-                    && t.materials_available() >= 12.0
-                {
-                    built_kind = Some(BuildingKind::Barn);
-                } else if has_herb
-                    && structure_allowed(BuildingKind::Clinic)
-                    && t.clinics < 4
-                    && t.materials_available() >= 20.0
-                    && (t.policy == TribePolicy::FocusDefenseAndMedicine || t.clinics == 0)
-                {
-                    t.clinics += 1;
-                    built_kind = Some(BuildingKind::Clinic);
-                } else if has_school
-                    && structure_allowed(BuildingKind::Academy)
-                    && t.schools < 4
-                    && t.materials_available() >= 24.0
-                {
-                    t.schools += 1;
-                    built_kind = Some(BuildingKind::Academy);
-                } else if has_workshop
-                    && structure_allowed(BuildingKind::Workshop)
-                    && t.workshops < 4
-                    && t.materials_available() >= 26.0
-                {
-                    t.workshops += 1;
-                    built_kind = Some(BuildingKind::Workshop);
-                } else if (has_agri || has_school)
-                    && structure_allowed(BuildingKind::Market)
-                    && t.markets < 3
-                    && t.materials_available() >= 18.0
-                    && (t.farms > 0 || t.schools > 0)
-                {
-                    t.markets += 1;
-                    built_kind = Some(BuildingKind::Market);
-                } else if has_university
-                    && structure_allowed(BuildingKind::Lab)
-                    && t.labs < 3
-                    && t.materials_available() >= 35.0
-                {
-                    t.labs += 1;
-                    built_kind = Some(BuildingKind::Lab);
+                        built_kind = Some(cand.kind);
+                        match cand.kind {
+                            BuildingKind::Launchpad => t.has_launchpad = true,
+                            kind if kind.is_home() => {
+                                self.total_homes_built += 1;
+                                homeless_count = homeless_count.saturating_sub(3);
+                            }
+                            BuildingKind::FarmPlot => t.farms += 1,
+                            BuildingKind::Clinic => t.clinics += 1,
+                            BuildingKind::Academy => t.schools += 1,
+                            BuildingKind::Workshop => t.workshops += 1,
+                            BuildingKind::Market => t.markets += 1,
+                            BuildingKind::Lab => t.labs += 1,
+                            _ => {}
+                        }
+                    }
                 }
 
                 if let Some(bk) = built_kind {
@@ -2820,6 +3015,50 @@ impl CivilizationSystem {
                     }
                 }
             }
+            // Bottom-up organic knowledge. A skill that living citizens
+            // actually discovered and demonstrated can push the matching
+            // *organic* node forward without a school. This list deliberately
+            // contains no institutional node: writing, metallurgy, physics,
+            // computing and rocketry can only be reached through the DAG, and
+            // `add_research` still enforces prerequisites, era gates,
+            // institutions, literacy and materials for everything it touches.
+            const ORGANIC_LINKS: [(Discovery, TechId); 6] = [
+                (Discovery::Fire, TechId::Fire),
+                (Discovery::FlintTools, TechId::Tools),
+                (Discovery::ShelterCraft, TechId::Shelter),
+                (Discovery::Agriculture, TechId::Agriculture),
+                (Discovery::Herbalism, TechId::Herbalism),
+                (Discovery::Masonry, TechId::Masonry),
+            ];
+            for (disc, tech_id) in ORGANIC_LINKS {
+                if t.tech.is_complete(tech_id) {
+                    continue;
+                }
+                let knowers = members
+                    .iter()
+                    .filter(|&&m| (beings.discoveries[m] & disc as u16) != 0)
+                    .count();
+                if knowers == 0 {
+                    continue;
+                }
+                let pressure = (knowers as f32 * 0.025 * dt_days).min(2.0);
+                if pressure <= 0.0 {
+                    continue;
+                }
+                if let Some(done) = t.tech.add_research(tech_id, pressure, &research_ctx) {
+                    let legacy_bit = done.legacy_bit();
+                    if legacy_bit != 0 {
+                        t.known_discoveries |= legacy_bit;
+                        t.archived_discoveries |= legacy_bit;
+                    }
+                    logs.push(format!(
+                        "💡 {} made {} from lived experience",
+                        t.name,
+                        done.name()
+                    ));
+                }
+            }
+
             let tech_ctx = t.tech_context(literacy);
             let era_after_research = t.tech.era(&tech_ctx);
             if era_after_research > t.era {
@@ -2871,25 +3110,33 @@ impl CivilizationSystem {
                 for &m_idx in &members {
                     let lead = beings.leadership_score_of(m_idx);
                     let asp = beings.aspiration_of(m_idx);
-                    let s_score = beings.brains[m_idx].complexity_score()
-                        + beings.discoveries[m_idx].count_ones() as f32 * 3.0
-                        + lead * 2.0
-                        + if asp == Aspiration::Scientist { 2.0 } else { 0.0 };
+                    let g_learn = beings.goal_weight_of(m_idx, Goal::Learn);
+                    let g_family = beings.goal_weight_of(m_idx, Goal::Family);
+                    let g_wealth = beings.goal_weight_of(m_idx, Goal::Wealth);
+                    let g_survive = beings.goal_weight_of(m_idx, Goal::Survive);
+                    let s_score = beings.brains[m_idx].complexity_score() * 0.55
+                        + beings.discoveries[m_idx].count_ones() as f32 * 1.8
+                        + lead * 5.0
+                        + g_learn * 1.6
+                        + if asp == Aspiration::Scientist { 1.2 } else { 0.0 };
                     if s_score > best_scholar.1 {
                         best_scholar = (m_idx, s_score);
                     }
-                    let f_score = beings.food_eaten[m_idx]
-                        + beings.offspring_count[m_idx] as f32 * 2.0
-                        + lead * 1.5
-                        + if asp == Aspiration::Steward { 1.5 } else { 0.0 };
+                    let f_score = beings.food_eaten[m_idx] * 0.45
+                        + beings.offspring_count[m_idx] as f32 * 1.5
+                        + lead * 4.0
+                        + g_family * 1.5
+                        + g_wealth * 0.8
+                        + if asp == Aspiration::Steward { 1.0 } else { 0.0 };
                     if f_score > best_provider.1 {
                         best_provider = (m_idx, f_score);
                     }
-                    let p_score = beings.prey_hunted[m_idx] as f32 * 4.0
-                        + beings.genome[m_idx].immunity_gene * 10.0
-                        + lead
+                    let p_score = beings.prey_hunted[m_idx] as f32 * 2.2
+                        + beings.genome[m_idx].immunity_gene * 9.0
+                        + lead * 3.5
+                        + g_survive * 1.5
                         + if asp == Aspiration::Revolutionary {
-                            2.5
+                            1.6
                         } else {
                             0.0
                         };
@@ -2903,85 +3150,90 @@ impl CivilizationSystem {
                 let mut v_prot = 0u32;
 
                 for &m_idx in &members {
-                    let pers_prov = if beings.personality[m_idx] == Personality::Industrious {
-                        1.4
-                    } else {
-                        0.0
+                    // A vote is weighted by what this person has learned to
+                    // value and by real grievances, not by a fixed party
+                    // coefficient.
+                    let inputs = ElectionInputs {
+                        learn: beings.goal_weight_of(m_idx, Goal::Learn),
+                        family: beings.goal_weight_of(m_idx, Goal::Family),
+                        wealth: beings.goal_weight_of(m_idx, Goal::Wealth),
+                        survive: beings.goal_weight_of(m_idx, Goal::Survive),
+                        status: beings.goal_weight_of(m_idx, Goal::Status),
+                        grievance: beings.grievance_of(m_idx),
+                        education: beings.education_level[m_idx].clamp(0.0, 1.0),
+                        hunger_ratio,
+                        sick_ratio,
+                        infected: beings.infection_strain[m_idx].is_some(),
+                        low_energy: beings.energy[m_idx] < 60.0,
+                        hidden: beings.brains[m_idx].hidden_count() as f32,
                     };
-                    let pers_prot = if matches!(
-                        beings.personality[m_idx],
-                        Personality::Brave | Personality::Cautious
-                    ) {
-                        1.4
-                    } else {
-                        0.0
-                    };
-                    let pers_schol = if beings.personality[m_idx] == Personality::Curious {
-                        1.4
-                    } else {
-                        0.0
-                    };
-
-                    let w_prov = 1.1
-                        + pers_prov
-                        + hunger_ratio * 4.0
-                        + if beings.energy[m_idx] < 60.0 {
-                            1.5
-                        } else {
-                            0.0
-                        };
-                    let w_prot = 0.9
-                        + pers_prot
-                        + sick_ratio * 4.5
-                        + if beings.infection_strain[m_idx].is_some() {
-                            1.8
-                        } else {
-                            0.0
-                        };
-                    let w_schol = 0.8
-                        + pers_schol
-                        + (beings.brains[m_idx].hidden_count() as f32 * 0.15)
-                        + if hunger_ratio < 0.18 && sick_ratio < 0.15 {
-                            0.8
-                        } else {
-                            0.0
-                        };
-
-                    if w_prov >= w_prot && w_prov >= w_schol {
+                    let w = election_vote_weights(&inputs);
+                    if w[0] >= w[1] && w[0] >= w[2] {
                         v_prov += 1;
-                    } else if w_prot >= w_prov && w_prot >= w_schol {
+                    } else if w[1] >= w[0] && w[1] >= w[2] {
                         v_prot += 1;
                     } else {
                         v_schol += 1;
                     }
                 }
 
-                let (winner_idx, winner_arch, new_policy) = if v_prot >= v_prov && v_prot >= v_schol
-                {
-                    (
-                        best_protector.0,
-                        "Protector",
-                        TribePolicy::FocusDefenseAndMedicine,
-                    )
+                // The winning coalition chooses a policy from what the tribe
+                // actually needs and has learned to value. The office is
+                // descriptive; policy is not a hard-coded faction map.
+                let days_of_food = t.food_stock / members.len().max(1) as f32;
+                let food_need = (1.0 - days_of_food / 20.0).clamp(0.0, 1.0);
+                let health_need = sick_ratio.clamp(0.0, 1.0);
+                let education_need = (1.0 - avg_education).clamp(0.0, 1.0);
+                let food_policy_score = hunger_ratio * 1.30
+                    + food_need * 0.80
+                    + learned_survive_need * 0.30
+                    + learned_family_need * 0.25;
+                let health_policy_score = health_need * 1.40
+                    + learned_survive_need * 0.35
+                    + learned_family_need * 0.30;
+                let research_policy_score = learned_learn_need * 0.70
+                    + education_need * 0.55
+                    + if t.schools > 0 { 0.20 } else { 0.0 };
+                let industry_policy_score = learned_wealth_need * 0.65
+                    + learned_status_need * 0.45
+                    + if t.era >= TechEra::Engineering {
+                        0.25
+                    } else {
+                        0.0
+                    };
+
+                let (winner_idx, winner_arch) = if v_prot >= v_prov && v_prot >= v_schol {
+                    (best_protector.0, "Protector")
                 } else if v_prov >= v_schol {
-                    (best_provider.0, "Provider", TribePolicy::FocusFoodAndFarms)
-                } else if t.era >= TechEra::Engineering {
-                    (
-                        best_scholar.0,
-                        "Scholar",
-                        TribePolicy::FocusIndustryAndSpace,
-                    )
+                    (best_provider.0, "Provider")
                 } else {
-                    (
-                        best_scholar.0,
-                        "Scholar",
-                        TribePolicy::FocusResearchAndSchools,
-                    )
+                    (best_scholar.0, "Scholar")
+                };
+                let new_policy = if food_policy_score >= health_policy_score
+                    && food_policy_score >= research_policy_score
+                    && food_policy_score >= industry_policy_score
+                {
+                    TribePolicy::FocusFoodAndFarms
+                } else if health_policy_score >= research_policy_score
+                    && health_policy_score >= industry_policy_score
+                {
+                    TribePolicy::FocusDefenseAndMedicine
+                } else if research_policy_score >= industry_policy_score {
+                    TribePolicy::FocusResearchAndSchools
+                } else {
+                    TribePolicy::FocusIndustryAndSpace
                 };
 
                 t.leader_id = Some(beings.ids[winner_idx]);
                 t.policy = new_policy;
-                t.tax_rate = if t.approval < 0.45 { 0.42 } else { 0.62 };
+                let policy_cost = match new_policy {
+                    TribePolicy::FocusFoodAndFarms => 0.02,
+                    TribePolicy::FocusResearchAndSchools => 0.04,
+                    TribePolicy::FocusDefenseAndMedicine => 0.10,
+                    TribePolicy::FocusIndustryAndSpace => 0.08,
+                };
+                t.tax_rate =
+                    (0.30 + (1.0 - t.approval) * 0.25 + policy_cost).clamp(0.18, 0.65);
                 // Winning office is a real status outcome: it raises learned
                 // ambition and is remembered by the winner.
                 beings
@@ -3344,6 +3596,26 @@ impl CivilizationSystem {
             if !self.rng.gen_bool(chance as f64) {
                 continue;
             }
+            let title = self.knowledge.libraries[li].books[bi].spoken_title();
+            // Can the scholar check the written claim against lived
+            // experience? A weak reader may be misled by a corrupt edition;
+            // the failed attempt is itself evidence that corrects the book.
+            let observation = (0.20 + beings.education_level[si] * 0.60).clamp(0.0, 0.90);
+            let read = self.knowledge.libraries[li].books[bi].read_checked(
+                &language,
+                literacy,
+                observation,
+                &mut self.rng,
+            );
+            if read.is_none() {
+                self.knowledge.libraries[li].total_reads += 1;
+                self.knowledge.total_reads += 1;
+                read_events.push(format!(
+                    "📕 {} scholar #{} rejected a corrupt claim in '{}'",
+                    self.tribes[tidx].name, beings.ids[si], title
+                ));
+                continue;
+            }
             beings.discoveries[si] |= bit;
             beings.education_level[si] = (beings.education_level[si] + 0.10).min(1.0);
             let dname = Discovery::ALL
@@ -3351,7 +3623,6 @@ impl CivilizationSystem {
                 .find(|&&d| (d as u16) == bit)
                 .map(|d| d.name())
                 .unwrap_or("knowledge");
-            let title = self.knowledge.libraries[li].books[bi].spoken_title();
             beings.add_bio(si, year, format!("Read {} from a library volume", dname));
             beings.trigger_emote(si, ReactionEmote::Study, 3.2);
             self.knowledge.libraries[li].total_reads += 1;
@@ -5482,6 +5753,58 @@ fn role_fits_workplace(role: CitizenRole, kind: BuildingKind) -> bool {
     }
 }
 
+/// Utility of a construction project: the need it satisfies times the
+/// community's learned value for that outcome, minus a small real material
+/// cost. Used by every building decision so no fixed priority ladder decides.
+fn build_utility(need: f32, value: f32, cost: f32) -> f32 {
+    need.max(0.0) * value.max(0.0) - cost.max(0.0) * 0.004
+}
+
+#[derive(Clone, Copy)]
+struct ElectionInputs {
+    learn: f32,
+    family: f32,
+    wealth: f32,
+    survive: f32,
+    status: f32,
+    grievance: f32,
+    education: f32,
+    hunger_ratio: f32,
+    sick_ratio: f32,
+    infected: bool,
+    low_energy: bool,
+    hidden: f32,
+}
+
+/// Vote weights from learned goals, real grievances and current hardship.
+/// Returns `[provider, protector, scholar]`. No fixed party coefficient.
+fn election_vote_weights(i: &ElectionInputs) -> [f32; 3] {
+    let w_prov = 0.40
+        + i.family * 0.55
+        + i.survive * 0.35
+        + i.wealth * 0.30
+        + i.grievance.clamp(0.0, 1.0) * 0.20
+        + i.hunger_ratio * 1.60
+        + if i.low_energy { 0.90 } else { 0.0 };
+    let w_prot = 0.40
+        + i.survive * 0.60
+        + i.family * 0.30
+        + i.status * 0.20
+        + i.grievance.clamp(0.0, 1.0) * 0.45
+        + i.sick_ratio * 1.80
+        + if i.infected { 1.20 } else { 0.0 };
+    let w_schol = 0.40
+        + i.learn * 0.80
+        + i.education * 0.55
+        + i.hidden * 0.10
+        + if i.hunger_ratio < 0.18 && i.sick_ratio < 0.15 {
+            0.35
+        } else {
+            0.0
+        };
+    [w_prov, w_prot, w_schol]
+}
+
 /// Convert a physically hauled mine load into treasury/industry stocks. The
 /// totals are the exact units taken from the entrance stockpile; this function
 /// only applies conversion factors, it does not create units.
@@ -5997,5 +6320,67 @@ mod tests {
         }
         assert_eq!(BuildingKind::Hut.upgrade_cost(BuildingKind::House), Some(10.0));
         assert_eq!(BuildingKind::Hut.upgrade_cost(BuildingKind::Estate), None);
+    }
+
+    #[test]
+    fn construction_choice_scores_need_value_and_cost() {
+        // A hospital that many people need beats a prestigious project that
+        // costs four times as much and satisfies almost no current need.
+        let clinic = build_utility(0.85, 1.10, 20.0);
+        let launchpad = build_utility(0.10, 0.90, 80.0);
+        assert!(clinic > launchpad);
+
+        // The same need and cost, but a people that has learned to value
+        // learning more, chooses the school.
+        let school_low = build_utility(0.50, 0.55, 24.0);
+        let school_high = build_utility(0.50, 1.15, 24.0);
+        assert!(school_high > school_low);
+
+        // Cost is a real brake, never a free build.
+        assert!(build_utility(0.50, 1.15, 24.0) > build_utility(0.50, 1.15, 40.0));
+    }
+
+    #[test]
+    fn election_votes_follow_learned_priorities_and_grievances() {
+        let base = ElectionInputs {
+            learn: 1.0,
+            family: 1.0,
+            wealth: 1.0,
+            survive: 1.0,
+            status: 1.0,
+            grievance: 0.0,
+            education: 0.20,
+            hunger_ratio: 0.02,
+            sick_ratio: 0.02,
+            infected: false,
+            low_energy: false,
+            hidden: 4.0,
+        };
+        let scholar = ElectionInputs {
+            learn: 2.20,
+            ..base
+        };
+        let w = election_vote_weights(&scholar);
+        assert!(w[2] > w[0] && w[2] > w[1], "learned scholar votes {w:?}");
+
+        let sick_and_angry = ElectionInputs {
+            survive: 1.60,
+            grievance: 0.70,
+            sick_ratio: 0.80,
+            infected: true,
+            ..base
+        };
+        let w = election_vote_weights(&sick_and_angry);
+        assert!(w[1] > w[0] && w[1] > w[2], "grievance votes {w:?}");
+
+        let hungry_family = ElectionInputs {
+            family: 1.80,
+            survive: 1.40,
+            hunger_ratio: 0.80,
+            low_energy: true,
+            ..base
+        };
+        let w = election_vote_weights(&hungry_family);
+        assert!(w[0] > w[1] && w[0] > w[2], "hungry family votes {w:?}");
     }
 }

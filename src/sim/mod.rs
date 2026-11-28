@@ -15,6 +15,7 @@ pub mod gpu;
 pub mod hazards;
 pub mod infrastructure;
 pub mod institutions;
+pub mod innovation;
 pub mod injury;
 pub mod knowledge;
 pub mod language;
@@ -33,6 +34,9 @@ pub mod underground;
 pub mod weather;
 pub mod world_map;
 pub mod world_save;
+
+#[cfg(test)]
+mod scenario_checks;
 
 use beings::BeingsWorld;
 use civilization::CivilizationSystem;
@@ -215,6 +219,7 @@ impl Simulation {
         }
         sim.rebuild_building_occupancy();
         sim.beings.ensure_health_arrays();
+        sim.beings.ensure_innovation_sync();
         // LOD metadata is intentionally not stored; rebuild a coherent
         // active/dormant partition from the restored agent rows.
         sim.beings.ensure_lod_layout();

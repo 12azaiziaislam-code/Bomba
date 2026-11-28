@@ -12,9 +12,10 @@ use crate::sim::hazards::HazardsSystem;
 use crate::sim::injury::{
     BodyLocation, DistressKind, Injury, InjurySet, InjuryType, InjuryWorld, MassacreRecord,
 };
+use crate::sim::innovation::{Experiment, ExperimentContext, InnovationSystem, Need};
 use crate::sim::language::{quantize_word, CommContext, LanguageTracker, Lexicon, WordEntryStats};
 use crate::sim::planet::{Biome, Planet, GRID_H, GRID_W};
-use crate::sim::proto_language::{ContextVec, ProtoLexicon, SoundSeq};
+use crate::sim::proto_language::{ContextVec, ProtoLexicon, SoundSeq, SpeakerProfile};
 use crate::sim::social::{act_term, concept_term, SocialPolicy, Utterance, NUM_TERMS};
 use crate::ui::pixel_sprites::ReactionEmote;
 use rand::rngs::StdRng;
@@ -508,6 +509,7 @@ macro_rules! being_rows_swap {
         $s.mine_y.swap($a, $b);
         $s.cohort_region.swap($a, $b);
         $s.autonomy.swap($a, $b);
+        $s.innovation.swap($a, $b);
     }};
 }
 
@@ -590,6 +592,7 @@ macro_rules! being_rows_pop {
         let _ = $s.mine_y.pop();
         let _ = $s.cohort_region.pop();
         $s.autonomy.pop();
+        $s.innovation.pop();
     }};
 }
 
@@ -830,6 +833,9 @@ pub struct BeingsWorld {
     pub dictionary: Vec<WordEntryStats>,
     /// Long-horizon goals, plans and bounded memory for every living being.
     pub autonomy: AutonomySystem,
+    /// Per-citizen trial-and-error learning and the bounded buffer of skills
+    /// currently being demonstrated to neighbours.
+    pub innovation: InnovationSystem,
 
     next_id: u64,
     next_lineage: u32,
@@ -983,6 +989,7 @@ impl BeingsWorld {
             language_tracker: LanguageTracker::new(),
             dictionary: Vec::new(),
             autonomy: AutonomySystem::new(),
+            innovation: InnovationSystem::new(seed),
             next_id: 1,
             next_lineage: 1,
             rng: StdRng::seed_from_u64(seed ^ 0xA1_B2_C3_D4),
@@ -1587,6 +1594,7 @@ impl BeingsWorld {
             id.wrapping_mul(0x9E37_79B9_7F4A_7C15),
             inherited_mind,
         );
+        self.innovation.push_being(id);
         let new_idx = self.ids.len() - 1;
         let active = self.active_count.min(new_idx);
         if new_idx != active {
@@ -1657,6 +1665,13 @@ impl BeingsWorld {
         if self.death_cause.len() != n {
             self.death_cause.resize(n, None);
         }
+    }
+
+    /// A restored world replaces being rows without going through
+    /// `push_being`. Rebuild the experimentation minds by stable citizen id so
+    /// trial history (if the checkpoint carried it) survives a load.
+    pub fn ensure_innovation_sync(&mut self) {
+        self.innovation.ensure_synced(&self.ids);
     }
 
     #[inline]
@@ -2155,10 +2170,12 @@ impl BeingsWorld {
             &self.culture,
             mind_seed,
         );
+        self.innovation.ensure_synced(&self.ids);
 
         // Autonomy plans before the reflex brains think, so a learned goal can
         // pre-empt the older scripted home/school/work priorities below.
         let autonomy_day = year * 365.25;
+        self.innovation.expire_demos(autonomy_day as f32);
         let autonomy_intents = self.compute_autonomy_intents(
             planet,
             hazards,
@@ -2298,11 +2315,7 @@ impl BeingsWorld {
                         AutonomyAction::Explore
                         | AutonomyAction::Socialize
                         | AutonomyAction::SeekStatus => autonomous.target,
-                        _ if mining
-                            && day_phase > 0.20
-                            && day_phase < 0.82
-                            && energies[i] > max_energies[i] * 0.35 =>
-                        {
+                        _ if mining && energies[i] > max_energies[i] * 0.35 => {
                             Some((mine_xs[i], mine_ys[i]))
                         }
                         _ => None,
@@ -2580,8 +2593,6 @@ impl BeingsWorld {
                     going_to_school = true;
                 } else if autonomous.action == AutonomyAction::Work
                     && (work_ids[i].is_some() || mine_entrances[i].is_some())
-                    && day_phase > 0.20
-                    && day_phase < 0.82
                 {
                     // Daily commute: artisans, scholars, healers and miners
                     // actually walk to their workplace or mine portal and can
@@ -2790,7 +2801,30 @@ impl BeingsWorld {
                         let proximity = (1.0 - dist / range).clamp(0.0, 1.0);
                         let agreement = (1.0 - speaker_ctx.distance(my_ctx) * 0.7).clamp(-0.5, 1.0);
                         let reward = (agreement * 0.75 + proximity * 0.25).clamp(-0.5, 1.0);
-                        self.proto_lexicons[i].hear(sound, my_ctx, reward);
+                        // Cultural learning is weighted by who is speaking:
+                        // close, successful, more-skilled models are copied
+                        // faithfully, distant or marginal ones noisily.
+                        let prestige = (self.education_level[spk] * 0.50
+                            + (self.wealth[spk] / 60.0).clamp(0.0, 0.30)
+                            + if self.has_tool[spk] { 0.10 } else { 0.0 })
+                        .clamp(0.0, 1.0);
+                        let closeness =
+                            (proximity * 0.65 + self.affection[i] * 0.25 + 0.10).clamp(0.0, 1.0);
+                        let skill_gap = (self.education_level[spk] - self.education_level[i])
+                            .clamp(-1.0, 1.0);
+                        let profile = SpeakerProfile {
+                            prestige,
+                            skill_gap,
+                            closeness,
+                            child: self.age_days[i] < 10.0,
+                        };
+                        self.proto_lexicons[i].hear_from(
+                            sound,
+                            my_ctx,
+                            reward,
+                            profile,
+                            &mut self.rng,
+                        );
                         heard_sound = Some(sound);
                         heard_sound_context = Some(speaker_ctx);
                         heard_sound_reward = reward;
@@ -2852,9 +2886,14 @@ impl BeingsWorld {
                 let stay = if is_home {
                     self.energy[i] < self.max_energy[i] * 0.92 || dec.going_home
                 } else if self.work_id[i] == Some(bid) {
-                    day_phase > 0.20
-                        && day_phase < 0.82
-                        && self.energy[i] > self.max_energy[i] * 0.20
+                    // Stay while this person's own plan still says "work".
+                    // There is no fixed clock window: a learned Wealth plan,
+                    // a construction commitment or an urgent duty decides.
+                    matches!(
+                        autonomy_intents[i].action,
+                        AutonomyAction::Work | AutonomyAction::Build
+                    ) && self.energy[i] > self.max_energy[i] * 0.20
+                        && self.social_need[i] < 0.90
                 } else {
                     false
                 };
@@ -2943,6 +2982,8 @@ impl BeingsWorld {
                 let sdy = self.school_y[i] - self.y[i];
                 if sdx * sdx + sdy * sdy <= 7.8 * 7.8 {
                     self.studying_at_school[i] = true;
+                    self.autonomy
+                        .practice_role(i, CitizenRole::Scholar, sim_dt.max(0.02));
                     self.education_level[i] = (self.education_level[i] + 0.08 * sim_dt).min(1.0);
                     if self.emote[i] == ReactionEmote::None && self.rng.gen_bool(0.24) {
                         self.emote[i] = ReactionEmote::Study;
@@ -2989,6 +3030,9 @@ impl BeingsWorld {
                 let wdy = self.work_y[i] - self.y[i];
                 if wdx * wdx + wdy * wdy <= 4.2 * 4.2 {
                     self.working[i] = true;
+                    let role = self.role[i];
+                    self.autonomy
+                        .practice_role(i, role, sim_dt.max(0.02));
                     reward += 0.005;
                 }
             }
@@ -3055,80 +3099,184 @@ impl BeingsWorld {
                 self.build_intent[i] = true;
             }
 
-            // Neural Agency: Genuine Solo Discovery & Peer-to-Peer Teaching (Zero scripted Era jumps!)
-            if dec.invent_teach_drive > 0.15 && self.energy[i] > self.max_energy[i] * 0.45 {
-                let mut taught = false;
-                if let Some((k_idx, dist)) = dec.nearest_kin_idx {
-                    if dist < 12.0 {
-                        let missing = self.discoveries[k_idx] & !self.discoveries[i];
-                        let teachable = Discovery::ALL.iter().fold(0u16, |mask, d| {
-                            let bit = *d as u16;
-                            if (missing & bit) != 0
-                                && (self.discoveries[i] & d.prereq_mask()) == d.prereq_mask()
-                            {
-                                mask | bit
-                            } else {
-                                mask
-                            }
-                        });
-                        if teachable != 0 && self.rng.gen_bool((0.18 * sim_dt as f64).min(0.6)) {
-                            let bit = 1u16 << teachable.trailing_zeros();
-                            self.discoveries[i] |= bit;
-                            reward += 0.35;
-                            self.emote[i] = ReactionEmote::Discovery;
-                            self.emote_timer[i] = 3.5;
-                            taught = true;
-                            self.autonomy
-                                .record(i, Outcome::Taught, autonomy_day, 1.0);
-                            self.autonomy
-                                .record(k_idx, Outcome::Taught, autonomy_day, 0.6);
-                            // Teachers spread priorities and ambition as well
-                            // as facts: culture is transmitted with knowledge.
-                            self.autonomy.transmit(k_idx, i, 0.35);
+            // Need-driven experimentation. An individual facing a real
+            // problem (cold, hunger, injury, a predator, stubborn stone) tries
+            // a related activity. Success and failure both teach, but failure
+            // costs materials, can injure, and damps the next attempt. This is
+            // the only source of organic (fire/tools/shelter/agriculture/
+            // herbalism/masonry) skill. It can never produce writing,
+            // mathematics, metallurgy, computing or rocketry: those remain
+            // institutional DAG nodes.
+            if self.energy[i] > self.max_energy[i] * 0.20 {
+                let x = self.x[i];
+                let y = self.y[i];
+
+                // Watching a live demonstration is the only way to acquire a
+                // skill that someone else discovered. No demonstration, no
+                // spread: knowledge never teleports.
+                if let Some(bit) = self
+                    .innovation
+                    .observe(x, y, autonomy_day as f32, self.discoveries[i], sim_dt)
+                {
+                    self.discoveries[i] |= bit as u16;
+                    reward += 0.25;
+                    self.emote[i] = ReactionEmote::Discovery;
+                    self.emote_timer[i] = 3.0;
+                    self.autonomy
+                        .record(i, Outcome::Taught, autonomy_day, 0.8);
+                    if let Some(d) = Discovery::ALL.iter().find(|d| **d as u16 == bit as u16) {
+                        if self.rng.gen_bool(0.25) {
+                            self.add_bio(i, year, format!("Learned {} by watching", d.name()));
                         }
                     }
                 }
-                if !taught {
-                    let cur_disc = self.discoveries[i];
-                    let curious_mult = if self.personality[i] == Personality::Curious {
-                        1.65
-                    } else {
-                        1.0
-                    };
-                    let brain_mult = (self.brains[i].complexity_score() / 20.0).clamp(0.5, 2.2);
-                    let mat_mult = if self.carried_mats[i] > 2.0 {
-                        1.35
-                    } else {
-                        0.85
-                    };
-                    let prob =
-                        (0.0045 * curious_mult * brain_mult * mat_mult * sim_dt).clamp(0.0, 0.08);
-                    if self.rng.gen_bool(prob as f64) {
-                        for d in Discovery::ALL {
-                            // Solo inspiration can produce only organic
-                            // skills. Institutional technologies (writing,
-                            // mathematics, physics, computing, rocketry) are
-                            // researched by the village tech DAG, never
-                            // invented for free by one citizen.
-                            if !d.is_organic() {
-                                continue;
-                            }
-                            let bit = d as u16;
-                            if (cur_disc & bit) == 0
-                                && (cur_disc & d.prereq_mask()) == d.prereq_mask()
-                            {
-                                self.discoveries[i] |= bit;
-                                self.total_inventions += 1;
-                                reward += 0.90;
-                                self.autonomy
-                                    .record(i, Outcome::Discovery, autonomy_day, 1.5);
-                                self.emote[i] = ReactionEmote::Discovery;
-                                self.emote_timer[i] = 4.5;
-                                let dname = d.name();
-                                self.add_bio(i, year, format!("Invented {}!", dname));
-                                break;
+
+                // A knowledgeable citizen who is motivated to teach performs
+                // the skill so that neighbours can see it. The demonstration
+                // is an event in the world, not a silent transfer of bits.
+                if dec.invent_teach_drive > 0.15
+                    && self.energy[i] > self.max_energy[i] * 0.45
+                {
+                    if let Some((k_idx, dist)) = dec.nearest_kin_idx {
+                        if k_idx < n && k_idx != i && dist < 12.0 {
+                            let missing = self.discoveries[i] & !self.discoveries[k_idx];
+                            let teachable = Discovery::ALL.iter().find(|d| {
+                                let bit = **d as u16;
+                                d.is_organic()
+                                    && (missing & bit) != 0
+                                    && (self.discoveries[i] & d.prereq_mask())
+                                        == d.prereq_mask()
+                            });
+                            if let Some(d) = teachable.copied() {
+                                if self.innovation.publish_demo(
+                                    x,
+                                    y,
+                                    d,
+                                    autonomy_day as f32,
+                                    crate::sim::innovation::DEMO_RADIUS,
+                                ) {
+                                    self.energy[i] = (self.energy[i] - 0.25)
+                                        .max(0.0);
+                                    reward += 0.10;
+                                    self.emote[i] = ReactionEmote::Discovery;
+                                    self.emote_timer[i] = 2.5;
+                                    self.autonomy
+                                        .record(i, Outcome::Taught, autonomy_day, 0.5);
+                                    // Imitation fidelity: a close, much more
+                                    // skilled model is copied far more
+                                    // faithfully than a distant one.
+                                    let rel = (1.0 - dist / 12.0).clamp(0.0, 1.0);
+                                    let gap = (self.education_level[i]
+                                        - self.education_level[k_idx])
+                                        .clamp(-1.0, 1.0);
+                                    self.autonomy.transmit_with(k_idx, i, 0.20, rel, gap);
+                                }
                             }
                         }
+                    }
+                }
+
+                let biome_here = planet.biome[planet.idx_at(x, y)];
+                let cold_biome = matches!(
+                    biome_here,
+                    Biome::Taiga | Biome::Tundra | Biome::SnowPeak
+                );
+                let need = if self.pain[i] > 0.28 || self.wounds[i] > 0.35 {
+                    Need::Injury
+                } else if dec.pred_spotted || dec.pred_near_d2 < 49.0 {
+                    Need::Predator
+                } else if cold_biome && !(0.25..0.80).contains(&day_phase) {
+                    Need::Cold
+                } else if self.energy[i] < self.max_energy[i] * 0.55
+                    || self.food_inv[i] < 0.5
+                {
+                    Need::Hunger
+                } else if self.ore_inv[i] > 1.5
+                    || matches!(biome_here, Biome::Mountain | Biome::SnowPeak)
+                {
+                    Need::HardMaterial
+                } else {
+                    Need::FailedTask
+                };
+                let curiosity = match self.personality[i] {
+                    Personality::Curious => 1.65,
+                    Personality::Industrious => 1.15,
+                    Personality::Brave => 1.10,
+                    Personality::Social => 0.95,
+                    Personality::Cautious => 0.75,
+                };
+                let materials = self.carried_mats[i]
+                    + self.wood_inv[i] * 0.4
+                    + self.ore_inv[i] * 0.4;
+                let ctx = ExperimentContext {
+                    knowledge: self.discoveries[i],
+                    need,
+                    energy_frac: (self.energy[i] / self.max_energy[i].max(0.001))
+                        .clamp(0.0, 1.0),
+                    materials,
+                    curiosity,
+                    brain_complexity: self.brains[i].complexity_score(),
+                    dt_days: sim_dt,
+                };
+                let out = self.innovation.tick(i, &ctx);
+                if let Some(exp) = out.experiment {
+                    // Pay the physical cost of the trial: materials first,
+                    // then energy. A failed trial wastes the same materials
+                    // as a successful one; the difference is the outcome.
+                    let mut spend = out.materials_spent;
+                    let take = spend.min(self.carried_mats[i]);
+                    self.carried_mats[i] -= take;
+                    spend -= take;
+                    if spend > 0.0 {
+                        let take_w = (spend / 0.4).min(self.wood_inv[i]);
+                        self.wood_inv[i] -= take_w;
+                        spend -= take_w * 0.4;
+                    }
+                    if spend > 0.0 {
+                        let take_o = (spend / 0.4).min(self.ore_inv[i]);
+                        self.ore_inv[i] -= take_o;
+                    }
+                    self.energy[i] =
+                        (self.energy[i] - out.energy_cost).max(0.0);
+
+                    if out.injury_severity > 0.0 {
+                        let (kind, location) = match exp.injury_type() {
+                            0 => (InjuryType::Burn, BodyLocation::Torso),
+                            1 => (InjuryType::Stab, BodyLocation::Torso),
+                            2 => (InjuryType::Cut, BodyLocation::Arm),
+                            _ => (InjuryType::Fracture, BodyLocation::Arm),
+                        };
+                        self.add_injury(i, kind, location, out.injury_severity);
+                    }
+
+                    if let Some(d) = out.discovery {
+                        debug_assert!(d.is_organic(), "solo tech leaked {}", d.key());
+                        self.discoveries[i] |= d as u16;
+                        self.total_inventions += 1;
+                        reward += 0.90;
+                        self.autonomy
+                            .record(i, Outcome::Discovery, autonomy_day, 1.5);
+                        self.emote[i] = ReactionEmote::Discovery;
+                        self.emote_timer[i] = 4.5;
+                        // The inventor immediately shows the new skill; that
+                        // demonstration is what lets others learn it.
+                        self.innovation.publish_demo(
+                            x,
+                            y,
+                            d,
+                            autonomy_day as f32,
+                            crate::sim::innovation::DEMO_RADIUS,
+                        );
+                        self.add_bio(i, year, format!("Invented {}!", d.name()));
+                    } else if out.success && out.variant_up {
+                        reward += 0.25;
+                        self.add_bio(
+                            i,
+                            year,
+                            format!("Mastered a better way of {}", exp.label()),
+                        );
+                    } else if out.success {
+                        reward += 0.10;
                     }
                 }
             }
@@ -3180,7 +3328,10 @@ impl BeingsWorld {
                             .record(i, Outcome::Traded, autonomy_day, 1.0);
                         self.autonomy
                             .record(k_idx, Outcome::Traded, autonomy_day, 0.8);
-                        self.autonomy.transmit(i, k_idx, 0.12);
+                        let rel = (1.0 - dist / 10.5).clamp(0.0, 1.0);
+                        let gap = (self.education_level[i] - self.education_level[k_idx])
+                            .clamp(-1.0, 1.0);
+                        self.autonomy.transmit_with(i, k_idx, 0.12, rel, gap);
                         self.emote[i] = ReactionEmote::Trade;
                         self.emote_timer[i] = 2.8;
                         self.emote[k_idx] = ReactionEmote::Trade;
@@ -3389,10 +3540,27 @@ impl BeingsWorld {
 
             self.brains[i].apply_reward(reward);
 
+            let mut reproduction_reward = 0.0_f32;
             let can_reproduce_here = self.home_id[i].is_none()
                 || self.inside_home[i]
                 || self.energy[i] > self.max_energy[i] * 0.90;
+            // Reproduction is a learned family decision, not only a reflex
+            // threshold. The body still enforces biological bounds (age,
+            // energy, space); the mind decides whether this person wants a
+            // child given Family goal, belonging, partner bond, resources and
+            // already-raised offspring.
+            let food_security = (self.food_inv[i] / 8.0).clamp(0.0, 1.0);
+            let family_desire = self
+                .autonomy
+                .family_desire(
+                    i,
+                    (self.energy[i] / self.max_energy[i]).clamp(0.0, 1.0),
+                    food_security,
+                    self.offspring_count[i],
+                )
+                .unwrap_or(0.0);
             if dec.reproduce
+                && family_desire >= 0.10
                 && can_reproduce_here
                 && self.energy[i] > self.max_energy[i] * 0.76
                 && self.age_days[i] > 10.0
@@ -3400,6 +3568,9 @@ impl BeingsWorld {
             {
                 self.energy[i] *= 0.50;
                 self.offspring_count[i] += 1;
+                // Reproduction is a real, costly outcome and closes the
+                // brain's reward loop: the parent learns from the birth.
+                reproduction_reward = 0.45;
 
                 let (bx, by) = if self.inside_home[i] {
                     self.home_births += 1;
@@ -3472,6 +3643,7 @@ impl BeingsWorld {
                     .child_seed(i)
                     .unwrap_or(MindSeed {
                         goals: [1.0; crate::sim::autonomy::GOAL_COUNT],
+                        role_affinity: [0.25; crate::sim::autonomy::ROLE_COUNT],
                         ambition: 0.1,
                         aspiration: crate::sim::autonomy::Aspiration::Steward,
                         culture_openness: 0.5,
@@ -3500,6 +3672,10 @@ impl BeingsWorld {
                     child_policy,
                     child_mind,
                 ));
+            }
+
+            if reproduction_reward > 0.0 {
+                self.brains[i].apply_reward(reproduction_reward);
             }
 
             let old_age = self.age_days[i] > 280.0 * self.genome[i].longevity_gene;
@@ -3784,6 +3960,16 @@ impl BeingsWorld {
 
     pub fn preferred_role_of(&self, idx: usize) -> Option<CitizenRole> {
         self.autonomy.preferred_role(idx)
+    }
+
+    /// Score of one occupation for this citizen: learned practice + goals +
+    /// aspiration. The civilization layer adds opportunity and community need.
+    pub fn role_score_of(&self, idx: usize, role: CitizenRole) -> f32 {
+        self.autonomy.role_score(idx, role)
+    }
+
+    pub fn grievance_of(&self, idx: usize) -> f32 {
+        self.autonomy.grievance(idx)
     }
 
     pub fn smartest_being_id(&self) -> Option<u64> {

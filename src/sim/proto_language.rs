@@ -74,6 +74,71 @@ impl SoundSeq {
             .count();
         (same * 100 / n.max(1)) as u8
     }
+
+    /// One-phoneme imitation error. Learners rarely copy a word exactly, and
+    /// this is the substrate for dialect drift: the same underlying form can
+    /// split into variants that then compete by prestige.
+    pub fn mutated<R: Rng>(self, rng: &mut R) -> Self {
+        let mut out = self;
+        let i = rng.gen_range(0..out.len as usize);
+        let mut p = rng.gen_range(0..PHONEMES.len()) as u8;
+        if p == out.phones[i] {
+            p = (p + 1) % PHONEMES.len() as u8;
+        }
+        out.phones[i] = p;
+        out
+    }
+}
+
+/// What a learner knows about the person it is copying. Transmission is not a
+/// constant: attention to a close, prestigious, more-skilled model is faithful,
+/// while a distracted learner copies noisily. `child` models the tendency of
+/// young learners to over-regularize what they hear.
+#[derive(Clone, Copy, Debug)]
+pub struct SpeakerProfile {
+    /// 0..1 social standing / success of the model.
+    pub prestige: f32,
+    /// Signed skill difference (model - learner); positive means the model is
+    /// better at the domain being discussed.
+    pub skill_gap: f32,
+    /// 0..1 relationship quality / proximity / attention.
+    pub closeness: f32,
+    /// Young learners over-regularize and add noise.
+    pub child: bool,
+}
+
+impl SpeakerProfile {
+    pub const fn neutral() -> Self {
+        Self {
+            prestige: 0.3,
+            skill_gap: 0.0,
+            closeness: 0.5,
+            child: false,
+        }
+    }
+
+    /// How much of the utterance is actually attended to.
+    pub fn attention(self) -> f32 {
+        let base = self.closeness.clamp(0.0, 1.0) * (0.35 + 0.65 * self.prestige.clamp(0.0, 1.0));
+        if self.child {
+            base * 0.85
+        } else {
+            base
+        }
+        .clamp(0.0, 1.0)
+    }
+
+    /// Copy fidelity in 0..1. Relationship and prestige raise it; a large
+    /// positive skill gap makes the learner imitate the model more carefully.
+    pub fn fidelity(self) -> f32 {
+        let gap = self.skill_gap.clamp(-1.0, 1.0).max(0.0);
+        let f = 0.30
+            + 0.34 * self.closeness.clamp(0.0, 1.0)
+            + 0.20 * self.prestige.clamp(0.0, 1.0)
+            + 0.16 * gap;
+        let f = if self.child { f - 0.08 } else { f };
+        f.clamp(0.10, 0.98)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -146,6 +211,10 @@ pub struct LexEntry {
     pub context: ContextVec,
     pub strength: f32,
     pub uses: u32,
+    /// 0..1 evidence that this sound really refers to `context`. Raised only
+    /// by grounded exposure (hearing the word while the referent is present)
+    /// and lowered by contradiction or long silence.
+    pub confidence: f32,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -183,6 +252,7 @@ impl ProtoLexicon {
                 context: e.context,
                 strength: (e.strength * 0.80).max(0.20),
                 uses: 0,
+                confidence: (e.confidence * 0.65).max(0.05),
             });
         }
         child
@@ -206,11 +276,16 @@ impl ProtoLexicon {
             return self.entries[i].sound;
         }
         let sound = SoundSeq::random(rng);
+        // A creature that cannot express itself is also not practising its
+        // old forms: unused words lose a little grounding before the new coinage
+        // is added. This is language loss, not a permanent hard-coded reset.
+        self.decay_grounding(1.0);
         self.entries.push(LexEntry {
             sound,
             context,
             strength: 0.35,
             uses: 0,
+            confidence: 0.30,
         });
         self.invented += 1;
         self.prune();
@@ -242,10 +317,137 @@ impl ProtoLexicon {
                 context,
                 strength: (0.25 + reward * 0.1).min(0.8),
                 uses: 1,
+                confidence: (0.18 + reward * 0.10).min(0.75),
             });
             self.learned += 1;
             self.prune();
         }
+    }
+
+    /// Grounded, socially weighted learning. The listener infers meaning only
+    /// from co-occurrence with the real situation vector, not from a table. The
+    /// model's prestige, relationship, skill gap and age decide how faithfully
+    /// the sound is copied, so variants drift and spread instead of freezing.
+    ///
+    /// Returns the attention weight actually applied (useful for tests and
+    /// telemetry). A non-positive reward with no prior knowledge teaches
+    /// nothing.
+    pub fn hear_from<R: Rng>(
+        &mut self,
+        sound: SoundSeq,
+        context: ContextVec,
+        reward: f32,
+        profile: SpeakerProfile,
+        rng: &mut R,
+    ) -> f32 {
+        let reward = reward.clamp(-0.5, 1.0);
+        let attention = profile.attention();
+        let fidelity = profile.fidelity();
+
+        let mut exact: Option<usize> = None;
+        let mut same_meaning: Option<(usize, f32)> = None;
+        for (i, e) in self.entries.iter().enumerate() {
+            if e.sound.similarity(sound) >= 80 {
+                exact = Some(i);
+                break;
+            }
+            let d = e.context.distance(context);
+            if d < 0.26 && same_meaning.map(|(_, bd)| d < bd).unwrap_or(true) {
+                same_meaning = Some((i, d));
+            }
+        }
+
+        if let Some(i) = exact {
+            let e = &mut self.entries[i];
+            e.uses = e.uses.saturating_add(1);
+            if reward > 0.0 {
+                let w = (0.04 + 0.16 * attention * (0.5 + reward * 0.5)).clamp(0.0, 0.26);
+                e.context = e.context.blend(context, w);
+                e.strength = (e.strength + reward * 0.06 * (0.4 + attention)).min(1.0);
+                // Grounded evidence: only a positive, attended outcome raises
+                // confidence, and it saturates instead of growing forever.
+                e.confidence =
+                    (e.confidence + reward * attention * (1.0 - e.confidence) * 0.30).min(1.0);
+            } else {
+                e.strength = (e.strength - 0.015).max(0.0);
+                e.confidence = (e.confidence - 0.02 * (1.0 - attention * 0.5)).max(0.0);
+            }
+            return attention;
+        }
+
+        if reward <= 0.0 {
+            return 0.0;
+        }
+
+        // Variant competition: the same meaning already has a different form.
+        // A prestigious model can replace a learner's variant; a marginal
+        // speaker cannot, so rare forms really are lost.
+        if let Some((i, _)) = same_meaning {
+            let prestige_bias =
+                0.04 + 0.38 * profile.prestige.clamp(0.0, 1.0) + 0.12 * profile.skill_gap.max(0.0);
+            if rng.gen_bool((prestige_bias * attention).clamp(0.0, 0.65) as f64) {
+                let adopt = if rng.gen_bool(((1.0 - fidelity) * 0.45) as f64) {
+                    sound.mutated(rng)
+                } else {
+                    sound
+                };
+                let e = &mut self.entries[i];
+                e.sound = adopt;
+                e.context = e.context.blend(context, 0.10);
+                e.strength = (e.strength + 0.05).min(1.0);
+                e.confidence = (e.confidence + 0.07 * attention).min(1.0);
+                e.uses = e.uses.saturating_add(1);
+            } else {
+                self.entries[i].uses = self.entries[i].uses.saturating_add(1);
+            }
+            return attention;
+        }
+
+        // New word: imitation error is likelier when attention/fidelity is low.
+        let learned = if rng.gen_bool(((1.0 - fidelity) * 0.45).clamp(0.0, 0.45) as f64) {
+            sound.mutated(rng)
+        } else {
+            sound
+        };
+        self.entries.push(LexEntry {
+            sound: learned,
+            context,
+            strength: (0.22 + reward * attention * 0.25).min(0.75),
+            uses: 1,
+            confidence: (0.10 + reward * attention * 0.30).min(0.75),
+        });
+        self.learned += 1;
+        self.prune();
+        attention
+    }
+
+    /// Confidence that `sound` refers to its stored context, as this creature
+    /// understands it.
+    pub fn confidence_for(&self, sound: SoundSeq) -> f32 {
+        self.entries
+            .iter()
+            .filter(|e| e.sound.similarity(sound) >= 80)
+            .map(|e| e.confidence)
+            .fold(0.0, f32::max)
+    }
+
+    /// Long silence. Unused words lose grounding and are eventually forgotten;
+    /// the creature can re-invent a form later, which is rediscovery rather
+    /// than a permanent hard-coded loss.
+    pub fn decay_grounding(&mut self, dt_days: f32) {
+        let d = dt_days.clamp(0.0, 30.0);
+        if d <= 0.0 {
+            return;
+        }
+        let conf_keep = (1.0 - 0.010 * d).clamp(0.55, 1.0);
+        let str_keep = (1.0 - 0.004 * d).clamp(0.75, 1.0);
+        for e in &mut self.entries {
+            e.confidence = (e.confidence * conf_keep).clamp(0.0, 1.0);
+            e.strength = (e.strength * str_keep).clamp(0.0, 1.0);
+        }
+        self.entries
+            .retain(|e| e.strength > 0.05 || e.confidence > 0.04);
+        self.prune();
     }
 
     /// Approximate meaning for an observer, or None if the sound is unknown.
@@ -349,5 +551,162 @@ mod tests {
             lex.hear(sound, ctx, 0.8);
         }
         assert!(lex.len() <= MAX_ENTRIES);
+    }
+
+    fn grounded_profile() -> SpeakerProfile {
+        SpeakerProfile {
+            prestige: 0.85,
+            skill_gap: 0.6,
+            closeness: 0.9,
+            child: false,
+        }
+    }
+
+    #[test]
+    fn meaning_confidence_rises_with_grounded_exposure_and_fades_without_it() {
+        use rand::Rng;
+        let mut rng = StdRng::seed_from_u64(31);
+        let ctx = ContextVec::new([500, 700, -200, 100, 0, 300, 0, 0]);
+        let mut lex = ProtoLexicon::new();
+        let word = lex.say(ctx, &mut rng);
+        let before = lex.confidence_for(word);
+
+        for _ in 0..24 {
+            lex.hear_from(word, ctx, 1.0, grounded_profile(), &mut rng);
+        }
+        let after = lex.confidence_for(word);
+        assert!(
+            after > before + 0.15,
+            "grounded exposure must raise confidence: {before} -> {after}"
+        );
+
+        // Silence: no referent, no teaching, so the association fades.
+        for _ in 0..6 {
+            lex.decay_grounding(30.0);
+        }
+        let faded = lex.confidence_for(word);
+        assert!(
+            faded < after * 0.6,
+            "confidence must decay without grounded exposure: {after} -> {faded}"
+        );
+        let _ = rng.gen_bool(1.0);
+    }
+
+    #[test]
+    fn transmission_drifts_between_learners() {
+        let mut rng = StdRng::seed_from_u64(77);
+        let ctx = ContextVec::new([200, -300, 800, 0, 100, 0, 0, -400]);
+        let mut speaker = ProtoLexicon::new();
+        let word = speaker.say(ctx, &mut rng);
+        // A distracted, low-status model gives learners a noisy copy.
+        let profile = SpeakerProfile {
+            prestige: 0.05,
+            skill_gap: -0.2,
+            closeness: 0.1,
+            child: false,
+        };
+        let mut forms = std::collections::BTreeSet::new();
+        for _ in 0..24 {
+            let mut learner = ProtoLexicon::new();
+            learner.hear_from(word, ctx, 1.0, profile, &mut rng);
+            forms.insert(learner.entries[0].sound.text());
+        }
+        assert!(
+            forms.len() > 1,
+            "low-fidelity imitation should produce more than one variant"
+        );
+    }
+
+    #[test]
+    fn prestige_bias_spreads_a_successful_speakers_variant() {
+        use rand::Rng;
+        let mut rng = StdRng::seed_from_u64(101);
+        let ctx = ContextVec::new([750, 650, -500, 400, 0, 0, 0, 0]);
+        let mut base = ProtoLexicon::new();
+        let s1 = base.say(ctx, &mut rng);
+        let mut s2 = s1;
+        for p in s2.phones.iter_mut().take(s2.len as usize) {
+            *p = (*p + 5) % PHONEMES.len() as u8;
+        }
+
+        let mut high = ProtoLexicon::new();
+        let mut low = ProtoLexicon::new();
+        high.hear_from(s2, ctx, 1.0, SpeakerProfile::neutral(), &mut rng);
+        low.hear_from(s2, ctx, 1.0, SpeakerProfile::neutral(), &mut rng);
+
+        let famous = SpeakerProfile {
+            prestige: 0.95,
+            skill_gap: 0.9,
+            closeness: 0.95,
+            child: false,
+        };
+        let marginal = SpeakerProfile {
+            prestige: 0.02,
+            skill_gap: 0.0,
+            closeness: 0.10,
+            child: false,
+        };
+        for _ in 0..12 {
+            high.hear_from(s1, ctx, 1.0, famous, &mut rng);
+            low.hear_from(s1, ctx, 1.0, marginal, &mut rng);
+        }
+        let high_switched = high.nearest(s1).is_some();
+        let low_switched = low.nearest(s1).is_some();
+        assert!(
+            high_switched,
+            "high-prestige speaker's variant should be adopted"
+        );
+        assert!(
+            !low_switched,
+            "a marginal speaker should not overturn an established variant"
+        );
+        let _ = rng.gen_bool(1.0);
+    }
+
+    #[test]
+    fn fidelity_tracks_relationship_attention_and_skill_gap() {
+        let close = SpeakerProfile {
+            prestige: 0.8,
+            skill_gap: 0.8,
+            closeness: 0.9,
+            child: false,
+        };
+        let distant = SpeakerProfile {
+            prestige: 0.1,
+            skill_gap: 0.0,
+            closeness: 0.1,
+            child: false,
+        };
+        assert!(close.fidelity() > distant.fidelity() + 0.25);
+        assert!(close.attention() > distant.attention() + 0.25);
+        // Young learners attend but copy less faithfully (over-regularization).
+        let child = SpeakerProfile {
+            child: true,
+            ..close
+        };
+        assert!(child.fidelity() < close.fidelity());
+    }
+
+    #[test]
+    fn grounded_lexicon_stays_bounded_over_long_runs() {
+        use rand::Rng;
+        let mut rng = StdRng::seed_from_u64(9);
+        let mut lex = ProtoLexicon::new();
+        for i in 0..8000u32 {
+            let a = ((i * 37) % 2000) as i16 - 1000;
+            let b = ((i * 91) % 2000) as i16 - 1000;
+            let ctx = ContextVec::new([a, b, 0, 0, 0, 0, 0, 0]);
+            let sound = lex.say(ctx, &mut rng);
+            let profile = SpeakerProfile {
+                prestige: rng.gen_range(0.0..1.0),
+                skill_gap: rng.gen_range(-1.0..1.0),
+                closeness: rng.gen_range(0.0..1.0),
+                child: false,
+            };
+            lex.hear_from(sound, ctx, 0.8, profile, &mut rng);
+        }
+        lex.decay_grounding(5.0);
+        assert!(lex.len() <= MAX_ENTRIES);
+        assert!(lex.entries.iter().all(|e| e.confidence.is_finite()));
     }
 }

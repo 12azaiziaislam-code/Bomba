@@ -655,8 +655,41 @@ impl InfrastructureSystem {
         }
     }
 
+    /// Replace the physical graph with a restored one. Derived data (coverage
+    /// effects, per-tribe sync signatures) is cleared so the next `step`
+    /// recomputes it exactly once against the restored nodes.
+    pub(crate) fn restore_state(
+        &mut self,
+        nodes: Vec<InfraNode>,
+        links: Vec<InfraLink>,
+        fleets: BTreeMap<u32, VehicleFleet>,
+        next_node_id: u32,
+        next_link_id: u32,
+    ) {
+        let max_node = nodes.iter().map(|n| n.id).max().unwrap_or(0);
+        let max_link = links.iter().map(|l| l.id).max().unwrap_or(0);
+        self.nodes = nodes;
+        self.links = links;
+        self.fleets = fleets;
+        self.next_node_id = next_node_id.max(max_node.saturating_add(1)).max(1);
+        self.next_link_id = next_link_id.max(max_link.saturating_add(1)).max(1);
+        self.effects.clear();
+        self.synced.clear();
+        self.stats = InfraStats::default();
+        self.log.clear();
+        self.intertribe_cooldown = 6.0;
+    }
+
     pub fn node(&self, id: u32) -> Option<&InfraNode> {
         self.nodes.iter().find(|n| n.id == id)
+    }
+
+    pub(crate) fn next_node_id(&self) -> u32 {
+        self.next_node_id
+    }
+
+    pub(crate) fn next_link_id(&self) -> u32 {
+        self.next_link_id
     }
 
     pub fn link(&self, id: u32) -> Option<&InfraLink> {
