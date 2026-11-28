@@ -16,9 +16,9 @@
 use crate::sim::beings::{BeingGenome, BeingsWorld, Personality};
 use crate::sim::brain::{ConnectionGene, NeuralBrain, NodeGene, NodeKind};
 use crate::sim::civilization::{
-    Building, BuildingKind, CitizenRole, ConstructionStage, CultureStyle, GovType,
-    BuildingRoom, BuildingRoomKind, MaterialStockpile, Orientation, TechEra, TileRect,
-    TradeCaravan, TradeCargo, Tribe, TribePolicy,
+    Building, BuildingKind, BuildingRoom, BuildingRoomKind, CitizenRole, ConstructionStage,
+    CultureStyle, GovType, MaterialStockpile, Orientation, TechEra, TileRect, TradeCaravan,
+    TradeCargo, Tribe, TribePolicy,
 };
 use crate::sim::conflict::{CasusBelli, ConflictSystem, Treaty, TreatyKind, TribeWarState, War};
 use crate::sim::economy::{AccountId, EconomyStats, Money, TaxPolicy};

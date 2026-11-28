@@ -262,7 +262,9 @@ impl BuildingKind {
     pub fn primary_room(self) -> BuildingRoomKind {
         match self {
             BuildingKind::Hearth => BuildingRoomKind::Commons,
-            BuildingKind::Hut | BuildingKind::House | BuildingKind::Estate => BuildingRoomKind::Living,
+            BuildingKind::Hut | BuildingKind::House | BuildingKind::Estate => {
+                BuildingRoomKind::Living
+            }
             BuildingKind::FarmPlot | BuildingKind::Workshop => BuildingRoomKind::Work,
             BuildingKind::Clinic => BuildingRoomKind::Healing,
             BuildingKind::Academy => BuildingRoomKind::Study,
@@ -938,92 +940,411 @@ impl BuildingInterior {
         let mut furniture = Vec::new();
         let mut add_room = |kind: RoomKind, x: f32, y: f32, w: f32, h: f32| {
             let id = rooms.len() as u16;
-            rooms.push(Room { id, kind, x, y, w, h });
+            rooms.push(Room {
+                id,
+                kind,
+                x,
+                y,
+                w,
+                h,
+            });
             id
         };
 
         match kind {
             BuildingKind::Hearth => {
                 let r = add_room(RoomKind::HearthRoom, 0.07, 0.09, 0.86, 0.82);
-                place_furniture(&mut furniture, r, &[FurnitureKind::Firepit, FurnitureKind::Bench, FurnitureKind::Bench, FurnitureKind::Table], 0.07, 0.09, 0.86, 0.82);
+                place_furniture(
+                    &mut furniture,
+                    r,
+                    &[
+                        FurnitureKind::Firepit,
+                        FurnitureKind::Bench,
+                        FurnitureKind::Bench,
+                        FurnitureKind::Table,
+                    ],
+                    0.07,
+                    0.09,
+                    0.86,
+                    0.82,
+                );
             }
             BuildingKind::Hut => {
                 let a = add_room(RoomKind::Common, 0.05, 0.07, 0.54, 0.86);
                 let b = add_room(RoomKind::Sleeping, 0.63, 0.07, 0.32, 0.86);
-                place_furniture(&mut furniture, a, &[FurnitureKind::Table, FurnitureKind::Bench], 0.05, 0.07, 0.54, 0.86);
-                place_furniture(&mut furniture, b, &[FurnitureKind::Bed, FurnitureKind::Bed], 0.63, 0.07, 0.32, 0.86);
+                place_furniture(
+                    &mut furniture,
+                    a,
+                    &[FurnitureKind::Table, FurnitureKind::Bench],
+                    0.05,
+                    0.07,
+                    0.54,
+                    0.86,
+                );
+                place_furniture(
+                    &mut furniture,
+                    b,
+                    &[FurnitureKind::Bed, FurnitureKind::Bed],
+                    0.63,
+                    0.07,
+                    0.32,
+                    0.86,
+                );
             }
             BuildingKind::House => {
                 let a = add_room(RoomKind::Common, 0.05, 0.06, 0.54, 0.43);
                 let b = add_room(RoomKind::Kitchen, 0.05, 0.54, 0.54, 0.39);
                 let c = add_room(RoomKind::Sleeping, 0.63, 0.06, 0.32, 0.87);
-                place_furniture(&mut furniture, a, &[FurnitureKind::Table, FurnitureKind::Bench, FurnitureKind::Bench], 0.05, 0.06, 0.54, 0.43);
-                place_furniture(&mut furniture, b, &[FurnitureKind::Hearth, FurnitureKind::CookingPot], 0.05, 0.54, 0.54, 0.39);
-                place_furniture(&mut furniture, c, &[FurnitureKind::Bed, FurnitureKind::Bed, FurnitureKind::Bed], 0.63, 0.06, 0.32, 0.87);
+                place_furniture(
+                    &mut furniture,
+                    a,
+                    &[
+                        FurnitureKind::Table,
+                        FurnitureKind::Bench,
+                        FurnitureKind::Bench,
+                    ],
+                    0.05,
+                    0.06,
+                    0.54,
+                    0.43,
+                );
+                place_furniture(
+                    &mut furniture,
+                    b,
+                    &[FurnitureKind::Hearth, FurnitureKind::CookingPot],
+                    0.05,
+                    0.54,
+                    0.54,
+                    0.39,
+                );
+                place_furniture(
+                    &mut furniture,
+                    c,
+                    &[FurnitureKind::Bed, FurnitureKind::Bed, FurnitureKind::Bed],
+                    0.63,
+                    0.06,
+                    0.32,
+                    0.87,
+                );
             }
             BuildingKind::Estate => {
                 let a = add_room(RoomKind::Common, 0.05, 0.06, 0.42, 0.40);
                 let b = add_room(RoomKind::Kitchen, 0.05, 0.52, 0.42, 0.42);
                 let c = add_room(RoomKind::Sleeping, 0.51, 0.06, 0.44, 0.40);
                 let d = add_room(RoomKind::Study, 0.51, 0.52, 0.44, 0.42);
-                place_furniture(&mut furniture, a, &[FurnitureKind::Table, FurnitureKind::Bench, FurnitureKind::Shelf], 0.05, 0.06, 0.42, 0.40);
-                place_furniture(&mut furniture, b, &[FurnitureKind::Hearth, FurnitureKind::CookingPot, FurnitureKind::Table], 0.05, 0.52, 0.42, 0.42);
-                place_furniture(&mut furniture, c, &[FurnitureKind::Bed, FurnitureKind::Bed, FurnitureKind::Bench], 0.51, 0.06, 0.44, 0.40);
-                place_furniture(&mut furniture, d, &[FurnitureKind::Desk, FurnitureKind::Shelf, FurnitureKind::Shelf], 0.51, 0.52, 0.44, 0.42);
+                place_furniture(
+                    &mut furniture,
+                    a,
+                    &[
+                        FurnitureKind::Table,
+                        FurnitureKind::Bench,
+                        FurnitureKind::Shelf,
+                    ],
+                    0.05,
+                    0.06,
+                    0.42,
+                    0.40,
+                );
+                place_furniture(
+                    &mut furniture,
+                    b,
+                    &[
+                        FurnitureKind::Hearth,
+                        FurnitureKind::CookingPot,
+                        FurnitureKind::Table,
+                    ],
+                    0.05,
+                    0.52,
+                    0.42,
+                    0.42,
+                );
+                place_furniture(
+                    &mut furniture,
+                    c,
+                    &[FurnitureKind::Bed, FurnitureKind::Bed, FurnitureKind::Bench],
+                    0.51,
+                    0.06,
+                    0.44,
+                    0.40,
+                );
+                place_furniture(
+                    &mut furniture,
+                    d,
+                    &[
+                        FurnitureKind::Desk,
+                        FurnitureKind::Shelf,
+                        FurnitureKind::Shelf,
+                    ],
+                    0.51,
+                    0.52,
+                    0.44,
+                    0.42,
+                );
             }
             BuildingKind::FarmPlot => {
                 let a = add_room(RoomKind::Field, 0.05, 0.07, 0.62, 0.86);
                 let b = add_room(RoomKind::Storage, 0.71, 0.07, 0.24, 0.86);
-                place_furniture(&mut furniture, a, &[FurnitureKind::Plow, FurnitureKind::Plow, FurnitureKind::Crate], 0.05, 0.07, 0.62, 0.86);
-                place_furniture(&mut furniture, b, &[FurnitureKind::Crate, FurnitureKind::Crate], 0.71, 0.07, 0.24, 0.86);
+                place_furniture(
+                    &mut furniture,
+                    a,
+                    &[
+                        FurnitureKind::Plow,
+                        FurnitureKind::Plow,
+                        FurnitureKind::Crate,
+                    ],
+                    0.05,
+                    0.07,
+                    0.62,
+                    0.86,
+                );
+                place_furniture(
+                    &mut furniture,
+                    b,
+                    &[FurnitureKind::Crate, FurnitureKind::Crate],
+                    0.71,
+                    0.07,
+                    0.24,
+                    0.86,
+                );
             }
             BuildingKind::Clinic => {
                 let a = add_room(RoomKind::Ward, 0.05, 0.07, 0.50, 0.86);
                 let b = add_room(RoomKind::Apothecary, 0.59, 0.07, 0.36, 0.47);
                 let c = add_room(RoomKind::Common, 0.59, 0.60, 0.36, 0.33);
-                place_furniture(&mut furniture, a, &[FurnitureKind::Cot, FurnitureKind::Cot, FurnitureKind::Cot], 0.05, 0.07, 0.50, 0.86);
-                place_furniture(&mut furniture, b, &[FurnitureKind::HerbRack, FurnitureKind::Table, FurnitureKind::HerbRack], 0.59, 0.07, 0.36, 0.47);
-                place_furniture(&mut furniture, c, &[FurnitureKind::Bench, FurnitureKind::Table], 0.59, 0.60, 0.36, 0.33);
+                place_furniture(
+                    &mut furniture,
+                    a,
+                    &[FurnitureKind::Cot, FurnitureKind::Cot, FurnitureKind::Cot],
+                    0.05,
+                    0.07,
+                    0.50,
+                    0.86,
+                );
+                place_furniture(
+                    &mut furniture,
+                    b,
+                    &[
+                        FurnitureKind::HerbRack,
+                        FurnitureKind::Table,
+                        FurnitureKind::HerbRack,
+                    ],
+                    0.59,
+                    0.07,
+                    0.36,
+                    0.47,
+                );
+                place_furniture(
+                    &mut furniture,
+                    c,
+                    &[FurnitureKind::Bench, FurnitureKind::Table],
+                    0.59,
+                    0.60,
+                    0.36,
+                    0.33,
+                );
             }
             BuildingKind::Academy => {
                 let a = add_room(RoomKind::Classroom, 0.05, 0.07, 0.42, 0.48);
                 let b = add_room(RoomKind::Scriptorium, 0.05, 0.59, 0.42, 0.34);
                 let c = add_room(RoomKind::Common, 0.51, 0.07, 0.44, 0.86);
-                place_furniture(&mut furniture, a, &[FurnitureKind::Desk, FurnitureKind::Desk, FurnitureKind::Desk, FurnitureKind::Blackboard], 0.05, 0.07, 0.42, 0.48);
-                place_furniture(&mut furniture, b, &[FurnitureKind::Shelf, FurnitureKind::Shelf, FurnitureKind::Desk, FurnitureKind::Desk], 0.05, 0.59, 0.42, 0.34);
-                place_furniture(&mut furniture, c, &[FurnitureKind::Table, FurnitureKind::Bench, FurnitureKind::Shelf], 0.51, 0.07, 0.44, 0.86);
+                place_furniture(
+                    &mut furniture,
+                    a,
+                    &[
+                        FurnitureKind::Desk,
+                        FurnitureKind::Desk,
+                        FurnitureKind::Desk,
+                        FurnitureKind::Blackboard,
+                    ],
+                    0.05,
+                    0.07,
+                    0.42,
+                    0.48,
+                );
+                place_furniture(
+                    &mut furniture,
+                    b,
+                    &[
+                        FurnitureKind::Shelf,
+                        FurnitureKind::Shelf,
+                        FurnitureKind::Desk,
+                        FurnitureKind::Desk,
+                    ],
+                    0.05,
+                    0.59,
+                    0.42,
+                    0.34,
+                );
+                place_furniture(
+                    &mut furniture,
+                    c,
+                    &[
+                        FurnitureKind::Table,
+                        FurnitureKind::Bench,
+                        FurnitureKind::Shelf,
+                    ],
+                    0.51,
+                    0.07,
+                    0.44,
+                    0.86,
+                );
             }
             BuildingKind::Workshop => {
                 let a = add_room(RoomKind::WorkshopFloor, 0.05, 0.07, 0.54, 0.86);
                 let b = add_room(RoomKind::Storage, 0.63, 0.07, 0.32, 0.44);
                 let c = add_room(RoomKind::Common, 0.63, 0.57, 0.32, 0.36);
-                place_furniture(&mut furniture, a, &[FurnitureKind::Anvil, FurnitureKind::Workbench, FurnitureKind::Workbench, FurnitureKind::Loom], 0.05, 0.07, 0.54, 0.86);
-                place_furniture(&mut furniture, b, &[FurnitureKind::Crate, FurnitureKind::Crate, FurnitureKind::Shelf], 0.63, 0.07, 0.32, 0.44);
-                place_furniture(&mut furniture, c, &[FurnitureKind::Bench, FurnitureKind::Table], 0.63, 0.57, 0.32, 0.36);
+                place_furniture(
+                    &mut furniture,
+                    a,
+                    &[
+                        FurnitureKind::Anvil,
+                        FurnitureKind::Workbench,
+                        FurnitureKind::Workbench,
+                        FurnitureKind::Loom,
+                    ],
+                    0.05,
+                    0.07,
+                    0.54,
+                    0.86,
+                );
+                place_furniture(
+                    &mut furniture,
+                    b,
+                    &[
+                        FurnitureKind::Crate,
+                        FurnitureKind::Crate,
+                        FurnitureKind::Shelf,
+                    ],
+                    0.63,
+                    0.07,
+                    0.32,
+                    0.44,
+                );
+                place_furniture(
+                    &mut furniture,
+                    c,
+                    &[FurnitureKind::Bench, FurnitureKind::Table],
+                    0.63,
+                    0.57,
+                    0.32,
+                    0.36,
+                );
             }
             BuildingKind::Lab => {
                 let a = add_room(RoomKind::WorkshopFloor, 0.05, 0.07, 0.54, 0.86);
                 let b = add_room(RoomKind::Study, 0.63, 0.07, 0.32, 0.44);
                 let c = add_room(RoomKind::Storage, 0.63, 0.57, 0.32, 0.36);
-                place_furniture(&mut furniture, a, &[FurnitureKind::Workbench, FurnitureKind::Workbench, FurnitureKind::Shelf], 0.05, 0.07, 0.54, 0.86);
-                place_furniture(&mut furniture, b, &[FurnitureKind::Desk, FurnitureKind::Shelf, FurnitureKind::Table], 0.63, 0.07, 0.32, 0.44);
-                place_furniture(&mut furniture, c, &[FurnitureKind::Crate, FurnitureKind::Crate], 0.63, 0.57, 0.32, 0.36);
+                place_furniture(
+                    &mut furniture,
+                    a,
+                    &[
+                        FurnitureKind::Workbench,
+                        FurnitureKind::Workbench,
+                        FurnitureKind::Shelf,
+                    ],
+                    0.05,
+                    0.07,
+                    0.54,
+                    0.86,
+                );
+                place_furniture(
+                    &mut furniture,
+                    b,
+                    &[
+                        FurnitureKind::Desk,
+                        FurnitureKind::Shelf,
+                        FurnitureKind::Table,
+                    ],
+                    0.63,
+                    0.07,
+                    0.32,
+                    0.44,
+                );
+                place_furniture(
+                    &mut furniture,
+                    c,
+                    &[FurnitureKind::Crate, FurnitureKind::Crate],
+                    0.63,
+                    0.57,
+                    0.32,
+                    0.36,
+                );
             }
             BuildingKind::Market => {
                 let a = add_room(RoomKind::Stall, 0.05, 0.07, 0.56, 0.86);
                 let b = add_room(RoomKind::Meeting, 0.65, 0.07, 0.30, 0.47);
                 let c = add_room(RoomKind::Storage, 0.65, 0.60, 0.30, 0.33);
-                place_furniture(&mut furniture, a, &[FurnitureKind::Counter, FurnitureKind::Counter, FurnitureKind::Crate], 0.05, 0.07, 0.56, 0.86);
-                place_furniture(&mut furniture, b, &[FurnitureKind::Stage, FurnitureKind::Bench, FurnitureKind::Bench], 0.65, 0.07, 0.30, 0.47);
-                place_furniture(&mut furniture, c, &[FurnitureKind::Crate], 0.65, 0.60, 0.30, 0.33);
+                place_furniture(
+                    &mut furniture,
+                    a,
+                    &[
+                        FurnitureKind::Counter,
+                        FurnitureKind::Counter,
+                        FurnitureKind::Crate,
+                    ],
+                    0.05,
+                    0.07,
+                    0.56,
+                    0.86,
+                );
+                place_furniture(
+                    &mut furniture,
+                    b,
+                    &[
+                        FurnitureKind::Stage,
+                        FurnitureKind::Bench,
+                        FurnitureKind::Bench,
+                    ],
+                    0.65,
+                    0.07,
+                    0.30,
+                    0.47,
+                );
+                place_furniture(
+                    &mut furniture,
+                    c,
+                    &[FurnitureKind::Crate],
+                    0.65,
+                    0.60,
+                    0.30,
+                    0.33,
+                );
             }
             BuildingKind::Launchpad => {
                 let a = add_room(RoomKind::LaunchPad, 0.05, 0.07, 0.62, 0.86);
                 let b = add_room(RoomKind::ControlRoom, 0.71, 0.07, 0.24, 0.47);
                 let c = add_room(RoomKind::Common, 0.71, 0.60, 0.24, 0.33);
-                place_furniture(&mut furniture, a, &[FurnitureKind::RocketCradle, FurnitureKind::Crate, FurnitureKind::Crate], 0.05, 0.07, 0.62, 0.86);
-                place_furniture(&mut furniture, b, &[FurnitureKind::Desk, FurnitureKind::Table], 0.71, 0.07, 0.24, 0.47);
-                place_furniture(&mut furniture, c, &[FurnitureKind::Bench, FurnitureKind::Table], 0.71, 0.60, 0.24, 0.33);
+                place_furniture(
+                    &mut furniture,
+                    a,
+                    &[
+                        FurnitureKind::RocketCradle,
+                        FurnitureKind::Crate,
+                        FurnitureKind::Crate,
+                    ],
+                    0.05,
+                    0.07,
+                    0.62,
+                    0.86,
+                );
+                place_furniture(
+                    &mut furniture,
+                    b,
+                    &[FurnitureKind::Desk, FurnitureKind::Table],
+                    0.71,
+                    0.07,
+                    0.24,
+                    0.47,
+                );
+                place_furniture(
+                    &mut furniture,
+                    c,
+                    &[FurnitureKind::Bench, FurnitureKind::Table],
+                    0.71,
+                    0.60,
+                    0.24,
+                    0.33,
+                );
             }
         }
 
@@ -1050,12 +1371,13 @@ impl BuildingInterior {
                 &[RoomKind::Sleeping, RoomKind::Common, RoomKind::HearthRoom]
             }
             IndoorActivity::Cooking => &[RoomKind::Kitchen, RoomKind::Common],
-            IndoorActivity::Studying | IndoorActivity::Reading => {
-                &[RoomKind::Scriptorium, RoomKind::Classroom, RoomKind::Study, RoomKind::Common]
-            }
-            IndoorActivity::Working
-            | IndoorActivity::Crafting
-            | IndoorActivity::Researching => {
+            IndoorActivity::Studying | IndoorActivity::Reading => &[
+                RoomKind::Scriptorium,
+                RoomKind::Classroom,
+                RoomKind::Study,
+                RoomKind::Common,
+            ],
+            IndoorActivity::Working | IndoorActivity::Crafting | IndoorActivity::Researching => {
                 &[RoomKind::WorkshopFloor, RoomKind::Study, RoomKind::Storage]
             }
             IndoorActivity::Healing => &[RoomKind::Ward, RoomKind::Apothecary, RoomKind::Common],
@@ -2861,9 +3183,7 @@ impl CivilizationSystem {
     }
 
     pub fn interior(&self, building_id: u32) -> Option<&BuildingInterior> {
-        self.interiors
-            .iter()
-            .find(|i| i.building_id == building_id)
+        self.interiors.iter().find(|i| i.building_id == building_id)
     }
 
     pub fn interior_mut(&mut self, building_id: u32) -> Option<&mut BuildingInterior> {
@@ -3152,12 +3472,11 @@ impl CivilizationSystem {
                 })
             });
         let speaker_name = speaker.map(|i| beings.names[i].clone());
-        let speaker_education = speaker
-            .map(|i| beings.education_level[i])
-            .unwrap_or(0.25);
-        let at_war = self.relations.iter().any(|r| {
-            r.at_war && (r.a == tribe_id || r.b == tribe_id)
-        });
+        let speaker_education = speaker.map(|i| beings.education_level[i]).unwrap_or(0.25);
+        let at_war = self
+            .relations
+            .iter()
+            .any(|r| r.at_war && (r.a == tribe_id || r.b == tribe_id));
         let topic = if at_war {
             Concept::Peace
         } else if food < 30.0 {
@@ -3181,10 +3500,8 @@ impl CivilizationSystem {
             PublicEventKind::Birth => (0.060, 0.020),
         };
         for &i in &members {
-            beings.affection[i] =
-                (beings.affection[i] + affection_gain * culture_factor).min(1.0);
-            beings.civic_trust[i] =
-                (beings.civic_trust[i] + trust_gain * culture_factor).min(1.0);
+            beings.affection[i] = (beings.affection[i] + affection_gain * culture_factor).min(1.0);
+            beings.civic_trust[i] = (beings.civic_trust[i] + trust_gain * culture_factor).min(1.0);
             beings.social_need[i] = (beings.social_need[i] - 0.16).max(0.0);
         }
         if kind == PublicEventKind::Speech {
@@ -3216,11 +3533,7 @@ impl CivilizationSystem {
             PublicEventKind::Celebration => 2.2,
             PublicEventKind::Festival => 3.0,
         };
-        let joy = members
-            .iter()
-            .map(|&i| beings.affection[i])
-            .sum::<f32>()
-            / members.len() as f32;
+        let joy = members.iter().map(|&i| beings.affection[i]).sum::<f32>() / members.len() as f32;
         self.public_events.push(PublicEvent {
             id,
             tribe_id,
@@ -3299,7 +3612,11 @@ impl CivilizationSystem {
             let msg = format!(
                 "👶 {} was born {} in {} — welcome celebration",
                 birth.child_name,
-                if birth.at_home { "at home" } else { "in the settlement" },
+                if birth.at_home {
+                    "at home"
+                } else {
+                    "in the settlement"
+                },
                 name
             );
             logs.push(msg.clone());
@@ -3332,7 +3649,9 @@ impl CivilizationSystem {
             }
             let kind = self.choose_event_kind(ti);
             let score = self.public_rng.gen_range(0.75..1.25)
-                * (0.35 + approval + if has_market { 0.12 } else { 0.0 }
+                * (0.35
+                    + approval
+                    + if has_market { 0.12 } else { 0.0 }
                     + (member_count as f32 / 80.0).min(0.25));
             if best.map(|(_, _, s)| score > s).unwrap_or(true) {
                 best = Some((ti, kind, score));
@@ -4605,12 +4924,18 @@ mod tests {
         let academy = civ.interior(12).expect("academy interior");
         assert!(!house.rooms.is_empty() && !house.furniture.is_empty());
         assert!(house.rooms.iter().any(|r| r.kind == RoomKind::Sleeping));
-        assert!(workshop.rooms.iter().any(|r| r.kind == RoomKind::WorkshopFloor));
+        assert!(workshop
+            .rooms
+            .iter()
+            .any(|r| r.kind == RoomKind::WorkshopFloor));
         assert!(workshop
             .furniture
             .iter()
             .any(|f| f.kind == FurnitureKind::Anvil));
-        assert!(academy.rooms.iter().any(|r| r.kind == RoomKind::Scriptorium));
+        assert!(academy
+            .rooms
+            .iter()
+            .any(|r| r.kind == RoomKind::Scriptorium));
         assert!(academy
             .furniture
             .iter()
@@ -4641,9 +4966,10 @@ mod tests {
 
         let home_people = civ.interior_occupants(10, &beings);
         assert!(home_people.iter().any(|o| o.being_id == beings.ids[0]));
-        assert!(home_people
-            .iter()
-            .all(|o| matches!(o.activity, IndoorActivity::Resting | IndoorActivity::Sleeping)));
+        assert!(home_people.iter().all(|o| matches!(
+            o.activity,
+            IndoorActivity::Resting | IndoorActivity::Sleeping
+        )));
 
         let workers = civ.interior_occupants(11, &beings);
         let worker = workers
@@ -4718,11 +5044,10 @@ mod tests {
         });
         let prev_events = civ.public_events.len();
         civ.step_public_life(&mut beings, 0.2, 2.1, &mut logs);
-        assert!(
-            civ.public_events
-                .iter()
-                .any(|e| e.kind == PublicEventKind::Birth)
-        );
+        assert!(civ
+            .public_events
+            .iter()
+            .any(|e| e.kind == PublicEventKind::Birth));
         assert!(civ.public_events.len() >= prev_events);
         assert!(beings.affection[0] > parent_affection);
     }

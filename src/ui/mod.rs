@@ -2079,12 +2079,7 @@ impl GenesisApp {
             }
         }
 
-        let watchers: Vec<_> = self
-            .sim
-            .civ
-            .espionage
-            .agents_at_building(b.id)
-            .collect();
+        let watchers: Vec<_> = self.sim.civ.espionage.agents_at_building(b.id).collect();
         if !watchers.is_empty() {
             ui.separator();
             ui.colored_label(
@@ -2166,13 +2161,7 @@ impl GenesisApp {
                 ui.label("Workplace / School:");
                 let work = snap
                     .work_building_id
-                    .map(|id| {
-                        format!(
-                            "Work #{}{}",
-                            id,
-                            if snap.working { " (In)" } else { "" }
-                        )
-                    })
+                    .map(|id| format!("Work #{}{}", id, if snap.working { " (In)" } else { "" }))
                     .unwrap_or_else(|| "No workplace".to_string());
                 let school = snap
                     .school_building_id

@@ -529,7 +529,9 @@ impl KnowledgeWorld {
             return None;
         }
         let src_idx = self.libraries.iter().position(|l| {
-            l.tribe_id == owner_tribe && l.building_id == building_id && l.books.iter().any(|b| b.id == book_id && b.copies > 0)
+            l.tribe_id == owner_tribe
+                && l.building_id == building_id
+                && l.books.iter().any(|b| b.id == book_id && b.copies > 0)
         })?;
         let dst_idx = self
             .libraries

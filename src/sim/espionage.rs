@@ -175,11 +175,15 @@ impl EspionageSystem {
     }
 
     pub fn agents_for_origin(&self, tribe_id: u32) -> impl Iterator<Item = &SpyAgent> {
-        self.agents.iter().filter(move |a| a.origin_tribe == tribe_id)
+        self.agents
+            .iter()
+            .filter(move |a| a.origin_tribe == tribe_id)
     }
 
     pub fn agents_for_target(&self, tribe_id: u32) -> impl Iterator<Item = &SpyAgent> {
-        self.agents.iter().filter(move |a| a.target_tribe == tribe_id)
+        self.agents
+            .iter()
+            .filter(move |a| a.target_tribe == tribe_id)
     }
 
     pub fn agents_at_building(&self, building_id: u32) -> impl Iterator<Item = &SpyAgent> {
@@ -319,10 +323,7 @@ impl EspionageSystem {
             if ti == origin_index {
                 continue;
             }
-            let has_place = target
-                .buildings
-                .iter()
-                .any(|b| b.construction_left <= 0.0);
+            let has_place = target.buildings.iter().any(|b| b.construction_left <= 0.0);
             if !has_place {
                 continue;
             }
@@ -407,8 +408,7 @@ impl EspionageSystem {
             };
             let target = &tribes[ti];
             for i in 0..beings.len() {
-                if beings.tribe_id[i] != Some(origin.id)
-                    || beings.age_days[i] < AGENT_MIN_AGE_DAYS
+                if beings.tribe_id[i] != Some(origin.id) || beings.age_days[i] < AGENT_MIN_AGE_DAYS
                 {
                     continue;
                 }
@@ -427,10 +427,12 @@ impl EspionageSystem {
                 let gap =
                     (target.known_discoveries & !origin.known_discoveries).count_ones() as f32;
                 let at_war = false; // relations are resolved by the caller's step
-                let motivation =
-                    (0.18 + capacity * 0.45 + curiosity + gap.min(7.0) * 0.035
-                        + if at_war { 0.10 } else { 0.0 })
-                    .clamp(0.0, 1.0);
+                let motivation = (0.18
+                    + capacity * 0.45
+                    + curiosity
+                    + gap.min(7.0) * 0.035
+                    + if at_war { 0.10 } else { 0.0 })
+                .clamp(0.0, 1.0);
                 let score = aptitude * 0.62 + motivation * 0.30 + capacity * 0.18;
                 if best.map(|(_, _, s, _, _)| score > s).unwrap_or(true) {
                     best = Some((oi, i, score, ti, capacity));
@@ -622,9 +624,8 @@ impl EspionageSystem {
         }
         let pick = self.rng.gen_range(0..candidates.len());
         let (bit, name) = candidates[pick];
-        let success = (0.16 + agent.skill * 0.60 + agent.cover * 0.12
-            - security * 0.40)
-            .clamp(0.03, 0.92);
+        let success =
+            (0.16 + agent.skill * 0.60 + agent.cover * 0.12 - security * 0.40).clamp(0.03, 0.92);
         if !self.rng.gen_bool(success as f64) {
             agent.suspicion = (agent.suspicion + 0.05).min(2.0);
             agent.last_note = "Observation inconclusive".to_string();
@@ -702,9 +703,7 @@ impl EspionageSystem {
         );
         let accused = format!(
             "🗣 {} publicly accused {} of espionage (trust {:.2})",
-            target_name,
-            origin_name,
-            rel.trust
+            target_name, origin_name, rel.trust
         );
         report.events.push(caught.clone());
         report.events.push(accused.clone());
@@ -717,7 +716,10 @@ impl EspionageSystem {
             &agent.name,
             SpyIncidentKind::Caught,
             trust_delta,
-            format!("agent detained with {:.0}% suspicion", agent.suspicion * 100.0),
+            format!(
+                "agent detained with {:.0}% suspicion",
+                agent.suspicion * 100.0
+            ),
         );
         self.record_incident(
             year * 365.25,
@@ -768,10 +770,7 @@ impl EspionageSystem {
         self.recruit_cooldown -= dt_days;
         if self.recruit_cooldown <= 0.0 {
             self.recruit_cooldown = RECRUIT_INTERVAL_DAYS;
-            if self
-                .try_recruit(tribes, knowledge, beings, year)
-                .is_some()
-            {
+            if self.try_recruit(tribes, knowledge, beings, year).is_some() {
                 report.agents_recruited += 1;
                 if let Some(agent) = self.agents.last() {
                     report.events.push(format!(
@@ -823,7 +822,8 @@ impl EspionageSystem {
             agent.days_active += dt_days;
             if distance > 2.2 {
                 let speed = 11.0 * dt_days;
-                agent.x = (agent.x + dx / distance * speed).rem_euclid(crate::sim::planet::GRID_W as f32);
+                agent.x =
+                    (agent.x + dx / distance * speed).rem_euclid(crate::sim::planet::GRID_W as f32);
                 agent.y = (agent.y + dy / distance * speed)
                     .clamp(10.0, (crate::sim::planet::GRID_H - 11) as f32);
                 agent.state = SpyState::Traveling;
@@ -854,9 +854,7 @@ impl EspionageSystem {
                     || self.rng.gen_bool(exposure.clamp(0.0, 0.35) as f64);
                 if caught {
                     agent.state = SpyState::Detected;
-                    self.resolve_caught_agent(
-                        &agent, oi, ti, tribes, relations, year, &mut report,
-                    );
+                    self.resolve_caught_agent(&agent, oi, ti, tribes, relations, year, &mut report);
                     continue;
                 }
 
@@ -905,7 +903,9 @@ impl EspionageSystem {
 
                 if agent.books_stolen > 0
                     && agent.days_active > 14.0
-                    && self.rng.gen_bool((0.0025 * dt_days).clamp(0.0, 0.12) as f64)
+                    && self
+                        .rng
+                        .gen_bool((0.0025 * dt_days).clamp(0.0, 0.12) as f64)
                 {
                     agent.state = SpyState::Exfiltrating;
                 }
@@ -930,10 +930,7 @@ impl EspionageSystem {
 
 fn relation_mut(relations: &mut Vec<TribeRelation>, a: u32, b: u32) -> &mut TribeRelation {
     let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
-    if let Some(i) = relations
-        .iter()
-        .position(|r| (r.a, r.b) == (lo, hi))
-    {
+    if let Some(i) = relations.iter().position(|r| (r.a, r.b) == (lo, hi)) {
         return &mut relations[i];
     }
     relations.push(TribeRelation::new(lo, hi));
@@ -993,12 +990,7 @@ mod tests {
             archived_discoveries: 0,
             era: TechEra::from_discoveries(known),
             tools_crafted: 0,
-            buildings: vec![building(
-                100 + id,
-                BuildingKind::Academy,
-                x,
-                200.0,
-            )],
+            buildings: vec![building(100 + id, BuildingKind::Academy, x, 200.0)],
             farms: 0,
             clinics: 0,
             schools: 1,
@@ -1030,7 +1022,12 @@ mod tests {
     fn agents_emerge_from_skill_personality_and_institutions() {
         let mut tribes = vec![
             tribe(1, "Auria", 100.0, 0),
-            tribe(2, "Veyra", 180.0, (Discovery::Agriculture as u16) | (Discovery::Writing as u16)),
+            tribe(
+                2,
+                "Veyra",
+                180.0,
+                (Discovery::Agriculture as u16) | (Discovery::Writing as u16),
+            ),
         ];
         tribes[1].buildings[0].x = 180.0;
         let beings = test_beings();
@@ -1053,10 +1050,7 @@ mod tests {
         esp.recruit_cooldown = 0.0;
         let mut found = false;
         for _ in 0..80 {
-            if esp
-                .try_recruit(&tribes, &knowledge, &beings, 5.0)
-                .is_some()
-            {
+            if esp.try_recruit(&tribes, &knowledge, &beings, 5.0).is_some() {
                 found = true;
                 break;
             }

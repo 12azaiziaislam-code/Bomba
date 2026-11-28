@@ -661,7 +661,9 @@ impl WorldChunk {
     }
 
     pub fn cell_at(&self, pos: WorldPos) -> Option<ChunkCell> {
-        self.key.index_of(pos).and_then(|idx| self.cells.get(idx).copied())
+        self.key
+            .index_of(pos)
+            .and_then(|idx| self.cells.get(idx).copied())
     }
 }
 
@@ -923,10 +925,7 @@ impl InfraLayer {
     }
 
     fn usable_edge(&self, e: &InfraEdge) -> bool {
-        e.kind == self.kind
-            && e.condition > 0.05
-            && self.node_online(e.a)
-            && self.node_online(e.b)
+        e.kind == self.kind && e.condition > 0.05 && self.node_online(e.a) && self.node_online(e.b)
     }
 
     /// Breadth-first reachability over usable edges.
@@ -1344,13 +1343,7 @@ impl WorldMap {
         self.stats
     }
 
-    pub fn camera_from_home(
-        &self,
-        x: f32,
-        y: f32,
-        zoom: f32,
-        viewport: [f32; 2],
-    ) -> WorldCamera {
+    pub fn camera_from_home(&self, x: f32, y: f32, zoom: f32, viewport: [f32; 2]) -> WorldCamera {
         WorldCamera::new(self.world_from_home(x, y), zoom, viewport)
     }
 
@@ -1730,11 +1723,7 @@ impl WorldMap {
     }
 
     pub fn discovered_fraction(&self, level: ChunkLevel) -> f32 {
-        let n = self
-            .discovery
-            .keys()
-            .filter(|k| k.level == level)
-            .count() as f32;
+        let n = self.discovery.keys().filter(|k| k.level == level).count() as f32;
         n / level.total_chunks().max(1) as f32
     }
 
@@ -1796,12 +1785,11 @@ impl WorldMap {
             2,
         );
 
-        let e = (macro_e + (detail - 0.5) * amp + (fine - 0.5) * amp * 0.45)
-            .clamp(0.005, 0.995);
+        let e = (macro_e + (detail - 0.5) * amp + (fine - 0.5) * amp * 0.45).clamp(0.005, 0.995);
         let m = (macro_m + (fine - 0.5) * 0.16).clamp(0.0, 1.0);
         let lat = pos.y / WORLD_H as f32 * 2.0 - 1.0;
-        let temp = 32.0 - 54.0 * lat.abs().powf(1.35) - (e - 0.44).max(0.0) * 42.0
-            + (detail - 0.5) * 3.0;
+        let temp =
+            32.0 - 54.0 * lat.abs().powf(1.35) - (e - 0.44).max(0.0) * 42.0 + (detail - 0.5) * 3.0;
         let biome = classify_biome(e, m, temp);
         let ore = if matches!(biome, Biome::Mountain | Biome::SnowPeak) {
             ((e - 0.58) / 0.42).clamp(0.0, 1.0) * (0.55 + 0.45 * detail)
@@ -1891,7 +1879,10 @@ fn generate_macro_cells(seed: u64, home: &HomeRegion) -> Vec<MacroCell> {
     let mut raw = vec![0.0_f32; n];
     let mut moisture = vec![0.0_f32; n];
 
-    let home_center = WorldPos::new(home.origin.x + GRID_W as f32 * 0.5, home.origin.y + GRID_H as f32 * 0.5);
+    let home_center = WorldPos::new(
+        home.origin.x + GRID_W as f32 * 0.5,
+        home.origin.y + GRID_H as f32 * 0.5,
+    );
     let cell_w = WORLD_W as f32 / MACRO_W as f32;
     let cell_h = WORLD_H as f32 / MACRO_H as f32;
 
@@ -1906,13 +1897,8 @@ fn generate_macro_cells(seed: u64, home: &HomeRegion) -> Vec<MacroCell> {
             let home_bump = 0.16 * (-(hd * hd + vd * vd) * 3.0).exp();
             raw[y * MACRO_W + x] = base * 0.60 + blobs * 0.40 + home_bump;
 
-            moisture[y * MACRO_W + x] = fbm_periodic(
-                wx / 1_280.0,
-                wy / 1_280.0,
-                16,
-                seed ^ 0xBB67_AE85,
-                4,
-            );
+            moisture[y * MACRO_W + x] =
+                fbm_periodic(wx / 1_280.0, wy / 1_280.0, 16, seed ^ 0xBB67_AE85, 4);
         }
     }
 
@@ -2056,7 +2042,8 @@ fn classify_landmasses(
 
     let home_mx = (home_origin.x + GRID_W as f32 * 0.5) / WORLD_W as f32 * MACRO_W as f32;
     let home_my = (home_origin.y + GRID_H as f32 * 0.5) / WORLD_H as f32 * MACRO_H as f32;
-    let home_idx = (home_my as usize).min(MACRO_H - 1) * MACRO_W + (home_mx as usize).min(MACRO_W - 1);
+    let home_idx =
+        (home_my as usize).min(MACRO_H - 1) * MACRO_W + (home_mx as usize).min(MACRO_W - 1);
 
     let mut land: Vec<Vec<usize>> = components
         .iter()
@@ -2073,8 +2060,15 @@ fn classify_landmasses(
 
     let mut out = Vec::new();
     let mut map = vec![u16::MAX; n];
-    for (kind, list) in [(LandmassKind::Continent, land), (LandmassKind::Ocean, ocean)] {
-        let take = if kind == LandmassKind::Continent { 8 } else { 5 };
+    for (kind, list) in [
+        (LandmassKind::Continent, land),
+        (LandmassKind::Ocean, ocean),
+    ] {
+        let take = if kind == LandmassKind::Continent {
+            8
+        } else {
+            5
+        };
         for members in list.into_iter().take(take) {
             let id = out.len() as u16;
             let (mut sx, mut sy, mut cx, mut cy) = (0.0f64, 0.0f64, 0.0f64, 0.0f64);
@@ -2118,7 +2112,10 @@ fn classify_landmasses(
 
 fn generate_landmarks(seed: u64, landmasses: &[LandmassInfo]) -> Vec<Landmark> {
     let mut out = Vec::new();
-    for lm in landmasses.iter().filter(|l| l.kind == LandmassKind::Continent) {
+    for lm in landmasses
+        .iter()
+        .filter(|l| l.kind == LandmassKind::Continent)
+    {
         for i in 0..2 {
             if out.len() >= MAX_LANDMARKS {
                 break;
@@ -2152,12 +2149,9 @@ fn generate_landmarks(seed: u64, landmasses: &[LandmassInfo]) -> Vec<Landmark> {
 
 fn landmass_name(seed: u64, id: u16, kind: LandmassKind) -> String {
     const LEAD: [&str; 12] = [
-        "Ael", "Dor", "Mor", "Vel", "Kae", "Thal", "Oren", "Sira", "Nym", "Ith", "Bran",
-        "Cald",
+        "Ael", "Dor", "Mor", "Vel", "Kae", "Thal", "Oren", "Sira", "Nym", "Ith", "Bran", "Cald",
     ];
-    const MID: [&str; 10] = [
-        "a", "e", "i", "o", "u", "ae", "io", "or", "an", "el",
-    ];
+    const MID: [&str; 10] = ["a", "e", "i", "o", "u", "ae", "io", "or", "an", "el"];
     const TAIL: [&str; 10] = [
         "ria", "dor", "mir", "vale", "sea", "land", "mar", "thys", "gard", "wyn",
     ];
@@ -2174,7 +2168,15 @@ fn landmass_name(seed: u64, id: u16, kind: LandmassKind) -> String {
 
 fn landmark_prefix(seed: u64, id: u16) -> &'static str {
     const NAMES: [&str; 10] = [
-        "Sunken", "Elder", "Silver", "Broken", "High", "Forgotten", "Amber", "Storm", "Pale",
+        "Sunken",
+        "Elder",
+        "Silver",
+        "Broken",
+        "High",
+        "Forgotten",
+        "Amber",
+        "Storm",
+        "Pale",
         "Old",
     ];
     NAMES[(hash01(id as i32, 77, seed) * NAMES.len() as f32) as usize % NAMES.len()]
@@ -2253,8 +2255,8 @@ fn generate_deposits(seed: u64, key: ChunkKey, cells: &[ChunkCell]) -> Vec<Resou
             Biome::Beach | Biome::Grassland => (ResourceKind::FertileSoil, 0.45),
             Biome::Tundra => (ResourceKind::FreshWater, 0.30),
         };
-        let richness = (score * (0.55 + 0.45 * hash01(idx as i32, attempt as i32 + 91, base)))
-            .clamp(0.0, 1.0);
+        let richness =
+            (score * (0.55 + 0.45 * hash01(idx as i32, attempt as i32 + 91, base))).clamp(0.0, 1.0);
         if richness < 0.28 || out.iter().any(|d| d.kind == kind) {
             continue;
         }
@@ -2446,7 +2448,10 @@ mod tests {
     #[test]
     fn hierarchy_is_nested_and_deterministic() {
         for level in ChunkLevel::ALL {
-            assert_eq!(level.chunks_x() * level.chunks_y(), level.total_chunks() as i32);
+            assert_eq!(
+                level.chunks_x() * level.chunks_y(),
+                level.total_chunks() as i32
+            );
             for key in [ChunkKey::new(level, 0, 0), ChunkKey::new(level, 1, 2)] {
                 if let Some(parent) = key.parent() {
                     assert_eq!(parent.level, level.parent().unwrap());
@@ -2520,7 +2525,11 @@ mod tests {
         // Budgeted streaming must load incrementally instead of allocating the
         // whole visible set in one frame.
         let mut incremental = WorldMap::new(11);
-        let wide = home_camera(&incremental, ZoomTier::Settlement.zoom(), [2_000.0, 1_200.0]);
+        let wide = home_camera(
+            &incremental,
+            ZoomTier::Settlement.zoom(),
+            [2_000.0, 1_200.0],
+        );
         let s1 = incremental.stream(&wide, 1);
         assert_eq!(s1.loaded, 1);
         assert_eq!(s1.active, 1);
@@ -2670,17 +2679,35 @@ mod tests {
     #[test]
     fn infrastructure_layers_are_separate_and_connected() {
         let mut layers = InfrastructureLayers::new();
-        let a = layers.water.add_node(WorldPos::new(100.0, 100.0), 10.0).unwrap();
-        let b = layers.water.add_node(WorldPos::new(180.0, 120.0), 8.0).unwrap();
-        let c = layers.water.add_node(WorldPos::new(260.0, 140.0), 6.0).unwrap();
+        let a = layers
+            .water
+            .add_node(WorldPos::new(100.0, 100.0), 10.0)
+            .unwrap();
+        let b = layers
+            .water
+            .add_node(WorldPos::new(180.0, 120.0), 8.0)
+            .unwrap();
+        let c = layers
+            .water
+            .add_node(WorldPos::new(260.0, 140.0), 6.0)
+            .unwrap();
         assert!(layers.water.link(a, b, 5.0, 0.9));
         assert!(layers.water.link(b, c, 6.0, 0.8));
-        assert!(!layers.water.link(a, b, 5.0, 0.9), "duplicate link accepted");
+        assert!(
+            !layers.water.link(a, b, 5.0, 0.9),
+            "duplicate link accepted"
+        );
         assert!(layers.water.reachable(a, c));
         assert_eq!(layers.water.coverage_from(a), vec![a, b, c]);
 
-        let p = layers.power.add_node(WorldPos::new(100.0, 100.0), 4.0).unwrap();
-        let q = layers.power.add_node(WorldPos::new(200.0, 100.0), 4.0).unwrap();
+        let p = layers
+            .power
+            .add_node(WorldPos::new(100.0, 100.0), 4.0)
+            .unwrap();
+        let q = layers
+            .power
+            .add_node(WorldPos::new(200.0, 100.0), 4.0)
+            .unwrap();
         assert!(!layers.power.link(p, a, 1.0, 1.0));
         assert!(layers.power.link(p, q, 3.0, 1.0));
         assert!(layers.power.reachable(p, q));
@@ -2714,7 +2741,8 @@ mod tests {
                     let mut uniform = true;
                     for oy in -1..=1 {
                         for ox in -1..=1 {
-                            if planet.biome[(y as i32 + oy) as usize * GRID_W + (x as i32 + ox) as usize]
+                            if planet.biome
+                                [(y as i32 + oy) as usize * GRID_W + (x as i32 + ox) as usize]
                                 .is_water()
                                 != is_water
                             {

@@ -328,10 +328,7 @@ impl Story {
     /// Number of settlements where at least a tenth of the population has
     /// heard the story. This is the UI-facing "reach" number.
     pub fn aware_tribes(&self) -> usize {
-        self.coverage
-            .iter()
-            .filter(|c| c.awareness >= 0.10)
-            .count()
+        self.coverage.iter().filter(|c| c.awareness >= 0.10).count()
     }
 }
 
@@ -643,13 +640,7 @@ impl MediaSystem {
         }
         // Seed effects at the origin only. Everything beyond this point is
         // transported by the network.
-        self.apply_story_delta(
-            sidx,
-            origin_idx,
-            seed_awareness,
-            origin_medium,
-            year,
-        );
+        self.apply_story_delta(sidx, origin_idx, seed_awareness, origin_medium, year);
         let audience = self.story_audience_index(sidx);
         self.stories[sidx].peak_audience = audience;
         let title = self.stories[sidx].title.clone();
@@ -743,11 +734,7 @@ impl MediaSystem {
     }
 
     fn ensure_settlement(&mut self, tribe: &Tribe) -> usize {
-        if let Some(i) = self
-            .settlements
-            .iter()
-            .position(|s| s.tribe_id == tribe.id)
-        {
+        if let Some(i) = self.settlements.iter().position(|s| s.tribe_id == tribe.id) {
             return i;
         }
         self.settlements.push(SettlementMedia::new(tribe));
@@ -844,8 +831,7 @@ impl MediaSystem {
                     if current >= 0.985 {
                         continue;
                     }
-                    let Some((medium, attenuation)) =
-                        route_between(src, dst, story, relations)
+                    let Some((medium, attenuation)) = route_between(src, dst, story, relations)
                     else {
                         continue;
                     };
@@ -854,8 +840,8 @@ impl MediaSystem {
                     let mut filter = if local_state {
                         1.0
                     } else {
-                        let base = (1.0 - dst.censorship * story.kind.censor_sensitivity())
-                            .max(0.0);
+                        let base =
+                            (1.0 - dst.censorship * story.kind.censor_sensitivity()).max(0.0);
                         // Censorship escalates non-linearly: a free press leaks,
                         // a totalitarian filter nearly closes the border.
                         base.powf(1.0 + dst.censorship * 2.0)
@@ -909,9 +895,8 @@ impl MediaSystem {
                 continue;
             }
             if tr.blocked {
-                self.stories[si].blocked_transmissions = self.stories[si]
-                    .blocked_transmissions
-                    .saturating_add(1);
+                self.stories[si].blocked_transmissions =
+                    self.stories[si].blocked_transmissions.saturating_add(1);
                 self.stats.censorship_blocks = self.stats.censorship_blocks.saturating_add(1);
                 continue;
             }
@@ -991,11 +976,9 @@ impl MediaSystem {
         }
 
         let s = &mut self.settlements[target_idx];
-        s.opinion =
-            (s.opinion + delta * tone * belief * 0.35 * relevance).clamp(-1.0, 1.0);
-        s.unrest = (s.unrest
-            + delta * kind.unrest_weight() * belief * 0.45 * relevance)
-            .clamp(0.0, 1.0);
+        s.opinion = (s.opinion + delta * tone * belief * 0.35 * relevance).clamp(-1.0, 1.0);
+        s.unrest =
+            (s.unrest + delta * kind.unrest_weight() * belief * 0.45 * relevance).clamp(0.0, 1.0);
         s.trust = (s.trust + delta * (credibility - 0.50) * 0.06).clamp(0.03, 0.97);
         if kind == StoryKind::Scandal {
             s.scandal_heat = (s.scandal_heat + delta * 0.80).min(1.0);
@@ -1006,8 +989,7 @@ impl MediaSystem {
                     + delta * kind.celebrity_effect() * belief)
                     .clamp(0.0, 1.0);
                 if kind.celebrity_effect().abs() > 0.01 {
-                    self.stats.celebrity_events =
-                        self.stats.celebrity_events.saturating_add(1);
+                    self.stats.celebrity_events = self.stats.celebrity_events.saturating_add(1);
                 }
             }
         }
@@ -1057,8 +1039,7 @@ impl MediaSystem {
             // Governments tighten censorship under unrest. The change is slow
             // so a revolution does not instantly erase press freedom.
             let base = baseline_censorship(t.gov_type);
-            let target = (base + if s.unrest > 0.50 { 0.22 } else { 0.0 })
-                .clamp(0.0, 0.95);
+            let target = (base + if s.unrest > 0.50 { 0.22 } else { 0.0 }).clamp(0.0, 0.95);
             let censor_blend = (dt * 0.006).clamp(0.0, 0.25);
             s.censorship += (target - s.censorship) * censor_blend;
 
@@ -1066,17 +1047,16 @@ impl MediaSystem {
             // political result. Both are local to this settlement.
             let media_push = s.opinion * 0.055;
             let unrest_drag = s.unrest * 0.015;
-            t.approval =
-                (t.approval + (media_push - unrest_drag) * dt).clamp(0.05, 0.99);
+            t.approval = (t.approval + (media_push - unrest_drag) * dt).clamp(0.05, 0.99);
 
             s.opinion = (s.opinion * (1.0 - (0.010 * dt).clamp(0.0, 0.30))).clamp(-1.0, 1.0);
-            s.trust = (s.trust + (0.50 - s.trust) * (0.010 * dt).clamp(0.0, 0.25))
-                .clamp(0.03, 0.97);
-            s.scandal_heat = (s.scandal_heat * (1.0 - (0.020 * dt).clamp(0.0, 0.50)))
-                .clamp(0.0, 1.0);
+            s.trust =
+                (s.trust + (0.50 - s.trust) * (0.010 * dt).clamp(0.0, 0.25)).clamp(0.03, 0.97);
+            s.scandal_heat =
+                (s.scandal_heat * (1.0 - (0.020 * dt).clamp(0.0, 0.50))).clamp(0.0, 1.0);
             s.celebrity_affection = (s.celebrity_affection
                 + (0.50 - s.celebrity_affection) * (0.005 * dt).clamp(0.0, 0.10))
-                .clamp(0.0, 1.0);
+            .clamp(0.0, 1.0);
 
             // Grievance from material politics and slow recovery.
             let grievance = ((0.55 - t.approval).max(0.0) * 0.020
@@ -1152,10 +1132,8 @@ impl MediaSystem {
             let Some(t) = tribes.iter().find(|t| t.id == tid) else {
                 continue;
             };
-            let mut spec = StorySpec::new(
-                StoryKind::Revolution,
-                format!("Revolution in {}", t.name),
-            );
+            let mut spec =
+                StorySpec::new(StoryKind::Revolution, format!("Revolution in {}", t.name));
             spec.salience = 1.5;
             spec.virality = 1.6;
             self.publish_story(t, spec, year);
@@ -1263,8 +1241,7 @@ impl MediaSystem {
         };
         // A little variation keeps repeated stories from being identical.
         spec.tone = (spec.tone + self.rng.gen_range(-0.12..0.12)).clamp(-1.0, 1.0);
-        spec.credibility =
-            (spec.credibility + self.rng.gen_range(-0.12..0.12)).clamp(0.05, 1.0);
+        spec.credibility = (spec.credibility + self.rng.gen_range(-0.12..0.12)).clamp(0.05, 1.0);
         spec.salience = (spec.salience + self.rng.gen_range(-0.15..0.20)).max(0.1);
         self.publish_story(origin, spec, year);
     }
@@ -1272,10 +1249,8 @@ impl MediaSystem {
     fn retire_stories(&mut self, year: f64) {
         let now = year * 365.25;
         let before = self.stories.len();
-        self.stories.retain(|s| {
-            now - s.created_day < STORY_LIFETIME_DAYS
-                && !s.coverage.is_empty()
-        });
+        self.stories
+            .retain(|s| now - s.created_day < STORY_LIFETIME_DAYS && !s.coverage.is_empty());
         while self.stories.len() > MAX_STORIES {
             if let Some(idx) = self.lowest_value_story_index() {
                 self.stories.remove(idx);
@@ -1286,7 +1261,9 @@ impl MediaSystem {
         for story in &mut self.stories {
             story.coverage.retain(|c| c.awareness > 0.01);
             if story.coverage.len() > MAX_SETTLEMENTS {
-                story.coverage.sort_by(|a, b| b.awareness.total_cmp(&a.awareness));
+                story
+                    .coverage
+                    .sort_by(|a, b| b.awareness.total_cmp(&a.awareness));
                 story.coverage.truncate(MAX_SETTLEMENTS);
             }
         }
@@ -1385,7 +1362,8 @@ impl MediaSystem {
         if self.event_log.len() >= 60 {
             self.event_log.pop_front();
         }
-        self.event_log.push_back(format!("[Yr {:.1}] {}", year, msg));
+        self.event_log
+            .push_back(format!("[Yr {:.1}] {}", year, msg));
         logs.push(msg);
     }
 }
@@ -1561,10 +1539,7 @@ mod tests {
         let before = tribe.materials;
         assert!(media.try_build(&mut tribe, Medium::Print, 0.0));
         assert!(tribe.materials < before, "infrastructure costs materials");
-        assert_eq!(
-            media.settlement(1).unwrap().level(Medium::Print),
-            1
-        );
+        assert_eq!(media.settlement(1).unwrap().level(Medium::Print), 1);
         assert!(!media.try_build(&mut tribe, Medium::Radio, 0.0));
     }
 
@@ -1623,7 +1598,10 @@ mod tests {
         let (closed, closed_id) = make(0.95);
         let open_aware = open.story_awareness(open_id, 2).unwrap_or(0.0);
         let closed_aware = closed.story_awareness(closed_id, 2).unwrap_or(0.0);
-        assert!(open_aware > 0.20, "uncensored radio should reach {open_aware}");
+        assert!(
+            open_aware > 0.20,
+            "uncensored radio should reach {open_aware}"
+        );
         assert!(
             closed_aware < open_aware * 0.55,
             "censorship should cut reach: open={open_aware} closed={closed_aware}"
@@ -1684,14 +1662,7 @@ mod tests {
     fn story_and_network_bookkeeping_stays_bounded() {
         let all_tech = u16::MAX;
         let mut tribes: Vec<Tribe> = (0..MAX_SETTLEMENTS)
-            .map(|i| {
-                test_tribe(
-                    (i + 1) as u32,
-                    100.0 + i as f32 * 25.0,
-                    400.0,
-                    all_tech,
-                )
-            })
+            .map(|i| test_tribe((i + 1) as u32, 100.0 + i as f32 * 25.0, 400.0, all_tech))
             .collect();
         let mut media = media_world(&tribes);
         for s in &mut media.settlements {
@@ -1707,24 +1678,14 @@ mod tests {
                 StoryKind::Culture
             };
             let spec = StorySpec::new(kind, format!("story {i}"));
-            media.publish_story(
-                &tribes[(i as usize) % tribes.len()],
-                spec,
-                i as f64,
-            );
+            media.publish_story(&tribes[(i as usize) % tribes.len()], spec, i as f64);
         }
         assert_eq!(media.stories.len(), MAX_STORIES);
 
         let mut max_work = 0usize;
         for day in 0..120 {
             let mut logs = Vec::new();
-            media.step(
-                &mut tribes,
-                &[],
-                1.0,
-                day as f64 / 365.25,
-                &mut logs,
-            );
+            media.step(&mut tribes, &[], 1.0, day as f64 / 365.25, &mut logs);
             max_work = max_work.max(media.last_step_work());
             assert!(media.settlements.len() <= MAX_SETTLEMENTS);
             assert!(media.stories.len() <= MAX_STORIES);
