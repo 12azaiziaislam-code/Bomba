@@ -5337,7 +5337,7 @@ mod tests {
         // body grid by age x climate x season x disaster.
         assert_eq!(HUMAN_OUTFIT_TAIL_FRAMES, 23);
         assert!(HUMAN_OUTFIT_TAIL_FRAMES <= crate::ui::outfit_variants::OUTFIT_ATLAS_FRAME_BUDGET);
-        assert_eq!(HUMAN_SHEET_FRAMES, 495);
+        assert_eq!(HUMAN_SHEET_FRAMES, 499);
         assert!(HUMAN_SHEET_FRAMES < HUMAN_SHEET_COLS * HUMAN_SHEET_ROWS);
         assert_eq!(HUMAN_DISASTER_FRAMES, DisasterOverlay::ACTIVE.len());
         assert_eq!(HUMAN_HEAD_FRAMES, 12);
