@@ -318,9 +318,11 @@ fn era0_buildings_are_primitive() {
         );
         assert!(house.index() <= BuildingMaterial::Timber.index());
     }
+    // The era-correct art pass gives Stone & Fire its own Hide & Bones
+    // family, so even a wealthy Stone Age tribe uses only primitive material.
     assert_eq!(
         BuildingMaterial::for_era(TechEra::StoneAndFire, WealthTier::Wealthy),
-        BuildingMaterial::Timber
+        BuildingMaterial::Hide
     );
 
     // A Stone Age tribe with no discoveries or institutions has the Stone era.
