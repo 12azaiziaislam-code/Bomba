@@ -600,6 +600,9 @@ impl ConflictSystem {
 
         let gov = match ta.gov_type {
             GovType::EmergencyRule => 0.22,
+            GovType::Empire => 0.20,
+            GovType::Kingdom => 0.15,
+            GovType::Chiefdom => 0.12,
             GovType::TribalCouncil => 0.10,
             GovType::Republic => 0.05,
             GovType::Technocracy => 0.04,

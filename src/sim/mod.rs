@@ -13,6 +13,7 @@ pub mod language;
 pub mod media;
 pub mod persistence;
 pub mod planet;
+pub mod prerequisites;
 pub mod proto_language;
 pub mod social;
 pub mod solar_system;

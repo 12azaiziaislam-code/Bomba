@@ -823,6 +823,16 @@ mod tests {
             archive & (Discovery::Writing as u16),
             Discovery::Writing as u16
         );
+        // Era transitions require the supporting chain, so this archive also
+        // carries the earlier knowledge a real writing culture must have.
+        let writing_chain = archive
+            | (Discovery::Agriculture as u16)
+            | (Discovery::Fire as u16)
+            | (Discovery::FlintTools as u16);
+        assert_eq!(
+            crate::sim::civilization::TechEra::from_discoveries(writing_chain),
+            crate::sim::civilization::TechEra::WritingAndSchools
+        );
 
         // With no living inventor left, the book is the only archive. Losing
         // it is a real loss of readable knowledge, not a cosmetic counter.

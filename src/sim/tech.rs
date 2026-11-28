@@ -33,19 +33,35 @@ impl TechEra {
     #[cfg(test)]
     pub fn from_discoveries(mask: u16) -> Self {
         use crate::sim::brain::Discovery;
-        if (mask & (Discovery::Rocketry as u16)) != 0 {
+        fn ready(mask: u16, discovery: Discovery) -> bool {
+            let required = discovery.prereq_mask();
+            if (mask & required) != required {
+                return false;
+            }
+            Discovery::ALL.iter().all(|&dependency| {
+                let bit = dependency as u16;
+                if (required & bit) == 0 {
+                    return true;
+                }
+                ready(mask, dependency)
+            })
+        }
+        let era_ready = |d: Discovery| ready(mask, d);
+        if (mask & (Discovery::Rocketry as u16)) != 0 && era_ready(Discovery::Rocketry) {
             TechEra::Aerospace
-        } else if (mask & (Discovery::Computing as u16)) != 0 {
+        } else if (mask & (Discovery::Computing as u16)) != 0 && era_ready(Discovery::Computing) {
             TechEra::Computing
-        } else if (mask & (Discovery::Engineering as u16)) != 0 {
+        } else if (mask & (Discovery::Engineering as u16)) != 0 && era_ready(Discovery::Engineering)
+        {
             TechEra::Engineering
-        } else if (mask & (Discovery::Writing as u16)) != 0 {
+        } else if (mask & (Discovery::Writing as u16)) != 0 && era_ready(Discovery::Writing) {
             TechEra::WritingAndSchools
-        } else if (mask & (Discovery::Smelting as u16)) != 0 {
+        } else if (mask & (Discovery::Smelting as u16)) != 0 && era_ready(Discovery::Smelting) {
             TechEra::Metallurgy
-        } else if (mask & (Discovery::Herbalism as u16)) != 0 {
+        } else if (mask & (Discovery::Herbalism as u16)) != 0 && era_ready(Discovery::Herbalism) {
             TechEra::Medicine
-        } else if (mask & (Discovery::Agriculture as u16)) != 0 {
+        } else if (mask & (Discovery::Agriculture as u16)) != 0 && era_ready(Discovery::Agriculture)
+        {
             TechEra::Agriculture
         } else {
             TechEra::StoneAndFire

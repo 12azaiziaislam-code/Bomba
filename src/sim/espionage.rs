@@ -246,6 +246,9 @@ impl EspionageSystem {
         }
         c += match t.gov_type {
             GovType::TribalCouncil => 0.0,
+            GovType::Chiefdom => 0.02,
+            GovType::Kingdom => 0.04,
+            GovType::Empire => 0.06,
             GovType::Republic => 0.07,
             GovType::Technocracy => 0.15,
             GovType::EmergencyRule => 0.11,
@@ -271,6 +274,9 @@ impl EspionageSystem {
         }
         s += match t.gov_type {
             GovType::TribalCouncil => 0.0,
+            GovType::Chiefdom => 0.03,
+            GovType::Kingdom => 0.06,
+            GovType::Empire => 0.09,
             GovType::Republic => 0.09,
             GovType::Technocracy => 0.16,
             GovType::EmergencyRule => 0.12,

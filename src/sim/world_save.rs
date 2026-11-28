@@ -66,6 +66,8 @@ const BUILDING_STATE_VERSION: u16 = 3;
 const WORLD_EXTENSION_VERSION: u16 = 4;
 /// First version whose tribes carry the institutional technology DAG.
 const TECH_STATE_VERSION: u16 = 5;
+/// First version whose polities persist prison counts.
+const POLITY_PRISON_VERSION: u16 = 5;
 const END_MAGIC: &[u8; 4] = b"ENDW";
 
 const MAX_BEINGS: usize = 200_000;
@@ -1517,6 +1519,9 @@ fn regime_to_u8(v: Regime) -> u8 {
         Regime::EmergencyRule => 3,
         Regime::Dictatorship => 4,
         Regime::Revolutionary => 5,
+        Regime::Chiefdom => 6,
+        Regime::Kingdom => 7,
+        Regime::Empire => 8,
     }
 }
 
@@ -1528,6 +1533,9 @@ fn regime_from_u8(v: u8) -> std::io::Result<Regime> {
         3 => Regime::EmergencyRule,
         4 => Regime::Dictatorship,
         5 => Regime::Revolutionary,
+        6 => Regime::Chiefdom,
+        7 => Regime::Kingdom,
+        8 => Regime::Empire,
         _ => return Err(invalid("invalid regime")),
     })
 }
@@ -1628,6 +1636,7 @@ fn write_world_extensions<W: Write>(e: &mut Enc<W>, sim: &Simulation) -> std::io
         e.f32(polity.repression)?;
         e.u16(polity.courts)?;
         e.u16(polity.police)?;
+        e.u16(polity.prisons)?;
         e.f32(polity.inequality)?;
         e.f32(polity.crime)?;
         write_opt_u64(e, polity.leader_id)?;
@@ -1771,6 +1780,11 @@ fn read_world_extensions<R: Read>(
         let repression = d.f32()?;
         let courts = d.u16()?;
         let police = d.u16()?;
+        let prisons = if version >= POLITY_PRISON_VERSION {
+            d.u16()?
+        } else {
+            0
+        };
         let inequality = d.f32()?;
         let crime = d.f32()?;
         let leader_id = read_opt_u64(d)?;
@@ -1796,6 +1810,7 @@ fn read_world_extensions<R: Read>(
             repression,
             courts,
             police,
+            prisons,
             inequality,
             crime,
             leader_id,
@@ -2738,6 +2753,9 @@ fn gov_to_u8(v: GovType) -> u8 {
         GovType::Republic => 1,
         GovType::Technocracy => 2,
         GovType::EmergencyRule => 3,
+        GovType::Chiefdom => 4,
+        GovType::Kingdom => 5,
+        GovType::Empire => 6,
     }
 }
 fn gov_from_u8(v: u8) -> std::io::Result<GovType> {
@@ -2746,6 +2764,9 @@ fn gov_from_u8(v: u8) -> std::io::Result<GovType> {
         1 => GovType::Republic,
         2 => GovType::Technocracy,
         3 => GovType::EmergencyRule,
+        4 => GovType::Chiefdom,
+        5 => GovType::Kingdom,
+        6 => GovType::Empire,
         _ => return Err(invalid("invalid government")),
     })
 }
