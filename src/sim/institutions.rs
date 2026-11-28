@@ -278,6 +278,43 @@ impl Polity {
             reported_laws: [0.45, 0.20, 0.65, 0.20, 0.10],
         }
     }
+
+    /// How much of the nominal tax base the state can actually collect.
+    /// Property rights and independent courts raise it; corruption, repression
+    /// and a captured bureaucracy lower it. This is the link between the
+    /// political layer and the economy's treasury: the same tax rate yields
+    /// different revenue depending on institutions.
+    pub fn fiscal_capacity(&self) -> f32 {
+        (self.laws.property_rights * 0.34
+            + self.laws.court_independence * 0.24
+            + self.laws.tax_progressivity * 0.08
+            + self.courts as f32 * 0.03
+            + self.police as f32 * 0.01
+            - self.corruption * 0.42
+            - self.repression * 0.12)
+            .clamp(0.05, 1.0)
+    }
+
+    /// Normalised public goods supplied by the state (courts, policing,
+    /// prisons and the fiscal base). Low values make taxation feel extractive
+    /// while high values buy consent.
+    pub fn public_goods(&self) -> f32 {
+        (self.courts as f32 * 0.12
+            + self.police as f32 * 0.09
+            + self.prisons as f32 * 0.05
+            + self.laws.property_rights * 0.35
+            + self.laws.court_independence * 0.20
+            + self.fiscal_capacity() * 0.20)
+            .clamp(0.0, 1.0)
+    }
+
+    /// Fiscal stress: the gap between what the state extracts and what it
+    /// gives back. Used by both coup and revolution pressure.
+    pub fn fiscal_stress(&self) -> f32 {
+        (self.laws.tax_progressivity * 0.25 + (1.0 - self.fiscal_capacity()) * 0.35
+            - self.public_goods() * 0.40)
+            .clamp(0.0, 1.0)
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -509,6 +546,14 @@ impl Institutions {
 
         let secured = if inputs.at_war { -0.08 } else { 0.04 };
         let food_price_grievance = ((inputs.food_price - 1.0) * 0.12).clamp(0.0, 0.28);
+        // Institutions mediate the fiscal bargain: a capable state turns the
+        // same tax rate into consent-buying public goods, while a captured one
+        // turns it into grievance.
+        let fiscal_capacity = polity.fiscal_capacity();
+        let public_goods = polity.public_goods();
+        let tax_burden = (inputs.tax_rate.clamp(0.0, 1.0) - fiscal_capacity * 0.35)
+            .max(0.0)
+            .min(0.5);
         let legitimacy_target = (0.15 + inputs.approval.clamp(0.0, 1.0) * 0.75
             - hunger * 0.35
             - sick * 0.18
@@ -516,6 +561,8 @@ impl Institutions {
             - polity.corruption * 0.20
             - polity.inequality * 0.15
             - food_price_grievance
+            + public_goods * 0.10
+            - tax_burden * 0.18
             + secured)
             .clamp(0.02, 0.99);
         polity.legitimacy += (legitimacy_target - polity.legitimacy) * 0.20;
@@ -654,6 +701,7 @@ impl Institutions {
             + polity.inequality * 0.45
             + (wealth_ratio - 1.0).max(0.0) * 0.16
             + polity.leader_ambition * 0.75
+            + polity.fiscal_stress() * 0.22
             + if inputs.at_war { 0.12 } else { 0.0 }
             - security)
             .max(0.0)
@@ -674,6 +722,7 @@ impl Institutions {
             + polity.corruption * 0.55
             + authoritarian
             + ((inputs.food_price - 1.0) * 0.15).clamp(0.0, 0.40)
+            + polity.fiscal_stress() * 0.28
             - polity.repression * 0.70
             - polity.police as f32 * 0.035
             - polity.courts as f32 * 0.012)
