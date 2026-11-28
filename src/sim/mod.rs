@@ -9,6 +9,7 @@ pub mod dossier;
 pub mod conflict;
 pub mod economy;
 pub mod espionage;
+pub mod family;
 pub mod fauna;
 /// Optional GPU compute for batched language/neural workloads. CPU fallback is
 /// always available; enable the `gpu` Cargo feature to compile the wgpu path.
@@ -221,6 +222,9 @@ impl Simulation {
         sim.rebuild_building_occupancy();
         sim.beings.ensure_health_arrays();
         sim.beings.ensure_innovation_sync();
+        // Kinship is keyed by citizen id; reconcile it with the restored rows
+        // (and create link-free records for pre-v9 saves).
+        sim.beings.ensure_family_sync();
         // LOD metadata is intentionally not stored; rebuild a coherent
         // active/dormant partition from the restored agent rows.
         sim.beings.ensure_lod_layout();
