@@ -1,5 +1,9 @@
 use crate::sim::civilization::{BuildingKind, CitizenRole, CultureStyle, TechEra};
 use crate::sim::fauna::Species;
+use crate::ui::outfit_variants::{
+    AgeStage, ClimateBand, DisasterOverlay, OutfitVariant, Season, AGE_VARIANT_FRAMES,
+    DISASTER_VARIANT_FRAMES, GARMENT_VARIANT_FRAMES,
+};
 use eframe::egui::{self, ColorImage, TextureHandle, TextureOptions};
 
 /// Helper raw RGBA pixel canvas for authoring crisp outlined pixel-art sprites.
@@ -432,6 +436,13 @@ pub struct SpriteFrame<'a> {
     pub uv: egui::Rect,
 }
 
+/// The three outfit layers for one citizen, resolved in a single call.
+pub struct OutfitFrames<'a> {
+    pub age: SpriteFrame<'a>,
+    pub garment: SpriteFrame<'a>,
+    pub disaster: Option<SpriteFrame<'a>>,
+}
+
 /// A single GPU texture containing a regular grid of equally sized frames.
 /// Every frame has transparent margins, so NEAREST sampling cannot bleed
 /// neighbouring sprites when the camera zooms.
@@ -503,8 +514,10 @@ pub(crate) fn packed_frame_uv(
 // --- Packed sheet budget ----------------------------------------------------
 // Building composites: 11 kinds x 6 materials x 4 cultures x 3 wealth = 792
 // frames, plus 12 overlay/state frames in the unused tail of the same sheet.
-// Humanoids: 384 body/outfit frames + 8 heads + 8 hairs + 64 tools + 8 hats.
-// Details: 23 ground/vegetation frames. Three new textures in total.
+// Humanoids: 384 body/outfit frames + 8 heads + 8 hairs + 64 tools + 8 hats,
+// plus a bounded 23-frame tail for age proportions (3), climate x season
+// garments (16) and disaster residue (4). Details: 23 ground/vegetation
+// frames. Three new textures in total.
 pub const BUILDING_VARIANT_FRAMES: usize = 11 * 6 * 4 * 3;
 pub const BUILDING_OVERLAY_FRAMES: usize = 12;
 pub const BUILDING_OVERLAY_BASE: usize = BUILDING_VARIANT_FRAMES;
@@ -522,7 +535,18 @@ pub const HUMAN_TOOL_BASE: usize = HUMAN_HAIR_BASE + HUMAN_HAIR_FRAMES;
 pub const HUMAN_TOOL_FRAMES: usize = 4 * 4 * 2 * 2;
 pub const HUMAN_HAT_BASE: usize = HUMAN_TOOL_BASE + HUMAN_TOOL_FRAMES;
 pub const HUMAN_HAT_FRAMES: usize = 8;
-pub const HUMAN_SHEET_FRAMES: usize = HUMAN_HAT_BASE + HUMAN_HAT_FRAMES;
+/// Age-proportion overlays: child, adult, elder.
+pub const HUMAN_AGE_BASE: usize = HUMAN_HAT_BASE + HUMAN_HAT_FRAMES;
+pub const HUMAN_AGE_FRAMES: usize = AGE_VARIANT_FRAMES;
+/// Climate x season garments, season-major: season * 4 + climate.
+pub const HUMAN_GARMENT_BASE: usize = HUMAN_AGE_BASE + HUMAN_AGE_FRAMES;
+pub const HUMAN_GARMENT_FRAMES: usize = GARMENT_VARIANT_FRAMES;
+/// Disaster residue: soot, flood mud, fire scorch, snowstorm gear.
+pub const HUMAN_DISASTER_BASE: usize = HUMAN_GARMENT_BASE + HUMAN_GARMENT_FRAMES;
+pub const HUMAN_DISASTER_FRAMES: usize = DISASTER_VARIANT_FRAMES;
+pub const HUMAN_SHEET_FRAMES: usize = HUMAN_DISASTER_BASE + HUMAN_DISASTER_FRAMES;
+/// Bounded-growth guard for the whole outfit tail.
+pub const HUMAN_OUTFIT_TAIL_FRAMES: usize = HUMAN_SHEET_FRAMES - HUMAN_HAT_BASE - HUMAN_HAT_FRAMES;
 pub const HUMAN_CELL_W: usize = 20;
 pub const HUMAN_CELL_H: usize = 24;
 pub const HUMAN_SHEET_COLS: usize = 51;
@@ -599,6 +623,11 @@ fn humanoid_body_index(
 #[inline]
 fn humanoid_tool_index(tier: usize, role: CitizenRole, has_tool: bool, frame: usize) -> usize {
     (((tier.min(3) * 4 + role_index(role)) * 2 + usize::from(has_tool)) * 2) + (frame & 1)
+}
+
+#[inline]
+fn humanoid_garment_index(climate: ClimateBand, season: Season) -> usize {
+    season.index() * ClimateBand::ALL.len() + climate.index()
 }
 
 fn humanoid_hat_index(era: TechEra, role: CitizenRole, wealth: WealthTier) -> Option<usize> {
@@ -680,6 +709,14 @@ impl SpriteAtlas {
         debug_assert_eq!(BUILDING_VARIANT_FRAMES, 792);
         debug_assert!(BUILDING_VARIANT_FRAMES + BUILDING_OVERLAY_FRAMES <= BUILDING_SHEET_FRAMES);
         debug_assert!(HUMAN_SHEET_FRAMES <= HUMAN_SHEET_COLS * HUMAN_SHEET_ROWS);
+        debug_assert_eq!(
+            HUMAN_OUTFIT_TAIL_FRAMES,
+            crate::ui::outfit_variants::OUTFIT_ATLAS_FRAMES
+        );
+        debug_assert!(
+            HUMAN_OUTFIT_TAIL_FRAMES
+                <= crate::ui::outfit_variants::OUTFIT_ATLAS_FRAME_BUDGET
+        );
         debug_assert!(GroundDetail::ALL.len() <= DETAIL_SHEET_FRAMES);
 
         let outline = [18, 16, 22, 255];
@@ -947,6 +984,40 @@ impl SpriteAtlas {
             self.humanoid_parts
                 .frame(HUMAN_HAT_BASE + hat % HUMAN_HAT_FRAMES),
         )
+    }
+
+    /// Age-proportion overlay (child overalls, adult belt, elder shawl/robe).
+    pub fn humanoid_age(&self, stage: AgeStage) -> SpriteFrame<'_> {
+        self.humanoid_parts
+            .frame(HUMAN_AGE_BASE + stage.index().min(HUMAN_AGE_FRAMES - 1))
+    }
+
+    /// Climate palette x season garment (coat, cloak, shawl or light vest).
+    pub fn humanoid_garment(
+        &self,
+        climate: ClimateBand,
+        season: Season,
+    ) -> SpriteFrame<'_> {
+        self.humanoid_parts.frame(
+            HUMAN_GARMENT_BASE + humanoid_garment_index(climate, season).min(HUMAN_GARMENT_FRAMES - 1),
+        )
+    }
+
+    /// Disaster residue; `Clean` returns `None` so no extra quad is submitted.
+    pub fn humanoid_disaster(&self, overlay: DisasterOverlay) -> Option<SpriteFrame<'_>> {
+        overlay.atlas_index().map(|slot| {
+            self.humanoid_parts
+                .frame(HUMAN_DISASTER_BASE + slot.min(HUMAN_DISASTER_FRAMES - 1))
+        })
+    }
+
+    /// Resolve every outfit layer for a deterministic [`OutfitVariant`].
+    pub fn outfit_frames(&self, variant: &OutfitVariant) -> OutfitFrames<'_> {
+        OutfitFrames {
+            age: self.humanoid_age(variant.age),
+            garment: self.humanoid_garment(variant.climate, variant.season),
+            disaster: self.humanoid_disaster(variant.disaster),
+        }
     }
 
     pub fn ground_detail(&self, detail: GroundDetail) -> SpriteFrame<'_> {
@@ -2020,6 +2091,44 @@ fn build_humanoid_part_data(outline: [u8; 4]) -> (Vec<u8>, usize, usize) {
             width,
             height,
             HUMAN_HAT_BASE + hat,
+            HUMAN_CELL_W,
+            HUMAN_CELL_H,
+            &canvas,
+        );
+    }
+    for stage in AgeStage::ALL {
+        let canvas = make_humanoid_age_layer(stage, outline);
+        blit_cell(
+            &mut data,
+            width,
+            height,
+            HUMAN_AGE_BASE + stage.index(),
+            HUMAN_CELL_W,
+            HUMAN_CELL_H,
+            &canvas,
+        );
+    }
+    for season in Season::ALL {
+        for climate in ClimateBand::ALL {
+            let canvas = make_humanoid_garment_layer(season, climate, outline);
+            blit_cell(
+                &mut data,
+                width,
+                height,
+                HUMAN_GARMENT_BASE + humanoid_garment_index(climate, season),
+                HUMAN_CELL_W,
+                HUMAN_CELL_H,
+                &canvas,
+            );
+        }
+    }
+    for overlay in DisasterOverlay::ACTIVE {
+        let canvas = make_humanoid_disaster_layer(overlay, outline);
+        blit_cell(
+            &mut data,
+            width,
+            height,
+            HUMAN_DISASTER_BASE + overlay.atlas_index().unwrap(),
             HUMAN_CELL_W,
             HUMAN_CELL_H,
             &canvas,
@@ -3752,6 +3861,179 @@ fn make_humanoid_hat_layer(hat: usize, outline: [u8; 4]) -> PixelCanvas {
     c
 }
 
+// --- Age / climate / season / disaster outfit overlays ---------------------
+
+fn make_humanoid_age_layer(stage: AgeStage, outline: [u8; 4]) -> PixelCanvas {
+    let mut c = PixelCanvas::new(16, 22);
+    match stage {
+        AgeStage::Child => {
+            // Short overalls with bright straps: a compact, playful silhouette.
+            let strap = rgba(88, 132, 196);
+            let cloth = rgba(232, 198, 120);
+            c.fill_rect(5, 9, 1, 5, strap);
+            c.fill_rect(10, 9, 1, 5, strap);
+            c.fill_rect(4, 13, 8, 2, cloth);
+            c.fill_rect(4, 13, 8, 1, shade(cloth, 1.14));
+            c.set(6, 15, strap);
+            c.set(9, 15, strap);
+            c.set(5, 18, rgba(214, 196, 168));
+            c.set(10, 18, rgba(214, 196, 168));
+        }
+        AgeStage::Adult => {
+            // A single adult belt buckle; keeps the frame non-empty without
+            // layering extra bulk onto the base outfit.
+            c.fill_rect(6, 12, 4, 1, rgba(196, 160, 86));
+            c.fill_rect(7, 11, 2, 2, rgba(232, 204, 128));
+            c.fill_rect(5, 9, 6, 1, rgba(210, 196, 170));
+            c.fill_rect(4, 9, 1, 2, rgba(176, 160, 132));
+            c.fill_rect(11, 9, 1, 2, rgba(176, 160, 132));
+            c.set(4, 12, rgba(210, 196, 170));
+        }
+        AgeStage::Elder => {
+            // Long robe hem and a shoulder shawl; the rig is also drawn a
+            // little shorter, so elders read as stooped and wrapped.
+            let robe = rgba(116, 96, 82);
+            let shawl = rgba(196, 178, 146);
+            c.fill_rect(4, 16, 8, 5, shade(robe, 0.92));
+            c.fill_rect(4, 16, 8, 1, shade(robe, 1.16));
+            c.fill_rect(3, 9, 10, 2, shawl);
+            c.fill_rect(3, 9, 10, 1, shade(shawl, 1.12));
+            c.fill_rect(11, 11, 2, 5, shade(shawl, 0.80));
+            c.fill_rect(6, 18, 4, 1, shade(robe, 0.74));
+            c.fill_rect(14, 11, 1, 8, rgba(120, 92, 58));
+            c.set(14, 19, rgba(156, 122, 78));
+        }
+    }
+    c.apply_outline(outline);
+    c
+}
+
+fn make_humanoid_garment_layer(
+    season: Season,
+    climate: ClimateBand,
+    outline: [u8; 4],
+) -> PixelCanvas {
+    let mut c = PixelCanvas::new(16, 22);
+    let p = climate.palette();
+    let primary = p.primary;
+    let secondary = p.secondary;
+    let trim = p.trim;
+    match season {
+        Season::Spring => {
+            // Light shawl and a short scarf tail.
+            c.fill_rect(4, 9, 8, 2, primary);
+            c.fill_rect(4, 9, 8, 1, shade(primary, 1.18));
+            c.fill_rect(7, 9, 2, 3, trim);
+            c.fill_rect(11, 11, 2, 3, secondary);
+            c.set(12, 14, shade(secondary, 0.86));
+            c.set(5, 11, trim);
+        }
+        Season::Summer => {
+            // Sleeveless light vest: expose the arms and use a sun sash.
+            c.fill_rect(4, 9, 1, 6, primary);
+            c.fill_rect(11, 9, 1, 6, primary);
+            c.fill_rect(5, 9, 6, 1, shade(primary, 1.16));
+            c.fill_rect(4, 13, 8, 1, trim);
+            c.fill_rect(6, 10, 4, 2, secondary);
+            c.set(5, 14, secondary);
+            c.set(10, 14, secondary);
+        }
+        Season::Autumn => {
+            // Asymmetric cloak with a raised hood behind the head.
+            c.fill_rect(3, 9, 10, 2, shade(primary, 0.88));
+            c.fill_rect(3, 10, 2, 7, primary);
+            c.fill_rect(11, 10, 2, 5, shade(primary, 0.76));
+            c.set(7, 10, trim);
+            c.set(8, 10, trim);
+            c.fill_rect(4, 8, 8, 1, secondary);
+            c.fill_rect(5, 6, 6, 2, shade(secondary, 0.90));
+            c.fill_rect(6, 5, 4, 1, shade(secondary, 1.08));
+            c.set(5, 16, shade(primary, 0.68));
+        }
+        Season::Winter => {
+            // Heavy coat with fur collar, hood and sleeve cuffs.
+            c.fill_rect(2, 10, 2, 4, primary);
+            c.fill_rect(12, 10, 2, 4, primary);
+            c.fill_rect(4, 9, 8, 7, primary);
+            c.fill_rect(4, 9, 8, 1, secondary);
+            c.fill_rect(3, 9, 10, 1, shade(secondary, 0.90));
+            c.fill_rect(7, 10, 2, 6, shade(primary, 0.80));
+            c.fill_rect(4, 15, 8, 1, secondary);
+            c.fill_rect(4, 3, 8, 6, secondary);
+            c.fill_rect(5, 2, 6, 1, shade(secondary, 1.06));
+            c.fill_rect(4, 12, 8, 1, trim);
+            c.fill_rect(2, 14, 2, 1, secondary);
+            c.fill_rect(12, 14, 2, 1, secondary);
+        }
+    }
+    c.apply_outline(outline);
+    c
+}
+
+fn make_humanoid_disaster_layer(overlay: DisasterOverlay, outline: [u8; 4]) -> PixelCanvas {
+    let mut c = PixelCanvas::new(16, 22);
+    match overlay {
+        DisasterOverlay::Clean => {}
+        DisasterOverlay::SootAsh => {
+            let soot = rgba(48, 42, 38);
+            let ash = rgba(150, 144, 138);
+            c.fill_rect(9, 5, 2, 2, soot);
+            c.set(6, 4, soot);
+            c.fill_rect(4, 12, 2, 2, soot);
+            c.fill_rect(10, 10, 2, 2, soot);
+            c.set(5, 10, ash);
+            c.set(12, 8, ash);
+            c.set(6, 13, ash);
+            c.set(8, 9, soot);
+        }
+        DisasterOverlay::FloodMud => {
+            let mud = rgba(84, 62, 40);
+            let wet = rgba(112, 86, 52);
+            c.fill_rect(4, 17, 8, 3, mud);
+            c.fill_rect(5, 16, 3, 1, mud);
+            c.fill_rect(9, 16, 2, 1, mud);
+            c.fill_rect(4, 20, 8, 1, shade(mud, 0.82));
+            c.set(3, 18, wet);
+            c.set(13, 17, wet);
+            c.set(7, 15, wet);
+            c.set(6, 19, shade(wet, 1.15));
+        }
+        DisasterOverlay::FireScorch => {
+            let char = rgba(44, 32, 28);
+            let soot = rgba(72, 56, 46);
+            let ember = rgba(255, 146, 54);
+            c.fill_rect(9, 10, 3, 5, char);
+            c.fill_rect(8, 13, 2, 2, char);
+            c.set(10, 9, ember);
+            c.set(12, 12, ember);
+            c.set(7, 11, soot);
+            c.fill_rect(4, 14, 2, 1, soot);
+            c.set(11, 15, ember);
+            c.set(5, 9, soot);
+            c.set(13, 10, shade(soot, 0.82));
+        }
+        DisasterOverlay::SnowstormGear => {
+            let snow = rgba(242, 248, 255);
+            let ice = rgba(204, 226, 248);
+            let gear = rgba(80, 110, 150);
+            c.fill_rect(4, 3, 8, 1, snow);
+            c.fill_rect(3, 8, 10, 1, snow);
+            c.fill_rect(4, 9, 8, 1, ice);
+            c.fill_rect(5, 12, 6, 1, snow);
+            c.fill_rect(2, 11, 1, 3, gear);
+            c.fill_rect(13, 11, 1, 3, gear);
+            c.set(5, 2, snow);
+            c.set(10, 2, snow);
+            c.set(6, 14, snow);
+            c.set(9, 14, snow);
+            c.set(3, 7, ice);
+            c.set(12, 7, ice);
+        }
+    }
+    c.apply_outline(outline);
+    c
+}
+
 // --- Ground / vegetation details -------------------------------------------
 
 fn make_ground_detail_sprite(detail: GroundDetail, _outline: [u8; 4]) -> PixelCanvas {
@@ -3936,6 +4218,13 @@ mod tests {
         assert!(GroundDetail::ALL.len() <= DETAIL_SHEET_FRAMES);
         assert_eq!(BUILDING_VARIANT_FRAMES, 792);
         assert_eq!(HUMAN_BODY_FRAMES, 384);
+        // Outfit variation adds a fixed, small tail rather than multiplying the
+        // body grid by age x climate x season x disaster.
+        assert_eq!(HUMAN_OUTFIT_TAIL_FRAMES, 23);
+        assert!(HUMAN_OUTFIT_TAIL_FRAMES <= crate::ui::outfit_variants::OUTFIT_ATLAS_FRAME_BUDGET);
+        assert_eq!(HUMAN_SHEET_FRAMES, 495);
+        assert!(HUMAN_SHEET_FRAMES < HUMAN_SHEET_COLS * HUMAN_SHEET_ROWS);
+        assert_eq!(HUMAN_DISASTER_FRAMES, DisasterOverlay::ACTIVE.len());
     }
 
     #[test]
@@ -4038,6 +4327,26 @@ mod tests {
         }
         for hat in 0..HUMAN_HAT_FRAMES {
             assert!(make_humanoid_hat_layer(hat, [0; 4]).opaque_count() > 6);
+        }
+        for stage in AgeStage::ALL {
+            assert!(
+                make_humanoid_age_layer(stage, [0; 4]).opaque_count() > 8,
+                "age overlay {stage:?} is too sparse"
+            );
+        }
+        for season in Season::ALL {
+            for climate in ClimateBand::ALL {
+                assert!(
+                    make_humanoid_garment_layer(season, climate, [0; 4]).opaque_count() > 12,
+                    "garment {season:?}/{climate:?} is too sparse"
+                );
+            }
+        }
+        for overlay in DisasterOverlay::ACTIVE {
+            assert!(
+                make_humanoid_disaster_layer(overlay, [0; 4]).opaque_count() > 6,
+                "disaster overlay {overlay:?} is too sparse"
+            );
         }
         let forager = make_humanoid_body_layer(
             2,
@@ -4276,6 +4585,38 @@ mod tests {
                 width,
                 HUMAN_HAT_BASE + hat,
                 &make_humanoid_hat_layer(hat, outline),
+                HUMAN_CELL_W,
+                HUMAN_CELL_H,
+            );
+        }
+        for stage in AgeStage::ALL {
+            assert_packed_cell_matches(
+                &data,
+                width,
+                HUMAN_AGE_BASE + stage.index(),
+                &make_humanoid_age_layer(stage, outline),
+                HUMAN_CELL_W,
+                HUMAN_CELL_H,
+            );
+        }
+        for season in Season::ALL {
+            for climate in ClimateBand::ALL {
+                assert_packed_cell_matches(
+                    &data,
+                    width,
+                    HUMAN_GARMENT_BASE + humanoid_garment_index(climate, season),
+                    &make_humanoid_garment_layer(season, climate, outline),
+                    HUMAN_CELL_W,
+                    HUMAN_CELL_H,
+                );
+            }
+        }
+        for overlay in DisasterOverlay::ACTIVE {
+            assert_packed_cell_matches(
+                &data,
+                width,
+                HUMAN_DISASTER_BASE + overlay.atlas_index().unwrap(),
+                &make_humanoid_disaster_layer(overlay, outline),
                 HUMAN_CELL_W,
                 HUMAN_CELL_H,
             );
@@ -4521,6 +4862,21 @@ mod tests {
             1,
         );
         assert!(body.uv.width() > 0.0 && body.uv.height() > 0.0);
+
+        let outfit = crate::ui::outfit_variants::OutfitVariant::select(
+            7,
+            180.0,
+            ClimateBand::Cold,
+            Season::Winter,
+            DisasterOverlay::FloodMud,
+        );
+        let layers = atlas.outfit_frames(&outfit);
+        for frame in [&layers.age, &layers.garment] {
+            assert!(frame.uv.width() > 0.0 && frame.uv.height() > 0.0);
+            assert!(frame.uv.min.x >= 0.0 && frame.uv.max.x <= 1.0);
+            assert!(frame.uv.min.y >= 0.0 && frame.uv.max.y <= 1.0);
+        }
+        assert!(layers.disaster.is_some());
     }
 
     #[test]

@@ -13,6 +13,9 @@ use crate::sim::terrain_25d::{
     plan_columns, sample_column, SunLight, TerrainLayer, TerrainLod, TileView, YSortKey,
 };
 use crate::sim::weather::WeatherSystem;
+use crate::ui::outfit_variants::{
+    ClimateBand, DisasterOverlay, DisasterSample, OutfitVariant, Season,
+};
 use crate::ui::pixel_sprites::{
     variant_hash, BuildingMaterial, BuildingOverlay, GroundDetail, SpriteAtlas, WealthTier,
 };
@@ -2253,12 +2256,14 @@ pub fn draw_wildlife(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn draw_humanoids(
     painter: &egui::Painter,
     atlas: &SpriteAtlas,
     civ: &CivilizationSystem,
     beings: &BeingsWorld,
     planet: &Planet,
+    season: Season,
     selected_being_id: Option<u64>,
     show_signals_and_vision: bool,
     map_rect: Rect,
@@ -2396,6 +2401,35 @@ pub fn draw_humanoids(
                 let era = beings.era[i];
                 let cult = beings.culture[i];
 
+                // Local environment drives the deterministic outfit choice.
+                // This is read-only: no simulation state is touched.
+                let tile = planet.idx_at(beings.x[i] + 0.5, beings.y[i] + 0.5);
+                let climate = ClimateBand::from_biome(planet.biome[tile]);
+                let disaster = DisasterOverlay::classify(DisasterSample {
+                    fire: planet.fire[tile],
+                    standing_water: planet.standing_water[tile],
+                    temperature_c: planet.temp[tile],
+                    soot: 0.0,
+                });
+                let outfit = OutfitVariant::select(
+                    beings.ids[i],
+                    beings.age_days[i],
+                    climate,
+                    season,
+                    disaster,
+                );
+                // Keep the citizen's feet planted while the age stage changes
+                // the rig's proportions.
+                let draw_sz = Vec2::new(
+                    sz.x * outfit.width_scale,
+                    sz.y * outfit.height_scale,
+                );
+                let rect = Rect::from_center_size(
+                    pos + Vec2::new(0.0, (sz.y - draw_sz.y) * 0.5),
+                    draw_sz,
+                );
+                let layers = atlas.outfit_frames(&outfit);
+
                 // Body/outfit layer (era + culture + role + wealth + walk).
                 let body = atlas.humanoid_body(era, cult, role, wealth, frame);
                 painter.image(
@@ -2403,6 +2437,26 @@ pub fn draw_humanoids(
                     rect,
                     oriented_sheet_uv(body.uv, flip_x),
                     Color32::WHITE,
+                );
+
+                // Age proportions/styles and climate/season garment, behind
+                // the head so hoods frame the face instead of hiding it.
+                painter.image(
+                    layers.age.texture.id(),
+                    rect,
+                    oriented_sheet_uv(layers.age.uv, flip_x),
+                    Color32::WHITE,
+                );
+                painter.image(
+                    layers.garment.texture.id(),
+                    rect,
+                    oriented_sheet_uv(layers.garment.uv, flip_x),
+                    Color32::from_rgba_unmultiplied(
+                        outfit.garment_tint[0],
+                        outfit.garment_tint[1],
+                        outfit.garment_tint[2],
+                        outfit.garment_tint[3],
+                    ),
                 );
 
                 // Skin-tinted head with baked eyes/brows/mouth.
@@ -2450,6 +2504,17 @@ pub fn draw_humanoids(
                     oriented_sheet_uv(tool.uv, flip_x),
                     Color32::WHITE,
                 );
+
+                // Disaster residue is last so soot, mud, scorch or snow reads
+                // as sitting on top of the whole figure.
+                if let Some(disaster) = layers.disaster {
+                    painter.image(
+                        disaster.texture.id(),
+                        rect,
+                        oriented_sheet_uv(disaster.uv, flip_x),
+                        Color32::WHITE,
+                    );
+                }
             } else {
                 let tex = atlas.humanoid_tex(beings.era[i], beings.culture[i], frame);
                 painter.image(
