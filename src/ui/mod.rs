@@ -15,7 +15,7 @@ use crate::sim::planet::{
 use crate::sim::solar_system::BodyKind;
 use crate::sim::Simulation;
 use eframe::egui::{
-    self, Color32, ColorImage, Pos2, Rect, Stroke, TextureHandle, TextureOptions, Vec2,
+    self, Color32, ColorImage, Pos2, Rect, RichText, Stroke, TextureHandle, TextureOptions, Vec2,
 };
 use glam::DVec2;
 use pixel_sprites::SpriteAtlas;
@@ -44,7 +44,16 @@ pub enum InspectorTab {
     Events,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AppScreen {
+    Menu,
+    Playing,
+}
+
 pub struct GenesisApp {
+    screen: AppScreen,
+    menu_seed: u64,
+    menu_settings_open: bool,
     pub sim: Simulation,
     pub view_mode: ViewMode,
     inspector_tab: InspectorTab,
@@ -102,6 +111,9 @@ impl GenesisApp {
             .collect();
 
         Self {
+            screen: AppScreen::Menu,
+            menu_seed: 42,
+            menu_settings_open: false,
             sim: Simulation::new(42),
             view_mode: ViewMode::SolarSystem,
             inspector_tab: InspectorTab::Entity,
@@ -258,6 +270,11 @@ impl GenesisApp {
 
 impl eframe::App for GenesisApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if self.screen == AppScreen::Menu {
+            self.draw_menu(ctx);
+            ctx.request_repaint();
+            return;
+        }
         if self.atlas.is_none() {
             self.atlas = Some(SpriteAtlas::build(ctx));
         }
@@ -873,6 +890,106 @@ impl eframe::App for GenesisApp {
 }
 
 impl GenesisApp {
+    fn draw_menu(&mut self, ctx: &egui::Context) {
+        egui::CentralPanel::default()
+            .frame(egui::Frame::NONE.fill(Color32::from_rgb(6, 10, 18)))
+            .show(ctx, |ui| {
+                let rect = ui.max_rect();
+                let painter = ui.painter();
+                for (x, y, r, a) in &self.stars {
+                    painter.circle_filled(
+                        Pos2::new(
+                            rect.left() + x * rect.width(),
+                            rect.top() + y * rect.height(),
+                        ),
+                        *r,
+                        Color32::from_rgba_unmultiplied(190, 205, 255, *a),
+                    );
+                }
+                painter.rect_filled(
+                    Rect::from_min_max(
+                        Pos2::new(rect.left(), rect.bottom() - 170.0),
+                        rect.right_bottom(),
+                    ),
+                    0.0,
+                    Color32::from_rgb(12, 34, 26),
+                );
+                ui.vertical_centered(|ui| {
+                    ui.add_space(86.0);
+                    ui.label(
+                        RichText::new("GENESIS 2D")
+                            .size(60.0)
+                            .strong()
+                            .color(Color32::from_rgb(255, 211, 105)),
+                    );
+                    ui.label(
+                        RichText::new("حضارة تُولد من الأصوات والذاكرة")
+                            .size(18.0)
+                            .color(Color32::from_rgb(170, 190, 210)),
+                    );
+                    ui.add_space(38.0);
+                    let btn = |ui: &mut egui::Ui, text: &str| {
+                        ui.add_sized(
+                            [330.0, 48.0],
+                            egui::Button::new(RichText::new(text).size(20.0)),
+                        )
+                    };
+                    if btn(ui, "🌍 عالم جديد").clicked() {
+                        let seed = rand::random::<u64>();
+                        self.menu_seed = seed;
+                        self.sim = Simulation::new_fresh(seed);
+                        self.enter_earth_surface();
+                        self.screen = AppScreen::Playing;
+                    }
+                    let has_save = crate::sim::persistence::default_path().exists();
+                    ui.add_enabled_ui(has_save, |ui| {
+                        if btn(ui, "💾 الاستمرار").clicked() {
+                            self.sim = Simulation::new(self.menu_seed);
+                            self.enter_earth_surface();
+                            self.screen = AppScreen::Playing;
+                        }
+                    });
+                    if !has_save {
+                        ui.small("لا يوجد حفظ سابق بعد.");
+                    }
+                    if btn(ui, "⚙ الإعدادات والتخصيص").clicked() {
+                        self.menu_settings_open = !self.menu_settings_open;
+                    }
+                    if self.menu_settings_open {
+                        egui::Frame::group(ui.style()).show(ui, |ui| {
+                            ui.set_max_width(420.0);
+                            ui.checkbox(&mut self.show_day_night, "دورة الليل والنهار");
+                            ui.checkbox(&mut self.show_signals_and_vision, "إشارات الحوار والرؤية");
+                            ui.checkbox(&mut self.show_tribes, "إظهار القبائل والمستوطنات");
+                            ui.add(
+                                egui::Slider::new(&mut self.sim.max_beings, 100..=5000)
+                                    .text("الحد الأقصى للمواطنين"),
+                            );
+                            ui.add(
+                                egui::Slider::new(&mut self.sim.time_scale, 0.2..=1000.0)
+                                    .logarithmic(true)
+                                    .text("سرعة الزمن الابتدائية"),
+                            );
+                            ui.horizontal(|ui| {
+                                ui.label("بذرة العالم:");
+                                ui.add(egui::DragValue::new(&mut self.menu_seed).speed(1.0));
+                            });
+                        });
+                    }
+                    if btn(ui, "🚪 خروج").clicked() {
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    }
+                    ui.add_space(18.0);
+                    if self.sim.learning_loaded > 0 {
+                        ui.label(format!(
+                            "تم تحميل تعلم {} كائناً من الحفظ السابق.",
+                            self.sim.learning_loaded
+                        ));
+                    }
+                });
+            });
+    }
+
     fn draw_being_inspector(&mut self, ui: &mut egui::Ui, snap: &BeingSnapshot) {
         let skin = Color32::from_rgb(snap.skin_tone[0], snap.skin_tone[1], snap.skin_tone[2]);
         ui.horizontal(|ui| {

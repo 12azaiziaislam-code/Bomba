@@ -58,6 +58,15 @@ pub struct Simulation {
 
 impl Simulation {
     pub fn new(seed: u64) -> Self {
+        Self::build(seed, true)
+    }
+
+    /// A clean world that does not inherit any saved brains or vocabularies.
+    pub fn new_fresh(seed: u64) -> Self {
+        Self::build(seed, false)
+    }
+
+    fn build(seed: u64, load_learning: bool) -> Self {
         let solar = SolarSystem::new(seed);
         let planet = Planet::generate(seed);
         // Harsh early world: predators are abundant, then civilization and
@@ -89,8 +98,10 @@ impl Simulation {
             cpu_pressure: 0.0,
             learning_loaded: 0,
         };
-        if let Ok(n) = persistence::load(&persistence::default_path(), &mut sim.beings) {
-            sim.learning_loaded = n;
+        if load_learning && !cfg!(test) {
+            if let Ok(n) = persistence::load(&persistence::default_path(), &mut sim.beings) {
+                sim.learning_loaded = n;
+            }
         }
         sim.record_history();
         sim
