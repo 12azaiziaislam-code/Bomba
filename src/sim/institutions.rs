@@ -214,7 +214,7 @@ pub struct Polity {
     pub treasury: Money,
     pub last_event: Option<String>,
     /// Last law values that were announced, to avoid log spam.
-    reported_laws: [f32; 5],
+    pub(crate) reported_laws: [f32; 5],
 }
 
 impl Polity {
@@ -348,7 +348,7 @@ pub struct Institutions {
     pub total_thefts: u64,
     pub total_coups: u64,
     pub total_revolutions: u64,
-    accum_days: f32,
+    pub(crate) accum_days: f32,
     rng: StdRng,
 }
 

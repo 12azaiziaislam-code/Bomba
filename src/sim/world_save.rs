@@ -8,7 +8,7 @@
 //!
 //! Format (little endian):
 //!   "GENWRLD1" | u16 version | header | history | solar | planet | fauna |
-//!   beings | civilization | space | hazards | "ENDW"
+//!   beings | civilization | world-extensions (v4+) | space | hazards | "ENDW"
 //!
 //! Every collection is bounded on read. A corrupt, truncated or future-version
 //! file returns `io::Error` instead of panicking.
@@ -20,10 +20,15 @@ use crate::sim::civilization::{
     MaterialStockpile, Orientation, Room, RoomKind, TechEra, TileRect, TradeCaravan, TradeCargo,
     Tribe, TribePolicy,
 };
+use crate::sim::conflict::{
+    CasusBelli, ConflictSystem, Treaty, TreatyKind, TribeWarState, War,
+};
+use crate::sim::economy::{AccountId, EconomyStats, Money, TaxPolicy};
 use crate::sim::fauna::{FaunaState, Species};
 use crate::sim::hazards::{
     ActiveDisaster, DisasterKind, HazardsSystem, PathogenStrain, WorldEventLog,
 };
+use crate::sim::institutions::{Laws, Polity, Regime};
 use crate::sim::language::{CommContext, LanguageTracker, Lexicon, WordEntryStats, SYLLABLES};
 use crate::sim::planet::{GRID_H, GRID_W};
 use crate::sim::proto_language::{
@@ -48,10 +53,16 @@ use std::io::{BufReader, BufWriter, ErrorKind, Read, Write};
 use std::path::Path;
 
 pub const WORLD_MAGIC: &[u8; 8] = b"GENWRLD1";
-/// v2 adds per-being proto-language lexicons and last heard/spoken sounds,
-/// plus real multi-tile building state. v1 files remain readable.
-pub const WORLD_VERSION: u16 = 2;
+/// v2 adds per-being proto-language lexicons and last heard/spoken sounds.
+/// v3 adds real multi-tile building state (footprints, rooms, stockpiles).
+/// v4 adds economy accounts, institutions and the conflict/war layer.
+/// v1-v3 files remain readable; missing extensions start empty.
+pub const WORLD_VERSION: u16 = 4;
 const MIN_WORLD_VERSION: u16 = 1;
+/// First version whose buildings carry the extended multi-tile block.
+const BUILDING_STATE_VERSION: u16 = 3;
+/// First version with economy, institutions and conflict state.
+const WORLD_EXTENSION_VERSION: u16 = 4;
 const END_MAGIC: &[u8; 4] = b"ENDW";
 
 const MAX_BEINGS: usize = 200_000;
@@ -72,6 +83,11 @@ const MAX_DICTIONARY: usize = 4_096;
 const MAX_DISASTERS: usize = 10_000;
 const MAX_STRAINS: usize = 10_000;
 const MAX_COLONIES: usize = 10_000;
+const MAX_WAR_STATES: usize = 4_096;
+const MAX_WARS: usize = 100_000;
+const MAX_TREATIES: usize = 100_000;
+const MAX_POLITIES: usize = 4_096;
+const MAX_ACCOUNTS: usize = 1_000_000;
 const MAX_SHIPS: usize = 100_000;
 const MAX_COLONISTS: usize = 10_000;
 
@@ -282,6 +298,7 @@ pub fn save_world(path: impl AsRef<Path>, sim: &Simulation) -> std::io::Result<(
     write_fauna(&mut e, &sim.fauna)?;
     write_beings(&mut e, &sim.beings)?;
     write_civ(&mut e, sim)?;
+    write_world_extensions(&mut e, sim)?;
     write_space(&mut e, sim)?;
     write_hazards(&mut e, &sim.hazards)?;
     e.bytes(END_MAGIC)?;
@@ -325,6 +342,7 @@ pub fn load_world(path: impl AsRef<Path>, sim: &mut Simulation) -> std::io::Resu
     read_fauna(&mut d, sim)?;
     let beings = read_beings(&mut d, sim, version)?;
     read_civ(&mut d, sim, version)?;
+    read_world_extensions(&mut d, sim, version)?;
     read_space(&mut d, sim)?;
     read_hazards(&mut d, sim)?;
 
@@ -1411,6 +1429,481 @@ fn read_civ<R: Read>(d: &mut Dec<R>, sim: &mut Simulation, version: u16) -> std:
     Ok(())
 }
 
+// ---------------------------------------------------------------------------
+// Economy, institutions and conflict extension (v4)
+// ---------------------------------------------------------------------------
+
+fn account_tag(account: AccountId) -> (u8, u64) {
+    match account {
+        AccountId::Treasury(id) => (0, id as u64),
+        AccountId::Firm(id) => (1, id as u64),
+        AccountId::Being(id) => (2, id),
+        AccountId::Household(id) => (3, id as u64),
+    }
+}
+
+fn account_from_tag(tag: u8, id: u64) -> std::io::Result<AccountId> {
+    Ok(match tag {
+        0 => AccountId::Treasury(id as u32),
+        1 => AccountId::Firm(id as u32),
+        2 => AccountId::Being(id),
+        3 => AccountId::Household(id as u32),
+        _ => return Err(invalid("invalid ledger account tag")),
+    })
+}
+
+fn casus_to_u8(v: CasusBelli) -> u8 {
+    match v {
+        CasusBelli::ResourceScarcity => 0,
+        CasusBelli::Fear => 1,
+        CasusBelli::PoliticalAmbition => 2,
+        CasusBelli::Retaliation => 3,
+        CasusBelli::AllianceObligation => 4,
+        CasusBelli::Unknown => 5,
+    }
+}
+
+fn casus_from_u8(v: u8) -> std::io::Result<CasusBelli> {
+    Ok(match v {
+        0 => CasusBelli::ResourceScarcity,
+        1 => CasusBelli::Fear,
+        2 => CasusBelli::PoliticalAmbition,
+        3 => CasusBelli::Retaliation,
+        4 => CasusBelli::AllianceObligation,
+        5 => CasusBelli::Unknown,
+        _ => return Err(invalid("invalid casus belli")),
+    })
+}
+
+fn treaty_kind_to_u8(v: TreatyKind) -> u8 {
+    match v {
+        TreatyKind::Ceasefire => 0,
+        TreatyKind::NonAggression => 1,
+        TreatyKind::Alliance => 2,
+    }
+}
+
+fn treaty_kind_from_u8(v: u8) -> std::io::Result<TreatyKind> {
+    Ok(match v {
+        0 => TreatyKind::Ceasefire,
+        1 => TreatyKind::NonAggression,
+        2 => TreatyKind::Alliance,
+        _ => return Err(invalid("invalid treaty kind")),
+    })
+}
+
+fn regime_to_u8(v: Regime) -> u8 {
+    match v {
+        Regime::TribalCouncil => 0,
+        Regime::Republic => 1,
+        Regime::Technocracy => 2,
+        Regime::EmergencyRule => 3,
+        Regime::Dictatorship => 4,
+        Regime::Revolutionary => 5,
+    }
+}
+
+fn regime_from_u8(v: u8) -> std::io::Result<Regime> {
+    Ok(match v {
+        0 => Regime::TribalCouncil,
+        1 => Regime::Republic,
+        2 => Regime::Technocracy,
+        3 => Regime::EmergencyRule,
+        4 => Regime::Dictatorship,
+        5 => Regime::Revolutionary,
+        _ => return Err(invalid("invalid regime")),
+    })
+}
+
+fn write_opt_f64<W: Write>(e: &mut Enc<W>, v: Option<f64>) -> std::io::Result<()> {
+    match v {
+        Some(x) => {
+            e.u8(1)?;
+            e.f64(x)
+        }
+        None => e.u8(0),
+    }
+}
+
+fn read_opt_f64<R: Read>(d: &mut Dec<R>) -> std::io::Result<Option<f64>> {
+    match d.u8()? {
+        0 => Ok(None),
+        1 => Ok(Some(d.f64()?)),
+        _ => Err(invalid("invalid option tag")),
+    }
+}
+
+fn write_opt_u64<W: Write>(e: &mut Enc<W>, v: Option<u64>) -> std::io::Result<()> {
+    match v {
+        Some(x) => {
+            e.u8(1)?;
+            e.u64(x)
+        }
+        None => e.u8(0),
+    }
+}
+
+fn read_opt_u64<R: Read>(d: &mut Dec<R>) -> std::io::Result<Option<u64>> {
+    match d.u8()? {
+        0 => Ok(None),
+        1 => Ok(Some(d.u64()?)),
+        _ => Err(invalid("invalid option tag")),
+    }
+}
+
+fn write_opt_string<W: Write>(e: &mut Enc<W>, v: Option<&str>) -> std::io::Result<()> {
+    match v {
+        Some(s) => {
+            e.u8(1)?;
+            e.str(s)
+        }
+        None => e.u8(0),
+    }
+}
+
+fn read_opt_string<R: Read>(d: &mut Dec<R>) -> std::io::Result<Option<String>> {
+    match d.u8()? {
+        0 => Ok(None),
+        1 => Ok(Some(d.str()?)),
+        _ => Err(invalid("invalid option tag")),
+    }
+}
+
+fn write_world_extensions<W: Write>(e: &mut Enc<W>, sim: &Simulation) -> std::io::Result<()> {
+    // Economy: exact balances, aggregate statistics and tax policy. Market
+    // prices and firm inventories are derived and restart from their defaults.
+    let eco = &sim.civ.economy;
+    let balances: Vec<(AccountId, Money)> = eco.ledger.accounts().collect();
+    e.u32(balances.len() as u32)?;
+    for (account, balance) in balances {
+        let (tag, id) = account_tag(account);
+        e.u8(tag)?;
+        e.u64(id)?;
+        e.u64(balance.max(0) as u64)?;
+    }
+    e.f32(eco.stats.goods_crafted)?;
+    e.f32(eco.stats.food_grown)?;
+    e.u64(eco.stats.taxes_collected.max(0) as u64)?;
+    e.u64(eco.stats.route_trades)?;
+    e.f32(eco.stats.market_volume)?;
+    e.f32(eco.tax_policy.income_rate)?;
+    e.f32(eco.tax_policy.sales_rate)?;
+    e.f32(eco.tax_policy.tariff_rate)?;
+    write_log(e, &eco.log)?;
+
+    // Institutions: full polity state.
+    let inst = &sim.civ.institutions;
+    e.u32(inst.polities.len() as u32)?;
+    for polity in inst.polities.values() {
+        e.u32(polity.tribe_id)?;
+        e.u8(regime_to_u8(polity.regime))?;
+        for v in [
+            polity.laws.property_rights,
+            polity.laws.tax_progressivity,
+            polity.laws.speech_freedom,
+            polity.laws.court_independence,
+            polity.laws.conscription,
+        ] {
+            e.f32(v)?;
+        }
+        e.f32(polity.legitimacy)?;
+        e.f32(polity.corruption)?;
+        e.f32(polity.repression)?;
+        e.u16(polity.courts)?;
+        e.u16(polity.police)?;
+        e.f32(polity.inequality)?;
+        e.f32(polity.crime)?;
+        write_opt_u64(e, polity.leader_id)?;
+        e.f32(polity.leader_ambition)?;
+        e.f32(polity.leader_wealth)?;
+        e.f32(polity.coup_cooldown)?;
+        e.f32(polity.revolution_cooldown)?;
+        e.u32(polity.coups)?;
+        e.u32(polity.revolutions)?;
+        e.u64(polity.thefts)?;
+        e.u64(polity.treasury.max(0) as u64)?;
+        write_opt_string(e, polity.last_event.as_deref())?;
+        for v in polity.reported_laws {
+            e.f32(v)?;
+        }
+    }
+    e.u64(inst.total_thefts)?;
+    e.u64(inst.total_coups)?;
+    e.u64(inst.total_revolutions)?;
+    e.f32(inst.accum_days)?;
+    write_log(e, &inst.log)?;
+
+    // Conflict: war economy, wars, treaties, nuclear state and counters.
+    let conflict = &sim.conflict;
+    e.u32(conflict.states.len() as u32)?;
+    for s in &conflict.states {
+        e.u32(s.tribe_id)?;
+        e.f32(s.military_industry)?;
+        e.f32(s.arsenal)?;
+        e.f32(s.army)?;
+        e.f32(s.war_exhaustion)?;
+        e.f32(s.morale)?;
+        e.f32(s.nuclear_program_days)?;
+        e.u32(s.warheads)?;
+        e.bool(s.nuclear_ready)?;
+        e.f32(s.deterrence)?;
+        e.bool(s.at_war)?;
+        e.f32(s.incident_cooldown_days)?;
+        e.f32(s.pollution_cooldown_days)?;
+        e.f64(s.last_war_year)?;
+        e.u64(s.battles)?;
+    }
+    e.u32(conflict.wars.len() as u32)?;
+    for w in &conflict.wars {
+        e.u64(w.id)?;
+        e.u32(w.attacker)?;
+        e.u32(w.defender)?;
+        e.u8(casus_to_u8(w.cause))?;
+        e.f64(w.started_year)?;
+        write_opt_f64(e, w.ended_year)?;
+        e.bool(w.active)?;
+        e.u32(w.battles)?;
+        e.u64(w.deaths_attacker)?;
+        e.u64(w.deaths_defender)?;
+        e.f64(w.last_battle_day)?;
+    }
+    e.u32(conflict.treaties.len() as u32)?;
+    for t in &conflict.treaties {
+        e.u32(t.id)?;
+        e.u32(t.a)?;
+        e.u32(t.b)?;
+        e.u8(treaty_kind_to_u8(t.kind))?;
+        e.f64(t.signed_year)?;
+        e.f64(t.expires_year)?;
+        e.bool(t.active)?;
+    }
+    write_log(e, &conflict.event_log)?;
+    e.u64(conflict.total_wars_declared)?;
+    e.u64(conflict.total_peace_treaties)?;
+    e.u64(conflict.total_battles)?;
+    e.u64(conflict.total_combat_deaths)?;
+    e.u64(conflict.total_nuclear_strikes)?;
+    e.u64(conflict.total_nuclear_deaths)?;
+    e.u64(conflict.total_incidents)?;
+    e.u64(conflict.total_incident_casualties)?;
+    e.u64(conflict.total_refugees)?;
+    e.f64(conflict.total_economic_damage)?;
+    e.f32(conflict.nuclear_winter)?;
+    e.f32(conflict.global_fallout)?;
+    e.f32(conflict.last_war_pressure)?;
+    e.u64(conflict.next_war_id)?;
+    e.u32(conflict.next_treaty_id)?;
+    e.f32(conflict.decision_cooldown_days)?;
+    e.f32(conflict.treaty_cooldown_days)?;
+    e.f64(conflict.last_nuclear_year)?;
+    Ok(())
+}
+
+fn read_world_extensions<R: Read>(
+    d: &mut Dec<R>,
+    sim: &mut Simulation,
+    version: u16,
+) -> std::io::Result<()> {
+    if version < WORLD_EXTENSION_VERSION {
+        return Ok(());
+    }
+
+    // Economy.
+    let n = d.count(MAX_ACCOUNTS)?;
+    let mut balances = Vec::with_capacity(n);
+    for _ in 0..n {
+        let tag = d.u8()?;
+        let id = d.u64()?;
+        let balance = d.u64()? as Money;
+        balances.push((account_from_tag(tag, id)?, balance));
+    }
+    let stats = EconomyStats {
+        goods_crafted: d.f32()?,
+        food_grown: d.f32()?,
+        taxes_collected: d.u64()? as Money,
+        route_trades: d.u64()?,
+        market_volume: d.f32()?,
+    };
+    let tax_policy = TaxPolicy {
+        income_rate: d.f32()?,
+        sales_rate: d.f32()?,
+        tariff_rate: d.f32()?,
+    };
+    let eco_log = read_log(d)?;
+    let eco = &mut sim.civ.economy;
+    eco.ledger.import_accounts(&balances);
+    eco.stats = stats;
+    eco.tax_policy = tax_policy;
+    eco.log = eco_log;
+
+    // Institutions.
+    let n = d.count(MAX_POLITIES)?;
+    let mut polities = Vec::with_capacity(n);
+    for _ in 0..n {
+        let tribe_id = d.u32()?;
+        let regime = regime_from_u8(d.u8()?)?;
+        let laws = Laws {
+            property_rights: d.f32()?,
+            tax_progressivity: d.f32()?,
+            speech_freedom: d.f32()?,
+            court_independence: d.f32()?,
+            conscription: d.f32()?,
+        };
+        let legitimacy = d.f32()?;
+        let corruption = d.f32()?;
+        let repression = d.f32()?;
+        let courts = d.u16()?;
+        let police = d.u16()?;
+        let inequality = d.f32()?;
+        let crime = d.f32()?;
+        let leader_id = read_opt_u64(d)?;
+        let leader_ambition = d.f32()?;
+        let leader_wealth = d.f32()?;
+        let coup_cooldown = d.f32()?;
+        let revolution_cooldown = d.f32()?;
+        let coups = d.u32()?;
+        let revolutions = d.u32()?;
+        let thefts = d.u64()?;
+        let treasury = d.u64()? as Money;
+        let last_event = read_opt_string(d)?;
+        let mut reported_laws = [0.0f32; 5];
+        for v in &mut reported_laws {
+            *v = d.f32()?;
+        }
+        polities.push(Polity {
+            tribe_id,
+            regime,
+            laws,
+            legitimacy,
+            corruption,
+            repression,
+            courts,
+            police,
+            inequality,
+            crime,
+            leader_id,
+            leader_ambition,
+            leader_wealth,
+            coup_cooldown,
+            revolution_cooldown,
+            coups,
+            revolutions,
+            thefts,
+            treasury,
+            last_event,
+            reported_laws,
+        });
+    }
+    let total_thefts = d.u64()?;
+    let total_coups = d.u64()?;
+    let total_revolutions = d.u64()?;
+    let accum_days = d.f32()?;
+    let inst_log = read_log(d)?;
+    let inst = &mut sim.civ.institutions;
+    inst.polities = polities
+        .into_iter()
+        .map(|p| (p.tribe_id, p))
+        .collect();
+    inst.total_thefts = total_thefts;
+    inst.total_coups = total_coups;
+    inst.total_revolutions = total_revolutions;
+    inst.accum_days = accum_days;
+    inst.log = inst_log;
+
+    // Conflict.
+    let n = d.count(MAX_WAR_STATES)?;
+    let mut states = Vec::with_capacity(n);
+    for _ in 0..n {
+        states.push(TribeWarState {
+            tribe_id: d.u32()?,
+            military_industry: d.f32()?,
+            arsenal: d.f32()?,
+            army: d.f32()?,
+            war_exhaustion: d.f32()?,
+            morale: d.f32()?,
+            nuclear_program_days: d.f32()?,
+            warheads: d.u32()?,
+            nuclear_ready: d.bool()?,
+            deterrence: d.f32()?,
+            at_war: d.bool()?,
+            incident_cooldown_days: d.f32()?,
+            pollution_cooldown_days: d.f32()?,
+            last_war_year: d.f64()?,
+            battles: d.u64()?,
+        });
+    }
+    let n = d.count(MAX_WARS)?;
+    let mut wars = Vec::with_capacity(n);
+    for _ in 0..n {
+        wars.push(War {
+            id: d.u64()?,
+            attacker: d.u32()?,
+            defender: d.u32()?,
+            cause: casus_from_u8(d.u8()?)?,
+            started_year: d.f64()?,
+            ended_year: read_opt_f64(d)?,
+            active: d.bool()?,
+            battles: d.u32()?,
+            deaths_attacker: d.u64()?,
+            deaths_defender: d.u64()?,
+            last_battle_day: d.f64()?,
+        });
+    }
+    let n = d.count(MAX_TREATIES)?;
+    let mut treaties = Vec::with_capacity(n);
+    for _ in 0..n {
+        treaties.push(Treaty {
+            id: d.u32()?,
+            a: d.u32()?,
+            b: d.u32()?,
+            kind: treaty_kind_from_u8(d.u8()?)?,
+            signed_year: d.f64()?,
+            expires_year: d.f64()?,
+            active: d.bool()?,
+        });
+    }
+    let event_log = read_log(d)?;
+    let mut counters = [0u64; 8];
+    for v in &mut counters {
+        *v = d.u64()?;
+    }
+    let total_refugees = d.u64()?;
+    let total_economic_damage = d.f64()?;
+    let nuclear_winter = d.f32()?;
+    let global_fallout = d.f32()?;
+    let last_war_pressure = d.f32()?;
+    let next_war_id = d.u64()?;
+    let next_treaty_id = d.u32()?;
+    let decision_cooldown_days = d.f32()?;
+    let treaty_cooldown_days = d.f32()?;
+    let last_nuclear_year = d.f64()?;
+
+    let conflict: &mut ConflictSystem = &mut sim.conflict;
+    conflict.states = states;
+    conflict.wars = wars;
+    conflict.treaties = treaties;
+    conflict.event_log = event_log;
+    conflict.total_wars_declared = counters[0];
+    conflict.total_peace_treaties = counters[1];
+    conflict.total_battles = counters[2];
+    conflict.total_combat_deaths = counters[3];
+    conflict.total_nuclear_strikes = counters[4];
+    conflict.total_nuclear_deaths = counters[5];
+    conflict.total_incidents = counters[6];
+    conflict.total_incident_casualties = counters[7];
+    conflict.total_refugees = total_refugees;
+    conflict.total_economic_damage = total_economic_damage;
+    conflict.nuclear_winter = nuclear_winter;
+    conflict.global_fallout = global_fallout;
+    conflict.last_war_pressure = last_war_pressure;
+    conflict.next_war_id = next_war_id;
+    conflict.next_treaty_id = next_treaty_id;
+    conflict.decision_cooldown_days = decision_cooldown_days;
+    conflict.treaty_cooldown_days = treaty_cooldown_days;
+    conflict.last_nuclear_year = last_nuclear_year;
+    Ok(())
+}
+
 fn write_tribe<W: Write>(e: &mut Enc<W>, t: &Tribe) -> std::io::Result<()> {
     e.u32(t.id)?;
     e.str(&t.name)?;
@@ -1470,7 +1963,7 @@ fn write_tribe<W: Write>(e: &mut Enc<W>, t: &Tribe) -> std::io::Result<()> {
         e.f32(b.construction_left)?;
         e.f32(b.construction_total)?;
         e.f32(b.footprint_tiles)?;
-        // Version 2: real multi-tile building state.
+        // Version 3: real multi-tile building state.
         e.u32(b.footprint.x as u32)?;
         e.u32(b.footprint.y as u32)?;
         e.u32(b.footprint.w)?;
@@ -1586,7 +2079,7 @@ fn read_tribe<R: Read>(d: &mut Dec<R>, version: u16) -> std::io::Result<Tribe> {
         let construction_left = d.f32()?;
         let construction_total = d.f32()?;
         let footprint_tiles = d.f32()?;
-        if version < 2 {
+        if version < BUILDING_STATE_VERSION {
             buildings.push(Building::from_legacy(
                 id,
                 kind,
@@ -2619,6 +3112,34 @@ mod tests {
             wars: 1,
             last_raid_day: -5.0,
         });
+        sim.civ.economy.credit_treasury(7, 12_345);
+        let polity = sim.civ.institutions.ensure_polity(7, Some(1));
+        polity.corruption = 0.42;
+        polity.legitimacy = 0.61;
+        sim.conflict.ensure_tribe_state(7);
+        if let Some(state) = sim
+            .conflict
+            .states
+            .iter_mut()
+            .find(|s| s.tribe_id == 7)
+        {
+            state.warheads = 3;
+            state.nuclear_ready = true;
+        }
+        sim.conflict.wars.push(War {
+            id: 77,
+            attacker: 7,
+            defender: 9,
+            cause: CasusBelli::ResourceScarcity,
+            started_year: 3.0,
+            ended_year: None,
+            active: true,
+            battles: 2,
+            deaths_attacker: 4,
+            deaths_defender: 5,
+            last_battle_day: 100.0,
+        });
+        sim.conflict.event_log.push_back("test war".to_string());
 
         save_world(&path, &sim).expect("save world");
         assert_eq!(read_world_seed(&path).unwrap(), sim.seed);
@@ -2663,6 +3184,24 @@ mod tests {
         assert!(!b.rooms.is_empty());
         assert_eq!(loaded.civ.relations.len(), 1);
         assert!(loaded.civ.relations[0].trade_pact);
+        assert_eq!(loaded.civ.economy.treasury(7), 12_345);
+        let polity = loaded.civ.institutions.polity(7).expect("restored polity");
+        assert!((polity.corruption - 0.42).abs() < 1e-6);
+        assert!((polity.legitimacy - 0.61).abs() < 1e-6);
+        assert_eq!(loaded.conflict.wars.len(), 1);
+        assert_eq!(loaded.conflict.wars[0].id, 77);
+        assert_eq!(loaded.conflict.wars[0].attacker, 7);
+        assert_eq!(
+            loaded
+                .conflict
+                .states
+                .iter()
+                .find(|s| s.tribe_id == 7)
+                .unwrap()
+                .warheads,
+            3
+        );
+        assert_eq!(loaded.conflict.event_log.back().unwrap(), "test war");
 
         let _ = std::fs::remove_file(&path);
     }

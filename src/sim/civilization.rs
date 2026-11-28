@@ -1801,12 +1801,7 @@ impl CivilizationSystem {
             });
         }
 
-        self.step_knowledge(planet, beings, dt_days, year, &mut logs);
-
         self.highest_era = new_highest;
-        for msg in logs {
-            self.push_log(year, msg);
-        }
 
         // 2b. Markets, firms, prices, trade routes, courts and power.
         let econ_events = self.economy.step(&econ_inputs, dt_days, year);
@@ -1816,6 +1811,13 @@ impl CivilizationSystem {
         let institution_events = self.institutions.step(&society_inputs, dt_days, year);
         for event in institution_events {
             self.apply_institution_event(event, year, beings);
+        }
+
+        // 2c. Physical knowledge: the books written this tick consume the
+        // materials the economy has just produced or procured.
+        self.step_knowledge(planet, beings, dt_days, year, &mut logs);
+        for msg in logs {
+            self.push_log(year, msg);
         }
 
         // 3. Language, diplomacy, war, gifts, teaching and wills.

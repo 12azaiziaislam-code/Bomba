@@ -433,7 +433,9 @@ pub fn draw_villages_and_buildings(
     anim_time: f32,
 ) {
     let mut interior_occupants: HashMap<u32, Vec<usize>> = HashMap::new();
-    for i in 0..beings.len() {
+    // Dormant cohort rows are statistically simulated and have no meaningful
+    // interior position; only the active prefix belongs in a cutaway.
+    for i in 0..beings.active_len() {
         if let Some(bid) = beings.inside_building_id(i) {
             interior_occupants.entry(bid).or_default().push(i);
         }
@@ -793,7 +795,7 @@ pub fn draw_wildlife(
         (zoom * 1.3).clamp(6.5, 21.0),
     );
 
-    for i in 0..fauna.len() {
+    for i in 0..fauna.active_len() {
         let sx = map_rect.left() + fauna.x[i] * zoom;
         let sy = map_rect.top() + fauna.y[i] * zoom;
         if sx < view_rect.left() - 20.0
@@ -892,7 +894,7 @@ pub fn draw_humanoids(
     );
     let mut word_labels_drawn = 0usize;
 
-    for i in 0..beings.len() {
+    for i in 0..beings.active_len() {
         // Citizens who have entered a building are drawn inside its cutaway
         // interior by `draw_villages_and_buildings`.
         if beings.inside_building_id(i).is_some() || beings.inside_home[i] {

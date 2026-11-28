@@ -140,6 +140,10 @@ impl Simulation {
         world_save::load_world(&path, &mut sim)?;
         sim.rebuild_building_occupancy();
         sim.beings.ensure_health_arrays();
+        // LOD metadata is intentionally not stored; rebuild a coherent
+        // active/dormant partition from the restored agent rows.
+        sim.beings.ensure_lod_layout();
+        sim.fauna.ensure_lod_layout();
         Ok(sim)
     }
 

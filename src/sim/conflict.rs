@@ -213,11 +213,11 @@ pub struct ConflictSystem {
     pub nuclear_winter: f32,
     pub global_fallout: f32,
     pub last_war_pressure: f32,
-    next_war_id: u64,
-    next_treaty_id: u32,
-    decision_cooldown_days: f32,
-    treaty_cooldown_days: f32,
-    last_nuclear_year: f64,
+    pub(crate) next_war_id: u64,
+    pub(crate) next_treaty_id: u32,
+    pub(crate) decision_cooldown_days: f32,
+    pub(crate) treaty_cooldown_days: f32,
+    pub(crate) last_nuclear_year: f64,
     rng: StdRng,
 }
 
