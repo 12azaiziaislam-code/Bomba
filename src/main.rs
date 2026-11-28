@@ -13,6 +13,31 @@ pub static AmdPowerXpressRequestHighPerformance: u32 = 1;
 mod sim;
 mod ui;
 
+/// With `--features gpu-render` the UI is drawn through wgpu and the driver is
+/// asked for the high-performance adapter (the discrete GPU on hybrid laptops).
+/// Set `GENESIS_RENDERER=glow` to fall back to OpenGL at runtime.
+#[cfg(feature = "gpu-render")]
+fn configure_renderer(mut options: eframe::NativeOptions) -> eframe::NativeOptions {
+    use eframe::egui_wgpu::{WgpuConfiguration, WgpuSetup, WgpuSetupCreateNew};
+    if std::env::var("GENESIS_RENDERER").as_deref() == Ok("glow") {
+        return options;
+    }
+    options.renderer = eframe::Renderer::Wgpu;
+    options.wgpu_options = WgpuConfiguration {
+        wgpu_setup: WgpuSetup::CreateNew(WgpuSetupCreateNew {
+            power_preference: eframe::wgpu::PowerPreference::HighPerformance,
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    options
+}
+
+#[cfg(not(feature = "gpu-render"))]
+fn configure_renderer(options: eframe::NativeOptions) -> eframe::NativeOptions {
+    options
+}
+
 use eframe::egui;
 use ui::GenesisApp;
 
@@ -24,6 +49,7 @@ fn main() -> eframe::Result<()> {
             .with_title("Genesis 2D — Solar System, Emergent Neural Life & Language Lab"),
         ..Default::default()
     };
+    let options = configure_renderer(options);
 
     let res = eframe::run_native(
         "Genesis 2D",

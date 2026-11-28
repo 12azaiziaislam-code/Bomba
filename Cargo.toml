@@ -10,6 +10,9 @@ default = []
 # CPU fallback is always built and used unless this feature is enabled and the
 # caller explicitly opts in at runtime.
 gpu = ["dep:wgpu"]
+# Render the whole UI through wgpu (Vulkan / DirectX 12 / Metal) and ask the
+# driver for the high-performance adapter, instead of the default OpenGL path.
+gpu-render = ["eframe/wgpu"]
 
 [dependencies]
 eframe = "0.31"
