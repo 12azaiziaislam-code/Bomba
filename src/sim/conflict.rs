@@ -603,6 +603,9 @@ impl ConflictSystem {
             GovType::TribalCouncil => 0.10,
             GovType::Republic => 0.05,
             GovType::Technocracy => 0.04,
+            GovType::Chiefdom => 0.12,
+            GovType::Kingdom => 0.15,
+            GovType::Empire => 0.19,
         };
         let policy = match ta.policy {
             TribePolicy::FocusDefenseAndMedicine => 0.14,

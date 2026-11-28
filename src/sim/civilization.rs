@@ -331,7 +331,7 @@ impl BuildingKind {
         }
     }
 
-    pub fn primary_room(self) -> RoomKind {
+    pub fn primary_room(self) -> BuildingRoomKind {
         match self {
             BuildingKind::Hearth => BuildingRoomKind::Commons,
             BuildingKind::Hut | BuildingKind::House | BuildingKind::Estate => {
@@ -1750,10 +1750,18 @@ pub struct CivilizationSystem {
     pub knowledge: KnowledgeWorld,
     pub economy: Economy,
     pub institutions: Institutions,
+    pub interiors: Vec<BuildingInterior>,
+    pub espionage: EspionageSystem,
+    pub public_events: Vec<PublicEvent>,
+    pub event_log: VecDeque<String>,
+    pub media: MediaSystem,
     /// Derived government ladder and last profile snapshot per tribe. Profiles
     /// are rebuilt from real buildings/citizens every step; this is not a
     /// second source of truth.
     pub civ_requirements: CivRequirementsState,
+    next_event_id: u32,
+    event_cooldown_days: f32,
+    public_rng: StdRng,
 }
 
 impl CivilizationSystem {
@@ -1784,7 +1792,15 @@ impl CivilizationSystem {
             knowledge: KnowledgeWorld::new(),
             economy: Economy::new(seed),
             institutions: Institutions::new(seed),
+            interiors: Vec::new(),
+            espionage: EspionageSystem::new(seed ^ 0xE5B1_0A6E),
+            public_events: Vec::new(),
+            event_log: VecDeque::with_capacity(48),
+            media: MediaSystem::new(seed),
             civ_requirements: CivRequirementsState::default(),
+            next_event_id: 1,
+            event_cooldown_days: 3.0,
+            public_rng: StdRng::seed_from_u64(seed ^ 0xF3E5_71A2),
         }
     }
 
@@ -2312,13 +2328,8 @@ impl CivilizationSystem {
             // has: completed buildings, educated teachers, stored food, laws,
             // legitimacy and physical roads. Government promotion is then
             // sequential and requires every gate of the next tier.
-            let profile = Self::make_civ_profile(
-                planet,
-                t,
-                &members,
-                beings,
-                self.institutions.polity(t.id),
-            );
+            let profile =
+                Self::make_civ_profile(planet, t, &members, beings, self.institutions.polity(t.id));
             let requirements = CivRequirements::new(profile.clone());
             let structure_allowed = |kind: BuildingKind| {
                 kind.structure()
@@ -3197,10 +3208,8 @@ impl CivilizationSystem {
         let industry = workshops >= 1 && has(Discovery::Smelting);
         let science =
             has(Discovery::Writing) && (has(Discovery::Engineering) || labs >= 1) && teachers >= 1;
-        let animal_domestication = has(Discovery::Agriculture)
-            && has(Discovery::FlintTools)
-            && farms >= 1
-            && homes >= 1;
+        let animal_domestication =
+            has(Discovery::Agriculture) && has(Discovery::FlintTools) && farms >= 1 && homes >= 1;
 
         CivProfile {
             population,
@@ -4124,8 +4133,7 @@ impl CivilizationSystem {
             .relations
             .iter()
             .filter(|r| {
-                r.at_war
-                    && (!self.tribe_can_declare_war(r.a) || !self.tribe_can_declare_war(r.b))
+                r.at_war && (!self.tribe_can_declare_war(r.a) || !self.tribe_can_declare_war(r.b))
             })
             .map(|r| (r.a, r.b))
             .collect();

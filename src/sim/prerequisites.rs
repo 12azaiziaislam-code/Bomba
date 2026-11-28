@@ -150,10 +150,7 @@ impl Prerequisite {
         match self {
             Prerequisite::Population(n) => (profile.population as f32, n as f32),
             Prerequisite::FoodSurplus(n) => (profile.food_surplus, n),
-            Prerequisite::Discovery(d) => (
-                if profile.has_discovery(d) { 1.0 } else { 0.0 },
-                1.0,
-            ),
+            Prerequisite::Discovery(d) => (if profile.has_discovery(d) { 1.0 } else { 0.0 }, 1.0),
             Prerequisite::Buildings(n) => (profile.buildings as f32, n as f32),
             Prerequisite::Schools(n) => (profile.schools as f32, n as f32),
             Prerequisite::Courts(n) => (profile.courts as f32, n as f32),
@@ -164,16 +161,14 @@ impl Prerequisite {
             Prerequisite::Infrastructure(n) => (profile.infrastructure, n),
             Prerequisite::Roads(n) => (profile.roads, n),
             Prerequisite::Materials(n) => (profile.materials, n),
-            Prerequisite::Industry => (
-                if profile.industry { 1.0 } else { 0.0 },
-                1.0,
-            ),
-            Prerequisite::Science => (
-                if profile.science { 1.0 } else { 0.0 },
-                1.0,
-            ),
+            Prerequisite::Industry => (if profile.industry { 1.0 } else { 0.0 }, 1.0),
+            Prerequisite::Science => (if profile.science { 1.0 } else { 0.0 }, 1.0),
             Prerequisite::AnimalDomestication => (
-                if profile.animal_domestication { 1.0 } else { 0.0 },
+                if profile.animal_domestication {
+                    1.0
+                } else {
+                    0.0
+                },
                 1.0,
             ),
         }
@@ -867,8 +862,7 @@ mod tests {
             .any(|s| s.prerequisite == Prerequisite::Teachers(1)));
 
         profile.teachers = 1;
-        assert!(CivRequirements::new(profile)
-            .structure_allowed(Structure::School));
+        assert!(CivRequirements::new(profile).structure_allowed(Structure::School));
     }
 
     #[test]
@@ -894,8 +888,7 @@ mod tests {
         let req = CivRequirements::new(profile.clone());
         assert!(!req.institution_allowed(InstitutionKind::Prison));
         profile.courts = 1;
-        assert!(CivRequirements::new(profile)
-            .institution_allowed(InstitutionKind::Prison));
+        assert!(CivRequirements::new(profile).institution_allowed(InstitutionKind::Prison));
     }
 
     #[test]
@@ -911,12 +904,10 @@ mod tests {
         // Roads need labour (population) plus material.
         let mut profile = modern_profile();
         profile.materials = 0.0;
-        assert!(!CivRequirements::new(profile.clone())
-            .institution_allowed(InstitutionKind::Road));
+        assert!(!CivRequirements::new(profile.clone()).institution_allowed(InstitutionKind::Road));
         profile.materials = 50.0;
         profile.population = 40;
-        assert!(CivRequirements::new(profile.clone())
-            .institution_allowed(InstitutionKind::Road));
+        assert!(CivRequirements::new(profile.clone()).institution_allowed(InstitutionKind::Road));
 
         // Horses need domestication and real roads.
         profile.animal_domestication = false;
@@ -932,40 +923,37 @@ mod tests {
 
         // Mail needs writing + roads.
         profile.discoveries &= !(Writing as u16);
-        assert!(!CivRequirements::new(profile.clone())
-            .institution_allowed(InstitutionKind::Mail));
+        assert!(!CivRequirements::new(profile.clone()).institution_allowed(InstitutionKind::Mail));
         profile.discoveries |= Writing as u16;
-        assert!(CivRequirements::new(profile.clone())
-            .institution_allowed(InstitutionKind::Mail));
+        assert!(CivRequirements::new(profile.clone()).institution_allowed(InstitutionKind::Mail));
 
         // Media needs electricity + computing.
         profile.discoveries &= !(Electricity as u16);
-        assert!(!CivRequirements::new(profile.clone())
-            .institution_allowed(InstitutionKind::Media));
+        assert!(!CivRequirements::new(profile.clone()).institution_allowed(InstitutionKind::Media));
         profile.discoveries |= Electricity as u16;
-        assert!(CivRequirements::new(profile.clone())
-            .institution_allowed(InstitutionKind::Media));
+        assert!(CivRequirements::new(profile.clone()).institution_allowed(InstitutionKind::Media));
 
         // Weapons need industry + science.
         profile.industry = false;
-        assert!(!CivRequirements::new(profile.clone())
-            .institution_allowed(InstitutionKind::Weapons));
+        assert!(
+            !CivRequirements::new(profile.clone()).institution_allowed(InstitutionKind::Weapons)
+        );
         profile.industry = true;
         profile.science = false;
-        assert!(!CivRequirements::new(profile.clone())
-            .institution_allowed(InstitutionKind::Weapons));
+        assert!(
+            !CivRequirements::new(profile.clone()).institution_allowed(InstitutionKind::Weapons)
+        );
         profile.science = true;
-        assert!(CivRequirements::new(profile.clone())
-            .institution_allowed(InstitutionKind::Weapons));
+        assert!(CivRequirements::new(profile.clone()).institution_allowed(InstitutionKind::Weapons));
 
         // Nuclear needs the whole industrial/scientific chain.
         profile.population = 240;
         profile.discoveries &= !(Rocketry as u16);
-        assert!(!CivRequirements::new(profile.clone())
-            .institution_allowed(InstitutionKind::Nuclear));
+        assert!(
+            !CivRequirements::new(profile.clone()).institution_allowed(InstitutionKind::Nuclear)
+        );
         profile.discoveries |= Rocketry as u16;
-        assert!(CivRequirements::new(profile)
-            .institution_allowed(InstitutionKind::Nuclear));
+        assert!(CivRequirements::new(profile).institution_allowed(InstitutionKind::Nuclear));
     }
 
     #[test]

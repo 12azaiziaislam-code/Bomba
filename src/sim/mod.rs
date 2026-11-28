@@ -152,12 +152,8 @@ impl Simulation {
         // The prerequisite ladder is derived state; restore its position from
         // the saved government so loading a kingdom does not demote it on the
         // first tick.
-        let saved_tiers: Vec<(u32, civilization::GovType)> = sim
-            .civ
-            .tribes
-            .iter()
-            .map(|t| (t.id, t.gov_type))
-            .collect();
+        let saved_tiers: Vec<(u32, civilization::GovType)> =
+            sim.civ.tribes.iter().map(|t| (t.id, t.gov_type)).collect();
         for (tribe_id, gov_type) in saved_tiers {
             if let Some(tier) = gov_type.tier() {
                 sim.civ

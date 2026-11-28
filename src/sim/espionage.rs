@@ -253,6 +253,9 @@ impl EspionageSystem {
             GovType::Republic => 0.07,
             GovType::Technocracy => 0.15,
             GovType::EmergencyRule => 0.11,
+            GovType::Chiefdom => 0.03,
+            GovType::Kingdom => 0.06,
+            GovType::Empire => 0.10,
         };
         if t.policy == TribePolicy::FocusResearchAndSchools {
             c += 0.055;
@@ -278,6 +281,9 @@ impl EspionageSystem {
             GovType::Republic => 0.09,
             GovType::Technocracy => 0.16,
             GovType::EmergencyRule => 0.12,
+            GovType::Chiefdom => 0.02,
+            GovType::Kingdom => 0.05,
+            GovType::Empire => 0.09,
         };
         if t.policy == TribePolicy::FocusDefenseAndMedicine {
             s += 0.035;

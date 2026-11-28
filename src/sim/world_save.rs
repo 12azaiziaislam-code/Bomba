@@ -1512,6 +1512,9 @@ fn regime_to_u8(v: Regime) -> u8 {
         Regime::EmergencyRule => 3,
         Regime::Dictatorship => 4,
         Regime::Revolutionary => 5,
+        Regime::Chiefdom => 6,
+        Regime::Kingdom => 7,
+        Regime::Empire => 8,
     }
 }
 
@@ -1523,6 +1526,9 @@ fn regime_from_u8(v: u8) -> std::io::Result<Regime> {
         3 => Regime::EmergencyRule,
         4 => Regime::Dictatorship,
         5 => Regime::Revolutionary,
+        6 => Regime::Chiefdom,
+        7 => Regime::Kingdom,
+        8 => Regime::Empire,
         _ => return Err(invalid("invalid regime")),
     })
 }
@@ -1791,6 +1797,7 @@ fn read_world_extensions<R: Read>(
             repression,
             courts,
             police,
+            prisons: 0,
             inequality,
             crime,
             leader_id,

@@ -1375,6 +1375,9 @@ pub fn baseline_censorship(gov: GovType) -> f32 {
         GovType::Republic => 0.16,
         GovType::Technocracy => 0.40,
         GovType::EmergencyRule => 0.78,
+        GovType::Chiefdom => 0.10,
+        GovType::Kingdom => 0.30,
+        GovType::Empire => 0.55,
     }
 }
 
