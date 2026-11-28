@@ -3,6 +3,7 @@ pub mod beings;
 pub mod brain;
 pub mod beliefs;
 pub mod agriculture;
+pub mod aftermath;
 pub mod civilization;
 pub mod cohorts;
 pub mod curiosity;
@@ -89,6 +90,10 @@ pub struct Simulation {
     pub civ: CivilizationSystem,
     pub conflict: ConflictSystem,
     pub space: SpaceProgram,
+    /// Bounded, deterministic chronicle of deaths, migrations, outbreaks and
+    /// lost settlements. In-memory only: rebuilt from live signals after a
+    /// load, never written into the world save.
+    pub aftermath: aftermath::AftermathWorld,
     /// Planet-wide hierarchical map above the detailed home `Planet`.
     pub world_map: WorldMap,
     /// Caves, shafts and mined-out chambers under the home planet.
@@ -152,6 +157,7 @@ impl Simulation {
             civ,
             conflict,
             space,
+            aftermath: aftermath::AftermathWorld::new(),
             world_map,
             underground,
             remnants,
@@ -408,6 +414,11 @@ impl Simulation {
         // the renderer immediately, then starts aging next frame.
         self.remnants.step(target_days as f32, year);
 
+        // Fold this frame's real signals into the human-readable chronicle:
+        // deaths reported by the beings layer, tribe falls from civilization,
+        // surviving settlement sizes/food/war state and infection counts.
+        self.record_aftermath();
+
         // Buildings are only observed for coarse off-camera telemetry; the
         // civilization itself remains the owner of construction/economy state.
         let buildings: Vec<(f32, f32, usize, bool)> = self
@@ -487,6 +498,39 @@ impl Simulation {
         add(BuildingKind::Workshop, 14.0, 8.0);
         add(BuildingKind::Launchpad, 0.0, -3.0);
         tribe.has_launchpad = tribe.operational_buildings(BuildingKind::Launchpad) > 0;
+    }
+
+    /// Attribute this frame's deaths and settlement changes. This only reads
+    /// state that the simulation already maintains; it never invents mortality
+    /// and never touches the save stream.
+    fn record_aftermath(&mut self) {
+        let year = self.years();
+        let falls: Vec<aftermath::TribeFall> =
+            self.civ.recent_extinctions.drain(..).collect();
+        let pulses: Vec<aftermath::DeathPulse> =
+            self.beings.death_pulses.drain(..).collect();
+        let alive = self.beings.len();
+        let infected = self.beings.infected_count;
+        let relations = &self.civ.relations;
+        let views: Vec<aftermath::TribeView<'_>> = self
+            .civ
+            .tribes
+            .iter()
+            .map(|t| aftermath::TribeView {
+                id: t.id,
+                name: &t.name,
+                x: t.center_x,
+                y: t.center_y,
+                members: t.member_count as u32,
+                buildings: t.buildings.len() as u32,
+                food: t.food_stock,
+                at_war: relations
+                    .iter()
+                    .any(|r| r.at_war && (r.a == t.id || r.b == t.id)),
+            })
+            .collect();
+        self.aftermath
+            .step(year, &views, &falls, &pulses, alive, infected);
     }
 
     fn record_history(&mut self) {

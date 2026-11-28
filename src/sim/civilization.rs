@@ -1,3 +1,4 @@
+use crate::sim::aftermath::{TribeFall, MAX_TRIBE_FALLS};
 use crate::sim::autonomy::{Aspiration, Goal, Outcome};
 use crate::sim::beings::{BeingsWorld, Personality};
 use crate::sim::beliefs::{CLINIC_EFFICACY, CROP_EFFICACY, TOOL_EFFICACY};
@@ -1860,6 +1861,10 @@ pub struct CivilizationSystem {
     /// Year of the last completed step, used by out-of-band actions such as
     /// demolition so their remnants get a sensible timestamp.
     last_year: f64,
+    /// Settlements removed because their last member died or left. Consumed by
+    /// `Simulation` for the afterlife chronicle. In-memory only, bounded, and
+    /// deliberately outside the save stream.
+    pub recent_extinctions: VecDeque<TribeFall>,
 }
 
 impl CivilizationSystem {
@@ -1905,6 +1910,7 @@ impl CivilizationSystem {
             event_cooldown_days: 3.0,
             public_rng: StdRng::seed_from_u64(seed ^ 0xF3E5_71A2),
             last_year: 0.0,
+            recent_extinctions: VecDeque::with_capacity(2),
         }
     }
 
@@ -2129,7 +2135,7 @@ impl CivilizationSystem {
 
         // A vanished tribe must not leave phantom building reservations, but
         // it must leave evidence: every structure becomes a ruin and the
-        // settlement gets a grave instead of silently disappearing.
+        // settlement is reported to the aftermath chronicle.
         self.retire_extinct_tribes(planet, year, remnants);
         let live_tribe_ids: Vec<u32> = self.tribes.iter().map(|t| t.id).collect();
         self.knowledge.retain_tribes(&live_tribe_ids);
@@ -6538,6 +6544,7 @@ impl CivilizationSystem {
         year: f64,
         remnants: &mut RemnantsSystem,
     ) {
+        let mut fallen: Vec<TribeFall> = Vec::new();
         self.tribes.retain(|t| {
             if t.member_count > 0 {
                 return true;
@@ -6566,8 +6573,26 @@ impl CivilizationSystem {
                 RemnantCause::Extinct,
                 year,
             );
+            fallen.push(TribeFall {
+                year,
+                id: t.id,
+                name: t.name.clone(),
+                x: t.center_x,
+                y: t.center_y,
+                members: t.member_count as u32,
+                buildings: t.buildings.len() as u32,
+                food: t.food_stock,
+            });
             false
         });
+        // Hand the vanished settlements to the aftermath layer. This is the
+        // only place where "the last member is gone" is authoritative.
+        for fall in fallen {
+            if self.recent_extinctions.len() >= MAX_TRIBE_FALLS {
+                self.recent_extinctions.pop_front();
+            }
+            self.recent_extinctions.push_back(fall);
+        }
     }
 
     pub fn find_tribe_at(&self, wx: f32, wy: f32) -> Option<u32> {

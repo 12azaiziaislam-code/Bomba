@@ -1,4 +1,5 @@
-﻿use crate::sim::autonomy::{
+﻿use crate::sim::aftermath::{DeathPulse, MAX_DEATH_PULSES};
+use crate::sim::autonomy::{
     Action as AutonomyAction, AutonomySystem, Intent as AutonomyIntent, MindSeed, Outcome,
     Situation,
 };
@@ -805,6 +806,9 @@ pub struct BeingsWorld {
     /// Death positions/causes since the last drain, consumed by the simulation
     /// to leave graves/corpses. Bounded; never part of the save stream.
     pub pending_remnant_deaths: Vec<(f32, f32, DeathCause)>,
+    /// Bounded per-step death reports (where, for which tribe, why) drained by
+    /// `Simulation` into the aftermath chronicle. In-memory only; never saved.
+    pub death_pulses: VecDeque<DeathPulse>,
 
     // Agency: Materials, Inventories, Economy, Education, Discoveries, Reactions, Homes
     pub carried_mats: Vec<f32>,
@@ -988,6 +992,7 @@ impl BeingsWorld {
             death_counts: DeathCounts::default(),
             recent_deaths: VecDeque::with_capacity(32),
             pending_remnant_deaths: Vec::with_capacity(64),
+            death_pulses: VecDeque::with_capacity(MAX_DEATH_PULSES),
             carried_mats: Vec::with_capacity(2048),
             food_inv: Vec::with_capacity(2048),
             wood_inv: Vec::with_capacity(2048),
@@ -4194,6 +4199,21 @@ impl BeingsWorld {
             if dead[i] && i < self.active_len() {
                 let cause = self.death_cause[i].unwrap_or(DeathCause::Unknown);
                 self.death_counts.add(cause);
+                // Preserve where and for whom this death happened so the
+                // aftermath layer can attribute the loss without the hot loop
+                // knowing anything about chronicles. Bounded ring: under a
+                // massive pulse the oldest reports are dropped, not queued
+                // without limit.
+                if self.death_pulses.len() >= MAX_DEATH_PULSES {
+                    self.death_pulses.pop_front();
+                }
+                self.death_pulses.push_back(DeathPulse {
+                    year,
+                    x: self.x[i],
+                    y: self.y[i],
+                    tribe: self.tribe_id[i],
+                    cause,
+                });
                 if self.recent_deaths.len() >= 64 {
                     self.recent_deaths.pop_front();
                 }
