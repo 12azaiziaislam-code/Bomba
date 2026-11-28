@@ -2211,9 +2211,18 @@ pub fn draw_humanoids(
                     Color32::WHITE,
                 );
 
-                // Skin-tinted head with baked eyes/brows/mouth.
+                // Skin-tinted head with baked eyes/brows/mouth. Facial hair
+                // is deterministic per citizen: older citizens always wear a
+                // full beard, others get a clean face or moustache/stubble.
                 let older = beings.age_days[i] > 170.0;
-                let head_style = (seed as usize & 3) + if older { 4 } else { 0 };
+                let facial = if older {
+                    2
+                } else if ((seed >> 3) & 1) == 1 {
+                    1
+                } else {
+                    0
+                };
+                let head_style = (seed as usize & 3) + facial * 4;
                 let head = atlas.humanoid_head(head_style);
                 let skin = beings.genome[i].skin_tone;
                 painter.image(
