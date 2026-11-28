@@ -292,6 +292,15 @@ impl Book {
         (self.errors * (1.0 - self.verified.clamp(0.0, 1.0))).clamp(0.0, 0.75)
     }
 
+    /// Does a reader of this edition inherit its residual error as a false
+    /// belief about the technique it describes? This is the bridge between
+    /// edition-level misinformation and per-citizen beliefs: a corrupt volume
+    /// can plant a claim that survives after the book is closed.
+    pub fn propagates_error<R: Rng>(&self, rng: &mut R) -> bool {
+        let rate = self.error_rate();
+        rate > 0.0 && rng.gen_bool(rate.min(0.75) as f64)
+    }
+
     /// A copy made by an imperfect scribe accumulates errors. Copies share the
     /// edition, so a mistake enters the textual tradition and is inherited by
     /// every later reader until somebody checks it against the world.

@@ -1,6 +1,7 @@
 ﻿pub mod autonomy;
 pub mod beings;
 pub mod brain;
+pub mod beliefs;
 pub mod agriculture;
 pub mod civilization;
 pub mod cohorts;
@@ -222,6 +223,7 @@ impl Simulation {
         sim.rebuild_building_occupancy();
         sim.beings.ensure_health_arrays();
         sim.beings.ensure_innovation_sync();
+        sim.beings.ensure_belief_sync();
         // LOD metadata is intentionally not stored; rebuild a coherent
         // active/dormant partition from the restored agent rows.
         sim.beings.ensure_lod_layout();

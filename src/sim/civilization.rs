@@ -1,5 +1,6 @@
 use crate::sim::autonomy::{Aspiration, Goal, Outcome};
 use crate::sim::beings::{BeingsWorld, Personality};
+use crate::sim::beliefs::{CLINIC_EFFICACY, CROP_EFFICACY, TOOL_EFFICACY};
 use crate::sim::brain::Discovery;
 use crate::sim::agriculture::{
     AgriOutput, Agriculture, FarmSite, TribeAgriInput,
@@ -2765,13 +2766,44 @@ impl CivilizationSystem {
                         (beings.energy[m_idx] + ration * 1.15).min(beings.max_energy[m_idx]);
                 }
                 if beings.infection_strain[m_idx].is_some() && healer_power > 0.5 && t.clinics > 0 {
-                    beings.infection_days[m_idx] -= healer_power * 0.45 * dt_days;
+                    // Care is offered, not applied. A citizen who believes
+                    // the ward made them worse refuses it, and their illness
+                    // then runs its natural course.
+                    if beings.accepts_treatment(m_idx) {
+                        beings.infection_days[m_idx] -= healer_power * 0.45 * dt_days;
+                        let day = year * 365.25;
+                        if beings.infection_days[m_idx] <= 0.0 {
+                            beings.beliefs.observe_efficacy(
+                                m_idx,
+                                CLINIC_EFFICACY,
+                                true,
+                                0.85,
+                                day,
+                                &mut self.rng,
+                            );
+                        } else if self.rng.gen_bool(0.004) {
+                            // A slow recovery is sometimes blamed on the ward
+                            // rather than on the illness.
+                            beings.beliefs.observe_efficacy(
+                                m_idx,
+                                CLINIC_EFFICACY,
+                                false,
+                                0.35,
+                                day,
+                                &mut self.rng,
+                            );
+                        }
+                    }
                 }
                 if can_craft_tools && !beings.has_tool[m_idx] && t.materials >= 4.0 {
-                    t.materials -= 4.0;
-                    beings.has_tool[m_idx] = true;
-                    t.tools_crafted += 1;
-                    self.total_tools_crafted += 1;
+                    // A citizen convinced that tools fail leaves the materials
+                    // in the common store instead of taking a tool.
+                    if beings.adopts_tools(m_idx) {
+                        t.materials -= 4.0;
+                        beings.has_tool[m_idx] = true;
+                        t.tools_crafted += 1;
+                        self.total_tools_crafted += 1;
+                    }
                 }
             }
 
@@ -3714,6 +3746,31 @@ impl CivilizationSystem {
                 continue;
             }
             beings.discoveries[si] |= bit;
+            // A volume carries more than its discovery bit: a corrupt edition
+            // also leaves the reader with a subtly wrong claim about the
+            // technique it describes. That claim can later steer a refusal to
+            // take a tool or accept care.
+            let efficacy_subject = if bit == Discovery::Herbalism as u16 {
+                Some(CLINIC_EFFICACY)
+            } else if bit == Discovery::Agriculture as u16 {
+                Some(CROP_EFFICACY)
+            } else if bit == Discovery::FlintTools as u16 || bit == Discovery::Smelting as u16 {
+                Some(TOOL_EFFICACY)
+            } else {
+                None
+            };
+            if let Some(subject) = efficacy_subject {
+                let corrupt = self.knowledge.libraries[li].books[bi]
+                    .propagates_error(&mut self.rng);
+                beings.beliefs.observe_efficacy(
+                    si,
+                    subject,
+                    !corrupt,
+                    0.75,
+                    year * 365.25,
+                    &mut self.rng,
+                );
+            }
             beings.education_level[si] = (beings.education_level[si] + 0.10).min(1.0);
             let dname = Discovery::ALL
                 .iter()
@@ -5282,6 +5339,14 @@ impl CivilizationSystem {
             }
             let accepted =
                 comprehension > 0.35 && self.rng.gen_bool((0.35 + comprehension * 0.5) as f64);
+
+            // An understood utterance also carries one belief across the gap.
+            // Fidelity is the comprehension of the invented language; the
+            // listener's trust in this speaker is applied inside the beings
+            // layer.
+            if comprehension > 0.35 {
+                beings.transmit_belief(speaker_idx, listener_idx, comprehension, year * 365.25);
+            }
 
             // Trial-and-error social learning: the act is reinforced by the
             // actual outcome, not by the being's personality label.
