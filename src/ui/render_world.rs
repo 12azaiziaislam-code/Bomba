@@ -632,7 +632,9 @@ pub fn draw_villages_and_buildings(
 
                     // A completed building is rendered as a cutaway: rooms and
                     // the citizens currently occupying them are visible indoors.
-                    if b.is_operational() && zoom >= 4.5 {
+                    // Only reveal the interior at true close-up; at medium zoom
+                    // the facade/roof must remain intact instead of a flat box.
+                    if b.is_operational() && zoom >= 12.0 {
                         draw_building_interior(
                             painter,
                             atlas,
@@ -646,10 +648,11 @@ pub fn draw_villages_and_buildings(
                     }
 
                     // Actual door tile from the building footprint/orientation.
-                    let door_rel = Vec2::new(
-                        (b.door.0 - b.footprint.x) as f32 + 0.5,
-                        (b.door.1 - b.footprint.y) as f32 + 0.5,
-                    ) / Vec2::new(b.footprint.w.max(1) as f32, b.footprint.h.max(1) as f32);
+                    let door_rel =
+                        Vec2::new(
+                            (b.door.0 - b.footprint.x) as f32 + 0.5,
+                            (b.door.1 - b.footprint.y) as f32 + 0.5,
+                        ) / Vec2::new(b.footprint.w.max(1) as f32, b.footprint.h.max(1) as f32);
                     let door_center =
                         bp + Vec2::new((door_rel.x - 0.5) * b_sz.x, (door_rel.y - 0.5) * b_sz.y);
                     let vertical_door = matches!(
@@ -884,11 +887,14 @@ pub fn draw_humanoids(
     let sprite_mode = zoom >= 2.8;
     // Above this zoom the three/four-layer humanoid is legible and worth the
     // extra quads. Below it the legacy single composite keeps draw calls flat.
-    let layered_mode = zoom >= 6.0;
+    // URGENT FIX: the packed layered-humanoid sheet currently renders as
+    // white boxes in live matches. Keep the proven legacy sprite path until
+    // the layer atlas offsets are corrected.
+    let layered_mode = false;
     let show_words = show_signals_and_vision && zoom >= 10.5;
     let sz = Vec2::new(
-        (zoom * 1.45).clamp(8.0, 26.0),
-        (zoom * 1.95).clamp(11.0, 34.0),
+        (zoom * 1.55).clamp(11.0, 32.0),
+        (zoom * 2.05).clamp(15.0, 44.0),
     );
     let mut word_labels_drawn = 0usize;
 
@@ -1030,9 +1036,9 @@ pub fn draw_humanoids(
             }
 
             // Smart Reaction Emotes (!, 💡, ♥, ⚒, 🤒, 🌾) above head!
-            if zoom >= 5.5 {
+            if zoom >= 9.0 {
                 if let Some(em_tex) = atlas.emote_tex(beings.emote[i]) {
-                    let e_sz = Vec2::splat((zoom * 0.9).clamp(8.0, 16.0));
+                    let e_sz = Vec2::splat((zoom * 0.6).clamp(6.0, 12.0));
                     let e_pos = pos - Vec2::new(0.0, sz.y * 0.58);
                     painter.image(
                         em_tex.id(),
