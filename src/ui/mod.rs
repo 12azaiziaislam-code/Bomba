@@ -452,7 +452,11 @@ impl eframe::App for GenesisApp {
                     ui.add_space(8.0);
                     theme::badge(
                         ui,
-                        if self.sim.paused { "SIM PAUSED" } else { "SIM LIVE" },
+                        if self.sim.paused {
+                            "SIM PAUSED"
+                        } else {
+                            "SIM LIVE"
+                        },
                         if self.sim.paused {
                             theme::AMBER
                         } else {
@@ -460,42 +464,39 @@ impl eframe::App for GenesisApp {
                         },
                     );
 
-                    ui.with_layout(
-                        egui::Layout::right_to_left(egui::Align::Center),
-                        |ui| {
-                            theme::badge(
-                                ui,
-                                &format!("{:.0} FPS", self.fps_smooth),
-                                if self.fps_smooth >= 45.0 {
-                                    theme::GREEN
-                                } else if self.fps_smooth >= 25.0 {
-                                    theme::AMBER
-                                } else {
-                                    theme::RED
-                                },
-                            );
-                            if theme::tab(
-                                ui,
-                                self.sim.paused,
-                                if self.sim.paused { "RESUME" } else { "PAUSE" },
-                            )
-                            .on_hover_text("Pause or resume the simulation (Space)")
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        theme::badge(
+                            ui,
+                            &format!("{:.0} FPS", self.fps_smooth),
+                            if self.fps_smooth >= 45.0 {
+                                theme::GREEN
+                            } else if self.fps_smooth >= 25.0 {
+                                theme::AMBER
+                            } else {
+                                theme::RED
+                            },
+                        );
+                        if theme::tab(
+                            ui,
+                            self.sim.paused,
+                            if self.sim.paused { "RESUME" } else { "PAUSE" },
+                        )
+                        .on_hover_text("Pause or resume the simulation (Space)")
+                        .clicked()
+                        {
+                            self.sim.paused = !self.sim.paused;
+                        }
+                        if theme::tab(ui, false, "MENU")
+                            .on_hover_text("Save learning and return to the main menu")
                             .clicked()
-                            {
-                                self.sim.paused = !self.sim.paused;
-                            }
-                            if theme::tab(ui, false, "MENU")
-                                .on_hover_text("Save learning and return to the main menu")
-                                .clicked()
-                            {
-                                let _ = self.sim.save_world(world_checkpoint_path());
-                                let _ = self.sim.save_learning();
-                                self.remember_runtime_settings();
-                                self.sim.paused = true;
-                                self.screen = AppScreen::Menu;
-                            }
-                        },
-                    );
+                        {
+                            let _ = self.sim.save_world(world_checkpoint_path());
+                            let _ = self.sim.save_learning();
+                            self.remember_runtime_settings();
+                            self.sim.paused = true;
+                            self.screen = AppScreen::Menu;
+                        }
+                    });
                 });
 
                 ui.add_space(5.0);
@@ -511,7 +512,9 @@ impl eframe::App for GenesisApp {
                     ui.label(
                         RichText::new(format!(
                             "YR {:04}  |  DAY {:05.1}  |  TICK {}",
-                            years.floor() as u64, day_in_year, self.sim.total_ticks
+                            years.floor() as u64,
+                            day_in_year,
+                            self.sim.total_ticks
                         ))
                         .font(egui::FontId::monospace(10.2))
                         .color(theme::TEXT),
@@ -522,28 +525,16 @@ impl eframe::App for GenesisApp {
                             .font(theme::pixel_soft_font(6.8))
                             .color(theme::TEXT_FAINT),
                     );
-                    if theme::tab(
-                        ui,
-                        self.view_mode == ViewMode::SolarSystem,
-                        "SOLAR",
-                    )
-                    .clicked()
-                    {
+                    if theme::tab(ui, self.view_mode == ViewMode::SolarSystem, "SOLAR").clicked() {
                         self.enter_solar_system();
                     }
-                    if theme::tab(ui, self.view_mode == ViewMode::EarthSurface, "EARTH")
-                        .clicked()
-                    {
+                    if theme::tab(ui, self.view_mode == ViewMode::EarthSurface, "EARTH").clicked() {
                         self.enter_earth_surface();
                     }
-                    if theme::tab(ui, self.view_mode == ViewMode::MoonSurface, "MOON")
-                        .clicked()
-                    {
+                    if theme::tab(ui, self.view_mode == ViewMode::MoonSurface, "MOON").clicked() {
                         self.enter_moon_surface();
                     }
-                    if theme::tab(ui, self.view_mode == ViewMode::MarsSurface, "MARS")
-                        .clicked()
-                    {
+                    if theme::tab(ui, self.view_mode == ViewMode::MarsSurface, "MARS").clicked() {
                         self.enter_mars_surface();
                     }
                     ui.separator();
@@ -606,20 +597,17 @@ impl eframe::App for GenesisApp {
                             .font(theme::pixel_soft_font(6.6))
                             .color(theme::TEXT_FAINT),
                     );
-                    ui.with_layout(
-                        egui::Layout::right_to_left(egui::Align::Center),
-                        |ui| {
-                            ui.label(
-                                RichText::new(format!(
-                                    "AUTOSAVE 60s  |  v{}  |  SEED {}",
-                                    env!("CARGO_PKG_VERSION"),
-                                    self.sim.seed
-                                ))
-                                .font(egui::FontId::monospace(9.2))
-                                .color(theme::TEXT_FAINT),
-                            );
-                        },
-                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.label(
+                            RichText::new(format!(
+                                "AUTOSAVE 60s  |  v{}  |  SEED {}",
+                                env!("CARGO_PKG_VERSION"),
+                                self.sim.seed
+                            ))
+                            .font(egui::FontId::monospace(9.2))
+                            .color(theme::TEXT_FAINT),
+                        );
+                    });
                 });
             });
 
@@ -662,9 +650,8 @@ impl eframe::App for GenesisApp {
                         ),
                         theme::TEXT,
                     );
-                    let land_pct = (self.sim.planet.land_tiles as f32
-                        / (GRID_W * GRID_H) as f32)
-                        * 100.0;
+                    let land_pct =
+                        (self.sim.planet.land_tiles as f32 / (GRID_W * GRID_H) as f32) * 100.0;
                     theme::stat_row(
                         ui,
                         "Mean Temp / Land",
@@ -802,10 +789,8 @@ impl eframe::App for GenesisApp {
                             (theme::TEAL, "Herb"),
                             (Color32::from_rgb(255, 105, 80), "Pred"),
                         ] {
-                            let (dot, _) = ui.allocate_exact_size(
-                                Vec2::splat(5.0),
-                                egui::Sense::hover(),
-                            );
+                            let (dot, _) =
+                                ui.allocate_exact_size(Vec2::splat(5.0), egui::Sense::hover());
                             ui.painter().rect_filled(dot, 0.0, color);
                             ui.label(
                                 RichText::new(text)
@@ -1359,10 +1344,7 @@ impl GenesisApp {
             let cy = sun_pos.y + sun_r * dy;
             let cw = sun_r * wmul;
             painter.rect_filled(
-                Rect::from_center_size(
-                    Pos2::new(sun_pos.x - sun_r * 0.15, cy),
-                    Vec2::new(cw, 5.0),
-                ),
+                Rect::from_center_size(Pos2::new(sun_pos.x - sun_r * 0.15, cy), Vec2::new(cw, 5.0)),
                 0.0,
                 Color32::from_rgba_unmultiplied(30, 30, 58, alpha),
             );
@@ -1380,8 +1362,7 @@ impl GenesisApp {
         let aurora_cols = 56;
         for i in 0..aurora_cols {
             let fx = (i as f32 + 0.5) / aurora_cols as f32;
-            let wave = (fx * 5.2 + t * 0.28).sin() * 22.0
-                + (fx * 11.0 - t * 0.19).cos() * 10.0;
+            let wave = (fx * 5.2 + t * 0.28).sin() * 22.0 + (fx * 11.0 - t * 0.19).cos() * 10.0;
             let band_y = rect.top() + rect.height() * 0.14 + wave;
             let col = if i % 2 == 0 {
                 Color32::from_rgba_unmultiplied(48, 196, 168, 13)
@@ -1461,14 +1442,24 @@ impl GenesisApp {
             let by = rect.top() + rect.height() * fy;
             let bw = rect.width() * width_mul;
             let col = Color32::from_rgba_unmultiplied(190, 202, 236, alpha);
-            painter.rect_filled(Rect::from_min_size(Pos2::new(bx, by), Vec2::new(bw, 3.0)), 0.0, col);
             painter.rect_filled(
-                Rect::from_min_size(Pos2::new(bx + bw * 0.18, by + 3.0), Vec2::new(bw * 0.62, 3.0)),
+                Rect::from_min_size(Pos2::new(bx, by), Vec2::new(bw, 3.0)),
+                0.0,
+                col,
+            );
+            painter.rect_filled(
+                Rect::from_min_size(
+                    Pos2::new(bx + bw * 0.18, by + 3.0),
+                    Vec2::new(bw * 0.62, 3.0),
+                ),
                 0.0,
                 col.gamma_multiply(0.7),
             );
             painter.rect_filled(
-                Rect::from_min_size(Pos2::new(bx + bw * 0.34, by - 3.0), Vec2::new(bw * 0.30, 3.0)),
+                Rect::from_min_size(
+                    Pos2::new(bx + bw * 0.34, by - 3.0),
+                    Vec2::new(bw * 0.30, 3.0),
+                ),
                 0.0,
                 col.gamma_multiply(0.5),
             );
@@ -1483,10 +1474,7 @@ impl GenesisApp {
             let x = rect.left() + rect.width() * (0.035 + i as f32 * 0.0208);
             let w = 8.0 + seed * 14.0;
             let h = 12.0 + seed2 * 54.0 + if i % 7 == 0 { 22.0 } else { 0.0 };
-            let b = Rect::from_min_max(
-                Pos2::new(x, city_base - h),
-                Pos2::new(x + w, city_base),
-            );
+            let b = Rect::from_min_max(Pos2::new(x, city_base - h), Pos2::new(x + w, city_base));
             painter.rect_filled(b, 0.0, Color32::from_rgb(13, 21, 38));
             painter.rect_filled(
                 Rect::from_min_max(b.min, Pos2::new(b.max.x, b.min.y + 2.0)),
@@ -1495,13 +1483,19 @@ impl GenesisApp {
             );
             if i % 9 == 3 {
                 painter.rect_filled(
-                    Rect::from_min_size(Pos2::new(x + w * 0.45, b.min.y - 8.0), Vec2::new(2.0, 8.0)),
+                    Rect::from_min_size(
+                        Pos2::new(x + w * 0.45, b.min.y - 8.0),
+                        Vec2::new(2.0, 8.0),
+                    ),
                     0.0,
                     Color32::from_rgb(18, 27, 46),
                 );
                 let bl = ((t * 1.8 + i as f32).sin() * 0.5 + 0.5) * 255.0;
                 painter.rect_filled(
-                    Rect::from_center_size(Pos2::new(x + w * 0.45, b.min.y - 9.0), Vec2::splat(2.0)),
+                    Rect::from_center_size(
+                        Pos2::new(x + w * 0.45, b.min.y - 9.0),
+                        Vec2::splat(2.0),
+                    ),
                     0.0,
                     Color32::from_rgba_unmultiplied(255, 96, 84, (bl * 0.65) as u8),
                 );
@@ -1534,10 +1528,7 @@ impl GenesisApp {
         for band in 0..5 {
             let y = city_base - 50.0 + band as f32 * 13.0;
             painter.rect_filled(
-                Rect::from_min_max(
-                    Pos2::new(rect.left(), y),
-                    Pos2::new(rect.right(), y + 7.0),
-                ),
+                Rect::from_min_max(Pos2::new(rect.left(), y), Pos2::new(rect.right(), y + 7.0)),
                 0.0,
                 Color32::from_rgba_unmultiplied(75, 104, 148, 8 + band as u8 * 2),
             );
@@ -1647,10 +1638,8 @@ impl GenesisApp {
                 let (fx1, h1) = peaks[i + 1];
                 // Shifted sampling gives each layer its own silhouette while
                 // retaining the same authored rhythm.
-                let s0 = (h0 * scale + (fx0 * 7.3 + layer as f32 * 1.7).sin() * 12.0)
-                    .max(4.0);
-                let s1 = (h1 * scale + (fx1 * 7.3 + layer as f32 * 1.7).sin() * 12.0)
-                    .max(4.0);
+                let s0 = (h0 * scale + (fx0 * 7.3 + layer as f32 * 1.7).sin() * 12.0).max(4.0);
+                let s1 = (h1 * scale + (fx1 * 7.3 + layer as f32 * 1.7).sin() * 12.0).max(4.0);
                 let x0 = rect.left() + fx0 * rect.width();
                 let x1 = rect.left() + fx1 * rect.width();
                 let poly = vec![
@@ -1674,10 +1663,7 @@ impl GenesisApp {
             for band in 0..3 {
                 let y = base - 30.0 + band as f32 * 11.0;
                 painter.rect_filled(
-                    Rect::from_min_max(
-                        Pos2::new(rect.left(), y),
-                        Pos2::new(rect.right(), y + 4.0),
-                    ),
+                    Rect::from_min_max(Pos2::new(rect.left(), y), Pos2::new(rect.right(), y + 4.0)),
                     0.0,
                     Color32::from_rgba_unmultiplied(110, 138, 178, 7 + layer as u8 * 2),
                 );
@@ -1973,7 +1959,9 @@ impl GenesisApp {
                                                     if settings_open {
                                                         self.draw_menu_settings(ui, right_w);
                                                     } else {
-                                                        self.draw_menu_world_preview(ui, right_w, dense);
+                                                        self.draw_menu_world_preview(
+                                                            ui, right_w, dense,
+                                                        );
                                                     }
                                                 },
                                             );
@@ -1999,7 +1987,9 @@ impl GenesisApp {
                                                 if settings_open {
                                                     self.draw_menu_settings(ui, single_w);
                                                 } else {
-                                                    self.draw_menu_world_preview(ui, single_w, dense);
+                                                    self.draw_menu_world_preview(
+                                                        ui, single_w, dense,
+                                                    );
                                                 }
                                             },
                                         );
@@ -2052,15 +2042,12 @@ impl GenesisApp {
                             .font(egui::FontId::monospace(10.8))
                             .color(theme::TEXT_DIM),
                     );
-                    ui.with_layout(
-                        egui::Layout::right_to_left(egui::Align::Center),
-                        |ui| {
-                            if menu_small_button(ui, "REROLL", theme::CYAN).clicked() {
-                                self.menu_cfg.seed = rand::random();
-                                self.persist_menu_settings();
-                            }
-                        },
-                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if menu_small_button(ui, "REROLL", theme::CYAN).clicked() {
+                            self.menu_cfg.seed = rand::random();
+                            self.persist_menu_settings();
+                        }
+                    });
                 });
                 ui.add_space(7.0);
 
@@ -2119,11 +2106,7 @@ impl GenesisApp {
                         map_rect.left_top() + Vec2::new(6.0, 6.0),
                         Vec2::new(38.0, 14.0),
                     );
-                    p.rect_filled(
-                        badge,
-                        2.0,
-                        Color32::from_rgba_unmultiplied(5, 11, 20, 200),
-                    );
+                    p.rect_filled(badge, 2.0, Color32::from_rgba_unmultiplied(5, 11, 20, 200));
                     p.rect_stroke(
                         badge,
                         2.0,
@@ -2145,26 +2128,20 @@ impl GenesisApp {
                     (self.sim.planet.land_tiles as f32 / (GRID_W * GRID_H) as f32) * 100.0;
                 ui.horizontal(|ui| {
                     ui.label(
-                        RichText::new(format!(
-                            "{}x{} TILES",
-                            GRID_W, GRID_H
-                        ))
-                        .font(egui::FontId::monospace(9.8))
-                        .color(theme::TEXT_FAINT),
+                        RichText::new(format!("{}x{} TILES", GRID_W, GRID_H))
+                            .font(egui::FontId::monospace(9.8))
+                            .color(theme::TEXT_FAINT),
                     );
-                    ui.with_layout(
-                        egui::Layout::right_to_left(egui::Align::Center),
-                        |ui| {
-                            ui.label(
-                                RichText::new(format!(
-                                    "LAND {:.0}%  |  MEAN {:.1} C",
-                                    land_pct, self.sim.planet.mean_surface_temp_c
-                                ))
-                                .font(egui::FontId::monospace(9.8))
-                                .color(theme::TEXT_FAINT),
-                            );
-                        },
-                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.label(
+                            RichText::new(format!(
+                                "LAND {:.0}%  |  MEAN {:.1} C",
+                                land_pct, self.sim.planet.mean_surface_temp_c
+                            ))
+                            .font(egui::FontId::monospace(9.8))
+                            .color(theme::TEXT_FAINT),
+                        );
+                    });
                 });
                 ui.add_space(5.0);
 
@@ -2250,14 +2227,8 @@ impl GenesisApp {
 
                 theme::subheading(ui, "Presentation", theme::TEAL);
                 ui.checkbox(&mut self.menu_cfg.day_night, "Day / night shadow cycle");
-                ui.checkbox(
-                    &mut self.menu_cfg.signals,
-                    "Speech signals & vision cones",
-                );
-                ui.checkbox(
-                    &mut self.menu_cfg.tribes,
-                    "Villages, homes & buildings",
-                );
+                ui.checkbox(&mut self.menu_cfg.signals, "Speech signals & vision cones");
+                ui.checkbox(&mut self.menu_cfg.tribes, "Villages, homes & buildings");
 
                 ui.add_space(2.0);
                 theme::subheading(ui, "World Scale", theme::CYAN);
@@ -2304,14 +2275,11 @@ impl GenesisApp {
                     if menu_small_button(ui, "RANDOM", theme::GOLD).clicked() {
                         self.menu_cfg.seed = rand::random();
                     }
-                    ui.with_layout(
-                        egui::Layout::right_to_left(egui::Align::Center),
-                        |ui| {
-                            if menu_small_button(ui, "DEFAULTS", theme::TEXT_DIM).clicked() {
-                                self.menu_cfg = MenuSettings::default();
-                            }
-                        },
-                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if menu_small_button(ui, "DEFAULTS", theme::TEXT_DIM).clicked() {
+                            self.menu_cfg = MenuSettings::default();
+                        }
+                    });
                 });
                 ui.label(
                     RichText::new("A new seed previews a new planet immediately.")
@@ -3275,10 +3243,13 @@ impl GenesisApp {
 
         if !self.sim.civ.caravans.is_empty() || !self.sim.civ.trade_log.is_empty() {
             ui.add_space(6.0);
-            theme::content_heading(ui, format!(
-                "Economy & Trade Caravans ({} active)",
-                self.sim.civ.caravans.len()
-            ));
+            theme::content_heading(
+                ui,
+                format!(
+                    "Economy & Trade Caravans ({} active)",
+                    self.sim.civ.caravans.len()
+                ),
+            );
             ui.separator();
             for c in self.sim.civ.caravans.iter().take(4) {
                 ui.small(format!(
@@ -4024,6 +3995,7 @@ impl GenesisApp {
                 at,
                 &self.sim.civ,
                 &self.sim.beings,
+                &self.sim.planet,
                 self.selected_being_id,
                 self.show_signals_and_vision,
                 map_rect,
@@ -4298,20 +4270,22 @@ fn dusk_color(k: f32) -> Color32 {
     )
 }
 
-fn menu_hero(ui: &mut egui::Ui, seed: u64, max_cit: usize, init_speed: f64, learned_n: usize, dense: bool) {
-    let badge_text = format!(
-        "NEURAL WORLD SANDBOX  //  v{}",
-        env!("CARGO_PKG_VERSION")
-    );
+fn menu_hero(
+    ui: &mut egui::Ui,
+    seed: u64,
+    max_cit: usize,
+    init_speed: f64,
+    learned_n: usize,
+    dense: bool,
+) {
+    let badge_text = format!("NEURAL WORLD SANDBOX  //  v{}", env!("CARGO_PKG_VERSION"));
     let badge_font = theme::pixel_soft_font(8.2);
     let badge_galley = ui
         .painter()
         .layout_no_wrap(badge_text, badge_font, theme::CYAN);
     let badge_w = badge_galley.size().x + 36.0;
-    let (badge_row, _) = ui.allocate_exact_size(
-        Vec2::new(ui.available_width(), 21.0),
-        egui::Sense::hover(),
-    );
+    let (badge_row, _) =
+        ui.allocate_exact_size(Vec2::new(ui.available_width(), 21.0), egui::Sense::hover());
     let badge_rect = Rect::from_center_size(
         badge_row.center(),
         Vec2::new(badge_w.min(badge_row.width()), 19.0),
@@ -4325,10 +4299,7 @@ fn menu_hero(ui: &mut egui::Ui, seed: u64, max_cit: usize, init_speed: f64, lear
     bp.rect_stroke(
         badge_rect,
         egui::CornerRadius::same(3),
-        Stroke::new(
-            1.0,
-            Color32::from_rgba_unmultiplied(74, 151, 213, 130),
-        ),
+        Stroke::new(1.0, Color32::from_rgba_unmultiplied(74, 151, 213, 130)),
         egui::StrokeKind::Inside,
     );
     bp.rect_filled(
@@ -4358,7 +4329,11 @@ fn menu_hero(ui: &mut egui::Ui, seed: u64, max_cit: usize, init_speed: f64, lear
 
     ui.add_space(if dense { 3.0 } else { 6.0 });
     let title_size = if dense {
-        if ui.available_width() >= 480.0 { 32.0 } else { 27.0 }
+        if ui.available_width() >= 480.0 {
+            32.0
+        } else {
+            27.0
+        }
     } else if ui.available_width() >= 760.0 {
         46.0
     } else if ui.available_width() >= 480.0 {
@@ -4367,7 +4342,10 @@ fn menu_hero(ui: &mut egui::Ui, seed: u64, max_cit: usize, init_speed: f64, lear
         31.0
     };
     let (title_box, _) = ui.allocate_exact_size(
-        Vec2::new(ui.available_width(), title_size * if dense { 1.18 } else { 1.31 }),
+        Vec2::new(
+            ui.available_width(),
+            title_size * if dense { 1.18 } else { 1.31 },
+        ),
         egui::Sense::hover(),
     );
     let center = title_box.center();
@@ -4430,7 +4408,11 @@ fn menu_hero(ui: &mut egui::Ui, seed: u64, max_cit: usize, init_speed: f64, lear
 
     ui.add_space(3.0);
     let label = if learned_n > 0 {
-        format!("WORLD {}  |  {} MINDS ON FILE", seed_display(seed), learned_n)
+        format!(
+            "WORLD {}  |  {} MINDS ON FILE",
+            seed_display(seed),
+            learned_n
+        )
     } else {
         format!(
             "WORLD {}  |  CAP {}  |  START {:.0}x",
@@ -4439,10 +4421,8 @@ fn menu_hero(ui: &mut egui::Ui, seed: u64, max_cit: usize, init_speed: f64, lear
             init_speed / 0.2
         )
     };
-    let (stat_row, _) = ui.allocate_exact_size(
-        Vec2::new(ui.available_width(), 14.0),
-        egui::Sense::hover(),
-    );
+    let (stat_row, _) =
+        ui.allocate_exact_size(Vec2::new(ui.available_width(), 14.0), egui::Sense::hover());
     ui.painter().text(
         stat_row.center(),
         egui::Align2::CENTER_CENTER,
@@ -4488,17 +4468,11 @@ fn menu_panel_header(ui: &mut egui::Ui, title: &str, right: &str, accent: Color3
     }
     let y = rect.bottom() - 1.0;
     p.line_segment(
-        [
-            Pos2::new(rect.left(), y),
-            Pos2::new(rect.right(), y),
-        ],
+        [Pos2::new(rect.left(), y), Pos2::new(rect.right(), y)],
         Stroke::new(1.0, theme::STROKE_DIM),
     );
     p.line_segment(
-        [
-            Pos2::new(rect.left(), y),
-            Pos2::new(rect.left() + 44.0, y),
-        ],
+        [Pos2::new(rect.left(), y), Pos2::new(rect.left() + 44.0, y)],
         Stroke::new(1.0, accent.gamma_multiply(0.65)),
     );
     ui.add_space(5.0);
@@ -4548,7 +4522,11 @@ fn menu_nav_card(
             menu_panel_header(
                 ui,
                 "COMMAND DECK",
-                if has_save { "SAVE DETECTED" } else { "FRESH TIMELINE" },
+                if has_save {
+                    "SAVE DETECTED"
+                } else {
+                    "FRESH TIMELINE"
+                },
                 theme::GOLD,
             );
             ui.spacing_mut().item_spacing.y = if dense { 5.0 } else { 8.0 };
@@ -4696,8 +4674,7 @@ fn menu_action_card(
     } else {
         egui::Sense::hover()
     };
-    let (rect, response) =
-        ui.allocate_exact_size(Vec2::new(width.max(220.0), height), sense);
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(width.max(220.0), height), sense);
     let hovered = enabled && response.hovered();
     let pressed = enabled && response.is_pointer_button_down_on();
     let focused = enabled && response.has_focus();
@@ -4739,7 +4716,14 @@ fn menu_action_card(
     } else if hovered {
         Stroke::new(1.2, accent)
     } else {
-        Stroke::new(1.0, if enabled { theme::STROKE } else { theme::STROKE_DIM })
+        Stroke::new(
+            1.0,
+            if enabled {
+                theme::STROKE
+            } else {
+                theme::STROKE_DIM
+            },
+        )
     };
     p.rect_stroke(
         rect,
@@ -4862,7 +4846,14 @@ fn menu_action_card(
         theme::accent_tint(accent, if hovered { 230 } else { 165 })
     };
     tp.text(
-        Pos2::new(text_x, if compact { rect.center().y + 10.0 } else { rect.top() + 41.0 }),
+        Pos2::new(
+            text_x,
+            if compact {
+                rect.center().y + 10.0
+            } else {
+                rect.top() + 41.0
+            },
+        ),
         egui::Align2::LEFT_CENTER,
         arabic::ar(arabic_label),
         theme::arabic_font(if compact { 12.2 } else { 12.8 }),
@@ -4883,9 +4874,7 @@ fn menu_action_card(
     }
 
     if enabled {
-        response.widget_info(|| {
-            egui::WidgetInfo::labeled(egui::WidgetType::Button, true, title)
-        });
+        response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, title));
         response
             .on_hover_cursor(egui::CursorIcon::PointingHand)
             .on_hover_text(description)
@@ -4894,17 +4883,9 @@ fn menu_action_card(
     }
 }
 
-fn paint_menu_icon(
-    p: &egui::Painter,
-    rect: Rect,
-    icon: MenuIcon,
-    color: Color32,
-) {
+fn paint_menu_icon(p: &egui::Painter, rect: Rect, icon: MenuIcon, color: Color32) {
     let cell = rect.width().min(rect.height()) / 8.0;
-    let origin = Pos2::new(
-        rect.center().x - cell * 4.0,
-        rect.center().y - cell * 4.0,
-    );
+    let origin = Pos2::new(rect.center().x - cell * 4.0, rect.center().y - cell * 4.0);
     let mut cells: &[(u8, u8)] = &[];
     match icon {
         MenuIcon::NewWorld => {
@@ -4917,46 +4898,148 @@ fn paint_menu_icon(
                 Stroke::new(1.0, theme::accent_tint(color, 80)),
             );
             cells = &[
-                (2, 1), (3, 1), (4, 1), (5, 1),
-                (1, 2), (2, 2), (3, 2), (4, 2), (5, 2), (6, 2),
-                (1, 3), (2, 3), (3, 3), (4, 3), (5, 3), (6, 3),
-                (1, 4), (2, 4), (3, 4), (4, 4), (5, 4), (6, 4),
-                (1, 5), (2, 5), (3, 5), (4, 5), (5, 5), (6, 5),
-                (2, 6), (3, 6), (4, 6), (5, 6),
+                (2, 1),
+                (3, 1),
+                (4, 1),
+                (5, 1),
+                (1, 2),
+                (2, 2),
+                (3, 2),
+                (4, 2),
+                (5, 2),
+                (6, 2),
+                (1, 3),
+                (2, 3),
+                (3, 3),
+                (4, 3),
+                (5, 3),
+                (6, 3),
+                (1, 4),
+                (2, 4),
+                (3, 4),
+                (4, 4),
+                (5, 4),
+                (6, 4),
+                (1, 5),
+                (2, 5),
+                (3, 5),
+                (4, 5),
+                (5, 5),
+                (6, 5),
+                (2, 6),
+                (3, 6),
+                (4, 6),
+                (5, 6),
             ];
         }
         MenuIcon::Continue => {
             cells = &[
                 (2, 1),
-                (2, 2), (3, 2),
-                (2, 3), (3, 3), (4, 3),
-                (2, 4), (3, 4), (4, 4), (5, 4),
-                (2, 5), (3, 5), (4, 5),
-                (2, 6), (3, 6),
+                (2, 2),
+                (3, 2),
+                (2, 3),
+                (3, 3),
+                (4, 3),
+                (2, 4),
+                (3, 4),
+                (4, 4),
+                (5, 4),
+                (2, 5),
+                (3, 5),
+                (4, 5),
+                (2, 6),
+                (3, 6),
                 (2, 7),
             ];
         }
         MenuIcon::Settings => {
             cells = &[
-                (1, 0), (2, 0), (5, 0), (6, 0),
-                (0, 1), (1, 1), (2, 1), (3, 1), (4, 1), (5, 1), (6, 1), (7, 1),
-                (0, 2), (1, 2), (2, 2), (3, 2), (4, 2), (5, 2), (6, 2), (7, 2),
-                (0, 3), (1, 3), (2, 3), (5, 3), (6, 3), (7, 3),
-                (0, 4), (1, 4), (2, 4), (5, 4), (6, 4), (7, 4),
-                (0, 5), (1, 5), (2, 5), (3, 5), (4, 5), (5, 5), (6, 5), (7, 5),
-                (0, 6), (1, 6), (2, 6), (3, 6), (4, 6), (5, 6), (6, 6), (7, 6),
-                (1, 7), (2, 7), (5, 7), (6, 7),
+                (1, 0),
+                (2, 0),
+                (5, 0),
+                (6, 0),
+                (0, 1),
+                (1, 1),
+                (2, 1),
+                (3, 1),
+                (4, 1),
+                (5, 1),
+                (6, 1),
+                (7, 1),
+                (0, 2),
+                (1, 2),
+                (2, 2),
+                (3, 2),
+                (4, 2),
+                (5, 2),
+                (6, 2),
+                (7, 2),
+                (0, 3),
+                (1, 3),
+                (2, 3),
+                (5, 3),
+                (6, 3),
+                (7, 3),
+                (0, 4),
+                (1, 4),
+                (2, 4),
+                (5, 4),
+                (6, 4),
+                (7, 4),
+                (0, 5),
+                (1, 5),
+                (2, 5),
+                (3, 5),
+                (4, 5),
+                (5, 5),
+                (6, 5),
+                (7, 5),
+                (0, 6),
+                (1, 6),
+                (2, 6),
+                (3, 6),
+                (4, 6),
+                (5, 6),
+                (6, 6),
+                (7, 6),
+                (1, 7),
+                (2, 7),
+                (5, 7),
+                (6, 7),
             ];
         }
         MenuIcon::Exit => {
             cells = &[
-                (5, 0), (6, 0), (7, 0),
-                (0, 1), (1, 1), (5, 1), (7, 1),
-                (0, 2), (1, 2), (2, 2), (5, 2), (7, 2),
-                (0, 3), (1, 3), (2, 3), (3, 3), (5, 3), (7, 3),
-                (0, 4), (1, 4), (2, 4), (5, 4), (7, 4),
-                (0, 5), (1, 5), (5, 5), (7, 5),
-                (5, 6), (6, 6), (7, 6),
+                (5, 0),
+                (6, 0),
+                (7, 0),
+                (0, 1),
+                (1, 1),
+                (5, 1),
+                (7, 1),
+                (0, 2),
+                (1, 2),
+                (2, 2),
+                (5, 2),
+                (7, 2),
+                (0, 3),
+                (1, 3),
+                (2, 3),
+                (3, 3),
+                (5, 3),
+                (7, 3),
+                (0, 4),
+                (1, 4),
+                (2, 4),
+                (5, 4),
+                (7, 4),
+                (0, 5),
+                (1, 5),
+                (5, 5),
+                (7, 5),
+                (5, 6),
+                (6, 6),
+                (7, 6),
             ];
         }
     }
@@ -5006,8 +5089,7 @@ fn menu_feature_chip(ui: &mut egui::Ui, tint: Color32, title: &str, desc: &str) 
         .inner_margin(egui::Margin::symmetric(7, 3))
         .show(ui, |ui| {
             ui.horizontal(|ui| {
-                let (marker, _) =
-                    ui.allocate_exact_size(Vec2::splat(6.0), egui::Sense::hover());
+                let (marker, _) = ui.allocate_exact_size(Vec2::splat(6.0), egui::Sense::hover());
                 ui.painter().rect_filled(marker, 0.0, tint);
                 ui.label(
                     RichText::new(title)
@@ -5020,13 +5102,7 @@ fn menu_feature_chip(ui: &mut egui::Ui, tint: Color32, title: &str, desc: &str) 
         .on_hover_text(desc);
 }
 
-fn menu_feature_row(
-    ui: &mut egui::Ui,
-    tint: Color32,
-    title: &str,
-    desc: &str,
-    dense: bool,
-) {
+fn menu_feature_row(ui: &mut egui::Ui, tint: Color32, title: &str, desc: &str, dense: bool) {
     let response = egui::Frame::NONE
         .fill(Color32::from_rgba_unmultiplied(16, 26, 44, 150))
         .corner_radius(egui::CornerRadius::same(3))
@@ -5040,7 +5116,10 @@ fn menu_feature_row(
                 );
                 let p = ui.painter();
                 p.rect_filled(
-                    Rect::from_center_size(marker.center(), Vec2::splat(if dense { 5.0 } else { 7.0 })),
+                    Rect::from_center_size(
+                        marker.center(),
+                        Vec2::splat(if dense { 5.0 } else { 7.0 }),
+                    ),
                     0.0,
                     theme::accent_tint(tint, 55),
                 );
@@ -5050,25 +5129,13 @@ fn menu_feature_row(
                     tint,
                 );
                 if dense {
-                    ui.label(
-                        RichText::new(title)
-                            .size(10.5)
-                            .strong()
-                            .color(tint),
-                    );
+                    ui.label(RichText::new(title).size(10.5).strong().color(tint));
                 } else {
                     ui.vertical(|ui| {
-                        ui.label(
-                            RichText::new(title)
-                                .size(11.2)
-                                .strong()
-                                .color(tint),
-                        );
+                        ui.label(RichText::new(title).size(11.2).strong().color(tint));
                         ui.add(
-                            egui::Label::new(
-                                RichText::new(desc).size(9.9).color(theme::TEXT_DIM),
-                            )
-                            .wrap(),
+                            egui::Label::new(RichText::new(desc).size(9.9).color(theme::TEXT_DIM))
+                                .wrap(),
                         );
                     });
                 }
@@ -5107,4 +5174,3 @@ fn menu_footer(ui: &mut egui::Ui) {
             });
         });
 }
-

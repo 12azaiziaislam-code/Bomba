@@ -1295,6 +1295,11 @@ pub fn draw_villages_and_buildings(
         } else {
             1.1
         };
+        painter.circle_filled(
+            pos,
+            rp,
+            Color32::from_rgba_unmultiplied(t.color[0], t.color[1], t.color[2], 12),
+        );
         painter.circle_stroke(
             pos,
             rp,
@@ -1312,7 +1317,7 @@ pub fn draw_villages_and_buildings(
             4..=5 => Color32::from_rgb(70, 70, 76),
             _ => Color32::from_rgb(44, 48, 58),
         };
-        let road_w = (zoom * 0.32).clamp(1.0, 4.0);
+        let road_w = (zoom * 0.18).clamp(0.8, 2.4);
         for b in &t.buildings {
             let bx = map_rect.left() + b.x * zoom;
             let by = map_rect.top() + b.y * zoom;
@@ -1320,7 +1325,17 @@ pub fn draw_villages_and_buildings(
             if !view_rect.expand(60.0).contains(bp) {
                 continue;
             }
-            painter.line_segment([pos, bp], Stroke::new(road_w, road_col));
+            // A gentle deterministic bend keeps paths organic instead of a
+            // cartwheel of straight lines from the plaza.
+            let d = bp - pos;
+            let len = d.length().max(1.0);
+            let perp = Vec2::new(-d.y, d.x) / len;
+            let bend = (((b.id.wrapping_mul(2654435761)) & 255) as f32 / 255.0 - 0.5) * len * 0.16;
+            let mid = pos + d * 0.5 + perp * bend;
+            painter.add(egui::Shape::line(
+                vec![pos, mid, bp],
+                Stroke::new(road_w, road_col),
+            ));
         }
 
         if zoom >= 2.2 {
@@ -1679,7 +1694,9 @@ pub fn draw_building_interiors(
     if zoom < 8.5 {
         return;
     }
-    let draw_all = zoom >= 13.5;
+    // Interiors are an inspection/espionage feature: only the building the
+    // player selects may open. Never turn the whole settlement into cutaways.
+    let draw_all = false;
     let mut drawn = 0usize;
     for t in &civ.tribes {
         for b in &t.buildings {
@@ -2083,6 +2100,7 @@ pub fn draw_humanoids(
     atlas: &SpriteAtlas,
     civ: &CivilizationSystem,
     beings: &BeingsWorld,
+    planet: &Planet,
     selected_being_id: Option<u64>,
     show_signals_and_vision: bool,
     map_rect: Rect,
@@ -2093,10 +2111,10 @@ pub fn draw_humanoids(
     // Above this zoom the three/four-layer humanoid is legible and worth the
     // extra quads. Below it the legacy single composite keeps draw calls flat.
     let layered_mode = zoom >= LAYERED_HUMANOID_MIN_ZOOM;
-    let show_words = show_signals_and_vision && zoom >= 10.5;
+    let show_words = show_signals_and_vision && zoom >= 18.0;
     let sz = Vec2::new(
-        (zoom * 1.55).clamp(11.0, 32.0),
-        (zoom * 2.05).clamp(15.0, 44.0),
+        (zoom * 1.05).clamp(6.0, 18.0),
+        (zoom * 1.45).clamp(9.0, 26.0),
     );
     let mut word_labels_drawn = 0usize;
 
@@ -2104,6 +2122,11 @@ pub fn draw_humanoids(
         // Citizens who have entered a building are drawn inside its cutaway
         // interior by `draw_villages_and_buildings`.
         if beings.inside_building_id(i).is_some() || beings.inside_home[i] {
+            continue;
+        }
+        // Never draw a citizen standing on top of a building footprint.
+        let tile = planet.idx_at(beings.x[i], beings.y[i]);
+        if planet.building_id[tile] != 0 {
             continue;
         }
         // A citizen on a covert itinerary is drawn at the target settlement
