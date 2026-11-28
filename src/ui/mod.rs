@@ -981,8 +981,31 @@ impl GenesisApp {
                     );
                 }
 
-                // Crisp pixel-art horizon: a flat band with stepped hills.
+                // Pixel-art sun with a stepped glow, partially hidden by the
+                // far ridge. Drawn before the hills so it sits behind them.
                 let ground_top = rect.bottom() - 150.0;
+                let sun = Pos2::new(rect.right() - rect.width() * 0.17, ground_top - 104.0);
+                for (r, a) in [(66.0, 18u8), (48.0, 28), (34.0, 40)] {
+                    painter.circle_filled(
+                        sun,
+                        r,
+                        Color32::from_rgba_unmultiplied(255, 190, 90, a),
+                    );
+                }
+                for dy in -3..=3 {
+                    for dx in -3..=3 {
+                        if dx * dx + dy * dy <= 9 {
+                            painter.rect_filled(
+                                Rect::from_min_size(
+                                    sun + Vec2::new(dx as f32 * 8.0, dy as f32 * 8.0),
+                                    Vec2::splat(8.0),
+                                ),
+                                0.0,
+                                Color32::from_rgb(255, 216, 120),
+                            );
+                        }
+                    }
+                }
                 painter.rect_filled(
                     Rect::from_min_max(
                         Pos2::new(rect.left(), ground_top),
@@ -1024,6 +1047,53 @@ impl GenesisApp {
                         );
                     }
                 }
+
+                // Distant pixel skyline on the far bank, with lit windows.
+                let city_base = ground_top - 4.0;
+                for &(fx, w, h) in &[
+                    (0.06, 18.0, 34.0),
+                    (0.09, 26.0, 52.0),
+                    (0.13, 14.0, 26.0),
+                    (0.20, 22.0, 44.0),
+                    (0.24, 30.0, 62.0),
+                    (0.29, 16.0, 30.0),
+                    (0.72, 20.0, 38.0),
+                    (0.76, 28.0, 58.0),
+                    (0.81, 14.0, 28.0),
+                    (0.86, 24.0, 46.0),
+                    (0.91, 18.0, 34.0),
+                ] {
+                    let x = rect.left() + fx * rect.width();
+                    painter.rect_filled(
+                        Rect::from_min_max(
+                            Pos2::new(x, city_base - h),
+                            Pos2::new(x + w, city_base),
+                        ),
+                        0.0,
+                        Color32::from_rgb(15, 25, 38),
+                    );
+                    let rows = (h / 8.0) as i32;
+                    for r in 0..rows {
+                        for c in 0..2 {
+                            painter.rect_filled(
+                                Rect::from_min_size(
+                                    Pos2::new(x + 3.0 + c as f32 * 7.0, city_base - h + 4.0 + r as f32 * 8.0),
+                                    Vec2::splat(2.0),
+                                ),
+                                0.0,
+                                Color32::from_rgb(255, 196, 96),
+                            );
+                        }
+                    }
+                }
+                painter.rect_filled(
+                    Rect::from_min_max(
+                        Pos2::new(rect.left(), ground_top - 12.0),
+                        Pos2::new(rect.right(), ground_top + 8.0),
+                    ),
+                    0.0,
+                    Color32::from_rgba_unmultiplied(120, 160, 190, 18),
+                );
 
                 egui::ScrollArea::vertical()
                     .auto_shrink([false, false])
