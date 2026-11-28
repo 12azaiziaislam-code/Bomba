@@ -378,9 +378,6 @@ impl CivilizationSystem {
             t.member_count = 0;
             for b in &mut t.buildings {
                 b.residents = 0;
-                if b.construction_left > 0.0 {
-                    b.construction_left = (b.construction_left - dt_days).max(0.0);
-                }
             }
         }
 
@@ -535,6 +532,22 @@ impl CivilizationSystem {
                     } else {
                         CitizenRole::Forager
                     };
+            }
+
+            // Construction advances only when people actually work on it.
+            let builders = members
+                .iter()
+                .filter(|&&m| beings.role[m] == CitizenRole::Builder)
+                .count();
+            let build_power =
+                (0.12 + builders as f32 * 0.22 + (members.len() as f32 * 0.01).min(0.2)).min(2.5);
+            if build_power > 0.01 {
+                for b in &mut t.buildings {
+                    if b.construction_left > 0.0 {
+                        b.construction_left =
+                            (b.construction_left - dt_days * build_power).max(0.0);
+                    }
+                }
             }
 
             // Citizens deposit part of their harvested Food / Wood / Ore / Materials into Village Treasury
