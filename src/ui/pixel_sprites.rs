@@ -190,22 +190,35 @@ impl WealthTier {
 /// Construction material family. Era selects a sensible default and wealth
 /// can upgrade it by one step. Explicit materials are also supported so the
 /// sprite sheet can be previewed and tested across the whole matrix.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// Construction material family, ordered from the most primitive to the most
+/// advanced. The ordering matters: renderer helpers compare indices to decide
+/// whether a silhouette may have glazing, masonry chimneys or industrial roofs.
+///
+/// `Hide` and `Wattle` are not "materials" in the economy sense — they are the
+/// architecture families of the Stone & Fire and Agriculture eras. Keeping
+/// them in this ordered family gives the packed atlas a real primitive row and
+/// makes "primitive eras never select a modern frame" a structural guarantee
+/// instead of a per-kind special case.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum BuildingMaterial {
-    Thatch = 0,
-    Timber = 1,
-    Brick = 2,
-    Stone = 3,
-    Concrete = 4,
-    SteelGlass = 5,
+    Hide = 0,
+    Wattle = 1,
+    Thatch = 2,
+    Timber = 3,
+    Stone = 4,
+    Brick = 5,
+    Concrete = 6,
+    SteelGlass = 7,
 }
 
 impl BuildingMaterial {
-    pub const ALL: [BuildingMaterial; 6] = [
+    pub const ALL: [BuildingMaterial; 8] = [
+        BuildingMaterial::Hide,
+        BuildingMaterial::Wattle,
         BuildingMaterial::Thatch,
         BuildingMaterial::Timber,
-        BuildingMaterial::Brick,
         BuildingMaterial::Stone,
+        BuildingMaterial::Brick,
         BuildingMaterial::Concrete,
         BuildingMaterial::SteelGlass,
     ];
@@ -218,95 +231,155 @@ impl BuildingMaterial {
     #[allow(dead_code)]
     pub fn name(self) -> &'static str {
         match self {
+            BuildingMaterial::Hide => "Hide & Bones",
+            BuildingMaterial::Wattle => "Wattle & Daub",
             BuildingMaterial::Thatch => "Thatch",
             BuildingMaterial::Timber => "Timber",
-            BuildingMaterial::Brick => "Brick",
             BuildingMaterial::Stone => "Stone",
+            BuildingMaterial::Brick => "Brick",
             BuildingMaterial::Concrete => "Concrete",
             BuildingMaterial::SteelGlass => "Steel & Glass",
         }
     }
 
+    /// Stone & Fire / Agriculture architecture. No glazing, masonry chimney,
+    /// plaster or framed modern roof is legal in this family.
+    #[inline]
+    pub fn is_primitive(self) -> bool {
+        matches!(self, BuildingMaterial::Hide | BuildingMaterial::Wattle)
+    }
+
+    /// Only the hide/cloth family is pre-agricultural.
+    #[inline]
+    pub fn is_stone_age(self) -> bool {
+        self == BuildingMaterial::Hide
+    }
+
+    /// Glazed openings require fired brick or better. Primitive shelters get
+    /// smoke holes and hide flaps, never glass panes.
+    #[inline]
+    pub fn has_glazing(self) -> bool {
+        self.index() >= BuildingMaterial::Brick.index()
+    }
+
+    /// Masonry smoke stacks appear with timber-framed hearths, not before.
+    #[inline]
+    pub fn has_chimney(self) -> bool {
+        matches!(
+            self,
+            BuildingMaterial::Timber | BuildingMaterial::Brick | BuildingMaterial::Stone
+        )
+    }
+
+    /// Sawtooth/factory roofs belong to masonry and industrial construction.
+    #[inline]
+    pub fn has_industrial_roof(self) -> bool {
+        self.index() >= BuildingMaterial::Brick.index()
+    }
+
     fn from_index(index: usize) -> Self {
         match index {
-            0 => BuildingMaterial::Thatch,
-            1 => BuildingMaterial::Timber,
-            2 => BuildingMaterial::Brick,
-            3 => BuildingMaterial::Stone,
-            4 => BuildingMaterial::Concrete,
+            0 => BuildingMaterial::Hide,
+            1 => BuildingMaterial::Wattle,
+            2 => BuildingMaterial::Thatch,
+            3 => BuildingMaterial::Timber,
+            4 => BuildingMaterial::Stone,
+            5 => BuildingMaterial::Brick,
+            6 => BuildingMaterial::Concrete,
             _ => BuildingMaterial::SteelGlass,
         }
     }
 
-    /// Wealth upgrades the material family, but never beyond what the era can
-    /// plausibly manufacture. Era is therefore visible even when two eras
-    /// share the same wealth tier.
+    /// Era selects the architecture family. Wealth adds one step of finish but
+    /// can never lift a settlement out of its era: Stone & Fire always gets
+    /// hide shelters and Agriculture always gets wattle-and-daub, no matter how
+    /// prosperous the tribe is. Later eras progress through timber framing,
+    /// brick, stone masonry, concrete and finally steel-and-glass.
     pub fn for_era(era: TechEra, wealth: WealthTier) -> Self {
         let w = wealth.index();
-        let idx = match era {
-            TechEra::StoneAndFire => {
-                if w >= 2 {
-                    1
-                } else {
-                    0
-                }
-            }
-            TechEra::Agriculture => {
-                if w >= 1 {
-                    1
-                } else {
-                    0
-                }
-            }
+        match era {
+            TechEra::StoneAndFire => BuildingMaterial::Hide,
+            TechEra::Agriculture => BuildingMaterial::Wattle,
             TechEra::Medicine => {
                 if w >= 2 {
-                    2
+                    BuildingMaterial::Timber
                 } else {
-                    1
+                    BuildingMaterial::Wattle
                 }
             }
-            TechEra::Metallurgy => (1 + w).min(3),
-            TechEra::WritingAndSchools => (2 + w).min(4),
-            TechEra::Engineering => (3 + w).min(5),
-            TechEra::Computing => (4 + w).min(5),
-            TechEra::Aerospace => {
+            TechEra::Metallurgy => {
+                if w >= 2 {
+                    BuildingMaterial::Stone
+                } else {
+                    BuildingMaterial::Timber
+                }
+            }
+            TechEra::WritingAndSchools => {
                 if w >= 1 {
-                    5
+                    BuildingMaterial::Brick
                 } else {
-                    4
+                    BuildingMaterial::Stone
                 }
             }
-        };
-        Self::from_index(idx)
+            TechEra::Engineering => {
+                if w >= 1 {
+                    BuildingMaterial::Concrete
+                } else {
+                    BuildingMaterial::Brick
+                }
+            }
+            TechEra::Computing => {
+                if w >= 2 {
+                    BuildingMaterial::SteelGlass
+                } else {
+                    BuildingMaterial::Concrete
+                }
+            }
+            TechEra::Aerospace => BuildingMaterial::SteelGlass,
+        }
     }
 
     /// Building-specific correction on top of the era/wealth base material.
+    ///
+    /// Primitive eras are returned *before* any per-kind correction. This is
+    /// the single source of truth that stops a Stone Age lab, clinic or estate
+    /// from borrowing a concrete/glass sheet frame: the variant selector can
+    /// only ever reach a primitive row of the atlas for era 0 and era 1.
     pub fn for_building(kind: BuildingKind, era: TechEra, wealth: WealthTier) -> Self {
+        if matches!(era, TechEra::StoneAndFire | TechEra::Agriculture) {
+            return Self::for_era(era, wealth);
+        }
         let base = Self::for_era(era, wealth).index();
         let idx = match kind {
             // A hearth is always a stone ring; huts stay low-tech longer.
-            BuildingKind::Hearth => 3,
-            BuildingKind::Hut => base.min(1),
+            BuildingKind::Hearth => BuildingMaterial::Stone.index(),
+            BuildingKind::Hut => base.min(BuildingMaterial::Thatch.index()),
             // Fields evolve with the era: open plots and barns give way to
             // silos, irrigation works and greenhouses. The art reads the same
             // material progression as the rest of the settlement.
             BuildingKind::FarmPlot => base,
-            BuildingKind::Market => base.min(3),
-            BuildingKind::Barn => base.min(2),
-            BuildingKind::Clinic => base.clamp(2, 4),
-            BuildingKind::Academy => base.clamp(2, 4),
+            BuildingKind::Market => base.min(BuildingMaterial::Brick.index()),
+            BuildingKind::Barn => base.min(BuildingMaterial::Brick.index()),
+            BuildingKind::Clinic => base.clamp(
+                BuildingMaterial::Stone.index(),
+                BuildingMaterial::Concrete.index(),
+            ),
+            BuildingKind::Academy => base.clamp(
+                BuildingMaterial::Stone.index(),
+                BuildingMaterial::Concrete.index(),
+            ),
             // Workshops start as timber forges and grow into masonry factories,
             // mine works, warehouses and power stations.
             BuildingKind::Workshop => base,
-            BuildingKind::Lab => base.max(4),
+            BuildingKind::Lab => base.max(BuildingMaterial::Concrete.index()),
             BuildingKind::Launchpad => {
-                if base >= 5 {
-                    5
+                if base >= BuildingMaterial::SteelGlass.index() {
+                    BuildingMaterial::SteelGlass.index()
                 } else {
-                    4
+                    BuildingMaterial::Concrete.index()
                 }
             }
-            BuildingKind::Estate => (base + 1).min(5),
+            BuildingKind::Estate => (base + 1).min(BuildingMaterial::SteelGlass.index()),
             BuildingKind::House => base,
         };
         Self::from_index(idx)
@@ -352,18 +425,12 @@ impl IndustrialArchetype {
 
     /// Deterministic visual evolution. Every archetype is reachable in the
     /// material × wealth matrix so the gallery and tests cover all of them.
-    fn for_variant(material: BuildingMaterial, wealth: WealthTier) -> Self {
+    fn for_variant(material: BuildingMaterial, _wealth: WealthTier) -> Self {
         use BuildingMaterial::*;
         match material {
-            Thatch | Timber => IndustrialArchetype::Workshop,
+            Hide | Wattle | Thatch | Timber => IndustrialArchetype::Workshop,
+            Stone => IndustrialArchetype::Mine,
             Brick => IndustrialArchetype::Factory,
-            Stone => {
-                if wealth == WealthTier::Wealthy {
-                    IndustrialArchetype::Factory
-                } else {
-                    IndustrialArchetype::Mine
-                }
-            }
             Concrete => IndustrialArchetype::Warehouse,
             SteelGlass => IndustrialArchetype::PowerPlant,
         }
@@ -409,6 +476,14 @@ impl FarmArchetype {
     fn for_variant(material: BuildingMaterial, wealth: WealthTier) -> Self {
         use BuildingMaterial::*;
         match material {
+            Hide => FarmArchetype::OpenField,
+            Wattle => {
+                if wealth == WealthTier::Wealthy {
+                    FarmArchetype::Barn
+                } else {
+                    FarmArchetype::OpenField
+                }
+            }
             Thatch => {
                 if wealth == WealthTier::Humble {
                     FarmArchetype::OpenField
@@ -623,17 +698,20 @@ pub(crate) fn packed_frame_uv(
 }
 
 // --- Packed sheet budget ----------------------------------------------------
-// Building composites: 11 kinds x 6 materials x 4 cultures x 3 wealth = 792
-// frames, plus 12 overlay/state frames in the unused tail of the same sheet.
+// Building composites: 11 kinds x 8 material families x 4 cultures x 3 wealth
+// = 1056 frames, plus 12 overlay/state frames in the unused tail of the same
+// sheet. The two new families are `Hide` (Stone & Fire) and `Wattle`
+// (Agriculture), which give primitive architecture its own atlas rows instead
+// of reusing a modern material. 32 x 36 = 1152 cells leaves 84 spare cells.
 // Humanoids: 384 body/outfit frames (192 outfits x 2 walk frames) + 12 heads
 // + 8 hairs + 64 tools + 8 hats, plus a bounded 23-frame tail for age
 // proportions (3), climate x season garments (16) and disaster residue (4).
 // Details: 23 ground/vegetation frames. Three new textures in total.
-pub const BUILDING_VARIANT_FRAMES: usize = 11 * 6 * 4 * 3;
+pub const BUILDING_VARIANT_FRAMES: usize = 11 * 8 * 4 * 3;
 pub const BUILDING_OVERLAY_FRAMES: usize = 12;
 pub const BUILDING_OVERLAY_BASE: usize = BUILDING_VARIANT_FRAMES;
 pub const BUILDING_SHEET_COLS: usize = 32;
-pub const BUILDING_SHEET_ROWS: usize = 32;
+pub const BUILDING_SHEET_ROWS: usize = 36;
 pub const BUILDING_SHEET_FRAMES: usize = BUILDING_SHEET_COLS * BUILDING_SHEET_ROWS;
 pub const BUILDING_CELL: usize = 32;
 
@@ -973,7 +1051,7 @@ fn outfit_spec(
     }
     // Wealth changes the fabric lustre and the amount of trim.
     base = match wealth {
-        WealthTier::Humble => shade(base, 0.82),
+        WealthTier::Humble => shade(base, 0.9),
         WealthTier::Comfortable => base,
         WealthTier::Wealthy => mix(base, rgba(246, 234, 196), 0.12),
     };
@@ -983,15 +1061,15 @@ fn outfit_spec(
         WealthTier::Wealthy => rgba(248, 216, 112),
     };
     let lower = match tier {
-        0 => rgba(116, 80, 52),
-        1 => rgba(82, 70, 56),
-        2 => rgba(58, 56, 64),
-        _ => rgba(52, 62, 78),
+        0 => rgba(132, 94, 62),
+        1 => rgba(104, 88, 68),
+        2 => rgba(80, 78, 90),
+        _ => rgba(70, 84, 104),
     };
     let boots = match tier {
-        0 => rgba(84, 58, 38),
-        1 => rgba(70, 50, 36),
-        _ => rgba(40, 38, 42),
+        0 => rgba(100, 70, 46),
+        1 => rgba(88, 64, 44),
+        _ => rgba(58, 54, 60),
     };
     let insignia = match role {
         CitizenRole::Healer => Some(rgba(206, 66, 76)),
@@ -1076,7 +1154,7 @@ pub struct SpriteAtlas {
 
 impl SpriteAtlas {
     pub fn build(ctx: &egui::Context) -> Self {
-        debug_assert_eq!(BUILDING_VARIANT_FRAMES, 792);
+        debug_assert_eq!(BUILDING_VARIANT_FRAMES, 1056);
         debug_assert!(BUILDING_VARIANT_FRAMES + BUILDING_OVERLAY_FRAMES <= BUILDING_SHEET_FRAMES);
         debug_assert!(HUMAN_SHEET_FRAMES <= HUMAN_SHEET_COLS * HUMAN_SHEET_ROWS);
         debug_assert_eq!(
@@ -1090,8 +1168,12 @@ impl SpriteAtlas {
         debug_assert!(GroundDetail::ALL.len() <= DETAIL_SHEET_FRAMES);
 
         let outline = [18, 16, 22, 255];
+        // Creatures use a warm, hue-shifted ink instead of near-black. At the
+        // 8-14 px on-screen sizes a pure black 1 px ring eats the silhouette
+        // and turns small fauna/citizens into dark blobs.
+        let creature_outline = [54, 42, 42, 255];
 
-        // 1. Wildlife 16x16 sprites (2 animation frames each)
+        // 1. Wildlife 18x16 sprites (2 animation frames each)
         let species_list = [
             Species::Deer,
             Species::Bison,
@@ -1103,8 +1185,10 @@ impl SpriteAtlas {
         ];
         let mut wildlife = Vec::with_capacity(species_list.len());
         for (si, &sp) in species_list.iter().enumerate() {
-            let f0 = make_animal_sprite(sp, 0, outline).to_texture(ctx, &format!("w_{}_0", si));
-            let f1 = make_animal_sprite(sp, 1, outline).to_texture(ctx, &format!("w_{}_1", si));
+            let f0 = make_animal_sprite(sp, 0, creature_outline)
+                .to_texture(ctx, &format!("w_{}_0", si));
+            let f1 = make_animal_sprite(sp, 1, creature_outline)
+                .to_texture(ctx, &format!("w_{}_1", si));
             wildlife.push([f0, f1]);
         }
 
@@ -1119,9 +1203,9 @@ impl SpriteAtlas {
         for tier in 0..5 {
             let mut cult_vec = Vec::with_capacity(4);
             for (ci, &cult) in cultures.iter().enumerate() {
-                let h0 = make_humanoid_sprite(tier, cult, 0, outline)
+                let h0 = make_humanoid_sprite(tier, cult, 0, creature_outline)
                     .to_texture(ctx, &format!("hum_{}_{}_0", tier, ci));
-                let h1 = make_humanoid_sprite(tier, cult, 1, outline)
+                let h1 = make_humanoid_sprite(tier, cult, 1, creature_outline)
                     .to_texture(ctx, &format!("hum_{}_{}_1", tier, ci));
                 cult_vec.push([h0, h1]);
             }
@@ -1194,7 +1278,7 @@ impl SpriteAtlas {
         // 9. Packed procedural variant sheets: all new era/culture/wealth/
         // material art lives in three textures instead of hundreds.
         let building_variants = build_building_variant_sheet(ctx, outline);
-        let humanoid_parts = build_humanoid_part_sheet(ctx, outline);
+        let humanoid_parts = build_humanoid_part_sheet(ctx, creature_outline);
         let ground_details = build_ground_detail_sheet(ctx, outline);
 
         Self {
@@ -1577,106 +1661,242 @@ fn building_label(kind: BuildingKind) -> &'static str {
     }
 }
 
+/// Wildlife sprites are authored at 18x16 and keep a transparent ring so the
+/// NEAREST-sampled texture never clips the silhouette. Every species gets a
+/// bright dorsal rim, a shaded underside and species-specific reads (antlers,
+/// hump, tusks, bushy tail, wings, forked tail) so it stays legible at ~8 px.
 fn make_animal_sprite(sp: Species, frame: usize, outline: [u8; 4]) -> PixelCanvas {
     let mut c = PixelCanvas::new(18, 16);
-    let step = if frame == 0 { 0 } else { 1 };
+    let step = (frame & 1) as i32;
     match sp {
         Species::Deer => {
-            let fur = [196, 134, 72, 255];
-            let belly = [232, 198, 152, 255];
-            let antler = [238, 224, 192, 255];
-            // Body & spots
-            c.fill_rect(4, 7, 8, 4, fur);
-            c.fill_rect(5, 9, 6, 2, belly);
-            c.set(6, 8, belly);
-            c.set(9, 8, belly);
-            // Neck & head
-            c.fill_rect(10, 4, 2, 4, fur);
-            c.fill_rect(11, 3, 4, 3, fur);
-            c.set(13, 4, [25, 22, 22, 255]); // Eye
-                                             // Antlers
-            c.set(11, 2, antler);
-            c.set(10, 1, antler);
-            c.set(12, 1, antler);
-            // Animated legs
-            c.fill_rect(5 + step, 11, 1, 3, fur);
-            c.fill_rect(10 - step, 11, 1, 3, fur);
-            // White tail
-            c.set(3, 7, [245, 240, 232, 255]);
+            let fur = rgba(198, 140, 76);
+            let fur_hi = rgba(238, 190, 128);
+            let fur_dk = rgba(138, 88, 48);
+            let belly = rgba(246, 224, 186);
+            let antler = rgba(244, 232, 202);
+            let hoof = rgba(74, 54, 42);
+            let eye = rgba(34, 26, 22);
+            let nose = rgba(58, 40, 32);
+            // Legs first so the body reads as standing on them.
+            c.fill_rect(6, 11, 1, 2, shade(fur, 0.82));
+            c.fill_rect(5 + step, 11, 1, 3, fur_dk);
+            c.set(5 + step, 13, hoof);
+            c.fill_rect(10 - step, 11, 1, 3, fur_dk);
+            c.set(10 - step, 13, hoof);
+            // Body, bright back rim and pale belly.
+            c.fill_rect(3, 6, 9, 5, fur);
+            c.fill_rect(3, 6, 8, 1, fur_hi);
+            c.fill_rect(4, 9, 7, 2, belly);
+            c.set(3, 10, fur_dk);
+            // Chest and neck carry the eye toward the head.
+            c.fill_rect(10, 5, 2, 5, fur);
+            c.set(10, 5, fur_hi);
+            c.fill_rect(11, 4, 2, 3, fur);
+            c.set(11, 4, fur_hi);
+            // Head, muzzle, ear, eye and antler crown.
+            c.fill_rect(12, 3, 3, 3, fur);
+            c.set(12, 3, fur_hi);
+            c.set(11, 3, fur_dk); // Ear
+            c.fill_rect(14, 4, 2, 1, shade(fur, 1.08)); // Muzzle
+            c.set(15, 4, nose);
+            c.set(13, 4, eye);
+            c.fill_rect(11, 2, 4, 1, antler);
+            c.set(12, 2, antler);
+            c.set(14, 2, antler);
+            // White rump patch and tail.
+            c.set(2, 7, rgba(250, 246, 238));
+            c.set(2, 8, belly);
         }
         Species::Bison => {
-            let dark = [98, 60, 36, 255];
-            let mane = [68, 40, 24, 255];
-            let horn = [242, 238, 224, 255];
-            c.fill_rect(3, 6, 10, 6, dark);
-            c.fill_rect(8, 4, 6, 7, mane);
-            c.set(12, 6, [25, 20, 20, 255]);
-            c.set(13, 3, horn);
-            c.set(14, 4, horn);
-            c.fill_rect(4 + step, 12, 2, 2, dark);
-            c.fill_rect(10 - step, 12, 2, 2, dark);
+            let fur = rgba(136, 92, 56);
+            let hi = rgba(188, 138, 88);
+            let mane = rgba(86, 54, 32);
+            let belly = rgba(170, 118, 74);
+            let horn = rgba(246, 240, 218);
+            let hoof = rgba(54, 38, 28);
+            let eye = rgba(30, 22, 18);
+            // Short, heavy legs.
+            c.fill_rect(3, 11, 2, 3, fur);
+            c.fill_rect(9 - step, 11, 2, 3, fur);
+            c.set(4, 13, hoof);
+            c.set(9 - step, 13, hoof);
+            // Massive barrel body and shoulder hump.
+            c.fill_rect(2, 6, 12, 5, fur);
+            c.fill_rect(3, 6, 10, 1, hi);
+            c.fill_rect(4, 9, 8, 2, belly);
+            c.fill_rect(6, 3, 6, 3, mane);
+            c.fill_rect(7, 3, 4, 1, hi);
+            c.fill_rect(11, 4, 3, 5, mane);
+            // Head, muzzle, eye, curved horns.
+            c.fill_rect(12, 5, 3, 4, mane);
+            c.fill_rect(14, 7, 2, 2, belly);
+            c.set(13, 6, eye);
+            c.set(12, 4, horn);
+            c.set(11, 3, horn);
+            c.set(14, 3, horn);
+            c.set(15, 3, horn);
+            c.set(15, 4, horn);
+            // Tail with a dark tuft.
+            c.set(2, 7, mane);
+            c.set(2, 8, shade(mane, 0.7));
         }
         Species::Boar => {
-            let fur = [128, 78, 62, 255];
-            let snout = [214, 142, 130, 255];
-            let tusk = [245, 240, 225, 255];
-            c.fill_rect(4, 7, 8, 5, fur);
-            c.fill_rect(12, 8, 2, 3, snout);
-            c.set(13, 10, tusk);
-            c.set(11, 8, [22, 18, 18, 255]);
-            c.fill_rect(5 + step, 12, 1, 2, fur);
-            c.fill_rect(10 - step, 12, 1, 2, fur);
-        }
-        Species::Wolf => {
-            let fur = [156, 164, 178, 255];
-            let light = [212, 218, 226, 255];
-            c.fill_rect(4, 7, 8, 4, fur);
-            c.fill_rect(5, 9, 6, 2, light);
-            c.fill_rect(11, 5, 4, 3, fur);
-            c.set(11, 4, fur); // Ear
-            c.set(13, 5, [245, 210, 75, 255]); // Glowing eye
-            c.fill_rect(2, 6 + step, 2, 2, fur); // Tail
-            c.fill_rect(5 + step, 11, 1, 3, fur);
-            c.fill_rect(10 - step, 11, 1, 3, fur);
-        }
-        Species::Bear => {
-            let fur = [104, 58, 34, 255];
-            let snout = [165, 116, 76, 255];
-            c.fill_rect(3, 5, 10, 7, fur);
-            c.fill_rect(11, 4, 4, 4, fur);
-            c.set(11, 3, fur); // Round ear
-            c.fill_rect(14, 6, 2, 2, snout);
-            c.set(13, 5, [20, 18, 18, 255]);
+            let fur = rgba(136, 94, 70);
+            let hi = rgba(182, 128, 98);
+            let bristle = rgba(62, 42, 34);
+            let belly = rgba(182, 130, 104);
+            let snout = rgba(228, 164, 152);
+            let tusk = rgba(248, 242, 226);
+            let hoof = rgba(62, 44, 36);
+            let eye = rgba(28, 22, 18);
+            // Stubby legs.
             c.fill_rect(4 + step, 12, 2, 2, fur);
             c.fill_rect(10 - step, 12, 2, 2, fur);
+            c.set(4 + step, 13, hoof);
+            c.set(10 - step, 13, hoof);
+            // Low, heavy body with a bristled spine.
+            c.fill_rect(3, 7, 10, 5, fur);
+            c.fill_rect(4, 7, 8, 1, hi);
+            c.fill_rect(4, 10, 8, 2, belly);
+            for x in [4, 6, 8, 10] {
+                c.set(x, 6, bristle);
+            }
+            c.set(5, 5, bristle);
+            c.set(9, 5, bristle);
+            // Head, snout, tusk and ear.
+            c.fill_rect(11, 6, 4, 4, fur);
+            c.fill_rect(11, 6, 4, 1, hi);
+            c.set(11, 5, fur);
+            c.set(12, 5, bristle);
+            c.fill_rect(14, 8, 2, 2, snout);
+            c.set(15, 8, shade(snout, 0.82));
+            c.set(12, 8, eye);
+            c.set(13, 9, tusk);
+            c.set(14, 10, tusk);
+            // Curly tail.
+            c.set(2, 7, fur);
+            c.set(2, 6, hi);
+        }
+        Species::Wolf => {
+            let fur = rgba(150, 158, 172);
+            let hi = rgba(210, 218, 230);
+            let dk = rgba(98, 106, 122);
+            let belly = rgba(228, 234, 242);
+            let paw = rgba(72, 74, 84);
+            let eye = rgba(250, 208, 74);
+            let nose = rgba(38, 34, 34);
+            // Long legs and dark paws.
+            c.fill_rect(4 + step, 10, 1, 4, dk);
+            c.set(4 + step, 13, paw);
+            c.fill_rect(10 - step, 10, 1, 4, dk);
+            c.set(10 - step, 13, paw);
+            // Lean body with a bright dorsal rim.
+            c.fill_rect(3, 7, 9, 4, fur);
+            c.fill_rect(3, 7, 8, 1, hi);
+            c.fill_rect(4, 9, 6, 1, belly);
+            c.fill_rect(10, 6, 2, 4, fur);
+            c.set(10, 6, hi);
+            // Head, pointed ears, pale muzzle.
+            c.fill_rect(11, 4, 4, 3, fur);
+            c.set(11, 3, dk);
+            c.set(13, 3, dk);
+            c.set(12, 4, hi);
+            c.fill_rect(14, 5, 2, 1, belly);
+            c.set(15, 5, nose);
+            c.set(13, 4, eye);
+            // Bushy tail, angled up.
+            c.fill_rect(2, 5, 2, 3, fur);
+            c.set(2, 5, hi);
+            c.set(2, 7, dk);
+        }
+        Species::Bear => {
+            let fur = rgba(134, 90, 56);
+            let hi = rgba(176, 122, 76);
+            let dk = rgba(88, 54, 34);
+            let belly = rgba(160, 108, 68);
+            let muzzle = rgba(182, 136, 96);
+            let eye = rgba(28, 22, 18);
+            // Thick legs and paws.
+            c.fill_rect(3 + step, 11, 2, 3, dk);
+            c.fill_rect(9 - step, 11, 2, 3, dk);
+            c.set(4 + step, 13, shade(dk, 0.72));
+            c.set(9 - step, 13, shade(dk, 0.72));
+            // Bulky body with a shoulder hump.
+            c.fill_rect(2, 5, 11, 7, fur);
+            c.fill_rect(3, 5, 9, 1, hi);
+            c.fill_rect(5, 3, 6, 2, fur);
+            c.fill_rect(6, 3, 4, 1, hi);
+            c.fill_rect(4, 9, 8, 3, belly);
+            // Round head, ears, muzzle and eye.
+            c.fill_rect(11, 5, 4, 4, fur);
+            c.set(11, 4, dk);
+            c.set(14, 4, dk);
+            c.fill_rect(14, 7, 2, 2, muzzle);
+            c.set(15, 8, dk);
+            c.set(13, 6, eye);
         }
         Species::Eagle => {
-            let wing = [128, 78, 38, 255];
-            let dark = [86, 50, 26, 255];
-            let tip = [242, 238, 226, 255];
-            c.fill_rect(5, 7, 7, 3, wing); // Feathered body
-            c.fill_rect(11, 6, 3, 2, tip); // Crisp white eagle head
-            c.set(14, 7, [245, 195, 50, 255]); // Golden beak
-            c.fill_rect(3, 8, 2, 2, tip); // White tail feathers
+            let body = rgba(104, 66, 36);
+            let wing = rgba(136, 88, 46);
+            let hi = rgba(182, 128, 74);
+            let dk = rgba(76, 46, 24);
+            let white = rgba(248, 246, 238);
+            let gold = rgba(246, 198, 58);
+            let eye = rgba(36, 30, 24);
+            // White tail fans behind the body.
+            c.fill_rect(4, 8, 3, 2, white);
+            c.set(3, 9, shade(white, 0.86));
+            // Body and white head.
+            c.fill_rect(7, 7, 4, 4, body);
+            c.set(7, 7, hi);
+            c.fill_rect(11, 7, 3, 3, white);
+            c.set(12, 7, [255, 255, 255, 255]);
+            c.set(14, 8, gold);
+            c.set(13, 8, eye);
+            // Two-frame wing beat: high sweep vs. downstroke.
             if frame == 0 {
-                // Wings swept high
-                c.fill_rect(6, 3, 3, 4, wing);
-                c.fill_rect(9, 4, 2, 3, dark);
-                c.set(6, 2, dark);
+                c.fill_rect(6, 4, 3, 4, wing);
+                c.fill_rect(5, 2, 2, 3, hi);
+                c.fill_rect(9, 4, 2, 3, dk);
+                c.set(4, 2, dk);
+                c.set(8, 6, dk);
             } else {
-                // Wings sweeping down
-                c.fill_rect(6, 9, 3, 4, wing);
-                c.fill_rect(9, 9, 2, 3, dark);
-                c.set(6, 13, dark);
+                c.fill_rect(6, 8, 3, 5, wing);
+                c.fill_rect(5, 10, 2, 3, hi);
+                c.fill_rect(9, 8, 2, 4, dk);
+                c.set(4, 12, dk);
+                c.set(8, 12, dk);
             }
         }
         Species::Fish => {
-            let body = [78, 198, 232, 255];
-            let fin = [150, 235, 248, 255];
-            c.fill_rect(5, 6, 7, 4, body);
-            c.fill_rect(7, 5, 3, 1, fin);
-            c.set(10, 7, [22, 22, 28, 255]);
-            c.fill_rect(3, 6 + step, 2, 3, fin);
+            let body = rgba(74, 194, 230);
+            let hi = rgba(158, 240, 252);
+            let dk = rgba(42, 124, 168);
+            let fin = rgba(132, 228, 246);
+            let belly = rgba(214, 250, 254);
+            let eye = rgba(24, 26, 36);
+            // Forked tail shifts with the swim cycle.
+            c.set(3, 5 + step, fin);
+            c.set(2, 6 + step, dk);
+            c.set(3, 7 + step, fin);
+            c.set(2, 8 + step, dk);
+            c.set(3, 9 + step, fin);
+            // Round body, bright back and pale belly.
+            c.fill_rect(4, 6, 9, 5, body);
+            c.fill_rect(5, 6, 7, 1, hi);
+            c.fill_rect(5, 10, 7, 1, belly);
+            c.set(4, 6, dk);
+            c.set(4, 10, dk);
+            // Dorsal fin, gill line and eye.
+            c.fill_rect(7, 4, 3, 2, fin);
+            c.set(7, 3, hi);
+            c.set(9, 8, dk);
+            c.set(11, 8, eye);
+            c.set(11, 7, [255, 255, 255, 255]);
+            // Pectoral fin.
+            c.set(7, 9, fin);
+            c.set(8, 9, fin);
         }
     }
     c.apply_outline(outline);
@@ -1752,27 +1972,49 @@ fn make_humanoid_sprite(
     };
 
     let step = if frame == 0 { 0 } else { 1 };
-    let pants = if tier == 4 {
-        [210, 220, 234, 255]
+    // Trousers stay clearly lighter than the outline at tiny sizes; the old
+    // near-black legs merged with the shadow under the sprite.
+    let pants = match tier {
+        0 => [128, 92, 62, 255],
+        1 => [108, 90, 70, 255],
+        2 => [82, 80, 92, 255],
+        3 => [74, 88, 106, 255],
+        _ => [212, 222, 236, 255],
+    };
+    let boots = if tier == 4 {
+        [178, 190, 208, 255]
     } else {
-        [62, 54, 50, 255]
+        [74, 58, 48, 255]
     };
 
     // Legs (animated walk!)
     c.fill_rect(5 + step, 15, 2, 5, pants);
     c.fill_rect(9 - step, 15, 2, 5, pants);
+    // A one-pixel highlight on the leading leg keeps the stride readable.
+    c.set(5 + step, 16, shade(pants, 1.2));
+    c.set(9 - step, 17, shade(pants, 0.82));
+    c.set(5 + step, 19, boots);
+    c.set(9 - step, 19, boots);
 
     // Torso / Coat / Armor
     c.fill_rect(4, 9, 8, 6, tunic);
     c.fill_rect(4, 12, 8, 1, trim); // Belt / Sash
     c.fill_rect(7, 9, 2, 4, trim); // Collar / Trim
+    // Warm shoulder rim and belt buckle.
+    c.set(4, 9, shade(tunic, 1.2));
+    c.set(11, 9, shade(tunic, 1.2));
+    c.set(7, 12, shade(trim, 1.24));
 
     // Arms (animated swing)
     c.fill_rect(2, 10 + step, 2, 4, skin);
     c.fill_rect(12, 10 + (1 - step), 2, 4, skin);
+    c.set(2, 10 + step, shade(skin, 1.12));
 
-    // Head
+    // Head with a lit brow and readable eyes.
     c.fill_rect(5, 3, 6, 6, skin);
+    c.fill_rect(5, 3, 6, 1, shade(skin, 1.1));
+    c.set(5, 6, shade(skin, 0.86));
+    c.set(10, 6, shade(skin, 0.86));
     c.set(6, 6, [25, 25, 30, 255]); // Left eye
     c.set(9, 6, [25, 25, 30, 255]); // Right eye
 
@@ -1784,11 +2026,17 @@ fn make_humanoid_sprite(
         c.set(6, 4, [185, 248, 255, 255]); // Visor shine
     } else if let Some(hcol) = hat {
         c.fill_rect(4, 2, 8, 3, hcol);
+        c.set(5, 2, shade(hcol, 1.16));
+        c.set(4, 4, shade(hcol, 0.82));
         if cult == CultureStyle::Sunstone && tier == 1 {
-            c.fill_rect(5, 1, 6, 2, hcol);
+            c.fill_rect(5, 2, 6, 2, hcol);
+            c.set(6, 2, shade(hcol, 1.16));
         }
     } else {
         c.fill_rect(5, 2, 6, 2, hair);
+        c.fill_rect(4, 2, 1, 3, hair);
+        c.fill_rect(11, 2, 1, 3, hair);
+        c.set(6, 2, shade(hair, 1.35));
         c.set(4, 4, hair);
         c.set(11, 4, hair);
     }
@@ -2622,6 +2870,16 @@ fn building_palette(
     };
 
     let (wall, wall_dark, wall_light) = match material {
+        BuildingMaterial::Hide => (
+            mix(rgba(206, 178, 138), culture_wall, 0.10),
+            rgba(126, 96, 68),
+            rgba(238, 220, 184),
+        ),
+        BuildingMaterial::Wattle => (
+            mix(culture_wall, rgba(156, 116, 74), 0.52),
+            rgba(96, 70, 48),
+            mix(culture_wall, rgba(196, 164, 118), 0.45),
+        ),
         BuildingMaterial::Thatch => (
             mix(culture_wall, rgba(168, 122, 68), 0.25),
             shade(culture_wall, 0.62),
@@ -2646,6 +2904,8 @@ fn building_palette(
         BuildingMaterial::SteelGlass => (rgba(92, 106, 120), rgba(54, 64, 78), rgba(128, 180, 198)),
     };
     let roof = match material {
+        BuildingMaterial::Hide => rgba(158, 122, 84),
+        BuildingMaterial::Wattle => rgba(182, 148, 84),
         BuildingMaterial::Thatch => rgba(178, 146, 84),
         BuildingMaterial::Timber => culture_roof,
         BuildingMaterial::Brick => mix(culture_roof, rgba(164, 84, 60), 0.48),
@@ -2669,8 +2929,18 @@ fn building_palette(
         wood_dark: rgba(68, 44, 28),
         stone: rgba(118, 118, 120),
         metal: rgba(118, 130, 144),
-        glass: rgba(102, 188, 216),
-        glass_hi: rgba(190, 244, 255),
+        // Primitive shelters have no panes at all. These dark smoke-hole
+        // colours keep any shared helper from leaking cyan glass into era 0/1.
+        glass: if material.is_primitive() {
+            rgba(52, 42, 34)
+        } else {
+            rgba(102, 188, 216)
+        },
+        glass_hi: if material.is_primitive() {
+            rgba(86, 68, 50)
+        } else {
+            rgba(190, 244, 255)
+        },
         trim: match wealth {
             WealthTier::Humble => shade(wall_dark, 0.92),
             WealthTier::Comfortable => rgba(214, 180, 92),
@@ -2707,6 +2977,32 @@ fn clad_walls(
                 .wrapping_add((y as u32).wrapping_mul(13))
                 .wrapping_add(seed);
             let col = match material {
+                BuildingMaterial::Hide => {
+                    // Stretched hide: pale panels, sinew seams and small
+                    // stitch holes rather than masonry courses.
+                    if xi % 5 == 0 {
+                        pal.wood_dark
+                    } else if yi % 4 == 0 {
+                        pal.wall_dark
+                    } else if h % 19 == 0 {
+                        pal.wall_light
+                    } else {
+                        wall
+                    }
+                }
+                BuildingMaterial::Wattle => {
+                    // Mud daub over woven wattle: irregular daub blobs with a
+                    // visible weave line every few rows.
+                    if yi % 6 == 3 {
+                        pal.wall_dark
+                    } else if (xi + (yi / 2) * 3) % 7 == 0 {
+                        pal.wood_dark
+                    } else if h % 17 == 0 {
+                        pal.wall_light
+                    } else {
+                        wall
+                    }
+                }
                 BuildingMaterial::Thatch => {
                     if yi % 3 == 0 {
                         pal.wall_dark
@@ -2787,6 +3083,25 @@ fn clad_roof(
             }
             let (xi, yi) = (x as i32, y as i32);
             let col = match material {
+                BuildingMaterial::Hide => {
+                    if yi % 5 == 2 {
+                        pal.roof_dark
+                    } else if xi % 6 == 0 {
+                        pal.wall_light
+                    } else {
+                        roof
+                    }
+                }
+                BuildingMaterial::Wattle => {
+                    // Shaggy thatch bundles: alternating straw bands.
+                    if yi % 3 == 0 {
+                        pal.roof_dark
+                    } else if (xi + (yi / 3)) % 3 == 0 {
+                        pal.roof_hi
+                    } else {
+                        roof
+                    }
+                }
                 BuildingMaterial::Thatch => {
                     if yi % 2 == 0 {
                         pal.roof_dark
@@ -3065,6 +3380,658 @@ fn draw_greenhouse_frame(c: &mut PixelCanvas, pal: &BuildingPalette) {
 
 // --- Building composites ----------------------------------------------------
 
+// --- Primitive architecture -------------------------------------------------
+// Stone & Fire and Agriculture have their own atlas rows (`Hide` and
+// `Wattle`). Both route through this section before any modern draw helper is
+// reached, so a tent can never accidentally inherit plaster, glazing or a
+// masonry chimney from the shared cottage code.
+
+/// Bresenham line used by pole frames, guy ropes and wattle sticks.
+fn px_line(c: &mut PixelCanvas, x0: i32, y0: i32, x1: i32, y1: i32, col: [u8; 4]) {
+    let dx = (x1 - x0).abs();
+    let sx = if x0 < x1 { 1 } else { -1 };
+    let dy = -(y1 - y0).abs();
+    let sy = if y0 < y1 { 1 } else { -1 };
+    let mut err = dx + dy;
+    let (mut x, mut y) = (x0, y0);
+    loop {
+        c.set(x, y, col);
+        if x == x1 && y == y1 {
+            break;
+        }
+        let e2 = err * 2;
+        if e2 >= dy {
+            err += dy;
+            x += sx;
+        }
+        if e2 <= dx {
+            err += dx;
+            y += sy;
+        }
+    }
+}
+
+/// Conical hide tent with crossed poles, guy ropes and a folded entrance flap.
+fn draw_hide_tent(
+    c: &mut PixelCanvas,
+    cx: i32,
+    base_y: i32,
+    half_w: i32,
+    height: i32,
+    pal: &BuildingPalette,
+    _seed: u32,
+    flap_open: bool,
+) {
+    let hide = pal.wall;
+    let dark = pal.wall_dark;
+    let light = pal.wall_light;
+    let apex_y = base_y - height;
+
+    // Poles first so their tips read above the canopy.
+    px_line(c, cx, apex_y - 4, cx - half_w - 3, base_y + 1, pal.wood_dark);
+    px_line(c, cx, apex_y - 4, cx + half_w + 3, base_y + 1, pal.wood_dark);
+
+    for i in 0..height {
+        let y = apex_y + i;
+        let half = ((i as f32 / height.max(1) as f32) * half_w as f32).round() as i32;
+        for x in (cx - half)..=(cx + half) {
+            let body = if x < cx - half / 2 {
+                light
+            } else if x > cx + half / 2 {
+                dark
+            } else {
+                hide
+            };
+            let col = if (x + y * 3) % 11 == 0 { dark } else { body };
+            c.set(x, y, col);
+        }
+    }
+
+    // Ragged hide hem and ground pegs.
+    for x in (cx - half_w)..=(cx + half_w) {
+        if x % 3 == 0 {
+            c.set(x, base_y + 1, shade(hide, 0.82));
+        }
+    }
+    for x in [cx - half_w - 3, cx + half_w + 3] {
+        c.set(x, base_y + 1, pal.wood_dark);
+        px_line(c, cx, apex_y + 2, x, base_y, shade(pal.wood, 0.86));
+    }
+    // Smoke hole.
+    c.fill_rect(cx - 1, apex_y, 2, 1, rgba(48, 38, 30));
+    c.set(cx + 2, apex_y - 1, dark);
+
+    if flap_open {
+        let dh = (height as f32 * 0.42) as i32;
+        for i in 0..dh {
+            let half = (i as f32 / dh.max(1) as f32 * 2.4) as i32;
+            c.fill_rect(cx - half, base_y - dh + i, half * 2 + 1, 1, rgba(44, 34, 28));
+        }
+        c.fill_rect(cx + 2, base_y - dh, 2, 3, light);
+    }
+}
+
+/// Rounded brush/twig dome shelter.
+fn draw_brush_hut(c: &mut PixelCanvas, cx: i32, base_y: i32, r: i32, h: i32, pal: &BuildingPalette) {
+    for i in 0..h {
+        let t = (i as f32 + 1.0) / h.max(1) as f32;
+        let half = (r as f32 * (t * std::f32::consts::FRAC_PI_2).sin()).round() as i32;
+        let y = base_y - h + i;
+        let body = if i % 3 == 0 { pal.wall_dark } else { pal.wall };
+        c.fill_rect(cx - half, y, half * 2 + 1, 1, body);
+    }
+    for k in [-5, -2, 1, 4] {
+        px_line(c, cx + k, base_y, cx + k / 2, base_y - h + 2, pal.wood_dark);
+    }
+    c.fill_rect(cx - 2, base_y - 4, 4, 4, rgba(44, 34, 28));
+    c.set(cx - 1, base_y - 5, pal.wood);
+}
+
+/// Slanted hide lean-to braced on two forked poles.
+fn draw_lean_to(c: &mut PixelCanvas, cx: i32, base_y: i32, w: i32, h: i32, pal: &BuildingPalette) {
+    let left = cx - w / 2;
+    for i in 0..h {
+        let x = left - i / 3;
+        let y = base_y - h + i;
+        let col = if i % 4 == 0 { pal.wall_dark } else { pal.wall };
+        c.fill_rect(x, y, w, 1, col);
+    }
+    let top_x = left - (h - 1) / 3;
+    px_line(c, top_x, base_y - h, left + 1, base_y, pal.wood_dark);
+    px_line(c, top_x + w - 1, base_y - h, left + w, base_y, pal.wood_dark);
+    c.fill_rect(top_x - 1, base_y - h - 1, 3, 1, pal.wood);
+    c.fill_rect(top_x + w - 2, base_y - h - 1, 3, 1, pal.wood);
+    // Pegged windward edge.
+    for x in (top_x..top_x + w).step_by(4) {
+        c.set(x, base_y - h + 1, pal.wall_light);
+    }
+    c.set(left + w - 2, base_y + 1, pal.wood_dark);
+}
+
+/// Sunken earth lodge / dugout with a stone kerb and low entry.
+fn draw_dugout(c: &mut PixelCanvas, cx: i32, base_y: i32, pal: &BuildingPalette) {
+    for i in 0..7 {
+        let half = 9 - (i * i) / 12;
+        let y = base_y - 7 + i;
+        c.fill_rect(cx - half, y, half * 2 + 1, 1, shade(pal.wall, 0.88 - i as f32 * 0.02));
+    }
+    for x in (cx - 9..cx + 10).step_by(2) {
+        c.set(x, base_y, pal.stone);
+    }
+    c.fill_rect(cx - 3, base_y - 4, 6, 4, rgba(40, 32, 26));
+    c.fill_rect(cx - 2, base_y - 3, 4, 1, rgba(64, 50, 40));
+}
+
+/// Stone-ringed cooking fire. The oldest and most legible Stone Age marker.
+fn draw_fire_pit(c: &mut PixelCanvas, cx: i32, base_y: i32, pal: &BuildingPalette, big: bool) {
+    let r = if big { 6 } else { 4 };
+    for i in 0..12 {
+        let a = i as f32 / 12.0 * std::f32::consts::TAU;
+        let x = cx + (a.cos() * r as f32) as i32;
+        let y = base_y + (a.sin() * (r as f32 * 0.55)) as i32;
+        c.set(x, y, if i % 2 == 0 { pal.stone } else { shade(pal.stone, 0.74) });
+    }
+    c.fill_rect(cx - r + 1, base_y - 1, r * 2 - 1, 2, rgba(64, 50, 40));
+    c.fill_rect(cx - 4, base_y - 2, 9, 1, pal.wood);
+    c.fill_rect(cx - 2, base_y - 3, 5, 1, pal.wood_dark);
+    c.fill_circle(cx, base_y - 4, if big { 3 } else { 2 }, rgba(236, 104, 36));
+    c.fill_circle(cx, base_y - 5, if big { 2 } else { 1 }, rgba(255, 206, 78));
+    c.set(cx, base_y - 8, rgba(255, 246, 172));
+    c.set(cx + 2, base_y - 7, rgba(238, 112, 34));
+}
+
+/// Frame of poles with hanging meat strips or herb bundles.
+fn draw_drying_rack(
+    c: &mut PixelCanvas,
+    x: i32,
+    base_y: i32,
+    w: i32,
+    h: i32,
+    pal: &BuildingPalette,
+    herbs: bool,
+) {
+    c.fill_rect(x, base_y - h, 1, h, pal.wood_dark);
+    c.fill_rect(x + w, base_y - h, 1, h, pal.wood_dark);
+    c.fill_rect(x, base_y - h, w + 1, 1, pal.wood);
+    for k in 0..(w / 3).max(1) {
+        let sx = x + 2 + k * 3;
+        let col = if herbs {
+            pal.leaf
+        } else {
+            rgba(154, 72, 58)
+        };
+        c.fill_rect(sx, base_y - h + 1, 2, 4 + (k % 2) as i32, col);
+        if herbs {
+            c.set(sx, base_y - h + 6 + (k % 2) as i32, shade(col, 1.2));
+        }
+    }
+    c.fill_rect(x, base_y, w + 1, 1, shade(pal.stone, 0.8));
+}
+
+/// Low brush fence used around fields, huts and stock.
+fn draw_fence(c: &mut PixelCanvas, x: i32, base_y: i32, w: i32, pal: &BuildingPalette) {
+    for px in (x..=x + w).step_by(4) {
+        c.fill_rect(px, base_y - 4, 1, 4, pal.wood_dark);
+        c.set(px, base_y - 5, pal.wood);
+    }
+    c.fill_rect(x, base_y - 3, w + 1, 1, pal.wood);
+    c.fill_rect(x, base_y - 1, w + 1, 1, shade(pal.wood, 0.84));
+}
+
+/// Ring of fieldstones, optionally ringed tightly around a fire.
+fn draw_stone_ring(c: &mut PixelCanvas, cx: i32, cy: i32, r: i32, pal: &BuildingPalette) {
+    for i in 0..14 {
+        let a = i as f32 / 14.0 * std::f32::consts::TAU;
+        let x = cx + (a.cos() * r as f32) as i32;
+        let y = cy + (a.sin() * (r as f32 * 0.5)) as i32;
+        c.fill_rect(x, y, 2, 1, if i % 3 == 0 { shade(pal.stone, 1.1) } else { pal.stone });
+    }
+}
+
+/// Painted clan totem / calendar pole.
+fn draw_totem(c: &mut PixelCanvas, x: i32, base_y: i32, pal: &BuildingPalette, tall: bool) {
+    let h = if tall { 16 } else { 11 };
+    c.fill_rect(x, base_y - h, 2, h, pal.wood);
+    c.fill_rect(x, base_y - h, 1, h, shade(pal.wood, 1.14));
+    for (k, col) in [pal.accent, pal.trim, pal.accent].iter().enumerate() {
+        c.fill_rect(x, base_y - h + 2 + k as i32 * 4, 2, 2, *col);
+    }
+    c.fill_rect(x - 1, base_y - h - 1, 4, 2, pal.wood_dark);
+    c.set(x, base_y - h, pal.lit);
+}
+
+/// Stacked stone cairn used as a trail marker or signal platform.
+fn draw_cairn(c: &mut PixelCanvas, cx: i32, base_y: i32, pal: &BuildingPalette) {
+    for row in 0..4 {
+        let half = 5 - row;
+        let y = base_y - 2 - row * 2;
+        c.fill_rect(cx - half, y, half * 2 + 1, 2, if row % 2 == 0 { pal.stone } else { shade(pal.stone, 0.84) });
+    }
+    c.fill_rect(cx - 1, base_y - 11, 3, 1, pal.stone);
+}
+
+/// Knapping boulder, antler hammer and a scatter of flint flakes.
+fn draw_knapping_stone(c: &mut PixelCanvas, x: i32, base_y: i32, pal: &BuildingPalette) {
+    c.fill_circle(x, base_y - 2, 3, shade(pal.stone, 0.92));
+    c.fill_circle(x - 1, base_y - 3, 2, shade(pal.stone, 1.08));
+    c.set(x + 2, base_y - 4, pal.wood);
+    c.set(x + 3, base_y - 5, pal.wall_light);
+    for (dx, dy) in [(-5, 0), (-4, -1), (4, 0), (6, -1), (1, 1)] {
+        c.set(x + dx, base_y + dy, rgba(214, 214, 206));
+    }
+}
+
+/// Clan charm/bone pole beside a seer's tent.
+fn draw_charm_pole(c: &mut PixelCanvas, x: i32, base_y: i32, pal: &BuildingPalette) {
+    c.fill_rect(x, base_y - 13, 1, 13, pal.wood_dark);
+    c.fill_rect(x, base_y - 14, 3, 1, pal.wood);
+    for k in 0..3 {
+        let y = base_y - 11 + k * 3;
+        c.fill_rect(x + 1, y, 2, 1, pal.wall_light);
+        c.set(x + 2, y + 1, pal.accent);
+    }
+    c.set(x, base_y - 15, pal.trim);
+}
+
+/// Hide awning on four poles: the first market / meeting shelter.
+fn draw_hide_awning(c: &mut PixelCanvas, cx: i32, base_y: i32, w: i32, h: i32, pal: &BuildingPalette) {
+    let left = cx - w / 2;
+    c.fill_rect(left, base_y - 3, 1, 3, pal.wood_dark);
+    c.fill_rect(left + w - 1, base_y - 3, 1, 3, pal.wood_dark);
+    c.fill_rect(left + 1, base_y - h, 1, h - 2, pal.wood_dark);
+    c.fill_rect(left + w - 2, base_y - h, 1, h - 2, pal.wood_dark);
+    for i in 0..4 {
+        c.fill_rect(left + i, base_y - h - 1 + i, w - i * 2, 1, if i % 2 == 0 { pal.wall } else { pal.wall_dark });
+    }
+    for k in 0..(w / 4).max(1) {
+        c.fill_rect(left + 2 + k * 4, base_y - h + 4, 2, 3, pal.accent);
+    }
+}
+
+/// Woven basket / grain bundle.
+fn draw_basket(c: &mut PixelCanvas, x: i32, base_y: i32, pal: &BuildingPalette) {
+    c.fill_rect(x, base_y - 4, 5, 4, pal.wood);
+    c.fill_rect(x, base_y - 4, 5, 1, pal.wood_dark);
+    c.fill_rect(x + 1, base_y - 5, 3, 1, pal.crop_b);
+    c.set(x + 2, base_y - 6, pal.crop_b);
+    for k in 0..3 {
+        c.set(x + k, base_y - 3, shade(pal.wood, 1.2));
+    }
+}
+
+/// Bundled hides / butchered meat hung from a tripod.
+fn draw_hide_bundle(c: &mut PixelCanvas, cx: i32, base_y: i32, pal: &BuildingPalette) {
+    px_line(c, cx - 4, base_y, cx, base_y - 9, pal.wood_dark);
+    px_line(c, cx + 4, base_y, cx, base_y - 9, pal.wood_dark);
+    c.fill_rect(cx - 3, base_y - 8, 6, 2, pal.wall);
+    c.fill_rect(cx - 2, base_y - 6, 4, 3, rgba(150, 70, 58));
+    c.fill_rect(cx - 2, base_y - 6, 4, 1, rgba(190, 96, 74));
+}
+
+/// Small cultivated plot with earth rows, sprouts and a brush fence.
+fn draw_primitive_field(
+    c: &mut PixelCanvas,
+    pal: &BuildingPalette,
+    wealth: WealthTier,
+    _seed: u32,
+    fence: bool,
+) {
+    c.fill_rect(3, 10, 22, 14, shade(pal.soil, 0.78));
+    c.fill_rect(4, 11, 20, 12, pal.soil);
+    for row in 0..4 {
+        let y = 12 + row * 3;
+        c.fill_rect(5, y + 1, 18, 1, shade(pal.soil, 0.6));
+        let crop = if (row + wealth.index() as i32) % 2 == 0 {
+            pal.crop_a
+        } else {
+            pal.crop_b
+        };
+        c.fill_rect(5, y, 18, 2, crop);
+        for gx in (5..22).step_by(3) {
+            c.set(gx, y, shade(crop, 1.2));
+            c.set(gx + 1, y + 1, pal.leaf);
+        }
+    }
+    if fence {
+        draw_fence(c, 3, 9, 21, pal);
+        draw_fence(c, 3, 25, 21, pal);
+    } else {
+        for x in (4..25).step_by(6) {
+            c.set(x, 24, pal.stone);
+        }
+    }
+    // Digging stick and a seed basket keep it visibly worked land.
+    c.fill_rect(24, 8, 1, 8, pal.wood_dark);
+    c.set(24, 7, pal.stone);
+    draw_basket(c, 2, 20, pal);
+}
+
+/// Round wattle-and-daub hut with a conical thatch roof.
+fn draw_wattle_hut(
+    c: &mut PixelCanvas,
+    cx: i32,
+    base_y: i32,
+    half_w: i32,
+    wall_h: i32,
+    roof_h: i32,
+    pal: &BuildingPalette,
+    seed: u32,
+    door: bool,
+) {
+    let material = BuildingMaterial::Wattle;
+    for i in 0..wall_h {
+        let t = (i as f32 + 1.0) / wall_h.max(1) as f32;
+        let half = if t < 0.3 {
+            (half_w as f32 * (0.72 + 0.28 * t / 0.3)).round() as i32
+        } else {
+            half_w
+        };
+        c.fill_rect(cx - half, base_y - wall_h + i, half * 2 + 1, 1, pal.wall);
+    }
+    clad_walls(c, pal.wall, pal, material, seed);
+    // Dark base course of packed earth.
+    c.fill_rect(cx - half_w, base_y - 1, half_w * 2 + 1, 1, shade(pal.stone, 0.78));
+
+    let eave_y = base_y - wall_h + 1;
+    for i in 0..roof_h {
+        let t = i as f32 / (roof_h.max(1) - 1) as f32;
+        let half = ((half_w as f32 + 2.5) * (1.0 - t * 0.88)).round() as i32;
+        c.fill_rect(cx - half, eave_y - roof_h + i, half * 2 + 1, 1, pal.roof);
+    }
+    clad_roof(c, pal.roof, pal, material);
+    // Ragged thatch hem.
+    for x in (cx - half_w - 2)..=(cx + half_w + 2) {
+        if x % 2 == 0 {
+            c.set(x, eave_y + 1, pal.roof_dark);
+        }
+    }
+    c.fill_rect(cx - 1, eave_y - roof_h, 2, 1, rgba(48, 38, 30));
+    c.set(cx + 2, eave_y - roof_h - 1, pal.roof_hi);
+
+    if door {
+        c.fill_rect(cx - 2, base_y - 5, 5, 5, rgba(44, 34, 28));
+        c.fill_rect(cx - 1, base_y - 4, 3, 3, rgba(30, 24, 20));
+        c.fill_rect(cx + 3, base_y - 5, 1, 5, pal.wood);
+    }
+}
+
+/// Raised granary on stilts with a conical cap and a ladder.
+fn draw_granary(c: &mut PixelCanvas, x: i32, base_y: i32, w: i32, h: i32, pal: &BuildingPalette) {
+    for sx in [x + 2, x + w - 2] {
+        c.fill_rect(sx, base_y - 5, 1, 5, pal.wood_dark);
+    }
+    c.fill_rect(x, base_y - h, w, h - 5, pal.wall);
+    c.fill_rect(x - 1, base_y - h + 2, w + 2, 1, pal.wall_dark);
+    c.fill_rect(x - 1, base_y - 6, w + 2, 1, pal.wood);
+    for i in 0..4 {
+        let half = w / 2 + 2 - i;
+        c.fill_rect(x + w / 2 - half, base_y - h - 4 + i, half * 2, 1, pal.roof);
+    }
+    c.set(x + w / 2, base_y - h - 5, pal.roof_hi);
+    c.fill_rect(x + w, base_y - h + 2, 1, h - 2, pal.wood);
+    for ry in (base_y - h + 3..base_y - 2).step_by(2) {
+        c.set(x + w - 1, ry, pal.wood_dark);
+    }
+}
+
+/// Stone-lined well with a tiny thatch gable and a bucket rope.
+fn draw_well(c: &mut PixelCanvas, x: i32, base_y: i32, pal: &BuildingPalette) {
+    c.fill_rect(x, base_y - 5, 7, 5, pal.stone);
+    c.fill_rect(x + 1, base_y - 6, 5, 1, shade(pal.stone, 1.12));
+    c.fill_rect(x + 1, base_y - 4, 5, 2, rgba(52, 60, 66));
+    c.fill_rect(x + 1, base_y - 4, 5, 1, rgba(96, 132, 146));
+    c.fill_rect(x, base_y - 11, 1, 6, pal.wood_dark);
+    c.fill_rect(x + 6, base_y - 11, 1, 6, pal.wood_dark);
+    c.fill_rect(x - 1, base_y - 12, 9, 2, pal.roof);
+    c.fill_rect(x, base_y - 13, 7, 1, pal.roof_dark);
+    c.fill_rect(x + 3, base_y - 10, 1, 3, pal.wood);
+    c.set(x + 3, base_y - 7, pal.wood);
+}
+
+/// Thatched market stall with a plank counter and produce baskets.
+fn draw_market_stall(c: &mut PixelCanvas, x: i32, base_y: i32, w: i32, pal: &BuildingPalette, thatch: bool) {
+    c.fill_rect(x, base_y - 7, 1, 7, pal.wood_dark);
+    c.fill_rect(x + w, base_y - 7, 1, 7, pal.wood_dark);
+    let roof = if thatch { pal.roof } else { pal.wall };
+    for i in 0..3 {
+        c.fill_rect(x - 1 + i, base_y - 11 + i, w + 3 - i * 2, 1, if i % 2 == 0 { roof } else { shade(roof, 0.86) });
+    }
+    c.fill_rect(x, base_y - 4, w + 1, 1, pal.wood);
+    c.fill_rect(x + 1, base_y - 3, w - 1, 3, shade(pal.wood, 0.86));
+    draw_basket(c, x + 2, base_y - 4, pal);
+    draw_basket(c, x + w - 4, base_y - 4, pal);
+}
+
+/// Open thatch pavilion: posts, a gable roof and stone seats. Used for the
+/// Agriculture-era academy and council ground.
+fn draw_open_pavilion(c: &mut PixelCanvas, pal: &BuildingPalette) {
+    for x in [4, 8, 19, 23] {
+        c.fill_rect(x, 13, 1, 11, pal.wood_dark);
+        c.fill_rect(x - 1, 23, 3, 1, pal.stone);
+    }
+    c.fill_rect(3, 12, 22, 1, pal.wood);
+    for i in 0..5 {
+        let half = 13 - i;
+        c.fill_rect(14 - half, 7 + i, half * 2, 1, pal.roof);
+    }
+    clad_roof(c, pal.roof, pal, BuildingMaterial::Wattle);
+    c.fill_rect(8, 4, 12, 1, pal.roof_hi);
+    c.fill_rect(13, 3, 2, 1, pal.roof_dark);
+    // Stone seats and a teaching board of stretched hide.
+    c.fill_rect(6, 22, 5, 2, pal.stone);
+    c.fill_rect(17, 22, 5, 2, pal.stone);
+    c.fill_rect(12, 15, 5, 5, pal.wall);
+    c.fill_rect(13, 16, 3, 1, pal.wood_dark);
+    c.fill_rect(13, 18, 3, 1, pal.wood_dark);
+    draw_totem(c, 2, 24, pal, false);
+}
+
+/// Pottery kiln under a lean-to: the first real workshop.
+fn draw_kiln_shed(c: &mut PixelCanvas, pal: &BuildingPalette) {
+    // Open shed: four posts and a thatch awning.
+    for x in [3, 21] {
+        c.fill_rect(x, 11, 1, 13, pal.wood_dark);
+    }
+    c.fill_rect(3, 10, 20, 1, pal.wood);
+    for i in 0..4 {
+        c.fill_rect(2 + i, 7 + i, 22 - i * 2, 1, pal.roof);
+    }
+    clad_roof(c, pal.roof, pal, BuildingMaterial::Wattle);
+    // Dome kiln with a stoke hole and smoke.
+    c.fill_circle(11, 19, 5, pal.wall);
+    c.fill_circle(11, 18, 4, shade(pal.wall, 1.06));
+    c.fill_rect(9, 20, 4, 3, rgba(40, 32, 26));
+    c.fill_rect(10, 20, 2, 2, rgba(236, 126, 46));
+    c.set(11, 13, rgba(150, 150, 150));
+    c.set(12, 12, rgba(180, 180, 180));
+    // Green pots drying beside the kiln.
+    for (px, py) in [(19, 20), (22, 21), (20, 23)] {
+        c.fill_rect(px, py, 2, 2, rgba(166, 98, 62));
+        c.set(px, py - 1, rgba(198, 126, 82));
+    }
+}
+
+/// Longhouse: rectangular wattle walls under a thatched gable.
+fn draw_longhouse(c: &mut PixelCanvas, pal: &BuildingPalette, seed: u32) {
+    c.fill_rect(3, 14, 22, 10, pal.wall);
+    clad_walls(c, pal.wall, pal, BuildingMaterial::Wattle, seed);
+    // Gable roof.
+    for i in 0..6 {
+        let half = 13 - i;
+        c.fill_rect(14 - half, 8 + i, half * 2, 1, pal.roof);
+    }
+    clad_roof(c, pal.roof, pal, BuildingMaterial::Wattle);
+    c.fill_rect(2, 13, 24, 1, pal.roof_hi);
+    c.fill_rect(2, 23, 24, 1, shade(pal.stone, 0.78));
+    // Door and shuttered smoke openings (no glass).
+    c.fill_rect(12, 18, 5, 6, rgba(44, 34, 28));
+    c.fill_rect(13, 19, 3, 4, rgba(30, 24, 20));
+    for x in [6, 20] {
+        c.fill_rect(x, 16, 3, 2, rgba(54, 42, 32));
+        c.fill_rect(x, 16, 3, 1, pal.wood_dark);
+    }
+    // Gable-end posts.
+    c.fill_rect(3, 14, 1, 10, pal.wood_dark);
+    c.fill_rect(24, 14, 1, 10, pal.wood_dark);
+}
+
+fn draw_stone_age_building(
+    c: &mut PixelCanvas,
+    kind: BuildingKind,
+    pal: &BuildingPalette,
+    wealth: WealthTier,
+    seed: u32,
+) {
+    let base_y = 24;
+    match kind {
+        BuildingKind::Hearth => draw_fire_pit(c, 14, 22, pal, true),
+        BuildingKind::Hut => {
+            match (seed.wrapping_add(wealth.index() as u32)) % 4 {
+                0 => draw_hide_tent(c, 14, base_y, 8, 15, pal, seed, true),
+                1 => draw_lean_to(c, 14, base_y, 17, 14, pal),
+                2 => {
+                    draw_brush_hut(c, 13, base_y, 8, 9, pal);
+                    draw_fire_pit(c, 22, 24, pal, false);
+                }
+                _ => {
+                    draw_dugout(c, 14, base_y, pal);
+                    draw_fire_pit(c, 23, 25, pal, false);
+                }
+            }
+            if wealth >= WealthTier::Comfortable {
+                draw_drying_rack(c, 2, base_y, 7, 9, pal, false);
+            }
+        }
+        BuildingKind::House => {
+            draw_hide_tent(c, 11, base_y, 9, 17, pal, seed, true);
+            draw_lean_to(c, 22, base_y, 9, 9, pal);
+            if wealth >= WealthTier::Comfortable {
+                draw_fence(c, 2, 26, 8, pal);
+            }
+        }
+        BuildingKind::Estate => {
+            draw_hide_tent(c, 14, base_y, 10, 18, pal, seed, true);
+            draw_hide_tent(c, 4, base_y, 4, 8, pal, seed + 3, false);
+            draw_hide_tent(c, 24, base_y, 4, 8, pal, seed + 7, false);
+            draw_banner(c, 26, 6, pal);
+        }
+        BuildingKind::FarmPlot => draw_primitive_field(c, pal, wealth, seed, true),
+        BuildingKind::Barn => {
+            draw_drying_rack(c, 4, base_y, 12, 12, pal, false);
+            draw_hide_bundle(c, 21, base_y, pal);
+            draw_basket(c, 2, 24, pal);
+        }
+        BuildingKind::Clinic => {
+            draw_hide_tent(c, 9, base_y, 6, 12, pal, seed, true);
+            draw_drying_rack(c, 17, base_y, 8, 10, pal, true);
+            draw_fire_pit(c, 22, 25, pal, false);
+        }
+        BuildingKind::Academy => {
+            draw_stone_ring(c, 14, 22, 8, pal);
+            draw_fire_pit(c, 14, 22, pal, true);
+            draw_totem(c, 5, base_y, pal, true);
+            c.fill_rect(20, 22, 4, 2, pal.stone);
+        }
+        BuildingKind::Workshop => {
+            draw_lean_to(c, 12, base_y, 15, 13, pal);
+            draw_knapping_stone(c, 21, 25, pal);
+        }
+        BuildingKind::Lab => {
+            draw_hide_tent(c, 11, base_y, 7, 14, pal, seed, true);
+            draw_charm_pole(c, 21, base_y, pal);
+            draw_fire_pit(c, 23, 25, pal, false);
+        }
+        BuildingKind::Launchpad => {
+            draw_stone_ring(c, 14, 24, 10, pal);
+            draw_cairn(c, 14, base_y, pal);
+            draw_fire_pit(c, 14, 15, pal, true);
+            draw_totem(c, 22, base_y, pal, true);
+        }
+        BuildingKind::Market => {
+            draw_hide_awning(c, 13, base_y, 18, 12, pal);
+            draw_basket(c, 6, 25, pal);
+            draw_basket(c, 20, 25, pal);
+            draw_hide_bundle(c, 13, 25, pal);
+        }
+    }
+}
+
+fn draw_agriculture_building(
+    c: &mut PixelCanvas,
+    kind: BuildingKind,
+    pal: &BuildingPalette,
+    wealth: WealthTier,
+    seed: u32,
+) {
+    let base_y = 25;
+    match kind {
+        BuildingKind::Hearth => {
+            draw_fire_pit(c, 13, 22, pal, true);
+            draw_basket(c, 19, 25, pal);
+        }
+        BuildingKind::Hut => draw_wattle_hut(c, 14, base_y, 7, 9, 8, pal, seed, true),
+        BuildingKind::House => {
+            draw_wattle_hut(c, 10, base_y, 9, 10, 9, pal, seed, true);
+            draw_well(c, 21, base_y, pal);
+            draw_fence(c, 2, 26, 7, pal);
+        }
+        BuildingKind::Estate => {
+            draw_longhouse(c, pal, seed);
+            draw_fence(c, 2, 27, 24, pal);
+            draw_banner(c, 26, 5, pal);
+        }
+        BuildingKind::FarmPlot => {
+            draw_primitive_field(c, pal, wealth, seed, true);
+            draw_granary(c, 4, 13, 6, 7, pal);
+        }
+        BuildingKind::Barn => {
+            draw_granary(c, 6, base_y, 9, 12, pal);
+            draw_basket(c, 18, base_y, pal);
+            draw_basket(c, 23, base_y, pal);
+            draw_fence(c, 17, 26, 8, pal);
+        }
+        BuildingKind::Clinic => {
+            draw_wattle_hut(c, 8, base_y, 6, 8, 7, pal, seed, true);
+            draw_drying_rack(c, 16, base_y, 8, 11, pal, true);
+            draw_basket(c, 24, base_y, pal);
+        }
+        BuildingKind::Academy => draw_open_pavilion(c, pal),
+        BuildingKind::Workshop => draw_kiln_shed(c, pal),
+        BuildingKind::Lab => {
+            draw_wattle_hut(c, 18, base_y, 6, 8, 7, pal, seed, true);
+            draw_stone_ring(c, 7, 22, 5, pal);
+            draw_totem(c, 3, base_y, pal, false);
+            draw_drying_rack(c, 22, base_y, 5, 9, pal, true);
+        }
+        BuildingKind::Launchpad => {
+            draw_stone_ring(c, 14, 24, 10, pal);
+            draw_fire_pit(c, 14, 22, pal, true);
+            draw_totem(c, 23, base_y, pal, true);
+            draw_cairn(c, 5, base_y, pal);
+        }
+        BuildingKind::Market => {
+            draw_market_stall(c, 1, base_y, 10, pal, true);
+            draw_market_stall(c, 15, base_y, 10, pal, false);
+            draw_basket(c, 13, base_y, pal);
+        }
+    }
+}
+
+fn draw_primitive_building(
+    c: &mut PixelCanvas,
+    kind: BuildingKind,
+    pal: &BuildingPalette,
+    material: BuildingMaterial,
+    wealth: WealthTier,
+    seed: u32,
+) {
+    if material.is_stone_age() {
+        draw_stone_age_building(c, kind, pal, wealth, seed);
+    } else {
+        draw_agriculture_building(c, kind, pal, wealth, seed);
+    }
+}
+
 fn make_building_variant(
     kind: BuildingKind,
     material: BuildingMaterial,
@@ -3079,6 +4046,14 @@ fn make_building_variant(
         .wrapping_add(material.index() as u32 * 37)
         .wrapping_add(culture_index(cult) as u32 * 17)
         .wrapping_add(wealth.index() as u32 * 7);
+
+    // Primitive eras take their own art path. No shared modern helper can leak
+    // plaster, glazing, chimneys or framed roofs into these frames.
+    if material.is_primitive() {
+        draw_primitive_building(&mut c, kind, &pal, material, wealth, seed);
+        c.apply_outline(outline);
+        return c;
+    }
 
     match kind {
         BuildingKind::Hearth => draw_hearth_building(&mut c, &pal, material, wealth, seed),
@@ -3920,7 +4895,10 @@ fn draw_launchpad_building(
 ) {
     let modern = material.index() >= BuildingMaterial::Concrete.index();
     let pad = match material {
-        BuildingMaterial::Thatch | BuildingMaterial::Timber => mix(pal.wall, pal.stone, 0.55),
+        BuildingMaterial::Hide
+        | BuildingMaterial::Wattle
+        | BuildingMaterial::Thatch
+        | BuildingMaterial::Timber => mix(pal.wall, pal.stone, 0.55),
         BuildingMaterial::Brick => pal.wall,
         BuildingMaterial::Stone => pal.stone,
         BuildingMaterial::Concrete | BuildingMaterial::SteelGlass => pal.wall,
@@ -4329,8 +5307,8 @@ fn make_humanoid_body_layer(
     c.fill_rect(5 + step, 20, 2, 2, spec.boots);
     c.fill_rect(9 - step, 20, 2, 2, spec.boots);
     // Trouser highlight and foot sole give the legs readable depth.
-    c.set(5 + step, 16, shade(spec.lower, 1.18));
-    c.set(9 - step, 16, shade(spec.lower, 1.18));
+    c.fill_rect(5 + step, 16, 1, 3, shade(spec.lower, 1.22));
+    c.set(9 - step, 16, shade(spec.lower, 1.12));
     c.set(5 + step, 21, shade(spec.boots, 0.7));
     c.set(10 - step, 21, shade(spec.boots, 0.7));
 
@@ -4387,6 +5365,9 @@ fn make_humanoid_body_layer(
     };
     c.fill_rect(tx, 9, tw, 6, base);
     c.fill_rect(tx + 1, 9, tw - 2, 1, light);
+    // Lit outer shoulder edges make the torso read against dark terrain.
+    c.fill_rect(tx, 10, 1, 2, light);
+    c.fill_rect(tx + tw - 1, 10, 1, 2, shade(base, 0.82));
     c.fill_rect(tx, 13, tw, 1, spec.lower);
     c.fill_rect(4, 12, 8, 1, trim);
     // Chest panel / shirt front.
@@ -5334,11 +6315,10 @@ mod tests {
     }
 
     #[test]
-    fn packed_sheet_budgets_fit() {
-        assert!(BUILDING_VARIANT_FRAMES + BUILDING_OVERLAY_FRAMES <= BUILDING_SHEET_FRAMES);
+    fn packed_sheet_budgets_fit() {        assert!(BUILDING_VARIANT_FRAMES + BUILDING_OVERLAY_FRAMES <= BUILDING_SHEET_FRAMES);
         assert!(HUMAN_SHEET_FRAMES <= HUMAN_SHEET_COLS * HUMAN_SHEET_ROWS);
         assert!(GroundDetail::ALL.len() <= DETAIL_SHEET_FRAMES);
-        assert_eq!(BUILDING_VARIANT_FRAMES, 792);
+        assert_eq!(BUILDING_VARIANT_FRAMES, 1056);
         assert_eq!(OUTFIT_VARIANTS, 192);
         assert!(OUTFIT_VARIANTS >= 100);
         assert_eq!(HUMAN_BODY_FRAMES, OUTFIT_VARIANTS * 2);
@@ -5351,6 +6331,141 @@ mod tests {
         assert!(HUMAN_SHEET_FRAMES < HUMAN_SHEET_COLS * HUMAN_SHEET_ROWS);
         assert_eq!(HUMAN_DISASTER_FRAMES, DisasterOverlay::ACTIVE.len());
         assert_eq!(HUMAN_HEAD_FRAMES, 12);
+    }
+
+    /// Opaque pixel count, bbox, distinct colours, near-black and bright
+    /// fractions. Used by the creature readability tests.
+    fn sprite_stats(c: &PixelCanvas) -> (usize, [usize; 4], usize, usize, usize) {
+        let mut min_x = usize::MAX;
+        let mut min_y = usize::MAX;
+        let mut max_x = 0usize;
+        let mut max_y = 0usize;
+        let mut opaque = 0usize;
+        let mut near_black = 0usize;
+        let mut bright = 0usize;
+        let mut colors = std::collections::HashSet::new();
+        for y in 0..c.h {
+            for x in 0..c.w {
+                let i = (y * c.w + x) * 4;
+                if c.data[i + 3] == 0 {
+                    continue;
+                }
+                min_x = min_x.min(x);
+                min_y = min_y.min(y);
+                max_x = max_x.max(x);
+                max_y = max_y.max(y);
+                opaque += 1;
+                colors.insert([c.data[i], c.data[i + 1], c.data[i + 2]]);
+                let luma = 0.2126 * c.data[i] as f32
+                    + 0.7152 * c.data[i + 1] as f32
+                    + 0.0722 * c.data[i + 2] as f32;
+                if luma < 35.0 {
+                    near_black += 1;
+                }
+                if luma >= 90.0 {
+                    bright += 1;
+                }
+            }
+        }
+        let bbox = if opaque == 0 {
+            [0, 0, 0, 0]
+        } else {
+            [min_x, min_y, max_x, max_y]
+        };
+        (opaque, bbox, colors.len(), near_black, bright)
+    }
+
+    #[test]
+    fn every_fauna_kind_is_readable_padded_and_not_a_dark_box() {
+        let kinds = [
+            Species::Deer,
+            Species::Bison,
+            Species::Boar,
+            Species::Wolf,
+            Species::Bear,
+            Species::Eagle,
+            Species::Fish,
+        ];
+        let outline = [54, 42, 42, 255];
+        for &sp in &kinds {
+            let f0 = make_animal_sprite(sp, 0, outline);
+            let f1 = make_animal_sprite(sp, 1, outline);
+            assert!(
+                canvas_diff(&f0, &f1) > 0,
+                "{sp:?} has no visible two-frame animation"
+            );
+            for (frame, canvas) in [f0, f1].into_iter().enumerate() {
+                assert_eq!((canvas.w, canvas.h), (18, 16));
+                let (opaque, bbox, colors, near_black, bright) = sprite_stats(&canvas);
+                assert!(
+                    opaque >= 50,
+                    "{sp:?}/{frame} is nearly empty ({opaque} px)"
+                );
+                // One transparent texel on every edge for clean NEAREST draws.
+                assert!(bbox[0] >= 1, "{sp:?}/{frame} touches the left edge");
+                assert!(bbox[1] >= 1, "{sp:?}/{frame} touches the top edge");
+                assert!(
+                    bbox[2] + 1 < canvas.w,
+                    "{sp:?}/{frame} touches the right edge"
+                );
+                assert!(
+                    bbox[3] + 1 < canvas.h,
+                    "{sp:?}/{frame} touches the bottom edge"
+                );
+                assert!(
+                    colors >= 5,
+                    "{sp:?}/{frame} has only {colors} colours; silhouette lacks separation"
+                );
+                assert!(
+                    near_black * 100 / opaque <= 10,
+                    "{sp:?}/{frame} is a dark blob ({}% near-black)",
+                    near_black * 100 / opaque
+                );
+                assert!(
+                    bright * 100 / opaque >= 25,
+                    "{sp:?}/{frame} lacks a lit rim ({}% bright)",
+                    bright * 100 / opaque
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn legacy_humanoid_frames_are_readable_and_budget_holds() {
+        // The atlas budget must not grow just because the art became more
+        // readable: wildlife textures are 7 species x 2 frames and the packed
+        // humanoid sheet stays inside its fixed 51x16 grid.
+        assert_eq!(HUMAN_SHEET_FRAMES, 499);
+        assert!(HUMAN_SHEET_FRAMES <= HUMAN_SHEET_COLS * HUMAN_SHEET_ROWS);
+        assert!(BUILDING_VARIANT_FRAMES + BUILDING_OVERLAY_FRAMES <= BUILDING_SHEET_FRAMES);
+
+        let outline = [54, 42, 42, 255];
+        for tier in 0..5 {
+            for &cult in &ALL_CULTURES {
+                for frame in 0..2 {
+                    let canvas = make_humanoid_sprite(tier, cult, frame, outline);
+                    let (opaque, bbox, colors, near_black, bright) = sprite_stats(&canvas);
+                    assert!(
+                        opaque > 90,
+                        "humanoid {tier}/{cult:?}/{frame} is empty ({opaque} px)"
+                    );
+                    assert!(bbox[0] >= 1 && bbox[1] >= 1);
+                    assert!(bbox[2] + 1 < canvas.w && bbox[3] + 1 < canvas.h);
+                    assert!(
+                        colors >= 4,
+                        "humanoid {tier}/{cult:?}/{frame} has no colour separation"
+                    );
+                    assert!(
+                        near_black * 100 / opaque <= 10,
+                        "humanoid {tier}/{cult:?}/{frame} is a dark blob"
+                    );
+                    assert!(
+                        bright * 100 / opaque >= 25,
+                        "humanoid {tier}/{cult:?}/{frame} lacks contrast"
+                    );
+                }
+            }
+        }
     }
 
     fn outfit_pixel_signature(canvas: &PixelCanvas) -> u64 {
@@ -5756,6 +6871,82 @@ mod tests {
                             make_building_variant(kind, material, cult, wealth, [0; 4])
                         })
                         .collect();
+                    for i in 0..canvases.len() {
+                        for j in i + 1..canvases.len() {
+                            let diff = canvas_diff(&canvases[i], &canvases[j]);
+                            assert!(
+                                diff > 64,
+                                "{:?} and {:?} collapse at {material:?}/{cult:?}/{wealth:?}: {diff} px",
+                                ALL_BUILDING_KINDS[i],
+                                ALL_BUILDING_KINDS[j]
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn primitive_eras_never_select_modern_frames() {
+        // Cyan glass / sky reflections are the clearest visual marker of a
+        // modern sheet frame. Primitive palettes deliberately have none.
+        fn has_modern_glazing(c: &PixelCanvas) -> bool {
+            c.data.chunks_exact(4).any(|p| {
+                p[3] > 0 && p[2] > 170 && p[1] > 150 && p[2] > p[0].saturating_add(60)
+            })
+        }
+
+        for &kind in &ALL_BUILDING_KINDS {
+            for &era in &[TechEra::StoneAndFire, TechEra::Agriculture] {
+                for &cult in &ALL_CULTURES {
+                    for &wealth in &WealthTier::ALL {
+                        let material = BuildingMaterial::for_building(kind, era, wealth);
+                        assert!(
+                            material.is_primitive(),
+                            "{kind:?} at {era:?}/{wealth:?} escaped to {material:?}"
+                        );
+                        assert!(!material.has_glazing());
+                        assert!(!material.has_chimney());
+                        assert!(!material.has_industrial_roof());
+                        let c = make_building_variant(kind, material, cult, wealth, [0; 4]);
+                        assert!(
+                            !has_modern_glazing(&c),
+                            "{kind:?} at {era:?}/{cult:?}/{wealth:?} leaked modern glazing"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn primitive_shelters_are_distinct_and_atlas_budget_holds() {
+        // Conservative atlas growth: two primitive families add 264 cells, so
+        // the sheet grows from 32x32 to 32x36. Keep 84 cells of headroom.
+        assert!(BUILDING_VARIANT_FRAMES + BUILDING_OVERLAY_FRAMES <= BUILDING_SHEET_FRAMES);
+        assert_eq!(
+            BUILDING_SHEET_FRAMES,
+            BUILDING_SHEET_COLS * BUILDING_SHEET_ROWS
+        );
+        assert!(BUILDING_SHEET_FRAMES - BUILDING_VARIANT_FRAMES >= BUILDING_OVERLAY_FRAMES);
+        assert!(BUILDING_SHEET_FRAMES - (BUILDING_VARIANT_FRAMES + BUILDING_OVERLAY_FRAMES) >= 64);
+
+        for &material in &[BuildingMaterial::Hide, BuildingMaterial::Wattle] {
+            for &cult in &ALL_CULTURES {
+                for &wealth in &WealthTier::ALL {
+                    let canvases: Vec<_> = ALL_BUILDING_KINDS
+                        .iter()
+                        .map(|&kind| make_building_variant(kind, material, cult, wealth, [0; 4]))
+                        .collect();
+                    for (i, c) in canvases.iter().enumerate() {
+                        let px = c.opaque_count();
+                        assert!(
+                            px > 40 && px < 720,
+                            "{:?}/{material:?}/{cult:?}/{wealth:?} uses {px} px",
+                            ALL_BUILDING_KINDS[i]
+                        );
+                    }
                     for i in 0..canvases.len() {
                         for j in i + 1..canvases.len() {
                             let diff = canvas_diff(&canvases[i], &canvases[j]);
@@ -6330,7 +7521,7 @@ mod tests {
         assert_eq!(WealthTier::from_personal_wealth(30.0), WealthTier::Wealthy);
         let early = BuildingMaterial::for_era(TechEra::StoneAndFire, WealthTier::Humble);
         let late = BuildingMaterial::for_era(TechEra::Aerospace, WealthTier::Wealthy);
-        assert_eq!(early, BuildingMaterial::Thatch);
+        assert_eq!(early, BuildingMaterial::Hide);
         assert_eq!(late, BuildingMaterial::SteelGlass);
         assert_eq!(
             BuildingMaterial::for_building(
@@ -6338,8 +7529,24 @@ mod tests {
                 TechEra::StoneAndFire,
                 WealthTier::Humble
             ),
-            BuildingMaterial::Stone
+            BuildingMaterial::Hide
         );
+        // Primitive eras are era-correct for every kind, including the kinds
+        // whose later-era correction would otherwise be concrete/steel.
+        for &kind in &ALL_BUILDING_KINDS {
+            for &wealth in &WealthTier::ALL {
+                assert_eq!(
+                    BuildingMaterial::for_building(kind, TechEra::StoneAndFire, wealth),
+                    BuildingMaterial::Hide,
+                    "{kind:?} escaped the Stone Age material family"
+                );
+                assert_eq!(
+                    BuildingMaterial::for_building(kind, TechEra::Agriculture, wealth),
+                    BuildingMaterial::Wattle,
+                    "{kind:?} escaped the Agriculture material family"
+                );
+            }
+        }
     }
 
     #[test]
@@ -6478,7 +7685,8 @@ mod tests {
 
         let scale = 3;
         let cell = 32 * scale;
-        let mut buf = vec![22u8; 6 * cell * 11 * cell * 3];
+        let cols = BuildingMaterial::ALL.len();
+        let mut buf = vec![22u8; cols * cell * 11 * cell * 3];
         for (ki, &kind) in ALL_BUILDING_KINDS.iter().enumerate() {
             for (mi, &material) in BuildingMaterial::ALL.iter().enumerate() {
                 let c = make_building_variant(
@@ -6490,7 +7698,7 @@ mod tests {
                 );
                 blit_canvas(
                     &mut buf,
-                    6 * cell,
+                    cols * cell,
                     11 * cell,
                     (mi * cell + 4) as i32,
                     (ki * cell + 4) as i32,
@@ -6501,15 +7709,15 @@ mod tests {
             }
         }
         let path = std::env::temp_dir().join("genesis_buildings_preview.ppm");
-        write_ppm(&path, 6 * cell, 11 * cell, &buf);
+        write_ppm(&path, cols * cell, 11 * cell, &buf);
         println!("wrote {}", path.display());
 
-        // Focused industrial/farm matrix: 6 materials across, kind × wealth
-        // down, so every archetype (including humble mine/open field) is
-        // visible side by side for art review.
+        // Focused industrial/farm matrix: every material family across, kind ×
+        // wealth down, so every archetype (including humble mine/open field)
+        // is visible side by side for art review.
         let fscale = 5;
         let fcell = 32 * fscale;
-        let fw = 6 * fcell;
+        let fw = cols * fcell;
         let fh = 6 * fcell;
         let mut fbuf = vec![24u8; fw * fh * 3];
         for row in 0..6 {
