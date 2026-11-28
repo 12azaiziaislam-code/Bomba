@@ -2,6 +2,7 @@ use crate::sim::beings::{BeingsWorld, Personality};
 use crate::sim::brain::Discovery;
 use crate::sim::fauna::SpatialGrid;
 use crate::sim::knowledge::{KnowledgeWorld, LIBRARY_WORK_RADIUS, ORAL_TRADITION_MASK};
+use crate::sim::media::MediaSystem;
 use crate::sim::planet::{Biome, Planet, GRID_H, GRID_W};
 use crate::sim::social::{
     act_term, concept_term, Concept, SocialStats, SpeechAct, TribeLanguage, TribeRelation,
@@ -340,6 +341,10 @@ pub struct CivilizationSystem {
     /// Physical books, shelves and scribes. Knowledge survives only if it is
     /// written into a library and that library survives.
     pub knowledge: KnowledgeWorld,
+    /// Communication infrastructure, stories, public opinion, protests and
+    /// scandals. Effects are local to settlements and travel through their
+    /// media networks.
+    pub media: MediaSystem,
 }
 
 impl CivilizationSystem {
@@ -368,6 +373,7 @@ impl CivilizationSystem {
             social_cooldown: 2.0,
             last_utterance: None,
             knowledge: KnowledgeWorld::new(),
+            media: MediaSystem::new(seed),
         }
     }
 
@@ -1015,6 +1021,20 @@ impl CivilizationSystem {
 
         // 4. Inter-Village Trade Caravans traveling across Earth roads!
         self.step_caravans(planet, dt_days, year);
+
+        // 5. Media, public opinion, protests and scandals. Runs after social
+        // relations so war/peace stories reflect this tick's diplomacy.
+        let mut media_events = Vec::new();
+        self.media.step(
+            &mut self.tribes,
+            &self.relations,
+            dt_days,
+            year,
+            &mut media_events,
+        );
+        for msg in media_events {
+            self.push_log(year, msg);
+        }
     }
 
     /// Physical knowledge layer: decay, fire, reading, writing, copying and

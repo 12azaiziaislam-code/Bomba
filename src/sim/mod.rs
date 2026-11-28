@@ -5,6 +5,7 @@ pub mod fauna;
 pub mod hazards;
 pub mod knowledge;
 pub mod language;
+pub mod media;
 pub mod persistence;
 pub mod planet;
 pub mod proto_language;

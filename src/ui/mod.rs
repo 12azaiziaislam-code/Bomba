@@ -2359,6 +2359,45 @@ impl GenesisApp {
                     if t.has_launchpad { " [Launchpad]" } else { "" }
                 ));
 
+                if let Some(m) = self.sim.civ.media.settlement(t.id) {
+                    ui.small(format!(
+                        "Media: {} | trust {:.0}% | censorship {:.0}% | dominant {}",
+                        m.summary(),
+                        m.trust * 100.0,
+                        m.censorship * 100.0,
+                        m.dominant.map(|d| d.name()).unwrap_or("word of mouth")
+                    ));
+                    let locked: Vec<String> = crate::sim::media::Medium::ALL
+                        .iter()
+                        .filter(|medium| {
+                            !m.has(**medium)
+                                && !crate::sim::media::MediaSystem::can_build(t, **medium)
+                        })
+                        .map(|medium| {
+                            format!(
+                                "{} ({}, {} pop)",
+                                medium.name(),
+                                medium.required_building(),
+                                medium.min_population()
+                            )
+                        })
+                        .take(3)
+                        .collect();
+                    if !locked.is_empty() {
+                        ui.small(format!("Locked media: {}", locked.join(" | ")));
+                    }
+                    if let Some(sig) = self.sim.civ.media.mood_signal(t.id) {
+                        ui.small(format!(
+                            "Public mood {:+.0}% | opinion {:+.0}% | unrest {:.0}% | celebrity affection {:.0}% | live stories {}",
+                            sig.mood * 100.0,
+                            sig.opinion * 100.0,
+                            sig.unrest * 100.0,
+                            sig.celebrity_affection * 100.0,
+                            sig.active_stories
+                        ));
+                    }
+                }
+
                 let libraries: Vec<&crate::sim::knowledge::Library> =
                     self.sim.civ.knowledge.libraries_for(t.id).collect();
                 let volumes = self.sim.civ.knowledge.volumes(t.id);
@@ -2523,6 +2562,70 @@ impl GenesisApp {
             ui.heading("Civilization Chronicle");
             ui.separator();
             for line in self.sim.civ.civ_log.iter().rev().take(10) {
+                ui.small(line);
+            }
+        }
+
+        let media = &self.sim.civ.media;
+        if !media.event_log.is_empty() || !media.stories.is_empty() {
+            ui.add_space(6.0);
+            ui.heading("Media, Public Opinion & Unrest");
+            ui.separator();
+            let stats = &media.stats;
+            ui.small(format!(
+                "Stories {} | transmissions {} | censored {} | scandals {} | propaganda {} | protests {} | revolutions {}",
+                stats.stories_created.saturating_sub(stats.stories_retired),
+                stats.transmissions,
+                stats.censorship_blocks,
+                stats.scandals,
+                stats.propaganda,
+                stats.protests,
+                stats.revolutions
+            ));
+            ui.small(format!(
+                "Combined live audience {:.0} people across {} settlements",
+                media.total_audience(),
+                media.settlements.len()
+            ));
+            for sig in media.mood_signals().into_iter().take(4) {
+                let name = self
+                    .sim
+                    .civ
+                    .tribes
+                    .iter()
+                    .find(|t| t.id == sig.tribe_id)
+                    .map(|t| t.name.as_str())
+                    .unwrap_or("?");
+                ui.small(format!(
+                    "{}: mood {:+.0}% | unrest {:.0}% | trust {:.0}% | cens {:.0}% | {} | celebrity #{} @ {:.0}%",
+                    name,
+                    sig.mood * 100.0,
+                    sig.unrest * 100.0,
+                    sig.media_trust * 100.0,
+                    sig.censorship * 100.0,
+                    sig.dominant_medium
+                        .map(|m| m.short_name())
+                        .unwrap_or("word of mouth"),
+                    sig.celebrity_id
+                        .map(|id| id.to_string())
+                        .unwrap_or_else(|| "-".to_string()),
+                    sig.celebrity_affection * 100.0
+                ));
+            }
+            for s in media.stories.iter().rev().take(4) {
+                ui.small(format!(
+                    "{} {} [{}] — reach {} | credibility {:.0}% | origin {}",
+                    s.kind.icon(),
+                    s.title,
+                    s.kind.name(),
+                    media.story_reach(s.id),
+                    s.credibility * 100.0,
+                    s.origin_medium
+                        .map(|m| m.short_name())
+                        .unwrap_or("word of mouth")
+                ));
+            }
+            for line in media.event_log.iter().rev().take(8) {
                 ui.small(line);
             }
         }
