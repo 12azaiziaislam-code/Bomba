@@ -1,7 +1,7 @@
 use crate::sim::beings::BeingsWorld;
 use crate::sim::civilization::{
-    Building, BuildingKind, CitizenRole, CivilizationSystem, CultureStyle, FurnitureKind,
-    BuildingRoom, IndoorActivity, PublicEventKind, TechEra, TileRect, Tribe,
+    Building, BuildingKind, BuildingRoom, CitizenRole, CivilizationSystem, CultureStyle,
+    FurnitureKind, IndoorActivity, PublicEventKind, TechEra, TileRect, Tribe,
 };
 use crate::sim::espionage::SpyState;
 use crate::sim::fauna::{FaunaState, FaunaWorld, Species};
@@ -19,6 +19,23 @@ use std::collections::HashMap;
 const UV_NORMAL: Rect = Rect::from_min_max(Pos2::new(0.0, 0.0), Pos2::new(1.0, 1.0));
 const UV_FLIP_X: Rect = Rect::from_min_max(Pos2::new(1.0, 0.0), Pos2::new(0.0, 1.0));
 
+const BUILDING_VOLUME_MIN_ZOOM: f32 = 4.5;
+const BUILDING_CUTAWAY_ZOOM: f32 = 1000.0;
+const BUILDING_ROOF_TEXTURE_ZOOM: f32 = 5.6;
+const BUILDING_CHIMNEY_ZOOM: f32 = 6.0;
+const BUILDING_WINDOW_ZOOM: f32 = 7.5;
+const MAX_BUILDING_OVERLAY_DRAWS: usize = 38;
+const VOLUME_BUILDING_KINDS: [BuildingKind; 8] = [
+    BuildingKind::Hut,
+    BuildingKind::House,
+    BuildingKind::Estate,
+    BuildingKind::Clinic,
+    BuildingKind::Academy,
+    BuildingKind::Workshop,
+    BuildingKind::Lab,
+    BuildingKind::Market,
+];
+
 /// Zoom at which the packed layer atlas becomes legible. Below this the
 /// legacy single-texture composite keeps the draw-call count flat.
 const LAYERED_HUMANOID_MIN_ZOOM: f32 = 6.0;
@@ -28,10 +45,7 @@ const LAYERED_HUMANOID_MIN_ZOOM: f32 = 6.0;
 /// of the citizen's own cell.
 fn oriented_sheet_uv(uv: Rect, flip_x: bool) -> Rect {
     if flip_x {
-        Rect::from_min_max(
-            Pos2::new(uv.max.x, uv.min.y),
-            Pos2::new(uv.min.x, uv.max.y),
-        )
+        Rect::from_min_max(Pos2::new(uv.max.x, uv.min.y), Pos2::new(uv.min.x, uv.max.y))
     } else {
         uv
     }
@@ -1601,9 +1615,7 @@ fn room_color(kind: crate::sim::civilization::RoomKind) -> Color32 {
         }
         RoomKind::Study => Color32::from_rgba_unmultiplied(92, 128, 150, 120),
         RoomKind::WorkshopFloor => Color32::from_rgba_unmultiplied(135, 106, 64, 130),
-        RoomKind::Ward | RoomKind::Apothecary => {
-            Color32::from_rgba_unmultiplied(92, 142, 112, 120)
-        }
+        RoomKind::Ward | RoomKind::Apothecary => Color32::from_rgba_unmultiplied(92, 142, 112, 120),
         RoomKind::Meeting | RoomKind::Common | RoomKind::HearthRoom => {
             Color32::from_rgba_unmultiplied(145, 118, 84, 105)
         }
@@ -1623,9 +1635,7 @@ fn activity_color(activity: IndoorActivity) -> Color32 {
         IndoorActivity::Researching => Color32::from_rgb(140, 225, 230),
         IndoorActivity::Working | IndoorActivity::Crafting => Color32::from_rgb(235, 184, 92),
         IndoorActivity::Healing => Color32::from_rgb(110, 225, 150),
-        IndoorActivity::Shopping | IndoorActivity::Socializing => {
-            Color32::from_rgb(245, 200, 120)
-        }
+        IndoorActivity::Shopping | IndoorActivity::Socializing => Color32::from_rgb(245, 200, 120),
         IndoorActivity::Farming => Color32::from_rgb(150, 210, 90),
         IndoorActivity::LaunchPrep => Color32::from_rgb(180, 160, 245),
         IndoorActivity::Observing | IndoorActivity::Stealing => Color32::from_rgb(205, 120, 245),
@@ -1682,29 +1692,20 @@ pub fn draw_building_interiors(
             let Some(interior) = civ.interior(b.id) else {
                 continue;
             };
-            let pos = Pos2::new(
-                map_rect.left() + b.x * zoom,
-                map_rect.top() + b.y * zoom,
-            );
+            let pos = Pos2::new(map_rect.left() + b.x * zoom, map_rect.top() + b.y * zoom);
             if !view_rect.expand(140.0).contains(pos) {
                 continue;
             }
             let size = (zoom * b.footprint_tiles.max(1.0) * 2.15).clamp(34.0, 230.0);
-            let rect = Rect::from_center_size(
-                pos + Vec2::new(0.0, -size * 0.04),
-                Vec2::splat(size),
-            );
+            let rect =
+                Rect::from_center_size(pos + Vec2::new(0.0, -size * 0.04), Vec2::splat(size));
 
             painter.rect_filled(
                 rect.expand(3.0),
                 5.0,
                 Color32::from_rgba_unmultiplied(24, 22, 28, 225),
             );
-            painter.rect_filled(
-                rect,
-                3.0,
-                Color32::from_rgba_unmultiplied(76, 66, 55, 245),
-            );
+            painter.rect_filled(rect, 3.0, Color32::from_rgba_unmultiplied(76, 66, 55, 245));
 
             for room in &interior.rooms {
                 let rr = Rect::from_min_size(
@@ -1774,8 +1775,10 @@ pub fn draw_building_interiors(
                     .or_else(|| interior.rooms.first());
                 if let Some(room) = shelf {
                     for i in 0..book_count {
-                        let bx = rect.left() + (room.x + 0.12 + (i % 6) as f32 * 0.12) * rect.width();
-                        let by = rect.top() + (room.y + 0.18 + (i / 6) as f32 * 0.08) * rect.height();
+                        let bx =
+                            rect.left() + (room.x + 0.12 + (i % 6) as f32 * 0.12) * rect.width();
+                        let by =
+                            rect.top() + (room.y + 0.18 + (i / 6) as f32 * 0.08) * rect.height();
                         painter.rect_filled(
                             Rect::from_center_size(
                                 Pos2::new(bx, by),
@@ -1818,11 +1821,7 @@ pub fn draw_building_interiors(
                 painter.text(
                     rect.left_top() + Vec2::new(3.0, -11.0),
                     egui::Align2::LEFT_BOTTOM,
-                    format!(
-                        "{:?} · {} inside",
-                        b.kind,
-                        occupants.len()
-                    ),
+                    format!("{:?} · {} inside", b.kind, occupants.len()),
                     egui::FontId::proportional(9.0),
                     Color32::from_rgb(238, 224, 198),
                 );
@@ -1868,7 +1867,10 @@ pub fn draw_public_life(
         painter.circle_stroke(
             pos,
             radius,
-            Stroke::new(1.3, Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), 180)),
+            Stroke::new(
+                1.3,
+                Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), 180),
+            ),
         );
         if zoom >= 3.0 {
             painter.text(
@@ -1933,10 +1935,7 @@ pub fn draw_infiltration_agents(
             );
         }
         if zoom >= 7.0 {
-            let bar = Rect::from_min_size(
-                pos + Vec2::new(-r, r + 3.0),
-                Vec2::new(r * 2.0, 2.0),
-            );
+            let bar = Rect::from_min_size(pos + Vec2::new(-r, r + 3.0), Vec2::new(r * 2.0, 2.0));
             painter.rect_filled(bar, 0.0, Color32::from_rgb(30, 24, 32));
             painter.rect_filled(
                 Rect::from_min_size(
@@ -2585,17 +2584,11 @@ mod tests {
             for role in roles {
                 for wealth in WealthTier::ALL {
                     for frame in 0..2 {
-                        let body = atlas.humanoid_body(
-                            era,
-                            CultureStyle::Timberland,
-                            role,
-                            wealth,
-                            frame,
-                        );
+                        let body =
+                            atlas.humanoid_body(era, CultureStyle::Timberland, role, wealth, frame);
                         let head = atlas.humanoid_head(frame * 4);
                         let hair = atlas.humanoid_hair(frame * 3);
-                        let tool =
-                            atlas.humanoid_tool(era, role, frame == 0, frame);
+                        let tool = atlas.humanoid_tool(era, role, frame == 0, frame);
                         let mut frames: Vec<&SpriteFrame<'_>> = vec![&body, &head, &hair, &tool];
                         if let Some(hat) = atlas.humanoid_hat(era, role, wealth) {
                             // Hat frames are owned by the atlas; keep the value

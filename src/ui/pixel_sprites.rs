@@ -468,13 +468,7 @@ impl SpriteSheet {
     pub fn frame(&self, index: usize) -> SpriteFrame<'_> {
         SpriteFrame {
             texture: &self.texture,
-            uv: packed_frame_uv(
-                self.cols,
-                self.rows,
-                self.cell_w,
-                self.cell_h,
-                index,
-            ),
+            uv: packed_frame_uv(self.cols, self.rows, self.cell_w, self.cell_h, index),
         }
     }
 }
@@ -4090,16 +4084,8 @@ mod tests {
         let mut bbox = [usize::MAX, usize::MAX, 0, 0];
         for y in 0..cell_h {
             for x in 0..cell_w {
-                let p = sheet_cell_pixel(
-                    data,
-                    sheet_w,
-                    HUMAN_SHEET_COLS,
-                    cell_w,
-                    cell_h,
-                    index,
-                    x,
-                    y,
-                );
+                let p =
+                    sheet_cell_pixel(data, sheet_w, HUMAN_SHEET_COLS, cell_w, cell_h, index, x, y);
                 if p[3] > 0 {
                     bbox[0] = bbox[0].min(x);
                     bbox[1] = bbox[1].min(y);
@@ -4227,9 +4213,7 @@ mod tests {
                         for frame in 0..2 {
                             let index = humanoid_body_index(tier, cult, role, wealth, frame);
                             let canvas =
-                                make_humanoid_body_layer(
-                                    tier, cult, role, wealth, frame, outline,
-                                );
+                                make_humanoid_body_layer(tier, cult, role, wealth, frame, outline);
                             assert_packed_cell_matches(
                                 &data,
                                 width,
@@ -4346,25 +4330,23 @@ mod tests {
                         for frame in 0..2 {
                             for head_style in 0..HUMAN_HEAD_FRAMES {
                                 let body_idx = humanoid_body_index(tier, cult, role, wealth, frame);
-                                let body_bbox =
-                                    sheet_cell_bbox(
-                                        &data,
-                                        width,
-                                        body_idx,
-                                        HUMAN_CELL_W,
-                                        HUMAN_CELL_H,
-                                    )
-                                    .unwrap();
+                                let body_bbox = sheet_cell_bbox(
+                                    &data,
+                                    width,
+                                    body_idx,
+                                    HUMAN_CELL_W,
+                                    HUMAN_CELL_H,
+                                )
+                                .unwrap();
                                 let head_idx = HUMAN_HEAD_BASE + head_style;
-                                let head_bbox =
-                                    sheet_cell_bbox(
-                                        &data,
-                                        width,
-                                        head_idx,
-                                        HUMAN_CELL_W,
-                                        HUMAN_CELL_H,
-                                    )
-                                    .unwrap();
+                                let head_bbox = sheet_cell_bbox(
+                                    &data,
+                                    width,
+                                    head_idx,
+                                    HUMAN_CELL_W,
+                                    HUMAN_CELL_H,
+                                )
+                                .unwrap();
 
                                 // Head sits on the body's neck, horizontally
                                 // centred over the torso.
@@ -4423,8 +4405,8 @@ mod tests {
                                         hair_cols[(tier + ci) % hair_cols.len()],
                                     );
                                 }
-                                let tool_idx = HUMAN_TOOL_BASE
-                                    + humanoid_tool_index(tier, role, true, frame);
+                                let tool_idx =
+                                    HUMAN_TOOL_BASE + humanoid_tool_index(tier, role, true, frame);
                                 blend_packed_layer(
                                     &mut cell,
                                     &data,
