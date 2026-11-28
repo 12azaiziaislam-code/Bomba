@@ -528,6 +528,9 @@ struct RoofStyle {
     glass: Rgb,
     glass_glint: Rgb,
     outline: Rgb,
+    /// Workshop roofs gain sawtooth monitors and rooftop machinery once the
+    /// material family reaches masonry/industrial construction.
+    industrial_roof: bool,
 }
 
 fn roof_style_for(
@@ -684,6 +687,8 @@ fn roof_style_for(
         glass,
         glass_glint: [196, 230, 238],
         outline: [26, 22, 26],
+        industrial_roof: kind == BuildingKind::Workshop
+            && material.index() >= BuildingMaterial::Brick.index(),
     }
 }
 
@@ -914,7 +919,7 @@ impl BuildingDrawBudget {
     }
 }
 
-fn volume_shell_draw_count(kind: BuildingKind, zoom: f32) -> usize {
+fn volume_shell_draw_count(kind: BuildingKind, zoom: f32, finished: bool) -> usize {
     let mut n = 14; // shadow, 2 walls, plinth, highlight, underlay, 2 roof faces, 2 ridge, 2 eaves
     if zoom >= BUILDING_ROOF_TEXTURE_ZOOM {
         n += 2;
@@ -925,6 +930,16 @@ fn volume_shell_draw_count(kind: BuildingKind, zoom: f32) -> usize {
     if zoom >= BUILDING_CHIMNEY_ZOOM && matches!(kind, BuildingKind::House | BuildingKind::Workshop)
     {
         n += 2;
+    }
+    // Industrial rooftop silhouette: glazed sawtooth monitors and a vent/tank
+    // cluster. Only finished workshops pay for it; scaffolding sites stay lean.
+    if finished && kind == BuildingKind::Workshop {
+        if zoom >= BUILDING_ROOF_TEXTURE_ZOOM {
+            n += 3;
+        }
+        if zoom >= BUILDING_CHIMNEY_ZOOM {
+            n += 4;
+        }
     }
     n
 }
@@ -940,7 +955,7 @@ fn building_draw_budget(
     {
         return BuildingDrawBudget::default();
     }
-    let shell = volume_shell_draw_count(kind, zoom);
+    let shell = volume_shell_draw_count(kind, zoom, !under_construction);
     if under_construction {
         return BuildingDrawBudget {
             shell,
@@ -968,6 +983,7 @@ fn draw_building_volume_shell(
     kind: BuildingKind,
     zoom: f32,
     seed: u32,
+    finished: bool,
 ) -> usize {
     let style = &volume.style;
     let outline = Stroke::new(0.7, rgba_color(style.outline, 210));
@@ -1040,6 +1056,52 @@ fn draw_building_volume_shell(
         }
     }
 
+    if finished && volume.style.industrial_roof && zoom >= BUILDING_ROOF_TEXTURE_ZOOM {
+        // North-light monitors: the sawtooth industrial roof reads clearly
+        // even when the sprite is a single flat workshop icon.
+        for t in [0.28, 0.48, 0.68] {
+            let [a, b] = volume.roof_row(t);
+            let p = lerp_pos(a, b, 0.58);
+            let w = (volume.width() * 0.075).clamp(1.2, 4.5);
+            let h = (volume.rect.height() * 0.035).clamp(1.0, 2.6);
+            painter.rect_filled(
+                Rect::from_center_size(p, Vec2::new(w, h)),
+                0.0,
+                rgb_color(style.glass),
+            );
+            draws += 1;
+        }
+    }
+
+    if finished && volume.style.industrial_roof && zoom >= BUILDING_CHIMNEY_ZOOM {
+        // Rooftop tank and vent stack, offset from the masonry chimney.
+        let [a, b] = volume.roof_row(0.60);
+        let tank_c = lerp_pos(a, b, 0.26);
+        let tw = (volume.width() * 0.10).clamp(2.0, 5.5);
+        let th = (volume.rect.height() * 0.10).clamp(2.0, 5.0);
+        let tank = Rect::from_center_size(tank_c, Vec2::new(tw, th));
+        painter.rect_filled(tank, 0.0, rgb_color(style.wall_side));
+        draws += 1;
+        painter.line_segment(
+            [tank.left_top(), tank.right_top()],
+            Stroke::new(1.0, rgb_color(style.roof_light)),
+        );
+        draws += 1;
+        let vent_c = lerp_pos(a, b, 0.46);
+        let vw = (volume.width() * 0.035).clamp(0.9, 2.2);
+        let vent = Rect::from_min_size(
+            Pos2::new(vent_c.x - vw * 0.5, vent_c.y - volume.rect.height() * 0.08),
+            Vec2::new(vw, volume.rect.height() * 0.08),
+        );
+        painter.rect_filled(vent, 0.0, rgb_color(style.roof_shadow));
+        draws += 1;
+        painter.line_segment(
+            [vent.left_top(), vent.right_top()],
+            Stroke::new(0.8, rgb_color(style.glass_glint)),
+        );
+        draws += 1;
+    }
+
     painter.line_segment(
         [
             Pos2::new(volume.eave_left, volume.eave_y),
@@ -1107,7 +1169,7 @@ fn draw_building_volume_shell(
         draws += 1;
     }
 
-    debug_assert!(draws <= volume_shell_draw_count(kind, zoom));
+    debug_assert!(draws <= volume_shell_draw_count(kind, zoom, finished));
     draws
 }
 
@@ -1410,7 +1472,7 @@ pub fn draw_villages_and_buildings(
                     if let Some(v) = volume.as_ref() {
                         let reveal = bottom_anchored_rect(v.bounds(), visible);
                         let clipped = painter.with_clip_rect(reveal);
-                        draw_building_volume_shell(&clipped, v, b.kind, zoom, seed);
+                        draw_building_volume_shell(&clipped, v, b.kind, zoom, seed, false);
                     }
 
                     let mat_total = b.materials_required().max(0.1);
@@ -1429,7 +1491,7 @@ pub fn draw_villages_and_buildings(
                     painter.image(frame.texture.id(), b_rect, frame.uv, Color32::WHITE);
 
                     if let Some(v) = volume.as_ref() {
-                        draw_building_volume_shell(painter, v, b.kind, zoom, seed);
+                        draw_building_volume_shell(painter, v, b.kind, zoom, seed, true);
                     }
 
                     if zoom >= 3.4 {
@@ -2934,6 +2996,44 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn workshop_volume_adds_bounded_industrial_roof_details() {
+        for material in BuildingMaterial::ALL {
+            let style = roof_style_for(
+                BuildingKind::Workshop,
+                material,
+                CultureStyle::Highland,
+                WealthTier::Wealthy,
+                TechEra::Engineering,
+                777,
+            );
+            let geo = roof_geometry(48.0, 42.0, &style);
+            assert!(geo.roof_rise_px > 0.0);
+
+            let narrow = volume_shell_draw_count(BuildingKind::Workshop, 5.0, true);
+            let detailed = volume_shell_draw_count(BuildingKind::Workshop, 20.0, true);
+            let house = volume_shell_draw_count(BuildingKind::House, 20.0, true);
+            let scaffold = volume_shell_draw_count(BuildingKind::Workshop, 20.0, false);
+            assert!(
+                detailed > house,
+                "workshop should spend draws on industrial rooftop details"
+            );
+            assert!(
+                detailed > scaffold,
+                "scaffolded workshops must skip finished-only roof machinery"
+            );
+            assert!(narrow <= detailed);
+            assert!(
+                detailed <= 30,
+                "industrial workshop shell grows past its budget: {detailed}"
+            );
+            assert!(building_draw_budget(BuildingKind::Workshop, 20.0, false).total()
+                <= MAX_BUILDING_OVERLAY_DRAWS);
+            assert!(building_draw_budget(BuildingKind::Workshop, 20.0, true).total()
+                <= MAX_BUILDING_OVERLAY_DRAWS);
         }
     }
 }
