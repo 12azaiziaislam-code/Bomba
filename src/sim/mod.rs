@@ -4,11 +4,13 @@ pub mod civilization;
 pub mod cohorts;
 pub mod conflict;
 pub mod economy;
+pub mod espionage;
 pub mod fauna;
 pub mod hazards;
 pub mod institutions;
 pub mod knowledge;
 pub mod language;
+pub mod media;
 pub mod persistence;
 pub mod planet;
 pub mod proto_language;
@@ -16,6 +18,7 @@ pub mod social;
 pub mod solar_system;
 pub mod space;
 pub mod weather;
+pub mod world_map;
 pub mod world_save;
 
 use beings::BeingsWorld;
@@ -31,6 +34,7 @@ use space::SpaceProgram;
 use std::collections::VecDeque;
 use std::time::Instant;
 use weather::WeatherSystem;
+use world_map::WorldMap;
 
 #[derive(Clone, Copy, Debug)]
 pub struct TelemetrySample {
@@ -55,6 +59,8 @@ pub struct Simulation {
     pub civ: CivilizationSystem,
     pub conflict: ConflictSystem,
     pub space: SpaceProgram,
+    /// Planet-wide hierarchical map above the detailed home `Planet`.
+    pub world_map: WorldMap,
 
     pub elapsed_days: f64,
     pub total_ticks: u64,
@@ -82,6 +88,9 @@ impl Simulation {
     fn build(seed: u64, load_learning: bool) -> Self {
         let solar = SolarSystem::new(seed);
         let planet = Planet::generate(seed);
+        // The hierarchy resamples the home Planet into its central region and
+        // generates distant continents/oceans lazily around it.
+        let world_map = WorldMap::from_planet(seed, &planet);
         // Harsh early world: predators are abundant, then civilization and
         // habitat loss push them back over time.
         let fauna = FaunaWorld::new(seed, &planet, 2200, 520);
@@ -105,6 +114,7 @@ impl Simulation {
             civ,
             conflict,
             space,
+            world_map,
             elapsed_days: 0.0,
             total_ticks: 0,
             time_scale: 0.2,

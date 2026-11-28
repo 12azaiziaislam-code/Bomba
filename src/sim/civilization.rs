@@ -3,11 +3,13 @@ use crate::sim::brain::Discovery;
 use crate::sim::economy::{
     money_from_units, money_to_units, Economy, TribeEconomyInput, ITEM_FOOD,
 };
+use crate::sim::espionage::EspionageSystem;
 use crate::sim::fauna::SpatialGrid;
 use crate::sim::institutions::{
     InstitutionEvent, Institutions, Regime, SocietyInputs, WealthSnapshot,
 };
 use crate::sim::knowledge::{KnowledgeWorld, LIBRARY_WORK_RADIUS, ORAL_TRADITION_MASK};
+use crate::sim::media::MediaSystem;
 use crate::sim::planet::{Biome, Planet, GRID_H, GRID_W};
 use crate::sim::social::{
     act_term, concept_term, Concept, SocialStats, SpeechAct, TribeLanguage, TribeRelation,
@@ -16,7 +18,7 @@ use crate::sim::social::{
 use crate::ui::pixel_sprites::ReactionEmote;
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum TechEra {
@@ -257,16 +259,16 @@ impl BuildingKind {
         self.workplace_capacity() > 0
     }
 
-    pub fn primary_room(self) -> RoomKind {
+    pub fn primary_room(self) -> BuildingRoomKind {
         match self {
-            BuildingKind::Hearth => RoomKind::Commons,
-            BuildingKind::Hut | BuildingKind::House | BuildingKind::Estate => RoomKind::Living,
-            BuildingKind::FarmPlot | BuildingKind::Workshop => RoomKind::Work,
-            BuildingKind::Clinic => RoomKind::Healing,
-            BuildingKind::Academy => RoomKind::Study,
-            BuildingKind::Lab => RoomKind::Research,
-            BuildingKind::Market => RoomKind::Trade,
-            BuildingKind::Launchpad => RoomKind::Launch,
+            BuildingKind::Hearth => BuildingRoomKind::Commons,
+            BuildingKind::Hut | BuildingKind::House | BuildingKind::Estate => BuildingRoomKind::Living,
+            BuildingKind::FarmPlot | BuildingKind::Workshop => BuildingRoomKind::Work,
+            BuildingKind::Clinic => BuildingRoomKind::Healing,
+            BuildingKind::Academy => BuildingRoomKind::Study,
+            BuildingKind::Lab => BuildingRoomKind::Research,
+            BuildingKind::Market => BuildingRoomKind::Trade,
+            BuildingKind::Launchpad => BuildingRoomKind::Launch,
         }
     }
 
@@ -411,7 +413,7 @@ impl ConstructionStage {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum RoomKind {
+pub enum BuildingRoomKind {
     Living,
     Work,
     Study,
@@ -423,25 +425,25 @@ pub enum RoomKind {
     Storage,
 }
 
-impl RoomKind {
+impl BuildingRoomKind {
     pub fn name(self) -> &'static str {
         match self {
-            RoomKind::Living => "Living",
-            RoomKind::Work => "Workshop",
-            RoomKind::Study => "Classroom",
-            RoomKind::Healing => "Ward",
-            RoomKind::Trade => "Market floor",
-            RoomKind::Research => "Laboratory",
-            RoomKind::Launch => "Launch control",
-            RoomKind::Commons => "Commons",
-            RoomKind::Storage => "Storage",
+            BuildingRoomKind::Living => "Living",
+            BuildingRoomKind::Work => "Workshop",
+            BuildingRoomKind::Study => "Classroom",
+            BuildingRoomKind::Healing => "Ward",
+            BuildingRoomKind::Trade => "Market floor",
+            BuildingRoomKind::Research => "Laboratory",
+            BuildingRoomKind::Launch => "Launch control",
+            BuildingRoomKind::Commons => "Commons",
+            BuildingRoomKind::Storage => "Storage",
         }
     }
 }
 
 #[derive(Clone, Debug)]
-pub struct Room {
-    pub kind: RoomKind,
+pub struct BuildingRoom {
+    pub kind: BuildingRoomKind,
     pub rect: TileRect,
     pub capacity: u8,
     pub occupants: u16,
@@ -547,7 +549,7 @@ pub struct Building {
     pub orientation: Orientation,
     /// Entrance tile on the footprint edge.
     pub door: (i32, i32),
-    pub rooms: Vec<Room>,
+    pub rooms: Vec<BuildingRoom>,
     pub stage: ConstructionStage,
     pub stockpile: MaterialStockpile,
     /// Structural health, 1.0 when freshly completed.
@@ -754,12 +756,12 @@ impl Building {
 
 pub const MATERIAL_DELIVERY_PER_DAY: f32 = 14.0;
 
-fn layout_rooms(kind: BuildingKind, footprint: TileRect) -> Vec<Room> {
+fn layout_rooms(kind: BuildingKind, footprint: TileRect) -> Vec<BuildingRoom> {
     let primary_kind = kind.primary_room();
     let capacity = kind.primary_capacity().min(u8::MAX as usize) as u8;
     let split = footprint.w >= 2 && footprint.h >= 2;
     if !split {
-        return vec![Room {
+        return vec![BuildingRoom {
             kind: primary_kind,
             rect: footprint,
             capacity,
@@ -775,19 +777,435 @@ fn layout_rooms(kind: BuildingKind, footprint: TileRect) -> Vec<Room> {
         footprint.h,
     );
     vec![
-        Room {
+        BuildingRoom {
             kind: primary_kind,
             rect: main,
             capacity,
             occupants: 0,
         },
-        Room {
-            kind: RoomKind::Storage,
+        BuildingRoom {
+            kind: BuildingRoomKind::Storage,
             rect: storage,
             capacity: 0,
             occupants: 0,
         },
     ]
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RoomKind {
+    Common,
+    Sleeping,
+    Kitchen,
+    Study,
+    Classroom,
+    Scriptorium,
+    WorkshopFloor,
+    Storage,
+    Ward,
+    Apothecary,
+    Stall,
+    Meeting,
+    HearthRoom,
+    LaunchPad,
+    ControlRoom,
+    Field,
+}
+
+impl RoomKind {
+    pub fn name(self) -> &'static str {
+        match self {
+            RoomKind::Common => "Common room",
+            RoomKind::Sleeping => "Sleeping room",
+            RoomKind::Kitchen => "Kitchen",
+            RoomKind::Study => "Study",
+            RoomKind::Classroom => "Classroom",
+            RoomKind::Scriptorium => "Scriptorium",
+            RoomKind::WorkshopFloor => "Workshop floor",
+            RoomKind::Storage => "Storage",
+            RoomKind::Ward => "Ward",
+            RoomKind::Apothecary => "Apothecary",
+            RoomKind::Stall => "Stall row",
+            RoomKind::Meeting => "Meeting hall",
+            RoomKind::HearthRoom => "Hearth room",
+            RoomKind::LaunchPad => "Launch pad",
+            RoomKind::ControlRoom => "Control room",
+            RoomKind::Field => "Field",
+        }
+    }
+
+    pub fn capacity(self) -> usize {
+        match self {
+            RoomKind::Field => 10,
+            RoomKind::Meeting => 10,
+            RoomKind::Common | RoomKind::HearthRoom => 7,
+            RoomKind::Classroom | RoomKind::WorkshopFloor | RoomKind::Ward => 6,
+            RoomKind::Stall | RoomKind::Scriptorium => 5,
+            _ => 3,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FurnitureKind {
+    Bed,
+    Bench,
+    Table,
+    Shelf,
+    Hearth,
+    CookingPot,
+    Desk,
+    Blackboard,
+    Anvil,
+    Workbench,
+    Loom,
+    Crate,
+    Cot,
+    HerbRack,
+    Counter,
+    Stage,
+    RocketCradle,
+    Plow,
+    Firepit,
+}
+
+impl FurnitureKind {
+    pub fn name(self) -> &'static str {
+        match self {
+            FurnitureKind::Bed => "bed",
+            FurnitureKind::Bench => "bench",
+            FurnitureKind::Table => "table",
+            FurnitureKind::Shelf => "shelf",
+            FurnitureKind::Hearth => "hearth",
+            FurnitureKind::CookingPot => "cooking pot",
+            FurnitureKind::Desk => "desk",
+            FurnitureKind::Blackboard => "blackboard",
+            FurnitureKind::Anvil => "anvil",
+            FurnitureKind::Workbench => "workbench",
+            FurnitureKind::Loom => "loom",
+            FurnitureKind::Crate => "crate",
+            FurnitureKind::Cot => "cot",
+            FurnitureKind::HerbRack => "herb rack",
+            FurnitureKind::Counter => "counter",
+            FurnitureKind::Stage => "stage",
+            FurnitureKind::RocketCradle => "rocket cradle",
+            FurnitureKind::Plow => "plow",
+            FurnitureKind::Firepit => "firepit",
+        }
+    }
+}
+
+/// A normalized room inside a building. Coordinates are 0..1 in the
+/// building's local cutaway so the renderer and inspector share one layout.
+#[derive(Clone, Debug)]
+pub struct Room {
+    pub id: u16,
+    pub kind: RoomKind,
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+}
+
+impl Room {
+    pub fn center(&self) -> (f32, f32) {
+        (self.x + self.w * 0.5, self.y + self.h * 0.5)
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct Furniture {
+    pub room_id: u16,
+    pub kind: FurnitureKind,
+    pub x: f32,
+    pub y: f32,
+}
+
+#[derive(Clone, Debug)]
+pub struct BuildingInterior {
+    pub building_id: u32,
+    pub tribe_id: u32,
+    pub kind: BuildingKind,
+    pub rooms: Vec<Room>,
+    pub furniture: Vec<Furniture>,
+}
+
+impl BuildingInterior {
+    /// Deterministic minimal interior layout. No ECS room graph existed, so
+    /// this is the smallest shared API the sim and renderer both consume.
+    pub fn generate(building_id: u32, tribe_id: u32, kind: BuildingKind) -> Self {
+        let mut rooms = Vec::new();
+        let mut furniture = Vec::new();
+        let mut add_room = |kind: RoomKind, x: f32, y: f32, w: f32, h: f32| {
+            let id = rooms.len() as u16;
+            rooms.push(Room { id, kind, x, y, w, h });
+            id
+        };
+
+        match kind {
+            BuildingKind::Hearth => {
+                let r = add_room(RoomKind::HearthRoom, 0.07, 0.09, 0.86, 0.82);
+                place_furniture(&mut furniture, r, &[FurnitureKind::Firepit, FurnitureKind::Bench, FurnitureKind::Bench, FurnitureKind::Table], 0.07, 0.09, 0.86, 0.82);
+            }
+            BuildingKind::Hut => {
+                let a = add_room(RoomKind::Common, 0.05, 0.07, 0.54, 0.86);
+                let b = add_room(RoomKind::Sleeping, 0.63, 0.07, 0.32, 0.86);
+                place_furniture(&mut furniture, a, &[FurnitureKind::Table, FurnitureKind::Bench], 0.05, 0.07, 0.54, 0.86);
+                place_furniture(&mut furniture, b, &[FurnitureKind::Bed, FurnitureKind::Bed], 0.63, 0.07, 0.32, 0.86);
+            }
+            BuildingKind::House => {
+                let a = add_room(RoomKind::Common, 0.05, 0.06, 0.54, 0.43);
+                let b = add_room(RoomKind::Kitchen, 0.05, 0.54, 0.54, 0.39);
+                let c = add_room(RoomKind::Sleeping, 0.63, 0.06, 0.32, 0.87);
+                place_furniture(&mut furniture, a, &[FurnitureKind::Table, FurnitureKind::Bench, FurnitureKind::Bench], 0.05, 0.06, 0.54, 0.43);
+                place_furniture(&mut furniture, b, &[FurnitureKind::Hearth, FurnitureKind::CookingPot], 0.05, 0.54, 0.54, 0.39);
+                place_furniture(&mut furniture, c, &[FurnitureKind::Bed, FurnitureKind::Bed, FurnitureKind::Bed], 0.63, 0.06, 0.32, 0.87);
+            }
+            BuildingKind::Estate => {
+                let a = add_room(RoomKind::Common, 0.05, 0.06, 0.42, 0.40);
+                let b = add_room(RoomKind::Kitchen, 0.05, 0.52, 0.42, 0.42);
+                let c = add_room(RoomKind::Sleeping, 0.51, 0.06, 0.44, 0.40);
+                let d = add_room(RoomKind::Study, 0.51, 0.52, 0.44, 0.42);
+                place_furniture(&mut furniture, a, &[FurnitureKind::Table, FurnitureKind::Bench, FurnitureKind::Shelf], 0.05, 0.06, 0.42, 0.40);
+                place_furniture(&mut furniture, b, &[FurnitureKind::Hearth, FurnitureKind::CookingPot, FurnitureKind::Table], 0.05, 0.52, 0.42, 0.42);
+                place_furniture(&mut furniture, c, &[FurnitureKind::Bed, FurnitureKind::Bed, FurnitureKind::Bench], 0.51, 0.06, 0.44, 0.40);
+                place_furniture(&mut furniture, d, &[FurnitureKind::Desk, FurnitureKind::Shelf, FurnitureKind::Shelf], 0.51, 0.52, 0.44, 0.42);
+            }
+            BuildingKind::FarmPlot => {
+                let a = add_room(RoomKind::Field, 0.05, 0.07, 0.62, 0.86);
+                let b = add_room(RoomKind::Storage, 0.71, 0.07, 0.24, 0.86);
+                place_furniture(&mut furniture, a, &[FurnitureKind::Plow, FurnitureKind::Plow, FurnitureKind::Crate], 0.05, 0.07, 0.62, 0.86);
+                place_furniture(&mut furniture, b, &[FurnitureKind::Crate, FurnitureKind::Crate], 0.71, 0.07, 0.24, 0.86);
+            }
+            BuildingKind::Clinic => {
+                let a = add_room(RoomKind::Ward, 0.05, 0.07, 0.50, 0.86);
+                let b = add_room(RoomKind::Apothecary, 0.59, 0.07, 0.36, 0.47);
+                let c = add_room(RoomKind::Common, 0.59, 0.60, 0.36, 0.33);
+                place_furniture(&mut furniture, a, &[FurnitureKind::Cot, FurnitureKind::Cot, FurnitureKind::Cot], 0.05, 0.07, 0.50, 0.86);
+                place_furniture(&mut furniture, b, &[FurnitureKind::HerbRack, FurnitureKind::Table, FurnitureKind::HerbRack], 0.59, 0.07, 0.36, 0.47);
+                place_furniture(&mut furniture, c, &[FurnitureKind::Bench, FurnitureKind::Table], 0.59, 0.60, 0.36, 0.33);
+            }
+            BuildingKind::Academy => {
+                let a = add_room(RoomKind::Classroom, 0.05, 0.07, 0.42, 0.48);
+                let b = add_room(RoomKind::Scriptorium, 0.05, 0.59, 0.42, 0.34);
+                let c = add_room(RoomKind::Common, 0.51, 0.07, 0.44, 0.86);
+                place_furniture(&mut furniture, a, &[FurnitureKind::Desk, FurnitureKind::Desk, FurnitureKind::Desk, FurnitureKind::Blackboard], 0.05, 0.07, 0.42, 0.48);
+                place_furniture(&mut furniture, b, &[FurnitureKind::Shelf, FurnitureKind::Shelf, FurnitureKind::Desk, FurnitureKind::Desk], 0.05, 0.59, 0.42, 0.34);
+                place_furniture(&mut furniture, c, &[FurnitureKind::Table, FurnitureKind::Bench, FurnitureKind::Shelf], 0.51, 0.07, 0.44, 0.86);
+            }
+            BuildingKind::Workshop => {
+                let a = add_room(RoomKind::WorkshopFloor, 0.05, 0.07, 0.54, 0.86);
+                let b = add_room(RoomKind::Storage, 0.63, 0.07, 0.32, 0.44);
+                let c = add_room(RoomKind::Common, 0.63, 0.57, 0.32, 0.36);
+                place_furniture(&mut furniture, a, &[FurnitureKind::Anvil, FurnitureKind::Workbench, FurnitureKind::Workbench, FurnitureKind::Loom], 0.05, 0.07, 0.54, 0.86);
+                place_furniture(&mut furniture, b, &[FurnitureKind::Crate, FurnitureKind::Crate, FurnitureKind::Shelf], 0.63, 0.07, 0.32, 0.44);
+                place_furniture(&mut furniture, c, &[FurnitureKind::Bench, FurnitureKind::Table], 0.63, 0.57, 0.32, 0.36);
+            }
+            BuildingKind::Lab => {
+                let a = add_room(RoomKind::WorkshopFloor, 0.05, 0.07, 0.54, 0.86);
+                let b = add_room(RoomKind::Study, 0.63, 0.07, 0.32, 0.44);
+                let c = add_room(RoomKind::Storage, 0.63, 0.57, 0.32, 0.36);
+                place_furniture(&mut furniture, a, &[FurnitureKind::Workbench, FurnitureKind::Workbench, FurnitureKind::Shelf], 0.05, 0.07, 0.54, 0.86);
+                place_furniture(&mut furniture, b, &[FurnitureKind::Desk, FurnitureKind::Shelf, FurnitureKind::Table], 0.63, 0.07, 0.32, 0.44);
+                place_furniture(&mut furniture, c, &[FurnitureKind::Crate, FurnitureKind::Crate], 0.63, 0.57, 0.32, 0.36);
+            }
+            BuildingKind::Market => {
+                let a = add_room(RoomKind::Stall, 0.05, 0.07, 0.56, 0.86);
+                let b = add_room(RoomKind::Meeting, 0.65, 0.07, 0.30, 0.47);
+                let c = add_room(RoomKind::Storage, 0.65, 0.60, 0.30, 0.33);
+                place_furniture(&mut furniture, a, &[FurnitureKind::Counter, FurnitureKind::Counter, FurnitureKind::Crate], 0.05, 0.07, 0.56, 0.86);
+                place_furniture(&mut furniture, b, &[FurnitureKind::Stage, FurnitureKind::Bench, FurnitureKind::Bench], 0.65, 0.07, 0.30, 0.47);
+                place_furniture(&mut furniture, c, &[FurnitureKind::Crate], 0.65, 0.60, 0.30, 0.33);
+            }
+            BuildingKind::Launchpad => {
+                let a = add_room(RoomKind::LaunchPad, 0.05, 0.07, 0.62, 0.86);
+                let b = add_room(RoomKind::ControlRoom, 0.71, 0.07, 0.24, 0.47);
+                let c = add_room(RoomKind::Common, 0.71, 0.60, 0.24, 0.33);
+                place_furniture(&mut furniture, a, &[FurnitureKind::RocketCradle, FurnitureKind::Crate, FurnitureKind::Crate], 0.05, 0.07, 0.62, 0.86);
+                place_furniture(&mut furniture, b, &[FurnitureKind::Desk, FurnitureKind::Table], 0.71, 0.07, 0.24, 0.47);
+                place_furniture(&mut furniture, c, &[FurnitureKind::Bench, FurnitureKind::Table], 0.71, 0.60, 0.24, 0.33);
+            }
+        }
+
+        Self {
+            building_id,
+            tribe_id,
+            kind,
+            rooms,
+            furniture,
+        }
+    }
+
+    pub fn room(&self, id: u16) -> Option<&Room> {
+        self.rooms.iter().find(|r| r.id == id)
+    }
+
+    pub fn furniture_in(&self, room_id: u16) -> impl Iterator<Item = &Furniture> {
+        self.furniture.iter().filter(move |f| f.room_id == room_id)
+    }
+
+    fn room_for_activity(&self, activity: IndoorActivity) -> Option<&Room> {
+        let preferred: &[RoomKind] = match activity {
+            IndoorActivity::Sleeping | IndoorActivity::Resting => {
+                &[RoomKind::Sleeping, RoomKind::Common, RoomKind::HearthRoom]
+            }
+            IndoorActivity::Cooking => &[RoomKind::Kitchen, RoomKind::Common],
+            IndoorActivity::Studying | IndoorActivity::Reading => {
+                &[RoomKind::Scriptorium, RoomKind::Classroom, RoomKind::Study, RoomKind::Common]
+            }
+            IndoorActivity::Working
+            | IndoorActivity::Crafting
+            | IndoorActivity::Researching => {
+                &[RoomKind::WorkshopFloor, RoomKind::Study, RoomKind::Storage]
+            }
+            IndoorActivity::Healing => &[RoomKind::Ward, RoomKind::Apothecary, RoomKind::Common],
+            IndoorActivity::Shopping => &[RoomKind::Stall, RoomKind::Meeting, RoomKind::Common],
+            IndoorActivity::Socializing => {
+                &[RoomKind::Meeting, RoomKind::Common, RoomKind::HearthRoom]
+            }
+            IndoorActivity::Farming => &[RoomKind::Field, RoomKind::Storage],
+            IndoorActivity::LaunchPrep => &[RoomKind::LaunchPad, RoomKind::ControlRoom],
+            IndoorActivity::Observing | IndoorActivity::Stealing => {
+                &[RoomKind::Study, RoomKind::Common, RoomKind::Storage]
+            }
+        };
+        for kind in preferred {
+            if let Some(room) = self.rooms.iter().find(|r| r.kind == *kind) {
+                return Some(room);
+            }
+        }
+        self.rooms.first()
+    }
+}
+
+fn place_furniture(
+    out: &mut Vec<Furniture>,
+    room_id: u16,
+    kinds: &[FurnitureKind],
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+) {
+    for (i, kind) in kinds.iter().enumerate() {
+        let col = (i % 2) as f32;
+        let row = (i / 2) as f32;
+        out.push(Furniture {
+            room_id,
+            kind: *kind,
+            x: x + w * (0.24 + col * 0.48),
+            y: y + h * (0.22 + (row * 0.28).min(0.56)),
+        });
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IndoorActivity {
+    Resting,
+    Sleeping,
+    Cooking,
+    Studying,
+    Reading,
+    Working,
+    Crafting,
+    Researching,
+    Healing,
+    Shopping,
+    Socializing,
+    Farming,
+    LaunchPrep,
+    Observing,
+    Stealing,
+}
+
+impl IndoorActivity {
+    pub fn name(self) -> &'static str {
+        match self {
+            IndoorActivity::Resting => "resting",
+            IndoorActivity::Sleeping => "sleeping",
+            IndoorActivity::Cooking => "cooking",
+            IndoorActivity::Studying => "studying",
+            IndoorActivity::Reading => "reading",
+            IndoorActivity::Working => "working",
+            IndoorActivity::Crafting => "crafting",
+            IndoorActivity::Researching => "researching",
+            IndoorActivity::Healing => "healing",
+            IndoorActivity::Shopping => "trading",
+            IndoorActivity::Socializing => "socialising",
+            IndoorActivity::Farming => "farming",
+            IndoorActivity::LaunchPrep => "preparing launch",
+            IndoorActivity::Observing => "observing covertly",
+            IndoorActivity::Stealing => "stealing knowledge",
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct InteriorOccupant {
+    pub being_id: u64,
+    pub name: String,
+    pub role: CitizenRole,
+    pub activity: IndoorActivity,
+    pub room_id: u16,
+    pub room_kind: RoomKind,
+    pub local_x: f32,
+    pub local_y: f32,
+    pub covert: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PublicEventKind {
+    Birth,
+    Celebration,
+    Gathering,
+    Speech,
+    Festival,
+}
+
+impl PublicEventKind {
+    pub fn name(self) -> &'static str {
+        match self {
+            PublicEventKind::Birth => "Birth",
+            PublicEventKind::Celebration => "Celebration",
+            PublicEventKind::Gathering => "Gathering",
+            PublicEventKind::Speech => "Speech",
+            PublicEventKind::Festival => "Festival",
+        }
+    }
+
+    pub fn icon(self) -> &'static str {
+        match self {
+            PublicEventKind::Birth => "👶",
+            PublicEventKind::Celebration => "🎉",
+            PublicEventKind::Gathering => "👥",
+            PublicEventKind::Speech => "🗣",
+            PublicEventKind::Festival => "🎊",
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct PublicEvent {
+    pub id: u32,
+    pub tribe_id: u32,
+    pub kind: PublicEventKind,
+    pub x: f32,
+    pub y: f32,
+    pub year: f64,
+    pub remaining_days: f32,
+    pub total_days: f32,
+    pub attendees: usize,
+    pub speaker_id: Option<u64>,
+    pub speaker_name: Option<String>,
+    pub topic: Concept,
+    pub joy: f32,
+    pub description: String,
+}
+
+impl PublicEvent {
+    pub fn active(&self) -> bool {
+        self.remaining_days > 0.0
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -938,6 +1356,20 @@ pub struct CivilizationSystem {
     pub knowledge: KnowledgeWorld,
     pub economy: Economy,
     pub institutions: Institutions,
+    /// Minimal shared cutaway layouts for every completed building.
+    pub interiors: Vec<BuildingInterior>,
+    /// Covert actors, accusations and their institutional preconditions.
+    pub espionage: EspionageSystem,
+    /// Festivals, speeches, gatherings and public mourning.
+    pub public_events: Vec<PublicEvent>,
+    pub event_log: VecDeque<String>,
+    next_event_id: u32,
+    event_cooldown_days: f32,
+    public_rng: StdRng,
+    /// Communication infrastructure, stories, public opinion, protests and
+    /// scandals. Effects are local to settlements and travel through their
+    /// media networks.
+    pub media: MediaSystem,
 }
 
 impl CivilizationSystem {
@@ -968,6 +1400,14 @@ impl CivilizationSystem {
             knowledge: KnowledgeWorld::new(),
             economy: Economy::new(seed),
             institutions: Institutions::new(seed),
+            interiors: Vec::new(),
+            espionage: EspionageSystem::new(seed ^ 0xE5B1_0A6E),
+            public_events: Vec::new(),
+            event_log: VecDeque::with_capacity(48),
+            next_event_id: 1,
+            event_cooldown_days: 3.0,
+            public_rng: StdRng::seed_from_u64(seed ^ 0xF3E5_71A2),
+            media: MediaSystem::new(seed),
         }
     }
 
@@ -1003,6 +1443,7 @@ impl CivilizationSystem {
         for t in &self.tribes {
             self.knowledge.sync_libraries(t.id, &t.buildings);
         }
+        self.sync_interiors();
 
         // 2. Sync membership & assign Homes inside villages
         for t in &mut self.tribes {
@@ -1171,41 +1612,112 @@ impl CivilizationSystem {
                 ));
             }
 
-            // Emergent Citizen Roles & Real Physical Academy Schooling Assignments
-            let school_pos = t
+            // Emergent Citizen Roles & Real Physical Academy Schooling Assignments.
+            // Every completed workplace is a real destination: citizens walk
+            // there, and the interior view can show them working.
+            let school_buildings: Vec<(u32, f32, f32)> = t
                 .buildings
                 .iter()
-                .find(|b| b.kind == BuildingKind::Academy)
-                .or_else(|| t.buildings.iter().find(|b| b.kind == BuildingKind::Lab))
-                .map(|b| (b.x, b.y));
+                .filter(|b| {
+                    b.construction_left <= 0.0
+                        && matches!(b.kind, BuildingKind::Academy | BuildingKind::Lab)
+                })
+                .map(|b| (b.id, b.x, b.y))
+                .collect();
+            let workshop_buildings: Vec<(u32, f32, f32)> = t
+                .buildings
+                .iter()
+                .filter(|b| b.construction_left <= 0.0 && b.kind == BuildingKind::Workshop)
+                .map(|b| (b.id, b.x, b.y))
+                .collect();
+            let clinic_buildings: Vec<(u32, f32, f32)> = t
+                .buildings
+                .iter()
+                .filter(|b| b.construction_left <= 0.0 && b.kind == BuildingKind::Clinic)
+                .map(|b| (b.id, b.x, b.y))
+                .collect();
+            let farm_buildings: Vec<(u32, f32, f32)> = t
+                .buildings
+                .iter()
+                .filter(|b| b.construction_left <= 0.0 && b.kind == BuildingKind::FarmPlot)
+                .map(|b| (b.id, b.x, b.y))
+                .collect();
+            let market_buildings: Vec<(u32, f32, f32)> = t
+                .buildings
+                .iter()
+                .filter(|b| b.construction_left <= 0.0 && b.kind == BuildingKind::Market)
+                .map(|b| (b.id, b.x, b.y))
+                .collect();
+            let launch_buildings: Vec<(u32, f32, f32)> = t
+                .buildings
+                .iter()
+                .filter(|b| b.construction_left <= 0.0 && b.kind == BuildingKind::Launchpad)
+                .map(|b| (b.id, b.x, b.y))
+                .collect();
+            let pick_place = |list: &[(u32, f32, f32)], idx: usize| -> Option<(u32, f32, f32)> {
+                if list.is_empty() {
+                    None
+                } else {
+                    Some(list[idx % list.len()])
+                }
+            };
+
             for &m_idx in &members {
                 beings.era[m_idx] = t.era;
-                if let Some((ax, ay)) = school_pos {
+                if let Some((sid, ax, ay)) = pick_place(&school_buildings, m_idx) {
                     beings.has_school_target[m_idx] = true;
+                    beings.school_building_id[m_idx] = Some(sid);
                     beings.school_x[m_idx] = ax;
                     beings.school_y[m_idx] = ay;
                     beings.school_archive_mask[m_idx] = t.archived_discoveries;
                 } else {
                     beings.has_school_target[m_idx] = false;
+                    beings.school_building_id[m_idx] = None;
                     beings.school_archive_mask[m_idx] = 0;
                 }
                 let disc = beings.discoveries[m_idx];
-                beings.role[m_idx] =
-                    if beings.carried_mats[m_idx] > 2.5 || beings.build_intent[m_idx] {
-                        CitizenRole::Builder
-                    } else if (disc & (Discovery::Herbalism as u16)) != 0 && sick_in_tribe > 0 {
-                        CitizenRole::Healer
-                    } else if beings.studying_at_school[m_idx]
-                        || beings.education_level[m_idx] > 0.45
-                        || (t.labs > 0 && beings.education_level[m_idx] > 0.30)
-                        || (t.schools > 0 && beings.education_level[m_idx] > 0.36)
-                        || disc.count_ones() >= 3
-                        || beings.personality[m_idx] == Personality::Curious
-                    {
-                        CitizenRole::Scholar
-                    } else {
-                        CitizenRole::Forager
-                    };
+                let role = if beings.carried_mats[m_idx] > 2.5 || beings.build_intent[m_idx] {
+                    CitizenRole::Builder
+                } else if (disc & (Discovery::Herbalism as u16)) != 0 && sick_in_tribe > 0 {
+                    CitizenRole::Healer
+                } else if beings.studying_at_school[m_idx]
+                    || beings.education_level[m_idx] > 0.45
+                    || (t.labs > 0 && beings.education_level[m_idx] > 0.30)
+                    || (t.schools > 0 && beings.education_level[m_idx] > 0.36)
+                    || disc.count_ones() >= 3
+                    || beings.personality[m_idx] == Personality::Curious
+                {
+                    CitizenRole::Scholar
+                } else {
+                    CitizenRole::Forager
+                };
+                beings.role[m_idx] = role;
+
+                let work = if beings.age_days[m_idx] < 12.0 {
+                    None
+                } else {
+                    match role {
+                        CitizenRole::Scholar => pick_place(&school_buildings, m_idx),
+                        CitizenRole::Healer => pick_place(&clinic_buildings, m_idx)
+                            .or_else(|| pick_place(&farm_buildings, m_idx)),
+                        CitizenRole::Builder => pick_place(&workshop_buildings, m_idx)
+                            .or_else(|| pick_place(&launch_buildings, m_idx))
+                            .or_else(|| pick_place(&farm_buildings, m_idx))
+                            .or_else(|| pick_place(&market_buildings, m_idx)),
+                        CitizenRole::Forager => pick_place(&farm_buildings, m_idx)
+                            .or_else(|| pick_place(&market_buildings, m_idx))
+                            .or_else(|| pick_place(&workshop_buildings, m_idx)),
+                    }
+                };
+                if let Some((wid, wx, wy)) = work {
+                    beings.work_id[m_idx] = Some(wid);
+                    beings.work_x[m_idx] = wx;
+                    beings.work_y[m_idx] = wy;
+                    beings.has_work_target[m_idx] = true;
+                } else {
+                    beings.work_id[m_idx] = None;
+                    beings.has_work_target[m_idx] = false;
+                }
             }
 
             // Assign real workplaces in non-home buildings. Assignments are
@@ -1825,6 +2337,20 @@ impl CivilizationSystem {
 
         // 4. Inter-Village Trade Caravans traveling across Earth roads!
         self.step_caravans(planet, dt_days, year);
+
+        // 5. Media, public opinion, protests and scandals. Runs after social
+        // relations so war/peace stories reflect this tick's diplomacy.
+        let mut media_events = Vec::new();
+        self.media.step(
+            &mut self.tribes,
+            &self.relations,
+            dt_days,
+            year,
+            &mut media_events,
+        );
+        for msg in media_events {
+            self.push_log(year, msg);
+        }
     }
 
     /// Physical knowledge layer: decay, fire, reading, writing, copying and
@@ -2297,6 +2823,525 @@ impl CivilizationSystem {
                     ),
                 );
             }
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Interiors
+    // ------------------------------------------------------------------
+
+    /// Keep one cutaway layout per completed building. Layouts are generated
+    /// from the building kind and id, so no extra authored room data is
+    /// required and an upgrade (Hut -> House) regenerates automatically.
+    pub fn sync_interiors(&mut self) {
+        let live: HashMap<u32, (u32, BuildingKind)> = self
+            .tribes
+            .iter()
+            .flat_map(|t| {
+                t.buildings
+                    .iter()
+                    .filter(|b| b.construction_left <= 0.0)
+                    .map(move |b| (b.id, (t.id, b.kind)))
+            })
+            .collect();
+        self.interiors.retain(|i| {
+            live.get(&i.building_id)
+                .map(|(tid, kind)| *tid == i.tribe_id && *kind == i.kind)
+                .unwrap_or(false)
+        });
+        let known: std::collections::HashSet<u32> =
+            self.interiors.iter().map(|i| i.building_id).collect();
+        for (bid, (tid, kind)) in live {
+            if known.contains(&bid) {
+                continue;
+            }
+            self.interiors
+                .push(BuildingInterior::generate(bid, tid, kind));
+        }
+    }
+
+    pub fn interior(&self, building_id: u32) -> Option<&BuildingInterior> {
+        self.interiors
+            .iter()
+            .find(|i| i.building_id == building_id)
+    }
+
+    pub fn interior_mut(&mut self, building_id: u32) -> Option<&mut BuildingInterior> {
+        self.interiors
+            .iter_mut()
+            .find(|i| i.building_id == building_id)
+    }
+
+    /// Derive who is actually inside from movement states: residents resting
+    /// at home, students at their assigned Academy, workers at their workshop,
+    /// and covert agents currently observing the same building.
+    pub fn interior_occupants(
+        &self,
+        building_id: u32,
+        beings: &BeingsWorld,
+    ) -> Vec<InteriorOccupant> {
+        let Some(interior) = self.interior(building_id) else {
+            return Vec::new();
+        };
+        let Some(tribe) = self.tribes.iter().find(|t| t.id == interior.tribe_id) else {
+            return Vec::new();
+        };
+        let Some(building) = tribe.buildings.iter().find(|b| b.id == building_id) else {
+            return Vec::new();
+        };
+        let footprint = building.footprint_tiles.max(1.0);
+        let near_r2 = (footprint * 0.75 + 8.0).powi(2);
+        let mut candidates: Vec<(usize, IndoorActivity)> = Vec::new();
+
+        for i in 0..beings.len() {
+            if beings.tribe_id[i] != Some(tribe.id) {
+                continue;
+            }
+            let dx = SpatialGrid::wrapped_dx(beings.x[i], building.x);
+            let dy = beings.y[i] - building.y;
+            let d2 = dx * dx + dy * dy;
+            let activity = match interior.kind {
+                BuildingKind::Hut | BuildingKind::House | BuildingKind::Estate => {
+                    if beings.home_id[i] == Some(building_id) && beings.inside_home[i] {
+                        if beings.energy[i] < beings.max_energy[i] * 0.35 {
+                            Some(IndoorActivity::Sleeping)
+                        } else {
+                            Some(IndoorActivity::Resting)
+                        }
+                    } else {
+                        None
+                    }
+                }
+                BuildingKind::Academy | BuildingKind::Lab => {
+                    if beings.school_building_id[i] == Some(building_id)
+                        && beings.studying_at_school[i]
+                    {
+                        Some(IndoorActivity::Studying)
+                    } else if beings.work_id[i] == Some(building_id) && beings.working[i] {
+                        Some(if interior.kind == BuildingKind::Lab {
+                            IndoorActivity::Researching
+                        } else {
+                            IndoorActivity::Reading
+                        })
+                    } else {
+                        None
+                    }
+                }
+                BuildingKind::Workshop => {
+                    if beings.work_id[i] == Some(building_id) && beings.working[i] {
+                        Some(IndoorActivity::Crafting)
+                    } else {
+                        None
+                    }
+                }
+                BuildingKind::Clinic => {
+                    if beings.work_id[i] == Some(building_id) && beings.working[i] {
+                        Some(IndoorActivity::Healing)
+                    } else if beings.infection_strain[i].is_some() && d2 <= near_r2 {
+                        Some(IndoorActivity::Healing)
+                    } else {
+                        None
+                    }
+                }
+                BuildingKind::FarmPlot => {
+                    if beings.work_id[i] == Some(building_id) && beings.working[i] {
+                        Some(IndoorActivity::Farming)
+                    } else {
+                        None
+                    }
+                }
+                BuildingKind::Market => {
+                    if beings.work_id[i] == Some(building_id) && beings.working[i] {
+                        Some(IndoorActivity::Shopping)
+                    } else if d2 <= near_r2 && beings.age_days[i] > 8.0 {
+                        Some(IndoorActivity::Shopping)
+                    } else {
+                        None
+                    }
+                }
+                BuildingKind::Hearth => {
+                    if d2 <= near_r2 && !beings.inside_home[i] {
+                        Some(IndoorActivity::Socializing)
+                    } else {
+                        None
+                    }
+                }
+                BuildingKind::Launchpad => {
+                    if beings.work_id[i] == Some(building_id) && beings.working[i] {
+                        Some(IndoorActivity::LaunchPrep)
+                    } else {
+                        None
+                    }
+                }
+            };
+            if let Some(activity) = activity {
+                candidates.push((i, activity));
+            }
+        }
+
+        let capacity: usize = interior.rooms.iter().map(|r| r.kind.capacity()).sum();
+        let mut occupants = Vec::new();
+        for (order, (i, activity)) in candidates.into_iter().take(capacity).enumerate() {
+            let room = interior
+                .room_for_activity(activity)
+                .or_else(|| interior.rooms.first());
+            let Some(room) = room else { break };
+            let seat = order % room.kind.capacity().max(1);
+            let local_x = room.x + room.w * (0.18 + 0.26 * (seat % 3) as f32);
+            let local_y = room.y + room.h * (0.24 + 0.28 * ((seat / 3) % 2) as f32);
+            occupants.push(InteriorOccupant {
+                being_id: beings.ids[i],
+                name: beings.names[i].clone(),
+                role: beings.role[i],
+                activity,
+                room_id: room.id,
+                room_kind: room.kind,
+                local_x: local_x.min(0.94),
+                local_y: local_y.min(0.94),
+                covert: false,
+            });
+        }
+
+        // The player is an observer: covert occupants are visible as such even
+        // though their target settlement has not detected them yet.
+        for (order, agent) in self
+            .espionage
+            .agents_at_building(building_id)
+            .take(capacity.saturating_sub(occupants.len()))
+            .enumerate()
+        {
+            let activity = if agent.state == crate::sim::espionage::SpyState::Stealing {
+                IndoorActivity::Stealing
+            } else {
+                IndoorActivity::Observing
+            };
+            let room = interior
+                .room_for_activity(activity)
+                .or_else(|| interior.rooms.first());
+            let Some(room) = room else { break };
+            let seat = order;
+            let local_x = room.x + room.w * (0.20 + 0.24 * (seat % 3) as f32);
+            let local_y = room.y + room.h * (0.28 + 0.24 * ((seat / 3) % 2) as f32);
+            let role = beings
+                .index_of_id(agent.being_id)
+                .map(|i| beings.role[i])
+                .unwrap_or(CitizenRole::Forager);
+            occupants.push(InteriorOccupant {
+                being_id: agent.being_id,
+                name: agent.name.clone(),
+                role,
+                activity,
+                room_id: room.id,
+                room_kind: room.kind,
+                local_x: local_x.min(0.94),
+                local_y: local_y.min(0.94),
+                covert: true,
+            });
+        }
+
+        occupants
+    }
+
+    // ------------------------------------------------------------------
+    // Daily public life
+    // ------------------------------------------------------------------
+
+    pub fn active_public_events(&self) -> impl Iterator<Item = &PublicEvent> {
+        self.public_events.iter().filter(|e| e.active())
+    }
+
+    pub fn public_events_for(&self, tribe_id: u32) -> impl Iterator<Item = &PublicEvent> {
+        self.public_events
+            .iter()
+            .filter(move |e| e.tribe_id == tribe_id && e.active())
+    }
+
+    fn push_event_log(&mut self, year: f64, msg: String) {
+        if self.event_log.len() >= 64 {
+            self.event_log.pop_front();
+        }
+        self.event_log
+            .push_back(format!("[Yr {:.1}] {}", year, msg));
+    }
+
+    fn choose_event_kind(&mut self, tribe_index: usize) -> PublicEventKind {
+        let (advanced, at_war, approval) = {
+            let t = &self.tribes[tribe_index];
+            (
+                t.era >= TechEra::WritingAndSchools,
+                self.relations
+                    .iter()
+                    .any(|r| r.at_war && (r.a == t.id || r.b == t.id)),
+                t.approval,
+            )
+        };
+        let roll = self.public_rng.gen::<f32>();
+        if advanced && at_war && roll < 0.38 {
+            PublicEventKind::Speech
+        } else if advanced && approval < 0.52 && roll < 0.34 {
+            PublicEventKind::Speech
+        } else if roll < 0.28 {
+            PublicEventKind::Celebration
+        } else if roll < 0.53 {
+            PublicEventKind::Gathering
+        } else if advanced && roll < 0.79 {
+            PublicEventKind::Speech
+        } else {
+            PublicEventKind::Festival
+        }
+    }
+
+    fn start_public_event(
+        &mut self,
+        tribe_index: usize,
+        kind: PublicEventKind,
+        beings: &mut BeingsWorld,
+        year: f64,
+        logs: &mut Vec<String>,
+    ) {
+        let (tribe_id, name, center, language, food, schools, markets, era, leader_id) = {
+            let t = &self.tribes[tribe_index];
+            (
+                t.id,
+                t.name.clone(),
+                (t.center_x, t.center_y),
+                t.language.clone(),
+                t.food_stock,
+                t.schools,
+                t.markets,
+                t.era,
+                t.leader_id,
+            )
+        };
+        let site = {
+            let t = &self.tribes[tribe_index];
+            t.buildings
+                .iter()
+                .filter(|b| b.construction_left <= 0.0)
+                .find(|b| b.kind == BuildingKind::Market)
+                .or_else(|| {
+                    t.buildings
+                        .iter()
+                        .filter(|b| b.construction_left <= 0.0)
+                        .find(|b| b.kind == BuildingKind::Hearth)
+                })
+                .or_else(|| {
+                    t.buildings
+                        .iter()
+                        .filter(|b| b.construction_left <= 0.0)
+                        .find(|b| matches!(b.kind, BuildingKind::Academy | BuildingKind::Lab))
+                })
+                .map(|b| (b.x, b.y))
+                .unwrap_or(center)
+        };
+
+        let members: Vec<usize> = (0..beings.len())
+            .filter(|&i| beings.tribe_id[i] == Some(tribe_id))
+            .collect();
+        if members.is_empty() {
+            return;
+        }
+        let speaker = members
+            .iter()
+            .copied()
+            .find(|&i| leader_id == Some(beings.ids[i]))
+            .or_else(|| {
+                members.iter().copied().max_by(|&a, &b| {
+                    (beings.education_level[a] + beings.affection[a] * 0.2)
+                        .total_cmp(&(beings.education_level[b] + beings.affection[b] * 0.2))
+                })
+            });
+        let speaker_name = speaker.map(|i| beings.names[i].clone());
+        let speaker_education = speaker
+            .map(|i| beings.education_level[i])
+            .unwrap_or(0.25);
+        let at_war = self.relations.iter().any(|r| {
+            r.at_war && (r.a == tribe_id || r.b == tribe_id)
+        });
+        let topic = if at_war {
+            Concept::Peace
+        } else if food < 30.0 {
+            Concept::Food
+        } else if schools > 0 {
+            Concept::Knowledge
+        } else {
+            Concept::Kin
+        };
+
+        let culture_factor = (1.0
+            + era as usize as f32 * 0.09
+            + if schools > 0 { 0.16 } else { 0.0 }
+            + if markets > 0 { 0.07 } else { 0.0 })
+        .clamp(1.0, 2.2);
+        let (affection_gain, trust_gain) = match kind {
+            PublicEventKind::Celebration => (0.085, 0.030),
+            PublicEventKind::Gathering => (0.050, 0.018),
+            PublicEventKind::Speech => (0.035, 0.045),
+            PublicEventKind::Festival => (0.105, 0.055),
+            PublicEventKind::Birth => (0.060, 0.020),
+        };
+        for &i in &members {
+            beings.affection[i] =
+                (beings.affection[i] + affection_gain * culture_factor).min(1.0);
+            beings.civic_trust[i] =
+                (beings.civic_trust[i] + trust_gain * culture_factor).min(1.0);
+            beings.social_need[i] = (beings.social_need[i] - 0.16).max(0.0);
+        }
+        if kind == PublicEventKind::Speech {
+            let delta = 0.008 + speaker_education * 0.020;
+            let t = &mut self.tribes[tribe_index];
+            t.approval = (t.approval + delta).min(0.99);
+        } else if kind == PublicEventKind::Festival && food > 10.0 {
+            let t = &mut self.tribes[tribe_index];
+            t.food_stock = (t.food_stock - (members.len() as f32 * 0.08).min(8.0)).max(0.0);
+        }
+
+        let description = match kind {
+            PublicEventKind::Speech => format!(
+                "{} speaks of {}",
+                speaker_name.as_deref().unwrap_or("a citizen"),
+                language.surface(concept_term(topic))
+            ),
+            PublicEventKind::Celebration => format!("{} celebrates together", name),
+            PublicEventKind::Gathering => format!("{} gathers in the square", name),
+            PublicEventKind::Festival => format!("{} holds a festival", name),
+            PublicEventKind::Birth => format!("a child is welcomed in {}", name),
+        };
+        let id = self.next_event_id;
+        self.next_event_id += 1;
+        let duration = match kind {
+            PublicEventKind::Birth => 1.0,
+            PublicEventKind::Speech => 1.2,
+            PublicEventKind::Gathering => 1.6,
+            PublicEventKind::Celebration => 2.2,
+            PublicEventKind::Festival => 3.0,
+        };
+        let joy = members
+            .iter()
+            .map(|&i| beings.affection[i])
+            .sum::<f32>()
+            / members.len() as f32;
+        self.public_events.push(PublicEvent {
+            id,
+            tribe_id,
+            kind,
+            x: site.0,
+            y: site.1,
+            year,
+            remaining_days: duration,
+            total_days: duration,
+            attendees: members.len(),
+            speaker_id: speaker.map(|i| beings.ids[i]),
+            speaker_name,
+            topic,
+            joy,
+            description: description.clone(),
+        });
+        let msg = format!(
+            "{} {} — {} attendees ({})",
+            kind.icon(),
+            description,
+            members.len(),
+            name
+        );
+        logs.push(msg.clone());
+        self.push_event_log(year, msg);
+    }
+
+    /// Births, gatherings, speeches and festivals. This is a real daily-life
+    /// layer: it consumes recorded births, changes affection/civic trust and
+    /// seats public events at actual buildings.
+    pub fn step_public_life(
+        &mut self,
+        beings: &mut BeingsWorld,
+        dt_days: f32,
+        year: f64,
+        logs: &mut Vec<String>,
+    ) {
+        if dt_days <= 0.0 {
+            return;
+        }
+        let births = beings.take_births();
+        for birth in births {
+            let Some(tid) = birth.tribe_id else {
+                continue;
+            };
+            let Some(t_index) = self.tribes.iter().position(|t| t.id == tid) else {
+                continue;
+            };
+            let name = self.tribes[t_index].name.clone();
+            let mut event = PublicEvent {
+                id: self.next_event_id,
+                tribe_id: tid,
+                kind: PublicEventKind::Birth,
+                x: birth.x,
+                y: birth.y,
+                year,
+                remaining_days: 1.0,
+                total_days: 1.0,
+                attendees: 1,
+                speaker_id: Some(birth.parent_id),
+                speaker_name: Some(birth.parent_name.clone()),
+                topic: Concept::Kin,
+                joy: 0.8,
+                description: format!("{} born to {}", birth.child_name, birth.parent_name),
+            };
+            self.next_event_id += 1;
+            if let Some(pi) = beings.index_of_id(birth.parent_id) {
+                beings.affection[pi] = (beings.affection[pi] + 0.18).min(1.0);
+                beings.civic_trust[pi] = (beings.civic_trust[pi] + 0.05).min(1.0);
+            }
+            event.joy = beings
+                .index_of_id(birth.parent_id)
+                .map(|i| beings.affection[i])
+                .unwrap_or(0.8);
+            self.public_events.push(event);
+            let msg = format!(
+                "👶 {} was born {} in {} — welcome celebration",
+                birth.child_name,
+                if birth.at_home { "at home" } else { "in the settlement" },
+                name
+            );
+            logs.push(msg.clone());
+            self.push_event_log(year, msg);
+        }
+
+        for event in &mut self.public_events {
+            event.remaining_days -= dt_days;
+        }
+        self.public_events.retain(|e| e.remaining_days > 0.0);
+
+        self.event_cooldown_days -= dt_days;
+        if self.event_cooldown_days > 0.0 || self.tribes.is_empty() {
+            return;
+        }
+
+        let mut best: Option<(usize, PublicEventKind, f32)> = None;
+        for ti in 0..self.tribes.len() {
+            let (eligible, approval, member_count, has_market) = {
+                let t = &self.tribes[ti];
+                (
+                    t.member_count >= 4,
+                    t.approval,
+                    t.member_count,
+                    t.markets > 0,
+                )
+            };
+            if !eligible {
+                continue;
+            }
+            let kind = self.choose_event_kind(ti);
+            let score = self.public_rng.gen_range(0.75..1.25)
+                * (0.35 + approval + if has_market { 0.12 } else { 0.0 }
+                    + (member_count as f32 / 80.0).min(0.25));
+            if best.map(|(_, _, s)| score > s).unwrap_or(true) {
+                best = Some((ti, kind, score));
+            }
+        }
+
+        if let Some((ti, kind, _)) = best {
+            self.event_cooldown_days = 5.0 + self.public_rng.gen_range(0.0..8.0);
+            self.start_public_event(ti, kind, beings, year, logs);
         }
     }
 
@@ -3396,7 +4441,7 @@ mod tests {
         assert_eq!(b.door, (201, 201));
         assert!(rect.contains(b.door.0, b.door.1));
         assert_eq!(b.rooms.len(), 2);
-        assert_eq!(b.rooms[0].kind, RoomKind::Living);
+        assert_eq!(b.rooms[0].kind, BuildingRoomKind::Living);
         assert_eq!(b.rooms[0].capacity, 5);
         let (ex, ey) = b.entry_point();
         assert!(ey > b.door.1 as f32, "south door entry is outside");
@@ -3473,5 +4518,233 @@ mod tests {
         stalled.advance_construction(5.0);
         assert_eq!(stalled.construction_left, left);
         assert_eq!(stalled.stockpile.used, 0.0);
+    }
+
+    use crate::sim::beings::BirthRecord;
+    use crate::sim::planet::Planet;
+
+    fn test_building(id: u32, kind: BuildingKind, x: f32, y: f32) -> Building {
+        Building::completed(
+            id,
+            kind,
+            TileRect::new(x as i32 - 1, y as i32 - 1, 2, 2),
+            Orientation::South,
+        )
+    }
+
+    fn test_tribe() -> Tribe {
+        Tribe {
+            id: 1,
+            name: "Auria".to_string(),
+            culture: CultureStyle::Timberland,
+            color: [70, 120, 90],
+            center_x: 120.0,
+            center_y: 120.0,
+            territory_radius: 40.0,
+            founded_year: 1.0,
+            member_count: 6,
+            gov_type: GovType::Republic,
+            policy: TribePolicy::FocusResearchAndSchools,
+            leader_id: None,
+            approval: 0.82,
+            tax_rate: 0.5,
+            election_timer_days: 100.0,
+            last_election: None,
+            food_stock: 120.0,
+            wood_stock: 40.0,
+            ore_stock: 30.0,
+            goods_stock: 20.0,
+            materials: 80.0,
+            known_discoveries: (Discovery::Agriculture as u16)
+                | (Discovery::Writing as u16)
+                | (Discovery::Masonry as u16),
+            archived_discoveries: 0,
+            era: TechEra::WritingAndSchools,
+            tools_crafted: 0,
+            buildings: vec![
+                test_building(10, BuildingKind::House, 112.0, 118.0),
+                test_building(11, BuildingKind::Workshop, 126.0, 118.0),
+                test_building(12, BuildingKind::Academy, 120.0, 126.0),
+                test_building(13, BuildingKind::Market, 128.0, 124.0),
+            ],
+            farms: 1,
+            clinics: 1,
+            schools: 1,
+            workshops: 1,
+            labs: 0,
+            markets: 1,
+            has_launchpad: false,
+            language: {
+                let mut rng = StdRng::seed_from_u64(55);
+                TribeLanguage::new(&mut rng)
+            },
+        }
+    }
+
+    fn test_beings(tribe: &Tribe) -> BeingsWorld {
+        let planet = Planet::generate(0xB0BA);
+        let mut beings = BeingsWorld::new(0xBEEF, &planet, 12);
+        assert!(beings.len() >= 4, "test needs a few spawned citizens");
+        for i in 0..beings.len() {
+            beings.tribe_id[i] = Some(tribe.id);
+            beings.age_days[i] = 30.0;
+            beings.x[i] = tribe.center_x;
+            beings.y[i] = tribe.center_y;
+        }
+        beings
+    }
+
+    #[test]
+    fn interiors_have_rooms_furniture_and_real_occupants() {
+        let tribe = test_tribe();
+        let mut civ = CivilizationSystem::new(3);
+        civ.tribes.push(tribe.clone());
+        civ.sync_interiors();
+        let house = civ.interior(10).expect("house interior");
+        let workshop = civ.interior(11).expect("workshop interior");
+        let academy = civ.interior(12).expect("academy interior");
+        assert!(!house.rooms.is_empty() && !house.furniture.is_empty());
+        assert!(house.rooms.iter().any(|r| r.kind == RoomKind::Sleeping));
+        assert!(workshop.rooms.iter().any(|r| r.kind == RoomKind::WorkshopFloor));
+        assert!(workshop
+            .furniture
+            .iter()
+            .any(|f| f.kind == FurnitureKind::Anvil));
+        assert!(academy.rooms.iter().any(|r| r.kind == RoomKind::Scriptorium));
+        assert!(academy
+            .furniture
+            .iter()
+            .any(|f| f.kind == FurnitureKind::Shelf));
+
+        let mut beings = test_beings(&tribe);
+        beings.x[0] = 112.0;
+        beings.y[0] = 118.0;
+        beings.home_id[0] = Some(10);
+        beings.inside_home[0] = true;
+        beings.energy[0] = beings.max_energy[0] * 0.8;
+        beings.role[0] = CitizenRole::Forager;
+
+        beings.x[1] = 126.0;
+        beings.y[1] = 118.0;
+        beings.work_id[1] = Some(11);
+        beings.work_x[1] = 126.0;
+        beings.work_y[1] = 118.0;
+        beings.has_work_target[1] = true;
+        beings.working[1] = true;
+        beings.role[1] = CitizenRole::Builder;
+
+        beings.x[2] = 120.0;
+        beings.y[2] = 126.0;
+        beings.school_building_id[2] = Some(12);
+        beings.studying_at_school[2] = true;
+        beings.role[2] = CitizenRole::Scholar;
+
+        let home_people = civ.interior_occupants(10, &beings);
+        assert!(home_people.iter().any(|o| o.being_id == beings.ids[0]));
+        assert!(home_people
+            .iter()
+            .all(|o| matches!(o.activity, IndoorActivity::Resting | IndoorActivity::Sleeping)));
+
+        let workers = civ.interior_occupants(11, &beings);
+        let worker = workers
+            .iter()
+            .find(|o| o.being_id == beings.ids[1])
+            .expect("workshop worker should be inside");
+        assert_eq!(worker.activity, IndoorActivity::Crafting);
+        assert_eq!(worker.room_kind, RoomKind::WorkshopFloor);
+        assert!(!worker.covert);
+
+        let students = civ.interior_occupants(12, &beings);
+        let student = students
+            .iter()
+            .find(|o| o.being_id == beings.ids[2])
+            .expect("academy student should be inside");
+        assert_eq!(student.activity, IndoorActivity::Studying);
+        assert!(matches!(
+            student.room_kind,
+            RoomKind::Classroom | RoomKind::Scriptorium | RoomKind::Study
+        ));
+    }
+
+    #[test]
+    fn public_life_events_occur_and_raise_affection() {
+        let tribe = test_tribe();
+        let mut civ = CivilizationSystem::new(17);
+        civ.tribes.push(tribe.clone());
+        let mut beings = test_beings(&tribe);
+        for i in 0..beings.len() {
+            beings.affection[i] = 0.20;
+            beings.civic_trust[i] = 0.30;
+        }
+        let before_affection: f32 = beings.affection.iter().sum();
+        let before_trust: f32 = beings.civic_trust.iter().sum();
+        civ.event_cooldown_days = 0.0;
+        let mut logs = Vec::new();
+        civ.step_public_life(&mut beings, 1.0, 2.0, &mut logs);
+        assert!(
+            !civ.public_events.is_empty(),
+            "a settled tribe with a market should hold a public event"
+        );
+        let event = &civ.public_events[0];
+        assert!(event.attendees >= 4);
+        assert!(event.joy > 0.0);
+        assert!(!civ.event_log.is_empty());
+        assert!(!logs.is_empty());
+        let after_affection: f32 = beings.affection.iter().sum();
+        let after_trust: f32 = beings.civic_trust.iter().sum();
+        assert!(
+            after_affection > before_affection + 0.01,
+            "public life must raise real affection"
+        );
+        assert!(
+            after_trust > before_trust + 0.01,
+            "public life must raise civic trust"
+        );
+
+        // A recorded birth becomes a visible welcoming event and boosts the
+        // parent's affection even though no new event cooldown has elapsed.
+        let parent_id = beings.ids[0];
+        let parent_affection = beings.affection[0];
+        beings.recent_births.push_back(BirthRecord {
+            child_name: "Nora".to_string(),
+            parent_id,
+            parent_name: beings.names[0].clone(),
+            tribe_id: Some(tribe.id),
+            home_id: Some(10),
+            x: 112.0,
+            y: 118.0,
+            year: 2.1,
+            at_home: true,
+        });
+        let prev_events = civ.public_events.len();
+        civ.step_public_life(&mut beings, 0.2, 2.1, &mut logs);
+        assert!(
+            civ.public_events
+                .iter()
+                .any(|e| e.kind == PublicEventKind::Birth)
+        );
+        assert!(civ.public_events.len() >= prev_events);
+        assert!(beings.affection[0] > parent_affection);
+    }
+
+    #[test]
+    fn interiors_are_rebuilt_when_a_building_kind_changes() {
+        let mut tribe = test_tribe();
+        let mut civ = CivilizationSystem::new(4);
+        civ.tribes.push(tribe.clone());
+        civ.sync_interiors();
+        assert!(civ
+            .interior(10)
+            .expect("house")
+            .rooms
+            .iter()
+            .any(|r| r.kind == RoomKind::Kitchen));
+        // Simulate a Hut -> House upgrade in place.
+        tribe.buildings[0].kind = BuildingKind::Estate;
+        civ.tribes[0] = tribe;
+        civ.sync_interiors();
+        let rebuilt = civ.interior(10).expect("estate");
+        assert_eq!(rebuilt.kind, BuildingKind::Estate);
+        assert!(rebuilt.rooms.iter().any(|r| r.kind == RoomKind::Study));
     }
 }

@@ -17,8 +17,8 @@ use crate::sim::beings::{BeingGenome, BeingsWorld, Personality};
 use crate::sim::brain::{ConnectionGene, NeuralBrain, NodeGene, NodeKind};
 use crate::sim::civilization::{
     Building, BuildingKind, CitizenRole, ConstructionStage, CultureStyle, GovType,
-    MaterialStockpile, Orientation, Room, RoomKind, TechEra, TileRect, TradeCaravan, TradeCargo,
-    Tribe, TribePolicy,
+    BuildingRoom, BuildingRoomKind, MaterialStockpile, Orientation, TechEra, TileRect,
+    TradeCaravan, TradeCargo, Tribe, TribePolicy,
 };
 use crate::sim::conflict::{CasusBelli, ConflictSystem, Treaty, TreatyKind, TribeWarState, War};
 use crate::sim::economy::{AccountId, EconomyStats, Money, TaxPolicy};
@@ -719,6 +719,7 @@ fn read_beings<R: Read>(
 ) -> std::io::Result<usize> {
     let n = d.count(MAX_BEINGS)?;
     let b = &mut sim.beings;
+    b.recent_births.clear();
     b.ids.clear();
     b.names.clear();
     b.personality.clear();
@@ -768,9 +769,15 @@ fn read_beings<R: Read>(
     b.education_level.clear();
     b.school_x.clear();
     b.school_y.clear();
+    b.school_building_id.clear();
     b.has_school_target.clear();
     b.studying_at_school.clear();
     b.school_archive_mask.clear();
+    b.work_id.clear();
+    b.work_x.clear();
+    b.work_y.clear();
+    b.has_work_target.clear();
+    b.working.clear();
     b.discoveries.clear();
     b.build_intent.clear();
     b.has_will.clear();
@@ -784,9 +791,8 @@ fn read_beings<R: Read>(
     b.inside_building.clear();
     b.interior_room.clear();
     b.interior_activity.clear();
-    b.work_id.clear();
-    b.work_x.clear();
-    b.work_y.clear();
+    b.affection.clear();
+    b.civic_trust.clear();
     b.role.clear();
     b.has_tool.clear();
     b.bios.clear();
@@ -872,9 +878,15 @@ fn read_beings<R: Read>(
         b.education_level.push(d.f32()?);
         b.school_x.push(d.f32()?);
         b.school_y.push(d.f32()?);
+        b.school_building_id.push(None);
         b.has_school_target.push(d.bool()?);
         b.studying_at_school.push(d.bool()?);
         b.school_archive_mask.push(d.u16()?);
+        b.work_id.push(None);
+        b.work_x.push(0.0);
+        b.work_y.push(0.0);
+        b.has_work_target.push(false);
+        b.working.push(false);
         b.discoveries.push(d.u16()?);
         b.build_intent.push(d.bool()?);
         b.has_will.push(d.bool()?);
@@ -885,6 +897,8 @@ fn read_beings<R: Read>(
         b.home_x.push(d.f32()?);
         b.home_y.push(d.f32()?);
         b.inside_home.push(d.bool()?);
+        b.affection.push(0.28);
+        b.civic_trust.push(0.45);
         b.role.push(role_from_u8(d.u8()?)?);
         b.has_tool.push(d.bool()?);
         let bio_n = d.count(MAX_BIOS)?;
@@ -2093,7 +2107,7 @@ fn read_tribe<R: Read>(d: &mut Dec<R>, version: u16) -> std::io::Result<Tribe> {
         let room_n = d.count(MAX_ROOMS)?;
         let mut rooms = Vec::with_capacity(room_n);
         for _ in 0..room_n {
-            rooms.push(Room {
+            rooms.push(BuildingRoom {
                 kind: room_kind_from_u8(d.u8()?)?,
                 rect: TileRect::new(d.u32()? as i32, d.u32()? as i32, d.u32()?, d.u32()?),
                 capacity: d.u8()?,
@@ -2803,30 +2817,30 @@ fn construction_stage_from_u8(v: u8) -> std::io::Result<ConstructionStage> {
         _ => return Err(invalid("invalid construction stage")),
     })
 }
-fn room_kind_to_u8(v: RoomKind) -> u8 {
+fn room_kind_to_u8(v: BuildingRoomKind) -> u8 {
     match v {
-        RoomKind::Living => 0,
-        RoomKind::Work => 1,
-        RoomKind::Study => 2,
-        RoomKind::Healing => 3,
-        RoomKind::Trade => 4,
-        RoomKind::Research => 5,
-        RoomKind::Launch => 6,
-        RoomKind::Commons => 7,
-        RoomKind::Storage => 8,
+        BuildingRoomKind::Living => 0,
+        BuildingRoomKind::Work => 1,
+        BuildingRoomKind::Study => 2,
+        BuildingRoomKind::Healing => 3,
+        BuildingRoomKind::Trade => 4,
+        BuildingRoomKind::Research => 5,
+        BuildingRoomKind::Launch => 6,
+        BuildingRoomKind::Commons => 7,
+        BuildingRoomKind::Storage => 8,
     }
 }
-fn room_kind_from_u8(v: u8) -> std::io::Result<RoomKind> {
+fn room_kind_from_u8(v: u8) -> std::io::Result<BuildingRoomKind> {
     Ok(match v {
-        0 => RoomKind::Living,
-        1 => RoomKind::Work,
-        2 => RoomKind::Study,
-        3 => RoomKind::Healing,
-        4 => RoomKind::Trade,
-        5 => RoomKind::Research,
-        6 => RoomKind::Launch,
-        7 => RoomKind::Commons,
-        8 => RoomKind::Storage,
+        0 => BuildingRoomKind::Living,
+        1 => BuildingRoomKind::Work,
+        2 => BuildingRoomKind::Study,
+        3 => BuildingRoomKind::Healing,
+        4 => BuildingRoomKind::Trade,
+        5 => BuildingRoomKind::Research,
+        6 => BuildingRoomKind::Launch,
+        7 => BuildingRoomKind::Commons,
+        8 => BuildingRoomKind::Storage,
         _ => return Err(invalid("invalid room kind")),
     })
 }
