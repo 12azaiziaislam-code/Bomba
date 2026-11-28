@@ -18,6 +18,24 @@ use std::collections::HashMap;
 const UV_NORMAL: Rect = Rect::from_min_max(Pos2::new(0.0, 0.0), Pos2::new(1.0, 1.0));
 const UV_FLIP_X: Rect = Rect::from_min_max(Pos2::new(1.0, 0.0), Pos2::new(0.0, 1.0));
 
+/// Zoom at which the packed layer atlas becomes legible. Below this the
+/// legacy single-texture composite keeps the draw-call count flat.
+const LAYERED_HUMANOID_MIN_ZOOM: f32 = 6.0;
+
+/// Mirror a packed-sheet sub-rect in place. Layered sprites share one texture,
+/// so the full-texture `UV_FLIP_X` rect would sample the whole atlas instead
+/// of the citizen's own cell.
+fn oriented_sheet_uv(uv: Rect, flip_x: bool) -> Rect {
+    if flip_x {
+        Rect::from_min_max(
+            Pos2::new(uv.max.x, uv.min.y),
+            Pos2::new(uv.min.x, uv.max.y),
+        )
+    } else {
+        uv
+    }
+}
+
 pub fn context_color(ctx: CommContext) -> Color32 {
     match ctx {
         CommContext::Food => Color32::from_rgb(105, 235, 125),
@@ -887,10 +905,7 @@ pub fn draw_humanoids(
     let sprite_mode = zoom >= 2.8;
     // Above this zoom the three/four-layer humanoid is legible and worth the
     // extra quads. Below it the legacy single composite keeps draw calls flat.
-    // URGENT FIX: the packed layered-humanoid sheet currently renders as
-    // white boxes in live matches. Keep the proven legacy sprite path until
-    // the layer atlas offsets are corrected.
-    let layered_mode = false;
+    let layered_mode = zoom >= LAYERED_HUMANOID_MIN_ZOOM;
     let show_words = show_signals_and_vision && zoom >= 10.5;
     let sz = Vec2::new(
         (zoom * 1.55).clamp(11.0, 32.0),
@@ -973,11 +988,11 @@ pub fn draw_humanoids(
             } else {
                 1
             };
-            let uv = if beings.angle[i].cos() < 0.0 {
-                UV_FLIP_X
-            } else {
-                UV_NORMAL
-            };
+            let flip_x = beings.angle[i].cos() < 0.0;
+            // Legacy composites are single-frame textures, so a full-texture
+            // flip is correct for them. Packed layers are sub-rects: each one
+            // must flip *inside its own cell* instead of sampling the atlas.
+            let legacy_uv = if flip_x { UV_FLIP_X } else { UV_NORMAL };
             let rect = Rect::from_center_size(pos, sz);
             if layered_mode {
                 let role = beings.role[i];
@@ -993,7 +1008,12 @@ pub fn draw_humanoids(
 
                 // Body/outfit layer (era + culture + role + wealth + walk).
                 let body = atlas.humanoid_body(era, cult, role, wealth, frame);
-                painter.image(body.texture.id(), rect, uv, Color32::WHITE);
+                painter.image(
+                    body.texture.id(),
+                    rect,
+                    oriented_sheet_uv(body.uv, flip_x),
+                    Color32::WHITE,
+                );
 
                 // Skin-tinted head with baked eyes/brows/mouth.
                 let older = beings.age_days[i] > 170.0;
@@ -1003,7 +1023,7 @@ pub fn draw_humanoids(
                 painter.image(
                     head.texture.id(),
                     rect,
-                    uv,
+                    oriented_sheet_uv(head.uv, flip_x),
                     Color32::from_rgb(skin[0], skin[1], skin[2]),
                 );
 
@@ -1015,22 +1035,37 @@ pub fn draw_humanoids(
                     let hair = atlas.humanoid_hair(hair_style);
                     let gray = ((beings.age_days[i] - 170.0) / 110.0).clamp(0.0, 0.78);
                     let hair_col = mix_rgb(beings.genome[i].hair_color, [204, 204, 210], gray);
-                    painter.image(hair.texture.id(), rect, uv, hair_col);
+                    painter.image(
+                        hair.texture.id(),
+                        rect,
+                        oriented_sheet_uv(hair.uv, flip_x),
+                        hair_col,
+                    );
                 }
                 if let Some(hat) = hat {
-                    painter.image(hat.texture.id(), rect, uv, Color32::WHITE);
+                    painter.image(
+                        hat.texture.id(),
+                        rect,
+                        oriented_sheet_uv(hat.uv, flip_x),
+                        Color32::WHITE,
+                    );
                 }
 
                 // Profession tool: basket, hammer, book or healer's satchel,
                 // upgraded by the tribe's material/era tier and [Tool] status.
                 let tool = atlas.humanoid_tool(era, role, beings.has_tool[i], frame);
-                painter.image(tool.texture.id(), rect, uv, Color32::WHITE);
+                painter.image(
+                    tool.texture.id(),
+                    rect,
+                    oriented_sheet_uv(tool.uv, flip_x),
+                    Color32::WHITE,
+                );
             } else {
                 let tex = atlas.humanoid_tex(beings.era[i], beings.culture[i], frame);
                 painter.image(
                     tex.id(),
                     rect,
-                    uv,
+                    legacy_uv,
                     Color32::from_rgba_unmultiplied(255, 255, 255, 255),
                 );
             }
@@ -1291,6 +1326,7 @@ pub fn draw_weather_overlay(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ui::pixel_sprites::SpriteFrame;
 
     #[test]
     fn construction_crop_anchors_to_foundation() {
@@ -1325,6 +1361,93 @@ mod tests {
         assert_eq!(WealthTier::from_tribe_score(40.0), WealthTier::Wealthy);
         assert_eq!(WealthTier::from_personal_wealth(2.0), WealthTier::Humble);
         assert_eq!(WealthTier::from_personal_wealth(25.0), WealthTier::Wealthy);
+    }
+
+    #[test]
+    fn layered_humanoid_uvs_come_from_each_packed_cell() {
+        let ctx = egui::Context::default();
+        let atlas = SpriteAtlas::build(&ctx);
+        let sheet = &atlas.humanoid_parts;
+        assert_eq!(sheet.cols * sheet.cell_w, 51 * 20);
+        assert_eq!(sheet.rows * sheet.cell_h, 16 * 24);
+
+        let eras = [
+            TechEra::StoneAndFire,
+            TechEra::Agriculture,
+            TechEra::Metallurgy,
+            TechEra::Engineering,
+        ];
+        let roles = [
+            CitizenRole::Forager,
+            CitizenRole::Builder,
+            CitizenRole::Scholar,
+            CitizenRole::Healer,
+        ];
+        let mut checked = 0usize;
+        for era in eras {
+            for role in roles {
+                for wealth in WealthTier::ALL {
+                    for frame in 0..2 {
+                        let body = atlas.humanoid_body(
+                            era,
+                            CultureStyle::Timberland,
+                            role,
+                            wealth,
+                            frame,
+                        );
+                        let head = atlas.humanoid_head(frame * 4);
+                        let hair = atlas.humanoid_hair(frame * 3);
+                        let tool =
+                            atlas.humanoid_tool(era, role, frame == 0, frame);
+                        let mut frames: Vec<&SpriteFrame<'_>> = vec![&body, &head, &hair, &tool];
+                        if let Some(hat) = atlas.humanoid_hat(era, role, wealth) {
+                            // Hat frames are owned by the atlas; keep the value
+                            // alive long enough for the assertion loop.
+                            let hat_uv = hat.uv;
+                            assert!(hat_uv.width() < 0.05 && hat_uv.height() < 0.1);
+                            assert_ne!(hat_uv, UV_NORMAL);
+                            checked += 1;
+                        }
+                        for f in frames.drain(..) {
+                            assert!(
+                                f.uv.width() > 0.0 && f.uv.width() < 0.05,
+                                "layer sampled a horizontal atlas strip instead of one cell: {:?}",
+                                f.uv
+                            );
+                            assert!(
+                                f.uv.height() > 0.0 && f.uv.height() < 0.1,
+                                "layer sampled a vertical atlas strip instead of one cell: {:?}",
+                                f.uv
+                            );
+                            assert!(
+                                f.uv.min.x >= 0.0
+                                    && f.uv.min.y >= 0.0
+                                    && f.uv.max.x <= 1.0
+                                    && f.uv.max.y <= 1.0
+                            );
+                            assert_ne!(f.uv, UV_NORMAL);
+                            assert_eq!(
+                                oriented_sheet_uv(f.uv, false),
+                                f.uv,
+                                "unflipped layers must keep their packed rect"
+                            );
+                            let flipped = oriented_sheet_uv(f.uv, true);
+                            assert!((flipped.min.x - f.uv.max.x).abs() < 1e-6);
+                            assert!((flipped.max.x - f.uv.min.x).abs() < 1e-6);
+                            assert!((flipped.min.y - f.uv.min.y).abs() < 1e-6);
+                            assert!((flipped.max.y - f.uv.max.y).abs() < 1e-6);
+                            checked += 1;
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(oriented_sheet_uv(UV_NORMAL, true), UV_FLIP_X);
+        assert!(checked > 200);
+        assert!(
+            LAYERED_HUMANOID_MIN_ZOOM >= 2.8,
+            "layering should only take over once sprites are on screen"
+        );
     }
 
     #[test]
