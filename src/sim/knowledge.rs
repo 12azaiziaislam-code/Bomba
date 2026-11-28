@@ -1136,12 +1136,15 @@ mod tests {
 
     #[test]
     fn books_freeze_word_order_and_morphology() {
-        use crate::sim::language::{UsageCue, MAX_PHRASE_WORDS};
+        use crate::sim::language::{word_slot, UsageCue, MAX_PHRASE_WORDS};
         let mut rng = StdRng::seed_from_u64(31);
         let lang = TribeLanguage::new(&mut rng);
         let mut writer = TribeGrammar::bootstrap(7, &lang);
         let verb = lang.term_word(0);
-        let noun = lang.term_word(1);
+        let noun = (1..NUM_TERMS)
+            .map(|t| lang.term_word(t))
+            .find(|w| word_slot(*w) != word_slot(verb))
+            .expect("two distinct word slots");
         // This community habitually puts the predicate before the object.
         for _ in 0..20 {
             writer.observe_sequence(&[verb, noun], &[UsageCue::Event, UsageCue::Referent], 2.0);

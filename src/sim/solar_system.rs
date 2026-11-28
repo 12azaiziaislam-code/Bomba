@@ -734,7 +734,11 @@ mod tests {
         sys.bodies
             .iter()
             .enumerate()
-            .filter(|(_, b)| b.parent_id == Some(0) && b.kind != BodyKind::Star)
+            .filter(|(_, b)| {
+                b.parent_id == Some(0)
+                    && b.kind != BodyKind::Star
+                    && b.kind != BodyKind::AsteroidBelt
+            })
             .map(|(i, _)| i)
             .collect()
     }
