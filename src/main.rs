@@ -1,0 +1,255 @@
+#![cfg_attr(all(not(debug_assertions), not(test)), windows_subsystem = "windows")]
+
+mod sim;
+mod ui;
+
+use eframe::egui;
+use ui::GenesisApp;
+
+fn main() -> eframe::Result<()> {
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_inner_size([1480.0, 880.0])
+            .with_min_inner_size([1060.0, 660.0])
+            .with_title("Genesis 2D — Solar System, Emergent Neural Life & Language Lab"),
+        ..Default::default()
+    };
+
+    let res = eframe::run_native(
+        "Genesis 2D",
+        options,
+        Box::new(|cc| Ok(Box::new(GenesisApp::new(cc)))),
+    );
+    if res.is_ok() {
+        std::process::exit(0);
+    }
+    res
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::sim::brain::{NeuralBrain, NUM_INPUTS, NUM_OUTPUTS};
+    use crate::sim::fauna::Species;
+    use crate::sim::hazards::DisasterKind;
+    use crate::sim::language::{quantize_word, CommContext, Lexicon, VOCAB_SIZE};
+    use crate::sim::planet::{Planet, GRID_H, GRID_W};
+    use crate::sim::solar_system::SolarSystem;
+    use crate::sim::Simulation;
+    use rand::rngs::StdRng;
+    use rand::SeedableRng;
+
+    #[test]
+    fn solar_system_orbits_and_seasons_advance() {
+        let mut sys = SolarSystem::new(42);
+        let initial_earth = sys.earth_pos();
+        for _ in 0..91 {
+            sys.step(1.0);
+        }
+        let quarter_earth = sys.earth_pos();
+        assert!((initial_earth - quarter_earth).length() > 1.0);
+        assert!(sys.earth_season_factor.abs() > 0.8);
+
+        sys.step(274.25);
+        let full_earth = sys.earth_pos();
+        assert!((initial_earth - full_earth).length() < 0.05);
+    }
+
+    #[test]
+    fn procedural_earth_has_oceans_and_continents() {
+        let planet = Planet::generate(42);
+        let total = GRID_W * GRID_H;
+        assert!(planet.land_tiles > total / 6, "Too little land generated");
+        assert!(planet.land_tiles < total * 5 / 6, "Too little ocean generated");
+        assert!(planet.total_biomass > 100.0);
+    }
+
+    #[test]
+    fn ecosystem_runs_thousands_of_agents_fast() {
+        let mut sim = Simulation::new(42);
+        sim.max_population = 10000;
+        sim.fauna.spawn_batch(&sim.planet, Species::Deer, 2600);
+        sim.fauna.spawn_batch(&sim.planet, Species::Bison, 1000);
+        sim.fauna.spawn_batch(&sim.planet, Species::Wolf, 500);
+        assert!(sim.fauna.len() >= 5000);
+
+        for _ in 0..20 {
+            sim.fauna.step(&mut sim.planet, 0.25, sim.max_population);
+        }
+        println!("Last fauna tick with {} agents: {:.3} ms", sim.fauna.len(), sim.fauna.last_step_ms);
+        assert!(sim.fauna.last_step_ms < 50.0, "Tick took too long: {} ms", sim.fauna.last_step_ms);
+    }
+
+    #[test]
+    fn no_creatures_on_water_and_balanced_long_run() {
+        let mut sim = Simulation::new(42);
+        sim.time_scale = 200.0;
+        for _ in 0..300 {
+            sim.advance(0.05);
+        }
+        assert!(sim.fauna.herbivore_count >= 100, "Herbivores too low: {}", sim.fauna.herbivore_count);
+        assert!(sim.fauna.predator_count >= 20, "Predators too low: {}", sim.fauna.predator_count);
+        for i in 0..sim.fauna.len() {
+            let sp = sim.fauna.species[i];
+            if sp.is_aquatic() {
+                assert!(
+                    sim.planet.is_water_at(sim.fauna.x[i], sim.fauna.y[i]),
+                    "Fish {} left water at ({}, {})",
+                    sim.fauna.ids[i],
+                    sim.fauna.x[i],
+                    sim.fauna.y[i]
+                );
+            } else if !sp.is_aerial() {
+                assert!(
+                    !sim.planet.is_water_at(sim.fauna.x[i], sim.fauna.y[i]),
+                    "Land animal {:?} #{} ended up on water at ({}, {})",
+                    sp,
+                    sim.fauna.ids[i],
+                    sim.fauna.x[i],
+                    sim.fauna.y[i]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn neural_brain_evaluates_and_evolves_topology() {
+        let mut rng = StdRng::seed_from_u64(12345);
+        let mut brain = NeuralBrain::new_minimal(&mut rng);
+        assert_eq!(brain.hidden_count(), 2);
+
+        let inputs = [0.5_f32; NUM_INPUTS];
+        let out = brain.forward(&inputs);
+        assert_eq!(out.len(), NUM_OUTPUTS);
+        for v in out {
+            assert!(v.is_finite() && (-1.0..=1.0).contains(&v));
+        }
+
+        brain.apply_reward(0.8);
+        assert_eq!(brain.lifetime_updates, 1);
+
+        let mut max_hidden = brain.hidden_count();
+        let mut cur = brain;
+        for _ in 0..40 {
+            cur = cur.offspring_mutated(&mut rng);
+            assert!(cur.plasticity >= 0.005);
+            let _ = cur.forward(&inputs);
+            max_hidden = max_hidden.max(cur.hidden_count());
+        }
+        assert!(max_hidden >= 2);
+    }
+
+    #[test]
+    fn emergent_language_hazards_and_beings_run_cleanly() {
+        let mut rng = StdRng::seed_from_u64(99);
+        let mut lex = Lexicon::new(&mut rng);
+        let w = quantize_word(-0.8, 0.7);
+        assert!(w < VOCAB_SIZE);
+        for _ in 0..10 {
+            lex.reinforce(w, CommContext::Predator, 0.15);
+        }
+        let (dom, conf) = lex.dominant_meaning(w);
+        assert_eq!(dom, CommContext::Predator);
+        assert!(conf > 0.7);
+
+        let mut sim = Simulation::new(42);
+        sim.hazards.spawn_disaster(&sim.planet, DisasterKind::Volcano, 0.0);
+        sim.hazards.spawn_pathogen(0.0);
+        sim.time_scale = 200.0;
+        for _ in 0..240 {
+            sim.advance(0.05);
+        }
+
+        assert!(sim.beings.len() > 0, "Beings went extinct");
+        assert!(sim.beings.max_generation >= 2);
+        assert!(sim.beings.language_tracker.total_utterances > 50);
+        assert!(sim.hazards.total_infections > 0);
+
+        for i in 0..sim.beings.len() {
+            assert!(
+                !sim.planet.is_water_at(sim.beings.x[i], sim.beings.y[i]),
+                "AI Being {} ended up on water",
+                sim.beings.ids[i]
+            );
+        }
+        let n_food = sim.beings.dictionary.iter().filter(|w| w.dominant == crate::sim::language::CommContext::Food).count();
+        let n_pred = sim.beings.dictionary.iter().filter(|w| w.dominant == crate::sim::language::CommContext::Predator).count();
+        let n_gath = sim.beings.dictionary.iter().filter(|w| w.dominant == crate::sim::language::CommContext::Gather).count();
+        let n_dis = sim.beings.dictionary.iter().filter(|w| w.dominant == crate::sim::language::CommContext::Disease).count();
+        let n_haz = sim.beings.dictionary.iter().filter(|w| w.dominant == crate::sim::language::CommContext::Disaster).count();
+        println!(
+            "Phase 3 Test -> Beings: {} | Gen: {} | Utterances: {} | Consensus: {:.1}% | Words(F/P/G/D/H): {}/{}/{}/{}/{} | Infections: {} | Step: {:.2} ms",
+            sim.beings.len(),
+            sim.beings.max_generation,
+            sim.beings.language_tracker.total_utterances,
+            sim.beings.language_tracker.consensus_score * 100.0,
+            n_food, n_pred, n_gath, n_dis, n_haz,
+            sim.hazards.total_infections,
+            sim.beings.last_step_ms
+        );
+    }
+
+    #[test]
+    fn civilization_forms_tribes_crafts_tools_advances_tech_and_holds_elections() {
+        let mut sim = Simulation::new(42);
+        sim.time_scale = 200.0;
+        for _ in 0..320 {
+            sim.advance(0.05);
+        }
+        assert!(
+            !sim.civ.tribes.is_empty(),
+            "Expected at least 1 tribe to form"
+        );
+        assert!(
+            sim.beings.total_inventions > 0,
+            "Expected neural citizens to make genuine inventions"
+        );
+        assert!(
+            sim.civ.total_elections_held > 0,
+            "Expected elections to be held"
+        );
+        assert!(
+            sim.beings.total_p2p_trades > 0 || sim.civ.total_caravan_trades > 0,
+            "Expected citizens or caravans to conduct real trade deals"
+        );
+        println!(
+            "Phase 4 Test -> Tribes: {} | Best Era: {:?} | Inventions: {} | P2P Trades: {} | Caravans: {} | Goods Crafted: {} | Schools Grads: {} | Elections: {}",
+            sim.civ.tribes.len(),
+            sim.civ.highest_era,
+            sim.beings.total_inventions,
+            sim.beings.total_p2p_trades,
+            sim.civ.total_caravan_trades,
+            sim.civ.total_goods_manufactured,
+            sim.beings.total_school_graduations,
+            sim.civ.total_elections_held,
+        );
+    }
+
+    #[test]
+    fn phase5_space_rockets_and_solar_colonies_work() {
+        let mut sim = Simulation::new(42);
+        sim.time_scale = 200.0;
+        for _ in 0..80 {
+            sim.advance(0.05);
+        }
+        for _ in 0..8 {
+            sim.boost_leading_tribe_era();
+        }
+        for _ in 0..240 {
+            sim.advance(0.05);
+        }
+        assert!(sim.space.total_launches > 0, "Expected at least 1 rocket launch");
+        assert!(!sim.space.colonies.is_empty(), "Expected at least 1 off-world colony");
+        assert!(
+            !sim.space.moon_colonists.is_empty() || !sim.space.mars_colonists.is_empty(),
+            "Expected offworld colonists walking on Moon/Mars"
+        );
+        println!(
+            "Phase 5 Test -> Launches: {} | Colonies: {} | Moon Col: {} | Mars Col: {} | Space Pop: {}",
+            sim.space.total_launches,
+            sim.space.colonies.len(),
+            sim.space.moon_colonists.len(),
+            sim.space.mars_colonists.len(),
+            sim.space.total_space_population()
+        );
+    }
+}

@@ -1,0 +1,194 @@
+pub mod beings;
+pub mod brain;
+pub mod civilization;
+pub mod fauna;
+pub mod hazards;
+pub mod language;
+pub mod planet;
+pub mod solar_system;
+pub mod space;
+
+use beings::BeingsWorld;
+use brain::Discovery;
+use civilization::CivilizationSystem;
+use fauna::FaunaWorld;
+use hazards::HazardsSystem;
+use planet::Planet;
+use solar_system::SolarSystem;
+use space::SpaceProgram;
+use std::collections::VecDeque;
+
+#[derive(Clone, Copy, Debug)]
+pub struct TelemetrySample {
+    pub year: f64,
+    pub herbivores: usize,
+    pub predators: usize,
+    pub beings: usize,
+    pub avg_complexity: f32,
+    pub infected: usize,
+    pub biomass: f32,
+}
+
+pub struct Simulation {
+    pub seed: u64,
+    pub solar: SolarSystem,
+    pub planet: Planet,
+    pub fauna: FaunaWorld,
+    pub beings: BeingsWorld,
+    pub hazards: HazardsSystem,
+    pub civ: CivilizationSystem,
+    pub space: SpaceProgram,
+
+    pub elapsed_days: f64,
+    pub total_ticks: u64,
+    pub time_scale: f64,
+    pub paused: bool,
+    pub max_population: usize,
+    pub max_beings: usize,
+    pub history: VecDeque<TelemetrySample>,
+    last_history_day: f64,
+}
+
+impl Simulation {
+    pub fn new(seed: u64) -> Self {
+        let solar = SolarSystem::new(seed);
+        let planet = Planet::generate(seed);
+        let fauna = FaunaWorld::new(seed, &planet, 2200, 320);
+        let beings = BeingsWorld::new(seed, &planet, 380);
+        let hazards = HazardsSystem::new(seed);
+        let civ = CivilizationSystem::new(seed);
+        let space = SpaceProgram::new(seed);
+
+        let mut sim = Self {
+            seed,
+            solar,
+            planet,
+            fauna,
+            beings,
+            hazards,
+            civ,
+            space,
+            elapsed_days: 0.0,
+            total_ticks: 0,
+            time_scale: 0.2,
+            paused: false,
+            max_population: 10000,
+            max_beings: 2200,
+            history: VecDeque::with_capacity(240),
+            last_history_day: -10.0,
+        };
+        sim.record_history();
+        sim
+    }
+
+    pub fn reset(&mut self, new_seed: u64) {
+        *self = Self::new(new_seed);
+    }
+
+    pub fn advance(&mut self, real_dt_sec: f32) -> usize {
+        if self.paused {
+            return 0;
+        }
+        let target_days = (real_dt_sec.min(0.05) as f64) * self.time_scale;
+        if target_days <= 0.0 {
+            return 0;
+        }
+
+        let year = self.years();
+        self.solar.step(target_days);
+        self.planet.update(target_days as f32, self.solar.earth_season_factor);
+        self.hazards.step(
+            &mut self.planet,
+            target_days as f32,
+            year,
+            self.beings.len(),
+        );
+
+        let sub_steps = (target_days / 0.45).ceil().clamp(1.0, 14.0) as usize;
+        let dt_day = target_days / (sub_steps as f64);
+
+        for _ in 0..sub_steps {
+            self.fauna.step(&mut self.planet, dt_day as f32, self.max_population);
+            self.beings.step(
+                &mut self.planet,
+                &mut self.fauna,
+                &mut self.hazards,
+                dt_day as f32,
+                year,
+                self.max_beings,
+            );
+            self.elapsed_days += dt_day;
+            self.total_ticks += 1;
+        }
+
+        self.civ
+            .step(&mut self.planet, &mut self.beings, target_days as f32, year);
+        self.space
+            .step(&mut self.solar, &mut self.civ, target_days as f32, year);
+
+        if self.elapsed_days - self.last_history_day >= 2.0 {
+            self.record_history();
+        }
+        sub_steps
+    }
+
+    /// Optional Sandbox helper: grants the leading village's scholars the next discovery tier to test Space quickly.
+    pub fn boost_leading_tribe_era(&mut self) {
+        if let Some(t) = self.civ.tribes.iter_mut().max_by_key(|t| t.member_count) {
+            let next_mask: u16 = match t.era {
+                civilization::TechEra::StoneAndFire => (Discovery::Fire as u16) | (Discovery::FlintTools as u16) | (Discovery::ShelterCraft as u16) | (Discovery::Agriculture as u16),
+                civilization::TechEra::Agriculture => Discovery::Herbalism as u16,
+                civilization::TechEra::Medicine => (Discovery::Masonry as u16) | (Discovery::Smelting as u16),
+                civilization::TechEra::Metallurgy => Discovery::Writing as u16,
+                civilization::TechEra::WritingAndSchools => (Discovery::Architecture as u16) | (Discovery::Engineering as u16),
+                civilization::TechEra::Engineering => (Discovery::Electricity as u16) | (Discovery::Computing as u16),
+                civilization::TechEra::Computing | civilization::TechEra::Aerospace => (Discovery::Chemistry as u16) | (Discovery::Rocketry as u16),
+            };
+            let tid = t.id;
+            t.archived_discoveries |= next_mask;
+            t.known_discoveries |= next_mask;
+            t.materials = (t.materials + 200.0).min(4000.0);
+            t.wood_stock = (t.wood_stock + 90.0).min(4000.0);
+            t.ore_stock = (t.ore_stock + 90.0).min(4000.0);
+            t.goods_stock = (t.goods_stock + 90.0).min(4000.0);
+            for i in 0..self.beings.len() {
+                if self.beings.tribe_id[i] == Some(tid) {
+                    self.beings.discoveries[i] |= next_mask;
+                    self.beings.carried_mats[i] = 10.0;
+                    self.beings.build_intent[i] = true;
+                }
+            }
+            if !t.has_launchpad && (t.known_discoveries & (Discovery::Rocketry as u16)) != 0 {
+                // Ensure a rocket launchpad can be built immediately on next tick or directly
+                t.has_launchpad = true;
+                t.buildings.push(civilization::Building {
+                    id: 999_000 + tid,
+                    kind: civilization::BuildingKind::Launchpad,
+                    x: t.center_x + 10.0,
+                    y: t.center_y - 8.0,
+                    residents: 0,
+                });
+            }
+        }
+    }
+
+    fn record_history(&mut self) {
+        self.last_history_day = self.elapsed_days;
+        if self.history.len() >= 200 {
+            self.history.pop_front();
+        }
+        self.history.push_back(TelemetrySample {
+            year: self.elapsed_days / 365.25,
+            herbivores: self.fauna.herbivore_count,
+            predators: self.fauna.predator_count,
+            beings: self.beings.len(),
+            avg_complexity: self.beings.avg_complexity,
+            infected: self.beings.infected_count,
+            biomass: self.planet.total_biomass as f32,
+        });
+    }
+
+    pub fn years(&self) -> f64 {
+        self.elapsed_days / 365.25
+    }
+}

@@ -1,0 +1,1537 @@
+use crate::sim::brain::{Discovery, NeuralBrain, NUM_OUTPUTS};
+use crate::sim::civilization::{CitizenRole, CultureStyle, TechEra};
+use crate::sim::fauna::{FaunaWorld, SpatialGrid};
+use crate::sim::hazards::HazardsSystem;
+use crate::sim::language::{
+    quantize_word, CommContext, LanguageTracker, Lexicon, WordEntryStats,
+};
+use crate::sim::planet::{Biome, Planet, GRID_H, GRID_W};
+use crate::ui::pixel_sprites::ReactionEmote;
+use rand::rngs::StdRng;
+use rand::{Rng, SeedableRng};
+use rayon::prelude::*;
+use std::collections::VecDeque;
+use std::f32::consts::TAU;
+use std::time::Instant;
+
+const FIRST_NAMES: [&str; 32] = [
+    "Arin", "Lyra", "Tarek", "Nora", "Kael", "Zara", "Sora", "Vael", "Mira", "Omar", "Elia", "Rami",
+    "Dara", "Yuna", "Zayd", "Lina", "Cael", "Maya", "Orin", "Hana", "Jude", "Rhea", "Sami", "Tala",
+    "Nilo", "Eira", "Bram", "Kira", "Aiden", "Leila", "Idris", "Nadia",
+];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Personality {
+    Brave,
+    Curious,
+    Industrious,
+    Social,
+    Cautious,
+}
+
+impl Personality {
+    pub fn name(self) -> &'static str {
+        match self {
+            Personality::Brave => "Brave",
+            Personality::Curious => "Curious",
+            Personality::Industrious => "Industrious",
+            Personality::Social => "Social",
+            Personality::Cautious => "Cautious",
+        }
+    }
+
+    pub fn random<R: Rng>(rng: &mut R) -> Self {
+        match rng.gen_range(0..5) {
+            0 => Personality::Brave,
+            1 => Personality::Curious,
+            2 => Personality::Industrious,
+            3 => Personality::Social,
+            _ => Personality::Cautious,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct BeingGenome {
+    pub speed_gene: f32,
+    pub sensor_range: f32,
+    pub immunity_gene: f32,
+    pub hue: f32,
+    pub skin_tone: [u8; 3],
+    pub hair_color: [u8; 3],
+    pub lineage_id: u32,
+}
+
+impl BeingGenome {
+    pub fn random_for_biome<R: Rng>(rng: &mut R, lineage_id: u32, biome: Biome) -> Self {
+        let (skin_tone, hair_color) = match biome {
+            Biome::Desert | Biome::Savanna => ([182, 126, 86], [34, 24, 20]),
+            Biome::Tundra | Biome::Taiga | Biome::SnowPeak => ([238, 204, 182], [135, 92, 52]),
+            Biome::Forest => ([218, 174, 140], [74, 46, 30]),
+            _ => ([204, 152, 114], [46, 32, 24]),
+        };
+        Self {
+            speed_gene: rng.gen_range(0.90..1.18),
+            sensor_range: rng.gen_range(24.0..36.0),
+            immunity_gene: rng.gen_range(0.05..0.95),
+            hue: rng.gen_range(0.0..1.0),
+            skin_tone,
+            hair_color,
+            lineage_id,
+        }
+    }
+
+    pub fn mutate<R: Rng>(&self, rng: &mut R) -> Self {
+        let mut child = self.clone();
+        if rng.gen_bool(0.25) {
+            child.speed_gene = (child.speed_gene + rng.gen_range(-0.06..0.06)).clamp(0.7, 1.6);
+        }
+        if rng.gen_bool(0.25) {
+            child.sensor_range = (child.sensor_range + rng.gen_range(-2.0..2.0)).clamp(16.0, 52.0);
+        }
+        if rng.gen_bool(0.30) {
+            child.immunity_gene =
+                (child.immunity_gene + rng.gen_range(-0.08..0.08)).clamp(0.0, 1.0);
+        }
+        if rng.gen_bool(0.35) {
+            child.hue = (child.hue + rng.gen_range(-0.025..0.025)).rem_euclid(1.0);
+        }
+        child
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct BeingSnapshot {
+    pub id: u64,
+    pub name: String,
+    pub personality: Personality,
+    pub culture: CultureStyle,
+    pub era: TechEra,
+    pub generation: u32,
+    pub lineage_id: u32,
+    pub hue: f32,
+    pub skin_tone: [u8; 3],
+    pub hair_color: [u8; 3],
+    pub x: f32,
+    pub y: f32,
+    pub energy: f32,
+    pub max_energy: f32,
+    pub age_days: f32,
+    pub sensor_range: f32,
+    pub speed_gene: f32,
+    pub immunity_gene: f32,
+    pub recovered_immunity: f32,
+    pub infected_strain: Option<u32>,
+    pub speaking: bool,
+    pub spoken_word: u8,
+    pub spoken_ctx: CommContext,
+    pub heard_word: Option<u8>,
+    pub heard_meaning: f32,
+    pub mem_food_str: f32,
+    pub food_eaten: f32,
+    pub prey_hunted: u32,
+    pub offspring_count: u32,
+    pub tribe_id: Option<u32>,
+    pub home_id: Option<u32>,
+    pub inside_home: bool,
+    pub role: CitizenRole,
+    pub has_tool: bool,
+    pub carried_mats: f32,
+    pub food_inv: f32,
+    pub wood_inv: f32,
+    pub ore_inv: f32,
+    pub goods_inv: f32,
+    pub wealth: f32,
+    pub education_level: f32,
+    pub studying_at_school: bool,
+    pub discoveries: u16,
+    pub emote: ReactionEmote,
+    pub fitness: f32,
+    pub bio: Vec<String>,
+    pub brain: NeuralBrain,
+    pub lexicon: Lexicon,
+    pub last_outputs: [f32; NUM_OUTPUTS],
+}
+
+struct BeingDecision {
+    angle: f32,
+    speed: f32,
+    eat_hunt: f32,
+    sprint: bool,
+    reproduce: bool,
+    speaking: bool,
+    spoken_word: u8,
+    spoken_ctx: CommContext,
+    heard_word: Option<u8>,
+    heard_meaning: f32,
+    heard_pos: Option<(f32, f32, CommContext, f32)>,
+    nearest_kin_idx: Option<(usize, f32)>,
+    prey_target: Option<usize>,
+    pred_near_d2: f32,
+    pred_spotted: bool,
+    hazard_here: f32,
+    going_home: bool,
+    going_to_school: bool,
+    harvest_drive: f32,
+    invent_teach_drive: f32,
+    outputs: [f32; NUM_OUTPUTS],
+}
+
+pub struct BeingSpatialGrid {
+    cell_size: f32,
+    cols: usize,
+    rows: usize,
+    heads: Vec<i32>,
+    next: Vec<i32>,
+}
+
+impl BeingSpatialGrid {
+    pub fn new(cell_size: f32) -> Self {
+        let cols = ((GRID_W as f32) / cell_size).ceil() as usize;
+        let rows = ((GRID_H as f32) / cell_size).ceil() as usize;
+        Self {
+            cell_size,
+            cols,
+            rows,
+            heads: vec![-1; cols * rows],
+            next: Vec::new(),
+        }
+    }
+
+    pub fn rebuild(&mut self, xs: &[f32], ys: &[f32]) {
+        self.heads.fill(-1);
+        self.next.resize(xs.len(), -1);
+        self.next.fill(-1);
+        for i in 0..xs.len() {
+            let cx = ((xs[i] / self.cell_size).floor() as i32).rem_euclid(self.cols as i32) as usize;
+            let cy = ((ys[i] / self.cell_size).floor() as i32).clamp(0, (self.rows - 1) as i32) as usize;
+            let cell = cy * self.cols + cx;
+            self.next[i] = self.heads[cell];
+            self.heads[cell] = i as i32;
+        }
+    }
+
+    pub fn nearest_kin(
+        &self,
+        self_idx: usize,
+        qx: f32,
+        qy: f32,
+        radius: f32,
+        xs: &[f32],
+        ys: &[f32],
+        speaking: &[bool],
+        spoken_word: &[u8],
+        infected: &[Option<u32>],
+    ) -> (
+        Option<(usize, f32, f32, f32)>,
+        Option<(usize, u8)>,
+        usize,
+        usize,
+    ) {
+        let cell_r = (radius / self.cell_size).ceil() as i32;
+        let cx0 = (qx / self.cell_size).floor() as i32;
+        let cy0 = (qy / self.cell_size).floor() as i32;
+        let r2 = radius * radius;
+
+        let mut best = None;
+        let mut best_d2 = r2;
+        let mut best_speaker: Option<(usize, u8)> = None;
+        let mut best_sp_d2 = r2;
+        let mut nearby_count = 0;
+        let mut nearby_sick = 0;
+
+        for dy in -cell_r..=cell_r {
+            let cy = cy0 + dy;
+            if cy < 0 || cy >= self.rows as i32 {
+                continue;
+            }
+            for dx in -cell_r..=cell_r {
+                let cx = (cx0 + dx).rem_euclid(self.cols as i32) as usize;
+                let mut cur = self.heads[(cy as usize) * self.cols + cx];
+                while cur >= 0 {
+                    let idx = cur as usize;
+                    cur = self.next[idx];
+                    if idx == self_idx {
+                        continue;
+                    }
+                    let ddx = SpatialGrid::wrapped_dx(qx, xs[idx]);
+                    let ddy = ys[idx] - qy;
+                    let d2 = ddx * ddx + ddy * ddy;
+                    if d2 < r2 {
+                        if d2 < 90.0 {
+                            nearby_count += 1;
+                            if infected[idx].is_some() {
+                                nearby_sick += 1;
+                            }
+                        }
+                        if d2 < best_d2 {
+                            best_d2 = d2;
+                            best = Some((idx, ddx, ddy, d2.sqrt()));
+                        }
+                        if speaking[idx] && d2 < best_sp_d2 {
+                            best_sp_d2 = d2;
+                            best_speaker = Some((idx, spoken_word[idx]));
+                        }
+                    }
+                }
+            }
+        }
+        (best, best_speaker, nearby_count, nearby_sick)
+    }
+}
+
+pub struct BeingsWorld {
+    pub ids: Vec<u64>,
+    pub names: Vec<String>,
+    pub personality: Vec<Personality>,
+    pub culture: Vec<CultureStyle>,
+    pub era: Vec<TechEra>,
+    pub x: Vec<f32>,
+    pub y: Vec<f32>,
+    pub angle: Vec<f32>,
+    pub walk_phase: Vec<f32>,
+    pub energy: Vec<f32>,
+    pub max_energy: Vec<f32>,
+    pub age_days: Vec<f32>,
+    pub generation: Vec<u32>,
+    pub genome: Vec<BeingGenome>,
+    pub brains: Vec<NeuralBrain>,
+    pub lexicons: Vec<Lexicon>,
+
+    // Communication & Cognitive Memory
+    pub speaking: Vec<bool>,
+    pub spoken_word: Vec<u8>,
+    pub spoken_ctx: Vec<CommContext>,
+    pub heard_word: Vec<Option<u8>>,
+    pub heard_meaning: Vec<f32>,
+    pub mem_food_x: Vec<f32>,
+    pub mem_food_y: Vec<f32>,
+    pub mem_food_str: Vec<f32>,
+
+    // Health & Immunity
+    pub infection_strain: Vec<Option<u32>>,
+    pub infection_days: Vec<f32>,
+    pub recovered_immunity: Vec<f32>,
+
+    // Agency: Materials, Inventories, Economy, Education, Discoveries, Reactions, Homes
+    pub carried_mats: Vec<f32>,
+    pub food_inv: Vec<f32>,
+    pub wood_inv: Vec<f32>,
+    pub ore_inv: Vec<f32>,
+    pub goods_inv: Vec<f32>,
+    pub wealth: Vec<f32>,
+    pub education_level: Vec<f32>,
+    pub school_x: Vec<f32>,
+    pub school_y: Vec<f32>,
+    pub has_school_target: Vec<bool>,
+    pub studying_at_school: Vec<bool>,
+    pub school_archive_mask: Vec<u16>,
+    pub discoveries: Vec<u16>,
+    pub build_intent: Vec<bool>,
+    pub emote: Vec<ReactionEmote>,
+    pub emote_timer: Vec<f32>,
+
+    pub tribe_id: Vec<Option<u32>>,
+    pub home_id: Vec<Option<u32>>,
+    pub home_x: Vec<f32>,
+    pub home_y: Vec<f32>,
+    pub inside_home: Vec<bool>,
+    pub role: Vec<CitizenRole>,
+    pub has_tool: Vec<bool>,
+    pub bios: Vec<VecDeque<String>>,
+
+    pub food_eaten: Vec<f32>,
+    pub prey_hunted: Vec<u32>,
+    pub offspring_count: Vec<u32>,
+    pub last_outputs: Vec<[f32; NUM_OUTPUTS]>,
+
+    pub spatial: BeingSpatialGrid,
+    pub language_tracker: LanguageTracker,
+    pub dictionary: Vec<WordEntryStats>,
+
+    next_id: u64,
+    next_lineage: u32,
+    rng: StdRng,
+
+    // Telemetry metrics
+    pub total_births: u64,
+    pub total_deaths: u64,
+    pub home_births: u64,
+    pub total_inventions: u64,
+    pub total_p2p_trades: u64,
+    pub total_school_graduations: u64,
+    pub extinction_reboots: u64,
+    pub max_generation: u32,
+    pub avg_hidden_neurons: f32,
+    pub avg_connections: f32,
+    pub avg_complexity: f32,
+    pub max_complexity: f32,
+    pub avg_immunity: f32,
+    pub infected_count: usize,
+    pub signaling_ratio: f32,
+    pub last_step_ms: f32,
+    pub nursery_enabled: bool,
+}
+
+impl BeingsWorld {
+    pub fn new(seed: u64, planet: &Planet, initial_count: usize) -> Self {
+        let mut w = Self {
+            ids: Vec::with_capacity(2048),
+            names: Vec::with_capacity(2048),
+            personality: Vec::with_capacity(2048),
+            culture: Vec::with_capacity(2048),
+            era: Vec::with_capacity(2048),
+            x: Vec::with_capacity(2048),
+            y: Vec::with_capacity(2048),
+            angle: Vec::with_capacity(2048),
+            walk_phase: Vec::with_capacity(2048),
+            energy: Vec::with_capacity(2048),
+            max_energy: Vec::with_capacity(2048),
+            age_days: Vec::with_capacity(2048),
+            generation: Vec::with_capacity(2048),
+            genome: Vec::with_capacity(2048),
+            brains: Vec::with_capacity(2048),
+            lexicons: Vec::with_capacity(2048),
+            speaking: Vec::with_capacity(2048),
+            spoken_word: Vec::with_capacity(2048),
+            spoken_ctx: Vec::with_capacity(2048),
+            heard_word: Vec::with_capacity(2048),
+            heard_meaning: Vec::with_capacity(2048),
+            mem_food_x: Vec::with_capacity(2048),
+            mem_food_y: Vec::with_capacity(2048),
+            mem_food_str: Vec::with_capacity(2048),
+            infection_strain: Vec::with_capacity(2048),
+            infection_days: Vec::with_capacity(2048),
+            recovered_immunity: Vec::with_capacity(2048),
+            carried_mats: Vec::with_capacity(2048),
+            food_inv: Vec::with_capacity(2048),
+            wood_inv: Vec::with_capacity(2048),
+            ore_inv: Vec::with_capacity(2048),
+            goods_inv: Vec::with_capacity(2048),
+            wealth: Vec::with_capacity(2048),
+            education_level: Vec::with_capacity(2048),
+            school_x: Vec::with_capacity(2048),
+            school_y: Vec::with_capacity(2048),
+            has_school_target: Vec::with_capacity(2048),
+            studying_at_school: Vec::with_capacity(2048),
+            school_archive_mask: Vec::with_capacity(2048),
+            discoveries: Vec::with_capacity(2048),
+            build_intent: Vec::with_capacity(2048),
+            emote: Vec::with_capacity(2048),
+            emote_timer: Vec::with_capacity(2048),
+            tribe_id: Vec::with_capacity(2048),
+            home_id: Vec::with_capacity(2048),
+            home_x: Vec::with_capacity(2048),
+            home_y: Vec::with_capacity(2048),
+            inside_home: Vec::with_capacity(2048),
+            role: Vec::with_capacity(2048),
+            has_tool: Vec::with_capacity(2048),
+            bios: Vec::with_capacity(2048),
+            food_eaten: Vec::with_capacity(2048),
+            prey_hunted: Vec::with_capacity(2048),
+            offspring_count: Vec::with_capacity(2048),
+            last_outputs: Vec::with_capacity(2048),
+            spatial: BeingSpatialGrid::new(20.0),
+            language_tracker: LanguageTracker::new(),
+            dictionary: Vec::new(),
+            next_id: 1,
+            next_lineage: 1,
+            rng: StdRng::seed_from_u64(seed ^ 0xA1_B2_C3_D4),
+            total_births: 0,
+            total_deaths: 0,
+            home_births: 0,
+            total_inventions: 0,
+            total_p2p_trades: 0,
+            total_school_graduations: 0,
+            extinction_reboots: 0,
+            max_generation: 1,
+            avg_hidden_neurons: 2.0,
+            avg_connections: 0.0,
+            avg_complexity: 0.0,
+            max_complexity: 0.0,
+            avg_immunity: 0.5,
+            infected_count: 0,
+            signaling_ratio: 0.0,
+            last_step_ms: 0.0,
+            nursery_enabled: true,
+        };
+        w.spawn_proto_beings(planet, initial_count);
+        w.recompute_stats();
+        w
+    }
+
+    pub fn len(&self) -> usize {
+        self.ids.len()
+    }
+
+    pub fn add_bio(&mut self, idx: usize, year: f64, event: String) {
+        if let Some(bio) = self.bios.get_mut(idx) {
+            if bio.len() >= 8 {
+                bio.pop_front();
+            }
+            bio.push_back(format!("[Yr {:.1}] {}", year, event));
+        }
+    }
+
+    pub fn trigger_emote(&mut self, idx: usize, em: ReactionEmote, dur_days: f32) {
+        self.emote[idx] = em;
+        self.emote_timer[idx] = dur_days;
+    }
+
+    pub fn spawn_proto_beings(&mut self, planet: &Planet, count: usize) {
+        let mut spawned = 0;
+        let mut attempts = 0;
+        let max_attempts = count * 40 + 600;
+        while spawned < count && attempts < max_attempts {
+            attempts += 1;
+            let px = self.rng.gen_range(0.0..GRID_W as f32);
+            let py = self.rng.gen_range(50.0..(GRID_H as f32 - 50.0));
+            let idx = planet.idx_at(px, py);
+            let biome = planet.biome[idx];
+            if !biome.is_water() && planet.biomass[idx] > 0.14 {
+                let lin = self.next_lineage;
+                self.next_lineage += 1;
+                let g = BeingGenome::random_for_biome(&mut self.rng, lin, biome);
+                let pers = Personality::random(&mut self.rng);
+                let cult = CultureStyle::from_biome(biome);
+                let b = NeuralBrain::new_minimal(&mut self.rng);
+                let lex = Lexicon::new(&mut self.rng);
+                let ang = self.rng.gen_range(0.0..TAU);
+                let name = FIRST_NAMES[self.rng.gen_range(0..FIRST_NAMES.len())].to_string();
+                self.push_being(
+                    name, pers, cult, TechEra::StoneAndFire, px, py, ang, 88.0, 125.0, 1, g, b, lex,
+                    0.0, 0, None, None, "Awakened with zero technology".to_string(),
+                );
+                spawned += 1;
+            }
+        }
+        self.recompute_stats();
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn push_being(
+        &mut self,
+        name: String,
+        personality: Personality,
+        culture: CultureStyle,
+        era: TechEra,
+        px: f32,
+        py: f32,
+        ang: f32,
+        energy: f32,
+        max_energy: f32,
+        generation: u32,
+        genome: BeingGenome,
+        brain: NeuralBrain,
+        lexicon: Lexicon,
+        recovered_imm: f32,
+        discoveries: u16,
+        tribe_id: Option<u32>,
+        home_id: Option<u32>,
+        birth_note: String,
+    ) {
+        let id = self.next_id;
+        self.next_id += 1;
+        let mut bio = VecDeque::with_capacity(8);
+        bio.push_back(birth_note);
+
+        self.ids.push(id);
+        self.names.push(name);
+        self.personality.push(personality);
+        self.culture.push(culture);
+        self.era.push(era);
+        self.x.push(px);
+        self.y.push(py);
+        self.angle.push(ang);
+        self.walk_phase.push(0.0);
+        self.energy.push(energy);
+        self.max_energy.push(max_energy);
+        self.age_days.push(0.0);
+        self.generation.push(generation);
+        self.genome.push(genome);
+        self.brains.push(brain);
+        self.lexicons.push(lexicon);
+        self.speaking.push(false);
+        self.spoken_word.push(0);
+        self.spoken_ctx.push(CommContext::Gather);
+        self.heard_word.push(None);
+        self.heard_meaning.push(0.0);
+        self.mem_food_x.push(px);
+        self.mem_food_y.push(py);
+        self.mem_food_str.push(0.0);
+        self.infection_strain.push(None);
+        self.infection_days.push(0.0);
+        self.recovered_immunity.push(recovered_imm);
+        self.carried_mats.push(0.0);
+        self.food_inv.push(0.0);
+        self.wood_inv.push(0.0);
+        self.ore_inv.push(0.0);
+        self.goods_inv.push(0.0);
+        self.wealth.push(0.0);
+        self.education_level.push(0.0);
+        self.school_x.push(px);
+        self.school_y.push(py);
+        self.has_school_target.push(false);
+        self.studying_at_school.push(false);
+        self.school_archive_mask.push(0);
+        self.discoveries.push(discoveries);
+        self.build_intent.push(false);
+        self.emote.push(ReactionEmote::None);
+        self.emote_timer.push(0.0);
+        self.tribe_id.push(tribe_id);
+        self.home_id.push(home_id);
+        self.home_x.push(px);
+        self.home_y.push(py);
+        self.inside_home.push(false);
+        self.role.push(CitizenRole::Forager);
+        self.has_tool.push(false);
+        self.bios.push(bio);
+        self.food_eaten.push(0.0);
+        self.prey_hunted.push(0);
+        self.offspring_count.push(0);
+        self.last_outputs.push([0.0; NUM_OUTPUTS]);
+    }
+
+    pub fn step(
+        &mut self,
+        planet: &mut Planet,
+        fauna: &mut FaunaWorld,
+        hazards: &mut HazardsSystem,
+        dt_days: f32,
+        year: f64,
+        max_beings: usize,
+    ) {
+        let t0 = Instant::now();
+        let n = self.ids.len();
+        if n == 0 {
+            if self.nursery_enabled {
+                self.extinction_reboots += 1;
+                self.spawn_proto_beings(planet, 160);
+            }
+            self.last_step_ms = 0.0;
+            return;
+        }
+        if dt_days <= 0.0 {
+            self.last_step_ms = 0.0;
+            return;
+        }
+
+        for strain in &mut hazards.strains {
+            if strain.total_cases == 0 && !self.ids.is_empty() {
+                let seeds = 4.min(self.ids.len());
+                for _ in 0..seeds {
+                    let idx = self.rng.gen_range(0..self.ids.len());
+                    if self.infection_strain[idx].is_none() {
+                        self.infection_strain[idx] = Some(strain.id);
+                        self.infection_days[idx] = strain.duration_days;
+                        strain.total_cases += 1;
+                        hazards.total_infections += 1;
+                    }
+                }
+            }
+        }
+
+        let sim_dt = dt_days.min(0.45);
+        self.spatial.rebuild(&self.x, &self.y);
+        fauna.spatial.rebuild(&fauna.x, &fauna.y);
+
+        let ids = &self.ids;
+        let xs = &self.x;
+        let ys = &self.y;
+        let angles = &self.angle;
+        let energies = &self.energy;
+        let max_energies = &self.max_energy;
+        let ages = &self.age_days;
+        let genomes = &self.genome;
+        let personalities = &self.personality;
+        let home_ids = &self.home_id;
+        let hxs = &self.home_x;
+        let hys = &self.home_y;
+        let lexicons = &self.lexicons;
+        let speaking = &self.speaking;
+        let spoken_word = &self.spoken_word;
+        let infected = &self.infection_strain;
+        let mem_fx = &self.mem_food_x;
+        let mem_fy = &self.mem_food_y;
+        let mem_fstr = &self.mem_food_str;
+        let carried_mats = &self.carried_mats;
+        let discoveries = &self.discoveries;
+        let has_school = &self.has_school_target;
+        let school_xs = &self.school_x;
+        let school_ys = &self.school_y;
+        let school_masks = &self.school_archive_mask;
+        let b_spatial = &self.spatial;
+        let f_spatial = &fauna.spatial;
+        let fx = &fauna.x;
+        let fy = &fauna.y;
+        let fsp = &fauna.species;
+        let planet_ref: &Planet = planet;
+        let hazards_ref: &HazardsSystem = hazards;
+
+        let mut decisions: Vec<BeingDecision> = Vec::with_capacity(n);
+        self.brains
+            .par_iter_mut()
+            .enumerate()
+            .map(|(i, brain)| {
+                let qx = xs[i];
+                let qy = ys[i];
+                let ang = angles[i];
+                let range = genomes[i].sensor_range;
+                let (sin_a, cos_a) = ang.sin_cos();
+
+                let local_food = planet_ref.biomass[planet_ref.idx_at(qx, qy)];
+                let fwd_x = (qx + cos_a * 4.5).rem_euclid(GRID_W as f32);
+                let fwd_y = (qy + sin_a * 4.5).clamp(8.0, (GRID_H - 9) as f32);
+                let back_x = (qx - cos_a * 4.0).rem_euclid(GRID_W as f32);
+                let back_y = (qy - sin_a * 4.0).clamp(8.0, (GRID_H - 9) as f32);
+                let left_x = (qx - sin_a * 4.5).rem_euclid(GRID_W as f32);
+                let left_y = (qy + cos_a * 4.5).clamp(8.0, (GRID_H - 9) as f32);
+                let right_x = (qx + sin_a * 4.5).rem_euclid(GRID_W as f32);
+                let right_y = (qy - cos_a * 4.5).clamp(8.0, (GRID_H - 9) as f32);
+
+                let food_fwd = (planet_ref.biomass[planet_ref.idx_at(fwd_x, fwd_y)]
+                    - planet_ref.biomass[planet_ref.idx_at(back_x, back_y)])
+                .clamp(-1.0, 1.0);
+                let food_side = (planet_ref.biomass[planet_ref.idx_at(left_x, left_y)]
+                    - planet_ref.biomass[planet_ref.idx_at(right_x, right_y)])
+                .clamp(-1.0, 1.0);
+
+                let water_ahead =
+                    if planet_ref.is_water_at(fwd_x, fwd_y) || qy < 14.0 || qy > (GRID_H - 15) as f32 {
+                        1.0
+                    } else {
+                        0.0
+                    };
+
+                let mut prey_dist_norm = 0.0;
+                let mut prey_ang_norm = 0.0;
+                let mut prey_target = None;
+                if let Some((h_idx, hdx, hdy, hd2)) =
+                    f_spatial.query_nearest_prey(usize::MAX, qx, qy, range, fx, fy, fsp, false)
+                {
+                    let d = hd2.sqrt();
+                    prey_dist_norm = (1.0 - d / range).clamp(0.0, 1.0);
+                    prey_ang_norm = wrap_angle(hdy.atan2(hdx) - ang) / std::f32::consts::PI;
+                    if d < 3.5 {
+                        prey_target = Some(h_idx);
+                    }
+                }
+
+                let mut pred_dist_norm = 0.0;
+                let mut pred_ang_norm = 0.0;
+                let mut pred_near_d2 = 999.0_f32;
+                let mut pred_spotted = false;
+                if let Some((_, pdx, pdy, pd2)) =
+                    f_spatial.query_nearest_prey(usize::MAX, qx, qy, range, fx, fy, fsp, true)
+                {
+                    pred_near_d2 = pd2;
+                    let d = pd2.sqrt();
+                    pred_dist_norm = (1.0 - d / range).clamp(0.0, 1.0);
+                    pred_ang_norm = wrap_angle(pdy.atan2(pdx) - ang) / std::f32::consts::PI;
+                    if d < 14.0 {
+                        pred_spotted = true;
+                    }
+                }
+
+                let (kin_res, speaker_res, _nearby_kin, nearby_sick) = b_spatial.nearest_kin(
+                    i, qx, qy, range, xs, ys, speaking, spoken_word, infected,
+                );
+                let (kin_dist_norm, kin_ang_norm, nearest_kin_idx) = match kin_res {
+                    Some((k_idx, kdx, kdy, kd)) => (
+                        (1.0 - kd / range).clamp(0.0, 1.0),
+                        wrap_angle(kdy.atan2(kdx) - ang) / std::f32::consts::PI,
+                        Some((k_idx, kd)),
+                    ),
+                    None => (0.0, 0.0, None),
+                };
+
+                let mut heard_word = None;
+                let mut heard_meaning = 0.0_f32;
+                let mut heard_pos = None;
+                if let Some((sp_idx, w)) = speaker_res {
+                    heard_word = Some(w);
+                    let (dom_ctx, conf) = lexicons[i].dominant_meaning(w as usize);
+                    heard_meaning = match dom_ctx {
+                        CommContext::Food | CommContext::Gather => conf,
+                        CommContext::Predator | CommContext::Disease | CommContext::Disaster => -conf,
+                    };
+                    heard_pos = Some((xs[sp_idx], ys[sp_idx], dom_ctx, conf));
+                }
+
+                let mdx = SpatialGrid::wrapped_dx(qx, mem_fx[i]);
+                let mdy = mem_fy[i] - qy;
+                let mem_ang_norm = if mem_fstr[i] > 0.05 {
+                    wrap_angle(mdy.atan2(mdx) - ang) / std::f32::consts::PI
+                } else {
+                    0.0
+                };
+
+                let sickness = if infected[i].is_some() { 1.0 } else { (nearby_sick as f32 * 0.2).min(0.75) };
+                let hazard_here = hazards_ref.hazard_at(qx, qy);
+                let tech_norm = (discoveries[i].count_ones() as f32) / 14.0;
+
+                let inputs = [
+                    1.0,
+                    (energies[i] / max_energies[i]).clamp(0.0, 1.0),
+                    (ages[i] / 280.0).clamp(0.0, 1.0),
+                    local_food.clamp(0.0, 1.0),
+                    food_fwd,
+                    food_side,
+                    prey_dist_norm,
+                    prey_ang_norm,
+                    pred_dist_norm,
+                    pred_ang_norm,
+                    kin_dist_norm,
+                    kin_ang_norm,
+                    water_ahead,
+                    heard_meaning.clamp(-1.0, 1.0),
+                    mem_ang_norm,
+                    mem_fstr[i].clamp(0.0, 1.0),
+                    sickness,
+                    hazard_here.clamp(0.0, 1.0),
+                    (carried_mats[i] / 12.0).clamp(0.0, 1.0),
+                    tech_norm,
+                ];
+
+                let out = brain.forward(&inputs);
+                let mut new_ang = wrap_angle(ang + out[0] * 2.8 * sim_dt);
+                let sprint = out[3] > 0.35 && energies[i] > 20.0;
+                let mut base_speed = (out[1] * 0.55 + 0.55).clamp(0.15, 1.15) * 9.0 * genomes[i].speed_gene;
+                if infected[i].is_some() {
+                    base_speed *= 0.82;
+                }
+                let mut speed = if sprint { base_speed * 1.6 } else { base_speed };
+
+                let wants_home_rest = home_ids[i].is_some()
+                    && ((energies[i] < max_energies[i] * 0.36 && local_food < 0.12)
+                        || (out[4] > 0.12 && energies[i] > max_energies[i] * 0.78 && ages[i] > 10.0)
+                        || hazard_here > 0.25);
+
+                let mut going_home = false;
+                let mut going_to_school = false;
+                if wants_home_rest {
+                    let pa = (ids[i] % 8) as f32 * (TAU / 8.0);
+                    let hx = hxs[i] + pa.cos() * 1.4;
+                    let hy = hys[i] + pa.sin() * 1.4;
+                    let hdx = SpatialGrid::wrapped_dx(qx, hx);
+                    let hdy = hy - qy;
+                    let hd2 = hdx * hdx + hdy * hdy;
+                    if hd2 > 2.2 * 2.2 {
+                        new_ang = hdy.atan2(hdx);
+                    } else {
+                        speed *= 0.15;
+                    }
+                    going_home = true;
+                } else if has_school[i]
+                    && hazard_here < 0.20
+                    && energies[i] > max_energies[i] * 0.46
+                    && (school_masks[i] & !discoveries[i]) != 0
+                    && (out[9] > -0.10 || personalities[i] == Personality::Curious || ages[i] < 45.0)
+                {
+                    let seat_a = (ids[i] % 16) as f32 * (TAU / 16.0);
+                    let seat_r = 2.6 + ((ids[i] / 16) % 3) as f32 * 2.0;
+                    let sx_target = school_xs[i] + seat_a.cos() * seat_r;
+                    let sy_target = school_ys[i] + seat_a.sin() * seat_r;
+                    let sdx = SpatialGrid::wrapped_dx(qx, sx_target);
+                    let sdy = sy_target - qy;
+                    let sd2 = sdx * sdx + sdy * sdy;
+                    if sd2 > 1.8 * 1.8 {
+                        new_ang = sdy.atan2(sdx);
+                    } else {
+                        speed *= 0.20;
+                    }
+                    going_to_school = true;
+                } else if let Some((k_idx, kd)) = nearest_kin_idx {
+                    // Natural personal spacing prevents citizen blobbing on roads & plazas!
+                    if kd < 2.2 {
+                        let away_x = SpatialGrid::wrapped_dx(xs[k_idx], qx);
+                        let away_y = qy - ys[k_idx];
+                        new_ang = away_y.atan2(away_x);
+                    }
+                }
+
+                let speak_thresh = if personalities[i] == Personality::Social { 0.22 } else { 0.36 };
+                let is_speaking = out[7] > speak_thresh;
+                let word = quantize_word(out[5], out[6]) as u8;
+                let ctx = if hazard_here > 0.15 {
+                    CommContext::Disaster
+                } else if pred_dist_norm > 0.62 {
+                    CommContext::Predator
+                } else if infected[i].is_some() {
+                    CommContext::Disease
+                } else if local_food > 0.24 || prey_target.is_some() {
+                    CommContext::Food
+                } else {
+                    CommContext::Gather
+                };
+
+                BeingDecision {
+                    angle: new_ang,
+                    speed,
+                    eat_hunt: out[2],
+                    sprint,
+                    reproduce: out[4] > 0.1,
+                    speaking: is_speaking,
+                    spoken_word: word,
+                    spoken_ctx: ctx,
+                    heard_word,
+                    heard_meaning,
+                    heard_pos,
+                    nearest_kin_idx,
+                    prey_target,
+                    pred_near_d2,
+                    pred_spotted,
+                    hazard_here,
+                    going_home,
+                    going_to_school,
+                    harvest_drive: out[8],
+                    invent_teach_drive: out[9],
+                    outputs: out,
+                }
+            })
+            .collect_into_vec(&mut decisions);
+
+        let mut dead = vec![false; n];
+        let mut prey_killed = Vec::new();
+        let mut newborns: Vec<(
+            String, Personality, CultureStyle, TechEra, f32, f32, f32, f32, f32, u32,
+            BeingGenome, NeuralBrain, Lexicon, f32, u16, Option<u32>, Option<u32>, String,
+        )> = Vec::new();
+
+        for i in 0..n {
+            let dec = &decisions[i];
+            self.angle[i] = dec.angle;
+            self.speaking[i] = dec.speaking;
+            self.spoken_word[i] = dec.spoken_word;
+            self.spoken_ctx[i] = dec.spoken_ctx;
+            self.heard_word[i] = dec.heard_word;
+            self.heard_meaning[i] = dec.heard_meaning;
+            self.last_outputs[i] = dec.outputs;
+            self.build_intent[i] = false;
+
+            if self.emote_timer[i] > 0.0 {
+                self.emote_timer[i] -= sim_dt;
+                if self.emote_timer[i] <= 0.0 {
+                    self.emote[i] = ReactionEmote::None;
+                }
+            }
+
+            if dec.speaking {
+                let w = dec.spoken_word as usize;
+                self.language_tracker.record(w, dec.spoken_ctx);
+                self.lexicons[i].reinforce(w, dec.spoken_ctx, 0.035);
+            }
+
+            if let Some((spx, spy, CommContext::Food, conf)) = dec.heard_pos {
+                if conf > 0.30 && self.mem_food_str[i] < 0.35 {
+                    self.mem_food_x[i] = spx;
+                    self.mem_food_y[i] = spy;
+                    self.mem_food_str[i] = (conf * 0.75).clamp(0.2, 0.8);
+                }
+            }
+            self.mem_food_str[i] = (self.mem_food_str[i] - 0.015 * sim_dt).max(0.0);
+
+            let (sin_a, cos_a) = dec.angle.sin_cos();
+            let nx = (self.x[i] + cos_a * dec.speed * sim_dt).rem_euclid(GRID_W as f32);
+            let ny = (self.y[i] + sin_a * dec.speed * sim_dt).clamp(10.0, (GRID_H - 11) as f32);
+
+            let mut reward = 0.0_f32;
+            if !planet.is_water_at(nx, ny) {
+                self.x[i] = nx;
+                self.y[i] = ny;
+                self.walk_phase[i] = (self.walk_phase[i] + dec.speed * sim_dt * 1.1).rem_euclid(TAU);
+                // Citizens near a village gradually wear dirt/cobblestone roads!
+                if self.tribe_id[i].is_some() && self.rng.gen_bool(0.14) {
+                    planet.wear_road_at(nx, ny);
+                }
+            } else {
+                self.angle[i] = wrap_angle(self.angle[i] + std::f32::consts::PI * 0.75);
+                reward -= 0.15;
+            }
+
+            self.inside_home[i] = false;
+            if dec.going_home && self.home_id[i].is_some() {
+                let hdx = SpatialGrid::wrapped_dx(self.x[i], self.home_x[i]);
+                let hdy = self.home_y[i] - self.y[i];
+                if hdx * hdx + hdy * hdy <= 4.0 * 4.0 {
+                    self.inside_home[i] = true;
+                    self.energy[i] = (self.energy[i] + 2.4 * sim_dt).min(self.max_energy[i]);
+                }
+            }
+
+            // Real Physical Classroom Study at the Village Academy!
+            self.studying_at_school[i] = false;
+            if dec.going_to_school && self.has_school_target[i] {
+                let sdx = SpatialGrid::wrapped_dx(self.x[i], self.school_x[i]);
+                let sdy = self.school_y[i] - self.y[i];
+                if sdx * sdx + sdy * sdy <= 7.8 * 7.8 {
+                    self.studying_at_school[i] = true;
+                    self.education_level[i] = (self.education_level[i] + 0.08 * sim_dt).min(1.0);
+                    if self.emote[i] == ReactionEmote::None && self.rng.gen_bool(0.24) {
+                        self.emote[i] = ReactionEmote::Study;
+                        self.emote_timer[i] = 2.6;
+                    }
+                    let missing = self.school_archive_mask[i] & !self.discoveries[i];
+                    if missing != 0 && self.rng.gen_bool((0.30 * sim_dt as f64).min(0.85)) {
+                        let bit = 1u16 << missing.trailing_zeros();
+                        self.discoveries[i] |= bit;
+                        self.education_level[i] = (self.education_level[i] + 0.18).min(1.0);
+                        reward += 0.55;
+                        self.emote[i] = ReactionEmote::Study;
+                        self.emote_timer[i] = 3.4;
+                        if let Some(d) = Discovery::ALL.iter().find(|&&d| (d as u16) == bit) {
+                            self.add_bio(i, year, format!("Studied {} at Academy", d.name()));
+                        }
+                        if (self.school_archive_mask[i] & !self.discoveries[i]) == 0 {
+                            self.total_school_graduations += 1;
+                        }
+                    }
+                }
+            }
+
+            self.age_days[i] += sim_dt;
+            let brain_tax = self.brains[i].hidden_count() as f32 * 0.04;
+            let sprint_tax = if dec.sprint { 2.2 } else { 0.0 };
+            let home_discount = if self.inside_home[i] { 0.5 } else { 1.0 };
+            self.energy[i] -= (2.6 + brain_tax + sprint_tax) * home_discount * sim_dt;
+
+            // Smart Visual Reactions!
+            if (dec.pred_spotted || dec.hazard_here > 0.25) && self.emote[i] == ReactionEmote::None {
+                self.emote[i] = ReactionEmote::Alert;
+                self.emote_timer[i] = 2.5;
+            }
+
+            // Neural Agency: Harvest raw materials OR Build structures!
+            if dec.harvest_drive < -0.15 && self.carried_mats[i] < 16.0 {
+                let pidx = planet.idx_at(self.x[i], self.y[i]);
+                let b = planet.biome[pidx];
+                let yield_mat = if matches!(b, Biome::Forest | Biome::Taiga) {
+                    0.85
+                } else if matches!(b, Biome::Mountain | Biome::SnowPeak) || planet.ore[pidx] > 0.3 {
+                    1.05
+                } else if !b.is_water() {
+                    0.32
+                } else {
+                    0.0
+                };
+                if yield_mat > 0.0 {
+                    let tool_m = if self.has_tool[i] { 1.4 } else { 1.0 };
+                    let amt = yield_mat * tool_m * sim_dt;
+                    self.carried_mats[i] = (self.carried_mats[i] + amt).min(18.0);
+                    if matches!(b, Biome::Forest | Biome::Taiga) {
+                        self.wood_inv[i] = (self.wood_inv[i] + amt * 1.05).min(16.0);
+                    } else if matches!(b, Biome::Mountain | Biome::SnowPeak) || planet.ore[pidx] > 0.25 {
+                        self.ore_inv[i] = (self.ore_inv[i] + amt * 1.15).min(16.0);
+                    } else {
+                        self.wood_inv[i] = (self.wood_inv[i] + amt * 0.4).min(16.0);
+                    }
+                    if self.emote[i] == ReactionEmote::None && self.rng.gen_bool(0.05) {
+                        self.emote[i] = ReactionEmote::Harvest;
+                        self.emote_timer[i] = 2.0;
+                    }
+                }
+            } else if dec.harvest_drive > 0.32 && self.carried_mats[i] >= 5.0 {
+                self.build_intent[i] = true;
+            }
+
+            // Neural Agency: Genuine Solo Discovery & Peer-to-Peer Teaching (Zero scripted Era jumps!)
+            if dec.invent_teach_drive > 0.15 && self.energy[i] > self.max_energy[i] * 0.45 {
+                let mut taught = false;
+                if let Some((k_idx, dist)) = dec.nearest_kin_idx {
+                    if dist < 12.0 {
+                        let missing = self.discoveries[k_idx] & !self.discoveries[i];
+                        if missing != 0 && self.rng.gen_bool((0.18 * sim_dt as f64).min(0.6)) {
+                            let bit = 1u16 << missing.trailing_zeros();
+                            self.discoveries[i] |= bit;
+                            reward += 0.35;
+                            self.emote[i] = ReactionEmote::Discovery;
+                            self.emote_timer[i] = 3.5;
+                            taught = true;
+                        }
+                    }
+                }
+                if !taught {
+                    let cur_disc = self.discoveries[i];
+                    let curious_mult = if self.personality[i] == Personality::Curious { 1.65 } else { 1.0 };
+                    let brain_mult = (self.brains[i].complexity_score() / 20.0).clamp(0.5, 2.2);
+                    let mat_mult = if self.carried_mats[i] > 2.0 { 1.35 } else { 0.85 };
+                    let prob = (0.0045 * curious_mult * brain_mult * mat_mult * sim_dt).clamp(0.0, 0.08);
+                    if self.rng.gen_bool(prob as f64) {
+                        for d in Discovery::ALL {
+                            let bit = d as u16;
+                            if (cur_disc & bit) == 0 && (cur_disc & d.prereq_mask()) == d.prereq_mask() {
+                                self.discoveries[i] |= bit;
+                                self.total_inventions += 1;
+                                reward += 0.90;
+                                self.emote[i] = ReactionEmote::Discovery;
+                                self.emote_timer[i] = 4.5;
+                                let dname = d.name();
+                                self.add_bio(i, year, format!("Invented {}!", dname));
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Genuine Peer-to-Peer Economic Trade Deals!
+            if let Some((k_idx, dist)) = dec.nearest_kin_idx {
+                if k_idx < n && dist < 10.5 && self.rng.gen_bool((0.25 * sim_dt as f64).min(0.65)) {
+                    let mut traded: Option<String> = None;
+                    if self.goods_inv[i] >= 1.2 && self.food_inv[k_idx] >= 1.2 {
+                        self.goods_inv[i] -= 1.2;
+                        self.food_inv[k_idx] -= 1.2;
+                        self.food_inv[i] = (self.food_inv[i] + 1.2).min(14.0);
+                        self.goods_inv[k_idx] = (self.goods_inv[k_idx] + 1.2).min(14.0);
+                        traded = Some(format!("Sold Goods for {}'s Food", self.names[k_idx]));
+                    } else if self.food_inv[i] >= 1.4 && (self.ore_inv[k_idx] >= 1.2 || self.wood_inv[k_idx] >= 1.2) {
+                        self.food_inv[i] -= 1.4;
+                        self.food_inv[k_idx] = (self.food_inv[k_idx] + 1.4).min(14.0);
+                        if self.ore_inv[k_idx] >= 1.2 {
+                            self.ore_inv[k_idx] -= 1.2;
+                            self.ore_inv[i] = (self.ore_inv[i] + 1.2).min(16.0);
+                            traded = Some(format!("Traded Food for {}'s Ore", self.names[k_idx]));
+                        } else {
+                            self.wood_inv[k_idx] -= 1.2;
+                            self.wood_inv[i] = (self.wood_inv[i] + 1.2).min(16.0);
+                            traded = Some(format!("Traded Food for {}'s Wood", self.names[k_idx]));
+                        }
+                    } else if self.wood_inv[i] >= 1.2 && self.ore_inv[k_idx] >= 1.2 {
+                        self.wood_inv[i] -= 1.2;
+                        self.ore_inv[k_idx] -= 1.2;
+                        self.ore_inv[i] = (self.ore_inv[i] + 1.2).min(16.0);
+                        self.wood_inv[k_idx] = (self.wood_inv[k_idx] + 1.2).min(16.0);
+                        traded = Some(format!("Bartered Wood for {}'s Ore", self.names[k_idx]));
+                    } else if self.food_inv[i] >= 1.6 && self.energy[k_idx] < self.max_energy[k_idx] * 0.62 {
+                        self.food_inv[i] -= 1.2;
+                        self.energy[k_idx] = (self.energy[k_idx] + 22.0).min(self.max_energy[k_idx]);
+                        traded = Some(format!("Sold ration to hungry {}", self.names[k_idx]));
+                    }
+                    if let Some(deal_note) = traded {
+                        self.wealth[i] += 1.25;
+                        self.wealth[k_idx] += 1.0;
+                        self.total_p2p_trades += 1;
+                        reward += 0.35;
+                        self.emote[i] = ReactionEmote::Trade;
+                        self.emote_timer[i] = 2.8;
+                        self.emote[k_idx] = ReactionEmote::Trade;
+                        self.emote_timer[k_idx] = 2.8;
+                        if self.rng.gen_bool(0.20) {
+                            self.add_bio(i, year, deal_note);
+                        }
+                        if let Some(hw) = dec.heard_word {
+                            self.lexicons[i].reinforce(hw as usize, CommContext::Gather, 0.10);
+                        }
+                    }
+                }
+            }
+
+            if dec.hazard_here > 0.05 {
+                let home_shield = if self.inside_home[i] { 0.35 } else { 1.0 };
+                let dmg = dec.hazard_here * 24.0 * home_shield * sim_dt;
+                self.energy[i] -= dmg;
+                reward -= 0.50 * dec.hazard_here;
+                if let Some(hw) = dec.heard_word {
+                    self.lexicons[i].reinforce(hw as usize, CommContext::Disaster, 0.12);
+                }
+            }
+
+            if let Some(strain_id) = self.infection_strain[i] {
+                if self.emote[i] == ReactionEmote::None && self.rng.gen_bool(0.08) {
+                    self.emote[i] = ReactionEmote::Sick;
+                    self.emote_timer[i] = 2.5;
+                }
+                if let Some(strain) = hazards.strains.iter().find(|s| s.id == strain_id) {
+                    let match_imm = 1.0 - (strain.antigen - self.genome[i].immunity_gene).abs() * 1.4;
+                    let resist = (match_imm * 0.60 + self.recovered_immunity[i] * 0.55).clamp(0.05, 0.99);
+                    self.energy[i] -= strain.virulence * (1.0 - resist * 0.65) * 4.0 * sim_dt;
+                    self.infection_days[i] -= sim_dt;
+                    reward -= 0.10;
+                    if let Some(hw) = dec.heard_word {
+                        self.lexicons[i].reinforce(hw as usize, CommContext::Disease, 0.05);
+                    }
+                    if self.infection_days[i] <= 0.0 {
+                        self.infection_strain[i] = None;
+                        self.recovered_immunity[i] = (self.recovered_immunity[i] + 0.48).min(0.98);
+                    }
+                } else {
+                    self.infection_strain[i] = None;
+                }
+            } else if let Some((k_idx, dist)) = dec.nearest_kin_idx {
+                if dist < 5.0 {
+                    if let Some(strain_id) = self.infection_strain[k_idx] {
+                        if let Some(strain) = hazards.strains.iter_mut().find(|s| s.id == strain_id) {
+                            let match_imm = 1.0 - (strain.antigen - self.genome[i].immunity_gene).abs() * 1.4;
+                            let resist = (match_imm * 0.60 + self.recovered_immunity[i] * 0.55).clamp(0.05, 0.99);
+                            if resist < 0.78 {
+                                let prob = (strain.infectivity * (1.0 - resist) * sim_dt * 1.1).clamp(0.0, 0.35);
+                                if self.rng.gen_bool(prob as f64) {
+                                    self.infection_strain[i] = Some(strain_id);
+                                    self.infection_days[i] = strain.duration_days;
+                                    strain.total_cases += 1;
+                                    hazards.total_infections += 1;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            if dec.eat_hunt > -0.15 {
+                let tool_mult = if self.has_tool[i] { 1.25 } else { 1.0 };
+                if dec.eat_hunt > 0.35
+                    && self.energy[i] < self.max_energy[i] * 0.82
+                    && fauna.herbivore_count > 160
+                {
+                    if let Some(h_idx) = dec.prey_target {
+                        if h_idx < fauna.len() && fauna.species[h_idx].is_herbivore_prey() {
+                            prey_killed.push(h_idx);
+                            self.energy[i] = (self.energy[i] + 48.0 * tool_mult).min(self.max_energy[i]);
+                            self.food_inv[i] = (self.food_inv[i] + 2.4).min(14.0);
+                            self.prey_hunted[i] += 1;
+                            self.food_eaten[i] += 1.0;
+                            self.mem_food_x[i] = self.x[i];
+                            self.mem_food_y[i] = self.y[i];
+                            self.mem_food_str[i] = 1.0;
+                            reward += 0.85;
+                        }
+                    }
+                } else if self.energy[i] < self.max_energy[i] * 0.94 {
+                    let eaten = planet.graze_at(self.x[i], self.y[i], 0.17 * tool_mult * sim_dt);
+                    if eaten > 0.001 {
+                        self.energy[i] = (self.energy[i] + eaten * 98.0).min(self.max_energy[i]);
+                        self.food_inv[i] = (self.food_inv[i] + eaten * 3.5).min(14.0);
+                        self.food_eaten[i] += eaten;
+                        if planet.biomass[planet.idx_at(self.x[i], self.y[i])] > 0.35 {
+                            self.mem_food_x[i] = self.x[i];
+                            self.mem_food_y[i] = self.y[i];
+                            self.mem_food_str[i] = (self.mem_food_str[i] + eaten * 2.5).min(1.0);
+                        }
+                        reward += (eaten * 4.5).min(0.6);
+                        if let Some(hw) = dec.heard_word {
+                            self.lexicons[i].reinforce(hw as usize, CommContext::Food, 0.08);
+                        }
+                    }
+                }
+            }
+
+            if !self.inside_home[i] && dec.pred_near_d2 < 5.5 {
+                let (_, _, nearby_kin, _) = self.spatial.nearest_kin(
+                    i, self.x[i], self.y[i], 14.0, &self.x, &self.y, &self.speaking,
+                    &self.spoken_word, &self.infection_strain,
+                );
+                let group_shield = (1.0 / (1.0 + nearby_kin as f32 * 0.45)).max(0.28);
+                let tool_def = if self.has_tool[i] { 0.65 } else { 1.0 };
+                self.energy[i] -= 24.0 * sim_dt * group_shield * tool_def;
+                reward -= 0.75;
+                if let Some(hw) = dec.heard_word {
+                    self.lexicons[i].reinforce(hw as usize, CommContext::Predator, 0.14);
+                }
+            }
+
+            self.brains[i].apply_reward(reward);
+
+            let can_reproduce_here = self.home_id[i].is_none() || self.inside_home[i] || self.energy[i] > self.max_energy[i] * 0.90;
+            if dec.reproduce
+                && can_reproduce_here
+                && self.energy[i] > self.max_energy[i] * 0.76
+                && self.age_days[i] > 10.0
+                && n + newborns.len() < max_beings
+            {
+                self.energy[i] *= 0.50;
+                self.offspring_count[i] += 1;
+
+                let (bx, by) = if self.inside_home[i] {
+                    self.home_births += 1;
+                    self.emote[i] = ReactionEmote::Love;
+                    self.emote_timer[i] = 3.5;
+                    (self.home_x[i], self.home_y[i])
+                } else {
+                    let ox = (self.x[i] + self.rng.gen_range(-2.0..2.0)).rem_euclid(GRID_W as f32);
+                    let oy = (self.y[i] + self.rng.gen_range(-2.0..2.0)).clamp(10.0, (GRID_H - 11) as f32);
+                    if !planet.is_water_at(ox, oy) { (ox, oy) } else { (self.x[i], self.y[i]) }
+                };
+
+                let child_name = FIRST_NAMES[self.rng.gen_range(0..FIRST_NAMES.len())].to_string();
+                let child_pers = if self.rng.gen_bool(0.55) {
+                    self.personality[i]
+                } else {
+                    Personality::random(&mut self.rng)
+                };
+                let child_genome = self.genome[i].mutate(&mut self.rng);
+                let child_brain = self.brains[i].offspring_mutated(&mut self.rng);
+                let child_lex = self.lexicons[i].inherit(&mut self.rng);
+                let child_rec_imm = (self.recovered_immunity[i] * 0.45).clamp(0.0, 0.5);
+                // Children only retain simple domestic skills from parents (must learn advanced tech!)
+                let child_disc = self.discoveries[i] & ((Discovery::Fire as u16) | (Discovery::FlintTools as u16) | (Discovery::ShelterCraft as u16));
+                let child_gen = self.generation[i] + 1;
+                let birth_msg = if self.inside_home[i] {
+                    format!("[Yr {:.1}] Born at Home #{} (Gen {})", year, self.home_id[i].unwrap_or(0), child_gen)
+                } else {
+                    format!("[Yr {:.1}] Born (Gen {})", year, child_gen)
+                };
+                if self.inside_home[i] && self.bios[i].len() < 8 {
+                    self.bios[i].push_back(format!("[Yr {:.1}] Had child {} at home", year, child_name));
+                }
+
+                newborns.push((
+                    child_name, child_pers, self.culture[i], self.era[i], bx, by,
+                    wrap_angle(self.angle[i] + std::f32::consts::PI),
+                    self.max_energy[i] * 0.48, self.max_energy[i], child_gen,
+                    child_genome, child_brain, child_lex, child_rec_imm, child_disc,
+                    self.tribe_id[i], self.home_id[i], birth_msg,
+                ));
+            }
+
+            if self.energy[i] <= 0.0 || self.age_days[i] > 280.0 {
+                dead[i] = true;
+            }
+        }
+
+        if !prey_killed.is_empty() {
+            prey_killed.sort_unstable();
+            prey_killed.dedup();
+            for h_idx in prey_killed.into_iter().rev() {
+                if h_idx < fauna.len() && fauna.species[h_idx].is_herbivore_prey() {
+                    fauna.remove_at(h_idx);
+                }
+            }
+            fauna.recount();
+        }
+
+        for i in (0..n).rev() {
+            if dead[i] {
+                self.ids.swap_remove(i);
+                self.names.swap_remove(i);
+                self.personality.swap_remove(i);
+                self.culture.swap_remove(i);
+                self.era.swap_remove(i);
+                self.x.swap_remove(i);
+                self.y.swap_remove(i);
+                self.angle.swap_remove(i);
+                self.walk_phase.swap_remove(i);
+                self.energy.swap_remove(i);
+                self.max_energy.swap_remove(i);
+                self.age_days.swap_remove(i);
+                self.generation.swap_remove(i);
+                self.genome.swap_remove(i);
+                self.brains.swap_remove(i);
+                self.lexicons.swap_remove(i);
+                self.speaking.swap_remove(i);
+                self.spoken_word.swap_remove(i);
+                self.spoken_ctx.swap_remove(i);
+                self.heard_word.swap_remove(i);
+                self.heard_meaning.swap_remove(i);
+                self.mem_food_x.swap_remove(i);
+                self.mem_food_y.swap_remove(i);
+                self.mem_food_str.swap_remove(i);
+                self.infection_strain.swap_remove(i);
+                self.infection_days.swap_remove(i);
+                self.recovered_immunity.swap_remove(i);
+                self.carried_mats.swap_remove(i);
+                self.food_inv.swap_remove(i);
+                self.wood_inv.swap_remove(i);
+                self.ore_inv.swap_remove(i);
+                self.goods_inv.swap_remove(i);
+                self.wealth.swap_remove(i);
+                self.education_level.swap_remove(i);
+                self.school_x.swap_remove(i);
+                self.school_y.swap_remove(i);
+                self.has_school_target.swap_remove(i);
+                self.studying_at_school.swap_remove(i);
+                self.school_archive_mask.swap_remove(i);
+                self.discoveries.swap_remove(i);
+                self.build_intent.swap_remove(i);
+                self.emote.swap_remove(i);
+                self.emote_timer.swap_remove(i);
+                self.tribe_id.swap_remove(i);
+                self.home_id.swap_remove(i);
+                self.home_x.swap_remove(i);
+                self.home_y.swap_remove(i);
+                self.inside_home.swap_remove(i);
+                self.role.swap_remove(i);
+                self.has_tool.swap_remove(i);
+                self.bios.swap_remove(i);
+                self.food_eaten.swap_remove(i);
+                self.prey_hunted.swap_remove(i);
+                self.offspring_count.swap_remove(i);
+                self.last_outputs.swap_remove(i);
+                self.total_deaths += 1;
+            }
+        }
+
+        for (nm, pers, cult, er, px, py, ang, e, max_e, gen, g, b, lex, rec_imm, disc, tid, hid, bmsg) in newborns {
+            self.push_being(nm, pers, cult, er, px, py, ang, e, max_e, gen, g, b, lex, rec_imm, disc, tid, hid, bmsg);
+            self.total_births += 1;
+        }
+
+        if self.ids.is_empty() && self.nursery_enabled {
+            self.extinction_reboots += 1;
+            self.spawn_proto_beings(planet, 160);
+        }
+
+        for strain in &mut hazards.strains {
+            strain.active_cases = 0;
+        }
+        for inf in &self.infection_strain {
+            if let Some(sid) = inf {
+                if let Some(st) = hazards.strains.iter_mut().find(|s| s.id == *sid) {
+                    st.active_cases += 1;
+                }
+            }
+        }
+
+        self.dictionary = self.language_tracker.decay_and_summarize();
+        self.recompute_stats();
+        self.last_step_ms = t0.elapsed().as_secs_f32() * 1000.0;
+    }
+
+    pub fn recompute_stats(&mut self) {
+        let n = self.ids.len();
+        if n == 0 {
+            self.avg_hidden_neurons = 0.0;
+            self.avg_connections = 0.0;
+            self.avg_complexity = 0.0;
+            self.max_complexity = 0.0;
+            self.avg_immunity = 0.0;
+            self.infected_count = 0;
+            self.signaling_ratio = 0.0;
+            return;
+        }
+        let mut sum_h = 0usize;
+        let mut sum_c = 0usize;
+        let mut sum_comp = 0.0f32;
+        let mut max_comp = 0.0f32;
+        let mut sum_imm = 0.0f32;
+        let mut sig_active = 0usize;
+        let mut infected = 0usize;
+        let mut max_gen = self.max_generation;
+
+        for i in 0..n {
+            sum_h += self.brains[i].hidden_count();
+            sum_c += self.brains[i].active_connection_count();
+            let comp = self.brains[i].complexity_score();
+            sum_comp += comp;
+            if comp > max_comp {
+                max_comp = comp;
+            }
+            sum_imm += (self.genome[i].immunity_gene + self.recovered_immunity[i] * 0.5).min(1.0);
+            if self.speaking[i] {
+                sig_active += 1;
+            }
+            if self.infection_strain[i].is_some() {
+                infected += 1;
+            }
+            if self.generation[i] > max_gen {
+                max_gen = self.generation[i];
+            }
+        }
+
+        let nf = n as f32;
+        self.max_generation = max_gen;
+        self.avg_hidden_neurons = sum_h as f32 / nf;
+        self.avg_connections = sum_c as f32 / nf;
+        self.avg_complexity = sum_comp / nf;
+        self.max_complexity = max_comp;
+        self.avg_immunity = sum_imm / nf;
+        self.infected_count = infected;
+        self.signaling_ratio = sig_active as f32 / nf;
+    }
+
+    pub fn find_closest_at(&self, px: f32, py: f32, max_dist: f32) -> Option<usize> {
+        let mut best = None;
+        let mut best_d2 = max_dist * max_dist;
+        for i in 0..self.ids.len() {
+            let dx = SpatialGrid::wrapped_dx(px, self.x[i]);
+            let dy = self.y[i] - py;
+            let d2 = dx * dx + dy * dy;
+            if d2 < best_d2 {
+                best_d2 = d2;
+                best = Some(i);
+            }
+        }
+        best
+    }
+
+    pub fn smartest_being_id(&self) -> Option<u64> {
+        let mut best_idx = None;
+        let mut best_score = -1.0_f32;
+        for i in 0..self.ids.len() {
+            let score = self.brains[i].complexity_score()
+                + self.discoveries[i].count_ones() as f32 * 5.0
+                + self.generation[i] as f32 * 0.6
+                + self.offspring_count[i] as f32 * 4.5
+                + self.prey_hunted[i] as f32 * 1.2
+                + self.food_eaten[i] * 0.8;
+            if score > best_score {
+                best_score = score;
+                best_idx = Some(i);
+            }
+        }
+        best_idx.map(|i| self.ids[i])
+    }
+
+    pub fn snapshot_by_id(&self, id: u64) -> Option<BeingSnapshot> {
+        let idx = self.ids.iter().position(|&x| x == id)?;
+        let fitness = self.age_days[idx] * 0.1
+            + self.food_eaten[idx] * 2.0
+            + self.prey_hunted[idx] as f32 * 10.0
+            + self.offspring_count[idx] as f32 * 15.0;
+        Some(BeingSnapshot {
+            id: self.ids[idx],
+            name: self.names[idx].clone(),
+            personality: self.personality[idx],
+            culture: self.culture[idx],
+            era: self.era[idx],
+            generation: self.generation[idx],
+            lineage_id: self.genome[idx].lineage_id,
+            hue: self.genome[idx].hue,
+            skin_tone: self.genome[idx].skin_tone,
+            hair_color: self.genome[idx].hair_color,
+            x: self.x[idx],
+            y: self.y[idx],
+            energy: self.energy[idx],
+            max_energy: self.max_energy[idx],
+            age_days: self.age_days[idx],
+            sensor_range: self.genome[idx].sensor_range,
+            speed_gene: self.genome[idx].speed_gene,
+            immunity_gene: self.genome[idx].immunity_gene,
+            recovered_immunity: self.recovered_immunity[idx],
+            infected_strain: self.infection_strain[idx],
+            speaking: self.speaking[idx],
+            spoken_word: self.spoken_word[idx],
+            spoken_ctx: self.spoken_ctx[idx],
+            heard_word: self.heard_word[idx],
+            heard_meaning: self.heard_meaning[idx],
+            mem_food_str: self.mem_food_str[idx],
+            food_eaten: self.food_eaten[idx],
+            prey_hunted: self.prey_hunted[idx],
+            offspring_count: self.offspring_count[idx],
+            tribe_id: self.tribe_id[idx],
+            home_id: self.home_id[idx],
+            inside_home: self.inside_home[idx],
+            role: self.role[idx],
+            has_tool: self.has_tool[idx],
+            carried_mats: self.carried_mats[idx],
+            food_inv: self.food_inv[idx],
+            wood_inv: self.wood_inv[idx],
+            ore_inv: self.ore_inv[idx],
+            goods_inv: self.goods_inv[idx],
+            wealth: self.wealth[idx],
+            education_level: self.education_level[idx],
+            studying_at_school: self.studying_at_school[idx],
+            discoveries: self.discoveries[idx],
+            emote: self.emote[idx],
+            fitness,
+            bio: self.bios[idx].iter().cloned().collect(),
+            brain: self.brains[idx].clone(),
+            lexicon: self.lexicons[idx].clone(),
+            last_outputs: self.last_outputs[idx],
+        })
+    }
+}
+
+#[inline]
+fn wrap_angle(a: f32) -> f32 {
+    (a + std::f32::consts::PI).rem_euclid(TAU) - std::f32::consts::PI
+}

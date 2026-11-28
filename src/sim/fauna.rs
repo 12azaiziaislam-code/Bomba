@@ -1,0 +1,684 @@
+use crate::sim::planet::{Biome, Planet, GRID_H, GRID_W};
+use rand::rngs::StdRng;
+use rand::{Rng, SeedableRng};
+use rayon::prelude::*;
+use std::time::Instant;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Species {
+    Deer,
+    Bison,
+    Boar,
+    Wolf,
+    Bear,
+    Eagle,
+    Fish,
+}
+
+impl Species {
+    pub fn name(self) -> &'static str {
+        match self {
+            Species::Deer => "Forest Deer (Herbivore)",
+            Species::Bison => "Plains Bison (Herbivore)",
+            Species::Boar => "Wild Boar (Omnivore)",
+            Species::Wolf => "Timber Wolf (Pack Predator)",
+            Species::Bear => "Grizzly Bear (Apex Predator)",
+            Species::Eagle => "Sky Eagle (Aerial Fauna)",
+            Species::Fish => "Ocean Fish (Marine Fauna)",
+        }
+    }
+
+    pub fn is_herbivore_prey(self) -> bool {
+        matches!(self, Species::Deer | Species::Bison | Species::Boar)
+    }
+
+    pub fn is_predator(self) -> bool {
+        matches!(self, Species::Wolf | Species::Bear)
+    }
+
+    pub fn is_aquatic(self) -> bool {
+        matches!(self, Species::Fish)
+    }
+
+    pub fn is_aerial(self) -> bool {
+        matches!(self, Species::Eagle)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FaunaState {
+    Wandering,
+    Foraging,
+    Hunting,
+    Fleeing,
+    Soaring,
+    Swimming,
+}
+
+impl FaunaState {
+    pub fn name(self) -> &'static str {
+        match self {
+            FaunaState::Wandering => "Wandering",
+            FaunaState::Foraging => "Foraging",
+            FaunaState::Hunting => "Hunting",
+            FaunaState::Fleeing => "Fleeing",
+            FaunaState::Soaring => "Soaring",
+            FaunaState::Swimming => "Swimming",
+        }
+    }
+}
+
+/// Zero-allocation Spatial Hash Grid for O(1) neighbor queries across thousands of agents.
+pub struct SpatialGrid {
+    pub cell_size: f32,
+    pub cols: usize,
+    pub rows: usize,
+    pub heads: Vec<i32>,
+    pub next: Vec<i32>,
+}
+
+impl SpatialGrid {
+    pub fn new(world_w: usize, world_h: usize, cell_size: f32) -> Self {
+        let cols = ((world_w as f32) / cell_size).ceil() as usize;
+        let rows = ((world_h as f32) / cell_size).ceil() as usize;
+        Self {
+            cell_size,
+            cols,
+            rows,
+            heads: vec![-1; cols * rows],
+            next: Vec::new(),
+        }
+    }
+
+    pub fn rebuild(&mut self, xs: &[f32], ys: &[f32]) {
+        self.heads.fill(-1);
+        self.next.resize(xs.len(), -1);
+        self.next.fill(-1);
+
+        for i in 0..xs.len() {
+            let cx = ((xs[i] / self.cell_size).floor() as i32).rem_euclid(self.cols as i32) as usize;
+            let cy = ((ys[i] / self.cell_size).floor() as i32).clamp(0, (self.rows - 1) as i32) as usize;
+            let cell = cy * self.cols + cx;
+            self.next[i] = self.heads[cell];
+            self.heads[cell] = i as i32;
+        }
+    }
+
+    #[inline]
+    pub fn wrapped_dx(x1: f32, x2: f32) -> f32 {
+        let mut dx = x2 - x1;
+        let half = GRID_W as f32 * 0.5;
+        if dx > half {
+            dx -= GRID_W as f32;
+        } else if dx < -half {
+            dx += GRID_W as f32;
+        }
+        dx
+    }
+
+    pub fn query_nearest_prey(
+        &self,
+        self_idx: usize,
+        qx: f32,
+        qy: f32,
+        radius: f32,
+        xs: &[f32],
+        ys: &[f32],
+        species: &[Species],
+        want_predator: bool,
+    ) -> Option<(usize, f32, f32, f32)> {
+        let cell_r = (radius / self.cell_size).ceil() as i32;
+        let cx0 = (qx / self.cell_size).floor() as i32;
+        let cy0 = (qy / self.cell_size).floor() as i32;
+        let r2 = radius * radius;
+
+        let mut best: Option<(usize, f32, f32, f32)> = None;
+        let mut best_d2 = r2;
+
+        for dy in -cell_r..=cell_r {
+            let cy = cy0 + dy;
+            if cy < 0 || cy >= self.rows as i32 {
+                continue;
+            }
+            for dx in -cell_r..=cell_r {
+                let cx = (cx0 + dx).rem_euclid(self.cols as i32) as usize;
+                let mut cur = self.heads[(cy as usize) * self.cols + cx];
+                while cur >= 0 {
+                    let idx = cur as usize;
+                    cur = self.next[idx];
+                    if idx == self_idx {
+                        continue;
+                    }
+                    let matches = if want_predator {
+                        species[idx].is_predator()
+                    } else {
+                        species[idx].is_herbivore_prey()
+                    };
+                    if !matches {
+                        continue;
+                    }
+                    let ddx = Self::wrapped_dx(qx, xs[idx]);
+                    let ddy = ys[idx] - qy;
+                    let d2 = ddx * ddx + ddy * ddy;
+                    if d2 < best_d2 {
+                        best_d2 = d2;
+                        best = Some((idx, ddx, ddy, d2));
+                    }
+                }
+            }
+        }
+        best
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct FaunaSnapshot {
+    pub id: u64,
+    pub species: Species,
+    pub x: f32,
+    pub y: f32,
+    pub energy: f32,
+    pub max_energy: f32,
+    pub age_days: f32,
+    pub generation: u32,
+    pub state: FaunaState,
+}
+
+struct AgentDecision {
+    vx: f32,
+    vy: f32,
+    state: FaunaState,
+    prey_target: Option<usize>,
+}
+
+pub struct FaunaWorld {
+    pub ids: Vec<u64>,
+    pub species: Vec<Species>,
+    pub x: Vec<f32>,
+    pub y: Vec<f32>,
+    pub vx: Vec<f32>,
+    pub vy: Vec<f32>,
+    pub energy: Vec<f32>,
+    pub max_energy: Vec<f32>,
+    pub age_days: Vec<f32>,
+    pub generation: Vec<u32>,
+    pub state: Vec<FaunaState>,
+
+    pub spatial: SpatialGrid,
+    decisions: Vec<AgentDecision>,
+
+    next_id: u64,
+    rng: StdRng,
+
+    pub herbivore_count: usize,
+    pub predator_count: usize,
+    pub aquatic_aerial_count: usize,
+    pub total_births: u64,
+    pub total_deaths: u64,
+    pub last_step_ms: f32,
+}
+
+impl FaunaWorld {
+    pub fn new(seed: u64, planet: &Planet, initial_herbivores: usize, initial_predators: usize) -> Self {
+        let mut world = Self {
+            ids: Vec::with_capacity(12000),
+            species: Vec::with_capacity(12000),
+            x: Vec::with_capacity(12000),
+            y: Vec::with_capacity(12000),
+            vx: Vec::with_capacity(12000),
+            vy: Vec::with_capacity(12000),
+            energy: Vec::with_capacity(12000),
+            max_energy: Vec::with_capacity(12000),
+            age_days: Vec::with_capacity(12000),
+            generation: Vec::with_capacity(12000),
+            state: Vec::with_capacity(12000),
+            spatial: SpatialGrid::new(GRID_W, GRID_H, 16.0),
+            decisions: Vec::with_capacity(12000),
+            next_id: 1,
+            rng: StdRng::seed_from_u64(seed ^ 0xF00D_CAFE),
+            herbivore_count: 0,
+            predator_count: 0,
+            aquatic_aerial_count: 0,
+            total_births: 0,
+            total_deaths: 0,
+            last_step_ms: 0.0,
+        };
+
+        world.spawn_batch(planet, Species::Deer, initial_herbivores / 2);
+        world.spawn_batch(planet, Species::Bison, initial_herbivores / 4);
+        world.spawn_batch(planet, Species::Boar, initial_herbivores / 4);
+        world.spawn_batch(planet, Species::Wolf, (initial_predators * 3) / 4);
+        world.spawn_batch(planet, Species::Bear, initial_predators / 4);
+        world.spawn_batch(planet, Species::Eagle, 140);
+        world.spawn_batch(planet, Species::Fish, 320);
+        world.recount();
+        world
+    }
+
+    pub fn spawn_batch(&mut self, planet: &Planet, sp: Species, count: usize) {
+        let mut spawned = 0;
+        let mut attempts = 0;
+        let max_attempts = count * 40 + 600;
+        while spawned < count && attempts < max_attempts {
+            attempts += 1;
+            let px = self.rng.gen_range(0.0..GRID_W as f32);
+            let py = self.rng.gen_range(16.0..(GRID_H as f32 - 16.0));
+            let b = planet.biome[planet.idx_at(px, py)];
+
+            let ok = if sp.is_aquatic() {
+                b == Biome::ShallowWater || (b == Biome::DeepOcean && self.rng.gen_bool(0.35))
+            } else if sp.is_aerial() {
+                true
+            } else {
+                !b.is_water() && match sp {
+                    Species::Deer => matches!(b, Biome::Forest | Biome::Grassland | Biome::Taiga),
+                    Species::Bison => matches!(b, Biome::Grassland | Biome::Savanna | Biome::Beach),
+                    Species::Bear => matches!(b, Biome::Taiga | Biome::Forest | Biome::Mountain | Biome::Tundra),
+                    _ => true,
+                }
+            };
+            let ok = ok || (!b.is_water() && !sp.is_aquatic() && attempts > count * 15);
+
+            if ok {
+                let angle = self.rng.gen_range(0.0..std::f32::consts::TAU);
+                let max_e = match sp {
+                    Species::Bison | Species::Bear => 170.0,
+                    Species::Wolf => 140.0,
+                    Species::Fish | Species::Eagle => 110.0,
+                    _ => 105.0,
+                };
+                let e = self.rng.gen_range(max_e * 0.5..max_e * 0.85);
+                self.push_agent(sp, px, py, angle.cos(), angle.sin(), e, max_e, 1);
+                spawned += 1;
+            }
+        }
+        self.recount();
+    }
+
+    fn push_agent(
+        &mut self,
+        sp: Species,
+        px: f32,
+        py: f32,
+        vx: f32,
+        vy: f32,
+        energy: f32,
+        max_energy: f32,
+        generation: u32,
+    ) {
+        let id = self.next_id;
+        self.next_id += 1;
+        self.ids.push(id);
+        self.species.push(sp);
+        self.x.push(px);
+        self.y.push(py);
+        self.vx.push(vx);
+        self.vy.push(vy);
+        self.energy.push(energy);
+        self.max_energy.push(max_energy);
+        self.age_days.push(0.0);
+        self.generation.push(generation);
+        let init_state = if sp.is_aerial() {
+            FaunaState::Soaring
+        } else if sp.is_aquatic() {
+            FaunaState::Swimming
+        } else {
+            FaunaState::Wandering
+        };
+        self.state.push(init_state);
+    }
+
+    pub fn len(&self) -> usize {
+        self.ids.len()
+    }
+
+    pub fn step(&mut self, planet: &mut Planet, dt_days: f32, max_population: usize) {
+        let t0 = Instant::now();
+        let n = self.ids.len();
+        if n == 0 || dt_days <= 0.0 {
+            self.last_step_ms = 0.0;
+            return;
+        }
+
+        let sim_dt = dt_days.min(0.6);
+        self.spatial.rebuild(&self.x, &self.y);
+
+        let spatial = &self.spatial;
+        let xs = &self.x;
+        let ys = &self.y;
+        let vxs = &self.vx;
+        let vys = &self.vy;
+        let sps = &self.species;
+        let energies = &self.energy;
+        let max_energies = &self.max_energy;
+        let ids = &self.ids;
+        let planet_ref: &Planet = planet;
+
+        self.decisions.clear();
+        (0..n)
+            .into_par_iter()
+            .map(|i| {
+                let sp = sps[i];
+                let qx = xs[i];
+                let qy = ys[i];
+                let mut dvx = vxs[i];
+                let mut dvy = vys[i];
+                let mut state = if sp.is_aerial() {
+                    FaunaState::Soaring
+                } else if sp.is_aquatic() {
+                    FaunaState::Swimming
+                } else {
+                    FaunaState::Wandering
+                };
+                let mut prey_target = None;
+
+                if sp.is_herbivore_prey() {
+                    if let Some((_, pdx, pdy, _)) =
+                        spatial.query_nearest_prey(i, qx, qy, 24.0, xs, ys, sps, true)
+                    {
+                        let len = (pdx * pdx + pdy * pdy).sqrt().max(0.001);
+                        dvx = -pdx / len;
+                        dvy = -pdy / len;
+                        state = FaunaState::Fleeing;
+                    } else if energies[i] < max_energies[i] * 0.78 {
+                        let mut best_bio = planet_ref.biomass[planet_ref.idx_at(qx, qy)];
+                        let mut best_dir = (dvx, dvy);
+                        for &(ox, oy) in &[
+                            (2.8, 0.0),
+                            (-2.8, 0.0),
+                            (0.0, 2.8),
+                            (0.0, -2.8),
+                            (2.0, 2.0),
+                            (-2.0, 2.0),
+                            (2.0, -2.0),
+                            (-2.0, -2.0),
+                        ] {
+                            let tx = (qx + ox).rem_euclid(GRID_W as f32);
+                            let ty = (qy + oy).clamp(4.0, (GRID_H - 5) as f32);
+                            if !planet_ref.is_water_at(tx, ty) {
+                                let b = planet_ref.biomass[planet_ref.idx_at(tx, ty)];
+                                if b > best_bio + 0.02 {
+                                    best_bio = b;
+                                    let len = (ox * ox + oy * oy).sqrt();
+                                    best_dir = (ox / len, oy / len);
+                                }
+                            }
+                        }
+                        dvx = best_dir.0;
+                        dvy = best_dir.1;
+                        state = FaunaState::Foraging;
+                    }
+                } else if sp.is_predator() {
+                    let hunt_r = if sp == Species::Wolf { 38.0 } else { 28.0 };
+                    if let Some((h_idx, hdx, hdy, d2)) =
+                        spatial.query_nearest_prey(i, qx, qy, hunt_r, xs, ys, sps, false)
+                    {
+                        let len = d2.sqrt().max(0.001);
+                        dvx = hdx / len;
+                        dvy = hdy / len;
+                        state = FaunaState::Hunting;
+                        if d2 < 6.0 {
+                            prey_target = Some(h_idx);
+                        }
+                    }
+                }
+
+                let jitter_hash = (ids[i].wrapping_mul(2654435761) ^ (energies[i].to_bits() as u64)) & 1023;
+                let j_angle = ((jitter_hash as f32 / 1024.0) - 0.5) * if sp.is_aerial() { 0.35 } else { 0.50 };
+                let (sin_a, cos_a) = j_angle.sin_cos();
+                let mut rx = dvx * cos_a - dvy * sin_a;
+                let mut ry = dvx * sin_a + dvy * cos_a;
+
+                if qy < 10.0 {
+                    ry = ry.abs() + 0.45;
+                } else if qy > (GRID_H as f32 - 11.0) {
+                    ry = -ry.abs() - 0.45;
+                }
+
+                if !sp.is_aerial() {
+                    let probe_x = (qx + rx * 2.2).rem_euclid(GRID_W as f32);
+                    let probe_y = (qy + ry * 2.2).clamp(4.0, (GRID_H - 5) as f32);
+                    let bad_tile = if sp.is_aquatic() {
+                        !planet_ref.is_water_at(probe_x, probe_y)
+                    } else {
+                        planet_ref.is_water_at(probe_x, probe_y)
+                    };
+                    if bad_tile {
+                        for &rot in &[0.8_f32, -0.8, 1.6, -1.6, 2.4, -2.4, std::f32::consts::PI] {
+                            let (s, c) = rot.sin_cos();
+                            let tx_dir = rx * c - ry * s;
+                            let ty_dir = rx * s + ry * c;
+                            let px = (qx + tx_dir * 2.2).rem_euclid(GRID_W as f32);
+                            let py = (qy + ty_dir * 2.2).clamp(4.0, (GRID_H - 5) as f32);
+                            let ok = if sp.is_aquatic() {
+                                planet_ref.is_water_at(px, py)
+                            } else {
+                                !planet_ref.is_water_at(px, py)
+                            };
+                            if ok {
+                                rx = tx_dir;
+                                ry = ty_dir;
+                                break;
+                            }
+                        }
+                    }
+                }
+
+                let rlen = (rx * rx + ry * ry).sqrt().max(0.001);
+                AgentDecision {
+                    vx: rx / rlen,
+                    vy: ry / rlen,
+                    state,
+                    prey_target,
+                }
+            })
+            .collect_into_vec(&mut self.decisions);
+
+        let mut killed = vec![false; n];
+        let mut newborns: Vec<(Species, f32, f32, f32, f32, f32, f32, u32)> = Vec::new();
+        let herbivore_cap = (max_population as f32 * 0.68) as usize;
+        let predator_cap = (max_population as f32 * 0.20) as usize;
+        let other_cap = (max_population as f32 * 0.14) as usize;
+        let mut cur_herb = self.herbivore_count;
+        let mut cur_pred = self.predator_count;
+        let mut cur_other = self.aquatic_aerial_count;
+
+        for i in 0..n {
+            if killed[i] {
+                continue;
+            }
+            let dec = &self.decisions[i];
+            self.vx[i] = dec.vx;
+            self.vy[i] = dec.vy;
+            self.state[i] = dec.state;
+
+            let sp = self.species[i];
+            let speed = match (sp, dec.state) {
+                (Species::Eagle, _) => 16.0,
+                (Species::Fish, _) => 7.0,
+                (Species::Deer, FaunaState::Fleeing) => 14.0,
+                (Species::Deer, _) => 8.0,
+                (Species::Bison, FaunaState::Fleeing) => 11.0,
+                (Species::Bison, _) => 6.0,
+                (Species::Boar, FaunaState::Fleeing) => 11.5,
+                (Species::Boar, _) => 7.0,
+                (Species::Wolf, FaunaState::Hunting) => 15.0,
+                (Species::Wolf, _) => 9.0,
+                (Species::Bear, FaunaState::Hunting) => 12.5,
+                (Species::Bear, _) => 7.0,
+            };
+
+            let nx = (self.x[i] + self.vx[i] * speed * sim_dt).rem_euclid(GRID_W as f32);
+            let ny = (self.y[i] + self.vy[i] * speed * sim_dt).clamp(6.0, (GRID_H - 7) as f32);
+
+            let valid_pos = if sp.is_aerial() {
+                true
+            } else if sp.is_aquatic() {
+                planet.is_water_at(nx, ny)
+            } else {
+                !planet.is_water_at(nx, ny)
+            };
+
+            if valid_pos {
+                self.x[i] = nx;
+                self.y[i] = ny;
+            } else {
+                self.vx[i] = -self.vx[i];
+                self.vy[i] = -self.vy[i];
+            }
+
+            self.age_days[i] += sim_dt;
+            let meta_cost = if sp.is_predator() {
+                3.4 * sim_dt
+            } else if sp.is_aerial() || sp.is_aquatic() {
+                1.6 * sim_dt
+            } else {
+                3.1 * sim_dt
+            };
+            self.energy[i] -= meta_cost;
+
+            if sp.is_herbivore_prey() {
+                if self.energy[i] < self.max_energy[i] * 0.92 {
+                    let eaten = planet.graze_at(self.x[i], self.y[i], 0.16 * sim_dt);
+                    self.energy[i] = (self.energy[i] + eaten * 98.0).min(self.max_energy[i]);
+                }
+                if self.energy[i] > self.max_energy[i] * 0.84
+                    && cur_herb < herbivore_cap
+                    && n + newborns.len() < max_population
+                    && self.age_days[i] > 6.0
+                {
+                    self.energy[i] *= 0.52;
+                    let ox = (self.x[i] + self.rng.gen_range(-1.2..1.2)).rem_euclid(GRID_W as f32);
+                    let oy = (self.y[i] + self.rng.gen_range(-1.2..1.2)).clamp(6.0, (GRID_H - 7) as f32);
+                    let (bx, by) = if !planet.is_water_at(ox, oy) { (ox, oy) } else { (self.x[i], self.y[i]) };
+                    cur_herb += 1;
+                    newborns.push((sp, bx, by, -self.vx[i], -self.vy[i], self.max_energy[i] * 0.45, self.max_energy[i], self.generation[i] + 1));
+                }
+            } else if sp.is_predator() {
+                if let Some(target_idx) = dec.prey_target {
+                    if target_idx < n && !killed[target_idx] && self.species[target_idx].is_herbivore_prey() {
+                        killed[target_idx] = true;
+                        self.energy[i] = (self.energy[i] + 68.0).min(self.max_energy[i]);
+                    }
+                }
+                if self.energy[i] > self.max_energy[i] * 0.82
+                    && cur_pred < predator_cap
+                    && n + newborns.len() < max_population
+                    && self.age_days[i] > 9.0
+                {
+                    self.energy[i] *= 0.50;
+                    let ox = (self.x[i] + self.rng.gen_range(-1.2..1.2)).rem_euclid(GRID_W as f32);
+                    let oy = (self.y[i] + self.rng.gen_range(-1.2..1.2)).clamp(6.0, (GRID_H - 7) as f32);
+                    let (bx, by) = if !planet.is_water_at(ox, oy) { (ox, oy) } else { (self.x[i], self.y[i]) };
+                    cur_pred += 1;
+                    newborns.push((sp, bx, by, -self.vx[i], -self.vy[i], self.max_energy[i] * 0.45, self.max_energy[i], self.generation[i] + 1));
+                }
+            } else {
+                // Fish & Eagles regenerate energy naturally in their domains
+                self.energy[i] = (self.energy[i] + 2.2 * sim_dt).min(self.max_energy[i]);
+                if self.energy[i] > self.max_energy[i] * 0.90
+                    && cur_other < other_cap
+                    && n + newborns.len() < max_population
+                    && self.age_days[i] > 20.0
+                    && self.rng.gen_bool(0.08)
+                {
+                    self.energy[i] *= 0.55;
+                    cur_other += 1;
+                    newborns.push((sp, self.x[i], self.y[i], -self.vx[i], -self.vy[i], self.max_energy[i] * 0.5, self.max_energy[i], self.generation[i] + 1));
+                }
+            }
+
+            let max_age = if sp.is_predator() { 220.0 } else { 190.0 };
+            if self.energy[i] <= 0.0 || self.age_days[i] > max_age {
+                killed[i] = true;
+            }
+        }
+
+        for i in (0..n).rev() {
+            if killed[i] {
+                self.remove_at(i);
+                self.total_deaths += 1;
+            }
+        }
+
+        for (sp, px, py, vx, vy, e, max_e, gen) in newborns {
+            self.push_agent(sp, px, py, vx, vy, e, max_e, gen);
+            self.total_births += 1;
+        }
+
+        self.recount();
+        if self.herbivore_count < 160 && self.len() + 120 < max_population {
+            self.spawn_batch(planet, Species::Deer, 60);
+            self.spawn_batch(planet, Species::Bison, 30);
+            self.spawn_batch(planet, Species::Boar, 30);
+        }
+        if self.predator_count < 30 && self.len() + 24 < max_population {
+            self.spawn_batch(planet, Species::Wolf, 18);
+            self.spawn_batch(planet, Species::Bear, 6);
+        }
+
+        self.last_step_ms = t0.elapsed().as_secs_f32() * 1000.0;
+    }
+
+    pub fn remove_at(&mut self, i: usize) {
+        self.ids.swap_remove(i);
+        self.species.swap_remove(i);
+        self.x.swap_remove(i);
+        self.y.swap_remove(i);
+        self.vx.swap_remove(i);
+        self.vy.swap_remove(i);
+        self.energy.swap_remove(i);
+        self.max_energy.swap_remove(i);
+        self.age_days.swap_remove(i);
+        self.generation.swap_remove(i);
+        self.state.swap_remove(i);
+    }
+
+    pub fn recount(&mut self) {
+        let mut h = 0;
+        let mut p = 0;
+        let mut o = 0;
+        for &sp in &self.species {
+            if sp.is_herbivore_prey() {
+                h += 1;
+            } else if sp.is_predator() {
+                p += 1;
+            } else {
+                o += 1;
+            }
+        }
+        self.herbivore_count = h;
+        self.predator_count = p;
+        self.aquatic_aerial_count = o;
+    }
+
+    pub fn find_closest_at(&self, px: f32, py: f32, max_dist: f32) -> Option<usize> {
+        let mut best = None;
+        let mut best_d2 = max_dist * max_dist;
+        for i in 0..self.ids.len() {
+            let dx = SpatialGrid::wrapped_dx(px, self.x[i]);
+            let dy = self.y[i] - py;
+            let d2 = dx * dx + dy * dy;
+            if d2 < best_d2 {
+                best_d2 = d2;
+                best = Some(i);
+            }
+        }
+        best
+    }
+
+    pub fn snapshot_by_id(&self, id: u64) -> Option<FaunaSnapshot> {
+        let idx = self.ids.iter().position(|&x| x == id)?;
+        Some(FaunaSnapshot {
+            id: self.ids[idx],
+            species: self.species[idx],
+            x: self.x[idx],
+            y: self.y[idx],
+            energy: self.energy[idx],
+            max_energy: self.max_energy[idx],
+            age_days: self.age_days[idx],
+            generation: self.generation[idx],
+            state: self.state[idx],
+        })
+    }
+}
