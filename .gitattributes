@@ -1,0 +1,3 @@
+# Generated HTML fixtures are committed as-is (LF) so re-rendering the
+# dashboard is byte-identical on every platform.
+tools/fixtures/lab_sample/report.html -text
