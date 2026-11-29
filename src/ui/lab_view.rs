@@ -535,6 +535,8 @@ pub struct LabView {
     latest_checked: Option<Instant>,
     /// Live miniature world of the research core shown above the run cards.
     world: super::lab_world_view::LabWorldView,
+    /// Five-card dashboard with real curves from bounded lab experiments.
+    dashboard: super::lab_dashboard::LabDashboard,
 }
 
 impl Default for LabView {
@@ -553,6 +555,7 @@ impl LabView {
             latest_error: None,
             latest_checked: None,
             world: super::lab_world_view::LabWorldView::new(),
+            dashboard: super::lab_dashboard::LabDashboard::new(),
         }
     }
 
@@ -988,6 +991,8 @@ impl LabView {
                     .size(theme::FONT_BODY)
                     .color(theme::TEXT_DIM),
                 );
+                ui.add_space(8.0);
+                self.dashboard.ui(ui);
                 ui.add_space(8.0);
                 self.world.ui(ui);
                 ui.add_space(8.0);
