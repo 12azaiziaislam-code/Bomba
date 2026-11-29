@@ -533,6 +533,8 @@ pub struct LabView {
     latest: Option<SummarySnapshot>,
     latest_error: Option<String>,
     latest_checked: Option<Instant>,
+    /// Live miniature world of the research core shown above the run cards.
+    world: super::lab_world_view::LabWorldView,
 }
 
 impl Default for LabView {
@@ -550,6 +552,7 @@ impl LabView {
             latest: None,
             latest_error: None,
             latest_checked: None,
+            world: super::lab_world_view::LabWorldView::new(),
         }
     }
 
@@ -985,6 +988,8 @@ impl LabView {
                     .size(theme::FONT_BODY)
                     .color(theme::TEXT_DIM),
                 );
+                ui.add_space(8.0);
+                self.world.ui(ui);
                 ui.add_space(8.0);
                 self.draw_gpu_card(ui, gpu);
                 ui.add_space(8.0);
