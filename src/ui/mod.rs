@@ -8,6 +8,7 @@ pub mod outfit_variants;
 pub mod pixel_sprites;
 mod remnants_panel;
 pub mod render_world;
+pub mod settings_panel;
 mod tech_tree;
 mod theme;
 
@@ -137,6 +138,10 @@ pub struct GenesisApp {
     screen: AppScreen,
     menu_cfg: MenuSettings,
     menu_settings_open: bool,
+    /// In-game accessibility settings window (top-bar SETTINGS / F1).
+    settings_open: bool,
+    /// Last style pass actually written to egui; avoids restyling every frame.
+    applied_ui: Option<settings_panel::UiFingerprint>,
     menu_saves_open: bool,
     menu_save_slots: Vec<SaveSlot>,
     menu_saves_loaded: bool,
@@ -225,6 +230,11 @@ impl GenesisApp {
 
         let menu_cfg = MenuSettings::load();
         crate::startup_log("app new: menu settings loaded");
+        // Accessibility settings must reach the very first frame, not just the
+        // first time the player opens the settings window.
+        settings_panel::apply(&cc.egui_ctx, &menu_cfg);
+        let applied_ui = Some(settings_panel::fingerprint(&menu_cfg));
+        crate::startup_log("app new: accessibility settings applied");
         let initial_save_name = save_slots::suggest_name(menu_cfg.seed).to_string();
         let initial_slots = save_slots::list_slots(&save_slots::saves_dir());
         crate::startup_log("app new: save slots listed");
@@ -284,6 +294,8 @@ impl GenesisApp {
             screen: AppScreen::Menu,
             menu_cfg,
             menu_settings_open: false,
+            settings_open: false,
+            applied_ui,
             menu_saves_open: false,
             menu_save_slots: initial_slots,
             menu_saves_loaded: true,
@@ -689,6 +701,16 @@ impl eframe::App for GenesisApp {
             self.atlas = Some(SpriteAtlas::build(ctx));
         }
 
+        // A single comparison keeps the hot path cheap: the style is only
+        // rebuilt when a display/accessibility value actually changed.
+        settings_panel::apply_if_changed(ctx, &self.menu_cfg, &mut self.applied_ui);
+        if self.screen == AppScreen::Playing
+            && ctx.input(|i| i.key_pressed(egui::Key::F1))
+            && !ctx.wants_keyboard_input()
+        {
+            self.settings_open = !self.settings_open;
+        }
+
         let dt = ctx.input(|i| i.unstable_dt).clamp(0.001, 0.1);
         self.anim_time += dt;
         // Bounded outfit memory: only kicks in on very large, long-lived
@@ -741,7 +763,7 @@ impl eframe::App for GenesisApp {
                     .inner_margin(egui::Margin::symmetric(12, 7)),
             )
             .show(ctx, |ui| {
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     let (accent, _) =
                         ui.allocate_exact_size(Vec2::new(3.0, 26.0), egui::Sense::hover());
                     ui.painter().rect_filled(accent, 0.0, theme::GOLD);
@@ -773,18 +795,20 @@ impl eframe::App for GenesisApp {
                     );
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        theme::badge(
-                            ui,
-                            &format!("{:.0} FPS", self.fps_smooth),
-                            if self.fps_smooth >= 45.0 {
-                                theme::GREEN
-                            } else if self.fps_smooth >= 25.0 {
-                                theme::AMBER
-                            } else {
-                                theme::RED
-                            },
-                        );
-                        ui.add_space(4.0);
+                        if self.menu_cfg.show_fps {
+                            theme::badge(
+                                ui,
+                                &format!("{:.0} FPS", self.fps_smooth),
+                                if self.fps_smooth >= 45.0 {
+                                    theme::GREEN
+                                } else if self.fps_smooth >= 25.0 {
+                                    theme::AMBER
+                                } else {
+                                    theme::RED
+                                },
+                            );
+                            ui.add_space(4.0);
+                        }
                         let muted = !self.menu_cfg.audio_enabled;
                         if theme::tab(ui, muted, if muted { "MUTED" } else { "SOUND" })
                             .on_hover_text("Mute or unmute procedural sound effects (volume in the menu settings)")
@@ -808,6 +832,15 @@ impl eframe::App for GenesisApp {
                             self.sim.paused = !self.sim.paused;
                             self.audio.play(SoundId::UiClick);
                         }
+                        if theme::tab(ui, self.settings_open, "SETTINGS")
+                            .on_hover_text(
+                                "Display, accessibility and keybindings (F1)",
+                            )
+                            .clicked()
+                        {
+                            self.settings_open = !self.settings_open;
+                            self.audio.play(SoundId::UiClick);
+                        }
                         if theme::tab(ui, false, "MENU")
                             .on_hover_text("Save learning and return to the main menu")
                             .clicked()
@@ -825,6 +858,31 @@ impl eframe::App for GenesisApp {
                 ui.add_space(3.0);
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing = Vec2::new(5.0, 5.0);
+                    let gpu = self.sim.gpu_info();
+                    theme::badge(
+                        ui,
+                        gpu_panel::status_chip_label(&gpu),
+                        gpu_panel::tone_color(gpu_panel::status_tone(&gpu)),
+                    )
+                    .on_hover_text(
+                        gpu_panel::adapter_text(&gpu, 48),
+                    );
+                    let save_ok = self
+                        .menu_save_status
+                        .as_ref()
+                        .map(|(_, ok)| *ok)
+                        .unwrap_or(true);
+                    theme::badge(
+                        ui,
+                        settings_panel::save_status_label(self.world_in_progress, save_ok),
+                        if save_ok { theme::GREEN } else { theme::RED },
+                    );
+                    theme::badge(
+                        ui,
+                        &settings_panel::autosave_label(60.0 - self.save_timer),
+                        theme::TEAL,
+                    );
+                    hud_rule(ui);
                     hud_group_label(ui, "TIME", theme::GOLD);
                     let years = self.sim.years();
                     let day_in_year = self.sim.elapsed_days % 365.25;
@@ -1008,10 +1066,27 @@ impl eframe::App for GenesisApp {
                 });
             });
 
+        // Accessibility settings window. Kept outside the side panels so it
+        // floats above the world at every viewport size.
+        let settings_changed =
+            settings_panel::show_window(ctx, &mut self.menu_cfg, &mut self.settings_open);
+        if settings_changed {
+            self.menu_cfg.normalize();
+            settings_panel::apply(ctx, &self.menu_cfg);
+            self.applied_ui = Some(settings_panel::fingerprint(&self.menu_cfg));
+            self.persist_menu_settings();
+        }
+
+        let narrow_panels = ctx.screen_rect().width() < 900.0;
+
         // Left Panel
         egui::SidePanel::left("telemetry_panel")
-            .default_width(260.0)
-            .width_range(220.0..=360.0)
+            .default_width(if narrow_panels { 200.0 } else { 260.0 })
+            .width_range(if narrow_panels {
+                170.0..=240.0
+            } else {
+                220.0..=360.0
+            })
             .frame(theme::panel_frame())
             .show(ctx, |ui| {
                 egui::ScrollArea::vertical().show(ui, |ui| {
@@ -1021,8 +1096,12 @@ impl eframe::App for GenesisApp {
 
         // Right Panel
         egui::SidePanel::right("inspector_panel")
-            .default_width(300.0)
-            .width_range(260.0..=420.0)
+            .default_width(if narrow_panels { 220.0 } else { 300.0 })
+            .width_range(if narrow_panels {
+                190.0..=280.0
+            } else {
+                260.0..=420.0
+            })
             .frame(theme::panel_frame())
             .show(ctx, |ui| {
                 egui::ScrollArea::vertical()
@@ -2604,6 +2683,13 @@ impl GenesisApp {
                 );
 
                 theme::hairline(ui);
+                settings_panel::accessibility_section(ui, &mut self.menu_cfg);
+                theme::hairline(ui);
+                theme::subheading(ui, "Keybindings", theme::TEAL);
+                settings_panel::keybind_section(ui, true);
+                theme::caption(ui, "Full shortcut list is available in-game via SETTINGS or F1.");
+
+                theme::hairline(ui);
                 theme::subheading(ui, "Audio", theme::GOLD);
                 ui.checkbox(&mut self.menu_cfg.audio_enabled, "Sound effects");
                 theme::setting_row(
@@ -2686,6 +2772,8 @@ impl GenesisApp {
         self.menu_cfg.normalize();
         if self.menu_cfg != before {
             self.apply_audio_settings();
+            settings_panel::apply(ui.ctx(), &self.menu_cfg);
+            self.applied_ui = Some(settings_panel::fingerprint(&self.menu_cfg));
             self.persist_menu_settings();
         }
     }
@@ -6508,7 +6596,7 @@ fn menu_nav_card(
             } else {
                 (
                     "World Settings",
-                    "Tune population, speed, layers and world seed.",
+                    "Tune population, speed, accessibility, audio and seed.",
                 )
             };
             if menu_action_card(
