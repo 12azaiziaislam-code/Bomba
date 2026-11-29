@@ -21,6 +21,10 @@ mod gpu_mind;
 mod gpu_evolution;
 mod gpu_batch;
 mod mind;
+// One GPU bridge for the research lab: thresholded routing with automatic CPU
+// fallback. Not wired into the tick loop yet; its API is exercised by tests.
+#[allow(dead_code)]
+mod lab_gpu;
 // Phase 0 headless research harness: not used by the game binary yet.
 #[allow(dead_code)]
 mod lab_runner;
