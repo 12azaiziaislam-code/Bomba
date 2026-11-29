@@ -11,6 +11,10 @@ pub static NvOptimusEnablement: u32 = 1;
 pub static AmdPowerXpressRequestHighPerformance: u32 = 1;
 
 mod audio;
+// GPU evolution operators (mutation/crossover/clamping). CPU parity is always
+// compiled; the wgpu path is opt-in via `GpuEvolver::enable`.
+#[allow(dead_code)]
+mod gpu_evolution;
 mod mind;
 // Phase 0 headless research harness: not used by the game binary yet.
 #[allow(dead_code)]
