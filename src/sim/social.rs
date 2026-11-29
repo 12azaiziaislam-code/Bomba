@@ -1,6 +1,15 @@
 use crate::sim::language::SYLLABLES;
 use rand::Rng;
 
+pub use crate::sim::society::SocialClass;
+
+/// Social standing changes who is heard. A noble or scholar can command a
+/// diplomatic exchange that a labourer would not. This is used as a real
+/// speaker-score weight by `civilization::process_social`.
+pub fn social_standing_weight(class: SocialClass) -> f32 {
+    class.social_influence()
+}
+
 pub const NUM_CONCEPTS: usize = 12;
 pub const NUM_ACTS: usize = 12;
 pub const NUM_TERMS: usize = NUM_CONCEPTS + NUM_ACTS;
@@ -208,6 +217,25 @@ pub fn word_text(word: u16) -> String {
     format!("{}{}", a, b)
 }
 
+/// How readily customs (and therefore beliefs) can pass from one tribe to
+/// another. Shared words make a practice intelligible, trust makes it
+/// acceptable, and an active war closes the channel completely. Trade pacts
+/// are stronger contact than a shared border. This is deliberately a pure
+/// function so the culture layer can use the same rule everywhere.
+pub fn cultural_pressure(
+    comprehension: f32,
+    trust: f32,
+    trade_pact: bool,
+    at_war: bool,
+) -> f32 {
+    if at_war {
+        return 0.0;
+    }
+    let contact = if trade_pact { 1.0 } else { 0.45 };
+    ((comprehension.clamp(0.0, 1.0) * 0.55 + trust.clamp(0.0, 1.0) * 0.45) * contact)
+        .clamp(0.0, 1.0)
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct Utterance {
     pub speaker_tribe: u32,
@@ -289,6 +317,17 @@ pub struct SocialStats {
     pub raids: u64,
     pub negotiations: u64,
     pub shared_terms: f32,
+    /// People who changed settlement because of real push-pull.
+    pub migrations: u64,
+    /// Crimes recorded by the society layer.
+    pub crimes: u64,
+    /// Cases a court actually resolved.
+    pub convictions: u64,
+    /// Rank changes, upward and downward.
+    pub promotions: u64,
+    pub demotions: u64,
+    /// Total rent transferred between households.
+    pub rent_moved: f32,
 }
 
 pub const NUM_POLICY_FEATURES: usize = 9;
@@ -356,5 +395,20 @@ impl SocialPolicy {
             }
         }
         child
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::cultural_pressure;
+
+    #[test]
+    fn cultural_pressure_needs_comprehension_trust_and_peace() {
+        let low = cultural_pressure(0.0, 0.0, false, false);
+        let shared = cultural_pressure(0.9, 0.8, true, false);
+        let war = cultural_pressure(1.0, 1.0, true, true);
+        assert!(low < 0.05);
+        assert!(shared > 0.7);
+        assert_eq!(war, 0.0, "war closes cultural contact");
     }
 }

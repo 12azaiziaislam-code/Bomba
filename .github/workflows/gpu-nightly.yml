@@ -1,0 +1,77 @@
+name: gpu-nightly
+
+# GPU measurement is opt-in. Scheduled runs are skipped unless the repository
+# variable ENABLE_GPU_NIGHTLY is "true", so forks and repos without a GPU
+# runner never queue a job forever. Manual runs always attempt the job.
+#
+# Requires a self-hosted runner carrying the labels `self-hosted` and `gpu`
+# (see docs/GPU.md). This workflow deliberately has no pull_request trigger:
+# normal PRs must stay CPU-only.
+on:
+  schedule:
+    - cron: "0 3 * * *"
+  workflow_dispatch:
+    inputs:
+      repeat:
+        description: "Timed samples per benchmark case"
+        required: false
+        default: "7"
+      quick:
+        description: "Only run the 4096x96 case"
+        type: boolean
+        required: false
+        default: false
+
+concurrency:
+  group: gpu-nightly
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: "1"
+  BENCH_REPEAT: ${{ github.event.inputs.repeat || '7' }}
+
+jobs:
+  gpu-bench:
+    name: gpu benchmark (self-hosted)
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      vars.ENABLE_GPU_NIGHTLY == 'true'
+    runs-on: [self-hosted, gpu]
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      # Fails fast with a clear message instead of reporting CPU numbers as if
+      # they were GPU numbers.
+      - name: GPU preflight
+        run: >
+          cargo bench --features gpu --bench gpu_nearest --
+          --quick --require-gpu --repeat 2 --warmup 1
+          --output target/gpu-bench-preflight.txt
+
+      - name: GPU parity tests
+        run: cargo test --release --features gpu gpu_ -- --nocapture
+
+      - name: CPU vs GPU benchmark
+        run: >
+          cargo bench --features gpu --bench gpu_nearest --
+          --require-gpu --repeat ${{ env.BENCH_REPEAT }}
+          --output target/gpu-bench-report.txt
+
+      - name: Upload benchmark report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: gpu-bench-report-${{ github.run_id }}
+          path: |
+            target/gpu-bench-report.txt
+            target/gpu-bench-preflight.txt
+          if-no-files-found: warn
+          retention-days: 30

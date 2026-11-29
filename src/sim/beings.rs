@@ -1,18 +1,26 @@
-﻿use crate::sim::autonomy::{
+﻿use crate::sim::aftermath::{DeathPulse, MAX_DEATH_PULSES};
+use crate::sim::autonomy::{
     Action as AutonomyAction, AutonomySystem, Intent as AutonomyIntent, MindSeed, Outcome,
     Situation,
+};
+use crate::sim::beliefs::{
+    BeliefSource, BeliefSystem, CLINIC_EFFICACY, DISEASE_AIR, DISEASE_ANIMAL, DISEASE_NEIGHBOUR,
+    DISEASE_WATER, TOOL_EFFICACY,
 };
 use crate::sim::brain::{Discovery, NeuralBrain, NUM_INPUTS, NUM_OUTPUTS};
 use crate::sim::civilization::{CitizenRole, CultureStyle, TechEra};
 use crate::sim::cohorts::{
     cohort_region_at, cohort_region_center, CohortSystem, ACTIVE_REGION, COHORT_REGIONS,
 };
+use crate::sim::courtship::CourtshipSystem;
 use crate::sim::fauna::{FaunaWorld, SpatialGrid};
+use crate::sim::family::FamilyRegistry;
 use crate::sim::hazards::HazardsSystem;
 use crate::sim::injury::{
     BodyLocation, DistressKind, Injury, InjurySet, InjuryType, InjuryWorld, MassacreRecord,
 };
 use crate::sim::innovation::{Experiment, ExperimentContext, InnovationSystem, Need};
+use crate::sim::gpu;
 use crate::sim::language::{quantize_word, CommContext, LanguageTracker, Lexicon, WordEntryStats};
 use crate::sim::planet::{Biome, Planet, GRID_H, GRID_W};
 use crate::sim::proto_language::{ContextVec, ProtoLexicon, SoundSeq, SpeakerProfile};
@@ -21,9 +29,46 @@ use crate::ui::pixel_sprites::ReactionEmote;
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
 use rayon::prelude::*;
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::f32::consts::TAU;
 use std::time::Instant;
+
+/// Minimum centre-to-centre distance (in map tiles) citizens try to keep.
+/// Roughly one body width: enough that sprites, shadows and faces do not merge
+/// into a single clump at normal zoom.
+pub const CITIZEN_PERSONAL_SPACE: f32 = 0.72;
+/// Hard cap on how far personal-space separation may move somebody per tick.
+const MAX_SEPARATION_STEP: f32 = 0.24;
+const SEPARATION_CELL: f32 = 1.25;
+/// Comparison budget per citizen, so a pathological pile cannot make the
+/// separation pass quadratic. Normal crowds touch a handful of neighbours.
+const SEPARATION_NEIGHBOR_BUDGET: usize = 32;
+
+fn splitmix64(mut z: u64) -> u64 {
+    z = z.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^ (z >> 31)
+}
+
+/// Deterministic pseudo-random unit vector for a citizen id. Used for exact
+/// overlaps (two citizens on the same point) and for resting/work slots, so
+/// the same world always resolves a clump the same way.
+fn crowd_direction(id: u64) -> (f32, f32) {
+    let h = splitmix64(id ^ 0xA5A5_5A5A_C3C3_3C3C);
+    let a = ((h & 0xFFFF) as f32 / 65535.0) * TAU;
+    (a.cos(), a.sin())
+}
+
+/// Deterministic offset around a shared destination (home, desk, work
+/// station). Spreads many citizens assigned to the same building instead of
+/// letting them converge on one exact tile.
+fn crowd_offset(id: u64, salt: u64, base: f32, span: f32) -> (f32, f32) {
+    let h = splitmix64(id ^ salt);
+    let a = ((h & 0xFFFF) as f32 / 65535.0) * TAU;
+    let r = base + (((h >> 16) & 0xFF) as f32 / 255.0) * span;
+    (a.cos() * r, a.sin() * r)
+}
 
 const FIRST_NAMES: [&str; 32] = [
     "Arin", "Lyra", "Tarek", "Nora", "Kael", "Zara", "Sora", "Vael", "Mira", "Omar", "Elia",
@@ -378,6 +423,14 @@ pub struct BeingSnapshot {
     pub last_outputs: [f32; NUM_OUTPUTS],
 }
 
+/// A real kinship edge resolved to a display name for the inspector.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FamilyRelation {
+    pub id: u64,
+    pub kind: &'static str,
+    pub name: String,
+}
+
 /// A birth is consumed by the civilization layer to stage a public event.
 /// The child itself is inserted into the world after the per-being loop, so
 /// this record deliberately carries parent/place data instead of an index.
@@ -386,12 +439,28 @@ pub struct BirthRecord {
     pub child_name: String,
     pub parent_id: u64,
     pub parent_name: String,
+    /// Real co-parent when the birth had one; never fabricated.
+    pub second_parent_id: Option<u64>,
+    pub second_parent_name: Option<String>,
     pub tribe_id: Option<u32>,
     pub home_id: Option<u32>,
     pub x: f32,
     pub y: f32,
     pub year: f64,
     pub at_home: bool,
+}
+
+/// Per-tick, per-being view of real kin. Built once from the family registry so
+/// the hot brain/autonomy loops do not scan relationships per agent.
+#[derive(Clone, Copy, Debug, Default)]
+struct KinProximity {
+    /// Living partner + children + parents within a short social radius.
+    nearby: u8,
+    /// Closest linked kin, as a row index and distance in tiles.
+    nearest: Option<(usize, f32)>,
+    living_children: u8,
+    has_partner: bool,
+    partner_bond: f32,
 }
 
 struct BeingDecision {
@@ -510,6 +579,7 @@ macro_rules! being_rows_swap {
         $s.cohort_region.swap($a, $b);
         $s.autonomy.swap($a, $b);
         $s.innovation.swap($a, $b);
+        $s.beliefs.swap($a, $b);
     }};
 }
 
@@ -593,6 +663,7 @@ macro_rules! being_rows_pop {
         let _ = $s.cohort_region.pop();
         $s.autonomy.pop();
         $s.innovation.pop();
+        $s.beliefs.pop();
     }};
 }
 
@@ -701,6 +772,110 @@ impl BeingSpatialGrid {
     }
 }
 
+/// Push overlapping active citizens apart. Pure and deterministic: it uses a
+/// fine bucket grid (one pass over `n`), a per-tick displacement cap and an
+/// id-derived direction for exact overlaps, so stopping on the same target no
+/// longer means sharing the same point forever.
+///
+/// `blocked` rejects water/building-footprint destinations. Returns how many
+/// citizens were moved.
+pub fn resolve_personal_space<F>(
+    xs: &mut [f32],
+    ys: &mut [f32],
+    ids: &[u64],
+    active: &[bool],
+    blocked: F,
+) -> usize
+where
+    F: Fn(f32, f32) -> bool,
+{
+    let n = xs.len().min(ys.len()).min(ids.len()).min(active.len());
+    if n < 2 {
+        return 0;
+    }
+    let mut buckets: HashMap<(i32, i32), Vec<usize>> = HashMap::with_capacity(n);
+    for (i, a) in active.iter().enumerate().take(n) {
+        if !*a {
+            continue;
+        }
+        let key = (
+            (xs[i] / SEPARATION_CELL).floor() as i32,
+            (ys[i] / SEPARATION_CELL).floor() as i32,
+        );
+        buckets.entry(key).or_default().push(i);
+    }
+
+    let mut moved = 0usize;
+    for i in 0..n {
+        if !active[i] {
+            continue;
+        }
+        let xi = xs[i];
+        let yi = ys[i];
+        let cx = (xi / SEPARATION_CELL).floor() as i32;
+        let cy = (yi / SEPARATION_CELL).floor() as i32;
+        let mut push_x = 0.0_f32;
+        let mut push_y = 0.0_f32;
+        let mut checks = 0usize;
+
+        'cells: for oy in -1..=1 {
+            for ox in -1..=1 {
+                let key = (cx + ox, cy + oy);
+                let Some(list) = buckets.get(&key) else {
+                    continue;
+                };
+                for &j in list {
+                    if j == i {
+                        continue;
+                    }
+                    checks += 1;
+                    if checks > SEPARATION_NEIGHBOR_BUDGET {
+                        break 'cells;
+                    }
+                    let dx = SpatialGrid::wrapped_dx(xi, xs[j]);
+                    let dy = ys[j] - yi;
+                    let d2 = dx * dx + dy * dy;
+                    if d2 >= CITIZEN_PERSONAL_SPACE * CITIZEN_PERSONAL_SPACE {
+                        continue;
+                    }
+                    let d = d2.sqrt();
+                    if d > 1e-4 {
+                        let w = (CITIZEN_PERSONAL_SPACE - d) / CITIZEN_PERSONAL_SPACE * 0.55;
+                        push_x -= dx / d * w;
+                        push_y -= dy / d * w;
+                    } else {
+                        // Exact stack: each citizen takes a stable, id-derived
+                        // direction. Nobody is left on the same point.
+                        let (ux, uy) = crowd_direction(ids[i] ^ ids[j].rotate_left(17));
+                        push_x += ux * 0.60;
+                        push_y += uy * 0.60;
+                    }
+                }
+            }
+        }
+
+        let mag = (push_x * push_x + push_y * push_y).sqrt();
+        if mag < 1e-5 {
+            continue;
+        }
+        let scale = (MAX_SEPARATION_STEP / mag).min(1.0);
+        let nx = (xi + push_x * scale).rem_euclid(GRID_W as f32);
+        let ny = (yi + push_y * scale).clamp(10.0, (GRID_H - 11) as f32);
+        if !blocked(nx, ny) {
+            xs[i] = nx;
+            ys[i] = ny;
+            moved += 1;
+        } else if !blocked(nx, yi) {
+            xs[i] = nx;
+            moved += 1;
+        } else if !blocked(xi, ny) {
+            ys[i] = ny;
+            moved += 1;
+        }
+    }
+    moved
+}
+
 pub struct BeingsWorld {
     pub ids: Vec<u64>,
     pub names: Vec<String>,
@@ -770,6 +945,12 @@ pub struct BeingsWorld {
     pub death_cause: Vec<Option<DeathCause>>,
     pub death_counts: DeathCounts,
     pub recent_deaths: VecDeque<DeathRecord>,
+    /// Death positions/causes since the last drain, consumed by the simulation
+    /// to leave graves/corpses. Bounded; never part of the save stream.
+    pub pending_remnant_deaths: Vec<(f32, f32, DeathCause)>,
+    /// Bounded per-step death reports (where, for which tribe, why) drained by
+    /// `Simulation` into the aftermath chronicle. In-memory only; never saved.
+    pub death_pulses: VecDeque<DeathPulse>,
 
     // Agency: Materials, Inventories, Economy, Education, Discoveries, Reactions, Homes
     pub carried_mats: Vec<f32>,
@@ -831,11 +1012,21 @@ pub struct BeingsWorld {
     pub spatial: BeingSpatialGrid,
     pub language_tracker: LanguageTracker,
     pub dictionary: Vec<WordEntryStats>,
+    /// Optional compute accelerator for the batched language-grounding pass.
+    /// Construction is lazy: no adapter is probed until `set_gpu_enabled(true)`
+    /// is called on the owning [`crate::sim::Simulation`].
+    pub gpu: gpu::Accelerator,
     /// Long-horizon goals, plans and bounded memory for every living being.
     pub autonomy: AutonomySystem,
     /// Per-citizen trial-and-error learning and the bounded buffer of skills
     /// currently being demonstrated to neighbours.
     pub innovation: InnovationSystem,
+    /// What each citizen believes, including claims that are wrong. Observation
+    /// forms beliefs, speech spreads them, and decisions consult them.
+    pub beliefs: BeliefSystem,
+    /// Real partners, parents and children keyed by stable citizen id. Swap- and
+    /// load-safe because it never stores row indices.
+    pub family: FamilyRegistry,
 
     next_id: u64,
     next_lineage: u32,
@@ -942,6 +1133,8 @@ impl BeingsWorld {
             death_cause: Vec::with_capacity(2048),
             death_counts: DeathCounts::default(),
             recent_deaths: VecDeque::with_capacity(32),
+            pending_remnant_deaths: Vec::with_capacity(64),
+            death_pulses: VecDeque::with_capacity(MAX_DEATH_PULSES),
             carried_mats: Vec::with_capacity(2048),
             food_inv: Vec::with_capacity(2048),
             wood_inv: Vec::with_capacity(2048),
@@ -988,8 +1181,11 @@ impl BeingsWorld {
             spatial: BeingSpatialGrid::new(20.0),
             language_tracker: LanguageTracker::new(),
             dictionary: Vec::new(),
+            gpu: gpu::Accelerator::new(),
             autonomy: AutonomySystem::new(),
             innovation: InnovationSystem::new(seed),
+            beliefs: BeliefSystem::new(),
+            family: FamilyRegistry::new(),
             next_id: 1,
             next_lineage: 1,
             rng: StdRng::seed_from_u64(seed ^ 0xA1_B2_C3_D4),
@@ -1035,6 +1231,12 @@ impl BeingsWorld {
         self.ids.len()
     }
 
+    /// Take the deaths recorded since the last call so the world can leave
+    /// graves, corpses and plague markers behind.
+    pub fn drain_remnant_deaths(&mut self) -> Vec<(f32, f32, DeathCause)> {
+        std::mem::take(&mut self.pending_remnant_deaths)
+    }
+
     pub fn add_bio(&mut self, idx: usize, year: f64, event: String) {
         if let Some(bio) = self.bios.get_mut(idx) {
             if bio.len() >= 8 {
@@ -1048,6 +1250,47 @@ impl BeingsWorld {
     /// civilization layer turns these into public celebrations.
     pub fn take_births(&mut self) -> Vec<BirthRecord> {
         self.recent_births.drain(..).collect()
+    }
+
+    /// Record the courtship that leads to a real family birth. The partner is
+    /// the nearest co-located adult; a lone parent pairs with itself so the
+    /// animation still reads as family life. Presentation only.
+    fn record_birth_courtship(
+        &self,
+        courtship: &mut CourtshipSystem,
+        i: usize,
+        bx: f32,
+        by: f32,
+    ) {
+        if i >= self.ids.len() {
+            return;
+        }
+        let partner = self.nearest_adult_partner(i, 8.0);
+        courtship.record_human(self.ids[i], partner, bx, by);
+    }
+
+    fn nearest_adult_partner(&self, i: usize, radius: f32) -> u64 {
+        let mut best = self.ids[i];
+        let mut best_d2 = radius * radius;
+        let x = self.x[i];
+        let y = self.y[i];
+        let half_w = GRID_W as f32 * 0.5;
+        for j in 0..self.active_len() {
+            if j == i || self.age_days[j] < 10.0 {
+                continue;
+            }
+            let mut dx = (self.x[j] - x).abs();
+            if dx > half_w {
+                dx = GRID_W as f32 - dx;
+            }
+            let dy = self.y[j] - y;
+            let d2 = dx * dx + dy * dy;
+            if d2 < best_d2 {
+                best_d2 = d2;
+                best = self.ids[j];
+            }
+        }
+        best
     }
 
     pub fn trigger_emote(&mut self, idx: usize, em: ReactionEmote, dur_days: f32) {
@@ -1158,12 +1401,14 @@ impl BeingsWorld {
     fn remove_active_being(&mut self, i: usize) {
         let active = self.active_len();
         debug_assert!(i < active);
+        let dead_id = self.ids[i];
         let last = self.ids.len() - 1;
         self.swap_rows(i, active - 1);
         if active - 1 != last {
             self.swap_rows(active - 1, last);
         }
         being_rows_pop!(self);
+        self.family.remove(dead_id);
         self.active_count = active - 1;
         self.total_deaths += 1;
     }
@@ -1172,11 +1417,13 @@ impl BeingsWorld {
     fn remove_dormant_being(&mut self, i: usize) {
         let active = self.active_len();
         debug_assert!(i >= active);
+        let dead_id = self.ids[i];
         let last = self.ids.len() - 1;
         if i != last {
             self.swap_rows(i, last);
         }
         being_rows_pop!(self);
+        self.family.remove(dead_id);
     }
 
     /// Park an active being.  The row is moved to the dormant suffix and its
@@ -1477,9 +1724,10 @@ impl BeingsWorld {
         home_id: Option<u32>,
         birth_note: String,
         inherited_mind: Option<MindSeed>,
-    ) {
+    ) -> u64 {
         let id = self.next_id;
         self.next_id += 1;
+        let lineage_id = genome.lineage_id;
         let mut bio = VecDeque::with_capacity(8);
         bio.push_back(birth_note);
 
@@ -1595,12 +1843,15 @@ impl BeingsWorld {
             inherited_mind,
         );
         self.innovation.push_being(id);
+        self.beliefs.push_being(id);
+        self.family.register(id, lineage_id, generation);
         let new_idx = self.ids.len() - 1;
         let active = self.active_count.min(new_idx);
         if new_idx != active {
             being_rows_swap!(self, new_idx, active);
         }
         self.active_count = active + 1;
+        id
     }
 
     /// Transition a citizen through the door into a building interior. The
@@ -1672,6 +1923,120 @@ impl BeingsWorld {
     /// trial history (if the checkpoint carried it) survives a load.
     pub fn ensure_innovation_sync(&mut self) {
         self.innovation.ensure_synced(&self.ids);
+    }
+
+    /// Restore belief books after a world load. Rows are matched by stable
+    /// citizen id; a save that predates the belief layer gets empty books, so
+    /// nothing is invented about citizens the checkpoint never recorded.
+    pub fn ensure_belief_sync(&mut self) {
+        self.beliefs.ensure_synced(&self.ids);
+    }
+
+    /// Decision: would this citizen voluntarily exchange goods with another
+    /// row? A believed traitor is refused even when the partner is standing
+    /// right there with a fair offer.
+    pub fn willing_to_trade(&self, idx: usize, partner_idx: usize) -> bool {
+        let Some(partner_id) = self.ids.get(partner_idx) else {
+            return false;
+        };
+        self.beliefs.trust_of(idx, *partner_id) >= crate::sim::beliefs::TRADE_TRUST_FLOOR
+    }
+
+    /// Decision: does this citizen accept a working treatment? A citizen who
+    /// believes the clinic made them worse will refuse care.
+    pub fn accepts_treatment(&self, idx: usize) -> bool {
+        !self.beliefs.rejects_treatment(idx)
+    }
+
+    /// Decision: does this citizen accept a crafted tool? A citizen who
+    /// believes tools fail will leave the materials in the store.
+    pub fn adopts_tools(&self, idx: usize) -> bool {
+        !self.beliefs.rejects_tools(idx)
+    }
+
+    /// Effective strength of this citizen's remembered food spot after their
+    /// beliefs about that patch are applied.
+    pub fn believed_food_strength(&self, idx: usize) -> f32 {
+        if idx >= self.len() {
+            return 0.0;
+        }
+        (self.mem_food_str[idx]
+            * self
+                .beliefs
+                .food_memory_bias(idx, self.mem_food_x[idx], self.mem_food_y[idx]))
+        .clamp(0.0, 1.0)
+    }
+
+    /// Retell one belief from `speaker` to `listener` when they talk. Fidelity
+    /// combines proximity, warmth and the listener's trust in the speaker; a
+    /// distrusted gossip is discounted. Bounded to at most one claim per
+    /// conversation and gated probabilistically.
+    fn spread_belief(
+        &mut self,
+        listener: usize,
+        speaker: usize,
+        fidelity: f32,
+        day: f64,
+    ) {
+        if listener == speaker || listener >= self.len() || speaker >= self.len() {
+            return;
+        }
+        let fidelity = fidelity.clamp(0.0, 1.0);
+        if fidelity <= 0.10 {
+            return;
+        }
+        // Talking is frequent; actually passing on a claim is not.
+        let chance = (0.02 + 0.11 * fidelity).clamp(0.0, 0.25);
+        if !self.rng.gen_bool(chance as f64) {
+            return;
+        }
+        let source = if fidelity > 0.62 {
+            BeliefSource::Teaching
+        } else {
+            BeliefSource::Gossip
+        };
+        self.beliefs
+            .transmit(speaker, listener, fidelity, source, day, &mut self.rng);
+    }
+
+    /// Public entry point for the speech/diplomacy layer: one successful
+    /// utterance can carry one claim from speaker to listener.
+    pub fn transmit_belief(&mut self, speaker: usize, listener: usize, fidelity: f32, day: f64) {
+        self.spread_belief(listener, speaker, fidelity, day);
+    }
+
+    /// Explain a sickness with a local, fallible heuristic. The attribution is
+    /// not ground truth: it is what the citizen noticed (or thought they
+    /// noticed) around the time they fell ill.
+    fn attribute_own_sickness(&mut self, idx: usize, nearby_sick: usize, day: f64) {
+        if self.beliefs.knows_disease_cause(idx) {
+            return;
+        }
+        // Local and fallible: sick neighbours, a recent kill, thirst, or simply
+        // bad air. None of these is checked against the pathogen model.
+        let cause = if nearby_sick >= 2 {
+            DISEASE_NEIGHBOUR
+        } else if self.prey_hunted[idx] > 0 {
+            DISEASE_ANIMAL
+        } else if self.rng.gen_bool(0.40) {
+            DISEASE_WATER
+        } else {
+            DISEASE_AIR
+        };
+        self.beliefs
+            .attribute_disease(idx, cause, 0.55, day, &mut self.rng);
+        // A minority blame the healer's ward. That false cause is what can make
+        // a citizen refuse a treatment that actually works.
+        if self.rng.gen_bool(0.18) {
+            self.beliefs.observe_efficacy(
+                idx,
+                CLINIC_EFFICACY,
+                false,
+                0.45,
+                day,
+                &mut self.rng,
+            );
+        }
     }
 
     #[inline]
@@ -1977,6 +2342,7 @@ impl BeingsWorld {
         day_phase: f32,
         dt_days: f32,
         day: f64,
+        kin_proximity: &[KinProximity],
     ) -> Vec<AutonomyIntent> {
         let n = self.ids.len();
         let mut out = Vec::with_capacity(n);
@@ -2077,6 +2443,10 @@ impl BeingsWorld {
                 }
                 found
             };
+            let kin = kin_proximity.get(i).copied().unwrap_or_default();
+            let kin_target = kin
+                .nearest
+                .map(|(j, _)| (self.x[j], self.y[j]));
             let situation = Situation {
                 day,
                 x,
@@ -2092,8 +2462,11 @@ impl BeingsWorld {
                 peer_wealth: avg_wealth,
                 status,
                 age_frac: (self.age_days[i] / lifespan).clamp(0.0, 1.0),
-                offspring: self.offspring_count[i],
-                kin_nearby: 0,
+                offspring: kin.living_children as u32,
+                kin_nearby: kin.nearby,
+                has_partner: kin.has_partner,
+                partner_bond: kin.partner_bond,
+                kin_target,
                 home,
                 school,
                 work,
@@ -2121,6 +2494,7 @@ impl BeingsWorld {
         day_phase: f32,
         max_beings: usize,
         cohorts: &mut CohortSystem,
+        courtship: &mut CourtshipSystem,
     ) {
         let t0 = Instant::now();
         self.step_count = self.step_count.wrapping_add(1);
@@ -2172,16 +2546,27 @@ impl BeingsWorld {
         );
         self.innovation.ensure_synced(&self.ids);
 
+        // Belief rows are aligned by stable citizen id and hearsay forgets
+        // slowly. This is also the migration point for saves that predate the
+        // belief layer.
+        self.beliefs.ensure_synced(&self.ids);
+        self.beliefs.tick(dt_days as f64);
+
         // Autonomy plans before the reflex brains think, so a learned goal can
         // pre-empt the older scripted home/school/work priorities below.
         let autonomy_day = year * 365.25;
         self.innovation.expire_demos(autonomy_day as f32);
+        // Real partnerships form from mutual remembered bonds, then every
+        // planner sees the resulting partner/children/kin geography.
+        self.update_partnerships(year, autonomy_day);
+        let kin_proximity = self.real_kin_proximity();
         let autonomy_intents = self.compute_autonomy_intents(
             planet,
             hazards,
             day_phase,
             dt_days.min(0.45),
             autonomy_day,
+            &kin_proximity,
         );
 
         for strain in &mut hazards.strains {
@@ -2254,9 +2639,27 @@ impl BeingsWorld {
         let has_tools = &self.has_tool;
         let wealths = &self.wealth;
         let autonomy_ints = &autonomy_intents;
+        let kin_prox = &kin_proximity;
         let (focus_x, focus_y, focus_radius) = self.cognition_focus;
         let focus_r2 = focus_radius * focus_radius;
         let tick = self.step_count;
+
+        // Belief-shaped perception for this tick. Citizens steer by what they
+        // think they know: a believed-poisoned patch weakens the remembered
+        // food pull, and believed danger is fed to the brain exactly like a
+        // real hazard (without applying any real damage).
+        let mut belief_food_bias = Vec::with_capacity(n);
+        let mut belief_danger = Vec::with_capacity(n);
+        for i in 0..n {
+            belief_food_bias.push(self.beliefs.food_memory_bias(
+                i,
+                self.mem_food_x[i],
+                self.mem_food_y[i],
+            ));
+            belief_danger.push(self.beliefs.believed_danger(i, self.x[i], self.y[i]));
+        }
+        let belief_food_bias = belief_food_bias;
+        let belief_danger = belief_danger;
 
         let mut decisions: Vec<BeingDecision> = Vec::with_capacity(n);
         self.brains[..n]
@@ -2303,13 +2706,16 @@ impl BeingsWorld {
                         && (work_ids[i].is_some() || mining);
                     let steering = match autonomous.action {
                         AutonomyAction::Rest if home_ids[i].is_some() => {
-                            Some((hxs[i], hys[i]))
+                            let (ox, oy) = crowd_offset(ids[i], 0x1001, 0.35, 0.85);
+                            Some((hxs[i] + ox, hys[i] + oy))
                         }
                         AutonomyAction::Study if has_school[i] => {
-                            Some((school_xs[i], school_ys[i]))
+                            let (ox, oy) = crowd_offset(ids[i], 0x2002, 2.2, 3.8);
+                            Some((school_xs[i] + ox, school_ys[i] + oy))
                         }
                         AutonomyAction::Work if work_ids[i].is_some() => {
-                            Some((work_xs[i], work_ys[i]))
+                            let (ox, oy) = crowd_offset(ids[i], 0x3003, 0.7, 1.8);
+                            Some((work_xs[i] + ox, work_ys[i] + oy))
                         }
                         AutonomyAction::Work if mining => Some((mine_xs[i], mine_ys[i])),
                         AutonomyAction::Explore
@@ -2433,7 +2839,8 @@ impl BeingsWorld {
                     spoken_word,
                     infected,
                 );
-                let (kin_dist_norm, kin_ang_norm, nearest_kin_idx) = match kin_res {
+                let real_kin = kin_prox.get(i).copied().unwrap_or_default();
+                let (mut kin_dist_norm, mut kin_ang_norm, mut nearest_kin_idx) = match kin_res {
                     Some((k_idx, kdx, kdy, kd)) => (
                         (1.0 - kd / range).clamp(0.0, 1.0),
                         wrap_angle(kdy.atan2(kdx) - ang) / std::f32::consts::PI,
@@ -2441,6 +2848,20 @@ impl BeingsWorld {
                     ),
                     None => (0.0, 0.0, None),
                 };
+                // Prefer a real partner/child/parent over an unrelated person
+                // when one is in sensor range. Proximity still supplies the
+                // crowd count, but kinship gets the social attention.
+                if let Some((kin_idx, kin_d)) = real_kin.nearest {
+                    if kin_idx < n {
+                        let kdx = SpatialGrid::wrapped_dx(qx, xs[kin_idx]);
+                        let kdy = ys[kin_idx] - qy;
+                        kin_dist_norm = (1.0 - kin_d / range).clamp(0.0, 1.0);
+                        kin_ang_norm =
+                            wrap_angle(kdy.atan2(kdx) - ang) / std::f32::consts::PI;
+                        nearest_kin_idx = Some((kin_idx, kin_d));
+                    }
+                }
+                let nearby_kin = (nearby_kin + real_kin.nearby as usize * 2).min(8);
 
                 let mut heard_word = None;
                 let mut heard_meaning = 0.0_f32;
@@ -2461,7 +2882,10 @@ impl BeingsWorld {
 
                 let mdx = SpatialGrid::wrapped_dx(qx, mem_fx[i]);
                 let mdy = mem_fy[i] - qy;
-                let mem_ang_norm = if mem_fstr[i] > 0.05 {
+                // A citizen who believes the remembered patch is bad barely
+                // steers toward it, even when it is genuinely rich food.
+                let mem_strength = (mem_fstr[i] * belief_food_bias[i]).clamp(0.0, 1.0);
+                let mem_ang_norm = if mem_strength > 0.05 {
                     wrap_angle(mdy.atan2(mdx) - ang) / std::f32::consts::PI
                 } else {
                     0.0
@@ -2473,14 +2897,15 @@ impl BeingsWorld {
                     (nearby_sick as f32 * 0.2).min(0.75)
                 };
                 let hazard_here = hazards_ref.hazard_at(qx, qy);
+                let perceived_hazard = hazard_here.max(belief_danger[i] * 0.85).clamp(0.0, 1.0);
                 let tech_norm = (discoveries[i].count_ones() as f32) / 14.0;
                 let proto_context = proto_context_from_state(
                     (energies[i] / max_energies[i]).clamp(0.0, 1.0),
                     local_food,
-                    mem_fstr[i],
+                    mem_strength,
                     pred_dist_norm,
                     social_needs[i],
-                    hazard_here,
+                    perceived_hazard,
                     nearby_kin,
                     tech_norm,
                     sickness,
@@ -2501,7 +2926,7 @@ impl BeingsWorld {
                 };
                 let season = (year * std::f64::consts::TAU).sin() as f32;
                 let heard_trust_v = heard_trusts[i].clamp(0.0, 1.0);
-                let novelty = (1.0 - mem_fstr[i]).clamp(0.0, 1.0);
+                let novelty = (1.0 - mem_strength).clamp(0.0, 1.0);
 
                 let inputs: [f32; NUM_INPUTS] = [
                     1.0,
@@ -2519,9 +2944,9 @@ impl BeingsWorld {
                     water_ahead,
                     heard_meaning.clamp(-1.0, 1.0),
                     mem_ang_norm,
-                    mem_fstr[i].clamp(0.0, 1.0),
+                    mem_strength,
                     sickness,
-                    hazard_here.clamp(0.0, 1.0),
+                    perceived_hazard.clamp(0.0, 1.0),
                     (carried_mats[i] / 12.0).clamp(0.0, 1.0),
                     tech_norm,
                     home_dist,
@@ -2566,9 +2991,9 @@ impl BeingsWorld {
                 let mut going_to_school = false;
                 let mut going_to_work = false;
                 if autonomous.action == AutonomyAction::Rest && home_ids[i].is_some() {
-                    let pa = (ids[i] % 8) as f32 * (TAU / 8.0);
-                    let hx = hxs[i] + pa.cos() * 0.45;
-                    let hy = hys[i] + pa.sin() * 0.45;
+                    let (ox, oy) = crowd_offset(ids[i], 0x1001, 0.35, 0.85);
+                    let hx = hxs[i] + ox;
+                    let hy = hys[i] + oy;
                     let hdx = SpatialGrid::wrapped_dx(qx, hx);
                     let hdy = hy - qy;
                     let hd2 = hdx * hdx + hdy * hdy;
@@ -2579,10 +3004,9 @@ impl BeingsWorld {
                     }
                     going_home = true;
                 } else if autonomous.action == AutonomyAction::Study && has_school[i] {
-                    let seat_a = (ids[i] % 16) as f32 * (TAU / 16.0);
-                    let seat_r = 2.6 + ((ids[i] / 16) % 3) as f32 * 2.0;
-                    let sx_target = school_xs[i] + seat_a.cos() * seat_r;
-                    let sy_target = school_ys[i] + seat_a.sin() * seat_r;
+                    let (seat_x, seat_y) = crowd_offset(ids[i], 0x2002, 2.2, 3.8);
+                    let sx_target = school_xs[i] + seat_x;
+                    let sy_target = school_ys[i] + seat_y;
                     let sdx = SpatialGrid::wrapped_dx(qx, sx_target);
                     let sdy = sy_target - qy;
                     let sd2 = sdx * sdx + sdy * sdy;
@@ -2598,16 +3022,13 @@ impl BeingsWorld {
                     // Daily commute: artisans, scholars, healers and miners
                     // actually walk to their workplace or mine portal and can
                     // be watched working inside at deep zoom.
-                    let station = (ids[i] % 10) as f32 * (TAU / 10.0);
                     let (wx_target, wy_target) = if mine_entrances[i].is_some()
                         && work_ids[i].is_none()
                     {
                         (mine_xs[i], mine_ys[i])
                     } else {
-                        (
-                            work_xs[i] + station.cos() * 1.7,
-                            work_ys[i] + station.sin() * 1.7,
-                        )
+                        let (ox, oy) = crowd_offset(ids[i], 0x3003, 0.7, 1.8);
+                        (work_xs[i] + ox, work_ys[i] + oy)
                     };
                     let wdx = SpatialGrid::wrapped_dx(qx, wx_target);
                     let wdy = wy_target - qy;
@@ -2714,6 +3135,30 @@ impl BeingsWorld {
             }
         }
 
+        // Batched grounding prepass. Every listener that will hear a speaker
+        // this tick is resolved in one batch: the optional GPU accelerator runs
+        // it when enabled and the batch is large enough, otherwise the identical
+        // deterministic CPU kernel does. The per-being loop below only applies
+        // the resulting learning update.
+        let mut hearing_sounds: Vec<Option<SoundSeq>> = vec![None; n];
+        let mut hearing_queries: Vec<Option<ContextVec>> = vec![None; n];
+        for i in 0..n {
+            if let Some(spk) = decisions[i].heard_speaker_idx {
+                if spk < n && spk != i {
+                    if let Some(sound) = tick_sounds[spk].or(self.last_sound[spk]) {
+                        hearing_sounds[i] = Some(sound);
+                        hearing_queries[i] = Some(decisions[i].proto_context);
+                    }
+                }
+            }
+        }
+        let grounding = crate::sim::proto_language::grounding_hints(
+            &self.proto_lexicons,
+            &hearing_sounds,
+            &hearing_queries,
+            &mut self.gpu,
+        );
+
         let mut dead = vec![false; n];
         let mut prey_killed = Vec::new();
         let mut newborns: Vec<(
@@ -2738,6 +3183,9 @@ impl BeingsWorld {
             String,
             SocialPolicy,
             MindSeed,
+            u64,
+            Option<u64>,
+            u32,
         )> = Vec::new();
 
         for i in 0..n {
@@ -2788,9 +3236,9 @@ impl BeingsWorld {
             let mut heard_sound = None;
             let mut heard_sound_context = None;
             let mut heard_sound_reward = 0.0;
-            if let Some(spk) = dec.heard_speaker_idx {
-                if spk < n && spk != i {
-                    if let Some(sound) = tick_sounds[spk].or(self.last_sound[spk]) {
+            if let Some(sound) = hearing_sounds[i] {
+                if let Some(spk) = dec.heard_speaker_idx {
+                    if spk < n && spk != i {
                         let speaker_ctx = tick_sound_contexts[spk]
                             .or(self.last_sound_context[spk])
                             .unwrap_or(dec.proto_context);
@@ -2819,13 +3267,22 @@ impl BeingsWorld {
                             closeness,
                             child: self.age_days[i] < 10.0,
                         };
-                        self.proto_lexicons[i].hear_from(
+                        self.proto_lexicons[i].hear_from_prepared(
                             sound,
                             my_ctx,
                             reward,
                             profile,
+                            grounding[i],
                             &mut self.rng,
                         );
+                        // Conversation is also where beliefs travel. A close,
+                        // trusted speaker is retold faithfully; a distrusted
+                        // one is heavily discounted by `trust_of`.
+                        let listener_trust = self.beliefs.trust_of(i, self.ids[spk]);
+                        let fidelity =
+                            (closeness * 0.45 + listener_trust * 0.40 + proximity * 0.15)
+                                .clamp(0.0, 1.0);
+                        self.spread_belief(i, spk, fidelity, autonomy_day);
                         heard_sound = Some(sound);
                         heard_sound_context = Some(speaker_ctx);
                         heard_sound_reward = reward;
@@ -3284,7 +3741,66 @@ impl BeingsWorld {
 
             // Genuine Peer-to-Peer Economic Trade Deals!
             if let Some((k_idx, dist)) = dec.nearest_kin_idx {
-                if k_idx < n && dist < 10.5 && self.rng.gen_bool((0.25 * sim_dt as f64).min(0.65)) {
+                // A believed traitor is refused before any goods move, even
+                // when the partner is standing here with a fair offer. The
+                // belief may be false; that is the cost of misinformation.
+                if k_idx < n
+                    && dist < 10.5
+                    && self.willing_to_trade(i, k_idx)
+                    && self.rng.gen_bool((0.25 * sim_dt as f64).min(0.65))
+                {
+                    let partner_id = self.ids[k_idx];
+                    // Civic trust also predicts an actual cheat. The victim
+                    // cannot see intent and may accuse the wrong neighbour,
+                    // which is exactly how a false trust belief is born.
+                    let cheated = self.civic_trust[k_idx] < 0.30 && self.rng.gen_bool(0.12);
+                    if cheated {
+                        let stolen = if self.food_inv[i] >= 1.2 {
+                            self.food_inv[i] -= 1.2;
+                            1.2
+                        } else if self.goods_inv[i] >= 1.2 {
+                            self.goods_inv[i] -= 1.2;
+                            1.2
+                        } else if self.wood_inv[i] >= 1.2 {
+                            self.wood_inv[i] -= 1.2;
+                            1.2
+                        } else {
+                            0.0
+                        };
+                        if stolen > 0.0 {
+                            self.goods_inv[k_idx] = (self.goods_inv[k_idx] + stolen).min(14.0);
+                            let mut accused_idx = k_idx;
+                            if n > 2 && self.rng.gen_bool(0.25) {
+                                let mut pick = self.rng.gen_range(0..n);
+                                for _ in 0..4 {
+                                    if pick != i && pick != k_idx {
+                                        break;
+                                    }
+                                    pick = (pick + 1) % n;
+                                }
+                                if pick != i && pick != k_idx {
+                                    accused_idx = pick;
+                                }
+                            }
+                            let accused_id = self.ids[accused_idx];
+                            self.beliefs.observe_trust(
+                                i,
+                                accused_id,
+                                false,
+                                0.90,
+                                autonomy_day,
+                                &mut self.rng,
+                            );
+                            reward -= 0.45;
+                            self.emote[i] = ReactionEmote::Alert;
+                            self.emote_timer[i] = 2.6;
+                            self.add_bio(
+                                i,
+                                year,
+                                format!("Was cheated by {}", self.names[k_idx]),
+                            );
+                        }
+                    } else {
                     let mut traded: Option<String> = None;
                     if self.goods_inv[i] >= 1.2 && self.food_inv[k_idx] >= 1.2 {
                         self.goods_inv[i] -= 1.2;
@@ -3343,6 +3859,26 @@ impl BeingsWorld {
                         if let Some(hw) = dec.heard_word {
                             self.lexicons[i].reinforce(hw as usize, CommContext::Gather, 0.10);
                         }
+                        // A completed exchange is first-hand evidence that the
+                        // partner is fair. Both sides update their own trust.
+                        self.beliefs.observe_trust(
+                            i,
+                            partner_id,
+                            true,
+                            0.55,
+                            autonomy_day,
+                            &mut self.rng,
+                        );
+                        let my_id = self.ids[i];
+                        self.beliefs.observe_trust(
+                            k_idx,
+                            my_id,
+                            true,
+                            0.45,
+                            autonomy_day,
+                            &mut self.rng,
+                        );
+                    }
                     }
                 }
             }
@@ -3363,6 +3899,19 @@ impl BeingsWorld {
             }
 
             if let Some(strain_id) = self.infection_strain[i] {
+                if !self.beliefs.knows_disease_cause(i) {
+                    let nearby_sick = dec
+                        .nearest_kin_idx
+                        .map(|(k, _)| {
+                            self.infection_strain
+                                .get(k)
+                                .copied()
+                                .flatten()
+                                .is_some() as usize
+                        })
+                        .unwrap_or(0);
+                    self.attribute_own_sickness(i, nearby_sick, autonomy_day);
+                }
                 if self.emote[i] == ReactionEmote::None && self.rng.gen_bool(0.08) {
                     self.emote[i] = ReactionEmote::Sick;
                     self.emote_timer[i] = 2.5;
@@ -3426,6 +3975,25 @@ impl BeingsWorld {
                             self.mem_food_x[i] = self.x[i];
                             self.mem_food_y[i] = self.y[i];
                             self.mem_food_str[i] = 1.0;
+                            self.beliefs.observe_food(
+                                i,
+                                self.x[i],
+                                self.y[i],
+                                true,
+                                0.85,
+                                autonomy_day,
+                                &mut self.rng,
+                            );
+                            if self.has_tool[i] {
+                                self.beliefs.observe_efficacy(
+                                    i,
+                                    TOOL_EFFICACY,
+                                    true,
+                                    0.55,
+                                    autonomy_day,
+                                    &mut self.rng,
+                                );
+                            }
                             reward += 0.85;
                             self.autonomy
                                 .record(i, Outcome::Ate, autonomy_day, 1.2);
@@ -3445,10 +4013,41 @@ impl BeingsWorld {
                             self.mem_food_x[i] = self.x[i];
                             self.mem_food_y[i] = self.y[i];
                             self.mem_food_str[i] = (self.mem_food_str[i] + eaten * 2.5).min(1.0);
+                            // A full stomach is first-hand evidence for this
+                            // patch; it can overturn a false rumour.
+                            self.beliefs.observe_food(
+                                i,
+                                self.x[i],
+                                self.y[i],
+                                true,
+                                (0.35 + eaten * 1.6).clamp(0.35, 0.85),
+                                autonomy_day,
+                                &mut self.rng,
+                            );
                         }
                         reward += (eaten * 4.5).min(0.6);
                         if let Some(hw) = dec.heard_word {
                             self.lexicons[i].reinforce(hw as usize, CommContext::Food, 0.08);
+                        }
+                    } else if self.mem_food_str[i] > 0.30 {
+                        // Standing at a remembered food spot and finding
+                        // nothing is first-hand contradiction of a claim that
+                        // this patch is good. Over a few bad visits the false
+                        // memory is corrected.
+                        let dx = SpatialGrid::wrapped_dx(self.x[i], self.mem_food_x[i]);
+                        let dy = self.mem_food_y[i] - self.y[i];
+                        if dx * dx + dy * dy < 64.0
+                            && self.beliefs.food_quality(i, self.x[i], self.y[i]) > 0.20
+                        {
+                            self.beliefs.observe_food(
+                                i,
+                                self.x[i],
+                                self.y[i],
+                                false,
+                                0.30,
+                                autonomy_day,
+                                &mut self.rng,
+                            );
                         }
                     }
                 }
@@ -3477,6 +4076,16 @@ impl BeingsWorld {
                 let (kind, location) =
                     Self::classify_damage(DeathCause::Predation, hash);
                 self.add_injury(i, kind, location, (trauma * 1.35).min(1.0));
+                // The survivor remembers the place, not the pathogen or the
+                // predator's intent. Fear records danger at this patch.
+                self.beliefs.observe_danger(
+                    i,
+                    self.x[i],
+                    self.y[i],
+                    trauma.max(0.35),
+                    autonomy_day,
+                    &mut self.rng,
+                );
                 if self.energy[i] <= 0.0 && self.death_cause[i].is_none() {
                     self.death_cause[i] = Some(DeathCause::Predation);
                 }
@@ -3554,13 +4163,16 @@ impl BeingsWorld {
             // child given Family goal, belonging, partner bond, resources and
             // already-raised offspring.
             let food_security = (self.food_inv[i] / 8.0).clamp(0.0, 1.0);
+            let partner_bond = self.real_partner_bond(i);
+            let living_children = self.family.living_children_count(self.ids[i]) as u32;
             let family_desire = self
                 .autonomy
-                .family_desire(
+                .family_desire_with_partner(
                     i,
                     (self.energy[i] / self.max_energy[i]).clamp(0.0, 1.0),
                     food_security,
-                    self.offspring_count[i],
+                    partner_bond,
+                    living_children,
                 )
                 .unwrap_or(0.0);
             if dec.reproduce
@@ -3570,11 +4182,59 @@ impl BeingsWorld {
                 && self.age_days[i] > 10.0
                 && self.ids.len() + newborns.len() < max_beings
             {
+                // Only an actual birth pays for co-parent selection.
+                let co_parent = self.co_parent_for(i);
                 self.energy[i] *= 0.50;
                 self.offspring_count[i] += 1;
                 // Reproduction is a real, costly outcome and closes the
                 // brain's reward loop: the parent learns from the birth.
                 reproduction_reward = 0.45;
+
+                // A birth either uses the real partner or a mutually bonded
+                // nearby adult; otherwise there is no second parent.
+                let birth_parent_id = self.ids[i];
+                let co_parent_id = match co_parent {
+                    Some(pid) if self.family.live_partner(birth_parent_id) == Some(pid) => {
+                        Some(pid)
+                    }
+                    Some(pid) => {
+                        if self.family.set_partner(birth_parent_id, pid, autonomy_day) {
+                            let my_name = self.names[i].clone();
+                            let other = self
+                                .index_of_id(pid)
+                                .map(|j| {
+                                    let other_name = self.names[j].clone();
+                                    let (jx, jy) = (self.x[j], self.y[j]);
+                                    let (ix, iy) = (self.x[i], self.y[i]);
+                                    self.autonomy.remember_person(
+                                        i, pid, jx, jy, 0.90, autonomy_day,
+                                    );
+                                    self.autonomy.remember_person(
+                                        j,
+                                        birth_parent_id,
+                                        ix,
+                                        iy,
+                                        0.90,
+                                        autonomy_day,
+                                    );
+                                    other_name
+                                })
+                                .unwrap_or_else(|| format!("Citizen #{}", pid));
+                            self.add_bio(i, year, format!("Became partners with {}", other));
+                            if let Some(j) = self.index_of_id(pid) {
+                                self.add_bio(j, year, format!("Became partners with {}", my_name));
+                            }
+                            Some(pid)
+                        } else {
+                            None
+                        }
+                    }
+                    None => None,
+                };
+                let co_parent_name = co_parent_id.and_then(|pid| {
+                    self.index_of_id(pid)
+                        .and_then(|j| self.names.get(j).cloned())
+                });
 
                 let (bx, by) = if self.inside_home[i] {
                     self.home_births += 1;
@@ -3591,6 +4251,11 @@ impl BeingsWorld {
                         (self.x[i], self.y[i])
                     }
                 };
+
+                // Presentation: the real birth was just committed, so a short
+                // courtship now plays at the parents' position and ends in a
+                // birth flash. This never affects the birth itself.
+                self.record_birth_courtship(courtship, i, bx, by);
 
                 let child_name = FIRST_NAMES[self.rng.gen_range(0..FIRST_NAMES.len())].to_string();
                 let child_pers = if self.rng.gen_bool(0.55) {
@@ -3623,6 +4288,8 @@ impl BeingsWorld {
                     child_name: child_name.clone(),
                     parent_id: self.ids[i],
                     parent_name: self.names[i].clone(),
+                    second_parent_id: co_parent_id,
+                    second_parent_name: co_parent_name.clone(),
                     tribe_id: self.tribe_id[i],
                     home_id: self.home_id[i],
                     x: bx,
@@ -3675,6 +4342,9 @@ impl BeingsWorld {
                     birth_msg,
                     child_policy,
                     child_mind,
+                    self.ids[i],
+                    co_parent_id,
+                    self.genome[i].lineage_id,
                 ));
             }
 
@@ -3702,6 +4372,10 @@ impl BeingsWorld {
             }
         }
 
+        // Personal space: resolve body overlaps left by movement and shared
+        // destinations. Bounded per tick; never pushes into water/footprints.
+        self.apply_personal_space(planet);
+
         if !prey_killed.is_empty() {
             prey_killed.sort_unstable();
             prey_killed.dedup();
@@ -3717,6 +4391,21 @@ impl BeingsWorld {
             if dead[i] && i < self.active_len() {
                 let cause = self.death_cause[i].unwrap_or(DeathCause::Unknown);
                 self.death_counts.add(cause);
+                // Preserve where and for whom this death happened so the
+                // aftermath layer can attribute the loss without the hot loop
+                // knowing anything about chronicles. Bounded ring: under a
+                // massive pulse the oldest reports are dropped, not queued
+                // without limit.
+                if self.death_pulses.len() >= MAX_DEATH_PULSES {
+                    self.death_pulses.pop_front();
+                }
+                self.death_pulses.push_back(DeathPulse {
+                    year,
+                    x: self.x[i],
+                    y: self.y[i],
+                    tribe: self.tribe_id[i],
+                    cause,
+                });
                 if self.recent_deaths.len() >= 64 {
                     self.recent_deaths.pop_front();
                 }
@@ -3726,6 +4415,13 @@ impl BeingsWorld {
                     cause,
                     age_days: self.age_days[i],
                 });
+                self.process_kin_death(i, year);
+                // Preserve where the body fell before the row is swapped out.
+                if self.pending_remnant_deaths.len() >= 256 {
+                    self.pending_remnant_deaths.remove(0);
+                }
+                self.pending_remnant_deaths
+                    .push((self.x[i], self.y[i], cause));
                 self.remove_active_being(i);
             }
         }
@@ -3752,15 +4448,70 @@ impl BeingsWorld {
             bmsg,
             policy,
             child_mind,
+            parent_id,
+            co_parent_id,
+            lineage_id,
         ) in newborns
         {
-            self.push_being(
+            let child_id = self.push_being(
                 nm, pers, cult, er, px, py, ang, e, max_e, gen, g, b, lex, proto_lex, rec_imm,
                 disc, tid, hid, bmsg, Some(child_mind),
             );
             let last = self.active_len() - 1;
             self.social_policies[last] = policy;
             self.total_births += 1;
+
+            // Persist the real birth edge and let each side remember the other.
+            self.family.record_birth(
+                child_id,
+                parent_id,
+                co_parent_id,
+                lineage_id,
+                gen,
+            );
+            let child_x = self.x[last];
+            let child_y = self.y[last];
+            let child_name = self.names[last].clone();
+            if let Some(pi) = self.index_of_id(parent_id) {
+                self.autonomy.remember_person(
+                    last,
+                    parent_id,
+                    self.x[pi],
+                    self.y[pi],
+                    0.95,
+                    autonomy_day,
+                );
+                self.autonomy.remember_person(
+                    pi,
+                    child_id,
+                    child_x,
+                    child_y,
+                    0.95,
+                    autonomy_day,
+                );
+                self.add_bio(pi, year, format!("Child {} was born", child_name));
+            }
+            if let Some(cp) = co_parent_id {
+                if let Some(ci) = self.index_of_id(cp) {
+                    self.autonomy.remember_person(
+                        last,
+                        cp,
+                        self.x[ci],
+                        self.y[ci],
+                        0.92,
+                        autonomy_day,
+                    );
+                    self.autonomy.remember_person(
+                        ci,
+                        child_id,
+                        child_x,
+                        child_y,
+                        0.92,
+                        autonomy_day,
+                    );
+                    self.add_bio(ci, year, format!("Child {} was born", child_name));
+                }
+            }
         }
 
         if self.ids.is_empty() && self.nursery_enabled {
@@ -3782,6 +4533,30 @@ impl BeingsWorld {
         self.dictionary = self.language_tracker.decay_and_summarize();
         self.recompute_stats();
         self.last_step_ms = t0.elapsed().as_secs_f32() * 1000.0;
+    }
+
+    /// Keep active outdoor citizens out of each other's bodies. Runs once per
+    /// tick after movement, is bounded per citizen and never moves anybody into
+    /// water or a building footprint. Citizens inside a building are handled by
+    /// the interior layout instead.
+    pub fn apply_personal_space(&mut self, planet: &Planet) -> usize {
+        let n = self.active_len();
+        if n < 2 {
+            return 0;
+        }
+        let mut active = Vec::with_capacity(n);
+        for i in 0..n {
+            active.push(self.inside_building[i].is_none() && !self.inside_home[i]);
+        }
+        resolve_personal_space(
+            &mut self.x[..n],
+            &mut self.y[..n],
+            &self.ids[..n],
+            &active,
+            |x, y| {
+                planet.is_water_at(x, y) || planet.building_id[planet.idx_at(x, y)] != 0
+            },
+        )
     }
 
     pub fn recompute_stats(&mut self) {
@@ -3925,6 +4700,349 @@ impl BeingsWorld {
     /// Index for an externally referenced citizen id (institutions, trade).
     pub fn index_of_id(&self, id: u64) -> Option<usize> {
         self.ids.iter().position(|&x| x == id)
+    }
+
+    /// Real, bounded kin view used by the inspector and dossier layer.
+    pub fn family_relations(&self, idx: usize) -> Vec<FamilyRelation> {
+        let Some(&id) = self.ids.get(idx) else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for link in self.family.relationships(id) {
+            let name = self
+                .index_of_id(link.id)
+                .and_then(|i| self.names.get(i).cloned())
+                .unwrap_or_else(|| format!("Citizen #{}", link.id));
+            out.push(FamilyRelation {
+                id: link.id,
+                kind: link.kind.name(),
+                name,
+            });
+        }
+        out
+    }
+
+    /// Reconcile the kinship table with the living rows after a load or a
+    /// large cohort change. Links are keyed by id, so row order is irrelevant.
+    pub fn ensure_family_sync(&mut self) {
+        let rows: Vec<(u64, u32, u32)> = self
+            .ids
+            .iter()
+            .enumerate()
+            .map(|(i, id)| {
+                (
+                    *id,
+                    self.genome.get(i).map(|g| g.lineage_id).unwrap_or(0),
+                    self.generation.get(i).copied().unwrap_or(1),
+                )
+            })
+            .collect();
+        self.family.ensure_living(&rows);
+    }
+
+    #[inline]
+    fn is_adult(&self, idx: usize) -> bool {
+        let lifespan = (280.0 * self.genome[idx].longevity_gene).max(1.0);
+        self.age_days[idx] >= 12.0 && self.age_days[idx] < lifespan * 0.90
+    }
+
+    /// Strength of this being's real bond with its living partner, read from
+    /// remembered social interaction rather than from a counter.
+    fn real_partner_bond(&self, idx: usize) -> f32 {
+        let Some(partner) = self.family.live_partner(self.ids[idx]) else {
+            return 0.0;
+        };
+        self.autonomy.bond_with(idx, partner).clamp(0.0, 1.0)
+    }
+
+    /// Find the real partner, or a mutually-bonded single adult nearby who can
+    /// become the co-parent of this birth. Returns `None` rather than inventing
+    /// a second parent.
+    fn co_parent_for(&self, idx: usize) -> Option<u64> {
+        let id = self.ids[idx];
+        if let Some(partner) = self.family.live_partner(id) {
+            return Some(partner);
+        }
+        let mind = self.autonomy.mind(idx)?;
+        let mut best: Option<(u64, f32)> = None;
+        for person in &mind.memory.people {
+            if person.id == 0 || person.id == id || person.affinity < 0.60 {
+                continue;
+            }
+            if self.family.live_partner(person.id).is_some() {
+                continue;
+            }
+            let Some(j) = self.index_of_id(person.id) else {
+                continue;
+            };
+            if !self.is_adult(j) || j == idx {
+                continue;
+            }
+            let dx = SpatialGrid::wrapped_dx(self.x[idx], self.x[j]);
+            let dy = self.y[j] - self.y[idx];
+            if dx * dx + dy * dy > 24.0 * 24.0 {
+                continue;
+            }
+            // A bond must be mutual to become a real partnership.
+            if self.autonomy.bond_with(j, id) < 0.40 {
+                continue;
+            }
+            if best.map_or(true, |(_, a)| person.affinity > a) {
+                best = Some((person.id, person.affinity));
+            }
+        }
+        best.map(|(partner, _)| partner)
+    }
+
+    /// Form real partnerships from mutual remembered bonds of nearby, single
+    /// adults. This is deterministic and bounded; no random spouse is spawned.
+    fn update_partnerships(&mut self, year: f64, day: f64) {
+        let n = self.active_len();
+        if n < 2 {
+            return;
+        }
+        let mut idx_of = BTreeMap::new();
+        for i in 0..n {
+            idx_of.insert(self.ids[i], i);
+        }
+        for i in 0..n {
+            let id = self.ids[i];
+            if self.family.live_partner(id).is_some() || !self.is_adult(i) {
+                continue;
+            }
+            let mut bonds: Vec<(u64, f32)> = self
+                .autonomy
+                .mind(i)
+                .map(|m| {
+                    m.memory
+                        .people
+                        .iter()
+                        .filter(|p| p.affinity >= 0.55)
+                        .map(|p| (p.id, p.affinity))
+                        .collect()
+                })
+                .unwrap_or_default();
+            bonds.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+            for (partner_id, _) in bonds {
+                let Some(&j) = idx_of.get(&partner_id) else {
+                    continue;
+                };
+                // Each pair is considered once, from the lower row index.
+                if j <= i || !self.is_adult(j) || self.family.live_partner(partner_id).is_some() {
+                    continue;
+                }
+                let dx = SpatialGrid::wrapped_dx(self.x[i], self.x[j]);
+                let dy = self.y[j] - self.y[i];
+                if dx * dx + dy * dy > 24.0 * 24.0 {
+                    continue;
+                }
+                if self.autonomy.bond_with(j, id) < 0.40 {
+                    continue;
+                }
+                if !self.family.set_partner(id, partner_id, day) {
+                    continue;
+                }
+                let a_name = self.names[i].clone();
+                let b_name = self.names[j].clone();
+                let (bx, by) = (self.x[j], self.y[j]);
+                let (ax, ay) = (self.x[i], self.y[i]);
+                self.autonomy.remember_person(i, partner_id, bx, by, 0.88, day);
+                self.autonomy
+                    .remember_person(j, id, ax, ay, 0.88, day);
+                self.affection[i] = (self.affection[i] + 0.06).min(1.0);
+                self.affection[j] = (self.affection[j] + 0.06).min(1.0);
+                self.add_bio(i, year, format!("Became partners with {}", b_name));
+                self.add_bio(j, year, format!("Became partners with {}", a_name));
+                self.autonomy.record(i, Outcome::Socialized, day, 0.7);
+                self.autonomy.record(j, Outcome::Socialized, day, 0.7);
+                break;
+            }
+        }
+    }
+
+    /// One bounded pass over real partner/child/parent links for every row.
+    fn real_kin_proximity(&self) -> Vec<KinProximity> {
+        let n = self.ids.len();
+        let mut idx_of = BTreeMap::new();
+        for i in 0..n {
+            idx_of.insert(self.ids[i], i);
+        }
+        let mut out = Vec::with_capacity(n);
+        for i in 0..n {
+            let mut prox = KinProximity::default();
+            let max_d = self.genome[i].sensor_range.clamp(8.0, 60.0);
+            let mut best_d2 = f32::INFINITY;
+            let mut kin = [usize::MAX; 12];
+            let mut k = 0usize;
+            if let Some(rec) = self.family.record(self.ids[i]) {
+                if let Some(partner_id) = rec.partner {
+                    if rec.partner_alive {
+                        prox.has_partner = true;
+                        prox.partner_bond = self
+                            .autonomy
+                            .bond_with(i, partner_id)
+                            .clamp(0.0, 1.0);
+                    }
+                    if let Some(&j) = idx_of.get(&partner_id) {
+                        if k < kin.len() {
+                            kin[k] = j;
+                            k += 1;
+                        }
+                    }
+                }
+                for child in &rec.children {
+                    if let Some(&j) = idx_of.get(child) {
+                        prox.living_children = prox.living_children.saturating_add(1);
+                        if k < kin.len() {
+                            kin[k] = j;
+                            k += 1;
+                        }
+                    }
+                }
+                for parent in &rec.parents {
+                    if let Some(&j) = idx_of.get(parent) {
+                        if k < kin.len() {
+                            kin[k] = j;
+                            k += 1;
+                        }
+                    }
+                }
+            }
+            for &j in &kin[..k] {
+                if j == i {
+                    continue;
+                }
+                let dx = SpatialGrid::wrapped_dx(self.x[i], self.x[j]);
+                let dy = self.y[j] - self.y[i];
+                let d2 = dx * dx + dy * dy;
+                if d2 <= 32.0 * 32.0 {
+                    prox.nearby = prox.nearby.saturating_add(1);
+                }
+                if d2 < best_d2 && d2 <= max_d * max_d {
+                    best_d2 = d2;
+                    prox.nearest = Some((j, best_d2.sqrt()));
+                }
+            }
+            out.push(prox);
+        }
+        out
+    }
+
+    /// A home already occupied by this being's partner or parent. Used by the
+    /// civilization home-assignment pass so families can co-reside.
+    pub fn preferred_family_home(&self, idx: usize) -> Option<u32> {
+        let Some(&id) = self.ids.get(idx) else {
+            return None;
+        };
+        let mut candidates: Vec<u64> = Vec::with_capacity(12);
+        if let Some(partner) = self.family.live_partner(id) {
+            candidates.push(partner);
+        }
+        candidates.extend(self.family.parents_of(id).iter().copied());
+        for child in self.family.children_of(id) {
+            if self
+                .index_of_id(*child)
+                .is_some_and(|j| self.is_adult(j))
+            {
+                candidates.push(*child);
+            }
+        }
+        for kin in candidates {
+            if let Some(j) = self.index_of_id(kin) {
+                if let Some(home) = self.home_id[j] {
+                    return Some(home);
+                }
+            }
+        }
+        None
+    }
+
+    /// Apply real bereavement and inheritance before a dead row is removed.
+    /// Only called for fully simulated (active) deaths. Off-screen cohort deaths
+    /// unlink the registry without morale/inheritance effects.
+    fn process_kin_death(&mut self, idx: usize, year: f64) {
+        let id = self.ids[idx];
+        let dead_name = self.names[idx].clone();
+        let Some(rec) = self.family.record(id).cloned() else {
+            return;
+        };
+        let day = year * 365.25;
+
+        let mut mourners: Vec<(u64, f32, &'static str)> = Vec::with_capacity(12);
+        if let Some(partner) = rec.partner {
+            if rec.partner_alive && self.index_of_id(partner).is_some() {
+                mourners.push((partner, 0.32, "partner"));
+            }
+        }
+        for child in &rec.children {
+            if self.index_of_id(*child).is_some() {
+                mourners.push((*child, 0.20, "child"));
+            }
+        }
+        for parent in &rec.parents {
+            if self.index_of_id(*parent).is_some() {
+                mourners.push((*parent, 0.14, "parent"));
+            }
+        }
+        for (kin_id, loss, relation) in mourners {
+            let Some(k) = self.index_of_id(kin_id) else {
+                continue;
+            };
+            self.morale[k] = (self.morale[k] - loss).clamp(0.0, 1.0);
+            self.add_bio(
+                k,
+                year,
+                format!("Lost {} ({})", dead_name, relation),
+            );
+            self.autonomy.grieve(k, day, loss / 0.32);
+        }
+
+        // Real inheritance: children first, then a surviving partner. The dead
+        // row keeps whatever is not passed on (funerary goods).
+        let mut child_indices: Vec<usize> = rec
+            .children
+            .iter()
+            .filter_map(|cid| self.index_of_id(*cid))
+            .take(crate::sim::family::MAX_CHILDREN)
+            .collect();
+        child_indices.sort_unstable();
+        child_indices.dedup();
+        let partner_idx = rec
+            .partner
+            .filter(|_| rec.partner_alive)
+            .and_then(|pid| self.index_of_id(pid));
+        let total = self.wealth[idx].max(0.0);
+        let mut paid = 0.0_f32;
+        let child_share = if child_indices.is_empty() {
+            0.0
+        } else {
+            total * 0.85 / child_indices.len() as f32
+        };
+        for child in &child_indices {
+            if child_share > 0.0 {
+                self.wealth[*child] = (self.wealth[*child] + child_share).max(0.0);
+                paid += child_share;
+            }
+            let inherited_edu = (self.education_level[idx] * 0.65).clamp(0.0, 1.0);
+            if inherited_edu > 0.0 {
+                self.education_level[*child] =
+                    (self.education_level[*child] * 0.55 + inherited_edu * 0.45).min(1.0);
+            }
+            self.autonomy.inherit_skills(idx, *child, 0.60);
+        }
+        if let Some(partner) = partner_idx {
+            if !child_indices.contains(&partner) {
+                let partner_share = if child_indices.is_empty() {
+                    total * 0.85
+                } else {
+                    total * 0.15
+                };
+                self.wealth[partner] = (self.wealth[partner] + partner_share).max(0.0);
+                paid += partner_share;
+                self.autonomy.inherit_skills(idx, partner, 0.30);
+            }
+        }
+        self.wealth[idx] = (self.wealth[idx] - paid).max(0.0);
     }
 
     /// Emergent political ambition: capable, brave/industrious citizens with
@@ -4154,4 +5272,165 @@ fn spawn_position_in_region(
 
 fn wrap_angle(a: f32) -> f32 {
     (a + std::f32::consts::PI).rem_euclid(TAU) - std::f32::consts::PI
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn flat_world(beings: usize) -> BeingsWorld {
+        let planet = Planet::flat_test();
+        BeingsWorld::new(0x51AD_1234, &planet, beings)
+    }
+
+    #[test]
+    fn partner_child_links_drive_grief_and_inheritance() {
+        let mut w = flat_world(3);
+        let ids: Vec<u64> = w.ids.clone();
+        for i in 0..3 {
+            w.age_days[i] = 20.0;
+            w.morale[i] = 0.90;
+        }
+        w.wealth[0] = 90.0;
+        w.education_level[0] = 0.80;
+        w.home_id[0] = Some(42);
+
+        assert!(w.family.set_partner(ids[0], ids[1], 10.0));
+        w.family
+            .record_birth(ids[2], ids[0], Some(ids[1]), 7, 2);
+        assert_eq!(w.family.partner_of(ids[0]), Some(ids[1]));
+        assert_eq!(w.family.parents_of(ids[2]), &[ids[0], ids[1]]);
+        assert_eq!(w.preferred_family_home(1), Some(42));
+
+        w.process_kin_death(0, 5.0);
+        assert!(
+            w.morale[1] < 0.90,
+            "partner must grieve a real death"
+        );
+        assert!(
+            w.morale[2] < 0.90,
+            "child must grieve a real death"
+        );
+        assert!(
+            w.wealth[2] > 0.0,
+            "child must inherit part of the estate"
+        );
+        assert!(
+            w.education_level[2] > 0.0,
+            "child must inherit part of the parent's skill"
+        );
+        let rel = w.family_relations(2);
+        assert!(rel.iter().any(|r| r.id == ids[0] && r.kind == "Parent"));
+        assert!(rel.iter().any(|r| r.id == ids[1] && r.kind == "Parent"));
+
+        w.family.remove(ids[0]);
+        assert!(!w.family.partner_alive(ids[1]));
+        assert_eq!(w.family.live_partner(ids[1]), None);
+    }
+
+    #[test]
+    fn mutual_bonds_form_real_partnerships() {
+        let mut w = flat_world(4);
+        let ids: Vec<u64> = w.ids.clone();
+        for i in 0..4 {
+            w.age_days[i] = 20.0;
+            w.x[i] = 100.0 + i as f32;
+            w.y[i] = 100.0;
+        }
+        w.autonomy
+            .remember_person(0, ids[1], w.x[1], w.y[1], 0.90, 365.0);
+        w.autonomy
+            .remember_person(1, ids[0], w.x[0], w.y[0], 0.80, 365.0);
+        w.update_partnerships(1.0, 365.0);
+        assert_eq!(w.family.partner_of(ids[0]), Some(ids[1]));
+        assert_eq!(w.family.partner_of(ids[1]), Some(ids[0]));
+
+        // One-sided affection is not a partnership.
+        assert_eq!(w.family.partner_of(ids[2]), None);
+    }
+
+    #[test]
+    fn lod_row_swaps_keep_kinship_by_id() {
+        let mut w = flat_world(4);
+        let ids: Vec<u64> = w.ids.clone();
+        assert!(w.family.set_partner(ids[0], ids[1], 1.0));
+        w.family
+            .record_birth(ids[2], ids[0], Some(ids[1]), 3, 2);
+        // Park the first row and repartition the row order.
+        w.cohort_region[0] = 5;
+        w.ensure_lod_layout();
+        assert_eq!(w.family.partner_of(ids[0]), Some(ids[1]));
+        assert_eq!(w.family.children_of(ids[0]), &[ids[2]]);
+        assert_eq!(w.family.parents_of(ids[2]), &[ids[0], ids[1]]);
+    }
+}
+
+#[cfg(test)]
+mod personal_space_tests {
+    use super::*;
+
+    fn separate(stack: bool) -> (Vec<f32>, Vec<f32>) {
+        let n = 48usize;
+        let mut xs: Vec<f32> = (0..n)
+            .map(|i| if stack { 100.0 } else { 100.0 + i as f32 * 0.01 })
+            .collect();
+        let mut ys = vec![100.0; n];
+        let ids: Vec<u64> = (0..n as u64).map(|i| 7_000 + i * 17).collect();
+        let active = vec![true; n];
+        for _ in 0..60 {
+            resolve_personal_space(&mut xs, &mut ys, &ids, &active, |_, _| false);
+        }
+        (xs, ys)
+    }
+
+    fn min_distance(xs: &[f32], ys: &[f32]) -> f32 {
+        let mut min = f32::INFINITY;
+        for i in 0..xs.len() {
+            for j in (i + 1)..xs.len() {
+                let dx = SpatialGrid::wrapped_dx(xs[i], xs[j]);
+                let dy = ys[j] - ys[i];
+                min = min.min(dx * dx + dy * dy);
+            }
+        }
+        min.sqrt()
+    }
+
+    #[test]
+    fn exactly_stacked_citizens_gain_real_personal_space() {
+        let (xs, ys) = separate(true);
+        let min = min_distance(&xs, &ys);
+        assert!(
+            min > CITIZEN_PERSONAL_SPACE * 0.65,
+            "citizens still overlap: min distance {min} (want > {})",
+            CITIZEN_PERSONAL_SPACE * 0.65
+        );
+        // Nobody was left exactly on the original point forever.
+        assert!(xs.iter().zip(&ys).any(|(&x, &y)| x != 100.0 || y != 100.0));
+    }
+
+    #[test]
+    fn separation_is_deterministic_and_respects_blocked_tiles() {
+        let a = separate(true);
+        let b = separate(true);
+        assert_eq!(a.0, b.0, "x resolution must be deterministic");
+        assert_eq!(a.1, b.1, "y resolution must be deterministic");
+
+        let mut xs = vec![50.0; 8];
+        let mut ys = vec![50.0; 8];
+        let ids: Vec<u64> = (0..8u64).collect();
+        let active = vec![true; 8];
+        for _ in 0..30 {
+            resolve_personal_space(&mut xs, &mut ys, &ids, &active, |x, y| {
+                (x - 50.0).abs() < 0.05 && (y - 50.0).abs() < 0.05
+            });
+        }
+        for i in 0..8 {
+            assert!(
+                (xs[i] - 50.0).abs() >= 0.05 || (ys[i] - 50.0).abs() >= 0.05,
+                "blocked centre was entered at {i}: ({}, {})",
+                xs[i],
+                ys[i]
+            );
+        }
+    }
 }

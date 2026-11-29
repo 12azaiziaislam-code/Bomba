@@ -40,6 +40,12 @@ wgpu = { version = "24", optional = true }
 [dev-dependencies]
 ttf-parser = "0.25"
 
+# `benches/gpu_nearest.rs` owns its `main()` and prints a table, so it must not
+# be wrapped by the default libtest harness (which would ignore `main`).
+[[bench]]
+name = "gpu_nearest"
+harness = false
+
 [profile.dev]
 opt-level = 2
 

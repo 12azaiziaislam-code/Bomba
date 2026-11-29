@@ -14,7 +14,7 @@
 //! destroying or neglecting a link immediately reduces service.
 
 use crate::sim::civilization::{BuildingKind, TechEra, Tribe};
-use crate::sim::planet::{Planet, GRID_H, GRID_W};
+use crate::sim::planet::{CrossingPolicy, Planet, GRID_H, GRID_W};
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BinaryHeap, HashMap, VecDeque};
 
@@ -1266,6 +1266,7 @@ impl InfrastructureSystem {
                 }
             }
         }
+        let mut crossing_spent = 0.0f32;
         for (kind, ax, ay, bx, by) in completed {
             self.stats.links_built += 1;
             if kind.network() == NetworkKind::Road {
@@ -1281,7 +1282,27 @@ impl InfrastructureSystem {
                     _ => None,
                 };
                 if let Some(surface) = surface {
-                    planet.paint_road(ax, ay, bx, by, surface);
+                    // Crossings are paid for out of the same material pool as
+                    // the link. If the tribe cannot afford the whole span the
+                    // road still reaches the bank and can be finished later.
+                    let available = (t.materials - crossing_spent).max(0.0);
+                    let report = planet.paint_road_with_crossings(
+                        ax,
+                        ay,
+                        bx,
+                        by,
+                        surface,
+                        CrossingPolicy::for_era(t.era, available),
+                    );
+                    crossing_spent += report.spent;
+                    if report.bridges > 0 {
+                        events.push(format!(
+                            "{} built {} river crossing(s) on the {} link",
+                            t.name,
+                            report.bridges,
+                            kind.name()
+                        ));
+                    }
                 }
                 events.push(format!(
                     "{}'s {} link completed ({} tiles)",
@@ -1291,7 +1312,7 @@ impl InfrastructureSystem {
                 ));
             }
         }
-        t.materials = (t.materials - (start_budget - budget)).max(0.0);
+        t.materials = (t.materials - (start_budget - budget) - crossing_spent).max(0.0);
     }
 
     fn wear_and_maintain(&mut self, t: &mut Tribe, dt_days: f32, events: &mut Vec<String>) {

@@ -147,6 +147,7 @@ pub fn fauna_state_summary(state: FaunaState) -> &'static str {
         FaunaState::Fleeing => "Fleeing from a nearby threat.",
         FaunaState::Soaring => "Circling on the warm air.",
         FaunaState::Swimming => "Cruising the open water.",
+        FaunaState::Herding => "Following the herd leader.",
     }
 }
 
@@ -1306,6 +1307,7 @@ pub fn draw_fauna_dossier(
         FaunaState::Swimming => theme::BLUE,
         FaunaState::Soaring => theme::CYAN,
         FaunaState::Wandering => theme::TEXT_DIM,
+        FaunaState::Herding => theme::TEAL,
     };
     let portrait = Portrait {
         texture,
@@ -1349,6 +1351,33 @@ pub fn draw_fauna_dossier(
             &format!("{:.0}% vitality", dossier.health_pct),
             bar_color(theme::GREEN, energy),
         );
+        meter(
+            ui,
+            "Health",
+            fraction(snap.health, snap.max_health),
+            theme::GREEN,
+            &format!("{:.0}/{:.0}", snap.health, snap.max_health),
+        );
+        theme::stat_row(
+            ui,
+            "Hunger",
+            &format!("{:.0}%", snap.hunger.clamp(0.0, 1.0) * 100.0),
+            theme::AMBER,
+        );
+        theme::stat_row(
+            ui,
+            "Sex",
+            if snap.sex == 0 { "Female" } else { "Male" },
+            theme::TEXT_DIM,
+        );
+        if snap.disease > 0.02 {
+            theme::stat_row(
+                ui,
+                "Parasites / disease",
+                &format!("{:.0}%", snap.disease.clamp(0.0, 1.0) * 100.0),
+                theme::RED,
+            );
+        }
         theme::stat_row(ui, "Age", &format_age(dossier.age_days), theme::TEXT);
         theme::stat_row(
             ui,
@@ -1376,6 +1405,14 @@ pub fn draw_fauna_dossier(
         theme::stat_row(ui, "Species", &dossier.species, theme::TEXT);
         theme::stat_row(ui, "Diet", &dossier.diet, theme::AMBER);
         theme::stat_row(ui, "Habitat", species_habitat(snap.species), theme::BLUE);
+        if snap.herd_id != 0 {
+            theme::stat_row(
+                ui,
+                "Stored herd / pack",
+                &format!("#{}", snap.herd_id),
+                theme::TEAL,
+            );
+        }
         theme::stat_row(
             ui,
             "Position",
@@ -1436,16 +1473,7 @@ pub fn draw_fauna_dossier(
 }
 
 fn species_common_name(species: crate::sim::fauna::Species) -> &'static str {
-    use crate::sim::fauna::Species;
-    match species {
-        Species::Deer => "Forest Deer",
-        Species::Bison => "Plains Bison",
-        Species::Boar => "Wild Boar",
-        Species::Wolf => "Timber Wolf",
-        Species::Bear => "Grizzly Bear",
-        Species::Eagle => "Sky Eagle",
-        Species::Fish => "Ocean Fish",
-    }
+    species.common_name()
 }
 
 // ---------------------------------------------------------------------------

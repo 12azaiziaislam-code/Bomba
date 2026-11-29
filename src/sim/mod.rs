@@ -1,15 +1,20 @@
 ﻿pub mod autonomy;
 pub mod beings;
 pub mod brain;
+pub mod beliefs;
 pub mod agriculture;
+pub mod aftermath;
 pub mod civilization;
 pub mod cohorts;
 pub mod curiosity;
+pub mod courtship;
 pub mod defs;
 pub mod dossier;
 pub mod conflict;
+pub mod culture;
 pub mod economy;
 pub mod espionage;
+pub mod family;
 pub mod fauna;
 /// Optional GPU compute for batched language/neural workloads. CPU fallback is
 /// always available; enable the `gpu` Cargo feature to compile the wgpu path.
@@ -21,14 +26,17 @@ pub mod innovation;
 pub mod injury;
 pub mod knowledge;
 pub mod language;
+pub mod law;
 pub mod media;
 pub mod persistence;
 pub mod planet;
 pub mod planetary_map;
 pub mod prerequisites;
 pub mod proto_language;
+pub mod remnants;
 pub mod save_slots;
 pub mod social;
+pub mod society;
 pub mod solar_system;
 pub mod space;
 pub mod tech;
@@ -40,15 +48,20 @@ pub mod world_map;
 pub mod world_save;
 
 #[cfg(test)]
+mod balance_checks;
+#[cfg(test)]
 mod scenario_checks;
 
 use beings::BeingsWorld;
 use civilization::CivilizationSystem;
 use cohorts::CohortSystem;
 use conflict::ConflictSystem;
+use courtship::CourtshipSystem;
 use fauna::FaunaWorld;
 use hazards::HazardsSystem;
 use planet::Planet;
+use remnants::RemnantsSystem;
+use remnants::RemnantCause;
 use solar_system::SolarSystem;
 use space::SpaceProgram;
 use std::collections::VecDeque;
@@ -79,11 +92,21 @@ pub struct Simulation {
     pub weather: WeatherSystem,
     pub civ: CivilizationSystem,
     pub conflict: ConflictSystem,
+    /// Courtship / birth animation: bounded, in-memory, never saved.
+    pub courtship: CourtshipSystem,
     pub space: SpaceProgram,
+    /// Bounded, deterministic chronicle of deaths, migrations, outbreaks and
+    /// lost settlements. In-memory only: rebuilt from live signals after a
+    /// load, never written into the world save.
+    pub aftermath: aftermath::AftermathWorld,
     /// Planet-wide hierarchical map above the detailed home `Planet`.
     pub world_map: WorldMap,
     /// Caves, shafts and mined-out chambers under the home planet.
     pub underground: UndergroundWorld,
+    /// Physical evidence left by lost buildings, deaths and migrations.
+    /// In-memory/derived only: not part of the save stream (see
+    /// [`remnants`]) so `WORLD_VERSION` is unchanged.
+    pub remnants: RemnantsSystem,
 
     pub elapsed_days: f64,
     pub total_ticks: u64,
@@ -96,10 +119,6 @@ pub struct Simulation {
     pub last_advance_ms: f32,
     pub cpu_pressure: f32,
     pub learning_loaded: usize,
-    /// Opt-in compute accelerator. Construction is lazy: no GPU device is
-    /// created unless `set_gpu_enabled(true)` is called, so startup never
-    /// blocks on adapter discovery.
-    pub gpu: gpu::Accelerator,
 }
 
 impl Simulation {
@@ -127,8 +146,10 @@ impl Simulation {
         let weather = WeatherSystem::new(seed, &planet);
         let civ = CivilizationSystem::new(seed);
         let conflict = ConflictSystem::new(seed);
+        let courtship = CourtshipSystem::new(seed);
         let space = SpaceProgram::new(seed, &solar);
         let underground = UndergroundWorld::new(seed);
+        let remnants = RemnantsSystem::new();
 
         let mut sim = Self {
             seed,
@@ -141,9 +162,12 @@ impl Simulation {
             weather,
             civ,
             conflict,
+            courtship,
             space,
+            aftermath: aftermath::AftermathWorld::new(),
             world_map,
             underground,
+            remnants,
             elapsed_days: 0.0,
             total_ticks: 0,
             time_scale: 0.2,
@@ -155,7 +179,6 @@ impl Simulation {
             last_advance_ms: 0.0,
             cpu_pressure: 0.0,
             learning_loaded: 0,
-            gpu: gpu::Accelerator::new(),
         };
         if load_learning && !cfg!(test) {
             if let Ok(n) = persistence::load(&persistence::default_path(), &mut sim.beings) {
@@ -168,18 +191,19 @@ impl Simulation {
 
     /// GPU capability snapshot. Does not initialize a device.
     pub fn gpu_info(&self) -> gpu::GpuInfo {
-        self.gpu.info()
+        self.beings.gpu.info()
     }
 
-    /// Opt in/out of GPU compute. Enabling initializes wgpu lazily and returns
-    /// the resulting capability info; on failure the accelerator stays on CPU.
-    /// This is never called by `new`, so normal startup has no GPU stall.
+    /// Opt in/out of GPU compute for the batched language-grounding pass.
+    /// Enabling initializes wgpu lazily and returns the resulting capability
+    /// info; on failure the accelerator stays on CPU. This is never called by
+    /// `new`, so normal startup has no GPU stall.
     pub fn set_gpu_enabled(&mut self, enabled: bool) -> gpu::GpuInfo {
         if enabled {
-            self.gpu.enable()
+            self.beings.gpu.enable()
         } else {
-            self.gpu.disable();
-            self.gpu.info()
+            self.beings.gpu.disable();
+            self.beings.gpu.info()
         }
     }
 
@@ -187,14 +211,14 @@ impl Simulation {
     ///
     /// `queries` are per-agent context vectors and `entries` is the shared
     /// context set being compared against. Uses the GPU only if it was
-    /// explicitly enabled and the batch fits the bounded buffers; otherwise it
-    /// runs the deterministic CPU kernel.
+    /// explicitly enabled and the batch is large enough to pay for a dispatch;
+    /// otherwise it runs the deterministic CPU kernel.
     pub fn batch_context_matches(
         &mut self,
         queries: &[[i16; proto_language::CONTEXT_DIM]],
         entries: &[[i16; proto_language::CONTEXT_DIM]],
     ) -> Vec<gpu::NearestMatch> {
-        self.gpu.nearest_matches(queries, entries)
+        self.beings.gpu.nearest_matches(queries, entries)
     }
 
     pub fn save_learning(&self) -> std::io::Result<()> {
@@ -224,6 +248,10 @@ impl Simulation {
         sim.rebuild_building_occupancy();
         sim.beings.ensure_health_arrays();
         sim.beings.ensure_innovation_sync();
+        sim.beings.ensure_belief_sync();
+        // Kinship is keyed by citizen id; reconcile it with the restored rows
+        // (and create link-free records for pre-v9 saves).
+        sim.beings.ensure_family_sync();
         // LOD metadata is intentionally not stored; rebuild a coherent
         // active/dormant partition from the restored agent rows.
         sim.beings.ensure_lod_layout();
@@ -242,6 +270,13 @@ impl Simulation {
             for b in &t.buildings {
                 self.planet.occupy_rect(b.footprint, b.id);
             }
+        }
+        // Sacred sites are real reserved footprints too. They share the same
+        // occupancy grid, so loading a world must restore them before new
+        // buildings are placed.
+        for site in self.civ.culture.sites() {
+            self.planet
+                .occupy_rect(site.rect, site.occupancy_id());
         }
     }
 
@@ -296,6 +331,10 @@ impl Simulation {
             being_cohort_cap,
             fauna_cohort_cap,
         );
+        // Statistical migrations become visible travelling cohorts.
+        for (from, to, count, year) in self.cohorts.drain_migrations() {
+            self.remnants.record_migration(from, to, count, year);
+        }
 
         let year = self.years();
         self.solar.step(target_days);
@@ -330,6 +369,7 @@ impl Simulation {
                 &mut self.cohorts,
                 focus,
                 transition_budget,
+                &mut self.courtship,
             );
             self.beings.step(
                 &mut self.planet,
@@ -340,9 +380,19 @@ impl Simulation {
                 (self.elapsed_days % 1.0) as f32,
                 self.max_beings,
                 &mut self.cohorts,
+                &mut self.courtship,
             );
             self.elapsed_days += dt_day;
             self.total_ticks += 1;
+        }
+        // Presentation only: expire courtships and birth flashes.
+        self.courtship.step(target_days as f32);
+
+        // Deaths observed during the substeps leave graves/corpses/plague
+        // markers at the exact place the body fell.
+        for (x, y, cause) in self.beings.drain_remnant_deaths() {
+            self.remnants
+                .record_death(x, y, RemnantCause::from_death(cause), year);
         }
 
         self.civ.step(
@@ -351,6 +401,7 @@ impl Simulation {
             &mut self.underground,
             target_days as f32,
             year,
+            &mut self.remnants,
         );
         self.conflict.step(
             &mut self.planet,
@@ -369,6 +420,15 @@ impl Simulation {
             target_days as f32,
             year,
         );
+        // Overgrowth, corpse expiry and cohort arrival. Keeping this after all
+        // world mutations means evidence recorded this frame is visible in
+        // the renderer immediately, then starts aging next frame.
+        self.remnants.step(target_days as f32, year);
+
+        // Fold this frame's real signals into the human-readable chronicle:
+        // deaths reported by the beings layer, tribe falls from civilization,
+        // surviving settlement sizes/food/war state and infection counts.
+        self.record_aftermath();
 
         // Buildings are only observed for coarse off-camera telemetry; the
         // civilization itself remains the owner of construction/economy state.
@@ -451,6 +511,39 @@ impl Simulation {
         tribe.has_launchpad = tribe.operational_buildings(BuildingKind::Launchpad) > 0;
     }
 
+    /// Attribute this frame's deaths and settlement changes. This only reads
+    /// state that the simulation already maintains; it never invents mortality
+    /// and never touches the save stream.
+    fn record_aftermath(&mut self) {
+        let year = self.years();
+        let falls: Vec<aftermath::TribeFall> =
+            self.civ.recent_extinctions.drain(..).collect();
+        let pulses: Vec<aftermath::DeathPulse> =
+            self.beings.death_pulses.drain(..).collect();
+        let alive = self.beings.len();
+        let infected = self.beings.infected_count;
+        let relations = &self.civ.relations;
+        let views: Vec<aftermath::TribeView<'_>> = self
+            .civ
+            .tribes
+            .iter()
+            .map(|t| aftermath::TribeView {
+                id: t.id,
+                name: &t.name,
+                x: t.center_x,
+                y: t.center_y,
+                members: t.member_count as u32,
+                buildings: t.buildings.len() as u32,
+                food: t.food_stock,
+                at_war: relations
+                    .iter()
+                    .any(|r| r.at_war && (r.a == t.id || r.b == t.id)),
+            })
+            .collect();
+        self.aftermath
+            .step(year, &views, &falls, &pulses, alive, infected);
+    }
+
     fn record_history(&mut self) {
         self.last_history_day = self.elapsed_days;
         if self.history.len() >= 200 {
@@ -476,5 +569,19 @@ impl Simulation {
     pub fn war_pressure_between(&self, a: u32, b: u32) -> conflict::WarPressure {
         self.conflict
             .war_pressure(&self.civ, &self.hazards, a, b, self.years())
+    }
+
+    /// Numbers-only legal readout for every living tribe.
+    pub fn legal_readouts(&self) -> Vec<law::LegalReadout> {
+        self.civ.legal_readouts()
+    }
+
+    pub fn legal_readout(&self, tribe_id: u32) -> Option<law::LegalReadout> {
+        self.civ.legal_readout(tribe_id)
+    }
+
+    /// Numbers-only diplomacy readout (envoys, treaties, wars, betrayal).
+    pub fn diplomacy_readout(&self) -> conflict::DiplomacyReadout {
+        self.conflict.diplomacy_readout(self.years())
     }
 }
