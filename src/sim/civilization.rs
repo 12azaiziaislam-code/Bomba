@@ -20,7 +20,7 @@ use crate::sim::institutions::{
 use crate::sim::knowledge::{KnowledgeWorld, LIBRARY_WORK_RADIUS, ORAL_TRADITION_MASK};
 use crate::sim::law::{CourtOutcome, CrimeKind, LegalReadout, Punishment};
 use crate::sim::media::MediaSystem;
-use crate::sim::planet::{Biome, Planet, GRID_H, GRID_W};
+use crate::sim::planet::{Biome, Planet, GRID_H, GRID_W, ROAD_TILE_MIN};
 use crate::sim::prerequisites::{
     CivProfile, CivRequirements, CivRequirementsState, GovernmentChange, GovernmentTier, Structure,
 };
@@ -6552,12 +6552,17 @@ impl CivilizationSystem {
             }
 
             if cluster.len() >= 8 {
+                // Found on a natural clearing or crossroads near the founders,
+                // not on the centroid's geometric ring.
+                let (scx, scy) =
+                    choose_settlement_center(planet, cx, cy, BuildingKind::Hearth, &mut self.rng);
                 let Some(hearth_rect) =
-                    find_settlement_rect(planet, cx, cy, BuildingKind::Hearth)
+                    find_settlement_rect(planet, scx, scy, BuildingKind::Hearth)
                 else {
                     // No dry, unoccupied ground here; try another founder.
                     continue;
                 };
+                let (hx, hy) = hearth_rect.center();
                 let tid = self.next_tribe_id;
                 self.next_tribe_id += 1;
                 let p = TRIBE_PREFIXES[self.rng.gen_range(0..TRIBE_PREFIXES.len())];
@@ -6591,8 +6596,8 @@ impl CivilizationSystem {
                     name: name.clone(),
                     culture,
                     color: hue_col,
-                    center_x: cx,
-                    center_y: cy,
+                    center_x: hx,
+                    center_y: hy,
                     territory_radius: 36.0,
                     founded_year: year,
                     member_count,
@@ -6864,54 +6869,310 @@ fn facing_orientation(rect: TileRect, target_x: f32, target_y: f32) -> Orientati
     }
 }
 
-/// Choose a build site. The first pass prefers a one-tile clearance from real
-/// roads; if a dense village leaves no such spot we fall back to the previous
-/// policy (fit on land, no overlap) so construction is never dead-locked.
+// ---------------------------------------------------------------------------
+// Organic settlement layout
+// ---------------------------------------------------------------------------
+//
+// A village is not a bullseye. Buildings grow along the paths people wear
+// between the hearth, fields and workshops: front doors face a road, a new
+// granary lands beside the fields it serves, and homes fill gaps between
+// existing houses. The layout is driven by two cheap deterministic fields
+// instead of a global plan:
+//
+// * a hash-based multi-frequency value noise, sampled in world space, gives
+//   every direction its own radius (clusters and gaps, never a constant ring);
+// * a weighted anchor (a road tile, a related building, or the hearth)
+//   supplies the local seed point for each attempt.
+//
+// Everything is a pure function of the planet, tribe, kind and RNG, so a saved
+// game replays identically.
+
+/// Integer hash used by the placement noise. Stable across platforms because
+/// it only uses wrapping integer arithmetic.
+fn placement_hash(seed: u64, x: i32, y: i32) -> f32 {
+    let mut h = seed
+        ^ (x as u32 as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+        ^ (y as u32 as u64).wrapping_mul(0xC2B2_AE3D_27D4_EB4F);
+    h ^= h >> 33;
+    h = h.wrapping_mul(0xFF51_AFD7_ED55_8CCD);
+    h ^= h >> 33;
+    h = h.wrapping_mul(0xC4CE_B9FE_1A85_EC53);
+    h ^= h >> 33;
+    (h >> 40) as f32 / (1u64 << 24) as f32
+}
+
+/// Smooth value noise in `[0, 1]` at a world-space sample point.
+fn placement_noise(seed: u64, x: f32, y: f32) -> f32 {
+    let xi = x.floor() as i32;
+    let yi = y.floor() as i32;
+    let fx = x - xi as f32;
+    let fy = y - yi as f32;
+    let sx = fx * fx * (3.0 - 2.0 * fx);
+    let sy = fy * fy * (3.0 - 2.0 * fy);
+    let a = placement_hash(seed, xi, yi);
+    let b = placement_hash(seed, xi + 1, yi);
+    let c = placement_hash(seed, xi, yi + 1);
+    let d = placement_hash(seed, xi + 1, yi + 1);
+    let top = a + (b - a) * sx;
+    let bottom = c + (d - c) * sx;
+    top + (bottom - top) * sy
+}
+
+/// Three octaves of value noise: broad neighbourhoods, street-sized wobble and
+/// a little fine grain. The mix is what turns a uniform disc into a village
+/// with clusters and gaps.
+fn settlement_noise(seed: u64, x: f32, y: f32) -> f32 {
+    placement_noise(seed, x * 0.17, y * 0.17) * 0.55
+        + placement_noise(seed ^ 0xA5A5_5A5A_1234_5678, x * 0.41, y * 0.41) * 0.30
+        + placement_noise(seed ^ 0x0F0F_F0F0_9E37_79B9, x * 0.93, y * 0.93) * 0.15
+}
+
+/// Road tiles inside a settlement's reach. Scanning once per placement keeps
+/// road-aware placement cheap while `road_within_rect` stays authoritative for
+/// the final overlap check.
+fn road_tiles_near(planet: &Planet, cx: f32, cy: f32, radius: f32) -> Vec<(i32, i32)> {
+    let r = radius.ceil().clamp(0.0, 72.0) as i32;
+    let cxi = cx.floor() as i32;
+    let cyi = cy.floor() as i32;
+    let mut out = Vec::new();
+    for dy in -r..=r {
+        let ty = cyi + dy;
+        if ty < 1 || ty >= GRID_H as i32 - 1 {
+            continue;
+        }
+        let row = ty as usize * GRID_W;
+        for dx in -r..=r {
+            if dx * dx + dy * dy > r * r {
+                continue;
+            }
+            let tx = Planet::wrap_x(cxi + dx);
+            if planet.road[row + tx] >= ROAD_TILE_MIN {
+                out.push((tx as i32, ty));
+            }
+        }
+    }
+    out
+}
+
+/// Local attraction between building kinds. Homes gather round the hearth,
+/// granaries sit beside fields, industry clusters near markets and labs.
+fn placement_affinity(kind: BuildingKind, other: BuildingKind) -> f32 {
+    use BuildingKind::*;
+    match (kind, other) {
+        (FarmPlot | Barn, FarmPlot | Barn) => 1.0,
+        (FarmPlot | Barn, Hearth) => 0.35,
+        (Workshop, Market | Lab | Workshop) => 0.9,
+        (Market, Workshop | Hearth | Market) => 0.8,
+        (Market, h) if h.is_home() => 0.35,
+        (Clinic, House | Hut | Estate | Hearth) => 0.65,
+        (Academy, Lab | Hearth) => 0.7,
+        (Lab, Academy | Workshop | Hearth) => 0.7,
+        (h, Hearth) if h.is_home() => 0.7,
+        (h, o) if h.is_home() && o.is_home() => 0.5,
+        (h, Market) if h.is_home() => 0.35,
+        (Hearth, _) => 0.2,
+        _ if kind == other => 0.4,
+        _ => 0.08,
+    }
+}
+
+/// Axis-aligned separation test with a world-tile gap. Rectangles may touch
+/// when `gap == 0` but may never share a tile.
+fn rect_clears_existing(a: &TileRect, b: &TileRect, gap: f32) -> bool {
+    let (ax, ay) = a.center();
+    let (bx, by) = b.center();
+    let dx = SpatialGrid::wrapped_dx(ax, bx).abs();
+    let dy = (ay - by).abs();
+    let min_dx = (a.w + b.w) as f32 * 0.5 + gap;
+    let min_dy = (a.h + b.h) as f32 * 0.5 + gap;
+    dx >= min_dx || dy >= min_dy
+}
+
+/// One organic placement attempt. Returns a reserved-looking rectangle and
+/// the orientation whose door faces the chosen anchor.
+fn try_organic_site(
+    planet: &Planet,
+    tribe: &Tribe,
+    kind: BuildingKind,
+    rng: &mut StdRng,
+    roads: &[(i32, i32)],
+    clearance: f32,
+) -> Option<(TileRect, Orientation)> {
+    let new_footprint = kind.footprint_tiles();
+    let seed = (tribe.id as u64)
+        .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+        ^ (kind as u64).wrapping_mul(0xD1B5_4A32_D192_ED03);
+    let roll = rng.gen_range(0.0..1.0f32);
+
+    // (centre x, centre y, point the door should face)
+    let (bx, by, face_x, face_y) = if !roads.is_empty() && roll < 0.78 {
+        // Frontage: line a road, on either side, with jittered setback so the
+        // street edge is ragged rather than laser-straight.
+        let &(rx, ry) = &roads[rng.gen_range(0..roads.len())];
+        let road_at = |x: i32, y: i32| -> u8 {
+            let tx = Planet::wrap_x(x);
+            let ty = Planet::clamp_y(y);
+            planet.road[ty * GRID_W + tx]
+        };
+        let horizontal = match (
+            road_at(rx - 1, ry) >= ROAD_TILE_MIN || road_at(rx + 1, ry) >= ROAD_TILE_MIN,
+            road_at(rx, ry - 1) >= ROAD_TILE_MIN || road_at(rx, ry + 1) >= ROAD_TILE_MIN,
+        ) {
+            (true, false) => true,
+            (false, true) => false,
+            _ => rng.gen_bool(0.5),
+        };
+        // Usually build on the settlement-facing side, sometimes across the
+        // road, so both frontages develop.
+        let side = if horizontal {
+            let dy = tribe.center_y - (ry as f32 + 0.5);
+            let prefer = if dy.abs() > 1.5 {
+                dy.signum()
+            } else if rng.gen_bool(0.5) {
+                1.0
+            } else {
+                -1.0
+            };
+            if rng.gen_bool(0.35) { -prefer } else { prefer }
+        } else {
+            let dx = SpatialGrid::wrapped_dx(rx as f32 + 0.5, tribe.center_x);
+            let prefer = if dx.abs() > 1.5 {
+                dx.signum()
+            } else if rng.gen_bool(0.5) {
+                1.0
+            } else {
+                -1.0
+            };
+            if rng.gen_bool(0.35) { -prefer } else { prefer }
+        };
+        let jitter = settlement_noise(seed, rx as f32 * 0.7, ry as f32 * 0.7);
+        let offset = new_footprint * 0.5 + 1.7 + rng.gen_range(0.0..2.2) + jitter * 1.8;
+        let along = rng.gen_range(-1.1..1.1);
+        let (x, y) = if horizontal {
+            (rx as f32 + 0.5 + along, ry as f32 + 0.5 + side * offset)
+        } else {
+            (rx as f32 + 0.5 + side * offset, ry as f32 + 0.5 + along)
+        };
+        (x, y, rx as f32 + 0.5, ry as f32 + 0.5)
+    } else if !tribe.buildings.is_empty() && roll < 0.86 {
+        // Related-building growth: pick a weighted anchor (fields, market,
+        // hearth, ...) and place in its orbit with noisy angle and distance.
+        let total: f32 = tribe
+            .buildings
+            .iter()
+            .map(|b| placement_affinity(kind, b.kind) + 0.01)
+            .sum();
+        let mut pick = rng.gen_range(0.0..total);
+        let mut anchor = &tribe.buildings[0];
+        for b in &tribe.buildings {
+            let w = placement_affinity(kind, b.kind) + 0.01;
+            if pick <= w {
+                anchor = b;
+                break;
+            }
+            pick -= w;
+        }
+        let (ax, ay) = anchor.footprint.center();
+        let angle = rng.gen_range(0.0..std::f32::consts::TAU)
+            + (settlement_noise(seed ^ 0x5EED_1234_ABCD_0001, ax * 0.45, ay * 0.45) - 0.5) * 2.2;
+        let base = (anchor.footprint_tiles + new_footprint) * 0.5 + 1.0;
+        let spread = 1.0
+            + settlement_noise(seed ^ 0x5EED_1234_ABCD_0002, ax * 0.31, ay * 0.31) * 6.0;
+        // Occasional satellite group: a lane opens, then a small cluster forms
+        // beyond it. This is the gap that keeps the layout from closing up.
+        let satellite = if rng.gen_bool(0.14) {
+            4.0 + rng.gen_range(0.0..6.0)
+        } else {
+            0.0
+        };
+        let dist = base + spread + satellite;
+        (
+            (ax + angle.cos() * dist).rem_euclid(GRID_W as f32),
+            (ay + angle.sin() * dist).clamp(12.0, (GRID_H - 13) as f32),
+            ax,
+            ay,
+        )
+    } else {
+        // Clearing growth around the hearth. Multi-frequency noise drives the
+        // radius, so the settlement has lobes, spurs and empty wedges instead
+        // of a constant-radius disc.
+        let angle = rng.gen_range(0.0..std::f32::consts::TAU);
+        let broad = settlement_noise(
+            seed ^ 0x5EED_1234_ABCD_0003,
+            angle.cos() * 2.1,
+            angle.sin() * 2.1,
+        );
+        let fine = settlement_noise(
+            seed ^ 0x5EED_1234_ABCD_0004,
+            angle.cos() * 5.3 + 0.5,
+            angle.sin() * 5.3 + 0.5,
+        );
+        let mut dist = tribe.territory_radius * (0.12 + 0.62 * broad + 0.16 * fine);
+        if rng.gen_bool(0.15) {
+            dist += tribe.territory_radius * 0.18;
+        }
+        (
+            (tribe.center_x + angle.cos() * dist).rem_euclid(GRID_W as f32),
+            (tribe.center_y + angle.sin() * dist).clamp(12.0, (GRID_H - 13) as f32),
+            tribe.center_x,
+            tribe.center_y,
+        )
+    };
+
+    // Sub-tile jitter so front doors do not align on a perfect grid.
+    let bx = bx
+        + (settlement_noise(seed ^ 0x5EED_1234_ABCD_0005, bx * 0.5, by * 0.5) - 0.5) * 1.3;
+    let by = by
+        + (settlement_noise(seed ^ 0x5EED_1234_ABCD_0006, bx * 0.5, by * 0.5) - 0.5) * 1.3;
+    let rect = TileRect::from_center_size(bx, by, new_footprint);
+    if rect.x < 1 || rect.right() >= GRID_W as i32 - 1 || rect.y < 1 {
+        return None;
+    }
+    if rect.bottom() >= GRID_H as i32 - 1 {
+        return None;
+    }
+    if !planet.rect_is_buildable(rect) {
+        return None;
+    }
+    // Never build on the road itself: sites front the road, they do not erase
+    // it. Reservation would silently clear the tiles otherwise.
+    if planet.road_within_rect(rect, 0) {
+        return None;
+    }
+    if !tribe
+        .buildings
+        .iter()
+        .all(|b| rect_clears_existing(&rect, &b.footprint, clearance))
+    {
+        return None;
+    }
+    Some((rect, facing_orientation(rect, face_x, face_y)))
+}
+
+/// Choose a build site. Road frontage and related-building anchors are tried
+/// first; a relaxed pass shrinks the clearance and an emergency pass uses the
+/// organic radius field only, so a dense village never dead-locks and never
+/// falls back to a geometric ring.
 fn find_build_spot(
     planet: &Planet,
     tribe: &Tribe,
     kind: BuildingKind,
     rng: &mut StdRng,
 ) -> Option<(TileRect, Orientation)> {
-    find_build_spot_pass(planet, tribe, kind, rng, true)
-        .or_else(|| find_build_spot_pass(planet, tribe, kind, rng, false))
-}
-
-fn find_build_spot_pass(
-    planet: &Planet,
-    tribe: &Tribe,
-    kind: BuildingKind,
-    rng: &mut StdRng,
-    avoid_roads: bool,
-) -> Option<(TileRect, Orientation)> {
-    let new_footprint = kind.footprint_tiles();
-    for _ in 0..32 {
-        let ang = rng.gen_range(0.0..std::f32::consts::TAU);
-        let dist = rng.gen_range(8.0..(tribe.territory_radius * 0.82).max(16.0));
-        let bx = (tribe.center_x + ang.cos() * dist).rem_euclid(GRID_W as f32);
-        let by = (tribe.center_y + ang.sin() * dist).clamp(12.0, (GRID_H - 13) as f32);
-        let rect = TileRect::from_center_size(bx, by, new_footprint);
-        if rect.x < 1 || rect.right() >= GRID_W as i32 - 1 || rect.y < 1 {
-            continue;
+    let scan = (tribe.territory_radius * 0.92).clamp(16.0, 72.0);
+    let roads = road_tiles_near(planet, tribe.center_x, tribe.center_y, scan);
+    for clearance in [1.0_f32, 0.25] {
+        for _ in 0..80 {
+            if let Some(site) = try_organic_site(planet, tribe, kind, rng, &roads, clearance) {
+                return Some(site);
+            }
         }
-        if rect.bottom() >= GRID_H as i32 - 1 {
-            continue;
-        }
-        if !planet.rect_is_buildable(rect) {
-            continue;
-        }
-        if avoid_roads && planet.road_within_rect(rect, 1) {
-            continue;
-        }
-        let overlap = tribe.buildings.iter().any(|b| {
-            let dx = SpatialGrid::wrapped_dx(bx, b.x);
-            let dy = by - b.y;
-            let min_dist = (new_footprint + b.footprint_tiles) * 0.48;
-            dx * dx + dy * dy < min_dist * min_dist
-        });
-        if !overlap {
-            let orientation = facing_orientation(rect, tribe.center_x, tribe.center_y);
-            return Some((rect, orientation));
+    }
+    // Last resort for a very packed village: keep the organic radius field but
+    // allow footprints to touch (they still may not overlap).
+    for _ in 0..96 {
+        if let Some(site) = try_organic_site(planet, tribe, kind, rng, &[], 0.0) {
+            return Some(site);
         }
     }
     None
@@ -6919,7 +7180,8 @@ fn find_build_spot_pass(
 
 /// Find a buildable rectangle for a new settlement hearth. The chosen point
 /// can sit on a shoreline or a narrow spit, so probe a small deterministic
-/// ring around it before giving up; a tribe must never reserve water tiles.
+/// searched area around it before giving up; a tribe must never reserve water
+/// tiles.
 fn find_settlement_rect(planet: &Planet, cx: f32, cy: f32, kind: BuildingKind) -> Option<TileRect> {
     let base = TileRect::from_center_size(cx, cy, kind.footprint_tiles());
     if planet.rect_is_buildable(base) {
@@ -6942,6 +7204,82 @@ fn find_settlement_rect(planet: &Planet, cx: f32, cy: f32, kind: BuildingKind) -
         }
     }
     None
+}
+
+/// Score a candidate hearth position as a natural clearing: open dry ground,
+/// flat terrain, existing paths nearby, and not too far from the founders.
+fn settlement_clearing_score(planet: &Planet, x: f32, y: f32, cx: f32, cy: f32) -> f32 {
+    let center_elev = planet.elevation[planet.idx_at(x, y)];
+    let mut open = 0.0_f32;
+    let mut total = 0.0_f32;
+    let mut relief = 0.0_f32;
+    let mut path_hits = 0.0_f32;
+    for dy in -7..=7 {
+        for dx in -7..=7 {
+            if dx * dx + dy * dy > 49 {
+                continue;
+            }
+            let px = x + dx as f32;
+            let py = y + dy as f32;
+            let idx = planet.idx_at(px, py);
+            total += 1.0;
+            if !planet.biome[idx].is_water() && planet.building_id[idx] == 0 {
+                open += 1.0;
+            }
+            relief += (planet.elevation[idx] - center_elev).abs();
+            if planet.road[idx] >= ROAD_TILE_MIN {
+                path_hits += 1.0;
+            }
+        }
+    }
+    let open01 = if total > 0.0 { open / total } else { 0.0 };
+    let flatness = (1.0 - (relief / total.max(1.0)) * 14.0).clamp(0.0, 1.0);
+    let paths = (path_hits / 10.0).min(1.0);
+    let dist = ((x - cx).powi(2) + (y - cy).powi(2)).sqrt();
+    let centered = (1.0 - dist / 18.0).clamp(0.0, 1.0);
+    open01 * 0.58 + flatness * 0.22 + paths * 0.30 + centered * 0.16
+}
+
+/// Pick a natural crossroads or clearing near the founders instead of snapping
+/// the hearth onto the cluster centroid. Scored deterministically; the small
+/// angular rotation comes from the caller's RNG so two villages in identical
+/// terrain need not choose the same wedge.
+fn choose_settlement_center(
+    planet: &Planet,
+    cx: f32,
+    cy: f32,
+    kind: BuildingKind,
+    rng: &mut StdRng,
+) -> (f32, f32) {
+    let base_angle = rng.gen_range(0.0..std::f32::consts::TAU);
+    let seed = rng.gen::<u64>();
+    let mut best = (cx, cy);
+    let mut best_score = f32::NEG_INFINITY;
+    // The centroid itself plus three rings of candidates, each direction
+    // jittered by noise so the search is not a perfect compass rose.
+    for ring in 0..4 {
+        let radius = ring as f32 * 4.0;
+        let steps = if ring == 0 { 1 } else { 24 };
+        for step in 0..steps {
+            let angle = base_angle
+                + step as f32 * std::f32::consts::TAU / steps as f32
+                + (settlement_noise(seed ^ 0x5EED_C0DE_0000_0001, step as f32 * 0.7, ring as f32 * 3.1) - 0.5)
+                    * 0.35;
+            let x = (cx + angle.cos() * radius).rem_euclid(GRID_W as f32);
+            let y = (cy + angle.sin() * radius).clamp(10.0, (GRID_H - 11) as f32);
+            let Some(rect) = find_settlement_rect(planet, x, y, kind) else {
+                continue;
+            };
+            let (rx, ry) = rect.center();
+            let mut score = settlement_clearing_score(planet, rx, ry, cx, cy);
+            score += (settlement_noise(seed ^ 0x5EED_C0DE_0000_0002, rx * 0.27, ry * 0.27) - 0.5) * 0.08;
+            if score > best_score {
+                best_score = score;
+                best = (rx, ry);
+            }
+        }
+    }
+    best
 }
 
 fn hue_rgb(hue: f32) -> [u8; 3] {
@@ -7218,7 +7556,7 @@ mod tests {
     }
 
     use crate::sim::beings::BirthRecord;
-    use crate::sim::planet::Planet;
+    use crate::sim::planet::{Planet, RoadSurface};
 
     fn test_building(id: u32, kind: BuildingKind, x: f32, y: f32) -> Building {
         Building::completed(
@@ -7290,6 +7628,217 @@ mod tests {
             beings.y[i] = tribe.center_y;
         }
         beings
+    }
+
+    fn empty_tribe_at(cx: f32, cy: f32, radius: f32) -> Tribe {
+        let mut tribe = test_tribe();
+        tribe.center_x = cx;
+        tribe.center_y = cy;
+        tribe.territory_radius = radius;
+        tribe.buildings.clear();
+        tribe
+    }
+
+    fn test_rects_overlap(a: &TileRect, b: &TileRect) -> bool {
+        let (ax, ay) = a.center();
+        let (bx, by) = b.center();
+        let dx = SpatialGrid::wrapped_dx(ax, bx).abs();
+        let dy = (ay - by).abs();
+        dx < (a.w + b.w) as f32 * 0.5 && dy < (a.h + b.h) as f32 * 0.5
+    }
+
+    /// Place `count` buildings through the real placement path, reserving each
+    /// footprint exactly as the simulation does.
+    fn place_many(planet: &mut Planet, tribe: &mut Tribe, seed: u64, count: usize) {
+        let mut rng = StdRng::seed_from_u64(seed);
+        let kinds = [
+            BuildingKind::House,
+            BuildingKind::Hut,
+            BuildingKind::FarmPlot,
+            BuildingKind::Barn,
+            BuildingKind::Workshop,
+            BuildingKind::Market,
+            BuildingKind::Clinic,
+            BuildingKind::Academy,
+            BuildingKind::FarmPlot,
+            BuildingKind::House,
+        ];
+        for i in 0..count {
+            let kind = kinds[i % kinds.len()];
+            let (rect, orientation) = find_build_spot(planet, tribe, kind, &mut rng)
+                .unwrap_or_else(|| panic!("no buildable site for building {i}"));
+            assert!(
+                !planet.road_within_rect(rect, 0),
+                "building {i} would erase a road tile"
+            );
+            for b in &tribe.buildings {
+                assert!(
+                    !test_rects_overlap(&rect, &b.footprint),
+                    "building {i} overlaps building {}",
+                    b.id
+                );
+            }
+            let id = 5_000 + i as u32;
+            planet.reserve_building_site(rect, id);
+            tribe.buildings.push(Building::new(id, kind, rect, orientation));
+        }
+    }
+
+    #[test]
+    fn organic_growth_avoids_ring_layout_and_overlap() {
+        let mut planet = Planet::flat_test();
+        let mut tribe = empty_tribe_at(420.0, 320.0, 74.0);
+        place_many(&mut planet, &mut tribe, 0x0C17_1A7E, 50);
+        assert_eq!(tribe.buildings.len(), 50);
+
+        let mut radii = Vec::with_capacity(50);
+        let mut angles = Vec::with_capacity(50);
+        let mut nearest = Vec::with_capacity(50);
+        for (i, b) in tribe.buildings.iter().enumerate() {
+            let dx = SpatialGrid::wrapped_dx(tribe.center_x, b.x);
+            let dy = b.y - tribe.center_y;
+            radii.push((dx * dx + dy * dy).sqrt());
+            angles.push(dy.atan2(dx).rem_euclid(std::f32::consts::TAU));
+            let mut best = f32::INFINITY;
+            for (j, other) in tribe.buildings.iter().enumerate() {
+                if i == j {
+                    continue;
+                }
+                let ox = SpatialGrid::wrapped_dx(b.x, other.x);
+                let oy = b.y - other.y;
+                best = best.min((ox * ox + oy * oy).sqrt());
+            }
+            nearest.push(best);
+        }
+        let mean = radii.iter().sum::<f32>() / radii.len() as f32;
+        let variance =
+            radii.iter().map(|r| (r - mean).powi(2)).sum::<f32>() / radii.len() as f32;
+        let min_r = radii.iter().cloned().fold(f32::INFINITY, f32::min);
+        let max_r = radii.iter().cloned().fold(0.0_f32, f32::max);
+        assert!(
+            variance > 9.0,
+            "radii are too uniform (var {variance:.2}); settlement looks like a ring"
+        );
+        assert!(
+            max_r - min_r > 12.0,
+            "radius range {:.2} is too narrow for organic growth",
+            max_r - min_r
+        );
+
+        angles.sort_by(|a, b| a.total_cmp(b));
+        let mut gaps: Vec<f32> = angles.windows(2).map(|w| w[1] - w[0]).collect();
+        gaps.push(std::f32::consts::TAU - (angles[49] - angles[0]));
+        let gap_mean = gaps.iter().sum::<f32>() / gaps.len() as f32;
+        let gap_var = gaps.iter().map(|g| (g - gap_mean).powi(2)).sum::<f32>() / gaps.len() as f32;
+        assert!(
+            gap_var > 0.001,
+            "buildings are evenly spaced around the centre (gap var {gap_var:.5})"
+        );
+
+        let nn_mean = nearest.iter().sum::<f32>() / nearest.len() as f32;
+        let nn_var =
+            nearest.iter().map(|d| (d - nn_mean).powi(2)).sum::<f32>() / nearest.len() as f32;
+        assert!(
+            nn_var > 0.2,
+            "building spacing is too regular (nearest-neighbour var {nn_var:.3})"
+        );
+
+        // Every footprint owns its tiles and no two footprints share one.
+        for b in &tribe.buildings {
+            for oy in 0..b.footprint.h as i32 {
+                for ox in 0..b.footprint.w as i32 {
+                    let x = Planet::wrap_x(b.footprint.x + ox);
+                    let y = Planet::clamp_y(b.footprint.y + oy);
+                    assert_eq!(planet.building_id[y * GRID_W + x], b.id);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn new_buildings_prefer_road_frontage() {
+        let mut planet = Planet::flat_test();
+        planet.paint_road(300.0, 320.0, 540.0, 320.0, RoadSurface::Dirt);
+        let mut tribe = empty_tribe_at(420.0, 320.0, 74.0);
+        place_many(&mut planet, &mut tribe, 0x0AD0_0057, 30);
+
+        let mut near = 0_usize;
+        let mut total = 0.0_f32;
+        for b in &tribe.buildings {
+            let mut best = f32::INFINITY;
+            for dy in -12..=12 {
+                for dx in -12..=12 {
+                    let x = Planet::wrap_x(b.x as i32 + dx);
+                    let y = Planet::clamp_y(b.y as i32 + dy);
+                    if planet.road[y * GRID_W + x] >= ROAD_TILE_MIN {
+                        best = best.min(((dx * dx + dy * dy) as f32).sqrt());
+                    }
+                }
+            }
+            if best <= 6.0 {
+                near += 1;
+            }
+            total += best.min(20.0);
+        }
+        let n = tribe.buildings.len() as f32;
+        assert!(
+            near as f32 / n >= 0.6,
+            "only {near}/{} buildings have road frontage",
+            tribe.buildings.len()
+        );
+        assert!(
+            total / n <= 8.0,
+            "average distance to the nearest road is {:.2} tiles, too far",
+            total / n
+        );
+    }
+
+    #[test]
+    fn organic_layout_is_deterministic() {
+        let mut p1 = Planet::flat_test();
+        let mut t1 = empty_tribe_at(420.0, 320.0, 74.0);
+        place_many(&mut p1, &mut t1, 0xD37E_2222, 20);
+        let mut p2 = Planet::flat_test();
+        let mut t2 = empty_tribe_at(420.0, 320.0, 74.0);
+        place_many(&mut p2, &mut t2, 0xD37E_2222, 20);
+
+        let signature = |t: &Tribe| {
+            t.buildings
+                .iter()
+                .map(|b| (b.kind, b.footprint.x, b.footprint.y, b.orientation))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            signature(&t1),
+            signature(&t2),
+            "same seed must reproduce the same village layout"
+        );
+        assert_eq!(p1.building_id, p2.building_id);
+    }
+
+    #[test]
+    fn settlement_founding_picks_a_dry_clearing() {
+        let mut planet = Planet::flat_test();
+        // Flood the founders' centroid; the hearth must move to dry ground.
+        for dy in -10..=10 {
+            for dx in -10..=10 {
+                if dx * dx + dy * dy <= 100 {
+                    let idx = planet.idx_at(400.0 + dx as f32, 300.0 + dy as f32);
+                    planet.biome[idx] = Biome::ShallowWater;
+                }
+            }
+        }
+        let mut rng = StdRng::seed_from_u64(9);
+        let (x, y) = choose_settlement_center(&planet, 400.0, 300.0, BuildingKind::Hearth, &mut rng);
+        let rect = find_settlement_rect(&planet, x, y, BuildingKind::Hearth)
+            .expect("a dry hearth rectangle must exist beside the flooded centroid");
+        assert!(planet.rect_is_buildable(rect));
+        assert!(!planet.is_water_at(x, y));
+        let dist = ((x - 400.0).powi(2) + (y - 300.0).powi(2)).sqrt();
+        assert!(
+            dist > 8.0,
+            "hearth stayed on the flooded centroid (distance {dist:.2})"
+        );
     }
 
     #[test]
