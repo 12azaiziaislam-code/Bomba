@@ -8,6 +8,7 @@ pub mod outfit_variants;
 pub mod pixel_sprites;
 mod remnants_panel;
 pub mod render_world;
+pub mod systems_panels;
 mod tech_tree;
 mod theme;
 
@@ -60,6 +61,7 @@ pub enum InspectorTab {
     Space,
     Events,
     Chronicle,
+    Systems,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -209,6 +211,7 @@ pub struct GenesisApp {
     tech_tree: tech_tree::TechTreeState,
     tech_notice: Option<String>,
     tech_notice_error: bool,
+    systems: systems_panels::SystemsState,
 
     /// Procedural, runtime-synthesized audio. Stays silent and harmless when
     /// no output device exists.
@@ -341,6 +344,7 @@ impl GenesisApp {
             tech_tree: tech_tree::TechTreeState::default(),
             tech_notice: None,
             tech_notice_error: false,
+            systems: systems_panels::SystemsState::default(),
             audio,
         };
         crate::startup_log("app new: complete");
@@ -382,6 +386,7 @@ impl GenesisApp {
         self.follow_selected_being = false;
         self.menu_preview_seed = seed;
         self.inspector_tab = InspectorTab::Entity;
+        self.systems = systems_panels::SystemsState::default();
         self.tex_dirty_timer = 1.0;
         self.offworld_dirty_timer = 1.0;
         self.save_timer = 0.0;
@@ -518,6 +523,7 @@ impl GenesisApp {
                 self.menu_cfg.seed = self.sim.seed;
                 self.menu_preview_seed = self.sim.seed;
                 self.inspector_tab = InspectorTab::Entity;
+                self.systems = systems_panels::SystemsState::default();
                 self.tex_dirty_timer = 1.0;
                 self.offworld_dirty_timer = 1.0;
                 self.save_timer = 0.0;
@@ -1323,6 +1329,7 @@ impl eframe::App for GenesisApp {
                                             (InspectorTab::Space, "SPACE"),
                                             (InspectorTab::Events, "EVENTS"),
                                             (InspectorTab::Chronicle, "CHRONICLE"),
+                                            (InspectorTab::Systems, "SYSTEMS"),
                                         ] {
                                             if theme::tab(ui, self.inspector_tab == tab, label).clicked() {
                                                 self.inspector_tab = tab;
@@ -1489,6 +1496,7 @@ impl eframe::App for GenesisApp {
                                 InspectorTab::Space => self.draw_space_summary(ui),
                                 InspectorTab::Events => self.draw_events_tab(ui),
                                 InspectorTab::Chronicle => self.draw_chronicle_tab(ui),
+                                InspectorTab::Systems => self.draw_systems_tab(ui),
                             }
                         }
                     }
@@ -4565,6 +4573,10 @@ impl GenesisApp {
             }
         }
         ui.add_space(10.0);
+    }
+
+    fn draw_systems_tab(&mut self, ui: &mut egui::Ui) {
+        systems_panels::show(ui, &mut self.sim, &mut self.systems, &mut self.overlay);
     }
 
     fn draw_chronicle_tab(&mut self, ui: &mut egui::Ui) {
