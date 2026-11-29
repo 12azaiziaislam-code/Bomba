@@ -953,9 +953,14 @@ pub(crate) fn packed_frame_uv(
 // cultures = 160 frames) rather than multiplying the 1056-frame building grid
 // by six. The stage sheet is only 512 x 352 (176 cells, 16 spare), and
 // `Complete` borrows the finished building frame so no cell is wasted on it.
-// Humanoids: 384 body/outfit frames (192 outfits x 2 walk frames) + 12 heads
-// + 8 hairs + 64 tools + 8 hats, plus a bounded 23-frame tail for age
-// proportions (3), climate x season garments (16) and disaster residue (4).
+// Humanoids: 768 body/outfit frames (192 outfits x 4 walk frames) + 20 heads
+// (5 face shapes x 4 beard levels) + 12 hairs + 128 tools (4 tiers x 4 roles x
+// carried/empty x 4 walk frames) + 12 role hats, plus a bounded 23-frame tail
+// for age proportions (3), climate x season garments (16) and disaster residue
+// (4). 963 used cells live in a 64 x 16 grid (1024 cells, 61 spare), up from
+// the old 51 x 16 grid (816 cells, 499 used). The extra columns buy the walk
+// cycle without multiplying the outfit matrix or stealing cells from any other
+// sheet; 64 columns also keeps the texture a power-of-two width (1280 px).
 // Details: 23 ground/vegetation frames. Remnants: 2112 ruin frames + 13 props
 // in a dedicated 32 x 67 sheet (2144 cells, 19 spare). Five new textures in
 // total; the finished-building and humanoid sheets keep their exact layouts.
@@ -991,10 +996,10 @@ pub const CONSTRUCTION_SHEET_COLS: usize = 48;
 pub const CONSTRUCTION_SHEET_ROWS: usize = 46;
 pub const CONSTRUCTION_SHEET_FRAMES: usize = CONSTRUCTION_SHEET_COLS * CONSTRUCTION_SHEET_ROWS;
 
-
 // Clothing/outfit matrix. Era tier x region/culture x role x wealth gives 192
 // deterministic outfits, each with its own cut, palette and detailing. The
-// body sheet stores two walk frames per outfit.
+// body sheet stores four walk frames per outfit (contact, passing, contact,
+// passing) so the front-facing cycle has distinct leg and arm phases.
 pub const OUTFIT_ERA_TIERS: usize = 4;
 pub const OUTFIT_CULTURES: usize = 4;
 pub const OUTFIT_ROLES: usize = 4;
@@ -1002,17 +1007,22 @@ pub const OUTFIT_WEALTH_TIERS: usize = 3;
 pub const OUTFIT_VARIANTS: usize =
     OUTFIT_ERA_TIERS * OUTFIT_CULTURES * OUTFIT_ROLES * OUTFIT_WEALTH_TIERS;
 
-pub const HUMAN_BODY_FRAMES: usize = OUTFIT_VARIANTS * 2;
+/// Four-frame front-facing walk: two contact poses and two passing poses.
+pub const HUMAN_WALK_FRAMES: usize = 4;
+pub const HUMAN_BODY_FRAMES: usize = OUTFIT_VARIANTS * HUMAN_WALK_FRAMES;
 pub const HUMAN_HEAD_BASE: usize = HUMAN_BODY_FRAMES;
-/// Four face shapes x three facial-hair levels (clean, moustache/stubble,
-/// full beard).
-pub const HUMAN_HEAD_FRAMES: usize = 12;
+/// Five face shapes (soft oval, square, long, round, angular) x four
+/// facial-hair levels (clean, moustache/stubble, full beard, long beard).
+pub const HUMAN_HEAD_SHAPES: usize = 5;
+pub const HUMAN_BEARD_STYLES: usize = 4;
+pub const HUMAN_HEAD_FRAMES: usize = HUMAN_HEAD_SHAPES * HUMAN_BEARD_STYLES;
 pub const HUMAN_HAIR_BASE: usize = HUMAN_HEAD_BASE + HUMAN_HEAD_FRAMES;
-pub const HUMAN_HAIR_FRAMES: usize = 8;
+pub const HUMAN_HAIR_FRAMES: usize = 12;
 pub const HUMAN_TOOL_BASE: usize = HUMAN_HAIR_BASE + HUMAN_HAIR_FRAMES;
-pub const HUMAN_TOOL_FRAMES: usize = 4 * 4 * 2 * 2;
+/// 4 eras x 4 roles x (tool, no tool) x 4 synchronized walk frames.
+pub const HUMAN_TOOL_FRAMES: usize = 4 * 4 * 2 * HUMAN_WALK_FRAMES;
 pub const HUMAN_HAT_BASE: usize = HUMAN_TOOL_BASE + HUMAN_TOOL_FRAMES;
-pub const HUMAN_HAT_FRAMES: usize = 8;
+pub const HUMAN_HAT_FRAMES: usize = 12;
 /// Age-proportion overlays: child, adult, elder.
 pub const HUMAN_AGE_BASE: usize = HUMAN_HAT_BASE + HUMAN_HAT_FRAMES;
 pub const HUMAN_AGE_FRAMES: usize = AGE_VARIANT_FRAMES;
@@ -1027,7 +1037,7 @@ pub const HUMAN_SHEET_FRAMES: usize = HUMAN_DISASTER_BASE + HUMAN_DISASTER_FRAME
 pub const HUMAN_OUTFIT_TAIL_FRAMES: usize = HUMAN_SHEET_FRAMES - HUMAN_HAT_BASE - HUMAN_HAT_FRAMES;
 pub const HUMAN_CELL_W: usize = 20;
 pub const HUMAN_CELL_H: usize = 24;
-pub const HUMAN_SHEET_COLS: usize = 51;
+pub const HUMAN_SHEET_COLS: usize = 64;
 pub const HUMAN_SHEET_ROWS: usize = 16;
 
 pub const DETAIL_CELL_W: usize = 16;
@@ -1346,7 +1356,6 @@ fn remnant_frame_index(kind: RemnantSprite) -> usize {
     REMNANT_BASE + kind.index()
 }
 
-
 #[inline]
 fn era_visual_tier(era: TechEra) -> usize {
     match era {
@@ -1370,13 +1379,15 @@ fn humanoid_body_index(
     wealth: WealthTier,
     frame: usize,
 ) -> usize {
-    ((((tier.min(3) * 4 + culture_index(cult)) * 4 + role_index(role)) * 3 + wealth.index()) * 2)
-        + (frame & 1)
+    ((((tier.min(3) * 4 + culture_index(cult)) * 4 + role_index(role)) * 3 + wealth.index())
+        * HUMAN_WALK_FRAMES)
+        + (frame % HUMAN_WALK_FRAMES)
 }
 
 #[inline]
 fn humanoid_tool_index(tier: usize, role: CitizenRole, has_tool: bool, frame: usize) -> usize {
-    (((tier.min(3) * 4 + role_index(role)) * 2 + usize::from(has_tool)) * 2) + (frame & 1)
+    (((tier.min(3) * 4 + role_index(role)) * 2 + usize::from(has_tool)) * HUMAN_WALK_FRAMES)
+        + (frame % HUMAN_WALK_FRAMES)
 }
 
 #[inline]
@@ -1389,34 +1400,46 @@ fn humanoid_hat_index(era: TechEra, role: CitizenRole, wealth: WealthTier) -> Op
     match role {
         CitizenRole::Builder => {
             if tier >= 3 {
-                Some(0)
+                Some(0) // hard hat with lamp
+            } else if tier >= 2 {
+                Some(1) // leather work cap
             } else if tier >= 1 {
                 Some(1)
             } else {
-                None
+                Some(8) // stone-age leather hood
             }
         }
         CitizenRole::Forager => {
-            if tier >= 1 {
+            if tier >= 3 {
+                Some(7) // ranger's wide brim
+            } else if tier >= 2 {
                 Some(if wealth == WealthTier::Wealthy { 7 } else { 2 })
+            } else if tier >= 1 {
+                Some(2) // straw field hat
+            } else if wealth == WealthTier::Wealthy {
+                Some(9) // fur trapper hood
             } else {
-                None
+                None // stone-age foragers stay bareheaded
             }
         }
         CitizenRole::Scholar => {
-            if tier >= 2 {
-                Some(3)
+            if tier >= 3 {
+                Some(10) // mortarboard
+            } else if tier >= 2 {
+                Some(3) // scholar cap
             } else if tier >= 1 {
-                Some(4)
+                Some(11) // laurel circlet
             } else {
                 None
             }
         }
         CitizenRole::Healer => {
             if tier >= 3 {
-                Some(5)
+                Some(5) // modern clinic cap
+            } else if tier >= 2 {
+                Some(4) // soft physician's cap
             } else {
-                Some(4)
+                Some(6) // herb wreath
             }
         }
     }
@@ -1433,11 +1456,7 @@ pub fn humanoid_tool_slot(era: TechEra, role: CitizenRole, has_tool: bool) -> us
 /// Atlas-slot lookup used by [`SpriteAtlas::humanoid_hat`]. See
 /// [`humanoid_tool_slot`] for why this is public.
 #[inline]
-pub fn humanoid_hat_slot(
-    era: TechEra,
-    role: CitizenRole,
-    wealth: WealthTier,
-) -> Option<usize> {
+pub fn humanoid_hat_slot(era: TechEra, role: CitizenRole, wealth: WealthTier) -> Option<usize> {
     humanoid_hat_index(era, role, wealth)
 }
 
@@ -1545,7 +1564,7 @@ pub fn select_outfit(
 }
 
 /// Exposed outfit index (0..OUTFIT_VARIANTS) for callers that need a stable
-/// catalog id. The two walk frames of an outfit share this index; use
+/// catalog id. The four walk frames of an outfit share this index; use
 /// `humanoid_body_index` when a specific packed-sheet frame is required.
 #[inline]
 pub fn outfit_index(
@@ -1554,34 +1573,16 @@ pub fn outfit_index(
     role: CitizenRole,
     wealth: WealthTier,
 ) -> usize {
-    humanoid_body_index(era_visual_tier(era), cult, role, wealth, 0) / 2
+    humanoid_body_index(era_visual_tier(era), cult, role, wealth, 0) / HUMAN_WALK_FRAMES
 }
 
-fn clothing_culture_palette(
-    cult: CultureStyle,
-) -> ([u8; 4], [u8; 4], [u8; 4]) {
+fn clothing_culture_palette(cult: CultureStyle) -> ([u8; 4], [u8; 4], [u8; 4]) {
     // (main cloth, accent cloth, exposed skin)
     match cult {
-        CultureStyle::Timberland => (
-            rgba(86, 132, 78),
-            rgba(174, 132, 74),
-            rgba(222, 178, 144),
-        ),
-        CultureStyle::Sunstone => (
-            rgba(208, 164, 92),
-            rgba(198, 88, 58),
-            rgba(186, 128, 86),
-        ),
-        CultureStyle::Verdant => (
-            rgba(96, 158, 104),
-            rgba(222, 190, 78),
-            rgba(206, 154, 114),
-        ),
-        CultureStyle::Highland => (
-            rgba(94, 126, 166),
-            rgba(224, 214, 196),
-            rgba(236, 202, 180),
-        ),
+        CultureStyle::Timberland => (rgba(86, 132, 78), rgba(174, 132, 74), rgba(222, 178, 144)),
+        CultureStyle::Sunstone => (rgba(208, 164, 92), rgba(198, 88, 58), rgba(186, 128, 86)),
+        CultureStyle::Verdant => (rgba(96, 158, 104), rgba(222, 190, 78), rgba(206, 154, 114)),
+        CultureStyle::Highland => (rgba(94, 126, 166), rgba(224, 214, 196), rgba(236, 202, 180)),
     }
 }
 
@@ -1593,8 +1594,7 @@ fn outfit_spec(
 ) -> OutfitSpec {
     let tier = tier.min(OUTFIT_ERA_TIERS - 1);
     let wealth_i = wealth.index();
-    let index = ((tier * OUTFIT_CULTURES + culture_index(cult)) * OUTFIT_ROLES
-        + role_index(role))
+    let index = ((tier * OUTFIT_CULTURES + culture_index(cult)) * OUTFIT_ROLES + role_index(role))
         * OUTFIT_WEALTH_TIERS
         + wealth_i;
     let combo_key = index as u64;
@@ -1696,8 +1696,7 @@ fn outfit_spec(
         detail,
         long_sleeve: matches!(garment, GarmentKind::Robe | GarmentKind::Coat)
             || matches!(role, CitizenRole::Scholar | CitizenRole::Healer),
-        cape: wealth == WealthTier::Wealthy
-            && (tier >= 1 || cult == CultureStyle::Highland),
+        cape: wealth == WealthTier::Wealthy && (tier >= 1 || cult == CultureStyle::Highland),
         pauldron: role == CitizenRole::Builder && tier >= 2,
         sash: matches!(cult, CultureStyle::Sunstone | CultureStyle::Verdant),
         satchel: matches!(role, CitizenRole::Forager | CitizenRole::Healer),
@@ -1783,8 +1782,7 @@ impl SpriteAtlas {
             crate::ui::outfit_variants::OUTFIT_ATLAS_FRAMES
         );
         debug_assert!(
-            HUMAN_OUTFIT_TAIL_FRAMES
-                <= crate::ui::outfit_variants::OUTFIT_ATLAS_FRAME_BUDGET
+            HUMAN_OUTFIT_TAIL_FRAMES <= crate::ui::outfit_variants::OUTFIT_ATLAS_FRAME_BUDGET
         );
         debug_assert!(GroundDetail::ALL.len() <= DETAIL_SHEET_FRAMES);
         debug_assert_eq!(RUIN_FRAMES, 2112);
@@ -1804,10 +1802,10 @@ impl SpriteAtlas {
         let species_list = Species::ALL;
         let mut wildlife = Vec::with_capacity(species_list.len());
         for (si, &sp) in species_list.iter().enumerate() {
-            let f0 = make_animal_sprite(sp, 0, creature_outline)
-                .to_texture(ctx, &format!("w_{}_0", si));
-            let f1 = make_animal_sprite(sp, 1, creature_outline)
-                .to_texture(ctx, &format!("w_{}_1", si));
+            let f0 =
+                make_animal_sprite(sp, 0, creature_outline).to_texture(ctx, &format!("w_{}_0", si));
+            let f1 =
+                make_animal_sprite(sp, 1, creature_outline).to_texture(ctx, &format!("w_{}_1", si));
             wildlife.push([f0, f1]);
         }
 
@@ -1945,7 +1943,10 @@ impl SpriteAtlas {
 
     pub fn wildlife_tex(&self, sp: Species, frame: usize) -> &TextureHandle {
         let idx = sp.index();
-        debug_assert!(idx < self.wildlife.len(), "wildlife atlas cell out of range");
+        debug_assert!(
+            idx < self.wildlife.len(),
+            "wildlife atlas cell out of range"
+        );
         &self.wildlife[idx.min(self.wildlife.len() - 1)][frame % 2]
     }
 
@@ -2037,9 +2038,7 @@ impl SpriteAtlas {
         let cult = ALL_CULTURES[culture % ALL_CULTURES.len()];
         let wealth = WealthTier::ALL[wealth % WealthTier::ALL.len()];
         match stage {
-            BuildingStage::Complete => {
-                self.building_variant_explicit(kind, material, cult, wealth)
-            }
+            BuildingStage::Complete => self.building_variant_explicit(kind, material, cult, wealth),
             _ => {
                 let family = ConstructionFamily::from_material(material);
                 self.construction_stages
@@ -2126,13 +2125,10 @@ impl SpriteAtlas {
     }
 
     /// Climate palette x season garment (coat, cloak, shawl or light vest).
-    pub fn humanoid_garment(
-        &self,
-        climate: ClimateBand,
-        season: Season,
-    ) -> SpriteFrame<'_> {
+    pub fn humanoid_garment(&self, climate: ClimateBand, season: Season) -> SpriteFrame<'_> {
         self.humanoid_parts.frame(
-            HUMAN_GARMENT_BASE + humanoid_garment_index(climate, season).min(HUMAN_GARMENT_FRAMES - 1),
+            HUMAN_GARMENT_BASE
+                + humanoid_garment_index(climate, season).min(HUMAN_GARMENT_FRAMES - 1),
         )
     }
 
@@ -2197,14 +2193,12 @@ impl SpriteAtlas {
     /// feed a monotonically increasing animation counter without checking the
     /// loop length.
     pub fn flame_frame(&self, size: FlameSize, frame: usize) -> SpriteFrame<'_> {
-        self.fire
-            .frame(size.base() + frame % size.frame_count())
+        self.fire.frame(size.base() + frame % size.frame_count())
     }
 
     /// Forest canopy burning: dark crown below, flames wrapping the foliage.
     pub fn crown_fire_frame(&self, frame: usize) -> SpriteFrame<'_> {
-        self.fire
-            .frame(CROWN_FIRE_BASE + frame % CROWN_FIRE_FRAMES)
+        self.fire.frame(CROWN_FIRE_BASE + frame % CROWN_FIRE_FRAMES)
     }
 
     /// Low grass/scrub fire: short tongues hugging the ground.
@@ -2225,8 +2219,7 @@ impl SpriteAtlas {
 
     /// Glowing coal bed left behind by a burnt-out flame.
     pub fn ember_bed_frame(&self, frame: usize) -> SpriteFrame<'_> {
-        self.fire
-            .frame(EMBER_BED_BASE + frame % EMBER_BED_FRAMES)
+        self.fire.frame(EMBER_BED_BASE + frame % EMBER_BED_FRAMES)
     }
 
     /// Burnt-ground overlay for a `Planet::char` byte. Returns `None` at zero
@@ -3906,9 +3899,8 @@ fn build_construction_stage_sheet(ctx: &egui::Context, outline: [u8; 4]) -> Spri
                 for &cult in &ALL_CULTURES {
                     for &wealth in &WealthTier::ALL {
                         let idx = construction_frame_index(stage, kind, family, cult, wealth);
-                        let canvas = make_construction_stage(
-                            stage, kind, family, cult, wealth, outline,
-                        );
+                        let canvas =
+                            make_construction_stage(stage, kind, family, cult, wealth, outline);
                         blit_cell(
                             &mut data,
                             width,
@@ -3953,10 +3945,8 @@ fn build_remnant_sheet(ctx: &egui::Context, outline: [u8; 4]) -> SpriteSheet {
                 let cult = ruin_tone_culture(tone);
                 for &cause in &RuinCause::ALL {
                     for decay in 0..RUIN_DECAY_LEVELS {
-                        let idx =
-                            ruin_frame_index(kind, material, cult, decay as u8, cause);
-                        let canvas =
-                            make_ruin(kind, material, cult, decay as u8, cause, outline);
+                        let idx = ruin_frame_index(kind, material, cult, decay as u8, cause);
+                        let canvas = make_ruin(kind, material, cult, decay as u8, cause, outline);
                         blit_cell(
                             &mut data,
                             width,
@@ -4012,7 +4002,7 @@ fn build_humanoid_part_data(outline: [u8; 4]) -> (Vec<u8>, usize, usize) {
                 CitizenRole::Healer,
             ] {
                 for &wealth in &WealthTier::ALL {
-                    for frame in 0..2 {
+                    for frame in 0..HUMAN_WALK_FRAMES {
                         let idx = humanoid_body_index(tier, cult, role, wealth, frame);
                         let canvas =
                             make_humanoid_body_layer(tier, cult, role, wealth, frame, outline);
@@ -4062,7 +4052,7 @@ fn build_humanoid_part_data(outline: [u8; 4]) -> (Vec<u8>, usize, usize) {
             CitizenRole::Healer,
         ] {
             for has_tool in [false, true] {
-                for frame in 0..2 {
+                for frame in 0..HUMAN_WALK_FRAMES {
                     let idx = HUMAN_TOOL_BASE + humanoid_tool_index(tier, role, has_tool, frame);
                     let canvas = make_humanoid_tool_layer(tier, role, has_tool, frame, outline);
                     blit_cell(
@@ -4651,7 +4641,13 @@ fn draw_cooling_tower(c: &mut PixelCanvas, x: i32, y: i32, w: i32, h: i32, pal: 
         let waist = (t * std::f32::consts::PI).sin() * 0.30;
         let half = (w as f32 * 0.5 * (1.0 - waist)).round() as i32;
         let cx = x + w / 2;
-        c.fill_rect(cx - half, y + i, half * 2, 1, mix(pal.wall_light, pal.metal, 0.22));
+        c.fill_rect(
+            cx - half,
+            y + i,
+            half * 2,
+            1,
+            mix(pal.wall_light, pal.metal, 0.22),
+        );
     }
     c.fill_rect(x + 1, y, w - 2, 1, shade(pal.wall_light, 1.10));
     c.fill_rect(x + 2, y + h - 1, w - 4, 1, shade(pal.stone, 0.74));
@@ -4784,8 +4780,22 @@ fn draw_hide_tent(
     let apex_y = base_y - height;
 
     // Poles first so their tips read above the canopy.
-    px_line(c, cx, apex_y - 4, cx - half_w - 3, base_y + 1, pal.wood_dark);
-    px_line(c, cx, apex_y - 4, cx + half_w + 3, base_y + 1, pal.wood_dark);
+    px_line(
+        c,
+        cx,
+        apex_y - 4,
+        cx - half_w - 3,
+        base_y + 1,
+        pal.wood_dark,
+    );
+    px_line(
+        c,
+        cx,
+        apex_y - 4,
+        cx + half_w + 3,
+        base_y + 1,
+        pal.wood_dark,
+    );
 
     for i in 0..height {
         let y = apex_y + i;
@@ -4821,14 +4831,27 @@ fn draw_hide_tent(
         let dh = (height as f32 * 0.42) as i32;
         for i in 0..dh {
             let half = (i as f32 / dh.max(1) as f32 * 2.4) as i32;
-            c.fill_rect(cx - half, base_y - dh + i, half * 2 + 1, 1, rgba(44, 34, 28));
+            c.fill_rect(
+                cx - half,
+                base_y - dh + i,
+                half * 2 + 1,
+                1,
+                rgba(44, 34, 28),
+            );
         }
         c.fill_rect(cx + 2, base_y - dh, 2, 3, light);
     }
 }
 
 /// Rounded brush/twig dome shelter.
-fn draw_brush_hut(c: &mut PixelCanvas, cx: i32, base_y: i32, r: i32, h: i32, pal: &BuildingPalette) {
+fn draw_brush_hut(
+    c: &mut PixelCanvas,
+    cx: i32,
+    base_y: i32,
+    r: i32,
+    h: i32,
+    pal: &BuildingPalette,
+) {
     for i in 0..h {
         let t = (i as f32 + 1.0) / h.max(1) as f32;
         let half = (r as f32 * (t * std::f32::consts::FRAC_PI_2).sin()).round() as i32;
@@ -4854,7 +4877,14 @@ fn draw_lean_to(c: &mut PixelCanvas, cx: i32, base_y: i32, w: i32, h: i32, pal: 
     }
     let top_x = left - (h - 1) / 3;
     px_line(c, top_x, base_y - h, left + 1, base_y, pal.wood_dark);
-    px_line(c, top_x + w - 1, base_y - h, left + w, base_y, pal.wood_dark);
+    px_line(
+        c,
+        top_x + w - 1,
+        base_y - h,
+        left + w,
+        base_y,
+        pal.wood_dark,
+    );
     c.fill_rect(top_x - 1, base_y - h - 1, 3, 1, pal.wood);
     c.fill_rect(top_x + w - 2, base_y - h - 1, 3, 1, pal.wood);
     // Pegged windward edge.
@@ -4869,7 +4899,13 @@ fn draw_dugout(c: &mut PixelCanvas, cx: i32, base_y: i32, pal: &BuildingPalette)
     for i in 0..7 {
         let half = 9 - (i * i) / 12;
         let y = base_y - 7 + i;
-        c.fill_rect(cx - half, y, half * 2 + 1, 1, shade(pal.wall, 0.88 - i as f32 * 0.02));
+        c.fill_rect(
+            cx - half,
+            y,
+            half * 2 + 1,
+            1,
+            shade(pal.wall, 0.88 - i as f32 * 0.02),
+        );
     }
     for x in (cx - 9..cx + 10).step_by(2) {
         c.set(x, base_y, pal.stone);
@@ -4885,7 +4921,15 @@ fn draw_fire_pit(c: &mut PixelCanvas, cx: i32, base_y: i32, pal: &BuildingPalett
         let a = i as f32 / 12.0 * std::f32::consts::TAU;
         let x = cx + (a.cos() * r as f32) as i32;
         let y = base_y + (a.sin() * (r as f32 * 0.55)) as i32;
-        c.set(x, y, if i % 2 == 0 { pal.stone } else { shade(pal.stone, 0.74) });
+        c.set(
+            x,
+            y,
+            if i % 2 == 0 {
+                pal.stone
+            } else {
+                shade(pal.stone, 0.74)
+            },
+        );
     }
     c.fill_rect(cx - r + 1, base_y - 1, r * 2 - 1, 2, rgba(64, 50, 40));
     c.fill_rect(cx - 4, base_y - 2, 9, 1, pal.wood);
@@ -4911,11 +4955,7 @@ fn draw_drying_rack(
     c.fill_rect(x, base_y - h, w + 1, 1, pal.wood);
     for k in 0..(w / 3).max(1) {
         let sx = x + 2 + k * 3;
-        let col = if herbs {
-            pal.leaf
-        } else {
-            rgba(154, 72, 58)
-        };
+        let col = if herbs { pal.leaf } else { rgba(154, 72, 58) };
         c.fill_rect(sx, base_y - h + 1, 2, 4 + (k % 2) as i32, col);
         if herbs {
             c.set(sx, base_y - h + 6 + (k % 2) as i32, shade(col, 1.2));
@@ -4940,7 +4980,17 @@ fn draw_stone_ring(c: &mut PixelCanvas, cx: i32, cy: i32, r: i32, pal: &Building
         let a = i as f32 / 14.0 * std::f32::consts::TAU;
         let x = cx + (a.cos() * r as f32) as i32;
         let y = cy + (a.sin() * (r as f32 * 0.5)) as i32;
-        c.fill_rect(x, y, 2, 1, if i % 3 == 0 { shade(pal.stone, 1.1) } else { pal.stone });
+        c.fill_rect(
+            x,
+            y,
+            2,
+            1,
+            if i % 3 == 0 {
+                shade(pal.stone, 1.1)
+            } else {
+                pal.stone
+            },
+        );
     }
 }
 
@@ -4961,7 +5011,17 @@ fn draw_cairn(c: &mut PixelCanvas, cx: i32, base_y: i32, pal: &BuildingPalette) 
     for row in 0..4 {
         let half = 5 - row;
         let y = base_y - 2 - row * 2;
-        c.fill_rect(cx - half, y, half * 2 + 1, 2, if row % 2 == 0 { pal.stone } else { shade(pal.stone, 0.84) });
+        c.fill_rect(
+            cx - half,
+            y,
+            half * 2 + 1,
+            2,
+            if row % 2 == 0 {
+                pal.stone
+            } else {
+                shade(pal.stone, 0.84)
+            },
+        );
     }
     c.fill_rect(cx - 1, base_y - 11, 3, 1, pal.stone);
 }
@@ -4990,14 +5050,27 @@ fn draw_charm_pole(c: &mut PixelCanvas, x: i32, base_y: i32, pal: &BuildingPalet
 }
 
 /// Hide awning on four poles: the first market / meeting shelter.
-fn draw_hide_awning(c: &mut PixelCanvas, cx: i32, base_y: i32, w: i32, h: i32, pal: &BuildingPalette) {
+fn draw_hide_awning(
+    c: &mut PixelCanvas,
+    cx: i32,
+    base_y: i32,
+    w: i32,
+    h: i32,
+    pal: &BuildingPalette,
+) {
     let left = cx - w / 2;
     c.fill_rect(left, base_y - 3, 1, 3, pal.wood_dark);
     c.fill_rect(left + w - 1, base_y - 3, 1, 3, pal.wood_dark);
     c.fill_rect(left + 1, base_y - h, 1, h - 2, pal.wood_dark);
     c.fill_rect(left + w - 2, base_y - h, 1, h - 2, pal.wood_dark);
     for i in 0..4 {
-        c.fill_rect(left + i, base_y - h - 1 + i, w - i * 2, 1, if i % 2 == 0 { pal.wall } else { pal.wall_dark });
+        c.fill_rect(
+            left + i,
+            base_y - h - 1 + i,
+            w - i * 2,
+            1,
+            if i % 2 == 0 { pal.wall } else { pal.wall_dark },
+        );
     }
     for k in 0..(w / 4).max(1) {
         c.fill_rect(left + 2 + k * 4, base_y - h + 4, 2, 3, pal.accent);
@@ -5086,7 +5159,13 @@ fn draw_wattle_hut(
     }
     clad_walls(c, pal.wall, pal, material, seed);
     // Dark base course of packed earth.
-    c.fill_rect(cx - half_w, base_y - 1, half_w * 2 + 1, 1, shade(pal.stone, 0.78));
+    c.fill_rect(
+        cx - half_w,
+        base_y - 1,
+        half_w * 2 + 1,
+        1,
+        shade(pal.stone, 0.78),
+    );
 
     let eave_y = base_y - wall_h + 1;
     for i in 0..roof_h {
@@ -5145,12 +5224,25 @@ fn draw_well(c: &mut PixelCanvas, x: i32, base_y: i32, pal: &BuildingPalette) {
 }
 
 /// Thatched market stall with a plank counter and produce baskets.
-fn draw_market_stall(c: &mut PixelCanvas, x: i32, base_y: i32, w: i32, pal: &BuildingPalette, thatch: bool) {
+fn draw_market_stall(
+    c: &mut PixelCanvas,
+    x: i32,
+    base_y: i32,
+    w: i32,
+    pal: &BuildingPalette,
+    thatch: bool,
+) {
     c.fill_rect(x, base_y - 7, 1, 7, pal.wood_dark);
     c.fill_rect(x + w, base_y - 7, 1, 7, pal.wood_dark);
     let roof = if thatch { pal.roof } else { pal.wall };
     for i in 0..3 {
-        c.fill_rect(x - 1 + i, base_y - 11 + i, w + 3 - i * 2, 1, if i % 2 == 0 { roof } else { shade(roof, 0.86) });
+        c.fill_rect(
+            x - 1 + i,
+            base_y - 11 + i,
+            w + 3 - i * 2,
+            1,
+            if i % 2 == 0 { roof } else { shade(roof, 0.86) },
+        );
     }
     c.fill_rect(x, base_y - 4, w + 1, 1, pal.wood);
     c.fill_rect(x + 1, base_y - 3, w - 1, 3, shade(pal.wood, 0.86));
@@ -5769,16 +5861,8 @@ fn member_cols(pal: &BuildingPalette, family: ConstructionFamily) -> ([u8; 4], [
             mix(pal.wood, rgba(220, 176, 118), 0.45),
             pal.wood_dark,
         ),
-        ConstructionFamily::Masonry => (
-            pal.stone,
-            shade(pal.stone, 1.16),
-            shade(pal.stone, 0.68),
-        ),
-        ConstructionFamily::Steel => (
-            pal.metal,
-            shade(pal.metal, 1.18),
-            shade(pal.metal, 0.66),
-        ),
+        ConstructionFamily::Masonry => (pal.stone, shade(pal.stone, 1.16), shade(pal.stone, 0.68)),
+        ConstructionFamily::Steel => (pal.metal, shade(pal.metal, 1.18), shade(pal.metal, 0.66)),
     }
 }
 
@@ -5798,9 +5882,7 @@ fn make_construction_stage(
     let sc = stage_colors(&pal, family);
     match stage {
         BuildingStage::Plot => draw_stage_plot(&mut c, &profile, &pal, family, &sc),
-        BuildingStage::Foundation => {
-            draw_stage_foundation(&mut c, &profile, &pal, family, &sc)
-        }
+        BuildingStage::Foundation => draw_stage_foundation(&mut c, &profile, &pal, family, &sc),
         BuildingStage::Frame => draw_stage_frame(&mut c, &profile, &pal, family, &sc),
         BuildingStage::Walls => draw_stage_walls(&mut c, &profile, &pal, family, &sc),
         BuildingStage::Roof => draw_stage_roof(&mut c, &profile, &pal, family, &sc),
@@ -5884,7 +5966,12 @@ fn draw_stage_sill(
 
 /// Door and window holes are painted as dark interiors, not holes, so the
 /// stage reads as a building under construction rather than lace.
-fn draw_stage_openings(c: &mut PixelCanvas, p: &StageProfile, pal: &BuildingPalette, family: ConstructionFamily) {
+fn draw_stage_openings(
+    c: &mut PixelCanvas,
+    p: &StageProfile,
+    pal: &BuildingPalette,
+    family: ConstructionFamily,
+) {
     let interior = rgba(38, 33, 30);
     let casing = match family {
         ConstructionFamily::Wood => pal.wood_dark,
@@ -6437,7 +6524,13 @@ fn draw_rect_foundation(
             }
             // Timber sill on the stones, ends proud of the footprint.
             c.fill_rect(x - 1, y - 1, w + 2, 2, pal.wood);
-            c.fill_rect(x - 1, y - 1, w + 2, 1, mix(pal.wood, rgba(214, 170, 112), 0.35));
+            c.fill_rect(
+                x - 1,
+                y - 1,
+                w + 2,
+                1,
+                mix(pal.wood, rgba(214, 170, 112), 0.35),
+            );
             c.fill_rect(x - 1, y, w + 2, 1, pal.wood_dark);
             c.fill_rect(x, y - 4, 2, 3, pal.wood_dark);
             c.fill_rect(x + w - 2, y - 4, 2, 3, pal.wood_dark);
@@ -6724,7 +6817,13 @@ fn draw_dome_foundation(
     let y = (p.body.bottom() - 4).max(19);
     // Circular ring footing under the future dome.
     c.fill_rect(p.body.x, y, p.body.w, 4, sc.dirt_dark);
-    c.fill_rect(p.body.x + 1, y + 1, p.body.w - 2, 2, shade(sc.dirt_dark, 0.74));
+    c.fill_rect(
+        p.body.x + 1,
+        y + 1,
+        p.body.w - 2,
+        2,
+        shade(sc.dirt_dark, 0.74),
+    );
     let ring = ring_points(14, y + 2, 9, 2, 16);
     match family {
         ConstructionFamily::Wood => {
@@ -6801,10 +6900,30 @@ fn draw_gable_frame(
     // Rafters first so posts and plate sit in front.
     draw_line(c, cx, p.ridge_y, p.body.x - 1, p.eave_y, dark);
     draw_line(c, cx, p.ridge_y, p.body.right(), p.eave_y, dark);
-    draw_line(c, cx - half / 2, (p.ridge_y + p.eave_y) / 2, p.body.x, p.eave_y, member);
-    draw_line(c, cx + half / 2, (p.ridge_y + p.eave_y) / 2, p.body.right(), p.eave_y, member);
+    draw_line(
+        c,
+        cx - half / 2,
+        (p.ridge_y + p.eave_y) / 2,
+        p.body.x,
+        p.eave_y,
+        member,
+    );
+    draw_line(
+        c,
+        cx + half / 2,
+        (p.ridge_y + p.eave_y) / 2,
+        p.body.right(),
+        p.eave_y,
+        member,
+    );
     c.fill_rect(cx - 1, p.ridge_y, 3, 1, member);
-    c.fill_rect(cx, p.ridge_y + 1, 1, (p.eave_y - p.ridge_y - 1).max(1), member);
+    c.fill_rect(
+        cx,
+        p.ridge_y + 1,
+        1,
+        (p.eave_y - p.ridge_y - 1).max(1),
+        member,
+    );
 
     let cottage = [p.body.x + 2, p.body.right() - 4];
     let manor = [
@@ -6828,8 +6947,22 @@ fn draw_gable_frame(
     frame_posts(c, p, pal, family, posts);
     draw_beam(c, p.body.x, p.eave_y - 2, p.body.w + 1, family, pal);
     // Diagonal braces from the corner posts to the plate.
-    draw_line(c, p.body.x + 3, 16, p.body.x + p.body.w / 3, p.eave_y - 1, dark);
-    draw_line(c, p.body.right() - 4, 16, p.body.x + (p.body.w * 2) / 3, p.eave_y - 1, dark);
+    draw_line(
+        c,
+        p.body.x + 3,
+        16,
+        p.body.x + p.body.w / 3,
+        p.eave_y - 1,
+        dark,
+    );
+    draw_line(
+        c,
+        p.body.right() - 4,
+        16,
+        p.body.x + (p.body.w * 2) / 3,
+        p.eave_y - 1,
+        dark,
+    );
 
     if let Some(t) = p.tower {
         for x in [t.x, t.right() - 2] {
@@ -6870,7 +7003,12 @@ fn draw_barn_frame(
     draw_line(c, cx, p.ridge_y, p.body.x - 1, p.ridge_y + 3, member);
     draw_line(c, cx, p.ridge_y, p.body.right(), p.ridge_y + 3, member);
     c.fill_rect(cx - 1, p.ridge_y, 3, 1, member);
-    for x in [p.body.x + 1, p.body.x + p.body.w / 3, p.body.x + (p.body.w * 2) / 3, p.body.right() - 3] {
+    for x in [
+        p.body.x + 1,
+        p.body.x + p.body.w / 3,
+        p.body.x + (p.body.w * 2) / 3,
+        p.body.right() - 3,
+    ] {
         draw_post(c, x, p.body.y, 24, family, pal, 2);
     }
     draw_beam(c, p.body.x, p.eave_y - 2, p.body.w + 1, family, pal);
@@ -6897,7 +7035,12 @@ fn draw_clinic_frame(
     sc: &StageColors,
 ) {
     let (member, _, _) = member_cols(pal, family);
-    for x in [p.body.x + 1, p.body.x + p.body.w / 3, p.body.x + (p.body.w * 2) / 3, p.body.right() - 3] {
+    for x in [
+        p.body.x + 1,
+        p.body.x + p.body.w / 3,
+        p.body.x + (p.body.w * 2) / 3,
+        p.body.right() - 3,
+    ] {
         draw_post(c, x, p.body.y, 24, family, pal, 2);
     }
     draw_beam(c, p.body.x, p.body.y + 1, p.body.w + 1, family, pal);
@@ -6989,7 +7132,17 @@ fn draw_field_frame(
         ConstructionFamily::Masonry => {
             // Low stone field wall and irrigation channel.
             for x in (4..24).step_by(3) {
-                c.fill_rect(x, 21, 3, 3, if x % 2 == 0 { pal.stone } else { shade(pal.stone, 0.82) });
+                c.fill_rect(
+                    x,
+                    21,
+                    3,
+                    3,
+                    if x % 2 == 0 {
+                        pal.stone
+                    } else {
+                        shade(pal.stone, 0.82)
+                    },
+                );
             }
             c.fill_rect(3, 23, 22, 1, shade(pal.stone, 1.1));
             c.fill_rect(3, 17, 22, 2, rgba(72, 144, 208));
@@ -7127,7 +7280,13 @@ fn draw_rect_walls(
     wall_bay(c, StageRect::new(b.x, b.y, full_w, b.h), pal, family, seed);
     let right_w = b.w - full_w;
     if right_w > 0 {
-        wall_bay(c, StageRect::new(b.x + full_w, b.y + 3, right_w, b.h - 3), pal, family, seed + 5);
+        wall_bay(
+            c,
+            StageRect::new(b.x + full_w, b.y + 3, right_w, b.h - 3),
+            pal,
+            family,
+            seed + 5,
+        );
         // Exposed studs / rebar over the unfinished bay.
         let exposed = if family == ConstructionFamily::Steel {
             pal.metal
@@ -7178,8 +7337,22 @@ fn draw_rect_walls(
             c.fill_rect(d.x - 1, d.y - 1, d.w + 2, d.h + 1, pal.wood_dark);
             c.fill_rect(d.x, d.y, d.w, d.h, pal.wood);
             c.fill_rect(d.cx(), d.y, 1, d.h, pal.wood_dark);
-            draw_line(c, d.x + 1, d.y + d.h - 1, d.cx(), d.y + 1, rgba(238, 232, 214));
-            draw_line(c, d.cx() + 1, d.y + 1, d.right() - 1, d.y + d.h - 1, rgba(238, 232, 214));
+            draw_line(
+                c,
+                d.x + 1,
+                d.y + d.h - 1,
+                d.cx(),
+                d.y + 1,
+                rgba(238, 232, 214),
+            );
+            draw_line(
+                c,
+                d.cx() + 1,
+                d.y + 1,
+                d.right() - 1,
+                d.y + d.h - 1,
+                rgba(238, 232, 214),
+            );
             c.fill_rect(b.x + 2, b.y + 2, 3, 2, rgba(48, 42, 36));
             c.fill_rect(b.x + 2, b.y + 1, 3, 1, pal.wood_dark);
         }
@@ -7201,7 +7374,13 @@ fn draw_rect_walls(
             }
             draw_book(c, 10, 17, pal);
             if let Some(t) = p.tower {
-                wall_bay(c, StageRect::new(t.x, t.bottom() - 4, t.w, 4), pal, family, seed + 9);
+                wall_bay(
+                    c,
+                    StageRect::new(t.x, t.bottom() - 4, t.w, 4),
+                    pal,
+                    family,
+                    seed + 9,
+                );
                 c.fill_rect(t.x + 1, t.bottom() - 5, t.w - 2, 1, pal.wood_dark);
             }
         }
@@ -7217,7 +7396,13 @@ fn draw_rect_walls(
         StageShape::Stall => {
             // Counter, produce and stall posts under the unfinished awning.
             for x in [b.x + 1, b.right() - 2] {
-                c.fill_rect(x, p.ridge_y + 4, 1, b.bottom() - p.ridge_y - 4, pal.wood_dark);
+                c.fill_rect(
+                    x,
+                    p.ridge_y + 4,
+                    1,
+                    b.bottom() - p.ridge_y - 4,
+                    pal.wood_dark,
+                );
             }
             c.fill_rect(b.x + 2, 20, b.w - 4, 1, pal.wood);
             c.fill_rect(b.x + 3, 16, 4, 4, pal.crop_b);
@@ -7301,7 +7486,17 @@ fn draw_field_walls(
         }
         ConstructionFamily::Masonry => {
             for x in (3..25).step_by(3) {
-                c.fill_rect(x, 21, 3, 3, if x % 2 == 0 { pal.stone } else { shade(pal.stone, 0.8) });
+                c.fill_rect(
+                    x,
+                    21,
+                    3,
+                    3,
+                    if x % 2 == 0 {
+                        pal.stone
+                    } else {
+                        shade(pal.stone, 0.8)
+                    },
+                );
             }
             c.fill_rect(3, 23, 22, 1, shade(pal.stone, 1.1));
             c.fill_rect(3, 17, 22, 2, rgba(72, 144, 208));
@@ -7505,7 +7700,11 @@ fn draw_gable_roof(
     for y in ridge..=eave {
         let span = (y - ridge) * half / (eave - ridge).max(1);
         let x0 = cx - span;
-        let col = if (y - ridge) % 2 == 0 { pal.roof_dark } else { pal.roof };
+        let col = if (y - ridge) % 2 == 0 {
+            pal.roof_dark
+        } else {
+            pal.roof
+        };
         c.fill_rect(x0, y, span, 1, col);
         c.set(x0, y, pal.roof_hi);
     }
@@ -7607,7 +7806,13 @@ fn draw_awning_roof(
     c.fill_rect(b.x, p.ridge_y + 7, b.w, 1, pal.wood_dark);
     // Posts and counter.
     for x in [b.x, b.right() - 1] {
-        c.fill_rect(x, p.ridge_y + 4, 1, b.bottom() - p.ridge_y - 4, pal.wood_dark);
+        c.fill_rect(
+            x,
+            p.ridge_y + 4,
+            1,
+            b.bottom() - p.ridge_y - 4,
+            pal.wood_dark,
+        );
     }
     c.fill_rect(b.x + 1, b.bottom() - 4, b.w - 2, 1, pal.wood);
 }
@@ -7625,7 +7830,11 @@ fn draw_round_roof(
         let col = match family {
             ConstructionFamily::Wood => pal.stone,
             ConstructionFamily::Masonry => {
-                if i % 2 == 0 { pal.wall } else { pal.wall_light }
+                if i % 2 == 0 {
+                    pal.wall
+                } else {
+                    pal.wall_light
+                }
             }
             ConstructionFamily::Steel => pal.metal,
         };
@@ -7682,7 +7891,17 @@ fn draw_field_roof(
         ConstructionFamily::Masonry => {
             // Stone-lined irrigation channel with a working sluice.
             for x in (3..25).step_by(3) {
-                c.fill_rect(x, 21, 3, 3, if x % 2 == 0 { pal.stone } else { shade(pal.stone, 0.8) });
+                c.fill_rect(
+                    x,
+                    21,
+                    3,
+                    3,
+                    if x % 2 == 0 {
+                        pal.stone
+                    } else {
+                        shade(pal.stone, 0.8)
+                    },
+                );
             }
             c.fill_rect(3, 18, 22, 3, rgba(58, 96, 122));
             c.fill_rect(3, 18, 22, 2, rgba(72, 144, 208));
@@ -7836,7 +8055,13 @@ fn draw_wealth_trim(
     if wealth >= WealthTier::Comfortable {
         // Gold caps on the sill, door surround and plate.
         c.fill_rect(b.x + 1, b.bottom() - 2, 3.min(b.w), 1, pal.trim);
-        c.fill_rect((b.right() - 4).max(1), b.bottom() - 2, 3.min(b.w), 1, pal.trim);
+        c.fill_rect(
+            (b.right() - 4).max(1),
+            b.bottom() - 2,
+            3.min(b.w),
+            1,
+            pal.trim,
+        );
         if !p.door.is_empty() {
             let d = p.door;
             c.fill_rect(d.x, d.y - 2, d.w, 1, pal.trim);
@@ -8219,8 +8444,6 @@ fn draw_farm_archetype(
     }
 }
 
-
-
 fn draw_clinic_building(
     c: &mut PixelCanvas,
     pal: &BuildingPalette,
@@ -8488,12 +8711,7 @@ fn draw_industrial_factory(
     }
 }
 
-fn draw_industrial_mine(
-    c: &mut PixelCanvas,
-    pal: &BuildingPalette,
-    wealth: WealthTier,
-    seed: u32,
-) {
+fn draw_industrial_mine(c: &mut PixelCanvas, pal: &BuildingPalette, wealth: WealthTier, seed: u32) {
     let material = BuildingMaterial::Stone;
     // Rocky bench the works are cut into.
     c.fill_rect(2, 22, 24, 4, shade(pal.stone, 0.86));
@@ -8624,7 +8842,6 @@ fn draw_industrial_power(
         draw_banner(c, 10, 13, pal);
     }
 }
-
 
 fn draw_lab_building(
     c: &mut PixelCanvas,
@@ -9065,6 +9282,95 @@ fn make_building_overlay_sprite(overlay: BuildingOverlay) -> PixelCanvas {
 
 // --- Humanoid layers --------------------------------------------------------
 
+/// Deterministic four-phase front-facing walk pose. Contacts spread the feet
+/// horizontally; passing frames lift one knee and shorten that leg by a pixel.
+/// Arms counter-swing by one row. No randomness and no sub-pixel offsets, so
+/// consecutive frames cannot jitter.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct WalkPose {
+    left_leg_dx: i32,
+    right_leg_dx: i32,
+    left_lift: i32,
+    right_lift: i32,
+    left_arm_dy: i32,
+    right_arm_dy: i32,
+}
+
+impl WalkPose {
+    #[inline]
+    fn for_frame(frame: usize) -> Self {
+        match frame % HUMAN_WALK_FRAMES {
+            0 => Self {
+                left_leg_dx: -1,
+                right_leg_dx: 1,
+                left_lift: 0,
+                right_lift: 0,
+                left_arm_dy: 1,
+                right_arm_dy: -1,
+            },
+            1 => Self {
+                left_leg_dx: 0,
+                right_leg_dx: 0,
+                left_lift: 1,
+                right_lift: 0,
+                left_arm_dy: 0,
+                right_arm_dy: 0,
+            },
+            2 => Self {
+                left_leg_dx: 1,
+                right_leg_dx: -1,
+                left_lift: 0,
+                right_lift: 0,
+                left_arm_dy: -1,
+                right_arm_dy: 1,
+            },
+            _ => Self {
+                left_leg_dx: 0,
+                right_leg_dx: 0,
+                left_lift: 0,
+                right_lift: 1,
+                left_arm_dy: 0,
+                right_arm_dy: 0,
+            },
+        }
+    }
+
+    /// Hand rows used to keep the carried tool locked to the swinging arm.
+    /// A forager without a tool carries the basket on the right hip.
+    #[inline]
+    fn tool_dy(role: CitizenRole, has_tool: bool, frame: usize) -> i32 {
+        let pose = Self::for_frame(frame);
+        match role {
+            CitizenRole::Forager if has_tool => pose.left_arm_dy,
+            CitizenRole::Forager => pose.right_arm_dy,
+            CitizenRole::Healer => pose.left_arm_dy,
+            CitizenRole::Builder | CitizenRole::Scholar => pose.right_arm_dy,
+        }
+    }
+
+    /// Tiny sideways sway on the two passing frames. Contacts already differ
+    /// vertically, so this keeps all four tool cells distinct without adding
+    /// sub-pixel motion or a repeating two-frame stutter.
+    #[inline]
+    fn tool_dx(role: CitizenRole, has_tool: bool, frame: usize) -> i32 {
+        let left_hand = match role {
+            CitizenRole::Forager => has_tool,
+            CitizenRole::Healer => true,
+            CitizenRole::Builder | CitizenRole::Scholar => false,
+        };
+        let inward = match frame % HUMAN_WALK_FRAMES {
+            1 => 1,
+            3 => -1,
+            _ => 0,
+        };
+        if left_hand {
+            inward
+        } else {
+            -inward
+        }
+    }
+}
+
 fn make_humanoid_body_layer(
     tier: usize,
     cult: CultureStyle,
@@ -9075,7 +9381,7 @@ fn make_humanoid_body_layer(
 ) -> PixelCanvas {
     let mut c = PixelCanvas::new(16, 22);
     let spec = outfit_spec(tier, cult, role, wealth);
-    let step = (frame & 1) as i32;
+    let pose = WalkPose::for_frame(frame);
     let skin = spec.skin;
     let base = spec.base;
     let accent = spec.accent;
@@ -9093,16 +9399,25 @@ fn make_humanoid_body_layer(
         c.set(14, 17, trim);
     }
 
-    // Legs and boots. These stay visible below every hem length.
-    c.fill_rect(5 + step, 15, 2, 5, spec.lower);
-    c.fill_rect(9 - step, 15, 2, 5, spec.lower);
-    c.fill_rect(5 + step, 20, 2, 2, spec.boots);
-    c.fill_rect(9 - step, 20, 2, 2, spec.boots);
-    // Trouser highlight and foot sole give the legs readable depth.
-    c.fill_rect(5 + step, 16, 1, 3, shade(spec.lower, 1.22));
-    c.set(9 - step, 16, shade(spec.lower, 1.12));
-    c.set(5 + step, 21, shade(spec.boots, 0.7));
-    c.set(10 - step, 21, shade(spec.boots, 0.7));
+    // Legs and boots. Contacts widen the stance; passing frames lift one knee
+    // and shorten that leg so the four poses read as a cycle, not a wobble.
+    let left_x = 5 + pose.left_leg_dx;
+    let right_x = 9 + pose.right_leg_dx;
+    let left_len = 5 - pose.left_lift;
+    let right_len = 5 - pose.right_lift;
+    let left_boot_y = 20 - pose.left_lift;
+    let right_boot_y = 20 - pose.right_lift;
+    c.fill_rect(left_x, 15, 2, left_len, spec.lower);
+    c.fill_rect(right_x, 15, 2, right_len, spec.lower);
+    c.fill_rect(left_x, left_boot_y, 2, 2, spec.boots);
+    c.fill_rect(right_x, right_boot_y, 2, 2, spec.boots);
+    // Trouser highlight, knee shadow and foot sole give the legs depth.
+    c.fill_rect(left_x, 16, 1, 3, shade(spec.lower, 1.22));
+    c.set(right_x, 16, shade(spec.lower, 1.12));
+    c.set(left_x + 1, 17, shade(spec.lower, 0.86));
+    c.set(right_x + 1, 18, shade(spec.lower, 0.86));
+    c.set(left_x, left_boot_y + 1, shade(spec.boots, 0.7));
+    c.set(right_x + 1, right_boot_y + 1, shade(spec.boots, 0.7));
 
     // Garment skirt / coat tails.
     match spec.garment {
@@ -9182,20 +9497,21 @@ fn make_humanoid_body_layer(
     // Sleeves and hands. Long sleeves reach the wrist; short sleeves leave a
     // visible skin forearm so the profession read stays clear.
     let sleeve_len = if spec.long_sleeve { 5 } else { 3 };
-    c.fill_rect(2, 10 + step, 2, sleeve_len, base);
-    c.fill_rect(12, 10 + (1 - step), 2, sleeve_len, base);
-    c.set(2, 10 + step, light);
-    c.set(13, 10 + (1 - step), light);
-    let hand_y = 10 + sleeve_len;
-    let lh = hand_y - 1 + step;
-    let rh = hand_y - 1 + (1 - step);
-    c.set(2, lh, skin);
-    c.set(3, lh, skin);
-    c.set(12, rh, skin);
-    c.set(13, rh, skin);
-    // Cuffs.
-    c.set(2, hand_y - 1 + step, trim);
-    c.set(13, hand_y - 1 + (1 - step), trim);
+    let left_arm_y = 10 + pose.left_arm_dy;
+    let right_arm_y = 10 + pose.right_arm_dy;
+    c.fill_rect(2, left_arm_y, 2, sleeve_len, base);
+    c.fill_rect(12, right_arm_y, 2, sleeve_len, base);
+    c.set(2, left_arm_y, light);
+    c.set(13, right_arm_y, light);
+    let left_hand_y = left_arm_y + sleeve_len - 1;
+    let right_hand_y = right_arm_y + sleeve_len - 1;
+    c.set(2, left_hand_y, skin);
+    c.set(3, left_hand_y, skin);
+    c.set(12, right_hand_y, skin);
+    c.set(13, right_hand_y, skin);
+    // Cuffs sit immediately above each hand and travel with the swing.
+    c.set(2, left_hand_y - 1, trim);
+    c.set(13, right_hand_y - 1, trim);
 
     // Culture details layered on the torso.
     match cult {
@@ -9322,62 +9638,118 @@ fn make_humanoid_head_layer(style: usize, outline: [u8; 4]) -> PixelCanvas {
     let cheek = rgba(222, 212, 202);
     let nose = rgba(176, 164, 154);
     let dark = rgba(142, 132, 124);
-    let shape = style % 4;
-    let facial = (style / 4).min(2);
+    let shape = style % HUMAN_HEAD_SHAPES;
+    let facial = (style / HUMAN_HEAD_SHAPES).min(HUMAN_BEARD_STYLES - 1);
 
+    // Five skull/jaw silhouettes. All stop at row 8 so the chin outline can
+    // overlap the body's neck without floating below it.
     match shape {
         0 => {
-            // Soft oval face.
-            c.fill_rect(5, 2, 6, 6, base);
+            // Soft oval face with a tapered chin.
+            c.fill_rect(5, 2, 6, 5, base);
+            c.set(4, 4, shade_col);
+            c.set(11, 4, shade_col);
             c.set(4, 5, shade_col);
             c.set(11, 5, shade_col);
-            c.fill_rect(5, 7, 6, 1, shade_col);
-            c.fill_rect(6, 8, 4, 1, shade_col);
+            c.fill_rect(6, 7, 4, 1, base);
+            c.fill_rect(7, 8, 2, 1, base);
         }
         1 => {
             // Broad, square-jawed face.
             c.fill_rect(5, 2, 6, 6, base);
-            c.fill_rect(5, 7, 6, 2, base);
+            c.fill_rect(5, 8, 6, 1, base);
             c.fill_rect(5, 2, 6, 1, cheek);
             c.set(4, 5, shade_col);
             c.set(11, 5, shade_col);
-            c.fill_rect(6, 8, 4, 1, shade_col);
+            c.set(4, 6, shade_col);
+            c.set(11, 6, shade_col);
         }
         2 => {
-            // Long, narrow face.
-            c.fill_rect(6, 1, 4, 8, base);
-            c.set(5, 4, shade_col);
-            c.set(10, 4, shade_col);
-            c.set(5, 6, shade_col);
-            c.set(10, 6, shade_col);
-            c.fill_rect(6, 8, 4, 1, shade_col);
+            // Long, narrow face with high cheekbones.
+            c.fill_rect(6, 1, 4, 7, base);
+            c.fill_rect(6, 8, 4, 1, base);
+            c.set(5, 3, shade_col);
+            c.set(10, 3, shade_col);
+            c.set(5, 5, shade_col);
+            c.set(10, 5, shade_col);
+            c.set(5, 7, shade_col);
+            c.set(10, 7, shade_col);
+        }
+        3 => {
+            // Round face with wide cheeks and a short chin.
+            c.fill_rect(5, 2, 6, 4, base);
+            c.fill_rect(4, 4, 8, 2, base);
+            c.fill_rect(5, 6, 6, 2, base);
+            c.fill_rect(6, 8, 4, 1, base);
+            c.set(4, 3, cheek);
+            c.set(11, 3, cheek);
+            c.set(4, 5, shade_col);
+            c.set(11, 5, shade_col);
         }
         _ => {
-            // Round face with wide cheeks.
-            c.fill_rect(5, 3, 6, 5, base);
-            c.fill_rect(4, 4, 1, 3, shade_col);
-            c.fill_rect(11, 4, 1, 3, shade_col);
-            c.set(5, 2, shade_col);
-            c.set(10, 2, shade_col);
-            c.fill_rect(6, 8, 4, 1, shade_col);
+            // Angular heart-shaped face: wide brow, pointed chin.
+            c.fill_rect(5, 2, 6, 3, base);
+            c.fill_rect(4, 4, 8, 2, base);
+            c.fill_rect(5, 6, 6, 1, base);
+            c.fill_rect(6, 7, 4, 1, base);
+            c.fill_rect(7, 8, 2, 1, base);
+            c.set(4, 4, shade_col);
+            c.set(11, 4, shade_col);
+            c.set(5, 6, shade_col);
+            c.set(10, 6, shade_col);
         }
     }
 
-    // Ears.
+    // Ears, with an inner shadow pixel.
     c.set(4, 5, shade_col);
     c.set(11, 5, shade_col);
     c.set(4, 6, dark);
     c.set(11, 6, dark);
 
-    // Face: brows, eyes with a bright catchlight, nose and mouth.
+    // Face: shape-specific brows, two-tone eyes, nose and a mouth. The eye
+    // stack (dark pupil over a lighter iris) stays readable at 1x and 8x.
     let eye = rgba(28, 24, 22);
     let iris = rgba(58, 48, 42);
     let brow = rgba(76, 62, 52);
+    let brow_hi = rgba(118, 100, 84);
     let mouth = rgba(112, 76, 70);
-    c.set(6, 3, brow);
-    c.set(9, 3, brow);
-    c.set(5, 3, shade_col);
-    c.set(10, 3, shade_col);
+    match shape {
+        0 => {
+            c.set(6, 3, brow);
+            c.set(9, 3, brow);
+            c.set(5, 3, shade_col);
+            c.set(10, 3, shade_col);
+        }
+        1 => {
+            c.fill_rect(5, 3, 2, 1, brow);
+            c.fill_rect(9, 3, 2, 1, brow);
+            c.set(6, 3, brow_hi);
+        }
+        2 => {
+            // Arched brows: outer pixel one row lower.
+            c.set(5, 3, brow_hi);
+            c.set(6, 3, brow);
+            c.set(9, 3, brow);
+            c.set(10, 3, brow_hi);
+            c.set(5, 4, shade_col);
+            c.set(10, 4, shade_col);
+        }
+        3 => {
+            c.set(6, 3, brow);
+            c.set(9, 3, brow);
+            c.set(5, 2, brow_hi);
+            c.set(10, 2, brow_hi);
+        }
+        _ => {
+            // Angled brow: inner pixel drops toward the nose.
+            c.set(5, 3, brow);
+            c.set(6, 3, brow_hi);
+            c.set(9, 3, brow_hi);
+            c.set(10, 3, brow);
+            c.set(6, 2, shade_col);
+            c.set(9, 2, shade_col);
+        }
+    }
     c.set(6, 4, eye);
     c.set(9, 4, eye);
     c.set(6, 5, iris);
@@ -9387,39 +9759,76 @@ fn make_humanoid_head_layer(style: usize, outline: [u8; 4]) -> PixelCanvas {
     c.set(7, 5, nose);
     c.set(8, 5, nose);
     c.set(7, 6, dark);
-    // Mouth varies per face shape.
-    if shape == 1 {
-        c.fill_rect(6, 7, 4, 1, mouth);
-    } else if shape == 2 {
-        c.set(7, 7, mouth);
-        c.set(8, 7, mouth);
-    } else {
-        c.set(7, 6, mouth);
-        c.set(8, 6, mouth);
+    let mouth_y = match shape {
+        0 => 6,
+        _ => 7,
+    };
+    match shape {
+        0 | 2 => {
+            c.set(7, mouth_y, mouth);
+            c.set(8, mouth_y, mouth);
+        }
+        3 => {
+            c.set(6, 7, shade_col);
+            c.set(7, 7, mouth);
+            c.set(8, 7, mouth);
+            c.set(9, 7, shade_col);
+        }
+        _ => {
+            c.fill_rect(7, mouth_y, 2, 1, mouth);
+        }
     }
 
-    // Facial hair: 0 clean, 1 moustache/stubble, 2 full beard.
+    // Facial hair: clean, moustache/stubble, full beard, long patriarch beard.
     match facial {
+        0 => {}
         1 => {
             let stubble = rgba(150, 138, 128);
-            c.fill_rect(6, 6, 4, 1, rgba(104, 88, 74));
-            c.set(6, 7, stubble);
-            c.set(9, 7, stubble);
+            let moustache = rgba(104, 88, 74);
+            c.fill_rect(6, 6, 4, 1, moustache);
+            c.set(5, 6, stubble);
+            c.set(10, 6, stubble);
+            c.set(5, 7, stubble);
+            c.set(10, 7, stubble);
+            c.set(6, 8, stubble);
             c.set(7, 8, stubble);
             c.set(8, 8, stubble);
+            c.set(9, 8, stubble);
         }
         2 => {
             let beard = rgba(88, 72, 56);
             let beard_hi = rgba(122, 102, 82);
+            let beard_low = rgba(66, 54, 44);
             c.fill_rect(5, 6, 6, 1, beard);
             c.fill_rect(5, 7, 6, 1, beard);
             c.fill_rect(6, 8, 4, 1, beard);
-            c.set(5, 7, beard_hi);
-            c.set(10, 7, beard_hi);
-            c.set(7, 6, rgba(66, 54, 44));
-            c.set(8, 6, rgba(66, 54, 44));
+            c.set(5, 6, beard_hi);
+            c.set(10, 6, beard_hi);
+            c.set(7, 6, beard_low);
+            c.set(8, 6, beard_low);
+            c.set(6, 8, beard_low);
+            c.set(9, 8, beard_low);
         }
-        _ => {}
+        _ => {
+            // Long patriarch beard: broader at the jaw, pointed at the chin,
+            // with sideburns climbing to the cheekbones and a bright centre.
+            let beard = rgba(84, 68, 54);
+            let beard_hi = rgba(128, 108, 88);
+            let beard_low = rgba(58, 46, 38);
+            c.fill_rect(5, 5, 1, 2, beard);
+            c.fill_rect(10, 5, 1, 2, beard);
+            c.fill_rect(5, 6, 6, 1, beard);
+            c.fill_rect(4, 7, 8, 1, beard);
+            c.fill_rect(5, 8, 6, 1, beard);
+            c.set(6, 6, beard_hi);
+            c.set(9, 6, beard_hi);
+            c.set(7, 6, beard_low);
+            c.set(8, 6, beard_low);
+            c.set(6, 8, beard_hi);
+            c.set(9, 8, beard_low);
+            c.set(4, 7, beard_low);
+            c.set(11, 7, beard_low);
+        }
     }
     c.apply_outline(outline);
     c
@@ -9431,7 +9840,7 @@ fn make_humanoid_hair_layer(style: usize) -> PixelCanvas {
     let base = rgba(238, 238, 238);
     let hi = rgba(255, 255, 255);
     let dark = rgba(194, 194, 194);
-    match style % 8 {
+    match style % HUMAN_HAIR_FRAMES {
         0 => {
             // Short crop with sideburns.
             c.fill_rect(5, 1, 6, 2, base);
@@ -9508,7 +9917,7 @@ fn make_humanoid_hair_layer(style: usize) -> PixelCanvas {
             c.set(9, 1, dark);
             c.set(8, 4, dark);
         }
-        _ => {
+        7 => {
             // Tied ponytail sweeping to one side.
             c.fill_rect(6, 0, 4, 2, base);
             c.fill_rect(5, 1, 1, 3, base);
@@ -9518,6 +9927,60 @@ fn make_humanoid_hair_layer(style: usize) -> PixelCanvas {
             c.fill_rect(12, 4, 2, 1, base);
             c.set(13, 5, dark);
             c.set(7, 0, hi);
+        }
+        8 => {
+            // Undercut: shaved sides, swept top with a hard part.
+            c.fill_rect(6, 0, 4, 2, base);
+            c.fill_rect(5, 1, 1, 2, dark);
+            c.fill_rect(10, 1, 1, 2, dark);
+            c.fill_rect(5, 2, 7, 1, base);
+            c.fill_rect(4, 3, 1, 1, shade(dark, 0.82));
+            c.fill_rect(11, 3, 1, 1, shade(dark, 0.82));
+            c.set(6, 0, hi);
+            c.set(9, 1, dark);
+            c.set(10, 2, shade(base, 0.86));
+        }
+        9 => {
+            // Wavy shoulder-length bob with a lit crown.
+            c.fill_rect(4, 1, 8, 2, base);
+            c.fill_rect(4, 2, 2, 6, base);
+            c.fill_rect(10, 2, 2, 6, base);
+            c.fill_rect(5, 7, 2, 2, base);
+            c.fill_rect(9, 7, 2, 2, base);
+            c.set(5, 1, hi);
+            c.set(8, 0, hi);
+            c.set(4, 5, dark);
+            c.set(11, 4, dark);
+            c.set(6, 3, dark);
+            c.set(9, 8, dark);
+        }
+        10 => {
+            // Twin braids with tie bands.
+            c.fill_rect(5, 1, 6, 2, base);
+            c.fill_rect(4, 2, 1, 3, base);
+            c.fill_rect(11, 2, 1, 3, base);
+            c.fill_rect(3, 4, 1, 5, base);
+            c.fill_rect(12, 4, 1, 5, base);
+            c.set(3, 6, dark);
+            c.set(12, 6, dark);
+            c.set(3, 9, dark);
+            c.set(12, 9, dark);
+            c.set(6, 1, hi);
+            c.set(9, 1, dark);
+        }
+        _ => {
+            // Long flowing hair with a centre part and bright inner strands.
+            c.fill_rect(4, 1, 8, 2, base);
+            c.fill_rect(4, 2, 1, 8, base);
+            c.fill_rect(11, 2, 1, 8, base);
+            c.fill_rect(5, 8, 2, 2, base);
+            c.fill_rect(9, 8, 2, 2, base);
+            c.set(8, 0, dark);
+            c.set(5, 2, hi);
+            c.set(10, 2, hi);
+            c.set(4, 6, dark);
+            c.set(11, 7, dark);
+            c.set(6, 9, dark);
         }
     }
     c
@@ -9539,7 +10002,6 @@ fn make_humanoid_tool_layer(
         2 => rgba(170, 182, 194),
         _ => rgba(206, 224, 236),
     };
-    let swing = (frame & 1) as i32;
     let red = rgba(210, 62, 72);
     match role {
         CitizenRole::Forager => {
@@ -9547,32 +10009,32 @@ fn make_humanoid_tool_layer(
                 match tier {
                     0 => {
                         // Digging stick with a lashed stone point.
-                        c.fill_rect(2, 10 + swing, 1, 8, wood);
-                        c.set(2, 18 + swing, metal);
-                        c.set(1, 17 + swing, metal);
-                        c.set(3, 16 + swing, wood_dark);
+                        c.fill_rect(2, 10, 1, 8, wood);
+                        c.set(2, 18, metal);
+                        c.set(1, 17, metal);
+                        c.set(3, 16, wood_dark);
                     }
                     1 => {
                         // Wooden-handled sickle.
-                        c.fill_rect(2, 10 + swing, 1, 6, wood_dark);
-                        c.fill_rect(3, 14 + swing, 4, 1, metal);
-                        c.fill_rect(5, 12 + swing, 2, 1, metal);
-                        c.set(6, 13 + swing, shade(metal, 1.16));
+                        c.fill_rect(2, 10, 1, 6, wood_dark);
+                        c.fill_rect(3, 14, 4, 1, metal);
+                        c.fill_rect(5, 12, 2, 1, metal);
+                        c.set(6, 13, shade(metal, 1.16));
                     }
                     2 => {
                         // Longer scythe blade.
-                        c.fill_rect(2, 9 + swing, 1, 8, wood_dark);
-                        c.fill_rect(3, 15 + swing, 6, 1, metal);
-                        c.fill_rect(7, 13 + swing, 2, 1, metal);
-                        c.set(8, 12 + swing, shade(metal, 1.16));
+                        c.fill_rect(2, 9, 1, 8, wood_dark);
+                        c.fill_rect(3, 15, 6, 1, metal);
+                        c.fill_rect(7, 13, 2, 1, metal);
+                        c.set(8, 12, shade(metal, 1.16));
                     }
                     _ => {
                         // Light alloy pruning hook.
-                        c.fill_rect(2, 10 + swing, 1, 6, wood);
-                        c.fill_rect(3, 14 + swing, 3, 1, metal);
-                        c.fill_rect(5, 12 + swing, 2, 1, metal);
-                        c.set(6, 13 + swing, shade(metal, 1.2));
-                        c.set(4, 15 + swing, rgba(96, 176, 88));
+                        c.fill_rect(2, 10, 1, 6, wood);
+                        c.fill_rect(3, 14, 3, 1, metal);
+                        c.fill_rect(5, 12, 2, 1, metal);
+                        c.set(6, 13, shade(metal, 1.2));
+                        c.set(4, 15, rgba(96, 176, 88));
                     }
                 }
             } else {
@@ -9588,31 +10050,27 @@ fn make_humanoid_tool_layer(
         CitizenRole::Builder => {
             // Handle and head share one silhouette so the swing reads at a
             // glance; the head material follows the era tier.
-            c.fill_rect(12, 10 + swing, 2, 6, wood);
-            let head = if has_tool {
-                metal
-            } else {
-                rgba(118, 108, 94)
-            };
+            c.fill_rect(12, 10, 2, 6, wood);
+            let head = if has_tool { metal } else { rgba(118, 108, 94) };
             match tier {
                 0 => {
-                    c.fill_rect(10, 9 + swing, 5, 2, head);
-                    c.set(11, 10 + swing, shade(head, 0.76));
+                    c.fill_rect(10, 9, 5, 2, head);
+                    c.set(11, 10, shade(head, 0.76));
                 }
                 1 => {
-                    c.fill_rect(11, 9 + swing, 3, 2, head);
-                    c.set(11, 8 + swing, shade(head, 1.16));
+                    c.fill_rect(11, 9, 3, 2, head);
+                    c.set(11, 8, shade(head, 1.16));
                 }
                 2 => {
-                    c.fill_rect(10, 9 + swing, 5, 2, head);
-                    c.set(10, 11 + swing, shade(metal, 0.82));
-                    c.set(13, 8 + swing, shade(metal, 1.18));
+                    c.fill_rect(10, 9, 5, 2, head);
+                    c.set(10, 11, shade(metal, 0.82));
+                    c.set(13, 8, shade(metal, 1.18));
                 }
                 _ => {
                     // Powered driver with a bright chuck.
-                    c.fill_rect(10, 9 + swing, 5, 3, head);
-                    c.fill_rect(11, 12 + swing, 3, 2, shade(metal, 0.84));
-                    c.set(12, 14 + swing, rgba(80, 212, 236));
+                    c.fill_rect(10, 9, 5, 3, head);
+                    c.fill_rect(11, 12, 3, 2, shade(metal, 0.84));
+                    c.set(12, 14, rgba(80, 212, 236));
                 }
             }
         }
@@ -9620,40 +10078,40 @@ fn make_humanoid_tool_layer(
             match tier {
                 0 => {
                     // Clay tablet and stylus.
-                    c.fill_rect(11, 11 + swing, 3, 4, shade(wood, 0.92));
-                    c.set(12, 12 + swing, wood_dark);
-                    c.set(12, 14 + swing, wood_dark);
+                    c.fill_rect(11, 11, 3, 4, shade(wood, 0.92));
+                    c.set(12, 12, wood_dark);
+                    c.set(12, 14, wood_dark);
                     if has_tool {
-                        c.fill_rect(14, 10 + swing, 1, 3, rgba(218, 184, 88));
+                        c.fill_rect(14, 10, 1, 3, rgba(218, 184, 88));
                     }
                 }
                 1 => {
                     // Rolled scroll.
-                    c.fill_rect(10, 11 + swing, 5, 2, rgba(236, 224, 186));
-                    c.set(9, 11 + swing, rgba(160, 124, 72));
-                    c.set(15, 11 + swing, rgba(160, 124, 72));
-                    c.set(12, 12 + swing, rgba(142, 108, 62));
+                    c.fill_rect(10, 11, 5, 2, rgba(236, 224, 186));
+                    c.set(9, 11, rgba(160, 124, 72));
+                    c.set(15, 11, rgba(160, 124, 72));
+                    c.set(12, 12, rgba(142, 108, 62));
                     if has_tool {
-                        c.fill_rect(11, 13 + swing, 3, 1, rgba(72, 112, 186));
+                        c.fill_rect(11, 13, 3, 1, rgba(72, 112, 186));
                     }
                 }
                 2 => {
                     // Bound book with gilded spine.
-                    c.fill_rect(11, 10 + swing, 4, 5, rgba(72, 112, 186));
-                    c.fill_rect(11, 10 + swing, 1, 5, rgba(48, 74, 132));
-                    c.fill_rect(12, 11 + swing, 2, 1, rgba(238, 234, 210));
-                    c.set(12, 13 + swing, rgba(238, 234, 210));
+                    c.fill_rect(11, 10, 4, 5, rgba(72, 112, 186));
+                    c.fill_rect(11, 10, 1, 5, rgba(48, 74, 132));
+                    c.fill_rect(12, 11, 2, 1, rgba(238, 234, 210));
+                    c.set(12, 13, rgba(238, 234, 210));
                     if has_tool {
-                        c.set(15, 10 + swing, rgba(218, 184, 88));
-                        c.set(15, 14 + swing, rgba(218, 184, 88));
+                        c.set(15, 10, rgba(218, 184, 88));
+                        c.set(15, 14, rgba(218, 184, 88));
                     }
                 }
                 _ => {
                     // Datapad with a glowing screen.
-                    c.fill_rect(10, 10 + swing, 5, 5, rgba(54, 66, 84));
-                    c.fill_rect(11, 11 + swing, 3, 3, rgba(84, 208, 232));
-                    c.set(11, 11 + swing, rgba(210, 250, 255));
-                    c.set(15, 10 + swing, rgba(238, 220, 130));
+                    c.fill_rect(10, 10, 5, 5, rgba(54, 66, 84));
+                    c.fill_rect(11, 11, 3, 3, rgba(84, 208, 232));
+                    c.set(11, 11, rgba(210, 250, 255));
+                    c.set(15, 10, rgba(238, 220, 130));
                 }
             }
         }
@@ -9702,13 +10160,40 @@ fn make_humanoid_tool_layer(
             }
         }
     }
+    // Shift the finished prop with the carrying hand. Authoring it at row 0
+    // and translating the whole canvas guarantees all four walk frames differ
+    // and that the grip never drifts away from the sleeve.
+    let dy = WalkPose::tool_dy(role, has_tool, frame);
+    let dx = WalkPose::tool_dx(role, has_tool, frame);
+    if dx != 0 || dy != 0 {
+        let mut shifted = PixelCanvas::new(c.w, c.h);
+        for y in 0..c.h {
+            let ny = y as i32 + dy;
+            if ny < 0 || ny as usize >= c.h {
+                continue;
+            }
+            for x in 0..c.w {
+                let nx = x as i32 + dx;
+                if nx < 0 || nx as usize >= c.w {
+                    continue;
+                }
+                let i = (y * c.w + x) * 4;
+                if c.data[i + 3] == 0 {
+                    continue;
+                }
+                let di = ((ny as usize) * c.w + nx as usize) * 4;
+                shifted.data[di..di + 4].copy_from_slice(&c.data[i..i + 4]);
+            }
+        }
+        c = shifted;
+    }
     c.apply_outline(outline);
     c
 }
 
 fn make_humanoid_hat_layer(hat: usize, outline: [u8; 4]) -> PixelCanvas {
     let mut c = PixelCanvas::new(16, 22);
-    match hat % 8 {
+    match hat % HUMAN_HAT_FRAMES {
         0 => {
             c.fill_rect(4, 1, 8, 3, rgba(238, 196, 62));
             c.fill_rect(3, 3, 10, 1, rgba(214, 166, 44));
@@ -9742,14 +10227,71 @@ fn make_humanoid_hat_layer(hat: usize, outline: [u8; 4]) -> PixelCanvas {
             c.fill_rect(7, 1, 2, 1, rgba(214, 66, 76));
         }
         6 => {
-            c.fill_rect(4, 3, 8, 1, rgba(232, 190, 70));
-            c.set(7, 2, rgba(255, 228, 120));
-            c.set(9, 2, rgba(255, 228, 120));
+            // Herb wreath: woven band, leaves and three berries.
+            let leaf = rgba(92, 158, 78);
+            let leaf_hi = rgba(132, 196, 96);
+            c.fill_rect(4, 3, 8, 1, rgba(126, 158, 76));
+            c.set(4, 2, leaf);
+            c.set(6, 2, leaf_hi);
+            c.set(9, 2, leaf);
+            c.set(11, 2, leaf_hi);
+            c.set(5, 4, leaf);
+            c.set(10, 4, leaf);
+            c.set(7, 2, rgba(214, 72, 76));
+            c.set(8, 3, rgba(226, 196, 82));
         }
-        _ => {
+        7 => {
+            // Wide-brim ranger/felt hat with a feather.
             c.fill_rect(4, 1, 8, 2, rgba(132, 98, 62));
             c.fill_rect(2, 2, 12, 1, rgba(104, 74, 46));
             c.fill_rect(5, 3, 6, 1, rgba(88, 62, 38));
+        }
+        8 => {
+            // Stone-age hide hood with a stitched brow band.
+            let hide = rgba(146, 108, 72);
+            c.fill_rect(4, 1, 8, 2, hide);
+            c.fill_rect(3, 2, 10, 1, shade(hide, 0.84));
+            c.fill_rect(2, 2, 1, 4, shade(hide, 0.72));
+            c.fill_rect(13, 2, 1, 4, shade(hide, 0.72));
+            c.set(5, 1, shade(hide, 1.2));
+            c.set(9, 1, shade(hide, 1.12));
+            c.set(6, 3, rgba(214, 196, 160));
+            c.set(9, 3, rgba(214, 196, 160));
+        }
+        9 => {
+            // Fur trapper hood with ear flaps.
+            let fur = rgba(196, 178, 146);
+            let fur_hi = rgba(226, 214, 190);
+            c.fill_rect(4, 1, 8, 2, fur);
+            c.fill_rect(3, 2, 10, 1, shade(fur, 0.86));
+            c.fill_rect(2, 2, 1, 5, shade(fur, 0.78));
+            c.fill_rect(13, 2, 1, 5, shade(fur, 0.78));
+            c.set(5, 1, fur_hi);
+            c.set(9, 1, fur_hi);
+            c.set(3, 6, fur_hi);
+            c.set(12, 6, fur_hi);
+        }
+        10 => {
+            // Scholar's mortarboard with a gold tassel.
+            c.fill_rect(3, 1, 10, 1, rgba(44, 54, 78));
+            c.fill_rect(5, 2, 6, 2, rgba(54, 66, 96));
+            c.set(12, 2, rgba(218, 184, 88));
+            c.set(12, 3, rgba(218, 184, 88));
+            c.set(13, 4, rgba(246, 214, 118));
+            c.set(6, 3, rgba(78, 94, 132));
+        }
+        _ => {
+            // Laurel circlet for early scholars, with alternating leaves.
+            let gold = rgba(224, 190, 82);
+            let gold_hi = rgba(248, 226, 138);
+            c.fill_rect(4, 3, 8, 1, gold);
+            c.set(4, 2, gold_hi);
+            c.set(6, 2, gold);
+            c.set(9, 2, gold);
+            c.set(11, 2, gold_hi);
+            c.set(5, 1, gold);
+            c.set(10, 1, gold);
+            c.set(7, 2, gold_hi);
         }
     }
     c.apply_outline(outline);
@@ -10162,12 +10704,9 @@ fn paint_flame(canvas: &mut PixelCanvas, base_y: i32, tongues: &[FlameTongue], s
                     continue;
                 }
                 let depth = 1.0 - d / half;
-                let grain = variant_hash(
-                    seed as u64
-                        ^ ((y as u64) << 32)
-                        ^ ((x as u64) << 16)
-                        ^ ti as u64,
-                ) & 0xFF;
+                let grain =
+                    variant_hash(seed as u64 ^ ((y as u64) << 32) ^ ((x as u64) << 16) ^ ti as u64)
+                        & 0xFF;
                 if depth < 0.34 && (grain as f32 / 255.0) > 0.45 + 0.5 * depth {
                     continue;
                 }
@@ -10217,9 +10756,7 @@ fn make_flame_frame(size: FlameSize, frame: usize) -> PixelCanvas {
             lean: 1.5 - sway * 0.4,
         },
     ];
-    let seed = (f as u32)
-        .wrapping_mul(97)
-        .wrapping_add((size as u32) * 31);
+    let seed = (f as u32).wrapping_mul(97).wrapping_add((size as u32) * 31);
     paint_flame(&mut c, base_y, &tongues, seed);
     // A detached spark on some frames sells the upward draft.
     if f % 3 == 0 {
@@ -10304,10 +10841,7 @@ fn make_ground_fire_frame(frame: usize) -> PixelCanvas {
     }
     paint_flame(&mut c, base_y, &tongues, 400 + f as u32);
     // Unburned grass blades at both ends frame the fire and read as fuel.
-    for &(x, h, col) in &[
-        (2, 5, [96, 118, 54, 255]),
-        (21, 4, [84, 104, 48, 255]),
-    ] {
+    for &(x, h, col) in &[(2, 5, [96, 118, 54, 255]), (21, 4, [84, 104, 48, 255])] {
         c.fill_rect(x, base_y - h, 1, h, col);
         c.set(x, base_y - h, [140, 156, 72, 255]);
     }
@@ -10385,7 +10919,15 @@ fn make_ember_bed_frame(frame: usize) -> PixelCanvas {
         let n = variant_hash(7000 + f as u64 * 53 + i as u64);
         let x = 7 + (n % 10) as i32;
         let y = 26 + ((n >> 8) % 4) as i32;
-        c.set(x, y, if n & 1 == 0 { FLAME_RAMP[3] } else { FLAME_RAMP[2] });
+        c.set(
+            x,
+            y,
+            if n & 1 == 0 {
+                FLAME_RAMP[3]
+            } else {
+                FLAME_RAMP[2]
+            },
+        );
     }
     c
 }
@@ -10396,7 +10938,8 @@ fn make_ember_bed_frame(frame: usize) -> PixelCanvas {
 fn make_char_overlay_sprite(variant: CharOverlay) -> PixelCanvas {
     let mut c = PixelCanvas::new(24, 24);
     let seed = 11_000 + variant.index() as u64 * 977;
-    let mut put = |c: &mut PixelCanvas, x: usize, y: usize, col: [u8; 4]| c.set(x as i32, y as i32, col);
+    let mut put =
+        |c: &mut PixelCanvas, x: usize, y: usize, col: [u8; 4]| c.set(x as i32, y as i32, col);
     match variant {
         CharOverlay::Scorched => {
             for y in 1..23 {
@@ -10602,11 +11145,9 @@ fn ruin_weave() -> RuinWeave {
 /// placement. Same seed always produces the same ruin frame.
 #[inline]
 fn ruin_noise(seed: u32, x: i32, y: i32) -> u32 {
-    (seed
-        ^ (x as u32).wrapping_mul(0x9E37_79B9)
-        ^ (y as u32).wrapping_mul(0x85EB_CA6B))
-    .rotate_left(7)
-    .wrapping_mul(0xC2B2_AE35)
+    (seed ^ (x as u32).wrapping_mul(0x9E37_79B9) ^ (y as u32).wrapping_mul(0x85EB_CA6B))
+        .rotate_left(7)
+        .wrapping_mul(0xC2B2_AE35)
 }
 
 /// Wall face, body and shadow colours for a material family. This is what makes
@@ -10627,26 +11168,14 @@ fn ruin_wall_colors(
             shade(pal.roof_dark, 0.58),
         ),
         BuildingMaterial::Timber => (pal.wall, pal.wood_dark, shade(pal.wood_dark, 0.6)),
-        BuildingMaterial::Stone => (
-            pal.stone,
-            shade(pal.stone, 0.8),
-            shade(pal.stone, 0.56),
-        ),
+        BuildingMaterial::Stone => (pal.stone, shade(pal.stone, 0.8), shade(pal.stone, 0.56)),
         BuildingMaterial::Brick => (
             pal.wall_dark,
             shade(pal.wall_dark, 0.84),
             shade(pal.wall_dark, 0.56),
         ),
-        BuildingMaterial::Concrete => (
-            shade(pal.wall, 1.08),
-            pal.wall,
-            shade(pal.wall, 0.66),
-        ),
-        BuildingMaterial::SteelGlass => (
-            pal.metal,
-            shade(pal.metal, 0.76),
-            shade(pal.metal, 0.54),
-        ),
+        BuildingMaterial::Concrete => (shade(pal.wall, 1.08), pal.wall, shade(pal.wall, 0.66)),
+        BuildingMaterial::SteelGlass => (pal.metal, shade(pal.metal, 0.76), shade(pal.metal, 0.54)),
     }
 }
 
@@ -10778,12 +11307,7 @@ fn draw_ruin_walls(
     }
 }
 
-fn draw_ruin_roof_fall(
-    c: &mut PixelCanvas,
-    pal: &BuildingPalette,
-    decay: usize,
-    seed: u32,
-) {
+fn draw_ruin_roof_fall(c: &mut PixelCanvas, pal: &BuildingPalette, decay: usize, seed: u32) {
     let roof = pal.roof;
     let hi = mix(roof, rgba(240, 232, 210), 0.26);
     let dark = shade(roof, 0.58);
@@ -10891,11 +11415,7 @@ fn draw_ruin_vines(c: &mut PixelCanvas, w: &RuinWeave, decay: usize, seed: u32) 
     }
     for i in 0..6 {
         let h = ruin_noise(seed, i, 57);
-        c.set(
-            5 + (h % 17) as i32,
-            22 + ((h >> 8) % 2) as i32,
-            w.vine_dark,
-        );
+        c.set(5 + (h % 17) as i32, 22 + ((h >> 8) % 2) as i32, w.vine_dark);
     }
 }
 
@@ -11135,7 +11655,11 @@ fn make_ruin(
     outline: [u8; 4],
 ) -> PixelCanvas {
     let mut c = PixelCanvas::new(28, 28);
-    let pal = building_palette(material, ruin_tone_culture(ruin_culture_tone(cult)), WealthTier::Humble);
+    let pal = building_palette(
+        material,
+        ruin_tone_culture(ruin_culture_tone(cult)),
+        WealthTier::Humble,
+    );
     let w = ruin_weave();
     let dec = (decay as usize).min(RUIN_DECAY_LEVELS - 1);
     let seed = ruin_seed(kind, material, cult, dec, cause);
@@ -11242,13 +11766,7 @@ fn draw_grave_mound(c: &mut PixelCanvas, cx: i32, base_y: i32, half: i32, rp: &R
     c.fill_rect(cx - half, base_y + 1, half * 2 + 1, 1, rp.soil_dark);
 }
 
-fn draw_stone_marker(
-    c: &mut PixelCanvas,
-    x: i32,
-    base_y: i32,
-    h: i32,
-    rp: &RemnantPalette,
-) {
+fn draw_stone_marker(c: &mut PixelCanvas, x: i32, base_y: i32, h: i32, rp: &RemnantPalette) {
     c.fill_rect(x + 1, base_y - h - 1, 2, 1, rp.stone_light);
     c.fill_rect(x, base_y - h, 4, h, rp.stone);
     c.fill_rect(x, base_y - h, 1, h, rp.stone_light);
@@ -11258,13 +11776,7 @@ fn draw_stone_marker(
     c.fill_rect(x + 1, base_y - h + h / 2, 2, 1, rp.stone_dark);
 }
 
-fn draw_wood_marker(
-    c: &mut PixelCanvas,
-    x: i32,
-    base_y: i32,
-    h: i32,
-    rp: &RemnantPalette,
-) {
+fn draw_wood_marker(c: &mut PixelCanvas, x: i32, base_y: i32, h: i32, rp: &RemnantPalette) {
     c.fill_rect(x, base_y - h, 2, h, rp.wood);
     c.fill_rect(x, base_y - h, 1, h, shade(rp.wood, 1.2));
     let bar_y = base_y - h + h / 3;
@@ -11395,11 +11907,7 @@ fn make_remnant(kind: RemnantSprite, outline: [u8; 4]) -> PixelCanvas {
                     y,
                     11,
                     1,
-                    if i < 2 {
-                        rp.wood
-                    } else {
-                        shade(rp.wood, 0.86)
-                    },
+                    if i < 2 { rp.wood } else { shade(rp.wood, 0.86) },
                 );
             }
             c.fill_rect(6, 15, 1, 5, rp.wood_dark);
@@ -11470,7 +11978,8 @@ mod tests {
     }
 
     #[test]
-    fn packed_sheet_budgets_fit() {        assert!(BUILDING_VARIANT_FRAMES + BUILDING_OVERLAY_FRAMES <= BUILDING_SHEET_FRAMES);
+    fn packed_sheet_budgets_fit() {
+        assert!(BUILDING_VARIANT_FRAMES + BUILDING_OVERLAY_FRAMES <= BUILDING_SHEET_FRAMES);
         assert!(HUMAN_SHEET_FRAMES <= HUMAN_SHEET_COLS * HUMAN_SHEET_ROWS);
         assert!(GroundDetail::ALL.len() <= DETAIL_SHEET_FRAMES);
         assert!(REMNANT_BASE + REMNANT_FRAMES <= REMNANT_SHEET_FRAMES);
@@ -11479,16 +11988,29 @@ mod tests {
         assert_eq!(BUILDING_VARIANT_FRAMES, 1056);
         assert_eq!(OUTFIT_VARIANTS, 192);
         assert!(OUTFIT_VARIANTS >= 100);
-        assert_eq!(HUMAN_BODY_FRAMES, OUTFIT_VARIANTS * 2);
-        assert_eq!(HUMAN_BODY_FRAMES, 384);
+        assert_eq!(HUMAN_BODY_FRAMES, OUTFIT_VARIANTS * HUMAN_WALK_FRAMES);
+        assert_eq!(HUMAN_BODY_FRAMES, 768);
         // Outfit variation adds a fixed, small tail rather than multiplying the
         // body grid by age x climate x season x disaster.
         assert_eq!(HUMAN_OUTFIT_TAIL_FRAMES, 23);
         assert!(HUMAN_OUTFIT_TAIL_FRAMES <= crate::ui::outfit_variants::OUTFIT_ATLAS_FRAME_BUDGET);
-        assert_eq!(HUMAN_SHEET_FRAMES, 499);
+        assert_eq!(HUMAN_HEAD_FRAMES, HUMAN_HEAD_SHAPES * HUMAN_BEARD_STYLES);
+        assert_eq!(HUMAN_HEAD_FRAMES, 20);
+        assert_eq!(HUMAN_HAIR_FRAMES, 12);
+        assert_eq!(HUMAN_TOOL_FRAMES, 4 * 4 * 2 * HUMAN_WALK_FRAMES);
+        assert_eq!(HUMAN_TOOL_FRAMES, 128);
+        assert_eq!(HUMAN_HAT_FRAMES, 12);
+        assert_eq!(HUMAN_SHEET_FRAMES, 963);
+        assert_eq!(HUMAN_SHEET_COLS, 64);
+        assert_eq!(HUMAN_SHEET_ROWS, 16);
+        assert_eq!(HUMAN_SHEET_COLS * HUMAN_SHEET_ROWS, 1024);
         assert!(HUMAN_SHEET_FRAMES < HUMAN_SHEET_COLS * HUMAN_SHEET_ROWS);
+        assert_eq!(
+            HUMAN_SHEET_COLS * HUMAN_SHEET_ROWS - HUMAN_SHEET_FRAMES,
+            61,
+            "humanoid sheet lost its documented spare cells"
+        );
         assert_eq!(HUMAN_DISASTER_FRAMES, DisasterOverlay::ACTIVE.len());
-        assert_eq!(HUMAN_HEAD_FRAMES, 12);
     }
 
     #[test]
@@ -11505,10 +12027,7 @@ mod tests {
         assert_eq!(SMOKE_BASE, EMBER_BASE + EMBER_FRAMES);
         assert_eq!(EMBER_BED_BASE, SMOKE_BASE + SMOKE_FRAMES);
         assert_eq!(CHAR_OVERLAY_BASE, EMBER_BED_BASE + EMBER_BED_FRAMES);
-        assert_eq!(
-            CHAR_OVERLAY_BASE + CHAR_OVERLAY_FRAMES,
-            FIRE_SHEET_FRAMES
-        );
+        assert_eq!(CHAR_OVERLAY_BASE + CHAR_OVERLAY_FRAMES, FIRE_SHEET_FRAMES);
         assert_eq!(FLAME_SMALL_FRAMES, 8);
         assert_eq!(FLAME_LARGE_FRAMES, 8);
         assert!(CROWN_FIRE_FRAMES >= 6 && GROUND_FIRE_FRAMES >= 6);
@@ -11712,10 +12231,7 @@ mod tests {
             for (frame, canvas) in [f0, f1].into_iter().enumerate() {
                 assert_eq!((canvas.w, canvas.h), (18, 16));
                 let (opaque, bbox, colors, near_black, bright) = sprite_stats(&canvas);
-                assert!(
-                    opaque >= 50,
-                    "{sp:?}/{frame} is nearly empty ({opaque} px)"
-                );
+                assert!(opaque >= 50, "{sp:?}/{frame} is nearly empty ({opaque} px)");
                 // One transparent texel on every edge for clean NEAREST draws.
                 assert!(bbox[0] >= 1, "{sp:?}/{frame} touches the left edge");
                 assert!(bbox[1] >= 1, "{sp:?}/{frame} touches the top edge");
@@ -11747,10 +12263,9 @@ mod tests {
 
     #[test]
     fn legacy_humanoid_frames_are_readable_and_budget_holds() {
-        // The atlas budget must not grow just because the art became more
-        // readable: wildlife textures are 7 species x 2 frames and the packed
-        // humanoid sheet stays inside its fixed 51x16 grid.
-        assert_eq!(HUMAN_SHEET_FRAMES, 499);
+        // Legacy composites keep their two-frame textures; only the packed
+        // layered sheet owns the four-frame cycle.
+        assert_eq!(HUMAN_SHEET_FRAMES, 963);
         assert!(HUMAN_SHEET_FRAMES <= HUMAN_SHEET_COLS * HUMAN_SHEET_ROWS);
         assert!(BUILDING_VARIANT_FRAMES + BUILDING_OVERLAY_FRAMES <= BUILDING_SHEET_FRAMES);
 
@@ -11902,9 +12417,9 @@ mod tests {
         // Atlas budgets and cell grids must not grow because of the art pass.
         assert_eq!(BUILDING_VARIANT_FRAMES, 1056);
         assert_eq!(OUTFIT_VARIANTS, 192);
-        assert_eq!(HUMAN_SHEET_FRAMES, 499);
+        assert_eq!(HUMAN_SHEET_FRAMES, 963);
         assert_eq!((HUMAN_CELL_W, HUMAN_CELL_H), (20, 24));
-        assert_eq!((HUMAN_SHEET_COLS, HUMAN_SHEET_ROWS), (51, 16));
+        assert_eq!((HUMAN_SHEET_COLS, HUMAN_SHEET_ROWS), (64, 16));
         assert_eq!(BUILDING_CELL, 32);
     }
 
@@ -11957,19 +12472,14 @@ mod tests {
                         );
                         assert_eq!(
                             a.index,
-                            humanoid_body_index(
-                                era_visual_tier(era),
-                                cult,
-                                role,
-                                wealth,
-                                0
-                            ) / 2,
+                            humanoid_body_index(era_visual_tier(era), cult, role, wealth, 0)
+                                / HUMAN_WALK_FRAMES,
                             "outfit index must match the packed body cell"
                         );
                         descriptors.insert(a.descriptor());
                         garments.insert(a.garment);
 
-                        for frame in 0..2 {
+                        for frame in 0..HUMAN_WALK_FRAMES {
                             let canvas = make_humanoid_body_layer(
                                 era_visual_tier(era),
                                 cult,
@@ -12024,7 +12534,7 @@ mod tests {
             for &cult in &ALL_CULTURES {
                 for role in roles {
                     for &wealth in &WealthTier::ALL {
-                        for frame in 0..2 {
+                        for frame in 0..HUMAN_WALK_FRAMES {
                             let canvas = make_humanoid_body_layer(
                                 era_visual_tier(era),
                                 cult,
@@ -12080,7 +12590,87 @@ mod tests {
                 }
             }
         }
-        assert_eq!(checked, OUTFIT_VARIANTS * 2);
+        assert_eq!(checked, OUTFIT_VARIANTS * HUMAN_WALK_FRAMES);
+    }
+
+    #[test]
+    fn four_walk_frames_and_every_costume_layer_are_distinct() {
+        use std::collections::HashSet;
+        let roles = [
+            CitizenRole::Forager,
+            CitizenRole::Builder,
+            CitizenRole::Scholar,
+            CitizenRole::Healer,
+        ];
+
+        // Every outfit owns four pairwise-distinct poses, and the packed index
+        // is a contiguous run so frame() can never alias a neighbour.
+        for tier in 0..OUTFIT_ERA_TIERS {
+            for &cult in &ALL_CULTURES {
+                for role in roles {
+                    for &wealth in &WealthTier::ALL {
+                        let base = humanoid_body_index(tier, cult, role, wealth, 0);
+                        let mut frames = HashSet::new();
+                        for frame in 0..HUMAN_WALK_FRAMES {
+                            assert_eq!(
+                                humanoid_body_index(tier, cult, role, wealth, frame),
+                                base + frame
+                            );
+                            let canvas =
+                                make_humanoid_body_layer(tier, cult, role, wealth, frame, [0; 4]);
+                            // Repeat the draw: the pose must be deterministic.
+                            let again =
+                                make_humanoid_body_layer(tier, cult, role, wealth, frame, [0; 4]);
+                            assert_eq!(
+                                outfit_pixel_signature(&canvas),
+                                outfit_pixel_signature(&again),
+                                "walk frame {frame} is not deterministic for {tier}/{cult:?}/{role:?}/{wealth:?}"
+                            );
+                            frames.insert(outfit_pixel_signature(&canvas));
+                        }
+                        assert_eq!(
+                            frames.len(),
+                            HUMAN_WALK_FRAMES,
+                            "{tier}/{cult:?}/{role:?}/{wealth:?} repeats a walk pose"
+                        );
+                    }
+                }
+            }
+        }
+
+        // Carried props animate in lockstep and stay distinct in all four
+        // frames; this is what stops the tool sliding off the swinging hand.
+        for tier in 0..OUTFIT_ERA_TIERS {
+            for role in roles {
+                for has_tool in [false, true] {
+                    let mut frames = HashSet::new();
+                    for frame in 0..HUMAN_WALK_FRAMES {
+                        let canvas = make_humanoid_tool_layer(tier, role, has_tool, frame, [0; 4]);
+                        frames.insert(outfit_pixel_signature(&canvas));
+                    }
+                    assert_eq!(
+                        frames.len(),
+                        HUMAN_WALK_FRAMES,
+                        "tool {tier}/{role:?}/{has_tool} repeats a frame"
+                    );
+                }
+            }
+        }
+
+        // Faces, hair and role hats are all authored variants, not palette
+        // swaps: every catalog slot must resolve to unique pixels.
+        let heads: HashSet<_> = (0..HUMAN_HEAD_FRAMES)
+            .map(|style| outfit_pixel_signature(&make_humanoid_head_layer(style, [0; 4])))
+            .collect();
+        assert_eq!(heads.len(), HUMAN_HEAD_FRAMES);
+        let hairs: HashSet<_> = (0..HUMAN_HAIR_FRAMES)
+            .map(|style| outfit_pixel_signature(&make_humanoid_hair_layer(style)))
+            .collect();
+        assert_eq!(hairs.len(), HUMAN_HAIR_FRAMES);
+        let hats: HashSet<_> = (0..HUMAN_HAT_FRAMES)
+            .map(|hat| outfit_pixel_signature(&make_humanoid_hat_layer(hat, [0; 4])))
+            .collect();
+        assert_eq!(hats.len(), HUMAN_HAT_FRAMES);
     }
 
     #[test]
@@ -12254,9 +12844,7 @@ mod tests {
             let green = c
                 .data
                 .chunks_exact(4)
-                .filter(|p| {
-                    p[3] > 0 && p[1] as i32 > p[0] as i32 + 12 && p[1] > 70 && p[1] > p[2]
-                })
+                .filter(|p| p[3] > 0 && p[1] as i32 > p[0] as i32 + 12 && p[1] > 70 && p[1] > p[2])
                 .count();
             assert!(
                 green > 24,
@@ -12307,9 +12895,7 @@ mod tests {
                 for &wealth in &WealthTier::ALL {
                     let canvases: Vec<_> = ALL_BUILDING_KINDS
                         .iter()
-                        .map(|&kind| {
-                            make_building_variant(kind, material, cult, wealth, [0; 4])
-                        })
+                        .map(|&kind| make_building_variant(kind, material, cult, wealth, [0; 4]))
                         .collect();
                     for i in 0..canvases.len() {
                         for j in i + 1..canvases.len() {
@@ -12332,9 +12918,9 @@ mod tests {
         // Cyan glass / sky reflections are the clearest visual marker of a
         // modern sheet frame. Primitive palettes deliberately have none.
         fn has_modern_glazing(c: &PixelCanvas) -> bool {
-            c.data.chunks_exact(4).any(|p| {
-                p[3] > 0 && p[2] > 170 && p[1] > 150 && p[2] > p[0].saturating_add(60)
-            })
+            c.data
+                .chunks_exact(4)
+                .any(|p| p[3] > 0 && p[2] > 170 && p[1] > 150 && p[2] > p[0].saturating_add(60))
         }
 
         for &kind in &ALL_BUILDING_KINDS {
@@ -12505,8 +13091,7 @@ mod tests {
                 for &family in &ConstructionFamily::ALL {
                     for &cult in &ALL_CULTURES {
                         for &wealth in &WealthTier::ALL {
-                            let idx =
-                                construction_frame_index(stage, kind, family, cult, wealth);
+                            let idx = construction_frame_index(stage, kind, family, cult, wealth);
                             assert!(idx < CONSTRUCTION_SHEET_FRAMES);
                             assert!(!seen[idx], "duplicate construction frame index {idx}");
                             seen[idx] = true;
@@ -12635,8 +13220,14 @@ mod tests {
             for &kind in &ALL_CONSTRUCTION_KINDS {
                 for &cult in &ALL_CULTURES {
                     for &wealth in &WealthTier::ALL {
-                        let wood =
-                            make_construction_stage(stage, kind, ConstructionFamily::Wood, cult, wealth, [0; 4]);
+                        let wood = make_construction_stage(
+                            stage,
+                            kind,
+                            ConstructionFamily::Wood,
+                            cult,
+                            wealth,
+                            [0; 4],
+                        );
                         let masonry = make_construction_stage(
                             stage,
                             kind,
@@ -12668,12 +13259,22 @@ mod tests {
 
         // Wealth trim is visible exactly where the budget pays for it:
         // Frame, Walls and Roof.
-        for &stage in &[BuildingStage::Frame, BuildingStage::Walls, BuildingStage::Roof] {
+        for &stage in &[
+            BuildingStage::Frame,
+            BuildingStage::Walls,
+            BuildingStage::Roof,
+        ] {
             for &kind in &ALL_CONSTRUCTION_KINDS {
                 for &family in &ConstructionFamily::ALL {
                     for &cult in &ALL_CULTURES {
-                        let humble =
-                            make_construction_stage(stage, kind, family, cult, WealthTier::Humble, [0; 4]);
+                        let humble = make_construction_stage(
+                            stage,
+                            kind,
+                            family,
+                            cult,
+                            WealthTier::Humble,
+                            [0; 4],
+                        );
                         let comfortable = make_construction_stage(
                             stage,
                             kind,
@@ -12965,7 +13566,7 @@ mod tests {
                     CitizenRole::Healer,
                 ] {
                     for &wealth in &WealthTier::ALL {
-                        for frame in 0..2 {
+                        for frame in 0..HUMAN_WALK_FRAMES {
                             let index = humanoid_body_index(tier, cult, role, wealth, frame);
                             let canvas =
                                 make_humanoid_body_layer(tier, cult, role, wealth, frame, outline);
@@ -13010,7 +13611,7 @@ mod tests {
                 CitizenRole::Healer,
             ] {
                 for has_tool in [false, true] {
-                    for frame in 0..2 {
+                    for frame in 0..HUMAN_WALK_FRAMES {
                         let index =
                             HUMAN_TOOL_BASE + humanoid_tool_index(tier, role, has_tool, frame);
                         assert_packed_cell_matches(
@@ -13114,7 +13715,7 @@ mod tests {
                     CitizenRole::Healer,
                 ] {
                     for &wealth in &WealthTier::ALL {
-                        for frame in 0..2 {
+                        for frame in 0..HUMAN_WALK_FRAMES {
                             for head_style in 0..HUMAN_HEAD_FRAMES {
                                 let body_idx = humanoid_body_index(tier, cult, role, wealth, frame);
                                 let body_bbox = sheet_cell_bbox(
@@ -13244,7 +13845,7 @@ mod tests {
                 }
             }
         }
-        assert!(checked >= 4 * 4 * 4 * 3 * 2 * 8);
+        assert!(checked >= 4 * 4 * 4 * 3 * HUMAN_WALK_FRAMES * HUMAN_HEAD_FRAMES);
     }
 
     #[test]
@@ -13276,7 +13877,7 @@ mod tests {
         // The new art must not steal a single cell from the finished-building
         // or humanoid sheets.
         assert_eq!(BUILDING_VARIANT_FRAMES, 1056);
-        assert_eq!(HUMAN_SHEET_FRAMES, 499);
+        assert_eq!(HUMAN_SHEET_FRAMES, 963);
 
         // Every ruin combo owns a unique cell and the decay levels of one
         // combo sit side by side.
@@ -13292,12 +13893,9 @@ mod tests {
                             assert!(!seen[idx], "duplicate ruin frame index {idx}");
                             seen[idx] = true;
                         }
-                        let first =
-                            ruin_frame_index(kind, material, cult, 0, cause);
-                        let second =
-                            ruin_frame_index(kind, material, cult, 1, cause);
-                        let third =
-                            ruin_frame_index(kind, material, cult, 2, cause);
+                        let first = ruin_frame_index(kind, material, cult, 0, cause);
+                        let second = ruin_frame_index(kind, material, cult, 1, cause);
+                        let third = ruin_frame_index(kind, material, cult, 2, cause);
                         assert_eq!(second, first + 1);
                         assert_eq!(third, first + 2);
                     }
@@ -13436,7 +14034,10 @@ mod tests {
             RuinCause::Abandoned,
             [0; 4],
         );
-        assert!(canvas_diff(&base, &steel) > 200, "timber and steel ruins collapse");
+        assert!(
+            canvas_diff(&base, &steel) > 200,
+            "timber and steel ruins collapse"
+        );
 
         let hearth = make_ruin(
             BuildingKind::Hearth,
@@ -13454,7 +14055,10 @@ mod tests {
             RuinCause::Abandoned,
             [0; 4],
         );
-        assert!(canvas_diff(&hearth, &house) > 80, "hearth and house ruins collapse");
+        assert!(
+            canvas_diff(&hearth, &house) > 80,
+            "hearth and house ruins collapse"
+        );
     }
 
     #[test]
@@ -13548,12 +14152,14 @@ mod tests {
         for frame in [atlas.crown_fire_frame(0), atlas.ground_fire_frame(0)] {
             assert!(std::ptr::eq(frame.texture, &atlas.fire.texture));
         }
-        for frame in [atlas.ember_frame(0), atlas.smoke_frame(0), atlas.ember_bed_frame(0)] {
+        for frame in [
+            atlas.ember_frame(0),
+            atlas.smoke_frame(0),
+            atlas.ember_bed_frame(0),
+        ] {
             assert!(std::ptr::eq(frame.texture, &atlas.fire.texture));
         }
-        let scar = atlas
-            .char_overlay(200)
-            .expect("deep char overlay missing");
+        let scar = atlas.char_overlay(200).expect("deep char overlay missing");
         assert!(std::ptr::eq(scar.texture, &atlas.fire.texture));
         assert!(atlas.char_overlay(0).is_none());
         assert_eq!(atlas.remnants.capacity(), REMNANT_SHEET_FRAMES);
@@ -13781,13 +14387,8 @@ mod tests {
             };
             let wealth = WealthTier::ALL[row % 3];
             for (mi, &material) in BuildingMaterial::ALL.iter().enumerate() {
-                let c = make_building_variant(
-                    kind,
-                    material,
-                    CultureStyle::Timberland,
-                    wealth,
-                    [0; 4],
-                );
+                let c =
+                    make_building_variant(kind, material, CultureStyle::Timberland, wealth, [0; 4]);
                 blit_canvas(
                     &mut fbuf,
                     fw,
