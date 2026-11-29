@@ -49,6 +49,10 @@ mod lab_genome;
 // run.
 #[allow(dead_code)]
 mod lab_core;
+// Selection, MAP-Elites niches and diversity metrics for the research core.
+// Standalone and deterministic; exercised by its tests.
+#[allow(dead_code)]
+mod lab_selection;
 mod sim;
 mod snapshot;
 mod ui;
