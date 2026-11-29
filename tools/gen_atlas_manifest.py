@@ -1,0 +1,1635 @@
+#!/usr/bin/env python3
+"""Generate design/atlas_manifest.json, the inventory behind the 5000+ asset plan.
+
+The manifest is mechanical: it enumerates every art slot implied by the real
+atlas layout constants and enums in `src/ui/pixel_sprites.rs`,
+`src/ui/outfit_variants.rs`, `src/sim/civilization.rs`, `src/sim/planet.rs`,
+`src/sim/fauna.rs` and friends.  It never touches game code.
+
+Run from anywhere:
+
+    python tools/gen_atlas_manifest.py
+
+Outputs (relative to the repository root):
+
+    design/atlas_manifest.json
+    design/atlas_manifest.schema.json
+
+Validation performed here:
+  * every required field is present and typed
+  * ids are unique
+  * indices fit their sheet and never overlap (except explicit aliases)
+  * the known packed-sheet usage matches the Rust budget constants
+  * the expected axis products match the documented counts
+  * the JSON round-trips through json.loads
+  * total slots >= 5000
+
+Exit code is non-zero on any validation failure.
+"""
+
+from __future__ import annotations
+
+import json
+import sys
+from collections import defaultdict
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+DESIGN = ROOT / "design"
+JSON_OUT = DESIGN / "atlas_manifest.json"
+SCHEMA_OUT = DESIGN / "atlas_manifest.schema.json"
+
+CATEGORIES = [
+    "character",
+    "animal",
+    "building",
+    "construction",
+    "ruin",
+    "fire",
+    "terrain",
+    "road",
+    "bridge",
+    "tool",
+    "hat",
+    "ui",
+    "space",
+    "effect",
+]
+STATUSES = ["procedural", "exists", "missing"]
+
+# ---------------------------------------------------------------------------
+# Real enum values mirrored from the Rust source.  Keep these in sync with the
+# `*_ALL` lists.  The expected_used assertions below make drift loud.
+# ---------------------------------------------------------------------------
+
+# Outfit art has four visual era tiers; the eight TechEra variants fold into
+# them through `era_visual_tier`.
+ERA_TIERS = [
+    ("stone_and_fire", "TechEra::StoneAndFire"),
+    ("agriculture", "TechEra::Agriculture | TechEra::Medicine"),
+    ("metallurgy", "TechEra::Metallurgy | TechEra::WritingAndSchools"),
+    ("engineering", "TechEra::Engineering | TechEra::Computing | TechEra::Aerospace"),
+]
+CULTURES = ["timberland", "sunstone", "verdant", "highland"]  # CultureStyle
+ROLES = ["forager", "builder", "scholar", "healer"]  # CitizenRole
+WEALTH = ["humble", "comfortable", "wealthy"]  # WealthTier
+
+MATERIALS = [
+    "hide",
+    "wattle",
+    "thatch",
+    "timber",
+    "stone",
+    "brick",
+    "concrete",
+    "steel_glass",
+]  # BuildingMaterial
+
+# The eleven distinct finished-building art kinds.  BuildingKind::Barn shares
+# FarmPlot's frame (`building_kind_index(Barn) == 4`).
+BUILDING_KINDS = [
+    ("hearth", 0, "BuildingKind::Hearth"),
+    ("hut", 1, "BuildingKind::Hut"),
+    ("house", 2, "BuildingKind::House"),
+    ("estate", 3, "BuildingKind::Estate"),
+    ("farm_plot", 4, "BuildingKind::FarmPlot (also BuildingKind::Barn)"),
+    ("clinic", 5, "BuildingKind::Clinic"),
+    ("academy", 6, "BuildingKind::Academy"),
+    ("workshop", 7, "BuildingKind::Workshop"),
+    ("lab", 8, "BuildingKind::Lab"),
+    ("launchpad", 9, "BuildingKind::Launchpad"),
+    ("market", 10, "BuildingKind::Market"),
+]
+
+# Construction art keeps all twelve kinds distinct, including Barn.
+CONSTRUCTION_KINDS = [
+    ("hearth", 0),
+    ("hut", 1),
+    ("house", 2),
+    ("estate", 3),
+    ("farm_plot", 4),
+    ("barn", 5),
+    ("clinic", 6),
+    ("academy", 7),
+    ("workshop", 8),
+    ("lab", 9),
+    ("market", 10),
+    ("launchpad", 11),
+]
+
+CONSTRUCTION_FAMILIES = ["wood", "masonry", "steel"]  # ConstructionFamily
+STAGES = ["plot", "foundation", "frame", "walls", "roof"]  # BuildingStage (ART_STAGES=5)
+
+RUIN_TONES = ["warm", "cool"]  # Timberland/Sunstone vs Verdant/Highland
+RUIN_CAUSES = ["abandoned", "fire", "war", "plague"]  # RuinCause
+RUIN_DECAYS = [0, 1, 2]
+
+BUILDING_OVERLAYS = [
+    "scaffold_low",
+    "scaffold_mid",
+    "scaffold_high",
+    "crane",
+    "damage_cracks",
+    "damage_roof",
+    "damage_soot",
+    "rubble",
+    "snow_cap",
+    "dust_film",
+    "moss",
+    "flowers",
+]  # BuildingOverlay
+
+REMNANTS = [
+    "grave_single",
+    "grave_row",
+    "mass_grave",
+    "grave_marker_wood",
+    "grave_marker_stone",
+    "corpse_shrouded",
+    "bones",
+    "bundle_pack",
+    "sack_pile",
+    "tipped_cart",
+    "dropped_tools",
+    "plague_totem",
+    "plague_banner",
+]  # RemnantSprite
+
+SPECIES = [
+    "deer",
+    "bison",
+    "boar",
+    "wolf",
+    "bear",
+    "eagle",
+    "fish",
+    "hare",
+    "elk",
+    "fox",
+    "cougar",
+    "vulture",
+    "seal",
+    "crab",
+]  # Species::ALL
+
+LIVESTOCK = ["cattle", "sheep", "goat", "pig", "chicken"]  # LivestockKind
+
+GROUND_DETAILS = [
+    "tree_snow_oak",
+    "tree_snow_pine",
+    "tree_snow_palm",
+    "flowers_red",
+    "flowers_blue",
+    "flowers_yellow",
+    "flowers_white",
+    "grass_tuft_a",
+    "grass_tuft_b",
+    "grass_dry",
+    "grass_lush",
+    "rock_small",
+    "rock_mossy",
+    "reeds",
+    "lily_pad",
+    "cactus",
+    "desert_shrub",
+    "mushroom_red",
+    "mushroom_brown",
+    "wheat",
+    "corn",
+    "pumpkin",
+    "berry_bush",
+]  # GroundDetail::ALL (23)
+
+BIOMES = [
+    "deep_ocean",
+    "shallow_water",
+    "beach",
+    "desert",
+    "savanna",
+    "grassland",
+    "forest",
+    "taiga",
+    "tundra",
+    "mountain",
+    "snow_peak",
+]  # Biome
+HEIGHT_CLASSES = [
+    "deep_water",
+    "shallow_water",
+    "beach",
+    "lowland",
+    "hill",
+    "plateau",
+    "peak",
+]  # HeightClass
+RELIEF_CLASSES = ["valley", "plain", "slope", "plateau", "cliff"]  # ReliefClass
+SIDE_KINDS = ["slope", "cliff", "shoreline"]  # SideKind::is_visible
+WALL_DIRS = ["south", "east"]  # WallDir
+
+ROAD_SURFACES = ["trail", "dirt", "cart", "paved", "asphalt", "railway"]  # RoadSurface
+BRIDGE_KINDS = ["ford", "log_bridge", "stone_bridge", "steel_bridge"]  # CrossingKind
+BRIDGE_SPANS = ["short", "medium", "long"]
+BRIDGE_AXES = ["ns", "ew"]
+
+SEASONS = ["spring", "summer", "autumn", "winter"]  # outfit_variants::Season
+CLIMATES = ["desert", "temperate", "cold", "tropical"]  # ClimateBand
+AGE_STAGES = ["child", "adult", "elder"]  # AgeStage
+DISASTER_OVERLAYS = ["soot_ash", "flood_mud", "fire_scorch", "snowstorm_gear"]
+
+VIEW_MODES = ["solar_system", "earth_surface", "body_surface", "tech_tree"]
+INSPECTOR_TABS = ["entity", "language", "civilization", "tech", "space", "events", "chronicle"]
+MENU_ICONS = ["new_world", "continue", "save_slots", "settings", "exit"]
+EMOTES = ["alert", "discovery", "love", "build", "sick", "harvest", "trade", "study"]
+ITEM_CLASSES = ["food", "raw_material", "manufactured", "capital"]
+GOODS = ["food", "wood", "ore", "goods", "tools"]
+UI_BUILDINGS = [
+    "hearth",
+    "hut",
+    "house",
+    "estate",
+    "farm_plot",
+    "barn",
+    "clinic",
+    "academy",
+    "workshop",
+    "lab",
+    "market",
+    "launchpad",
+]
+RESOURCES = [
+    "iron",
+    "silicates",
+    "water_ice",
+    "carbon",
+    "rare_metals",
+    "helium3",
+    "hydrogen",
+    "sulfur",
+    "organics",
+    "uranium",
+]  # planetary_map::ResourceKind
+HUD_ICONS = [
+    "play",
+    "pause",
+    "speed_1",
+    "speed_2",
+    "speed_3",
+    "zoom_in",
+    "zoom_out",
+    "map",
+    "save",
+    "load",
+]  # no pixel sprites yet
+
+OFFWORLD_KINDS = ["moon", "mars", "mercury", "venus", "europa", "titan", "io"]
+TERRAFORM_STAGES = ["barren", "outpost", "hydrosphere", "biosphere"]
+OFFWORLD_BUILDINGS = ["landing_pad", "biodome", "terra_tower", "research_lab"]
+COLONY_KINDS = ["surface", "aerostat", "mining_outpost"]
+MISSION_KINDS = [
+    "moon_outpost",
+    "mars_colony",
+    "asteroid_mine",
+    "gas_giant_station",
+    "body_outpost",
+    "supply_run",
+]
+SURFACE_OVERLAYS = ["terrain", "resources", "hazards", "habitability"]
+BODY_KINDS = ["star", "terrestrial", "gas_giant", "moon", "asteroid_belt"]
+
+WEATHER_EPISODES = ["drought", "storm"]
+DISASTER_KINDS = ["volcano", "drought", "blizzard", "meteor"]
+SELECTION_TARGETS = ["citizen", "animal", "building", "ruin"]
+
+# Hat style slots currently baked into the humanoid sheet.  `humanoid_hat`
+# maps (era, role, wealth) onto these eight style indices.
+HAT_STYLES = [
+    ("hard_hat", 0),
+    ("builder_cap", 1),
+    ("forager_hood", 2),
+    ("scholar_cap", 3),
+    ("healer_coif", 4),
+    ("physician_cap", 5),
+    ("unused_style_6", 6),
+    ("wealthy_wide_brim", 7),
+]
+
+# ---------------------------------------------------------------------------
+# Sheet registry.  cell = [w, h]; capacity = cols * rows.  `expected_used` is
+# the slot count the Rust layout should occupy after generation.
+# ---------------------------------------------------------------------------
+
+SHEETS = {
+    "humanoid_parts": {
+        "cell": [20, 24],
+        "cols": 51,
+        "rows": 16,
+        "status": "exists",
+        "texture": "packed_humanoid_parts",
+        "expected_used": 499,
+        "note": "Body/outfit 384 + heads 12 + hair 8 + tools 64 + hats 8 + outfit tail 23.",
+    },
+    "building_variants": {
+        "cell": [32, 32],
+        "cols": 32,
+        "rows": 36,
+        "status": "exists",
+        "texture": "packed_building_variants",
+        "expected_used": 1068,
+        "note": "11 art kinds x 8 materials x 4 cultures x 3 wealth = 1056, plus 12 overlays.",
+    },
+    "construction_stages": {
+        "cell": [32, 32],
+        "cols": 48,
+        "rows": 46,
+        "status": "exists",
+        "texture": "packed_construction_stages",
+        "expected_used": 2160,
+        "note": "5 art stages x 12 kinds x 3 structural families x 4 cultures x 3 wealth.",
+    },
+    "ground_details": {
+        "cell": [16, 20],
+        "cols": 16,
+        "rows": 4,
+        "status": "exists",
+        "texture": "packed_ground_details",
+        "expected_used": 23,
+        "note": "23 ground/vegetation decals, including three snow-capped tree frames.",
+    },
+    "fire": {
+        "cell": [24, 32],
+        "cols": 8,
+        "rows": 6,
+        "status": "exists",
+        "texture": "packed_fire",
+        "expected_used": 48,
+        "note": "8 small flame + 8 large flame + 6 crown + 6 ground + 6 embers + 6 smoke + 4 ember bed + 4 char.",
+    },
+    "remnants": {
+        "cell": [32, 32],
+        "cols": 32,
+        "rows": 67,
+        "status": "exists",
+        "texture": "packed_remnants",
+        "expected_used": 2125,
+        "note": "2112 ruin frames followed by 13 standalone aftermath props.",
+    },
+    "wildlife": {
+        "cell": [18, 16],
+        "cols": 8,
+        "rows": 4,
+        "status": "unpacked",
+        "texture": "w_{species}_{frame}",
+        "expected_used": 28,
+        "note": "Logical sheet. One 18x16 texture per species/frame today; packing is a future optimisation.",
+    },
+    "livestock_planned": {
+        "cell": [18, 16],
+        "cols": 4,
+        "rows": 4,
+        "status": "planned",
+        "texture": "livestock_planned",
+        "expected_used": 10,
+        "note": "Five LivestockKind species x two walk frames; no pixel art yet.",
+    },
+    "vehicles": {
+        "cell": [20, 16],
+        "cols": 8,
+        "rows": 2,
+        "status": "unpacked",
+        "texture": "caravan_* / hauler_*",
+        "expected_used": 10,
+        "note": "Caravan 2 frames plus porter/travois/pack-animal/truck haulers (4 x 2).",
+    },
+    "emotes": {
+        "cell": [10, 10],
+        "cols": 8,
+        "rows": 1,
+        "status": "unpacked",
+        "texture": "em_*",
+        "expected_used": 8,
+        "note": "Eight ReactionEmote textures; individual 10x10 textures today.",
+    },
+    "celestial": {
+        "cell": [48, 48],
+        "cols": 4,
+        "rows": 3,
+        "status": "unpacked",
+        "texture": "planet_px_* / mars_terra_px",
+        "expected_used": 9,
+        "note": "Eight 48x48 planet sprites plus the Mars terraforming overlay.",
+    },
+    "rockets": {
+        "cell": [16, 24],
+        "cols": 2,
+        "rows": 1,
+        "status": "unpacked",
+        "texture": "rocket_liftoff / rocket_space",
+        "expected_used": 2,
+        "note": "Earth liftoff rocket and interplanetary space ship.",
+    },
+    "character_expansion": {
+        "cell": [20, 24],
+        "cols": 32,
+        "rows": 16,
+        "status": "planned",
+        "texture": "character_expansion",
+        "expected_used": 3,
+        "note": "Reserved for stone-age role headwear that has no current style.",
+    },
+    "terrain_tiles": {
+        "cell": [32, 32],
+        "cols": 16,
+        "rows": 16,
+        "status": "planned",
+        "texture": "terrain_tiles",
+        "expected_used": 29,
+        "note": "11 biome tops + 7 height classes + 5 relief classes + 6 visible side walls.",
+    },
+    "roads_planned": {
+        "cell": [32, 32],
+        "cols": 8,
+        "rows": 16,
+        "status": "planned",
+        "texture": "roads_planned",
+        "expected_used": 96,
+        "note": "Six RoadSurface classes x sixteen 4-bit autotile masks.",
+    },
+    "bridges_planned": {
+        "cell": [32, 48],
+        "cols": 8,
+        "rows": 8,
+        "status": "planned",
+        "texture": "bridges_planned",
+        "expected_used": 24,
+        "note": "Ford/log/stone/steel x short/medium/long spans x NS/EW orientation.",
+    },
+    "ui_icons_planned": {
+        "cell": [16, 16],
+        "cols": 16,
+        "rows": 8,
+        "status": "planned",
+        "texture": "ui_icons_planned",
+        "expected_used": 65,
+        "note": "View, inspector, menu, emote, item, goods, building, resource and HUD glyph slots.",
+    },
+    "offworld_surfaces": {
+        "cell": [64, 64],
+        "cols": 8,
+        "rows": 8,
+        "status": "planned",
+        "texture": "offworld_surfaces",
+        "expected_used": 32,
+        "note": "Seven OffworldKind surfaces x four TerraformStage looks, plus four SurfaceOverlay maps.",
+    },
+    "offworld_buildings": {
+        "cell": [32, 32],
+        "cols": 8,
+        "rows": 4,
+        "status": "planned",
+        "texture": "offworld_buildings",
+        "expected_used": 18,
+        "note": "4 OffworldBldKind + 3 ColonyKind + 6 MissionKind + 5 BodyKind icons.",
+    },
+    "weather_effects": {
+        "cell": [64, 64],
+        "cols": 8,
+        "rows": 8,
+        "status": "planned",
+        "texture": "weather_effects",
+        "expected_used": 22,
+        "note": "2 weather episodes x 3 intensities + 4 disasters x 3 phases + 4 selection rings.",
+    },
+}
+
+
+def snake(name: str) -> str:
+    return name.lower().replace(" ", "_").replace("&", "and").replace("-", "_")
+
+
+class Manifest:
+    def __init__(self) -> None:
+        self.entries: list[dict] = []
+        self.ids: set[str] = set()
+        self.next_index: dict[str, int] = {}
+
+    # -- allocation ---------------------------------------------------------
+    def alloc(self, sheet: str, frames: int = 1) -> int:
+        index = self.next_index.get(sheet, 0)
+        self.next_index[sheet] = index + frames
+        return index
+
+    # -- entry construction -------------------------------------------------
+    def add(
+        self,
+        *,
+        entry_id: str,
+        category: str,
+        size: tuple[int, int],
+        frames: int,
+        sheet: str,
+        atlas_index: int,
+        status: str,
+        source: str,
+        notes: str,
+        alias_of: str | None = None,
+    ) -> None:
+        item = {
+            "id": entry_id,
+            "category": category,
+            "size": [int(size[0]), int(size[1])],
+            "frames": int(frames),
+            "sheet": sheet,
+            "atlas_index": int(atlas_index),
+            "status": status,
+            "source": source,
+            "notes": notes,
+        }
+        if alias_of is not None:
+            item["alias_of"] = alias_of
+        self.entries.append(item)
+
+    def planned(
+        self,
+        *,
+        entry_id: str,
+        category: str,
+        size: tuple[int, int],
+        frames: int,
+        sheet: str,
+        status: str,
+        source: str,
+        notes: str,
+    ) -> None:
+        self.add(
+            entry_id=entry_id,
+            category=category,
+            size=size,
+            frames=frames,
+            sheet=sheet,
+            atlas_index=self.alloc(sheet, frames),
+            status=status,
+            source=source,
+            notes=notes,
+        )
+
+
+# ---------------------------------------------------------------------------
+# Character / tool / hat inventory
+# ---------------------------------------------------------------------------
+
+HUMAN_BODY_FRAMES = 4 * 4 * 4 * 3 * 2  # 384
+HUMAN_HEAD_BASE = HUMAN_BODY_FRAMES  # 384
+HUMAN_HEAD_FRAMES = 12
+HUMAN_HAIR_BASE = HUMAN_HEAD_BASE + HUMAN_HEAD_FRAMES  # 396
+HUMAN_HAIR_FRAMES = 8
+HUMAN_TOOL_BASE = HUMAN_HAIR_BASE + HUMAN_HAIR_FRAMES  # 404
+HUMAN_TOOL_FRAMES = 4 * 4 * 2 * 2  # 64
+HUMAN_HAT_BASE = HUMAN_TOOL_BASE + HUMAN_TOOL_FRAMES  # 468
+HUMAN_HAT_FRAMES = 8
+HUMAN_AGE_BASE = HUMAN_HAT_BASE + HUMAN_HAT_FRAMES  # 476
+HUMAN_GARMENT_BASE = HUMAN_AGE_BASE + 3  # 479
+HUMAN_DISASTER_BASE = HUMAN_GARMENT_BASE + 16  # 495
+HUMAN_SHEET_FRAMES = HUMAN_DISASTER_BASE + 4  # 499
+
+
+def body_frame_index(tier: int, culture: int, role: int, wealth: int) -> int:
+    return (((tier * 4 + culture) * 4 + role) * 3 + wealth) * 2
+
+
+def add_characters(m: Manifest) -> None:
+    # 192 outfits, two walk frames each.
+    for tier, (era_slug, era_note) in enumerate(ERA_TIERS):
+        for culture in CULTURES:
+            for role in ROLES:
+                for wealth in WEALTH:
+                    idx = body_frame_index(
+                        tier, CULTURES.index(culture), ROLES.index(role), WEALTH.index(wealth)
+                    )
+                    m.add(
+                        entry_id=f"character/outfit/{era_slug}/{culture}/{role}/{wealth}",
+                        category="character",
+                        size=(16, 22),
+                        frames=2,
+                        sheet="humanoid_parts",
+                        atlas_index=idx,
+                        status="exists",
+                        source="src/ui/pixel_sprites.rs::humanoid_body",
+                        notes=(
+                            f"era_tier={tier} ({era_note}); walk frames 0..1; "
+                            "outfit_index=" + str(idx // 2)
+                        ),
+                    )
+
+    # 12 heads = 4 face shapes x 3 facial-hair levels.
+    facial_hair = ["clean", "moustache", "full_beard"]
+    for face in range(4):
+        for fh_i, fh in enumerate(facial_hair):
+            style = face * 3 + fh_i
+            m.add(
+                entry_id=f"character/head/face_{face}/{fh}",
+                category="character",
+                size=(16, 22),
+                frames=1,
+                sheet="humanoid_parts",
+                atlas_index=HUMAN_HEAD_BASE + style,
+                status="exists",
+                source="src/ui/pixel_sprites.rs::humanoid_head",
+                notes=f"style={style}; grayscale, multiply-tinted by genome skin tone",
+            )
+
+    # 8 hair styles.
+    hair_styles = [
+        "short",
+        "long",
+        "braids",
+        "bun",
+        "mohawk",
+        "fringe",
+        "curly",
+        "ponytail",
+    ]
+    for i, name in enumerate(hair_styles):
+        m.add(
+            entry_id=f"character/hair/style_{i}_{name}",
+            category="character",
+            size=(16, 22),
+            frames=1,
+            sheet="humanoid_parts",
+            atlas_index=HUMAN_HAIR_BASE + i,
+            status="exists",
+            source="src/ui/pixel_sprites.rs::humanoid_hair",
+            notes=f"style={i}; grayscale, tinted by hair colour and greyed with age",
+        )
+
+    # 23 outfit overlays: 3 age + 16 climate x season garments + 4 disasters.
+    for i, stage in enumerate(AGE_STAGES):
+        m.add(
+            entry_id=f"character/overlay/age/{stage}",
+            category="character",
+            size=(16, 22),
+            frames=1,
+            sheet="humanoid_parts",
+            atlas_index=HUMAN_AGE_BASE + i,
+            status="exists",
+            source="src/ui/pixel_sprites.rs::humanoid_age",
+            notes=(
+                f"AgeStage::{stage.capitalize()}; height_scale="
+                + {"child": "0.78", "adult": "1.0", "elder": "0.94"}[stage]
+            ),
+        )
+    for season_i, season in enumerate(SEASONS):
+        for climate_i, climate in enumerate(CLIMATES):
+            idx = HUMAN_GARMENT_BASE + season_i * 4 + climate_i
+            m.add(
+                entry_id=f"character/overlay/garment/{season}_{climate}",
+                category="character",
+                size=(16, 22),
+                frames=1,
+                sheet="humanoid_parts",
+                atlas_index=idx,
+                status="exists",
+                source="src/ui/pixel_sprites.rs::humanoid_garment",
+                notes=f"Season::{season.capitalize()} x ClimateBand::{climate.capitalize()}; season-major slot",
+            )
+    for i, overlay in enumerate(DISASTER_OVERLAYS):
+        m.add(
+            entry_id=f"character/overlay/disaster/{overlay}",
+            category="character",
+            size=(16, 22),
+            frames=1,
+            sheet="humanoid_parts",
+            atlas_index=HUMAN_DISASTER_BASE + i,
+            status="exists",
+            source="src/ui/pixel_sprites.rs::humanoid_disaster",
+            notes=f"DisasterOverlay::{overlay}; Clean deliberately draws no layer",
+        )
+
+
+def add_tools(m: Manifest) -> None:
+    # 4 era tiers x 4 roles = 16 tool sets, each with 2 carried states x 2 frames.
+    for tier, (era_slug, _) in enumerate(ERA_TIERS):
+        for role_i, role in enumerate(ROLES):
+            idx = HUMAN_TOOL_BASE + ((tier * 4 + role_i) * 2 * 2)
+            m.add(
+                entry_id=f"tool/{era_slug}/{role}",
+                category="tool",
+                size=(16, 22),
+                frames=4,
+                sheet="humanoid_parts",
+                atlas_index=idx,
+                status="exists",
+                source="src/ui/pixel_sprites.rs::humanoid_tool",
+                notes="2 carried/empty states x 2 walk frames; tier=" + str(tier),
+            )
+
+    # Trade vehicles that are not carts.
+    for i, name in enumerate(["caravan"]):
+        m.add(
+            entry_id=f"tool/vehicle/{name}",
+            category="tool",
+            size=(20, 16),
+            frames=2,
+            sheet="vehicles",
+            atlas_index=i * 2,
+            status="procedural",
+            source="src/ui/pixel_sprites.rs::make_caravan_sprite",
+            notes="Trade caravan wagon; two walk frames; individual texture today",
+        )
+    for i, name in enumerate(["porter", "travois", "pack_animal", "truck"]):
+        m.add(
+            entry_id=f"tool/vehicle/{name}",
+            category="tool",
+            size=(20, 16),
+            frames=2,
+            sheet="vehicles",
+            atlas_index=2 + i * 2,
+            status="procedural",
+            source="src/ui/pixel_sprites.rs::make_hauler_sprite",
+            notes=f"HaulStage::{name}; two walk frames; individual texture today",
+        )
+
+
+def hat_style_for(tier: int, role: str) -> int | None:
+    """Mirror `humanoid_hat_index` for a comfortable-wealth citizen."""
+    if role == "builder":
+        if tier >= 3:
+            return 0
+        if tier >= 1:
+            return 1
+        return None
+    if role == "forager":
+        return 2 if tier >= 1 else None
+    if role == "scholar":
+        if tier >= 2:
+            return 3
+        if tier >= 1:
+            return 4
+        return None
+    if role == "healer":
+        return 5 if tier >= 3 else 4
+    raise ValueError(role)
+
+
+def add_hats(m: Manifest) -> None:
+    # Eight real style slots in the humanoid sheet.
+    for name, style in HAT_STYLES:
+        m.add(
+            entry_id=f"hat/style_{style}_{name}",
+            category="hat",
+            size=(16, 22),
+            frames=1,
+            sheet="humanoid_parts",
+            atlas_index=HUMAN_HAT_BASE + style,
+            status="exists",
+            source="src/ui/pixel_sprites.rs::humanoid_hat",
+            notes=f"Humanoid hat style={style}; shared by several era/role mappings",
+        )
+
+    # Per-era/per-role entries.  Existing combinations alias a shared style
+    # slot; stone-age combinations without headwear become planned slots.
+    for tier, (era_slug, _) in enumerate(ERA_TIERS):
+        for role in ROLES:
+            style = hat_style_for(tier, role)
+            if style is None:
+                m.planned(
+                    entry_id=f"hat/{era_slug}/{role}",
+                    category="hat",
+                    size=(16, 22),
+                    frames=1,
+                    sheet="character_expansion",
+                    status="missing",
+                    source="src/ui/pixel_sprites.rs::humanoid_hat",
+                    notes="No current style (stone-age bare head); planned dedicated silhouette",
+                )
+            else:
+                m.add(
+                    entry_id=f"hat/{era_slug}/{role}",
+                    category="hat",
+                    size=(16, 22),
+                    frames=1,
+                    sheet="humanoid_parts",
+                    atlas_index=HUMAN_HAT_BASE + style,
+                    status="exists",
+                    source="src/ui/pixel_sprites.rs::humanoid_hat",
+                    alias_of=f"hat/style_{style}_{HAT_STYLES[style][0]}",
+                    notes=(
+                        f"tier={tier}, role={role}; maps to shared style {style}. "
+                        "Forager uses style 7 at Wealthy."
+                    ),
+                )
+
+
+# ---------------------------------------------------------------------------
+# Animals
+# ---------------------------------------------------------------------------
+
+
+def add_animals(m: Manifest) -> None:
+    for i, species in enumerate(SPECIES):
+        m.add(
+            entry_id=f"animal/{species}",
+            category="animal",
+            size=(18, 16),
+            frames=2,
+            sheet="wildlife",
+            atlas_index=i * 2,
+            status="procedural",
+            source="src/ui/pixel_sprites.rs::wildlife_tex",
+            notes=f"Species::{species}; frame 0/1 walk or flap cycle; 18x16 texture",
+        )
+    for i, kind in enumerate(LIVESTOCK):
+        m.planned(
+            entry_id=f"animal/livestock/{kind}",
+            category="animal",
+            size=(18, 16),
+            frames=2,
+            sheet="livestock_planned",
+            status="missing",
+            source="src/sim/agriculture.rs::LivestockKind",
+            notes=f"LivestockKind::{kind}; two frames; herd animals are not drawn as sprites yet",
+        )
+
+
+# ---------------------------------------------------------------------------
+# Buildings, construction, ruins
+# ---------------------------------------------------------------------------
+
+
+def building_frame_index(kind_idx: int, material: int, culture: int, wealth: int) -> int:
+    return ((kind_idx * 8 + material) * 4 + culture) * 3 + wealth
+
+
+def construction_frame_index(stage: int, kind_idx: int, family: int, culture: int, wealth: int) -> int:
+    return (((stage * 12 + kind_idx) * 3 + family) * 4 + culture) * 3 + wealth
+
+
+def ruin_frame_index(kind_idx: int, material: int, tone: int, cause: int, decay: int) -> int:
+    return (((kind_idx * 8 + material) * 2 + tone) * 4 + cause) * 3 + decay
+
+
+def add_buildings(m: Manifest) -> None:
+    for kind, kind_idx, kind_note in BUILDING_KINDS:
+        for mat_i, material in enumerate(MATERIALS):
+            for cult_i, culture in enumerate(CULTURES):
+                for wealth_i, wealth in enumerate(WEALTH):
+                    idx = building_frame_index(kind_idx, mat_i, cult_i, wealth_i)
+                    m.add(
+                        entry_id=f"building/{kind}/{material}/{culture}/{wealth}",
+                        category="building",
+                        size=(32, 32),
+                        frames=1,
+                        sheet="building_variants",
+                        atlas_index=idx,
+                        status="exists",
+                        source="src/ui/pixel_sprites.rs::building_variant_explicit",
+                        notes=f"{kind_note}; material={material}; frame index {idx}",
+                    )
+    for i, overlay in enumerate(BUILDING_OVERLAYS):
+        m.add(
+            entry_id=f"building/overlay/{overlay}",
+            category="building",
+            size=(32, 32),
+            frames=1,
+            sheet="building_variants",
+            atlas_index=1056 + i,
+            status="exists",
+            source="src/ui/pixel_sprites.rs::building_overlay",
+            notes=f"BuildingOverlay::{overlay}; composited transparently over finished buildings",
+        )
+
+
+def add_construction(m: Manifest) -> None:
+    for stage_i, stage in enumerate(STAGES):
+        for kind, kind_idx in CONSTRUCTION_KINDS:
+            for family_i, family in enumerate(CONSTRUCTION_FAMILIES):
+                for cult_i, culture in enumerate(CULTURES):
+                    for wealth_i, wealth in enumerate(WEALTH):
+                        idx = construction_frame_index(
+                            stage_i, kind_idx, family_i, cult_i, wealth_i
+                        )
+                        m.add(
+                            entry_id=(
+                                f"construction/{kind}/{family}/{culture}/{wealth}/{stage}"
+                            ),
+                            category="construction",
+                            size=(32, 32),
+                            frames=1,
+                            sheet="construction_stages",
+                            atlas_index=idx,
+                            status="exists",
+                            source="src/ui/pixel_sprites.rs::construction_frame",
+                            notes=(
+                                f"BuildingStage::{stage.capitalize()}; family={family}; "
+                                "Complete borrows the finished building frame"
+                            ),
+                        )
+
+
+def add_ruins(m: Manifest) -> None:
+    for kind, kind_idx, kind_note in BUILDING_KINDS:
+        for mat_i, material in enumerate(MATERIALS):
+            for tone_i, tone in enumerate(RUIN_TONES):
+                for cause_i, cause in enumerate(RUIN_CAUSES):
+                    for decay in RUIN_DECAYS:
+                        idx = ruin_frame_index(kind_idx, mat_i, tone_i, cause_i, decay)
+                        m.add(
+                            entry_id=(
+                                f"ruin/{kind}/{material}/tone_{tone}/{cause}/decay_{decay}"
+                            ),
+                            category="ruin",
+                            size=(32, 32),
+                            frames=1,
+                            sheet="remnants",
+                            atlas_index=idx,
+                            status="exists",
+                            source="src/ui/pixel_sprites.rs::ruin_frame",
+                            notes=(
+                                f"{kind_note}; tone={tone}; RuinCause::{cause}; "
+                                f"decay={decay} (0 standing, 2 foundation/rubble)"
+                            ),
+                        )
+    for i, remnant in enumerate(REMNANTS):
+        m.add(
+            entry_id=f"ruin/remnant/{remnant}",
+            category="ruin",
+            size=(32, 32),
+            frames=1,
+            sheet="remnants",
+            atlas_index=2112 + i,
+            status="exists",
+            source="src/ui/pixel_sprites.rs::remnant_frame",
+            notes=f"RemnantSprite::{remnant}; standalone aftermath prop",
+        )
+
+
+# ---------------------------------------------------------------------------
+# Fire
+# ---------------------------------------------------------------------------
+
+FIRE_LAYERS = [
+    ("small_flame", 8, (16, 24), "flame_frame", "FlameSize::Small looping flame"),
+    ("large_flame", 8, (24, 32), "flame_frame", "FlameSize::Large looping flame"),
+    ("crown_fire", 6, (24, 32), "crown_fire_frame", "forest canopy alight"),
+    ("ground_fire", 6, (24, 32), "ground_fire_frame", "low grass/scrub fire"),
+    ("embers", 6, (8, 8), "ember_frame", "airborne spark particle"),
+    ("smoke", 6, (16, 16), "smoke_frame", "grey-to-soot smoke puff"),
+    ("ember_bed", 4, (16, 8), "ember_bed_frame", "glowing coals after burnout"),
+    ("char_overlay", 4, (24, 24), "char_overlay", "burn-scar overlay from Planet::char"),
+]
+
+
+def add_fire(m: Manifest) -> None:
+    base = 0
+    for layer, count, size, source_fn, note in FIRE_LAYERS:
+        for i in range(count):
+            m.add(
+                entry_id=f"fire/{layer}/{i:02d}",
+                category="fire",
+                size=size,
+                frames=1,
+                sheet="fire",
+                atlas_index=base + i,
+                status="exists",
+                source=f"src/ui/pixel_sprites.rs::{source_fn}",
+                notes=f"{note}; frame {i} of {count}",
+            )
+        base += count
+
+
+# ---------------------------------------------------------------------------
+# Terrain, roads, bridges
+# ---------------------------------------------------------------------------
+
+
+def add_terrain(m: Manifest) -> None:
+    for i, detail in enumerate(GROUND_DETAILS):
+        m.add(
+            entry_id=f"terrain/detail/{detail}",
+            category="terrain",
+            size=(16, 20),
+            frames=1,
+            sheet="ground_details",
+            atlas_index=i,
+            status="exists",
+            source="src/ui/pixel_sprites.rs::ground_detail",
+            notes=f"GroundDetail::{detail}; ground-hugging decal",
+        )
+    planned_specs = [
+        ("biome", BIOMES, "src/sim/planet.rs::classify_biome", "Biome"),
+        ("height", HEIGHT_CLASSES, "src/sim/terrain_25d.rs::HeightClass", "HeightClass"),
+        ("relief", RELIEF_CLASSES, "src/sim/terrain_25d.rs::ReliefClass", "ReliefClass"),
+    ]
+    for group, values, source, enum_name in planned_specs:
+        for value in values:
+            m.planned(
+                entry_id=f"terrain/{group}/{value}",
+                category="terrain",
+                size=(32, 32),
+                frames=1,
+                sheet="terrain_tiles",
+                status="procedural",
+                source=source,
+                notes=(
+                    f"{enum_name}::{value}; currently painted as a procedural colour quad, "
+                    "slot reserved for a hand-authored tile"
+                ),
+            )
+    for side in SIDE_KINDS:
+        for direction in WALL_DIRS:
+            m.planned(
+                entry_id=f"terrain/wall/{side}/{direction}",
+                category="terrain",
+                size=(32, 32),
+                frames=1,
+                sheet="terrain_tiles",
+                status="procedural",
+                source="src/ui/render_world.rs::draw_terrain_25d",
+                notes=f"SideKind::{side} x WallDir::{direction}; 2.5D visible side wall",
+            )
+
+
+def add_roads_and_bridges(m: Manifest) -> None:
+    for surface in ROAD_SURFACES:
+        m.planned(
+            entry_id=f"road/{surface}",
+            category="road",
+            size=(32, 32),
+            frames=16,
+            sheet="roads_planned",
+            status="procedural",
+            source="src/sim/planet.rs::RoadSurface",
+            notes=(
+                "16 four-bit autotile masks (N=1, E=2, S=4, W=8); "
+                "current roads are painted into the terrain texture"
+            ),
+        )
+    for kind in BRIDGE_KINDS:
+        for span in BRIDGE_SPANS:
+            for axis in BRIDGE_AXES:
+                m.planned(
+                    entry_id=f"bridge/{kind}/{span}/{axis}",
+                    category="bridge",
+                    size=(32, 48),
+                    frames=1,
+                    sheet="bridges_planned",
+                    status="procedural",
+                    source="src/ui/render_world.rs::draw_bridge_geometry",
+                    notes=f"CrossingKind::{kind}; span={span}; axis={axis}; current art is vector geometry",
+                )
+
+
+# ---------------------------------------------------------------------------
+# UI, space, effects
+# ---------------------------------------------------------------------------
+
+
+def add_ui(m: Manifest) -> None:
+    groups = [
+        ("view", VIEW_MODES, "src/ui/mod.rs::ViewMode"),
+        ("inspector", INSPECTOR_TABS, "src/ui/mod.rs::InspectorTab"),
+        ("menu", MENU_ICONS, "src/ui/mod.rs::MenuIcon"),
+        ("emote", EMOTES, "src/ui/pixel_sprites.rs::ReactionEmote"),
+        ("item_class", ITEM_CLASSES, "src/sim/economy.rs::ItemClass"),
+        ("goods", GOODS, "assets/data/goods.json"),
+        ("building", UI_BUILDINGS, "src/sim/civilization.rs::BuildingKind::key"),
+        ("resource", RESOURCES, "src/sim/planetary_map.rs::ResourceKind"),
+        ("hud", HUD_ICONS, "src/ui/theme.rs::icon_button"),
+    ]
+    for group, values, source in groups:
+        for value in values:
+            m.planned(
+                entry_id=f"ui/{group}/{value}",
+                category="ui",
+                size=(16, 16),
+                frames=1,
+                sheet="ui_icons_planned",
+                status="missing",
+                source=source,
+                notes=f"16x16 pixel icon for {group}/{value}; currently a text glyph or absent",
+            )
+
+
+def add_space(m: Manifest) -> None:
+    for i in range(8):
+        m.add(
+            entry_id=f"space/planet/planet_{i}",
+            category="space",
+            size=(48, 48),
+            frames=1,
+            sheet="celestial",
+            atlas_index=i,
+            status="procedural",
+            source="src/ui/pixel_sprites.rs::make_planet_sprite",
+            notes=f"48x48 celestial body sprite index {i}",
+        )
+    m.add(
+        entry_id="space/overlay/mars_terra",
+        category="space",
+        size=(48, 48),
+        frames=1,
+        sheet="celestial",
+        atlas_index=8,
+        status="procedural",
+        source="src/ui/pixel_sprites.rs::make_mars_terra_sprite",
+        notes="Mars terraforming overlay; 48x48",
+    )
+    for i, name in enumerate(["earth_rocket", "space_ship"]):
+        m.add(
+            entry_id=f"space/rocket/{name}",
+            category="space",
+            size=(16, 24),
+            frames=1,
+            sheet="rockets",
+            atlas_index=i,
+            status="procedural",
+            source="src/ui/pixel_sprites.rs::make_rocket_sprite",
+            notes=f"16x24 rocket sprite ({name})",
+        )
+    for kind in OFFWORLD_KINDS:
+        for stage in TERRAFORM_STAGES:
+            m.planned(
+                entry_id=f"space/offworld/{kind}/{stage}",
+                category="space",
+                size=(64, 64),
+                frames=1,
+                sheet="offworld_surfaces",
+                status="procedural",
+                source="src/sim/planet.rs::TerraformStage",
+                notes=(
+                    f"OffworldKind::{kind} x TerraformStage::{stage}; "
+                    "currently shader-painted, slot reserved for a pixel surface"
+                ),
+            )
+    for kind in OFFWORLD_BUILDINGS:
+        m.planned(
+            entry_id=f"space/building/{kind}",
+            category="space",
+            size=(32, 32),
+            frames=1,
+            sheet="offworld_buildings",
+            status="missing",
+            source="src/sim/space.rs::OffworldBldKind",
+            notes=f"OffworldBldKind::{kind}; colony structure art not authored",
+        )
+    for kind in COLONY_KINDS:
+        m.planned(
+            entry_id=f"space/colony/{kind}",
+            category="space",
+            size=(32, 32),
+            frames=1,
+            sheet="offworld_buildings",
+            status="missing",
+            source="src/sim/space.rs::ColonyKind",
+            notes=f"ColonyKind::{kind}; colony marker/badge art not authored",
+        )
+    for kind in MISSION_KINDS:
+        m.planned(
+            entry_id=f"space/mission/{kind}",
+            category="space",
+            size=(32, 32),
+            frames=1,
+            sheet="offworld_buildings",
+            status="missing",
+            source="src/sim/space.rs::MissionKind",
+            notes=f"MissionKind::{kind}; mission icon not authored",
+        )
+    for overlay in SURFACE_OVERLAYS:
+        m.planned(
+            entry_id=f"space/surface_overlay/{overlay}",
+            category="space",
+            size=(64, 64),
+            frames=1,
+            sheet="offworld_surfaces",
+            status="procedural",
+            source="src/sim/planetary_map.rs::SurfaceOverlay",
+            notes=f"SurfaceOverlay::{overlay}; procedural map overlay",
+        )
+    for kind in BODY_KINDS:
+        m.planned(
+            entry_id=f"space/body/{kind}",
+            category="space",
+            size=(32, 32),
+            frames=1,
+            sheet="offworld_buildings",
+            status="missing",
+            source="src/sim/solar_system.rs::BodyKind",
+            notes=f"BodyKind::{kind}; solar-system map glyph",
+        )
+
+
+def add_effects(m: Manifest) -> None:
+    for i, emote in enumerate(EMOTES):
+        m.add(
+            entry_id=f"effect/emote/{emote}",
+            category="effect",
+            size=(10, 10),
+            frames=1,
+            sheet="emotes",
+            atlas_index=i,
+            status="procedural",
+            source="src/ui/pixel_sprites.rs::emote_tex",
+            notes=f"ReactionEmote::{emote}; 10x10 individual texture today",
+        )
+    for episode in WEATHER_EPISODES:
+        for intensity in range(3):
+            m.planned(
+                entry_id=f"effect/weather/{episode}/intensity_{intensity}",
+                category="effect",
+                size=(64, 64),
+                frames=1,
+                sheet="weather_effects",
+                status="procedural",
+                source="src/sim/weather.rs::EpisodeKind",
+                notes=f"EpisodeKind::{episode}; intensity tier {intensity}; currently a translucent overlay",
+            )
+    for disaster in DISASTER_KINDS:
+        for phase in range(3):
+            m.planned(
+                entry_id=f"effect/disaster/{disaster}/phase_{phase}",
+                category="effect",
+                size=(64, 64),
+                frames=1,
+                sheet="weather_effects",
+                status="procedural",
+                source="src/sim/hazards.rs::DisasterKind",
+                notes=f"DisasterKind::{disaster}; phase {phase}; currently a coloured radius",
+            )
+    for target in SELECTION_TARGETS:
+        m.planned(
+            entry_id=f"effect/selection/{target}",
+            category="effect",
+            size=(24, 24),
+            frames=1,
+            sheet="weather_effects",
+            status="procedural",
+            source="src/ui/render_world.rs::draw_ground_ring",
+            notes=f"Selection/hover ring for {target}; drawn as a procedural ring today",
+        )
+
+
+# ---------------------------------------------------------------------------
+# Validation and output
+# ---------------------------------------------------------------------------
+
+
+def build_manifest() -> Manifest:
+    m = Manifest()
+    add_characters(m)
+    add_tools(m)
+    add_hats(m)
+    add_animals(m)
+    add_buildings(m)
+    add_construction(m)
+    add_ruins(m)
+    add_fire(m)
+    add_terrain(m)
+    add_roads_and_bridges(m)
+    add_ui(m)
+    add_space(m)
+    add_effects(m)
+    return m
+
+
+def validate(m: Manifest) -> dict:
+    errors: list[str] = []
+
+    # Axis products, stated exactly as the design brief.
+    checks = {
+        "outfits": (sum(1 for e in m.entries if e["id"].startswith("character/outfit/")), 192),
+        "heads": (sum(1 for e in m.entries if e["id"].startswith("character/head/")), 12),
+        "hairs": (sum(1 for e in m.entries if e["id"].startswith("character/hair/")), 8),
+        "character_overlays": (
+            sum(1 for e in m.entries if e["id"].startswith("character/overlay/")),
+            23,
+        ),
+        "buildings": (sum(1 for e in m.entries if e["id"].startswith("building/")), 1068),
+        "construction": (
+            sum(1 for e in m.entries if e["id"].startswith("construction/")),
+            2160,
+        ),
+        "ruins": (sum(1 for e in m.entries if e["id"].startswith("ruin/")), 2125),
+        "fire": (sum(1 for e in m.entries if e["id"].startswith("fire/")), 48),
+        "animals": (sum(1 for e in m.entries if e["id"].startswith("animal/")), 19),
+    }
+    for label, (actual, expected) in checks.items():
+        if actual != expected:
+            errors.append(f"{label}: expected {expected}, generated {actual}")
+
+    # Field validation + duplicate ids.
+    by_id: dict[str, dict] = {}
+    for e in m.entries:
+        for key in (
+            "id",
+            "category",
+            "size",
+            "frames",
+            "sheet",
+            "atlas_index",
+            "status",
+            "source",
+            "notes",
+        ):
+            if key not in e:
+                errors.append(f"entry {e.get('id', '<no id>')} missing field {key}")
+        if e.get("id") in by_id:
+            errors.append(f"duplicate id: {e['id']}")
+        by_id[e["id"]] = e
+        if e.get("category") not in CATEGORIES:
+            errors.append(f"{e['id']}: bad category {e.get('category')}")
+        if e.get("status") not in STATUSES:
+            errors.append(f"{e['id']}: bad status {e.get('status')}")
+        size = e.get("size")
+        if (
+            not isinstance(size, list)
+            or len(size) != 2
+            or not all(isinstance(v, int) and v > 0 for v in size)
+        ):
+            errors.append(f"{e['id']}: bad size {size}")
+        if not isinstance(e.get("frames"), int) or e.get("frames", 0) < 1:
+            errors.append(f"{e['id']}: bad frames {e.get('frames')}")
+        if not isinstance(e.get("atlas_index"), int) or e.get("atlas_index", -1) < 0:
+            errors.append(f"{e['id']}: bad atlas_index {e.get('atlas_index')}")
+        if e.get("sheet") not in SHEETS:
+            errors.append(f"{e['id']}: unknown sheet {e.get('sheet')}")
+
+    # Alias + slot validation.
+    aligned: dict[tuple[str, int], str] = {}
+    for e in m.entries:
+        sheet = e["sheet"]
+        if sheet not in SHEETS:
+            continue
+        capacity = SHEETS[sheet]["cols"] * SHEETS[sheet]["rows"]
+        if e["atlas_index"] + e["frames"] > capacity:
+            errors.append(
+                f"{e['id']}: {e['atlas_index']}+{e['frames']} exceeds {sheet} capacity {capacity}"
+            )
+        alias = e.get("alias_of")
+        if alias:
+            target = by_id.get(alias)
+            if target is None:
+                errors.append(f"{e['id']}: alias_of unknown id {alias}")
+            elif (
+                target["sheet"] != e["sheet"]
+                or target["atlas_index"] != e["atlas_index"]
+                or target["frames"] != e["frames"]
+            ):
+                errors.append(f"{e['id']}: alias_of {alias} points at a different slot")
+            continue
+        for frame in range(e["frames"]):
+            key = (sheet, e["atlas_index"] + frame)
+            if key in aligned:
+                errors.append(
+                    f"{e['id']}: slot {sheet}[{key[1]}] already owned by {aligned[key]}"
+                )
+            aligned[key] = e["id"]
+
+    # Sheet usage must match the Rust constants exactly.
+    used: dict[str, int] = {}
+    for e in m.entries:
+        if e.get("alias_of"):
+            continue
+        end = e["atlas_index"] + e["frames"]
+        used[e["sheet"]] = max(used.get(e["sheet"], 0), end)
+    for name, spec in SHEETS.items():
+        expected = spec["expected_used"]
+        actual = used.get(name, 0)
+        if actual != expected:
+            errors.append(f"sheet {name}: expected used {expected}, generated {actual}")
+
+    # Totals.
+    slots = sum(e["frames"] for e in m.entries if not e.get("alias_of"))
+    if slots < 5000:
+        errors.append(f"total slots {slots} is below the 5000 floor")
+
+    by_category: dict[str, dict[str, int]] = {
+        cat: {"entries": 0, "slots": 0} for cat in CATEGORIES
+    }
+    by_status: dict[str, dict[str, int]] = {
+        status: {"entries": 0, "slots": 0} for status in STATUSES
+    }
+    for e in m.entries:
+        cat = e["category"]
+        st = e["status"]
+        by_category[cat]["entries"] += 1
+        by_status[st]["entries"] += 1
+        if not e.get("alias_of"):
+            by_category[cat]["slots"] += e["frames"]
+            by_status[st]["slots"] += e["frames"]
+
+    sheets_out = []
+    for name in sorted(SHEETS):
+        spec = SHEETS[name]
+        cap = spec["cols"] * spec["rows"]
+        sheets_out.append(
+            {
+                "name": name,
+                "cell": spec["cell"],
+                "cols": spec["cols"],
+                "rows": spec["rows"],
+                "capacity": cap,
+                "used": used.get(name, 0),
+                "free": cap - used.get(name, 0),
+                "status": spec["status"],
+                "texture": spec["texture"],
+                "note": spec["note"],
+            }
+        )
+
+    summary = {
+        "entry_count": len(m.entries),
+        "slot_count": slots,
+        "alias_entry_count": sum(1 for e in m.entries if e.get("alias_of")),
+        "category_count": len(CATEGORIES),
+        "sheet_count": len(SHEETS),
+        "categories": by_category,
+        "statuses": by_status,
+        "sheets": {s["name"]: {"used": s["used"], "capacity": s["capacity"]} for s in sheets_out},
+    }
+
+    manifest = {
+        "schema_version": 1,
+        "generated_by": "tools/gen_atlas_manifest.py",
+        "description": (
+            "Mechanical design inventory for the 5000+ asset upgrade. "
+            "One entry per art slot; alias_of entries reuse a shared slot."
+        ),
+        "summary": summary,
+        "sheets": sheets_out,
+        "entries": m.entries,
+    }
+
+    return {"manifest": manifest, "errors": errors, "summary": summary}
+
+
+def schema() -> dict:
+    return {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "$id": "https://example.invalid/design/atlas_manifest.schema.json",
+        "title": "Design Atlas Manifest",
+        "type": "object",
+        "additionalProperties": False,
+        "required": ["schema_version", "generated_by", "summary", "sheets", "entries"],
+        "properties": {
+            "schema_version": {"type": "integer", "const": 1},
+            "generated_by": {"type": "string"},
+            "description": {"type": "string"},
+            "summary": {
+                "type": "object",
+                "required": ["entry_count", "slot_count", "categories", "statuses", "sheets"],
+                "properties": {
+                    "entry_count": {"type": "integer", "minimum": 5000},
+                    "slot_count": {"type": "integer", "minimum": 5000},
+                    "alias_entry_count": {"type": "integer", "minimum": 0},
+                    "category_count": {"type": "integer", "minimum": 1},
+                    "sheet_count": {"type": "integer", "minimum": 1},
+                    "categories": {"type": "object"},
+                    "statuses": {"type": "object"},
+                    "sheets": {"type": "object"},
+                },
+                "additionalProperties": True,
+            },
+            "sheets": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "required": [
+                        "name",
+                        "cell",
+                        "cols",
+                        "rows",
+                        "capacity",
+                        "used",
+                        "free",
+                        "status",
+                        "texture",
+                        "note",
+                    ],
+                    "properties": {
+                        "name": {"type": "string", "minLength": 1},
+                        "cell": {
+                            "type": "array",
+                            "prefixItems": [
+                                {"type": "integer", "minimum": 1},
+                                {"type": "integer", "minimum": 1},
+                            ],
+                            "minItems": 2,
+                            "maxItems": 2,
+                        },
+                        "cols": {"type": "integer", "minimum": 1},
+                        "rows": {"type": "integer", "minimum": 1},
+                        "capacity": {"type": "integer", "minimum": 1},
+                        "used": {"type": "integer", "minimum": 0},
+                        "free": {"type": "integer", "minimum": 0},
+                        "status": {"enum": ["exists", "unpacked", "planned"]},
+                        "texture": {"type": "string"},
+                        "note": {"type": "string"},
+                    },
+                    "additionalProperties": False,
+                },
+            },
+            "entries": {
+                "type": "array",
+                "minItems": 5000,
+                "items": {"$ref": "#/$defs/entry"},
+            },
+        },
+        "$defs": {
+            "entry": {
+                "type": "object",
+                "additionalProperties": False,
+                "required": [
+                    "id",
+                    "category",
+                    "size",
+                    "frames",
+                    "sheet",
+                    "atlas_index",
+                    "status",
+                    "source",
+                    "notes",
+                ],
+                "properties": {
+                    "id": {"type": "string", "minLength": 1},
+                    "category": {"enum": CATEGORIES},
+                    "size": {
+                        "type": "array",
+                        "prefixItems": [
+                            {"type": "integer", "minimum": 1},
+                            {"type": "integer", "minimum": 1},
+                        ],
+                        "minItems": 2,
+                        "maxItems": 2,
+                    },
+                    "frames": {"type": "integer", "minimum": 1},
+                    "sheet": {"type": "string", "minLength": 1},
+                    "atlas_index": {"type": "integer", "minimum": 0},
+                    "status": {"enum": STATUSES},
+                    "source": {"type": "string", "minLength": 1},
+                    "notes": {"type": "string"},
+                    "alias_of": {"type": "string", "minLength": 1},
+                },
+            }
+        },
+    }
+
+
+def main() -> int:
+    m = build_manifest()
+    result = validate(m)
+    errors = result["errors"]
+
+    print("Design atlas manifest")
+    print(f"  entries: {result['summary']['entry_count']}")
+    print(f"  slots:   {result['summary']['slot_count']}")
+    print(f"  aliases: {result['summary']['alias_entry_count']}")
+    print()
+
+    print(f"  {'category':<14} {'entries':>8} {'slots':>8}")
+    for cat in CATEGORIES:
+        row = result["summary"]["categories"][cat]
+        print(f"  {cat:<14} {row['entries']:>8} {row['slots']:>8}")
+    print()
+
+    print(f"  {'status':<14} {'entries':>8} {'slots':>8}")
+    for status in STATUSES:
+        row = result["summary"]["statuses"][status]
+        print(f"  {status:<14} {row['entries']:>8} {row['slots']:>8}")
+    print()
+
+    print(f"  {'sheet':<24} {'used':>6} / {'capacity':<8}")
+    for sheet in result["manifest"]["sheets"]:
+        print(
+            f"  {sheet['name']:<24} {sheet['used']:>6} / {sheet['capacity']:<8} "
+            f"({sheet['status']})"
+        )
+    print()
+
+    if errors:
+        print(f"FAILED: {len(errors)} validation error(s)", file=sys.stderr)
+        for err in errors[:50]:
+            print(f"  - {err}", file=sys.stderr)
+        if len(errors) > 50:
+            print(f"  ... and {len(errors) - 50} more", file=sys.stderr)
+        return 1
+
+    DESIGN.mkdir(parents=True, exist_ok=True)
+    text = json.dumps(result["manifest"], indent=2, ensure_ascii=False) + "\n"
+    # Prove the text we are about to write is valid JSON.
+    json.loads(text)
+    JSON_OUT.write_text(text, encoding="utf-8")
+    SCHEMA_OUT.write_text(
+        json.dumps(schema(), indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
+    )
+
+    print(f"Wrote {JSON_OUT.relative_to(ROOT)}")
+    print(f"Wrote {SCHEMA_OUT.relative_to(ROOT)}")
+    print(
+        "OK: "
+        f"{result['summary']['entry_count']} entries, "
+        f"{result['summary']['slot_count']} slots, no duplicate ids."
+    )
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -1,0 +1,234 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://example.invalid/design/atlas_manifest.schema.json",
+  "title": "Design Atlas Manifest",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "generated_by",
+    "summary",
+    "sheets",
+    "entries"
+  ],
+  "properties": {
+    "schema_version": {
+      "type": "integer",
+      "const": 1
+    },
+    "generated_by": {
+      "type": "string"
+    },
+    "description": {
+      "type": "string"
+    },
+    "summary": {
+      "type": "object",
+      "required": [
+        "entry_count",
+        "slot_count",
+        "categories",
+        "statuses",
+        "sheets"
+      ],
+      "properties": {
+        "entry_count": {
+          "type": "integer",
+          "minimum": 5000
+        },
+        "slot_count": {
+          "type": "integer",
+          "minimum": 5000
+        },
+        "alias_entry_count": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "category_count": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "sheet_count": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "categories": {
+          "type": "object"
+        },
+        "statuses": {
+          "type": "object"
+        },
+        "sheets": {
+          "type": "object"
+        }
+      },
+      "additionalProperties": true
+    },
+    "sheets": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "name",
+          "cell",
+          "cols",
+          "rows",
+          "capacity",
+          "used",
+          "free",
+          "status",
+          "texture",
+          "note"
+        ],
+        "properties": {
+          "name": {
+            "type": "string",
+            "minLength": 1
+          },
+          "cell": {
+            "type": "array",
+            "prefixItems": [
+              {
+                "type": "integer",
+                "minimum": 1
+              },
+              {
+                "type": "integer",
+                "minimum": 1
+              }
+            ],
+            "minItems": 2,
+            "maxItems": 2
+          },
+          "cols": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "rows": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "capacity": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "used": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "free": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "status": {
+            "enum": [
+              "exists",
+              "unpacked",
+              "planned"
+            ]
+          },
+          "texture": {
+            "type": "string"
+          },
+          "note": {
+            "type": "string"
+          }
+        },
+        "additionalProperties": false
+      }
+    },
+    "entries": {
+      "type": "array",
+      "minItems": 5000,
+      "items": {
+        "$ref": "#/$defs/entry"
+      }
+    }
+  },
+  "$defs": {
+    "entry": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "category",
+        "size",
+        "frames",
+        "sheet",
+        "atlas_index",
+        "status",
+        "source",
+        "notes"
+      ],
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "category": {
+          "enum": [
+            "character",
+            "animal",
+            "building",
+            "construction",
+            "ruin",
+            "fire",
+            "terrain",
+            "road",
+            "bridge",
+            "tool",
+            "hat",
+            "ui",
+            "space",
+            "effect"
+          ]
+        },
+        "size": {
+          "type": "array",
+          "prefixItems": [
+            {
+              "type": "integer",
+              "minimum": 1
+            },
+            {
+              "type": "integer",
+              "minimum": 1
+            }
+          ],
+          "minItems": 2,
+          "maxItems": 2
+        },
+        "frames": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "sheet": {
+          "type": "string",
+          "minLength": 1
+        },
+        "atlas_index": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "status": {
+          "enum": [
+            "procedural",
+            "exists",
+            "missing"
+          ]
+        },
+        "source": {
+          "type": "string",
+          "minLength": 1
+        },
+        "notes": {
+          "type": "string"
+        },
+        "alias_of": {
+          "type": "string",
+          "minLength": 1
+        }
+      }
+    }
+  }
+}
