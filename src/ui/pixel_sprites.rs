@@ -6,6 +6,10 @@ use crate::ui::outfit_variants::{
 };
 use eframe::egui::{self, ColorImage, TextureHandle, TextureOptions};
 
+#[cfg(test)]
+#[path = "visual_regression.rs"]
+mod visual_regression;
+
 /// Helper raw RGBA pixel canvas for authoring crisp outlined pixel-art sprites.
 pub struct PixelCanvas {
     pub w: usize,
