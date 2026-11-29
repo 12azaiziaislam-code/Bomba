@@ -195,8 +195,10 @@ pub fn agent_visible_count(total: usize, zoom: f32, fauna: bool) -> usize {
 // * Hidden (< 0.9):  nothing; the pair still exists in the simulation.
 pub const COURTSHIP_FULL_ZOOM: f32 = 4.2;
 pub const COURTSHIP_MARKER_ZOOM: f32 = 0.9;
-/// Concurrent pairs painted with the full dance.
-pub const COURTSHIP_FULL_PAIR_CAP: usize = 20;
+/// Concurrent pairs painted with the full dance. With real sprites drawn by
+/// the citizen pass, the full layer only adds a ring, a bond line and hearts,
+/// so every recorded pair can stay visible instead of flickering at a cap.
+pub const COURTSHIP_FULL_PAIR_CAP: usize = 128;
 /// Concurrent pairs painted as heart markers.
 pub const COURTSHIP_MARKER_PAIR_CAP: usize = 48;
 pub const COURTSHIP_FULL_BURST_CAP: usize = 24;
@@ -4581,11 +4583,15 @@ fn draw_courtship_pair(
     pair: &CourtingPair,
     center: Pos2,
     zoom: f32,
-    anim_time: f32,
+    _anim_time: f32,
 ) {
     let progress = pair.progress();
-    let pulse = heart_pulse(anim_time, pair.seed);
-    let lean = dance_lean(anim_time, pair.seed);
+    // Phase the dance from simulated time, not wall-clock frames: the pair's
+    // progress is derived from in-game days, and the seed keeps it replayable.
+    let in_game_time = progress * pair.duration;
+    let pulse = heart_pulse(in_game_time, pair.seed);
+    let lean = dance_lean(in_game_time, pair.seed);
+    let orbit = dance_orbit(progress, in_game_time, pair.seed);
     let tint = courtship_tint(pair.kind);
     let ring_r = 0.62 * zoom;
     let ry = ring_r * 0.42;
@@ -4609,26 +4615,31 @@ fn draw_courtship_pair(
         ),
     );
 
-    let orbit = dance_orbit(progress, anim_time, pair.seed);
-    for side in 0..2 {
-        let a = orbit + side as f32 * std::f32::consts::PI;
-        let ground = Pos2::new(center.x + a.cos() * ring_r, center.y + a.sin() * ry);
-        draw_courtship_figure(
-            painter,
-            ground,
-            pair.kind,
-            pair.seed,
-            side,
-            -a.cos(),
-            pulse,
-            lean,
-            zoom,
-        );
+    // The couple itself is drawn by `draw_humanoids` from the live being rows
+    // (that pass bypasses crowd culling for these ids). Here we only add a
+    // bond line between their real positions, so nobody teleports or flickers
+    // between frames.
+    let a = Pos2::new(
+        center.x + (pair.ax - pair.x) * zoom,
+        center.y + (pair.ay - pair.y) * zoom,
+    );
+    let b = Pos2::new(
+        center.x + (pair.bx - pair.x) * zoom,
+        center.y + (pair.by - pair.y) * zoom,
+    );
+    if (a - b).length() > 1.0 {
+        painter.add(egui::Shape::line_segment(
+            [a, b],
+            Stroke::new(
+                (zoom * 0.035).clamp(0.5, 1.6),
+                Color32::from_rgba_unmultiplied(tint.r(), tint.g(), tint.b(), 70),
+            ),
+        ));
     }
 
     // Rising hearts: a continuous loop of three, offset per pair.
     for k in 0..3u32 {
-        let cycle = (anim_time * 0.42
+        let cycle = (in_game_time * 0.42
             + k as f32 / 3.0
             + seed_unit(pair.seed, 31 + k))
             % 1.0;
@@ -4636,10 +4647,13 @@ fn draw_courtship_pair(
         // Avoid a hard pop at loop boundaries.
         let alpha = (fade * fade * 235.0) as u8;
         let rise = cycle * 1.45 * zoom;
-        let sway = (anim_time * 1.6 + k as f32 * 2.1 + seed_unit(pair.seed, 41) * 6.28).sin()
+        let sway = (in_game_time * 1.6 + k as f32 * 2.1 + seed_unit(pair.seed, 41) * 6.28).sin()
             * 0.16
             * zoom;
-        let pos = Pos2::new(center.x + sway, center.y - 0.55 * zoom - rise);
+        let pos = Pos2::new(
+            center.x + sway + lean * 0.06 * zoom,
+            center.y - 0.55 * zoom - rise,
+        );
         draw_heart(
             painter,
             pos,
@@ -4651,7 +4665,8 @@ fn draw_courtship_pair(
     // Sparkles around the dance.
     for k in 0..4u32 {
         let a = orbit * 0.6 + k as f32 * std::f32::consts::TAU / 4.0 + 0.7;
-        let twinkle = ((anim_time * 3.1 + k as f32 * 1.9 + seed_unit(pair.seed, 51) * 6.28).sin()
+        let twinkle = ((in_game_time * 3.1 + k as f32 * 1.9 + seed_unit(pair.seed, 51) * 6.28)
+            .sin()
             * 0.5
             + 0.5)
             .powi(2);
@@ -4977,6 +4992,7 @@ pub fn draw_humanoids(
     zoom: f32,
     outfits: &mut OutfitStabilizer,
     day: f64,
+    courtship: &CourtshipSystem,
 ) {
     let lod = AgentLod::from_zoom(zoom);
     let sprite_mode = lod == AgentLod::Sprites;
@@ -5150,14 +5166,18 @@ pub fn draw_humanoids(
         // on the frame's depth order, so nobody pops in and out as the camera
         // or the crowd moves. The selected citizen always bypasses the budget.
         let is_selected = selected_being_id == Some(beings.ids[i]);
-        if !is_selected && stride > 1 && beings.ids[i] % stride as u64 != 0 {
+        // A citizen in a recorded courtship is never subsampled or hidden by a
+        // building: the couple is a focal point of the world and `draw_courtship`
+        // draws its ring/hearts around these same live sprites.
+        let courting = !is_selected && courtship.is_courting(beings.ids[i]);
+        if !is_selected && !courting && stride > 1 && beings.ids[i] % stride as u64 != 0 {
             continue;
         }
         let pos = Pos2::new(sx, sy);
         let key = actor_depth_key(planet, beings.x[i], beings.y[i], beings.ids[i]);
         // Hidden behind a nearer building: the selected citizen always stays
         // visible so the inspector target can never be lost.
-        if !is_selected && occluders.hides(pos, key, map_rect, zoom) {
+        if !is_selected && !courting && occluders.hides(pos, key, map_rect, zoom) {
             continue;
         }
         // Feet/base on the citizen's ground point; all overlays use the body

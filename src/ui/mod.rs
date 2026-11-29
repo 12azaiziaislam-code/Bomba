@@ -5649,6 +5649,7 @@ impl GenesisApp {
                 self.earth_zoom,
                 &mut self.outfits,
                 self.sim.elapsed_days,
+                &self.sim.courtship,
             );
             draw_courtship(
                 &painter,

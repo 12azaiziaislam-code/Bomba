@@ -12,9 +12,9 @@ use crate::sim::civilization::{CitizenRole, CultureStyle, TechEra};
 use crate::sim::cohorts::{
     cohort_region_at, cohort_region_center, CohortSystem, ACTIVE_REGION, COHORT_REGIONS,
 };
-use crate::sim::courtship::CourtshipSystem;
+use crate::sim::courtship::{CourtshipSystem, PairKind};
 use crate::sim::fauna::{FaunaWorld, SpatialGrid};
-use crate::sim::family::FamilyRegistry;
+use crate::sim::family::{FamilyRegistry, Pregnancy, PregnancyRegistry};
 use crate::sim::hazards::HazardsSystem;
 use crate::sim::injury::{
     BodyLocation, DistressKind, Injury, InjurySet, InjuryType, InjuryWorld, MassacreRecord,
@@ -1030,6 +1030,13 @@ pub struct BeingsWorld {
     /// Real partners, parents and children keyed by stable citizen id. Swap- and
     /// load-safe because it never stores row indices.
     pub family: FamilyRegistry,
+    /// Real pregnancies and birth spacing, keyed by stable citizen id. A child
+    /// is only created when its due day is reached, never on the conception
+    /// decision itself.
+    pub pregnancies: PregnancyRegistry,
+    /// Civilizations do not normally produce single-parent births. Tests and
+    /// explicit scenarios can opt in; even then the conditions are extreme.
+    pub allow_single_parent_births: bool,
 
     next_id: u64,
     next_lineage: u32,
@@ -1189,6 +1196,8 @@ impl BeingsWorld {
             innovation: InnovationSystem::new(seed),
             beliefs: BeliefSystem::new(),
             family: FamilyRegistry::new(),
+            pregnancies: PregnancyRegistry::new(),
+            allow_single_parent_births: false,
             next_id: 1,
             next_lineage: 1,
             rng: StdRng::seed_from_u64(seed ^ 0xA1_B2_C3_D4),
@@ -1253,47 +1262,6 @@ impl BeingsWorld {
     /// civilization layer turns these into public celebrations.
     pub fn take_births(&mut self) -> Vec<BirthRecord> {
         self.recent_births.drain(..).collect()
-    }
-
-    /// Record the courtship that leads to a real family birth. The partner is
-    /// the nearest co-located adult; a lone parent pairs with itself so the
-    /// animation still reads as family life. Presentation only.
-    fn record_birth_courtship(
-        &self,
-        courtship: &mut CourtshipSystem,
-        i: usize,
-        bx: f32,
-        by: f32,
-    ) {
-        if i >= self.ids.len() {
-            return;
-        }
-        let partner = self.nearest_adult_partner(i, 8.0);
-        courtship.record_human(self.ids[i], partner, bx, by);
-    }
-
-    fn nearest_adult_partner(&self, i: usize, radius: f32) -> u64 {
-        let mut best = self.ids[i];
-        let mut best_d2 = radius * radius;
-        let x = self.x[i];
-        let y = self.y[i];
-        let half_w = GRID_W as f32 * 0.5;
-        for j in 0..self.active_len() {
-            if j == i || self.age_days[j] < 10.0 {
-                continue;
-            }
-            let mut dx = (self.x[j] - x).abs();
-            if dx > half_w {
-                dx = GRID_W as f32 - dx;
-            }
-            let dy = self.y[j] - y;
-            let d2 = dx * dx + dy * dy;
-            if d2 < best_d2 {
-                best_d2 = d2;
-                best = self.ids[j];
-            }
-        }
-        best
     }
 
     pub fn trigger_emote(&mut self, idx: usize, em: ReactionEmote, dur_days: f32) {
@@ -1412,6 +1380,7 @@ impl BeingsWorld {
         }
         being_rows_pop!(self);
         self.family.remove(dead_id);
+        self.pregnancies.remove(dead_id);
         self.active_count = active - 1;
         self.total_deaths += 1;
     }
@@ -1427,6 +1396,7 @@ impl BeingsWorld {
         }
         being_rows_pop!(self);
         self.family.remove(dead_id);
+        self.pregnancies.remove(dead_id);
     }
 
     /// Park an active being.  The row is moved to the dormant suffix and its
@@ -4157,17 +4127,19 @@ impl BeingsWorld {
             self.brains[i].apply_reward(reward + intrinsic);
 
             let mut reproduction_reward = 0.0_f32;
-            let can_reproduce_here = self.home_id[i].is_none()
-                || self.inside_home[i]
-                || self.energy[i] > self.max_energy[i] * 0.90;
-            // Reproduction is a learned family decision, not only a reflex
-            // threshold. The body still enforces biological bounds (age,
-            // energy, space); the mind decides whether this person wants a
-            // child given Family goal, belonging, partner bond, resources and
-            // already-raised offspring.
+            // Reproduction is a learned family decision, not a reflex timer.
+            // The body enforces biological bounds; the mind decides whether
+            // this person wants a child given Family goal, culture, belonging,
+            // partner bond, resources and already-raised offspring.
+            //
+            // Conception and birth are now separate events:
+            //   * conception needs a real partner, a home, food, health,
+            //     safety, cultural pronatalism and population headroom;
+            //   * the child only appears after a real gestation interval.
             let food_security = (self.food_inv[i] / 8.0).clamp(0.0, 1.0);
             let partner_bond = self.real_partner_bond(i);
             let living_children = self.family.living_children_count(self.ids[i]) as u32;
+            let pronatalism = self.autonomy.pronatalism(i, self.culture[i]).unwrap_or(0.0);
             let family_desire = self
                 .autonomy
                 .family_desire_with_partner(
@@ -4177,40 +4149,34 @@ impl BeingsWorld {
                     partner_bond,
                     living_children,
                 )
-                .unwrap_or(0.0);
-            if dec.reproduce
-                && family_desire >= 0.10
-                && can_reproduce_here
-                && self.energy[i] > self.max_energy[i] * 0.76
-                && self.age_days[i] > 10.0
-                && self.ids.len() + newborns.len() < max_beings
-            {
-                // Only an actual birth pays for co-parent selection.
-                let co_parent = self.co_parent_for(i);
-                self.energy[i] *= 0.50;
-                self.offspring_count[i] += 1;
-                // Reproduction is a real, costly outcome and closes the
-                // brain's reward loop: the parent learns from the birth.
-                reproduction_reward = 0.45;
+                .unwrap_or(0.0)
+                + pronatalism;
 
-                // A birth either uses the real partner or a mutually bonded
-                // nearby adult; otherwise there is no second parent.
+            if let Some(partner) =
+                self.conception_candidate(i, autonomy_day, max_beings, newborns.len(), family_desire)
+            {
+                // Culture and desire raise the chance, but there is no fixed
+                // per-frame birth: conception is a low-probability event on a
+                // real tick and still needs days of courtship before the due
+                // date can complete. The roll is a deterministic hash of the
+                // stable ids and tick, so replaying a world is exact and the
+                // shared being RNG stream is not perturbed every tick.
+                let chance = (family_desire * 0.55 * dt_days).clamp(0.0, 0.60);
                 let birth_parent_id = self.ids[i];
-                let co_parent_id = match co_parent {
-                    Some(pid) if self.family.live_partner(birth_parent_id) == Some(pid) => {
-                        Some(pid)
-                    }
-                    Some(pid) => {
-                        if self.family.set_partner(birth_parent_id, pid, autonomy_day) {
+                if self.roll_conception(birth_parent_id, partner, chance) {
+                    if self.family.live_partner(birth_parent_id).is_none() {
+                        // A strong mutual bond is enough to become a real
+                        // partnership before the child is conceived.
+                        if self.family.set_partner(birth_parent_id, partner, autonomy_day) {
                             let my_name = self.names[i].clone();
                             let other = self
-                                .index_of_id(pid)
+                                .index_of_id(partner)
                                 .map(|j| {
                                     let other_name = self.names[j].clone();
                                     let (jx, jy) = (self.x[j], self.y[j]);
                                     let (ix, iy) = (self.x[i], self.y[i]);
                                     self.autonomy.remember_person(
-                                        i, pid, jx, jy, 0.90, autonomy_day,
+                                        i, partner, jx, jy, 0.90, autonomy_day,
                                     );
                                     self.autonomy.remember_person(
                                         j,
@@ -4222,18 +4188,71 @@ impl BeingsWorld {
                                     );
                                     other_name
                                 })
-                                .unwrap_or_else(|| format!("Citizen #{}", pid));
+                                .unwrap_or_else(|| format!("Citizen #{}", partner));
                             self.add_bio(i, year, format!("Became partners with {}", other));
-                            if let Some(j) = self.index_of_id(pid) {
+                            if let Some(j) = self.index_of_id(partner) {
                                 self.add_bio(j, year, format!("Became partners with {}", my_name));
                             }
-                            Some(pid)
-                        } else {
-                            None
                         }
                     }
-                    None => None,
-                };
+                    if self.pregnancies.conceive(
+                        birth_parent_id,
+                        Some(partner),
+                        autonomy_day,
+                        self.x[i],
+                        self.y[i],
+                        self.home_id[i],
+                        self.tribe_id[i],
+                    ) {
+                        courtship.begin_human_courtship(
+                            birth_parent_id,
+                            partner,
+                            self.x[i],
+                            self.y[i],
+                        );
+                        self.energy[i] *= 0.88;
+                    }
+                }
+            } else if self.allow_single_parent_births
+                && self.single_parent_candidate(i, autonomy_day, family_desire)
+            {
+                // Explicit, rare exception: a healthy, housed, exceptionally
+                // family-oriented adult with no possible partner. Never the
+                // normal path and far less likely than a couple.
+                let chance = (family_desire * 0.02 * dt_days).clamp(0.0, 0.04);
+                let birth_parent_id = self.ids[i];
+                if self.roll_conception(birth_parent_id, birth_parent_id, chance)
+                    && self.pregnancies.conceive(
+                        birth_parent_id,
+                        None,
+                        autonomy_day,
+                        self.x[i],
+                        self.y[i],
+                        self.home_id[i],
+                        self.tribe_id[i],
+                    )
+                {
+                    courtship.begin_human_courtship(
+                        birth_parent_id,
+                        birth_parent_id,
+                        self.x[i],
+                        self.y[i],
+                    );
+                }
+            }
+
+            // A child is only created when a real pregnancy reaches its due
+            // day. Starvation, homelessness or collapse delays the birth
+            // instead of producing a child out of nothing.
+            if let Some(preg) = self.take_due_birth(i, autonomy_day) {
+                self.energy[i] *= 0.62;
+                self.offspring_count[i] += 1;
+                // Reproduction is a real, costly outcome and closes the
+                // brain's reward loop: the parent learns from the birth.
+                reproduction_reward = 0.45;
+
+                // The co-parent is the real partner recorded at conception.
+                let co_parent_id = preg.parent_b;
                 let co_parent_name = co_parent_id.and_then(|pid| {
                     self.index_of_id(pid)
                         .and_then(|j| self.names.get(j).cloned())
@@ -4255,10 +4274,9 @@ impl BeingsWorld {
                     }
                 };
 
-                // Presentation: the real birth was just committed, so a short
-                // courtship now plays at the parents' position and ends in a
-                // birth flash. This never affects the birth itself.
-                self.record_birth_courtship(courtship, i, bx, by);
+                // The real birth emits its own flash; there is no fake
+                // courtship at the moment of birth.
+                courtship.birth_burst(bx, by, PairKind::Human);
 
                 let child_name = FIRST_NAMES[self.rng.gen_range(0..FIRST_NAMES.len())].to_string();
                 let child_pers = if self.rng.gen_bool(0.55) {
@@ -4516,6 +4534,11 @@ impl BeingsWorld {
                 }
             }
         }
+
+        // Couples under a recorded courtship walk together and their recorded
+        // positions follow the real beings; block culling uses these ids.
+        self.sync_courtship(courtship, planet);
+        self.pregnancies.prune(autonomy_day);
 
         if self.ids.is_empty() && self.nursery_enabled {
             self.extinction_reboots += 1;
@@ -4795,6 +4818,217 @@ impl BeingsWorld {
             }
         }
         best.map(|(partner, _)| partner)
+    }
+
+    /// Deterministic conception roll. Uses stable ids and the tick counter (not
+    /// the shared RNG), so replay is exact and unrelated subsystems keep their
+    /// random stream.
+    fn roll_conception(&self, a: u64, b: u64, chance: f32) -> bool {
+        if chance <= 0.0 {
+            return false;
+        }
+        let mut x = self.step_count.wrapping_mul(0x9E37_79B9_7F4A_7C15)
+            ^ a.wrapping_mul(0xD6E8_FEB8_6659_FD93)
+            ^ b.rotate_left(17);
+        x ^= x >> 30;
+        x = x.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        x ^= x >> 27;
+        x = x.wrapping_mul(0x94D0_49BB_1331_11EB);
+        x ^= x >> 31;
+        ((x & 0xFFFF) as f32 / 65_535.0) < chance.clamp(0.0, 1.0)
+    }
+
+    /// Can this citizen conceive right now? Returns the real partner id when
+    /// every condition holds: both adults, a real partner (or strong mutual
+    /// bond), adequate food/energy/health, a home, calm/secure conditions,
+    /// cultural family desire, population headroom and no active cooldown.
+    ///
+    /// This is deliberately a pure predicate so the rules can be tested without
+    /// running the whole simulation.
+    fn conception_candidate(
+        &self,
+        idx: usize,
+        day: f64,
+        max_beings: usize,
+        pending_newborns: usize,
+        family_desire: f32,
+    ) -> Option<u64> {
+        if idx >= self.ids.len() || !self.is_adult(idx) {
+            return None;
+        }
+        // The mind must actually want a family; culture makes this vary
+        // between people who are otherwise identical. The gateway is low: the
+        // culture mostly changes how often conception is attempted, not
+        // whether family life is conceivable at all.
+        if family_desire < 0.05 {
+            return None;
+        }
+        // Body condition: a hungry, sick, exhausted or traumatised person does
+        // not conceive. These are hard gateways, not probabilities. A well-fed
+        // adult can be at ~70% reserve after a day's work, so 65% is the floor.
+        if self.energy[idx] < self.max_energy[idx] * 0.65
+            || self.health[idx] < 0.55
+            || self.food_inv[idx] < 2.0
+            || self.morale[idx] < 0.35
+            || self.shock[idx] > 0.25
+        {
+            return None;
+        }
+        // Shelter: a real home when one exists, otherwise membership of a
+        // settled tribe with stable morale (the pre-housing equivalent of a
+        // home). Nomadic, unsheltered people do not conceive.
+        let sheltered = self.home_id[idx].is_some()
+            || self.inside_home[idx]
+            || (self.tribe_id[idx].is_some() && self.morale[idx] > 0.45);
+        if !sheltered {
+            return None;
+        }
+        // Population pressure: conception stops before the hard cap, leaving
+        // room for the children already gestating.
+        let soft_cap = (max_beings as f32 * 0.92) as usize;
+        if self.ids.len() + pending_newborns >= soft_cap.max(1) {
+            return None;
+        }
+
+        let id = self.ids[idx];
+        let partner = match self.family.live_partner(id) {
+            Some(partner) => {
+                if partner == 0 || partner == id || self.pregnancies.pregnancy_of(partner).is_some()
+                {
+                    return None;
+                }
+                partner
+            }
+            None => self.co_parent_for(idx)?,
+        };
+        let j = self.index_of_id(partner)?;
+        if j == idx || !self.is_adult(j) {
+            return None;
+        }
+        // Both partners must be in reasonable condition and close enough to
+        // actually be a couple, not two people on opposite sides of the map.
+        if self.energy[j] < self.max_energy[j] * 0.50
+            || self.health[j] < 0.50
+            || self.food_inv[j] < 1.0
+        {
+            return None;
+        }
+        let dx = SpatialGrid::wrapped_dx(self.x[idx], self.x[j]);
+        let dy = self.y[j] - self.y[idx];
+        // A couple must share a settlement; 30 tiles is the scale of a tribe's
+        // daily range. This is not a same-tile requirement, but two people on
+        // opposite sides of the map do not conceive.
+        if dx * dx + dy * dy > 30.0 * 30.0 {
+            return None;
+        }
+        // Real bond: a durable partnership is enough (remembered affinity
+        // decays between meetings), while a not-yet-formal couple needs a
+        // genuinely strong mutual bond that can become one.
+        let bond = self.autonomy.bond_with(idx, partner).clamp(0.0, 1.0);
+        let mutual = self.autonomy.bond_with(j, id).clamp(0.0, 1.0);
+        if self.family.live_partner(id).is_some() {
+            if bond < 0.20 || mutual < 0.15 {
+                return None;
+            }
+        } else if bond < 0.60 || mutual < 0.40 {
+            return None;
+        }
+        if !self.pregnancies.can_conceive(id, Some(partner), day) {
+            return None;
+        }
+        Some(partner)
+    }
+
+    /// Explicit opt-in exception: a healthy, housed, highly family-oriented
+    /// adult with no possible partner. Never used unless
+    /// [`Self::allow_single_parent_births`] is enabled, and still far rarer
+    /// than a couple's conception.
+    fn single_parent_candidate(&self, idx: usize, day: f64, family_desire: f32) -> bool {
+        if !self.allow_single_parent_births || idx >= self.ids.len() || !self.is_adult(idx) {
+            return false;
+        }
+        if family_desire < 0.75
+            || self.energy[idx] < self.max_energy[idx] * 0.90
+            || self.health[idx] < 0.85
+            || self.food_inv[idx] < 6.0
+            || self.morale[idx] < 0.60
+            || self.home_id[idx].is_none()
+        {
+            return false;
+        }
+        let id = self.ids[idx];
+        if self.family.live_partner(id).is_some() || self.co_parent_for(idx).is_some() {
+            return false;
+        }
+        self.pregnancies.can_conceive(id, None, day)
+    }
+
+    /// Take a due pregnancy if the parent is still able to give birth. A
+    /// starving or homeless parent keeps the pregnancy and is retried later;
+    /// the child is never created out of nothing.
+    fn take_due_birth(&mut self, idx: usize, day: f64) -> Option<Pregnancy> {
+        if idx >= self.ids.len() {
+            return None;
+        }
+        let id = self.ids[idx];
+        let _due = self.pregnancies.due(id, day)?;
+        let energy_ok = self.energy[idx] > self.max_energy[idx] * 0.30;
+        let health_ok = self.health[idx] > 0.45;
+        let sheltered = self.home_id[idx].is_some()
+            || self.inside_home[idx]
+            || (self.tribe_id[idx].is_some() && self.morale[idx] > 0.35);
+        let calm = self.morale[idx] > 0.20 && self.shock[idx] < 0.60;
+        if !(energy_ok && health_ok && sheltered && calm) {
+            return None;
+        }
+        self.pregnancies.complete(id, day)
+    }
+
+    /// Keep recorded human courtships glued to the real couple and let them
+    /// walk together. Runs once per tick after movement and personal space, so
+    /// the pair is never drawn at a stale place and never teleports.
+    fn sync_courtship(&mut self, courtship: &mut CourtshipSystem, planet: &Planet) {
+        if courtship.is_empty() {
+            return;
+        }
+        let pairs: Vec<(u64, u64)> = courtship
+            .active()
+            .iter()
+            .filter(|p| p.kind.is_human())
+            .map(|p| (p.a_id, p.b_id))
+            .collect();
+        for (a, b) in pairs {
+            let (Some(ia), Some(ib)) = (self.index_of_id(a), self.index_of_id(b)) else {
+                courtship.end_human(a, b);
+                continue;
+            };
+            // Walk the couple toward each other, bounded per tick and never
+            // into water. Partners inside a home are already together.
+            if ia != ib && !self.inside_home[ia] && !self.inside_home[ib] {
+                let dx = SpatialGrid::wrapped_dx(self.x[ia], self.x[ib]);
+                let dy = self.y[ib] - self.y[ia];
+                let d = (dx * dx + dy * dy).sqrt();
+                if d > 1.0 && d < 28.0 {
+                    let pull = ((d - 1.0) * 0.06).clamp(0.0, 0.10);
+                    let ux = dx / d;
+                    let uy = dy / d;
+                    for (i, sign) in [(ia, 1.0_f32), (ib, -1.0_f32)] {
+                        let nx = (self.x[i] + ux * pull * sign).rem_euclid(GRID_W as f32);
+                        let ny = (self.y[i] + uy * pull * sign)
+                            .clamp(10.0, (GRID_H - 11) as f32);
+                        if !planet.is_water_at(nx, ny) {
+                            self.x[i] = nx;
+                            self.y[i] = ny;
+                        }
+                    }
+                }
+            }
+            let (Some(ia), Some(ib)) = (self.index_of_id(a), self.index_of_id(b)) else {
+                courtship.end_human(a, b);
+                continue;
+            };
+            courtship.track_human(a, b, self.x[ia], self.y[ia], self.x[ib], self.y[ib]);
+        }
     }
 
     /// Form real partnerships from mutual remembered bonds of nearby, single
@@ -5366,6 +5600,173 @@ mod tests {
         assert_eq!(w.family.partner_of(ids[0]), Some(ids[1]));
         assert_eq!(w.family.children_of(ids[0]), &[ids[2]]);
         assert_eq!(w.family.parents_of(ids[2]), &[ids[0], ids[1]]);
+    }
+
+    fn couple_world() -> (BeingsWorld, Vec<u64>) {
+        let mut w = flat_world(3);
+        let ids: Vec<u64> = w.ids.clone();
+        let pers = w.personality.clone();
+        let cult = w.culture.clone();
+        w.autonomy.ensure_synced(&ids, &pers, &cult, 0x51AD);
+        for i in 0..3 {
+            w.age_days[i] = 30.0;
+            w.x[i] = 100.0 + i as f32;
+            w.y[i] = 100.0;
+            w.energy[i] = w.max_energy[i];
+            w.health[i] = 1.0;
+            w.food_inv[i] = 8.0;
+            w.morale[i] = 0.90;
+            w.shock[i] = 0.0;
+            w.home_id[i] = Some(1);
+        }
+        // A real, mutual partnership with real remembered bonds.
+        assert!(w.family.set_partner(ids[0], ids[1], 100.0));
+        w.autonomy.remember_person(0, ids[1], w.x[1], w.y[1], 0.90, 100.0);
+        w.autonomy.remember_person(1, ids[0], w.x[0], w.y[0], 0.90, 100.0);
+        if let Some(m) = w.autonomy.mind_mut(0) {
+            m.goals[crate::sim::autonomy::Goal::Family.index()] = 2.0;
+            m.needs.belonging = 0.90;
+        }
+        (w, ids)
+    }
+
+    #[test]
+    fn conception_needs_a_real_partner_resources_home_and_culture() {
+        let (mut w, ids) = couple_world();
+        let day = 365.0;
+        let desire = w
+            .autonomy
+            .family_desire_with_partner(0, 1.0, 1.0, 0.9, 0)
+            .unwrap()
+            + w.autonomy.pronatalism(0, w.culture[0]).unwrap();
+        assert!(desire > 0.22, "couple should want a family (desire {desire})");
+        assert_eq!(
+            w.conception_candidate(0, day, 10_000, 0, desire),
+            Some(ids[1])
+        );
+
+        // No partner and no bond: the same healthy adult cannot conceive.
+        let mut solo = flat_world(3);
+        let sids: Vec<u64> = solo.ids.clone();
+        let spers = solo.personality.clone();
+        let scult = solo.culture.clone();
+        solo.autonomy.ensure_synced(&sids, &spers, &scult, 0x51AD);
+        for i in 0..3 {
+            solo.age_days[i] = 30.0;
+            solo.x[i] = 100.0 + i as f32;
+            solo.y[i] = 100.0;
+            solo.energy[i] = solo.max_energy[i];
+            solo.health[i] = 1.0;
+            solo.food_inv[i] = 8.0;
+            solo.morale[i] = 0.90;
+            solo.shock[i] = 0.0;
+            solo.home_id[i] = Some(1);
+        }
+        assert_eq!(solo.conception_candidate(0, day, 10_000, 0, desire), None);
+
+        // Starving or homeless couples do not conceive.
+        w.energy[0] = w.max_energy[0] * 0.30;
+        assert_eq!(w.conception_candidate(0, day, 10_000, 0, desire), None);
+        w.energy[0] = w.max_energy[0];
+        w.food_inv[0] = 0.5;
+        assert_eq!(w.conception_candidate(0, day, 10_000, 0, desire), None);
+        w.food_inv[0] = 8.0;
+        w.home_id[0] = None;
+        assert_eq!(w.conception_candidate(0, day, 10_000, 0, desire), None);
+        w.home_id[0] = Some(1);
+
+        // Population pressure stops conception even for a willing couple.
+        assert_eq!(w.conception_candidate(0, day, 3, 0, desire), None);
+    }
+
+    #[test]
+    fn culture_and_family_goal_change_whether_a_birth_is_possible() {
+        let (mut w, _ids) = couple_world();
+        let day = 365.0;
+        if let Some(m) = w.autonomy.mind_mut(0) {
+            m.goals[crate::sim::autonomy::Goal::Family.index()] = 0.35;
+        }
+        let low = w
+            .autonomy
+            .family_desire_with_partner(0, 1.0, 1.0, 0.9, 0)
+            .unwrap()
+            + w.autonomy.pronatalism(0, w.culture[0]).unwrap();
+        if let Some(m) = w.autonomy.mind_mut(0) {
+            m.goals[crate::sim::autonomy::Goal::Family.index()] = 2.0;
+        }
+        let high = w
+            .autonomy
+            .family_desire_with_partner(0, 1.0, 1.0, 0.9, 0)
+            .unwrap()
+            + w.autonomy.pronatalism(0, w.culture[0]).unwrap();
+        assert!(high > low, "Family/culture raises desire ({low} -> {high})");
+        // The same couple is refused when the learned/cultural desire is low
+        // and accepted when it is high; no fixed timer decides this.
+        assert!(w.conception_candidate(0, day, 10_000, 0, 0.02).is_none());
+        assert!(w.conception_candidate(0, day, 10_000, 0, high).is_some());
+    }
+
+    #[test]
+    fn birth_waits_for_gestation_and_is_blocked_by_starvation_then_cooldown() {
+        use crate::sim::family::HUMAN_GESTATION_DAYS;
+        let (mut w, ids) = couple_world();
+        let conceived = 365.0;
+        assert!(w.pregnancies.conceive(
+            ids[0],
+            Some(ids[1]),
+            conceived,
+            w.x[0],
+            w.y[0],
+            w.home_id[0],
+            w.tribe_id[0],
+        ));
+        let due = conceived + HUMAN_GESTATION_DAYS as f64;
+        assert!(w.take_due_birth(0, conceived + 0.1).is_none());
+        assert!(w.take_due_birth(0, due - 0.1).is_none());
+
+        // Starving at the due date delays the birth; it does not fabricate one.
+        w.energy[0] = w.max_energy[0] * 0.10;
+        assert!(w.take_due_birth(0, due).is_none());
+        assert!(w.pregnancies.pregnancy_of(ids[0]).is_some());
+
+        // Recovery lets the real gestation complete.
+        w.energy[0] = w.max_energy[0];
+        let born = w.take_due_birth(0, due).expect("due birth after recovery");
+        assert_eq!(born.parent_b, Some(ids[1]));
+        assert!(w.pregnancies.pregnancy_of(ids[0]).is_none());
+
+        // The couple's spacing interval is enforced.
+        assert!(!w.pregnancies.can_conceive(ids[0], Some(ids[1]), due));
+        assert!(w
+            .pregnancies
+            .can_conceive(ids[0], Some(ids[1]), due + crate::sim::family::BIRTH_COOLDOWN_DAYS as f64));
+    }
+
+    #[test]
+    fn single_parent_births_are_opt_in_and_rare() {
+        let (mut w, ids) = couple_world();
+        let day = 365.0;
+        // Remove the partner edge: the default policy forbids a solo birth.
+        w.family = crate::sim::family::FamilyRegistry::new();
+        for id in &ids {
+            w.family.register(*id, 1, 1);
+        }
+        // Forget the old bond too, so no mutual partner is available.
+        w.autonomy = AutonomySystem::new();
+        let pers = w.personality.clone();
+        let cult = w.culture.clone();
+        w.autonomy.ensure_synced(&ids, &pers, &cult, 1);
+        let high = 0.95;
+        assert!(!w.single_parent_candidate(0, day, high));
+        w.allow_single_parent_births = true;
+        assert!(
+            w.single_parent_candidate(0, day, high),
+            "explicit extreme conditions allow the rare exception"
+        );
+        assert!(
+            !w.single_parent_candidate(0, day, 0.30),
+            "ordinary desire never produces a single-parent birth"
+        );
     }
 }
 
