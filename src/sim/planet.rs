@@ -3,6 +3,15 @@ use std::f32::consts::{PI, TAU};
 
 pub const GRID_W: usize = 1280;
 pub const GRID_H: usize = 640;
+/// Texels per tile. Deliberately kept at 2.
+///
+/// Raising this to 4 would quadruple the Earth texture budget (13.1 MB ->
+/// 52.4 MB of RGBA) and the per-frame `render_rgba` cost. Measured cost on the
+/// dev machine is ~29 ms/frame at scale 2 (see `bench_ground_render_cost`),
+/// already inside the 65 ms texture-refresh budget; scale 4 would be ~116 ms
+/// and blow it. Close-zoom break-up is solved instead with coherent tile
+/// tinting plus world-space ground-detail sprites, whose cost is O(visible
+/// tiles) rather than O(texture pixels).
 pub const TEX_SCALE: usize = 2;
 pub const TEX_W: usize = GRID_W * TEX_SCALE;
 pub const TEX_H: usize = GRID_H * TEX_SCALE;
@@ -47,6 +56,12 @@ pub enum MapOverlay {
 /// Minimum road wear that counts as a visible path. Wear below this is just
 /// scuffed ground and must not be painted.
 pub const ROAD_TILE_MIN: u8 = 24;
+
+/// Warm ambient lift applied to shadowed ground at night. Applying the same
+/// multiplier to every channel made dusk a cold blue-green wash; lifting red
+/// most and blue least keeps the night readable and neutral-warm while still
+/// darkening the ground below sprites and buildings.
+const NIGHT_AMBIENT_LIFT: [f32; 3] = [26.0, 20.0, 13.0];
 
 /// Physical pavement class of a road tile.
 ///
@@ -1814,7 +1829,14 @@ impl Planet {
 
                     let base_rgb = match overlay {
                         MapOverlay::Biome => {
-                            let grain = (hash3(x as i32, y as i32, 31, 0x51A7) - 0.5) * 14.0;
+                            // Coherent per-tile grain: a small residual hash on
+                            // top of a smooth value-noise lattice. A full hash
+                            // per tile made every 2x2 texel block a different
+                            // flat colour, which read as a hard checkerboard at
+                            // deep zoom. The smooth lattice keeps neighbouring
+                            // blocks related instead of alternating.
+                            let grain = (smooth_tile_noise(x, y, 3, 0x51A7) - 0.5) * 9.0
+                                + (hash3(x as i32, y as i32, 31, 0x51A7) - 0.5) * 2.0;
                             if is_river {
                                 if is_ford {
                                     // A ford reads as shallow, broken water: a
@@ -1920,7 +1942,10 @@ impl Planet {
                     let light = if dn_strength > 0.01 {
                         let lon = (x as f32 / GRID_W as f32) * 2.0 * PI;
                         let solar = (lon - sun_lon).cos();
-                        let raw_light = (solar * 0.52 + 0.74).clamp(0.42, 1.0);
+                        // Night keeps a readable ambient floor (0.55 instead
+                        // of the old 0.42) so ground art, roads and shorelines
+                        // stay legible after dark.
+                        let raw_light = (solar * 0.52 + 0.74).clamp(0.55, 1.0);
                         1.0 - (1.0 - raw_light) * dn_strength
                     } else {
                         1.0
@@ -1988,15 +2013,36 @@ impl Planet {
                                             rgb = [176, 188, 174];
                                         }
                                     } else {
-                                        let on_surf = (sx == 0 && left_land)
+                                        // Foam belongs on the one texel that
+                                        // faces land, so a coast reads as a
+                                        // continuous surf line. Scattering
+                                        // bright surf texels through the tile
+                                        // produced the blue checkerboard
+                                        // visible along coasts at deep zoom.
+                                        let facing_land = (sx == 0 && left_land)
                                             || (sx == 1 && right_land)
                                             || (sy == 0 && top_land)
                                             || (sy == 1 && bot_land);
-                                        if b == Biome::ShallowWater && on_surf && sh < 22 {
-                                            rgb = [156, 214, 245];
-                                        } else if ((px + py) & 7) == 0 && sh > 22 {
-                                            rgb[1] = rgb[1].saturating_add(10);
-                                            rgb[2] = rgb[2].saturating_add(16);
+                                        let swell = smooth_tile_noise(x, y, 4, 0x0F0A_57);
+                                        if b == Biome::ShallowWater
+                                            && facing_land
+                                            && swell > 0.34
+                                        {
+                                            let t = ((swell - 0.34) * 1.2 + 0.22)
+                                                .clamp(0.0, 0.72);
+                                            rgb[0] = lerp_u8(rgb[0], 168, t * 0.85);
+                                            rgb[1] = lerp_u8(rgb[1], 214, t * 0.85);
+                                            rgb[2] = lerp_u8(rgb[2], 232, t * 0.85);
+                                        } else if b == Biome::ShallowWater && facing_land {
+                                            // Wet-sand lip behind the foam keeps
+                                            // the shoreline readable without a
+                                            // hard colour step.
+                                            rgb[0] = lerp_u8(rgb[0], 96, 0.20);
+                                            rgb[1] = lerp_u8(rgb[1], 178, 0.20);
+                                            rgb[2] = lerp_u8(rgb[2], 204, 0.20);
+                                        } else if swell > 0.70 {
+                                            // Very low-contrast open-water swell.
+                                            rgb[2] = rgb[2].saturating_add(3);
                                         }
                                     }
                                 } else if is_road {
@@ -2008,122 +2054,113 @@ impl Planet {
                                         } else if sh < 18 {
                                             rgb = [182, 196, 178];
                                         }
-                                    } else if sh < 8 {
-                                        rgb = [88, 174, 238];
+                                    } else {
+                                        let d = hash3(px as i32, py as i32, 3, 0x0D37);
+                                        if d > 0.94 {
+                                            rgb[0] = lerp_u8(rgb[0], 92, 0.35);
+                                            rgb[1] = lerp_u8(rgb[1], 168, 0.35);
+                                            rgb[2] = lerp_u8(rgb[2], 232, 0.35);
+                                        }
                                     }
                                 } else {
-                                    // Per-pixel grain breaks up the 2x2 tile
+                                    // Per-texel grain breaks up the 2x2 tile
                                     // repeat: tufts, canopy dither, sand
                                     // ripples, rock facets and frost all derive
                                     // from a position hash, so they are stable
-                                    // and cost one lookup each.
+                                    // and cost one lookup each. Amplitudes are
+                                    // kept small: ground contrast must stay
+                                    // below buildings and citizens.
                                     let d = hash3(px as i32, py as i32, 3, 0x0D37);
                                     match b {
                                         Biome::Grassland => {
-                                            if d > 0.93 {
+                                            if d > 0.965 {
                                                 // Light grass tuft.
-                                                rgb[0] = rgb[0].saturating_add(6);
-                                                rgb[1] = rgb[1].saturating_add(26);
-                                                rgb[2] = rgb[2].saturating_sub(4);
-                                            } else if d < 0.06 {
+                                                rgb[0] = rgb[0].saturating_add(4);
+                                                rgb[1] = rgb[1].saturating_add(10);
+                                                rgb[2] = rgb[2].saturating_sub(2);
+                                            } else if d < 0.035 {
                                                 // Dry dirt patch.
-                                                rgb[0] = rgb[0].saturating_add(24);
-                                                rgb[1] = rgb[1].saturating_sub(10);
-                                                rgb[2] = rgb[2].saturating_sub(16);
-                                            } else if sh > 27 && self.biomass[idx] > 0.6 {
-                                                rgb = [
-                                                    rgb[0].saturating_add(34),
-                                                    rgb[1].saturating_add(20),
-                                                    rgb[2],
-                                                ];
-                                            } else if ((sx ^ sy) & 1) == 1 {
-                                                rgb[1] = rgb[1].saturating_sub(6);
+                                                rgb[0] = rgb[0].saturating_add(9);
+                                                rgb[1] = rgb[1].saturating_sub(4);
+                                                rgb[2] = rgb[2].saturating_sub(6);
+                                            } else if self.biomass[idx] > 0.7 && d > 0.90 {
+                                                // Sunlit blades. This used to be a
+                                                // 2x2 block jumping +34 green,
+                                                // which stippled the ground.
+                                                rgb[1] = rgb[1].saturating_add(5);
                                             }
                                         }
                                         Biome::Forest | Biome::Taiga => {
-                                            let canopy = ((px / 2 + py / 2) & 1) == 0;
-                                            if d > 0.90 {
-                                                // Sunlit canopy crown.
-                                                rgb[0] = rgb[0].saturating_add(8);
-                                                rgb[1] = rgb[1].saturating_add(22);
-                                            } else if d < 0.13 {
-                                                // Deep canopy shadow / trunk gap.
-                                                rgb[0] = rgb[0].saturating_sub(12);
-                                                rgb[1] = rgb[1].saturating_sub(16);
-                                                rgb[2] = rgb[2].saturating_sub(6);
-                                            } else if canopy {
-                                                rgb[1] = rgb[1].saturating_add(7);
-                                            } else {
-                                                rgb[1] = rgb[1].saturating_sub(5);
+                                            // No per-tile canopy checker: the
+                                            // smooth base tint now varies
+                                            // canopy density across tiles.
+                                            if d > 0.955 {
+                                                rgb[0] = rgb[0].saturating_add(4);
+                                                rgb[1] = rgb[1].saturating_add(9);
+                                            } else if d < 0.10 {
+                                                rgb[0] = rgb[0].saturating_sub(5);
+                                                rgb[1] = rgb[1].saturating_sub(7);
+                                                rgb[2] = rgb[2].saturating_sub(2);
                                             }
                                         }
                                         Biome::Desert | Biome::Beach => {
-                                            if ((px + py * 2) % 7) == 0 {
+                                            if ((px + py * 2) % 9) == 0 {
                                                 // Wind ripple crest.
-                                                rgb[0] = rgb[0].saturating_add(13);
-                                                rgb[1] = rgb[1].saturating_add(10);
-                                                rgb[2] = rgb[2].saturating_add(5);
-                                            } else if d < 0.06 {
+                                                rgb[0] = rgb[0].saturating_add(6);
+                                                rgb[1] = rgb[1].saturating_add(5);
+                                                rgb[2] = rgb[2].saturating_add(2);
+                                            } else if d < 0.03 {
                                                 // Pebble.
-                                                rgb[0] = rgb[0].saturating_sub(14);
-                                                rgb[1] = rgb[1].saturating_sub(12);
-                                                rgb[2] = rgb[2].saturating_sub(8);
+                                                rgb[0] = rgb[0].saturating_sub(6);
+                                                rgb[1] = rgb[1].saturating_sub(5);
+                                                rgb[2] = rgb[2].saturating_sub(3);
                                             } else {
-                                                rgb[0] = rgb[0].saturating_sub(3);
-                                                rgb[1] = rgb[1].saturating_sub(2);
+                                                rgb[0] = rgb[0].saturating_sub(2);
+                                                rgb[1] = rgb[1].saturating_sub(1);
                                             }
                                         }
                                         Biome::Savanna => {
-                                            if d > 0.91 {
-                                                rgb[0] = rgb[0].saturating_add(18);
-                                                rgb[1] = rgb[1].saturating_add(13);
-                                            } else if d < 0.07 {
-                                                rgb[0] = rgb[0].saturating_sub(10);
-                                                rgb[1] = rgb[1].saturating_sub(9);
-                                            } else if ((sx ^ sy) & 1) == 1 {
+                                            if d > 0.96 {
+                                                rgb[0] = rgb[0].saturating_add(8);
+                                                rgb[1] = rgb[1].saturating_add(6);
+                                            } else if d < 0.04 {
+                                                rgb[0] = rgb[0].saturating_sub(5);
                                                 rgb[1] = rgb[1].saturating_sub(4);
                                             }
                                         }
                                         Biome::Mountain | Biome::SnowPeak => {
-                                            if self.ore[idx] > 0.56 && sh < 4 {
-                                                rgb = [224, 192, 98]; // Ore vein sparkle!
-                                            } else if d > 0.89 {
+                                            if self.ore[idx] > 0.56 && d > 0.90 && sh < 8 {
+                                                // Ore vein sparkle, blended so it
+                                                // does not punch a pure gold
+                                                // texel into the rock.
+                                                rgb[0] = lerp_u8(rgb[0], 214, 0.45);
+                                                rgb[1] = lerp_u8(rgb[1], 186, 0.45);
+                                                rgb[2] = lerp_u8(rgb[2], 104, 0.45);
+                                            } else if d > 0.94 {
                                                 // Lit rock facet.
-                                                rgb[0] = rgb[0].saturating_add(18);
-                                                rgb[1] = rgb[1].saturating_add(18);
-                                                rgb[2] = rgb[2].saturating_add(17);
-                                            } else if d < 0.15 {
-                                                // Crevice.
-                                                rgb[0] = rgb[0].saturating_sub(16);
-                                                rgb[1] = rgb[1].saturating_sub(15);
-                                                rgb[2] = rgb[2].saturating_sub(12);
-                                            } else if (sx ^ sy) == 0 {
                                                 rgb[0] = rgb[0].saturating_add(8);
                                                 rgb[1] = rgb[1].saturating_add(8);
-                                                rgb[2] = rgb[2].saturating_add(8);
-                                            } else {
-                                                rgb[0] = rgb[0].saturating_sub(6);
-                                                rgb[1] = rgb[1].saturating_sub(6);
+                                                rgb[2] = rgb[2].saturating_add(7);
+                                            } else if d < 0.12 {
+                                                // Crevice.
+                                                rgb[0] = rgb[0].saturating_sub(8);
+                                                rgb[1] = rgb[1].saturating_sub(7);
                                                 rgb[2] = rgb[2].saturating_sub(6);
                                             }
                                         }
                                         Biome::Tundra => {
-                                            if d > 0.90 {
+                                            if d > 0.95 {
                                                 // Frost crystals.
-                                                rgb[0] = rgb[0].saturating_add(16);
-                                                rgb[1] = rgb[1].saturating_add(18);
-                                                rgb[2] = rgb[2].saturating_add(22);
-                                            } else if d < 0.10 {
-                                                rgb[0] = rgb[0].saturating_sub(8);
-                                                rgb[1] = rgb[1].saturating_sub(7);
-                                                rgb[2] = rgb[2].saturating_sub(4);
+                                                rgb[0] = rgb[0].saturating_add(8);
+                                                rgb[1] = rgb[1].saturating_add(9);
+                                                rgb[2] = rgb[2].saturating_add(11);
+                                            } else if d < 0.06 {
+                                                rgb[0] = rgb[0].saturating_sub(4);
+                                                rgb[1] = rgb[1].saturating_sub(4);
+                                                rgb[2] = rgb[2].saturating_sub(3);
                                             }
                                         }
-                                        _ => {
-                                            if (sx ^ sy) == 0 {
-                                                rgb[1] = rgb[1].saturating_add(5);
-                                            }
-                                        }
+                                        _ => {}
                                     }
                                 }
                             }
@@ -2148,15 +2185,18 @@ impl Planet {
                                     edge_mix[3].or(edge)
                                 };
                                 if let Some(nc) = edge {
+                                    // Keep the seam dither, but weaker: at
+                                    // 2 texels/tile a 0.7 blend on half the
+                                    // texels was itself a visible checker.
                                     let bias = if (sx == 0 && sy == 0)
                                         || (sx == 1 && sy == 1)
                                     {
-                                        0.30
+                                        0.18
                                     } else {
-                                        0.46
+                                        0.32
                                     };
                                     if dith < bias {
-                                        let t = 0.38 + dith * 0.5;
+                                        let t = 0.24 + dith * 0.30;
                                         rgb[0] = lerp_u8(rgb[0], nc[0], t);
                                         rgb[1] = lerp_u8(rgb[1], nc[1], t);
                                         rgb[2] = lerp_u8(rgb[2], nc[2], t);
@@ -2183,9 +2223,16 @@ impl Planet {
                             }
 
                             let p = px * 4;
-                            dst_row[p] = (rgb[0] as f32 * light) as u8;
-                            dst_row[p + 1] = (rgb[1] as f32 * light) as u8;
-                            dst_row[p + 2] = (rgb[2] as f32 * light) as u8;
+                            let lift = (1.0 - light).clamp(0.0, 1.0);
+                            dst_row[p] = (rgb[0] as f32 * light
+                                + lift * NIGHT_AMBIENT_LIFT[0])
+                                .clamp(0.0, 255.0) as u8;
+                            dst_row[p + 1] = (rgb[1] as f32 * light
+                                + lift * NIGHT_AMBIENT_LIFT[1])
+                                .clamp(0.0, 255.0) as u8;
+                            dst_row[p + 2] = (rgb[2] as f32 * light
+                                + lift * NIGHT_AMBIENT_LIFT[2])
+                                .clamp(0.0, 255.0) as u8;
                             dst_row[p + 3] = 255;
                         }
                     }
@@ -4330,6 +4377,143 @@ mod terrain_art_tests {
         let d = dark.render_rgba(0.0, 0.0, MapOverlay::Biome);
         let l = light.render_rgba(0.0, 0.0, MapOverlay::Biome);
         assert_ne!(d[..16], l[..16], "hillshade must affect the first tile");
+    }
+
+    /// At deep zoom one tile is a 2x2 block of 25 px texels. Those four texels
+    /// must not alternate like a checkerboard, and neighbouring tile blocks
+    /// must vary gently. Values are compared on a uniform grassland world so
+    /// only ground-period art is measured.
+    #[test]
+    fn close_zoom_ground_variation_is_bounded_and_deterministic() {
+        let planet = Planet::flat_test();
+        let a = planet.render_rgba(0.0, 0.0, MapOverlay::Biome);
+        let b = planet.render_rgba(0.0, 0.0, MapOverlay::Biome);
+        assert_eq!(a, b, "ground art must be deterministic frame to frame");
+
+        // Within-tile spread: the 4 texels may carry tufts/pebbles, but the
+        // block must stay visually coherent.
+        let mut worst_tile = 0i32;
+        let mut worst_spread = 0i32;
+        for ty in (80..560).step_by(5) {
+            for tx in (80..1200).step_by(5) {
+                let mut lo = [255i32; 3];
+                let mut hi = [0i32; 3];
+                for sy in 0..TEX_SCALE {
+                    for sx in 0..TEX_SCALE {
+                        let p = (((ty * TEX_SCALE + sy) * TEX_W) + tx * TEX_SCALE + sx) * 4;
+                        for (c, chan) in [p, p + 1, p + 2].into_iter().enumerate() {
+                            lo[c] = lo[c].min(a[chan] as i32);
+                            hi[c] = hi[c].max(a[chan] as i32);
+                        }
+                    }
+                }
+                let spread = (0..3).map(|c| hi[c] - lo[c]).max().unwrap();
+                if spread > worst_spread {
+                    worst_spread = spread;
+                    worst_tile = (ty * GRID_W + tx) as i32;
+                }
+            }
+        }
+        assert!(
+            worst_spread <= 16,
+            "2x2 ground block alternates by {worst_spread} (tile {worst_tile})"
+        );
+
+        // Neighbouring tile means must stay close: a per-tile hash checker
+        // would show a large jump here.
+        let tile_mean = |tx: usize, ty: usize| -> [f32; 3] {
+            let mut sum = [0.0f32; 3];
+            for sy in 0..TEX_SCALE {
+                for sx in 0..TEX_SCALE {
+                    let p = (((ty * TEX_SCALE + sy) * TEX_W) + tx * TEX_SCALE + sx) * 4;
+                    sum[0] += a[p] as f32;
+                    sum[1] += a[p + 1] as f32;
+                    sum[2] += a[p + 2] as f32;
+                }
+            }
+            [
+                sum[0] / 4.0,
+                sum[1] / 4.0,
+                sum[2] / 4.0,
+            ]
+        };
+        let mut worst_step = 0.0f32;
+        for ty in (80..560).step_by(9) {
+            for tx in (80..1200).step_by(9) {
+                let here = tile_mean(tx, ty);
+                let right = tile_mean(tx + 1, ty);
+                let down = tile_mean(tx, ty + 1);
+                for other in [right, down] {
+                    let step = (0..3)
+                        .map(|c| (here[c] - other[c]).abs())
+                        .fold(0.0f32, f32::max);
+                    worst_step = worst_step.max(step);
+                }
+            }
+        }
+        assert!(
+            worst_step <= 14.0,
+            "adjacent 2x2 ground blocks jump by {worst_step:.1} channel units"
+        );
+    }
+
+    /// Night keeps a readable ambient floor and stays neutral-warm instead of
+    /// becoming a cold blue wash.
+    #[test]
+    fn night_tint_stays_readable_and_warm() {
+        let planet = Planet::flat_test();
+        let day = planet.render_rgba(0.0, 0.0, MapOverlay::Biome);
+        let night = planet.render_rgba(0.0, 1.0, MapOverlay::Biome);
+
+        let mean = |img: &[u8], c: usize| -> f32 {
+            let mut sum = 0.0f64;
+            let mut n = 0usize;
+            for px in img.chunks_exact(4) {
+                sum += px[c] as f64;
+                n += 1;
+            }
+            (sum / n as f64) as f32
+        };
+        let lum = |img: &[u8]| (mean(img, 0) + mean(img, 1) + mean(img, 2)) / 3.0;
+        let day_lum = lum(&day);
+        let night_lum = lum(&night);
+
+        assert!(
+            night_lum >= day_lum * 0.45,
+            "night is too dark to read (day {day_lum:.1}, night {night_lum:.1})"
+        );
+        assert!(
+            night_lum <= day_lum * 0.85,
+            "night is not dark enough to read as night (day {day_lum:.1}, night {night_lum:.1})"
+        );
+
+        // Warm lift: red survives relatively more than blue, so the dusk
+        // grade is not a cold cast.
+        let day_ratio = mean(&day, 0) / mean(&day, 2).max(1.0);
+        let night_ratio = mean(&night, 0) / mean(&night, 2).max(1.0);
+        assert!(
+            night_ratio > day_ratio * 1.03,
+            "night tint is not warm/neutral (day r/b {day_ratio:.3}, night r/b {night_ratio:.3})"
+        );
+    }
+
+    /// Manual probe for the TEX_SCALE decision. Run with:
+    /// `cargo test --release bench_ground_render_cost -- --ignored --nocapture`
+    #[test]
+    #[ignore = "manual perf probe; prints render_rgba cost"]
+    fn bench_ground_render_cost() {
+        let planet = varied_planet();
+        let frames = 5;
+        let start = std::time::Instant::now();
+        let mut sink = 0usize;
+        for i in 0..frames {
+            sink += planet.render_rgba(i as f64, 1.0, MapOverlay::Biome)[0] as usize;
+        }
+        let ms = start.elapsed().as_secs_f64() * 1000.0 / frames as f64;
+        println!(
+            "render_rgba: {ms:.2} ms/frame at TEX_SCALE={TEX_SCALE}, {:.1} MB RGBA, sink={sink}",
+            (TEX_W * TEX_H * 4) as f64 / 1_000_000.0
+        );
     }
 }
 

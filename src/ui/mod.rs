@@ -361,13 +361,16 @@ impl GenesisApp {
         self.last_overlay = self.overlay;
         self.last_dn_state = self.show_day_night;
 
-        let dn_strength = if !self.show_day_night {
+        let dn_base = if !self.show_day_night {
             0.0
         } else if self.sim.time_scale <= 1.0 {
             1.0
         } else {
             (1.0 - ((self.sim.time_scale - 1.0) / 3.0) as f32).clamp(0.0, 1.0)
         };
+        // Soften the baked night darkening when the camera is close, so
+        // ground detail, citizens and buildings stay readable.
+        let dn_strength = dn_base * night_zoom_softening(self.earth_zoom);
         let rgba =
             self.sim
                 .planet
@@ -4706,15 +4709,18 @@ impl GenesisApp {
         if let Some(tex) = &self.earth_texture {
             painter.image(tex.id(), map_rect, UV_NORMAL, Color32::WHITE);
         }
+        // Night factor drives both the 2.5D sun intensity and the warm ground
+        // grade below. The baked texture already carries the (softened) night
+        // darkening; sprites are drawn after the grade so they stay readable.
+        let night = if self.show_day_night {
+            night_factor(self.sim.solar.earth_day_angle)
+        } else {
+            0.0
+        };
         if self.show_terrain_25d {
             // Layer 0/1: ground + water relief. The base texture paints the
             // ground/water; this pass adds column light and south/east walls.
-            let day = if self.show_day_night {
-                let solar = (self.sim.solar.earth_day_angle as f32).cos();
-                (0.45 + 0.55 * (solar * 0.5 + 0.5)).clamp(0.45, 1.0)
-            } else {
-                1.0
-            };
+            let day = (1.0 - 0.55 * night).clamp(0.45, 1.0);
             let sun = crate::sim::terrain_25d::SunLight::DEFAULT.with_intensity(day);
             self.last_terrain_stats = draw_terrain_25d(
                 &painter,
@@ -4726,6 +4732,12 @@ impl GenesisApp {
             );
         } else {
             self.last_terrain_stats = render_world::Terrain25dStats::default();
+        }
+        if night > 0.002 {
+            // Warm/neutral dusk grade, ground pass only. This replaces the
+            // old flat cold wash and is painted before sprites, so buildings,
+            // citizens, trees and animals keep their own colours.
+            painter.rect_filled(map_rect, 0.0, dusk_ground_grade(night));
         }
         painter.rect_stroke(
             map_rect,
@@ -4893,6 +4905,10 @@ impl GenesisApp {
                 self.anim_time,
             );
         }
+
+        // Subtle vignette instead of a flat colour wash: bounded alpha (<=10)
+        // so sprites and labels near the viewport edge stay legible.
+        paint_vignette(&painter, rect);
 
         let tier = ZoomTier::from_zoom(self.earth_zoom);
         let hud = format!(
@@ -5289,6 +5305,52 @@ fn suggest_world_name(seed: u64) -> &'static str {
         "Avalon",
     ];
     NAMES[(seed as usize) % NAMES.len()]
+}
+
+/// Night darkening baked into the ground texture is softened as the camera
+/// moves in, so ground detail, citizens and buildings stay readable after
+/// dark. At map scale the full cycle is kept; by ~36x it is 55%.
+pub(crate) fn night_zoom_softening(zoom: f32) -> f32 {
+    let close = ((zoom - 6.0) / 30.0).clamp(0.0, 1.0);
+    1.0 - 0.45 * close
+}
+
+/// 0 = full day, 1 = deep night, from the solar orbit angle.
+pub(crate) fn night_factor(day_angle: f64) -> f32 {
+    let solar = (day_angle as f32).cos();
+    1.0 - (solar * 0.5 + 0.5).clamp(0.0, 1.0)
+}
+
+/// Warm/neutral dusk grade for the ground pass. Amber at dusk fading toward a
+/// warm grey at deep night, always low alpha so it can tint the terrain
+/// without washing out sprites drawn on top.
+pub(crate) fn dusk_ground_grade(night: f32) -> Color32 {
+    let n = night.clamp(0.0, 1.0);
+    Color32::from_rgba_unmultiplied(
+        (255.0 - 72.0 * n) as u8,
+        (176.0 - 38.0 * n) as u8,
+        (104.0 + 22.0 * n) as u8,
+        (n * 30.0).round() as u8,
+    )
+}
+
+/// Soft edge vignette: nested frames with bounded alpha, replacing a flat
+/// colour wash at the edge of the view. Subtle enough to keep sprites legible.
+fn paint_vignette(painter: &egui::Painter, rect: Rect) {
+    let reach = (rect.width().min(rect.height()) * 0.16).clamp(10.0, 190.0);
+    let steps = 8;
+    let step = reach / steps as f32;
+    for i in 0..steps {
+        let k = i as f32 / (steps - 1) as f32;
+        let alpha = (9.0 * (1.0 - k)).round() as u8 + 1;
+        let frame = rect.shrink(step * i as f32 + step * 0.5);
+        painter.rect_stroke(
+            frame,
+            0.0,
+            Stroke::new(step, Color32::from_rgba_unmultiplied(8, 7, 10, alpha)),
+            egui::StrokeKind::Inside,
+        );
+    }
 }
 
 fn dusk_color(k: f32) -> Color32 {
@@ -6344,5 +6406,25 @@ mod tests {
         assert_eq!(fmt_thousands(42), "42");
         assert_eq!(fmt_thousands(2_200), "2,200");
         assert_eq!(fmt_thousands(1_234_567), "1,234,567");
+    }
+
+    #[test]
+    fn night_tint_softens_with_zoom_and_stays_bounded() {
+        // Full cycle at map scale, softened at close range.
+        assert!((night_zoom_softening(1.0) - 1.0).abs() < 1e-6);
+        assert!(night_zoom_softening(20.0) < night_zoom_softening(8.0));
+        assert!((night_zoom_softening(60.0) - 0.55).abs() < 1e-3);
+
+        // Solar angle -> night factor.
+        assert!(night_factor(0.0) < 0.01);
+        assert!(night_factor(std::f64::consts::PI) > 0.99);
+
+        // The ground grade is always low-alpha, warm/neutral, invisible by day.
+        assert_eq!(dusk_ground_grade(0.0).a(), 0);
+        for n in [0.0f32, 0.25, 0.5, 0.75, 1.0] {
+            let c = dusk_ground_grade(n);
+            assert!(c.a() <= 30, "dusk grade alpha {} is a wash", c.a());
+            assert!(c.r() >= c.b(), "dusk grade must not be a cold cast");
+        }
     }
 }
