@@ -28,6 +28,9 @@ mod lab_runner;
 // by design: no renderer, UI or game-simulation dependency.
 #[allow(dead_code)]
 mod lab_world;
+// Metrics/CSV/JSON reporting for lab runs; exercised only by its tests.
+#[allow(dead_code)]
+mod lab_metrics;
 mod sim;
 mod snapshot;
 mod ui;
