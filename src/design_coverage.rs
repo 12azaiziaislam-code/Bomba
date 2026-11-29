@@ -2711,15 +2711,18 @@ mod tests {
                 json_path.display()
             )
         });
+        // Git may check out the committed reports with CRLF on Windows while
+        // the generator writes LF. Compare content, not platform line endings.
+        let normalize = |text: &str| text.replace("\r\n", "\n");
         assert_eq!(
-            committed_markdown,
-            markdown,
+            normalize(&committed_markdown),
+            normalize(&markdown),
             "{} is stale; run scripts/design_coverage.ps1",
             markdown_path.display()
         );
         assert_eq!(
-            committed_json,
-            json,
+            normalize(&committed_json),
+            normalize(&json),
             "{} is stale; run scripts/design_coverage.ps1",
             json_path.display()
         );
