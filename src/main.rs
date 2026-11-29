@@ -31,6 +31,11 @@ mod lab_world;
 // Metrics/CSV/JSON reporting for lab runs; exercised only by its tests.
 #[allow(dead_code)]
 mod lab_metrics;
+// Reproducible seed sweeps and reports over `lab_runner`. The `lab_experiment`
+// binary is the headless entry point; the module is declared here so its tests
+// run with the main test target.
+#[allow(dead_code)]
+mod lab_experiments;
 mod sim;
 mod snapshot;
 mod ui;

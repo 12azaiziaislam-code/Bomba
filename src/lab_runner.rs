@@ -78,6 +78,13 @@ pub struct LabConfig {
     pub mutation: f32,
     pub hidden: u32,
     pub report_every: u32,
+    /// Lifetime learning rate for the reward-modulated output-layer update.
+    /// `0.0` (the default) disables learning and preserves the original
+    /// evolution-only dynamics exactly.
+    pub learning: f32,
+    /// When `false`, agents never reproduce, isolating lifetime learning from
+    /// evolution. Defaults to `true`.
+    pub evolution: bool,
 }
 
 impl Default for LabConfig {
@@ -92,6 +99,8 @@ impl Default for LabConfig {
             mutation: 0.08,
             hidden: 8,
             report_every: 10,
+            learning: 0.0,
+            evolution: true,
         }
     }
 }
@@ -211,6 +220,12 @@ impl Mlp {
 
     /// Forward pass. Hidden layer uses `tanh`; outputs are raw logits.
     pub fn logits(&self, sensors: &[f32]) -> Vec<f32> {
+        self.forward(sensors).0
+    }
+
+    /// Forward pass returning both the output logits and the hidden
+    /// activations, so a reward-modulated update can credit the chosen action.
+    fn forward(&self, sensors: &[f32]) -> (Vec<f32>, Vec<f32>) {
         let mut hidden = Vec::with_capacity(self.hidden);
         for j in 0..self.hidden {
             let row = &self.w1[j * self.n_in..(j + 1) * self.n_in];
@@ -229,7 +244,22 @@ impl Mlp {
             }
             out.push(sum);
         }
-        out
+        (out, hidden)
+    }
+
+    /// Reward-modulated Hebbian update of the output layer. Reinforces the
+    /// hidden features that led to the chosen action when `reward` is positive
+    /// and weakens them when it is negative.
+    fn reinforce(&mut self, hidden: &[f32], action: usize, reward: f32, rate: f32) {
+        if action >= self.n_out || !(reward.is_finite() && rate.is_finite()) || rate <= 0.0 {
+            return;
+        }
+        let step = rate * reward;
+        for (j, h) in hidden.iter().enumerate().take(self.hidden) {
+            let idx = action * self.hidden + j;
+            self.w2[idx] = (self.w2[idx] + step * h).clamp(-MAX_WEIGHT, MAX_WEIGHT);
+        }
+        self.b2[action] = (self.b2[action] + step * 0.1).clamp(-MAX_WEIGHT, MAX_WEIGHT);
     }
 
     /// L2 norm of the weight matrices (biases excluded).
@@ -395,13 +425,14 @@ impl LabWorld {
         let mut newborns: Vec<Agent> = Vec::new();
         for idx in 0..self.agents.len() {
             let sensors = self.sensors(idx);
-            let logits = self.agents[idx].genome.logits(&sensors);
+            let (logits, hidden) = self.agents[idx].genome.forward(&sensors);
             let action = sample_action(&logits, &mut self.rng);
             self.histogram[action] += 1;
 
             let (px, py) = (self.agents[idx].x, self.agents[idx].y);
             let (mut x, mut y) = (px, py);
-            let mut energy = self.agents[idx].energy - METABOLISM;
+            let old_energy = self.agents[idx].energy;
+            let mut energy = old_energy - METABOLISM;
             match action {
                 0 => {
                     y = (py + self.h - 1) % self.h;
@@ -433,6 +464,13 @@ impl LabWorld {
                 agent.age += 1;
             }
 
+            if self.config.learning > 0.0 {
+                let reward = (self.agents[idx].energy - old_energy).clamp(-1.0, 1.0);
+                self.agents[idx]
+                    .genome
+                    .reinforce(&hidden, action, reward, self.config.learning);
+            }
+
             let died = {
                 let agent = &self.agents[idx];
                 agent.energy <= 0.0 || agent.age >= agent.max_age
@@ -444,7 +482,10 @@ impl LabWorld {
             }
 
             let can_split = self.agents.len() + newborns.len() < self.max_pop;
-            if can_split && self.agents[idx].energy >= REPRO_THRESHOLD {
+            if can_split
+                && self.config.evolution
+                && self.agents[idx].energy >= REPRO_THRESHOLD
+            {
                 self.agents[idx].energy -= REPRO_COST;
                 let mut genome = self.agents[idx].genome.clone();
                 genome.mutate(self.config.mutation, &mut self.rng);
@@ -621,6 +662,7 @@ mod tests {
             mutation: 0.2,
             hidden: 5,
             report_every: 10,
+            ..Default::default()
         };
         let mut world = LabWorld::new(config);
         for _ in 0..120 {
@@ -656,6 +698,36 @@ mod tests {
         // Empty cell yields nothing and stays clamped at zero.
         let empty = world.take_food(0, 0);
         assert!(empty >= 0.0 && world.food_at(0, 0) >= 0.0);
+    }
+
+    #[test]
+    fn learning_and_evolution_toggles_change_dynamics() {
+        let base = LabConfig {
+            seed: 3,
+            width: 12,
+            height: 12,
+            agents: 6,
+            ticks: 40,
+            mutation: 0.1,
+            hidden: 4,
+            report_every: 10,
+            ..Default::default()
+        };
+        let evolution_only = run(base.clone());
+
+        let mut learning = base.clone();
+        learning.learning = 0.05;
+        let learned = run(learning);
+        assert_ne!(
+            evolution_only, learned,
+            "lifetime learning must change the trajectory"
+        );
+
+        let mut frozen = base;
+        frozen.evolution = false;
+        let no_evolution = run(frozen);
+        let births: u32 = no_evolution.samples.iter().map(|s| s.births).sum();
+        assert_eq!(births, 0, "evolution=false must not create offspring");
     }
 
     #[test]
