@@ -44,6 +44,11 @@ mod lab_experiments;
 // `mind` layout and the `gpu_evolution` operators; not wired into the UI yet.
 #[allow(dead_code)]
 mod lab_genome;
+// Integrated research core: world + evolving population + GPU/CPU inference +
+// metrics. Headless by design; exercised by its tests and the ignored smoke
+// run.
+#[allow(dead_code)]
+mod lab_core;
 mod sim;
 mod snapshot;
 mod ui;
