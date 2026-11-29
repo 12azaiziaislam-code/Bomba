@@ -24,6 +24,9 @@ mod mind;
 // Phase 0 headless research harness: not used by the game binary yet.
 #[allow(dead_code)]
 mod lab_runner;
+// Metrics/CSV/JSON reporting for lab runs; exercised only by its tests.
+#[allow(dead_code)]
+mod lab_metrics;
 mod sim;
 mod snapshot;
 mod ui;
