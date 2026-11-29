@@ -11,6 +11,7 @@ pub static NvOptimusEnablement: u32 = 1;
 pub static AmdPowerXpressRequestHighPerformance: u32 = 1;
 
 mod audio;
+mod gpu_mind;
 mod mind;
 // Phase 0 headless research harness: not used by the game binary yet.
 #[allow(dead_code)]
