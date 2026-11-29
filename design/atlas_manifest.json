@@ -4,7 +4,7 @@
   "description": "Mechanical design inventory for the 5000+ asset upgrade. One entry per art slot; alias_of entries reuse a shared slot.",
   "summary": {
     "entry_count": 5938,
-    "slot_count": 6279,
+    "slot_count": 6309,
     "alias_entry_count": 13,
     "category_count": 14,
     "sheet_count": 20,
@@ -15,7 +15,7 @@
       },
       "animal": {
         "entries": 19,
-        "slots": 38
+        "slots": 68
       },
       "building": {
         "entries": 1068,
@@ -68,16 +68,16 @@
     },
     "statuses": {
       "procedural": {
-        "entries": 151,
-        "slots": 260
+        "entries": 156,
+        "slots": 300
       },
       "exists": {
         "entries": 5696,
         "slots": 5923
       },
       "missing": {
-        "entries": 91,
-        "slots": 96
+        "entries": 86,
+        "slots": 86
       }
     },
     "sheets": {
@@ -117,9 +117,9 @@
         "used": 499,
         "capacity": 816
       },
-      "livestock_planned": {
-        "used": 10,
-        "capacity": 16
+      "livestock": {
+        "used": 40,
+        "capacity": 40
       },
       "offworld_buildings": {
         "used": 18,
@@ -300,19 +300,19 @@
       "note": "Body/outfit 384 + heads 12 + hair 8 + tools 64 + hats 8 + outfit tail 23."
     },
     {
-      "name": "livestock_planned",
+      "name": "livestock",
       "cell": [
-        18,
+        20,
         16
       ],
-      "cols": 4,
-      "rows": 4,
-      "capacity": 16,
-      "used": 10,
-      "free": 6,
-      "status": "planned",
-      "texture": "livestock_planned",
-      "note": "Five LivestockKind species x two walk frames; no pixel art yet."
+      "cols": 8,
+      "rows": 5,
+      "capacity": 40,
+      "used": 40,
+      "free": 0,
+      "status": "exists",
+      "texture": "packed_livestock",
+      "note": "Five LivestockKind species x adult/young x four walk frames."
     },
     {
       "name": "offworld_buildings",
@@ -4599,71 +4599,71 @@
       "id": "animal/livestock/cattle",
       "category": "animal",
       "size": [
-        18,
+        20,
         16
       ],
-      "frames": 2,
-      "sheet": "livestock_planned",
+      "frames": 8,
+      "sheet": "livestock",
       "atlas_index": 0,
-      "status": "missing",
-      "source": "src/sim/agriculture.rs::LivestockKind",
-      "notes": "LivestockKind::cattle; two frames; herd animals are not drawn as sprites yet"
+      "status": "procedural",
+      "source": "src/ui/livestock_sprites.rs::make_livestock_sprite",
+      "notes": "LivestockKind::Cattle; adult + young x four walk frames; packed_livestock"
     },
     {
       "id": "animal/livestock/sheep",
       "category": "animal",
       "size": [
-        18,
+        20,
         16
       ],
-      "frames": 2,
-      "sheet": "livestock_planned",
-      "atlas_index": 2,
-      "status": "missing",
-      "source": "src/sim/agriculture.rs::LivestockKind",
-      "notes": "LivestockKind::sheep; two frames; herd animals are not drawn as sprites yet"
+      "frames": 8,
+      "sheet": "livestock",
+      "atlas_index": 8,
+      "status": "procedural",
+      "source": "src/ui/livestock_sprites.rs::make_livestock_sprite",
+      "notes": "LivestockKind::Sheep; adult + young x four walk frames; packed_livestock"
     },
     {
       "id": "animal/livestock/goat",
       "category": "animal",
       "size": [
-        18,
+        20,
         16
       ],
-      "frames": 2,
-      "sheet": "livestock_planned",
-      "atlas_index": 4,
-      "status": "missing",
-      "source": "src/sim/agriculture.rs::LivestockKind",
-      "notes": "LivestockKind::goat; two frames; herd animals are not drawn as sprites yet"
+      "frames": 8,
+      "sheet": "livestock",
+      "atlas_index": 16,
+      "status": "procedural",
+      "source": "src/ui/livestock_sprites.rs::make_livestock_sprite",
+      "notes": "LivestockKind::Goat; adult + young x four walk frames; packed_livestock"
     },
     {
       "id": "animal/livestock/pig",
       "category": "animal",
       "size": [
-        18,
+        20,
         16
       ],
-      "frames": 2,
-      "sheet": "livestock_planned",
-      "atlas_index": 6,
-      "status": "missing",
-      "source": "src/sim/agriculture.rs::LivestockKind",
-      "notes": "LivestockKind::pig; two frames; herd animals are not drawn as sprites yet"
+      "frames": 8,
+      "sheet": "livestock",
+      "atlas_index": 24,
+      "status": "procedural",
+      "source": "src/ui/livestock_sprites.rs::make_livestock_sprite",
+      "notes": "LivestockKind::Pig; adult + young x four walk frames; packed_livestock"
     },
     {
       "id": "animal/livestock/chicken",
       "category": "animal",
       "size": [
-        18,
+        20,
         16
       ],
-      "frames": 2,
-      "sheet": "livestock_planned",
-      "atlas_index": 8,
-      "status": "missing",
-      "source": "src/sim/agriculture.rs::LivestockKind",
-      "notes": "LivestockKind::chicken; two frames; herd animals are not drawn as sprites yet"
+      "frames": 8,
+      "sheet": "livestock",
+      "atlas_index": 32,
+      "status": "procedural",
+      "source": "src/ui/livestock_sprites.rs::make_livestock_sprite",
+      "notes": "LivestockKind::Chicken; adult + young x four walk frames; packed_livestock"
     },
     {
       "id": "building/hearth/hide/timberland/humble",

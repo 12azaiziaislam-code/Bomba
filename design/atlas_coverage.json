@@ -9,27 +9,27 @@
   },
   "threshold": {
     "minimum_percent": 98.0,
-    "implemented_percent": 98.47,
+    "implemented_percent": 98.64,
     "passed": true
   },
   "totals": {
     "entries": 5938,
-    "slots": 6279,
+    "slots": 6309,
     "alias_entries": 13,
     "categories": 14,
     "sheets": 20,
     "exists_entries": 5696,
     "exists_slots": 5923,
-    "procedural_entries": 151,
-    "procedural_slots": 260,
-    "implemented_entries": 5847,
-    "implemented_slots": 6183,
-    "missing_entries": 91,
-    "missing_slots": 96,
+    "procedural_entries": 156,
+    "procedural_slots": 300,
+    "implemented_entries": 5852,
+    "implemented_slots": 6223,
+    "missing_entries": 86,
+    "missing_slots": 86,
     "missing_with_stand_in": 15,
-    "missing_without_stand_in": 76,
-    "manifest_packed_cells": 5951,
-    "runtime_packed_frames": 6443,
+    "missing_without_stand_in": 71,
+    "manifest_packed_cells": 5991,
+    "runtime_packed_frames": 6483,
     "packed_delta": 492,
     "stale_humanoid_entries": 272,
     "stale_humanoid_start_indices": 271
@@ -115,20 +115,22 @@
     {
       "category": "animal",
       "entries": 19,
-      "slots": 38,
+      "slots": 68,
       "exists_entries": 0,
       "exists_slots": 0,
-      "procedural_entries": 14,
-      "procedural_slots": 28,
-      "missing_entries": 5,
-      "missing_slots": 10,
-      "coverage_percent": 73.68,
+      "procedural_entries": 19,
+      "procedural_slots": 68,
+      "missing_entries": 0,
+      "missing_slots": 0,
+      "coverage_percent": 100.0,
       "generators": [
         "wildlife_tex / packed wildlife gait",
-        "Species::ALL (14 x 4 frames)"
+        "Species::ALL (14 x 4 frames)",
+        "livestock_sprites::make_livestock_sprite -> packed_livestock",
+        "LivestockKind::ALL (5 x 2 ages x 4 frames)"
       ],
       "sheets": [
-        "livestock_planned",
+        "livestock",
         "wildlife"
       ]
     },
@@ -502,18 +504,25 @@
       }
     },
     {
-      "name": "livestock_planned",
+      "name": "livestock",
       "cell": [
-        18,
+        20,
         16
       ],
-      "cols": 4,
-      "rows": 4,
-      "capacity": 16,
-      "used": 10,
-      "free": 6,
-      "status": "planned",
-      "texture": "livestock_planned"
+      "cols": 8,
+      "rows": 5,
+      "capacity": 40,
+      "used": 40,
+      "free": 0,
+      "status": "exists",
+      "texture": "packed_livestock",
+      "runtime": {
+        "name": "livestock",
+        "cols": 8,
+        "rows": 5,
+        "capacity": 40,
+        "used": 40
+      }
     },
     {
       "name": "offworld_buildings",
@@ -700,51 +709,6 @@
       "source": "src/ui/pixel_sprites.rs::humanoid_hat",
       "reason": "Stone & Fire roles are deliberately bare-headed: humanoid_hat returns None and the renderer draws hair.",
       "stand_in": "pixel_sprites::humanoid_hair"
-    },
-    {
-      "category": "animal",
-      "id": "animal/livestock/cattle",
-      "sheet": "livestock_planned",
-      "atlas_index": 0,
-      "frames": 2,
-      "source": "src/sim/agriculture.rs::LivestockKind",
-      "reason": "No livestock sprite generator exists; the wildlife atlas only covers 14 Species."
-    },
-    {
-      "category": "animal",
-      "id": "animal/livestock/sheep",
-      "sheet": "livestock_planned",
-      "atlas_index": 2,
-      "frames": 2,
-      "source": "src/sim/agriculture.rs::LivestockKind",
-      "reason": "No livestock sprite generator exists; the wildlife atlas only covers 14 Species."
-    },
-    {
-      "category": "animal",
-      "id": "animal/livestock/goat",
-      "sheet": "livestock_planned",
-      "atlas_index": 4,
-      "frames": 2,
-      "source": "src/sim/agriculture.rs::LivestockKind",
-      "reason": "No livestock sprite generator exists; the wildlife atlas only covers 14 Species."
-    },
-    {
-      "category": "animal",
-      "id": "animal/livestock/pig",
-      "sheet": "livestock_planned",
-      "atlas_index": 6,
-      "frames": 2,
-      "source": "src/sim/agriculture.rs::LivestockKind",
-      "reason": "No livestock sprite generator exists; the wildlife atlas only covers 14 Species."
-    },
-    {
-      "category": "animal",
-      "id": "animal/livestock/chicken",
-      "sheet": "livestock_planned",
-      "atlas_index": 8,
-      "frames": 2,
-      "source": "src/sim/agriculture.rs::LivestockKind",
-      "reason": "No livestock sprite generator exists; the wildlife atlas only covers 14 Species."
     },
     {
       "category": "ui",
@@ -1535,9 +1499,9 @@
       "id": "packed-frame-undercount",
       "severity": "info",
       "summary": "runtime packs more frames than the manifest inventories",
-      "details": "Manifest cells on runtime-packed sheets: 5951; current runtime packed frames: 6443; difference: +492 (humanoid +464, wildlife +28). The extra frames are head/hair/hat/tool walk variants and the four-frame wildlife gait.",
+      "details": "Manifest cells on runtime-packed sheets: 5991; current runtime packed frames: 6483; difference: +492 (humanoid +464, wildlife +28). The extra frames are head/hair/hat/tool walk variants and the four-frame wildlife gait.",
       "entries_affected": 0,
-      "slots_affected": 5951
+      "slots_affected": 5991
     }
   ],
   "external_imports": {

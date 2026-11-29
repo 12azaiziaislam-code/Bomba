@@ -20,6 +20,7 @@ use crate::sim::terrain_25d::{
     TerrainLod, TileView, WallDir, WorldKind,
 };
 use crate::sim::weather::WeatherSystem;
+use crate::ui::livestock_sprites::{plan_livestock, LivestockAge, LivestockSite};
 use crate::ui::outfit_variants::{
     ClimateBand, DisasterOverlay, OutfitEnvironment, OutfitStabilizer, Season,
 };
@@ -452,6 +453,13 @@ pub mod sprite_tiles {
     pub const CITIZEN: Vec2 = Vec2::new(0.95, 1.32);
     /// Quadruped/bird silhouette, wider than tall.
     pub const WILDLIFE: Vec2 = Vec2::new(1.10, 0.95);
+    /// Adult farm livestock. The 20 x 16 source cell has the same 1.25:1
+    /// aspect, so nearest-neighbour pixels stay square on the ground.
+    pub const LIVESTOCK: Vec2 = Vec2::new(1.25, 1.00);
+    /// Young stock. The source art is already shorter and narrower, so this
+    /// modest cell scale keeps calves/lambs legible instead of shrinking them
+    /// into two-pixel dots.
+    pub const LIVESTOCK_YOUNG: Vec2 = Vec2::new(0.95, 0.80);
     /// Pack animal plus cart, a little wider than a citizen.
     pub const CARAVAN: Vec2 = Vec2::new(1.65, 1.05);
     /// Rocket body during a liftoff; the exhaust trail hangs below the base.
@@ -3710,6 +3718,19 @@ pub fn draw_villages_and_buildings(
         repaint_world_in_front(painter, atlas, planet, map_rect, zoom, key, b_rect, true);
     }
 
+    // Livestock follow the real herd rows and the tribe's completed barns and
+    // farm plots. They paint after the structures so hooves and fleeces stay
+    // readable, with their own ground shadows and depth-sorted feet.
+    draw_livestock(
+        painter,
+        atlas,
+        civ,
+        map_rect,
+        view_rect,
+        zoom,
+        anim_time,
+    );
+
     for (ti, pos) in visible_tribes {
         let t = &civ.tribes[ti];
         let col = Color32::from_rgb(t.color[0], t.color[1], t.color[2]);
@@ -3738,6 +3759,83 @@ pub fn draw_villages_and_buildings(
             egui::FontId::proportional(11.0),
             Color32::WHITE,
         );
+    }
+}
+
+/// Collect completed barns and farm plots from the real civilization rows.
+/// These are the only anchors livestock are allowed to occupy.
+fn livestock_sites(civ: &CivilizationSystem) -> Vec<LivestockSite> {
+    let mut sites = Vec::new();
+    for tribe in &civ.tribes {
+        for building in &tribe.buildings {
+            if !building.is_operational() {
+                continue;
+            }
+            if !matches!(building.kind, BuildingKind::Barn | BuildingKind::FarmPlot) {
+                continue;
+            }
+            sites.push(LivestockSite {
+                tribe_id: tribe.id,
+                id: building.id,
+                kind: building.kind,
+                x: building.x,
+                y: building.y,
+                footprint_tiles: building.footprint_tiles.max(1.0),
+            });
+        }
+    }
+    sites
+}
+
+/// Draw the farm herd around its real barns and farm plots.
+///
+/// The draw list is capped by `livestock_draw_cap`, culled to the viewport,
+/// and animated with a gentle four-beat walk plus a sub-pixel bob. Young stock
+/// uses the dedicated smaller sprite and silhouette. This pass is read-only:
+/// herd positions, counts and products are never changed.
+pub fn draw_livestock(
+    painter: &egui::Painter,
+    atlas: &SpriteAtlas,
+    civ: &CivilizationSystem,
+    map_rect: Rect,
+    view_rect: Rect,
+    zoom: f32,
+    anim_time: f32,
+) {
+    let sites = livestock_sites(civ);
+    let mut actors = plan_livestock(&civ.agri.herds, &civ.agri.breeds, &sites, zoom);
+    if actors.is_empty() {
+        return;
+    }
+    // Feet sorted back-to-front keep overlapping animals readable without a
+    // second simulation pass.
+    actors.sort_by(|a, b| a.y.total_cmp(&b.y).then_with(|| a.x.total_cmp(&b.x)));
+
+    for actor in actors {
+        let age = if actor.young {
+            LivestockAge::Young
+        } else {
+            LivestockAge::Adult
+        };
+        let tiles = if actor.young {
+            sprite_tiles::LIVESTOCK_YOUNG
+        } else {
+            sprite_tiles::LIVESTOCK
+        };
+        let ground = Pos2::new(
+            map_rect.left() + actor.x * zoom,
+            map_rect.top() + actor.y * zoom,
+        );
+        let bob = (anim_time * 2.1 + actor.phase).sin() * 0.035;
+        let rect = ground_anchored_rect(ground, tiles, bob, zoom);
+        if !view_rect.expand(40.0).intersects(rect) {
+            continue;
+        }
+        let frame = ((anim_time * 1.4 + actor.phase).floor() as i64).rem_euclid(4) as usize;
+        let sprite = atlas.livestock.frame(actor.kind, age, frame);
+        let uv = oriented_sheet_uv(sprite.uv, actor.facing_left);
+        contact_shadow(painter, ground, tiles, zoom, 48);
+        painter.image(sprite.texture.id(), rect, uv, Color32::WHITE);
     }
 }
 
