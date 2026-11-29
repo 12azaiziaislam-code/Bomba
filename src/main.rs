@@ -24,6 +24,10 @@ mod mind;
 // Phase 0 headless research harness: not used by the game binary yet.
 #[allow(dead_code)]
 mod lab_runner;
+// Minimal deterministic environment for large-scale agent research. Standalone
+// by design: no renderer, UI or game-simulation dependency.
+#[allow(dead_code)]
+mod lab_world;
 mod sim;
 mod snapshot;
 mod ui;
