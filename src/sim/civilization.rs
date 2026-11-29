@@ -24,7 +24,7 @@ use crate::sim::social::{
     act_term, concept_term, Concept, SocialStats, SpeechAct, TribeLanguage, TribeRelation,
     Utterance, NUM_POLICY_FEATURES,
 };
-use crate::sim::tech::{TechContext, TechId, TechState};
+use crate::sim::tech::{ResearchTargetError, TechContext, TechId, TechState};
 use crate::sim::transport_tech::{HaulStage, TransportSystem, TribeSurroundings};
 use crate::sim::underground::{self, OreKind, UndergroundWorld, SUPPORT_WOOD_COST};
 use crate::ui::pixel_sprites::ReactionEmote;
@@ -1886,6 +1886,69 @@ impl CivilizationSystem {
             next_event_id: 1,
             event_cooldown_days: 3.0,
             public_rng: StdRng::seed_from_u64(seed ^ 0xF3E5_71A2),
+        }
+    }
+
+    /// Index of the village whose research the player is steering: the
+    /// explicitly selected village when it still exists, otherwise the
+    /// largest (leading) tribe. This is the only tribe the UI may re-target.
+    pub fn research_focus_index(&self, selected_tribe: Option<u32>) -> Option<usize> {
+        if let Some(id) = selected_tribe {
+            if let Some(idx) = self.tribes.iter().position(|t| t.id == id) {
+                return Some(idx);
+            }
+        }
+        self.tribes
+            .iter()
+            .enumerate()
+            .max_by_key(|(_, t)| t.member_count)
+            .map(|(idx, _)| idx)
+    }
+
+    /// The selected/leading tribe and the technology snapshot the player is
+    /// looking at. `literacy` comes from living citizens; the UI passes its own
+    /// estimate so the panel matches what the settlement can actually do.
+    pub fn research_focus(
+        &self,
+        selected_tribe: Option<u32>,
+        literacy: f32,
+    ) -> Option<(&Tribe, TechContext)> {
+        let idx = self.research_focus_index(selected_tribe)?;
+        let tribe = self.tribes.get(idx)?;
+        Some((tribe, tribe.tech_context(literacy)))
+    }
+
+    /// Give the selected/leading tribe a player research order. The DAG gate
+    /// lives in [`TechState::set_research_target`]; every other tribe keeps
+    /// automatic research selection because it never receives a target.
+    pub fn set_player_research_target(
+        &mut self,
+        selected_tribe: Option<u32>,
+        id: TechId,
+        literacy: f32,
+    ) -> Result<u32, ResearchTargetError> {
+        let idx = self
+            .research_focus_index(selected_tribe)
+            .ok_or(ResearchTargetError::Blocked {
+                id,
+                missing: Vec::new(),
+            })?;
+        let tribe = self.tribes.get_mut(idx).ok_or(ResearchTargetError::Blocked {
+            id,
+            missing: Vec::new(),
+        })?;
+        let ctx = tribe.tech_context(literacy);
+        tribe.tech.set_research_target(id, &ctx)?;
+        Ok(tribe.id)
+    }
+
+    /// Drop the player order for the selected/leading tribe, returning it to
+    /// automatic research selection. Other tribes are untouched.
+    pub fn clear_player_research_target(&mut self, selected_tribe: Option<u32>) {
+        if let Some(idx) = self.research_focus_index(selected_tribe) {
+            if let Some(tribe) = self.tribes.get_mut(idx) {
+                tribe.tech.clear_research_target();
+            }
         }
     }
 

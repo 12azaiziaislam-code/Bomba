@@ -21,6 +21,12 @@ pub struct MenuSettings {
     pub max_citizens: usize,
     pub initial_speed: f64,
     pub seed: u64,
+    /// Master sound-effect switch.
+    pub audio_enabled: bool,
+    /// Linear master volume in `0.0..=1.0`.
+    pub audio_volume: f32,
+    /// Low-volume synthesized wind and birds.
+    pub ambient_audio: bool,
 }
 
 impl Default for MenuSettings {
@@ -32,6 +38,9 @@ impl Default for MenuSettings {
             max_citizens: 2200,
             initial_speed: 0.2,
             seed: 42,
+            audio_enabled: true,
+            audio_volume: 0.6,
+            ambient_audio: true,
         }
     }
 }
@@ -65,8 +74,19 @@ impl MenuSettings {
              tribes = {}\n\
              max_citizens = {}\n\
              initial_speed = {:.3}\n\
-             seed = {}\n",
-            s.day_night, s.signals, s.tribes, s.max_citizens, s.initial_speed, s.seed
+             seed = {}\n\
+             audio_enabled = {}\n\
+             audio_volume = {:.3}\n\
+             ambient_audio = {}\n",
+            s.day_night,
+            s.signals,
+            s.tribes,
+            s.max_citizens,
+            s.initial_speed,
+            s.seed,
+            s.audio_enabled,
+            s.audio_volume,
+            s.ambient_audio
         );
         std::fs::write(path, text)
     }
@@ -77,6 +97,10 @@ impl MenuSettings {
             self.initial_speed = 0.2;
         }
         self.initial_speed = self.initial_speed.clamp(MIN_SPEED, MAX_SPEED);
+        if !self.audio_volume.is_finite() {
+            self.audio_volume = 0.6;
+        }
+        self.audio_volume = self.audio_volume.clamp(0.0, 1.0);
     }
 
     pub fn path() -> PathBuf {
@@ -138,6 +162,21 @@ impl MenuSettings {
                     self.seed = v;
                 }
             }
+            "audio_enabled" | "sound" | "sfx" => {
+                if let Some(v) = parse_bool(raw) {
+                    self.audio_enabled = v;
+                }
+            }
+            "audio_volume" | "volume" => {
+                if let Ok(v) = raw.parse::<f32>() {
+                    self.audio_volume = v;
+                }
+            }
+            "ambient_audio" | "ambient" => {
+                if let Some(v) = parse_bool(raw) {
+                    self.ambient_audio = v;
+                }
+            }
             _ => {}
         }
     }
@@ -165,6 +204,9 @@ mod tests {
             "max_citizens = 999999",
             "initial_speed = -5",
             "seed = 123456789",
+            "audio_enabled = off",
+            "audio_volume = 7.5",
+            "ambient_audio = no",
             "[menu]",
         ] {
             s.apply_line(line);
@@ -176,5 +218,8 @@ mod tests {
         assert_eq!(s.max_citizens, MAX_CITIZENS);
         assert_eq!(s.initial_speed, MIN_SPEED);
         assert_eq!(s.seed, 123_456_789);
+        assert!(!s.audio_enabled);
+        assert_eq!(s.audio_volume, 1.0);
+        assert!(!s.ambient_audio);
     }
 }

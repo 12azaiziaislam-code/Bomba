@@ -11,11 +11,12 @@
 use super::pixel_sprites::{ReactionEmote, SpriteAtlas};
 use super::render_world::{humanoid_layers, HumanoidLayer};
 use super::theme;
-use crate::sim::autonomy::{Aspiration, Goal, NeedState, Outcome, GOAL_COUNT};
+use crate::sim::autonomy::{Goal, NeedState, Outcome};
 use crate::sim::beings::BeingSnapshot;
 use crate::sim::planet::Planet;
 use crate::ui::outfit_variants::{ClimateBand, DisasterOverlay, DisasterSample, Season};
 use crate::sim::brain::Discovery;
+use crate::sim::dossier::{BeingDossier, FaunaDossier, GOAL_WEIGHT_MAX};
 use crate::sim::fauna::{FaunaSnapshot, FaunaState, FaunaWorld, SpatialGrid};
 use crate::sim::Simulation;
 use eframe::egui::{
@@ -40,15 +41,6 @@ pub enum NeedKind {
 }
 
 impl NeedKind {
-    pub const ALL: [NeedKind; 6] = [
-        NeedKind::Energy,
-        NeedKind::Hunger,
-        NeedKind::Social,
-        NeedKind::Health,
-        NeedKind::Safety,
-        NeedKind::Morale,
-    ];
-
     /// Human-readable label shown next to the meter.
     pub fn label(self) -> &'static str {
         match self {
@@ -99,156 +91,8 @@ impl NeedLevels {
     }
 }
 
-/// A real, human-readable worry derived from the lowest needs.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Worry {
-    pub kind: NeedKind,
-    pub label: &'static str,
-    /// 0.0 (mild) .. 1.0 (critical). Used only for colour and ordering.
-    pub severity: f32,
-}
-
-/// Derive worries from need levels. At most one worry per need is returned,
-/// ordered from most to least severe. Nothing is emitted for a satisfied need.
-pub fn derive_worries(levels: NeedLevels, sick: bool) -> Vec<Worry> {
-    let mut worries = Vec::with_capacity(NeedKind::ALL.len() + 1);
-
-    push_low(
-        &mut worries,
-        NeedKind::Energy,
-        levels.energy,
-        0.55,
-        0.30,
-        "Tired",
-        "Exhausted",
-    );
-    if let Some(hunger) = levels.hunger {
-        push_high(
-            &mut worries,
-            NeedKind::Hunger,
-            hunger,
-            0.45,
-            0.75,
-            "Hungry",
-            "Starving",
-        );
-    }
-    push_high(
-        &mut worries,
-        NeedKind::Social,
-        levels.social,
-        0.50,
-        0.75,
-        "Lonely",
-        "Isolated",
-    );
-    push_low(
-        &mut worries,
-        NeedKind::Health,
-        levels.health,
-        0.70,
-        0.35,
-        "Wounded",
-        "Badly wounded",
-    );
-    if let Some(safety) = levels.safety {
-        push_high(
-            &mut worries,
-            NeedKind::Safety,
-            safety,
-            0.40,
-            0.70,
-            "Uneasy",
-            "In danger",
-        );
-    }
-    push_low(
-        &mut worries,
-        NeedKind::Morale,
-        levels.morale,
-        0.45,
-        0.20,
-        "Low spirits",
-        "Despairing",
-    );
-    if sick {
-        // Illness is a condition on top of the need meters, so it is appended
-        // after the one-per-need dedupe instead of replacing "Wounded".
-        worries.push(Worry {
-            kind: NeedKind::Health,
-            label: "Sick",
-            severity: 0.85,
-        });
-    }
-
-    worries.sort_by(|a, b| b.severity.total_cmp(&a.severity));
-    // One entry per need; keep whichever variant scored highest first.
-    let mut seen: Vec<NeedKind> = Vec::with_capacity(worries.len());
-    worries.retain(|w| {
-        if w.label == "Sick" {
-            true
-        } else if seen.contains(&w.kind) {
-            false
-        } else {
-            seen.push(w.kind);
-            true
-        }
-    });
-    worries.sort_by(|a, b| b.severity.total_cmp(&a.severity));
-    worries
-}
-
-fn push_low(
-    out: &mut Vec<Worry>,
-    kind: NeedKind,
-    value: f32,
-    warn: f32,
-    critical: f32,
-    warn_label: &'static str,
-    critical_label: &'static str,
-) {
-    if value <= critical {
-        let sev = 0.70 + 0.30 * fraction(critical - value, critical.max(1e-4));
-        out.push(Worry {
-            kind,
-            label: critical_label,
-            severity: sev.clamp(0.0, 1.0),
-        });
-    } else if value <= warn {
-        let sev = 0.15 + 0.45 * fraction(warn - value, (warn - critical).max(1e-4));
-        out.push(Worry {
-            kind,
-            label: warn_label,
-            severity: sev.clamp(0.0, 1.0),
-        });
-    }
-}
-
-fn push_high(
-    out: &mut Vec<Worry>,
-    kind: NeedKind,
-    value: f32,
-    warn: f32,
-    critical: f32,
-    warn_label: &'static str,
-    critical_label: &'static str,
-) {
-    if value >= critical {
-        let sev = 0.70 + 0.30 * fraction(value - critical, (1.0 - critical).max(1e-4));
-        out.push(Worry {
-            kind,
-            label: critical_label,
-            severity: sev.clamp(0.0, 1.0),
-        });
-    } else if value >= warn {
-        let sev = 0.15 + 0.45 * fraction(value - warn, (critical - warn).max(1e-4));
-        out.push(Worry {
-            kind,
-            label: warn_label,
-            severity: sev.clamp(0.0, 1.0),
-        });
-    }
-}
+// Worries themselves come from `crate::sim::dossier`; the UI only maps the
+// dossier's severity onto colours.
 
 // ---------------------------------------------------------------------------
 // Formatting helpers (pure)
@@ -306,21 +150,8 @@ pub fn fauna_state_summary(state: FaunaState) -> &'static str {
     }
 }
 
-/// Diet/habitat words derived from the real species flags.
-pub fn species_diet(species: crate::sim::fauna::Species) -> &'static str {
-    if species.is_predator() {
-        "Predator"
-    } else if species.is_herbivore_prey() {
-        if species == crate::sim::fauna::Species::Boar {
-            "Omnivore"
-        } else {
-            "Herbivore"
-        }
-    } else {
-        "Forager"
-    }
-}
-
+/// Habitat words derived from the real species flags. Diet itself comes from
+/// the shared dossier so the inspector cannot drift from the simulation.
 pub fn species_habitat(species: crate::sim::fauna::Species) -> &'static str {
     if species.is_aquatic() {
         "Aquatic"
@@ -339,12 +170,9 @@ pub fn species_habitat(species: crate::sim::fauna::Species) -> &'static str {
 /// identity, social memory and nearby predators.
 pub struct BeingExtras {
     pub needs: Option<NeedState>,
-    pub goals: Option<[f32; GOAL_COUNT]>,
-    pub role_affinity: Option<[f32; 4]>,
     pub focus_goal: Option<Goal>,
     pub focus_action: Option<&'static str>,
     pub last_outcome: Option<&'static str>,
-    pub aspiration: Option<Aspiration>,
     pub ambition: f32,
     pub openness: f32,
     pub conviction: f32,
@@ -352,7 +180,6 @@ pub struct BeingExtras {
     pub tribe_name: Option<String>,
     pub tribe_members: usize,
     pub nearby_predators: usize,
-    pub bonds: Vec<(String, f32)>,
     pub events: Vec<(f64, &'static str)>,
 }
 
@@ -365,26 +192,8 @@ impl BeingExtras {
             .position(|&id| id == snap.id)
             .and_then(|idx| autonomy.mind(idx));
 
-        let mut bonds = Vec::new();
         let mut events = Vec::new();
         if let Some(mind) = mind {
-            let mut people: Vec<_> = mind
-                .memory
-                .people
-                .iter()
-                .filter(|p| p.affinity > 0.02)
-                .collect();
-            people.sort_by(|a, b| b.affinity.total_cmp(&a.affinity));
-            for person in people.into_iter().take(3) {
-                let name = sim
-                    .beings
-                    .ids
-                    .iter()
-                    .position(|&id| id == person.id)
-                    .map(|idx| sim.beings.names[idx].clone())
-                    .unwrap_or_else(|| format!("#{}", person.id));
-                bonds.push((name, person.affinity.clamp(0.0, 1.0)));
-            }
             let mut memories: Vec<_> = mind.memory.events.iter().collect();
             memories.sort_by(|a, b| b.day.total_cmp(&a.day));
             for event in memories.into_iter().take(4) {
@@ -398,14 +207,11 @@ impl BeingExtras {
 
         Self {
             needs: mind.map(|m| m.needs),
-            goals: mind.map(|m| m.goals),
-            role_affinity: mind.map(|m| m.role_affinity),
             focus_goal: mind.map(|m| m.current_goal),
             focus_action: mind
                 .and_then(|m| m.plan.get(m.plan_step))
                 .map(|step| step.action.name()),
             last_outcome: mind.and_then(|m| m.last_outcome).map(outcome_label),
-            aspiration: mind.map(|m| m.aspiration),
             ambition: mind.map(|m| m.ambition).unwrap_or(0.0),
             openness: mind.map(|m| m.culture_openness).unwrap_or(0.0),
             conviction: mind.map(|m| m.conviction).unwrap_or(0.0),
@@ -413,7 +219,6 @@ impl BeingExtras {
             tribe_name: tribe.map(|t| t.name.clone()),
             tribe_members: tribe.map(|t| t.member_count).unwrap_or(0),
             nearby_predators: count_predators_near(&sim.fauna, snap.x, snap.y, 26.0),
-            bonds,
             events,
         }
     }
@@ -495,43 +300,6 @@ impl FaunaExtras {
     }
 }
 
-pub fn derive_fauna_worries(snap: &FaunaSnapshot, extras: &FaunaExtras) -> Vec<Worry> {
-    let energy = fraction(snap.energy, snap.max_energy);
-    let mut worries = Vec::new();
-    if energy <= 0.25 {
-        worries.push(Worry {
-            kind: NeedKind::Energy,
-            label: "Starving",
-            severity: 0.90,
-        });
-    } else if energy <= 0.50 {
-        worries.push(Worry {
-            kind: NeedKind::Energy,
-            label: "Hungry",
-            severity: 0.45 + (0.50 - energy) * 1.2,
-        });
-    }
-    if snap.species.is_herbivore_prey() && extras.predators > 0 {
-        worries.push(Worry {
-            kind: NeedKind::Safety,
-            label: "Hunted",
-            severity: (0.55 + 0.1 * extras.predators.min(3) as f32).min(1.0),
-        });
-    }
-    if extras.same_species == 0
-        && (snap.species.is_herbivore_prey()
-            || matches!(snap.species, crate::sim::fauna::Species::Wolf))
-    {
-        worries.push(Worry {
-            kind: NeedKind::Social,
-            label: "Isolated",
-            severity: 0.30,
-        });
-    }
-    worries.sort_by(|a, b| b.severity.total_cmp(&a.severity));
-    worries
-}
-
 // ---------------------------------------------------------------------------
 // Painting primitives
 // ---------------------------------------------------------------------------
@@ -565,6 +333,78 @@ fn worry_color(severity: f32) -> Color32 {
     } else {
         theme::GOLD
     }
+}
+
+// ---------------------------------------------------------------------------
+// Dossier -> view rows (pure)
+// ---------------------------------------------------------------------------
+//
+// The inspector never re-derives these values: every helper below is a direct
+// projection of the shared dossier, so the UI and the simulation agree.
+
+/// Worry badges, most urgent first, from the dossier.
+pub fn worry_badges(dossier: &BeingDossier) -> Vec<(String, Color32)> {
+    dossier
+        .worries
+        .iter()
+        .take(6)
+        .map(|w| (w.label.clone(), worry_color(w.severity)))
+        .collect()
+}
+
+/// Trait badges from the dossier. The dossier already includes personality.
+pub fn trait_badges(dossier: &BeingDossier) -> Vec<(String, Color32)> {
+    dossier
+        .traits
+        .iter()
+        .map(|t| (t.clone(), theme::VIOLET))
+        .collect()
+}
+
+/// Skill rows `(name, 0..1 level)` from the dossier.
+pub fn skill_rows(dossier: &BeingDossier) -> Vec<(String, f32)> {
+    dossier
+        .skills
+        .iter()
+        .map(|s| (s.name.clone(), s.level))
+        .collect()
+}
+
+/// Goal rows `(name, 0..1 normalized weight)` from the dossier.
+pub fn goal_rows(dossier: &BeingDossier) -> Vec<(String, f32)> {
+    dossier.goals.clone()
+}
+
+/// Relationship rows `(kind, name, 0..1 bond)` from the dossier.
+pub fn relationship_rows(dossier: &BeingDossier) -> Vec<(String, String, f32)> {
+    dossier
+        .relationships
+        .iter()
+        .map(|r| (r.kind.clone(), r.name.clone(), r.bond))
+        .collect()
+}
+
+/// Threat badges for an animal, from the dossier.
+pub fn fauna_threat_badges(dossier: &FaunaDossier) -> Vec<(String, Color32)> {
+    dossier
+        .threats
+        .iter()
+        .take(5)
+        .map(|t| (t.clone(), fauna_threat_color(t)))
+        .collect()
+}
+
+fn fauna_threat_color(label: &str) -> Color32 {
+    match label {
+        "Collapsing" | "Hunted" | "Starving" => theme::RED,
+        "Predators nearby" | "Old age" => theme::AMBER,
+        _ => theme::GOLD,
+    }
+}
+
+/// Raw goal weight behind a dossier-normalized value.
+pub fn raw_goal_weight(normalized: f32) -> f32 {
+    normalized.clamp(0.0, 1.0) * GOAL_WEIGHT_MAX
 }
 
 /// Soft vertical gradient clipped to a rounded rectangle by insetting each
@@ -961,6 +801,7 @@ fn derived_biography(snap: &BeingSnapshot, extras: &BeingExtras) -> String {
 pub fn draw_being_dossier(
     ui: &mut Ui,
     snap: &BeingSnapshot,
+    dossier: &BeingDossier,
     extras: &BeingExtras,
     atlas: Option<&SpriteAtlas>,
     anim_time: f32,
@@ -1017,10 +858,10 @@ pub fn draw_being_dossier(
     let portrait = Portrait {
         texture,
         layers,
-        name: format!("{} #{}", snap.name, snap.id),
+        name: format!("{} #{}", dossier.name, snap.id),
         subtitle: format!(
             "{} · {} · {}",
-            snap.role.name(),
+            dossier.role,
             snap.culture.name(),
             snap.era.name()
         ),
@@ -1030,7 +871,7 @@ pub fn draw_being_dossier(
         ),
         chips: vec![
             (status.to_string(), status_color),
-            (format!("{}", format_age(snap.age_days)), theme::TEXT_DIM),
+            (format_age(dossier.age_days), theme::TEXT_DIM),
             (emote_label(snap.emote).to_string(), theme::VIOLET),
         ],
         accent: theme::CYAN,
@@ -1049,9 +890,8 @@ pub fn draw_being_dossier(
         });
     });
 
-    let energy = fraction(snap.energy, snap.max_energy);
+    let energy = (dossier.energy_pct / 100.0).clamp(0.0, 1.0);
     let levels = NeedLevels::from_being(snap, extras.needs.as_ref());
-    let sick = snap.infected_strain.is_some();
 
     ui.add_space(3.0);
     let _ = card(ui, theme::TEAL, "Vital Signs", |ui| {
@@ -1101,14 +941,14 @@ pub fn draw_being_dossier(
             NeedKind::Morale.color(),
             &format!("{:.0}%", levels.morale * 100.0),
         );
-        if snap.shock > 0.02 || snap.pain > 0.02 {
-            theme::stat_row(
-                ui,
-                "Shock / Pain",
-                &format!("{:.0}% / {:.0}%", snap.shock * 100.0, snap.pain * 100.0),
-                theme::AMBER,
-            );
-        }
+        let health_color = if levels.health < 0.35 {
+            theme::RED
+        } else if levels.health < 0.60 {
+            theme::AMBER
+        } else {
+            theme::GREEN
+        };
+        theme::stat_row(ui, "Condition", &dossier.health_summary, health_color);
         if extras.nearby_predators > 0 {
             theme::stat_row(
                 ui,
@@ -1119,27 +959,23 @@ pub fn draw_being_dossier(
         }
     });
 
-    let worries = derive_worries(levels, sick);
+    let worries = worry_badges(dossier);
     ui.add_space(4.0);
     let _ = card(ui, theme::AMBER, "Worries", |ui| {
         if worries.is_empty() {
             chip_line(ui, &[("No pressing worries", theme::GREEN)]);
             theme::caption(ui, "All tracked needs are within a comfortable range.");
         } else {
-            let chips: Vec<(String, Color32)> = worries
-                .iter()
-                .take(6)
-                .map(|w| (w.label.to_string(), worry_color(w.severity)))
-                .collect();
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing.x = 5.0;
-                for (text, color) in &chips {
+                for (text, color) in &worries {
                     let _ = theme::badge(ui, text, *color);
                 }
             });
-            let worst = worries
+            let worst = dossier
+                .worries
                 .first()
-                .map(|w| w.label)
+                .map(|w| w.label.as_str())
                 .unwrap_or("No pressing worries");
             theme::caption(ui, format!("Most urgent: {}.", worst.to_lowercase()));
         }
@@ -1151,17 +987,24 @@ pub fn draw_being_dossier(
         .iter()
         .filter(|&&d| (snap.discoveries & (d as u16)) != 0)
         .count();
-    let literacy = (0.40 + snap.education_level.clamp(0.0, 1.0) * 0.60).clamp(0.0, 1.0);
+    let education = (dossier.education_pct / 100.0).clamp(0.0, 1.0);
+    let literacy = (dossier.literacy_pct / 100.0).clamp(0.0, 1.0);
     ui.add_space(4.0);
     let _ = card(ui, theme::GOLD, "Education & Learning", |ui| {
         meter(
             ui,
             "Education",
-            snap.education_level.clamp(0.0, 1.0),
+            education,
             theme::GOLD,
-            &format_percent(snap.education_level),
+            &format!("{:.0}%", dossier.education_pct),
         );
-        meter(ui, "Reading fluency", literacy, theme::BLUE, &format_percent(literacy));
+        meter(
+            ui,
+            "Reading fluency",
+            literacy,
+            theme::BLUE,
+            &format!("{:.0}%", dossier.literacy_pct),
+        );
         theme::stat_row(
             ui,
             "Known words",
@@ -1196,14 +1039,12 @@ pub fn draw_being_dossier(
             None => "No school".to_string(),
         };
         theme::stat_row(ui, "School", &school, theme::TEXT);
-        if let Some(goals) = extras.goals {
-            theme::stat_row(
-                ui,
-                "Learning drive",
-                &format_weight(goals[Goal::Learn.index()]),
-                theme::CYAN,
-            );
-        }
+        theme::stat_row(
+            ui,
+            "Learning drive",
+            &format_weight(raw_goal_weight(dossier.learn_weight)),
+            theme::CYAN,
+        );
         if known_discoveries > 0 {
             let names: Vec<&str> = Discovery::ALL
                 .iter()
@@ -1221,13 +1062,11 @@ pub fn draw_being_dossier(
         let curiosity_chip = extras
             .needs
             .map(|n| format!("Curious {}", format_percent(n.curiosity)));
-        let mut chips: Vec<(&str, Color32)> = vec![
-            (snap.personality.name(), theme::VIOLET),
-            (snap.culture.name(), theme::CYAN),
-        ];
-        if let Some(aspiration) = extras.aspiration {
-            chips.push((aspiration.name(), theme::GOLD));
-        }
+        let traits = trait_badges(dossier);
+        let mut chips: Vec<(&str, Color32)> =
+            traits.iter().map(|(t, c)| (t.as_str(), *c)).collect();
+        chips.push((snap.culture.name(), theme::CYAN));
+        chips.push((dossier.aspiration.as_str(), theme::GOLD));
         if let Some(chip) = curiosity_chip.as_deref() {
             chips.push((chip, theme::BLUE));
         }
@@ -1261,54 +1100,52 @@ pub fn draw_being_dossier(
                 theme::RED,
             );
         }
-        if snap.has_tool {
-            theme::stat_row(ui, "Craft", "Carries a personal tool", theme::TEAL);
-        }
     });
 
     // Aspirations & goals --------------------------------------------------
-    if let Some(goals) = extras.goals {
-        ui.add_space(4.0);
-        let _ = card(ui, theme::CYAN, "Aspirations & Goals", |ui| {
-            if let Some(focus) = extras.focus_goal {
-                chip_line(ui, &[(focus.name(), theme::CYAN)]);
-            }
-            for goal in Goal::ALL {
-                let weight = goals[goal.index()].max(0.0);
-                let focused = extras.focus_goal == Some(goal);
+    ui.add_space(4.0);
+    let _ = card(ui, theme::CYAN, "Aspirations & Goals", |ui| {
+        if let Some(focus) = extras.focus_goal {
+            chip_line(ui, &[(focus.name(), theme::CYAN)]);
+        }
+        for (name, value) in goal_rows(dossier) {
+            let focused = extras
+                .focus_goal
+                .map(|g| g.name() == name.as_str())
+                .unwrap_or(false);
+            meter(
+                ui,
+                &name,
+                value,
+                if focused { theme::CYAN } else { theme::BLUE },
+                &format_weight(raw_goal_weight(value)),
+            );
+        }
+        let skills = skill_rows(dossier);
+        if !skills.is_empty() {
+            ui.add_space(2.0);
+            theme::subheading(ui, "Practised skills", theme::TEXT_DIM);
+            for (name, level) in &skills {
                 meter(
                     ui,
-                    goal.name(),
-                    (weight / 2.60).clamp(0.0, 1.0),
-                    if focused { theme::CYAN } else { theme::BLUE },
-                    &format_weight(weight),
+                    name,
+                    level.clamp(0.0, 1.0),
+                    theme::TEAL,
+                    &format_percent(*level),
                 );
             }
-            if let Some(skills) = extras.role_affinity {
-                ui.add_space(2.0);
-                theme::subheading(ui, "Practised skills", theme::TEXT_DIM);
-                for (i, role) in crate::sim::autonomy::ALL_ROLES.iter().enumerate() {
-                    meter(
-                        ui,
-                        role.name(),
-                        skills[i].clamp(0.0, 1.0),
-                        theme::TEAL,
-                        &format_percent(skills[i]),
-                    );
-                }
-            }
-        });
-    }
+        }
+    });
 
     // Relationships & family ----------------------------------------------
     ui.add_space(4.0);
     let _ = card(ui, theme::TEAL, "Kin & Community", |ui| {
         match &extras.tribe_name {
-            Some(name) => {
+            Some(_) => {
                 theme::stat_row(
                     ui,
                     "Tribe",
-                    &format!("{name} ({} members)", extras.tribe_members),
+                    &format!("{} ({} members)", dossier.tribe, extras.tribe_members),
                     theme::TEAL,
                 );
             }
@@ -1322,16 +1159,22 @@ pub fn draw_being_dossier(
             &format!("{}", snap.offspring_count),
             theme::GOLD,
         );
-        if let Some((name, affinity)) = extras.bonds.first() {
+        let relationships = relationship_rows(dossier);
+        if let Some((kind, name, bond)) = relationships.first() {
             theme::stat_row(
                 ui,
                 &format!("Strongest bond · {name}"),
-                &format_percent(*affinity),
+                &format!("{} ({})", format_percent(*bond), kind),
                 theme::VIOLET,
             );
         }
-        for (name, affinity) in extras.bonds.iter().skip(1).take(2) {
-            theme::stat_row(ui, &format!("Bond · {name}"), &format_percent(*affinity), theme::VIOLET);
+        for (kind, name, bond) in relationships.iter().skip(1).take(2) {
+            theme::stat_row(
+                ui,
+                &format!("{kind} · {name}"),
+                &format_percent(*bond),
+                theme::VIOLET,
+            );
         }
         let home = match snap.home_id {
             Some(hid) if snap.inside_home => format!("Home #{hid} (inside)"),
@@ -1356,7 +1199,8 @@ pub fn draw_being_dossier(
     // Daily life -----------------------------------------------------------
     ui.add_space(4.0);
     let _ = card(ui, theme::BLUE, "Daily Life", |ui| {
-        theme::stat_row(ui, "Role", snap.role.name(), theme::CYAN);
+        theme::stat_row(ui, "Role", &dossier.role, theme::CYAN);
+        theme::stat_row(ui, "Status", &dossier.status, theme::TEXT);
         theme::stat_row(
             ui,
             "Activity",
@@ -1375,15 +1219,10 @@ pub fn draw_being_dossier(
         theme::stat_row(
             ui,
             "Wealth",
-            &format_wealth(snap.wealth),
+            &format_wealth(dossier.wealth),
             theme::GOLD,
         );
-        theme::stat_row(
-            ui,
-            "Carrying",
-            &format!("{:.1} materials", snap.carried_mats),
-            theme::TEXT_DIM,
-        );
+        theme::stat_row(ui, "Inventory", &dossier.inventory_summary, theme::TEXT_DIM);
         theme::stat_row(
             ui,
             "Food eaten",
@@ -1416,7 +1255,7 @@ pub fn draw_being_dossier(
     ui.add_space(4.0);
     let _ = card(ui, theme::AMBER, "Life Chronicle", |ui| {
         let mut shown = 0usize;
-        for entry in snap.bio.iter().rev().take(6) {
+        for entry in dossier.biography.iter().rev().take(6) {
             timeline_row(ui, entry, theme::AMBER);
             shown += 1;
         }
@@ -1453,6 +1292,7 @@ fn timeline_row(ui: &mut Ui, text: &str, accent: Color32) {
 pub fn draw_fauna_dossier(
     ui: &mut Ui,
     snap: &FaunaSnapshot,
+    dossier: &FaunaDossier,
     extras: &FaunaExtras,
     atlas: Option<&SpriteAtlas>,
     anim_time: f32,
@@ -1473,20 +1313,20 @@ pub fn draw_fauna_dossier(
         name: format!("{} #{}", species_common_name(snap.species), snap.id),
         subtitle: format!(
             "{} · {} · {}",
-            snap.species.name(),
-            species_diet(snap.species),
+            dossier.species,
+            dossier.diet,
             species_habitat(snap.species)
         ),
         meta: format!(
             "Gen {} · {} · {:.1}, {:.1}",
             snap.generation,
-            format_age(snap.age_days),
-            snap.x,
-            snap.y
+            format_age(dossier.age_days),
+            dossier.position.0,
+            dossier.position.1
         ),
         chips: vec![
-            (snap.state.name().to_string(), state_color),
-            (species_diet(snap.species).to_string(), theme::AMBER),
+            (dossier.state.clone(), state_color),
+            (dossier.diet.clone(), theme::AMBER),
         ],
         accent: theme::GREEN,
         seed: snap.id ^ 0x51A7,
@@ -1495,22 +1335,28 @@ pub fn draw_fauna_dossier(
 
     ui.add_space(3.0);
     let _ = card(ui, theme::TEAL, "Vital Signs", |ui| {
-        let energy = fraction(snap.energy, snap.max_energy);
+        let energy = (dossier.energy_pct / 100.0).clamp(0.0, 1.0);
         meter(
             ui,
             "Energy",
             energy,
             theme::GOLD,
-            &format!("{:.0}/{:.0}", snap.energy, snap.max_energy),
+            &format!("{:.0}% · {:.0}/{:.0}", dossier.energy_pct, snap.energy, snap.max_energy),
         );
-        theme::stat_row(ui, "Age", &format_age(snap.age_days), theme::TEXT);
+        theme::stat_row(
+            ui,
+            "Condition",
+            &format!("{:.0}% vitality", dossier.health_pct),
+            bar_color(theme::GREEN, energy),
+        );
+        theme::stat_row(ui, "Age", &format_age(dossier.age_days), theme::TEXT);
         theme::stat_row(
             ui,
             "Generation",
             &format!("{}", snap.generation),
             theme::TEXT_DIM,
         );
-        theme::stat_row(ui, "State", snap.state.name(), state_color);
+        theme::stat_row(ui, "State", &dossier.state, state_color);
         theme::stat_row(
             ui,
             "Temperament",
@@ -1527,22 +1373,23 @@ pub fn draw_fauna_dossier(
 
     ui.add_space(4.0);
     let _ = card(ui, theme::GREEN, "Ecology", |ui| {
-        theme::stat_row(ui, "Species", snap.species.name(), theme::TEXT);
-        theme::stat_row(ui, "Diet", species_diet(snap.species), theme::AMBER);
+        theme::stat_row(ui, "Species", &dossier.species, theme::TEXT);
+        theme::stat_row(ui, "Diet", &dossier.diet, theme::AMBER);
         theme::stat_row(ui, "Habitat", species_habitat(snap.species), theme::BLUE);
         theme::stat_row(
             ui,
             "Position",
-            &format!("{:.1}, {:.1}", snap.x, snap.y),
+            &format!("{:.1}, {:.1}", dossier.position.0, dossier.position.1),
             theme::TEXT_FAINT,
         );
-        theme::stat_row(ui, "Behaviour", snap.state.name(), state_color);
+        theme::stat_row(ui, "Behaviour", &dossier.state, state_color);
         ui.add_space(1.0);
         theme::caption(ui, fauna_state_summary(snap.state));
     });
 
     ui.add_space(4.0);
     let _ = card(ui, theme::BLUE, "Company & Threats", |ui| {
+        theme::stat_row(ui, "Group", &dossier.group, theme::TEAL);
         let r = extras.radius as i32;
         theme::stat_row(
             ui,
@@ -1572,16 +1419,16 @@ pub fn draw_fauna_dossier(
     });
 
     ui.add_space(4.0);
-    let worries = derive_fauna_worries(snap, extras);
+    let threats = fauna_threat_badges(dossier);
     let _ = card(ui, theme::AMBER, "Worries", |ui| {
-        if worries.is_empty() {
+        if threats.is_empty() {
             chip_line(ui, &[("Content", theme::GREEN)]);
             theme::caption(ui, "Energy is healthy and no threat is within sight.");
         } else {
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing.x = 5.0;
-                for worry in worries.iter().take(5) {
-                    let _ = theme::badge(ui, worry.label, worry_color(worry.severity));
+                for (text, color) in &threats {
+                    let _ = theme::badge(ui, text, *color);
                 }
             });
         }
@@ -1602,27 +1449,121 @@ fn species_common_name(species: crate::sim::fauna::Species) -> &'static str {
 }
 
 // ---------------------------------------------------------------------------
+// Empty-inspector overview helpers
+// ---------------------------------------------------------------------------
+
+/// One real event line shown in the empty inspector's "Recent Chronicle" card.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ChronicleEntry {
+    pub year: f64,
+    pub source: &'static str,
+    pub text: String,
+}
+
+impl ChronicleEntry {
+    pub fn year_label(&self) -> String {
+        format!("Yr {:.1}", self.year)
+    }
+
+    /// One-line rendering used by the compact chronicle list.
+    pub fn line(&self) -> String {
+        format!("{} · {} — {}", self.year_label(), self.source, self.text)
+    }
+}
+
+/// `Yr 0007 · Day 128` for the world summary card. Day 1 is the first day of
+/// a year; the year length matches the simulation's 365.25-day calendar.
+pub fn format_year_day(elapsed_days: f64) -> String {
+    let days = if elapsed_days.is_finite() {
+        elapsed_days.max(0.0)
+    } else {
+        0.0
+    };
+    let year = (days / 365.25).floor() as u64;
+    let day = (days % 365.25).floor() as u64 + 1;
+    format!("Yr {:04} · Day {:03}", year, day.min(365))
+}
+
+/// Parse civilization/hazard log lines shaped `[Yr 12.3] message` into
+/// chronicle entries tagged with their source. Malformed or empty lines are
+/// skipped so the overview never shows placeholder noise.
+pub fn chronicle_from_log<'a>(
+    lines: impl IntoIterator<Item = &'a String>,
+    source: &'static str,
+) -> Vec<ChronicleEntry> {
+    lines
+        .into_iter()
+        .filter_map(|line| {
+            let rest = line.strip_prefix('[')?;
+            let (head, text) = rest.split_once(']')?;
+            let (tag, value) = head.split_once(' ')?;
+            if tag != "Yr" {
+                return None;
+            }
+            let year: f64 = value.trim().parse().ok()?;
+            if !year.is_finite() {
+                return None;
+            }
+            let text = text.trim();
+            if text.is_empty() {
+                return None;
+            }
+            Some(ChronicleEntry {
+                year,
+                source,
+                text: text.to_string(),
+            })
+        })
+        .collect()
+}
+
+/// Newest-first chronicle, capped at `limit`. Logs append oldest-first, so a
+/// stable sort over the reversed list keeps later lines first when two events
+/// share the same year.
+pub fn recent_chronicle(mut entries: Vec<ChronicleEntry>, limit: usize) -> Vec<ChronicleEntry> {
+    entries.reverse();
+    entries.sort_by(|a, b| {
+        b.year
+            .partial_cmp(&a.year)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    entries.truncate(limit);
+    entries
+}
+
+// ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::sim::beings::BeingsWorld;
+    use crate::sim::civilization::CivilizationSystem;
+    use crate::sim::dossier::{being_dossier, fauna_dossier};
+    use crate::sim::fauna::{FaunaState, FaunaWorld, Species};
+    use crate::sim::planet::Planet;
 
-    fn calm() -> NeedLevels {
-        NeedLevels {
-            energy: 0.9,
-            hunger: Some(0.1),
-            social: 0.1,
-            health: 0.95,
-            safety: Some(0.05),
-            morale: 0.9,
-        }
+    fn worlds(seed: u64, beings: usize) -> (BeingsWorld, CivilizationSystem) {
+        let planet = Planet::generate(seed);
+        let beings = BeingsWorld::new(seed, &planet, beings);
+        let civ = CivilizationSystem::new(seed);
+        (beings, civ)
     }
 
     #[test]
     fn need_labels_are_human_readable_and_unique() {
-        let labels: Vec<&str> = NeedKind::ALL.iter().map(|k| k.label()).collect();
+        let labels: Vec<&str> = [
+            NeedKind::Energy,
+            NeedKind::Hunger,
+            NeedKind::Social,
+            NeedKind::Health,
+            NeedKind::Safety,
+            NeedKind::Morale,
+        ]
+        .iter()
+        .map(|k| k.label())
+        .collect();
         assert_eq!(labels, vec!["Energy", "Food", "Social", "Health", "Safety", "Morale"]);
         let mut unique = labels.clone();
         unique.sort_unstable();
@@ -1632,54 +1573,125 @@ mod tests {
     }
 
     #[test]
-    fn satisfied_needs_produce_no_worries() {
-        assert!(derive_worries(calm(), false).is_empty());
-    }
+    fn worry_badges_are_the_dossier_worries() {
+        let (mut beings, civ) = worlds(11, 24);
+        assert!(beings.len() > 0);
 
-    #[test]
-    fn worry_derivation_flags_lowest_needs() {
-        let levels = NeedLevels {
-            energy: 0.12,
-            hunger: Some(0.85),
-            social: 0.82,
-            health: 0.25,
-            safety: Some(0.78),
-            morale: 0.15,
-        };
-        let worries = derive_worries(levels, true);
-        let labels: Vec<&str> = worries.iter().map(|w| w.label).collect();
-        for expected in [
-            "Exhausted",
-            "Starving",
-            "Isolated",
-            "Badly wounded",
-            "In danger",
-            "Despairing",
-            "Sick",
-        ] {
-            assert!(labels.contains(&expected), "missing worry {expected} in {labels:?}");
+        beings.energy[0] = 1.0;
+        beings.max_energy[0] = 100.0;
+        beings.food_inv[0] = 0.0;
+        beings.social_need[0] = 0.95;
+        beings.health[0] = 0.40;
+        beings.wounds[0] = 0.60;
+        beings.pain[0] = 0.50;
+        if let Some(mind) = beings.autonomy.mind_mut(0) {
+            mind.needs.hunger = 0.90;
+            mind.needs.belonging = 0.90;
+            mind.needs.safety = 0.80;
         }
-        // Sorted by severity, most urgent first.
-        assert!(worries.windows(2).all(|w| w[0].severity >= w[1].severity));
+
+        let dossier = being_dossier(&beings, &civ, 0);
+        let badges = worry_badges(&dossier);
+        let badge_labels: Vec<&str> = badges.iter().map(|(label, _)| label.as_str()).collect();
+        let dossier_labels: Vec<&str> =
+            dossier.worries.iter().map(|w| w.label.as_str()).collect();
+
+        assert_eq!(badge_labels, dossier_labels);
+        assert!(!badge_labels.is_empty());
+        // The panel shows "Most urgent" from the first dossier worry.
+        assert_eq!(dossier.worries[0].label, badge_labels[0]);
+        assert!(dossier
+            .worries
+            .windows(2)
+            .all(|w| w[0].severity >= w[1].severity));
     }
 
     #[test]
-    fn worries_keep_only_the_worst_variant_per_need() {
-        let levels = NeedLevels {
-            energy: 0.20,
-            hunger: Some(0.50),
-            social: 0.55,
-            health: 0.90,
-            safety: Some(0.0),
-            morale: 0.90,
-        };
-        let worries = derive_worries(levels, false);
-        let energy: Vec<&Worry> = worries.iter().filter(|w| w.kind == NeedKind::Energy).collect();
-        assert_eq!(energy.len(), 1);
-        assert_eq!(energy[0].label, "Exhausted");
-        let hunger: Vec<&Worry> = worries.iter().filter(|w| w.kind == NeedKind::Hunger).collect();
-        assert_eq!(hunger.len(), 1);
-        assert_eq!(hunger[0].label, "Hungry");
+    fn inspector_rows_are_direct_dossier_projections() {
+        let (mut beings, civ) = worlds(23, 24);
+        assert!(beings.len() > 8);
+
+        beings.education_level[1] = 0.80;
+        beings.wealth[1] = 12.5;
+        if let Some(mind) = beings.autonomy.mind_mut(1) {
+            mind.goals[Goal::Learn.index()] = 1.95;
+            mind.aspiration = crate::sim::autonomy::Aspiration::Scientist;
+        }
+        for i in 1..6 {
+            let person_id = beings.ids[i];
+            beings
+                .autonomy
+                .remember_person(1, person_id, 0.0, 0.0, 0.9 - i as f32 * 0.05, 0.0);
+        }
+
+        let dossier = being_dossier(&beings, &civ, 1);
+
+        // Traits.
+        let trait_labels: Vec<String> = trait_badges(&dossier)
+            .into_iter()
+            .map(|(t, _)| t)
+            .collect();
+        assert_eq!(trait_labels, dossier.traits);
+        assert!(trait_labels.iter().any(|t| t == "Learned"));
+
+        // Skills.
+        let skills = skill_rows(&dossier);
+        let dossier_skills: Vec<(String, f32)> = dossier
+            .skills
+            .iter()
+            .map(|s| (s.name.clone(), s.level))
+            .collect();
+        assert_eq!(skills, dossier_skills);
+        assert!(!skills.is_empty());
+
+        // Goals are shown in dossier order with the dossier's normalized weight.
+        let goals = goal_rows(&dossier);
+        assert_eq!(goals, dossier.goals);
+        let learn = goals
+            .iter()
+            .find(|(name, _)| name == "Learn")
+            .expect("Learn goal present");
+        assert!((raw_goal_weight(learn.1) - 1.95).abs() < 0.001);
+        assert!((dossier.learn_weight - 1.95 / GOAL_WEIGHT_MAX).abs() < 0.001);
+
+        // Relationships.
+        let rels = relationship_rows(&dossier);
+        let dossier_rels: Vec<(String, String, f32)> = dossier
+            .relationships
+            .iter()
+            .map(|r| (r.kind.clone(), r.name.clone(), r.bond))
+            .collect();
+        assert_eq!(rels, dossier_rels);
+        assert!(!rels.is_empty());
+        assert!(rels.windows(2).all(|r| r[0].2 >= r[1].2));
+    }
+
+    #[test]
+    fn dossier_backed_sections_have_real_data() {
+        let (mut beings, civ) = worlds(31, 24);
+        beings.education_level[0] = 0.50;
+        beings.food_inv[0] = 3.0;
+        beings.carried_mats[0] = 1.5;
+        beings.bios[0].push_back("Built the first hearth".to_string());
+
+        let dossier = being_dossier(&beings, &civ, 0);
+
+        assert!(!dossier.name.is_empty());
+        assert!(!dossier.role.is_empty());
+        assert!(!dossier.tribe.is_empty());
+        assert!(!dossier.status.is_empty());
+        assert!((dossier.education_pct - 50.0).abs() < 0.01);
+        // Literacy follows the civilization layer, not an inspector invention.
+        assert!((dossier.literacy_pct - (0.15 + 0.50 * 0.85) * 100.0).abs() < 0.01);
+        assert!(!dossier.skills.is_empty());
+        assert!(!dossier.traits.is_empty());
+        assert!(!dossier.goals.is_empty());
+        assert!(!dossier.biography.is_empty());
+        assert!(dossier.health_summary.contains("Health"));
+        assert!(dossier.inventory_summary.contains("food"));
+        assert!(dossier.inventory_summary.contains("materials"));
+        assert!((0.0..=100.0).contains(&dossier.energy_pct));
+        assert!((0.0..=100.0).contains(&dossier.social_pct));
     }
 
     #[test]
@@ -1693,14 +1705,98 @@ mod tests {
         assert_eq!(format_weight(1.234), "1.23x");
         assert_eq!(fraction(50.0, 100.0), 0.5);
         assert_eq!(fraction(1.0, 0.0), 0.0);
+        assert!((raw_goal_weight(0.5) - 1.30).abs() < 0.001);
+    }
+
+    fn entry(year: f64, source: &'static str, text: &str) -> ChronicleEntry {
+        ChronicleEntry {
+            year,
+            source,
+            text: text.to_string(),
+        }
     }
 
     #[test]
-    fn fauna_diet_and_habitat_use_species_flags() {
+    fn year_day_readout_matches_the_calendar() {
+        assert_eq!(format_year_day(0.0), "Yr 0000 · Day 001");
+        assert_eq!(format_year_day(0.9), "Yr 0000 · Day 001");
+        assert_eq!(format_year_day(364.0), "Yr 0000 · Day 365");
+        assert_eq!(format_year_day(365.25), "Yr 0001 · Day 001");
+        assert_eq!(format_year_day(365.25 * 12.0 + 127.0), "Yr 0012 · Day 128");
+        // Bad input must not panic or print NaN.
+        assert_eq!(format_year_day(-5.0), "Yr 0000 · Day 001");
+        assert_eq!(format_year_day(f64::NAN), "Yr 0000 · Day 001");
+    }
+
+    #[test]
+    fn chronicle_parses_tagged_log_lines_and_skips_noise() {
+        let lines = vec![
+            "[Yr 2.0] First village founded".to_string(),
+            "[Yr 3.5] Plague reaches the lowlands".to_string(),
+            "untagged line".to_string(),
+            "[Yr nope] bad year".to_string(),
+            "[Yr 4.0]   ".to_string(),
+        ];
+        let entries = chronicle_from_log(&lines, "Society");
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].year, 2.0);
+        assert_eq!(entries[0].source, "Society");
+        assert_eq!(entries[0].text, "First village founded");
+        assert_eq!(entries[1].year_label(), "Yr 3.5");
+        assert_eq!(
+            entries[1].line(),
+            "Yr 3.5 · Society — Plague reaches the lowlands"
+        );
+    }
+
+    #[test]
+    fn recent_chronicle_is_newest_first_and_capped() {
+        let entries = vec![
+            entry(1.0, "Society", "a"),
+            entry(2.0, "Hazards", "b"),
+            entry(2.0, "Society", "c"),
+            entry(3.0, "Space", "d"),
+            entry(4.0, "Society", "e"),
+        ];
+        let recent = recent_chronicle(entries.clone(), 3);
+        assert_eq!(recent.len(), 3);
+        assert_eq!(
+            recent.iter().map(|e| e.text.as_str()).collect::<Vec<_>>(),
+            vec!["e", "d", "c"]
+        );
+        // A larger limit keeps every entry, still newest first.
+        let all = recent_chronicle(entries, 10);
+        assert_eq!(all.len(), 5);
+        assert!(all.windows(2).all(|w| w[0].year >= w[1].year));
+        // Zero or empty input is handled without panicking.
+        assert!(recent_chronicle(Vec::new(), 4).is_empty());
+        assert!(recent_chronicle(all, 0).is_empty());
+    }
+
+    #[test]
+    fn fauna_threat_badges_are_the_dossier_threats() {
+        let planet = Planet::generate(7);
+        let mut fauna = FaunaWorld::new(7, &planet, 40, 10);
+        assert!(fauna.len() > 0);
+
+        fauna.species[0] = Species::Wolf;
+        fauna.state[0] = FaunaState::Fleeing;
+        fauna.energy[0] = 20.0;
+        fauna.max_energy[0] = 100.0;
+
+        let dossier = fauna_dossier(&fauna, 0);
+        let badges = fauna_threat_badges(&dossier);
+        let badge_labels: Vec<&str> = badges.iter().map(|(label, _)| label.as_str()).collect();
+        let dossier_threats: Vec<&str> = dossier.threats.iter().map(|t| t.as_str()).collect();
+
+        assert_eq!(badge_labels, dossier_threats);
+        assert!(badge_labels.contains(&"Hunted"));
+        assert!(badge_labels.contains(&"Starving"));
+    }
+
+    #[test]
+    fn fauna_habitat_uses_species_flags() {
         use crate::sim::fauna::Species;
-        assert_eq!(species_diet(Species::Deer), "Herbivore");
-        assert_eq!(species_diet(Species::Boar), "Omnivore");
-        assert_eq!(species_diet(Species::Wolf), "Predator");
         assert_eq!(species_habitat(Species::Eagle), "Aerial");
         assert_eq!(species_habitat(Species::Fish), "Aquatic");
         assert_eq!(species_habitat(Species::Bear), "Terrestrial");

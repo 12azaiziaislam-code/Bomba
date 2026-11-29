@@ -10,6 +10,7 @@ pub static NvOptimusEnablement: u32 = 1;
 #[used]
 pub static AmdPowerXpressRequestHighPerformance: u32 = 1;
 
+mod audio;
 mod sim;
 mod ui;
 

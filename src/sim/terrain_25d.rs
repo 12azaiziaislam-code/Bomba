@@ -6,8 +6,9 @@
 //! * a top surface whose brightness follows the local slope and sun direction,
 //! * south/east side walls whose class (slope, cliff, shoreline) follows the
 //!   height difference to the neighbour tile,
-//! * deterministic Y-sorting so buildings and agents on higher ground are
-//!   drawn after the terrain in front of them,
+//! * one deterministic depth key shared by terrain walls, vegetation,
+//!   buildings, agents and props, so everything is painted back-to-front on
+//!   the same ground-contact line,
 //! * continuous LOD tiers (planet -> continent -> region -> settlement ->
 //!   building -> room) with hard budgets on columns and draw calls.
 //!
@@ -413,54 +414,121 @@ pub fn sample_column(planet: &Planet, x: usize, y: usize, sun: SunLight) -> Terr
 }
 
 // ---------------------------------------------------------------------------
-// Layer ordering and Y-sorting
+// Unified depth ordering
 // ---------------------------------------------------------------------------
+//
+// Every 2.5D drawable uses ONE key. Terrain side-walls, vegetation, structures,
+// agents and props all live in the `DepthBand::World` band and are ordered
+// purely by their ground-contact line: the screen Y of the object's south/front
+// edge, shifted back by elevation. `WorldKind` only breaks *exact* contact-line
+// ties, so a wall never paints over the structure that stands on its column.
+//
+// The app runs its renderers in a fixed pass order (terrain, vegetation,
+// structures, actors). A pass that runs after another one re-paints any earlier
+// geometry that is in front of the object it just drew, which yields the same
+// pixels as one globally sorted list while keeping the per-pass LOD budgets.
 
-/// Paint order required by the 2.5D compositor. Lower values are painted first.
+/// Coarse painter bands. Lower values are painted first.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[repr(u8)]
-pub enum TerrainLayer {
+pub enum DepthBand {
+    /// Bare ground texture.
     Ground = 0,
+    /// Water surface.
     Water = 1,
-    Vegetation = 2,
-    Buildings = 3,
-    Shadows = 4,
-    Weather = 5,
+    /// Sparse ground cover (grass tufts, rocks): flat decals.
+    GroundDetail = 2,
+    /// Contact shadows: always under the object that casts them.
+    Shadow = 3,
+    /// Terrain walls, vegetation, structures, agents and props. `depth`
+    /// sorts this band back-to-front; it is the only band with 3D content.
+    World = 4,
+    /// Selection rings, labels, speech bubbles and markers.
+    Overlay = 5,
+    /// Rain, embers, haze.
+    Weather = 6,
 }
 
-impl TerrainLayer {
-    pub const ORDER: [TerrainLayer; 6] = [
-        TerrainLayer::Ground,
-        TerrainLayer::Water,
-        TerrainLayer::Vegetation,
-        TerrainLayer::Buildings,
-        TerrainLayer::Shadows,
-        TerrainLayer::Weather,
+impl DepthBand {
+    pub const ORDER: [DepthBand; 7] = [
+        DepthBand::Ground,
+        DepthBand::Water,
+        DepthBand::GroundDetail,
+        DepthBand::Shadow,
+        DepthBand::World,
+        DepthBand::Overlay,
+        DepthBand::Weather,
     ];
+}
 
-    /// Agents stand on the ground or inside buildings, so they share the
-    /// building depth pass. This keeps the documented six-layer contract while
-    /// still letting citizens occlude each other correctly.
-    pub const fn actor_layer() -> Self {
-        Self::Buildings
+/// Kind of world drawable. The rank is a *tie-break only*: it is applied after
+/// the ground-contact depth, so it can never move an object in front of
+/// something that is genuinely closer to the camera.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[repr(u8)]
+pub enum WorldKind {
+    /// A terrain side-wall. It is the column's vertical surface, i.e. below
+    /// anything standing on the tile, so it paints first on a shared contact
+    /// line.
+    Wall = 0,
+    /// Trees and shrubs rooted at the trunk/ground point.
+    Vegetation = 1,
+    /// Buildings keyed on the south edge of their footprint.
+    Structure = 2,
+    /// Citizens and animals keyed on their feet.
+    Actor = 3,
+    /// Carts, crates and other ground props keyed on their contact point.
+    Prop = 4,
+}
+
+impl WorldKind {
+    pub const fn rank(self) -> u8 {
+        self as u8
     }
+
+    /// Bits reserved for stable ids in [`DepthKey::tie`].
+    const ID_BITS: u32 = 56;
+    const ID_MASK: u64 = (1u64 << Self::ID_BITS) - 1;
 }
 
 /// Integer sort key for deterministic back-to-front drawing.
 ///
-/// `depth` is `y + height * Y_HEIGHT_SCALE` quantised to 1/1024 tile. Quantising
-/// before sorting removes platform-dependent float ordering, including the
-/// ordering of `-0.0`, NaN and very close values.
+/// `depth` is `contact_y + elevation * Y_HEIGHT_SCALE` quantised to 1/1024
+/// tile. Quantising before sorting removes platform-dependent float ordering,
+/// including the ordering of `-0.0`, NaN and very close values.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct YSortKey {
-    pub layer: u8,
+pub struct DepthKey {
+    pub band: DepthBand,
+    /// Fixed-point ground contact line; larger is closer to the camera.
     pub depth: i64,
-    pub height: i64,
+    /// Stable tie-break: kind rank in the high byte, then a unique id.
     pub tie: u64,
 }
 
+impl DepthKey {
+    /// True when `self` must be painted *after* `other`, i.e. `self` is in
+    /// front of `other` and occludes it.
+    ///
+    /// Later render passes use this to decide which already-drawn geometry has
+    /// to be re-painted over an object that was drawn just now.
+    pub fn paints_after(self, other: Self) -> bool {
+        self > other
+    }
+
+    /// Alias that reads better at occlusion call sites.
+    pub fn occludes(self, other: Self) -> bool {
+        self.paints_after(other)
+    }
+
+    /// Human-readable contact line in tiles (1/1024 tile precision).
+    pub fn contact(self) -> f32 {
+        self.depth as f32 / Y_DEPTH_SCALE
+    }
+}
+
+/// Quantise a float to fixed point without ever producing NaN-dependent order.
 #[inline]
-fn fixed(value: f32, scale: f32) -> i64 {
+fn fixed_depth(value: f32, scale: f32) -> i64 {
     if value.is_finite() {
         (value * scale).round() as i64
     } else {
@@ -468,21 +536,81 @@ fn fixed(value: f32, scale: f32) -> i64 {
     }
 }
 
-/// Build a deterministic Y-sort key for an object standing at `y` on terrain
-/// of `height` (elevation in 0..1). `tie` must be a stable unique id.
-pub fn y_sort_key(layer: TerrainLayer, y: f32, height: f32, tie: u64) -> YSortKey {
-    let depth = y + height.clamp(0.0, 2.0) * Y_HEIGHT_SCALE;
-    YSortKey {
-        layer: layer as u8,
-        depth: fixed(depth, Y_DEPTH_SCALE),
-        height: fixed(height, Y_DEPTH_SCALE),
-        tie,
+/// Build the shared depth key for a world drawable standing on `contact_y`
+/// (its south/front ground edge in tile units) at terrain `height` (0..1).
+/// `tie` must be a stable unique id; it is masked to 56 bits.
+pub fn world_key(kind: WorldKind, contact_y: f32, height: f32, tie: u64) -> DepthKey {
+    let depth = contact_y + height.clamp(0.0, 2.0) * Y_HEIGHT_SCALE;
+    DepthKey {
+        band: DepthBand::World,
+        depth: fixed_depth(depth, Y_DEPTH_SCALE),
+        tie: ((kind.rank() as u64) << WorldKind::ID_BITS) | (tie & WorldKind::ID_MASK),
     }
 }
 
-/// Deterministic back-to-front sort of arbitrary drawables.
-pub fn sort_y<T>(items: &mut [(YSortKey, T)]) {
+/// Back-to-front sort of arbitrary drawables by their shared depth key.
+pub fn sort_depth<T>(items: &mut [(DepthKey, T)]) {
     items.sort_by(|a, b| a.0.cmp(&b.0));
+}
+
+/// South/front ground-contact line of a south-facing terrain wall.
+pub const fn south_wall_contact(tile_y: usize) -> f32 {
+    tile_y as f32 + 1.0
+}
+
+/// Ground-contact line assigned to an east-facing terrain wall.
+///
+/// The east wall is the column's east *face*; objects standing on the column
+/// are in front of it (west of the face) and must paint over it. Anchoring the
+/// wall at the column's north edge keeps it behind every actor and structure
+/// that shares the tile while still letting it occlude the column north of it.
+pub const fn east_wall_contact(tile_y: usize) -> f32 {
+    tile_y as f32
+}
+
+/// Shared depth key for one visible wall of a sampled column.
+pub fn wall_key(col: &TerrainColumn, dir: WallDir) -> DepthKey {
+    let contact = match dir {
+        WallDir::South => south_wall_contact(col.y),
+        WallDir::East => east_wall_contact(col.y),
+    };
+    let tile_id = (col.y as u64).wrapping_mul(GRID_W as u64) + col.x as u64;
+    let id = tile_id.wrapping_mul(2) + u64::from(matches!(dir, WallDir::East));
+    world_key(WorldKind::Wall, contact, col.height, id)
+}
+
+/// Cheap, sun-independent test used by the depth-repair pass: does this column
+/// expose at least one wall to the camera? Mirrors [`classify_side`] without
+/// sampling the lighting terms.
+pub fn column_exposes_wall(planet: &Planet, x: usize, y: usize) -> bool {
+    let x = x % GRID_W;
+    let y = y.min(GRID_H - 1);
+    let idx = sample(x, y);
+    let h = planet.elevation[idx];
+    let self_water = planet.biome[idx].is_water();
+    let south_y = (y + 1).min(GRID_H - 1);
+    let east_x = (x + 1) % GRID_W;
+    let sun = SunLight::DEFAULT;
+    let south = classify_side(
+        h,
+        planet.elevation[sample(x, south_y)],
+        self_water,
+        planet.biome[sample(x, south_y)].is_water(),
+        sun,
+        WallDir::South,
+    );
+    if south.exposed {
+        return true;
+    }
+    classify_side(
+        h,
+        planet.elevation[sample(east_x, y)],
+        self_water,
+        planet.biome[sample(east_x, y)].is_water(),
+        sun,
+        WallDir::East,
+    )
+    .exposed
 }
 
 // ---------------------------------------------------------------------------
@@ -880,53 +1008,153 @@ mod tests {
     }
 
     #[test]
-    fn layer_order_matches_compositor_contract() {
-        let order = TerrainLayer::ORDER;
+    fn depth_bands_move_from_ground_to_weather() {
+        let order = DepthBand::ORDER;
         for pair in order.windows(2) {
-            assert!(pair[0] < pair[1], "layer order must be strictly increasing");
+            assert!(pair[0] < pair[1], "band order must be strictly increasing");
         }
-        assert_eq!(TerrainLayer::Ground as u8, 0);
-        assert_eq!(TerrainLayer::Water as u8, 1);
-        assert_eq!(TerrainLayer::Vegetation as u8, 2);
-        assert_eq!(TerrainLayer::Buildings as u8, 3);
-        assert_eq!(TerrainLayer::Shadows as u8, 4);
-        assert_eq!(TerrainLayer::Weather as u8, 5);
+        assert_eq!(DepthBand::Ground as u8, 0);
+        assert_eq!(DepthBand::Water as u8, 1);
+        assert_eq!(DepthBand::GroundDetail as u8, 2);
+        assert_eq!(DepthBand::Shadow as u8, 3);
+        assert_eq!(DepthBand::World as u8, 4);
+        assert_eq!(DepthBand::Overlay as u8, 5);
+        assert_eq!(DepthBand::Weather as u8, 6);
+        // Shadows are ground decals: they must never cover a world object.
+        assert!(DepthBand::Shadow < DepthBand::World);
+        // A world object is always under its own selection ring / label.
+        assert!(DepthBand::World < DepthBand::Overlay);
+        assert_eq!(world_key(WorldKind::Actor, 1.0, 0.5, 1).band, DepthBand::World);
     }
 
     #[test]
-    fn y_sort_is_deterministic_and_tie_breaks_by_id() {
+    fn world_kind_only_breaks_exact_contact_ties() {
+        // Same contact line and height: wall < vegetation < structure < actor
+        // < prop, so a wall stays under the structure standing on its column.
+        let wall = world_key(WorldKind::Wall, 20.0, 0.5, 1);
+        let tree = world_key(WorldKind::Vegetation, 20.0, 0.5, 1);
+        let building = world_key(WorldKind::Structure, 20.0, 0.5, 1);
+        let actor = world_key(WorldKind::Actor, 20.0, 0.5, 1);
+        let prop = world_key(WorldKind::Prop, 20.0, 0.5, 1);
+        assert!(wall < tree && tree < building && building < actor && actor < prop);
+
+        // Real depth always wins over the kind rank.
+        let far_actor = world_key(WorldKind::Actor, 19.0, 0.5, 1);
+        let near_wall = world_key(WorldKind::Wall, 21.0, 0.5, 1);
+        assert!(far_actor < near_wall);
+        assert!(near_wall.occludes(far_actor));
+        assert!(!far_actor.occludes(near_wall));
+
+        // Ids only break ties between objects of the same kind.
+        let a = world_key(WorldKind::Structure, 20.0, 0.5, 7);
+        let b = world_key(WorldKind::Structure, 20.0, 0.5, 3);
+        assert!(b < a);
+    }
+
+    #[test]
+    fn wall_sorts_between_citizens_behind_and_in_front() {
+        let col = TerrainColumn {
+            x: 10,
+            y: 10,
+            height: 0.5,
+            height_class: HeightClass::Lowland,
+            relief: ReliefClass::Slope,
+            south: TerrainSide {
+                kind: SideKind::Cliff,
+                drop: 0.2,
+                exposed: true,
+                light: 0.7,
+            },
+            east: TerrainSide::NONE,
+            top_light: 1.0,
+        };
+        let wall = wall_key(&col, WallDir::South);
+        // The wall base is the column's south edge (tile 11).
+        assert!((wall.contact() - (11.0 + 0.5 * Y_HEIGHT_SCALE)).abs() < 0.01);
+
+        // A citizen still inside the column, north of the wall base, is behind
+        // the wall and must be occluded by it.
+        let behind = world_key(WorldKind::Actor, 10.4, 0.5, 7);
+        assert!(wall.occludes(behind));
+        assert!(!behind.occludes(wall));
+
+        // A citizen on the next row (south of the base) is in front and draws
+        // over the wall.
+        let front = world_key(WorldKind::Actor, 11.4, 0.5, 8);
+        assert!(front.occludes(wall));
+        assert!(!wall.occludes(front));
+
+        // The east wall belongs to the column's east face: everything standing
+        // on the column stays in front of it.
+        let east = wall_key(&col, WallDir::East);
+        assert_eq!(east.depth, world_key(WorldKind::Wall, 10.0, 0.5, 0).depth);
+        assert!(behind.occludes(east));
+    }
+
+    #[test]
+    fn building_south_edge_is_its_contact_line() {
+        // Footprint y=9, h=2 => contact line 11, shared with the wall base of
+        // the tile row above. The building paints after the wall (it stands on
+        // the column) but before a citizen south of it.
+        let wall = world_key(WorldKind::Wall, 11.0, 0.5, 1);
+        let building = world_key(WorldKind::Structure, 9.0 + 2.0, 0.5, 42);
+        assert!(building.occludes(wall));
+        assert!(building.occludes(world_key(WorldKind::Actor, 10.6, 0.5, 5)));
+        assert!(world_key(WorldKind::Actor, 11.4, 0.5, 5).occludes(building));
+    }
+
+    #[test]
+    fn column_exposure_matches_sampled_walls() {
+        let mut planet = Planet::flat_test();
+        assert!(!column_exposes_wall(&planet, 5, 5));
+        // Drop the southern neighbour: the column now has a visible cliff wall.
+        let south = 6 * GRID_W + 5;
+        planet.elevation[south] = 0.30;
+        assert!(column_exposes_wall(&planet, 5, 5));
+        let col = sample_column(&planet, 5, 5, SunLight::DEFAULT);
+        assert!(col.has_walls());
+        assert!(col.south.exposed);
+
+        // North-facing (higher neighbour) never exposes a wall.
+        let mut uphill = Planet::flat_test();
+        uphill.elevation[south] = 0.70;
+        assert!(!column_exposes_wall(&uphill, 5, 5));
+    }
+
+    #[test]
+    fn depth_sort_is_deterministic_and_tie_breaks_by_id() {
         let mut items = vec![
-            (y_sort_key(TerrainLayer::Buildings, 10.0, 0.2, 7), "a"),
-            (y_sort_key(TerrainLayer::Buildings, 10.0, 0.2, 3), "b"),
-            (y_sort_key(TerrainLayer::Buildings, 9.0, 0.5, 9), "c"),
-            (y_sort_key(TerrainLayer::Vegetation, 11.0, 0.9, 1), "d"),
-            (y_sort_key(TerrainLayer::Buildings, 10.0, 0.2, 5), "e"),
+            (world_key(WorldKind::Actor, 10.0, 0.2, 7), "a"),
+            (world_key(WorldKind::Actor, 10.0, 0.2, 3), "b"),
+            (world_key(WorldKind::Actor, 9.0, 0.5, 9), "c"),
+            (world_key(WorldKind::Wall, 11.0, 0.9, 1), "d"),
+            (world_key(WorldKind::Actor, 10.0, 0.2, 5), "e"),
         ];
-        sort_y(&mut items);
+        sort_depth(&mut items);
         let first: Vec<_> = items.iter().map(|(_, v)| *v).collect();
-        // Vegetation (layer 2) paints before buildings (layer 3); within a
-        // layer, lower depth paints first and equal depth is resolved by
-        // stable id. The hilltop building (c) moves behind the low ground.
-        assert_eq!(first, vec!["d", "b", "e", "a", "c"]);
+        // Contact lines sort first: the same-row actors tie on depth and are
+        // resolved by id, the higher actor c is further back, and the wall is
+        // closest to the camera.
+        assert_eq!(first, vec!["b", "e", "a", "c", "d"]);
 
         for _ in 0..8 {
             items.reverse();
-            sort_y(&mut items);
+            sort_depth(&mut items);
             let again: Vec<_> = items.iter().map(|(_, v)| *v).collect();
             assert_eq!(again, first);
         }
     }
 
     #[test]
-    fn y_sort_uses_terrain_height() {
-        let low = y_sort_key(TerrainLayer::Buildings, 100.0, 0.2, 1);
-        let high = y_sort_key(TerrainLayer::Buildings, 100.0, 0.9, 2);
+    fn depth_sort_uses_terrain_height() {
+        let low = world_key(WorldKind::Structure, 20.0, 0.2, 1);
+        let high = world_key(WorldKind::Structure, 20.0, 0.9, 2);
         assert!(
             high.depth > low.depth,
             "higher ground should sort behind/after lower ground at the same tile row"
         );
         // A lower object far enough south still paints after a high object.
-        let south_low = y_sort_key(TerrainLayer::Buildings, 110.0, 0.2, 3);
+        let south_low = world_key(WorldKind::Structure, 30.0, 0.2, 3);
         assert!(south_low > high);
     }
 
@@ -1018,13 +1246,13 @@ mod tests {
 
     #[test]
     fn fixed_point_keys_are_nan_safe() {
-        let a = y_sort_key(TerrainLayer::Ground, f32::NAN, f32::INFINITY, 0);
-        let b = y_sort_key(TerrainLayer::Ground, 0.0, 0.0, 0);
+        let a = world_key(WorldKind::Actor, f32::NAN, f32::INFINITY, 0);
+        let b = world_key(WorldKind::Actor, 0.0, 0.0, 0);
         assert_eq!(a.depth, 0);
         assert_eq!(b.depth, 0);
         // Sorting must not panic on non-finite inputs.
         let mut items = vec![(a, 1), (b, 2)];
-        sort_y(&mut items);
+        sort_depth(&mut items);
         assert_eq!(items.len(), 2);
     }
 }

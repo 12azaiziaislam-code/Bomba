@@ -6,3 +6,11 @@ Thumbs.db
 /artifacts/
 
 *.log
+
+# Local checkpoints and saves. The default user-data directory is outside the
+# repository; these catch the current-directory fallback and manual copies.
+/world.bin
+/learning.bin
+/genesis_learning.bin
+/genesis2d_settings.ini
+/saves/

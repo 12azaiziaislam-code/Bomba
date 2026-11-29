@@ -4,6 +4,47 @@ use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
 use std::collections::VecDeque;
 
+/// Burn scar is one bounded byte per tile.
+pub const CHAR_MAX: u8 = 255;
+/// Scar gained per simulated day while a tile burns at full intensity.
+pub const CHAR_GAIN_PER_DAY: f32 = 96.0;
+/// Per-day weathering floor; rain and wet soil accelerate it.
+pub const CHAR_DECAY_PER_DAY: f32 = 0.30;
+
+/// Turn the continuous fire field into a bounded burn scar, then weather old
+/// scars away.
+///
+/// `Planet::fire` is already the authoritative 0..1 intensity per tile: the
+/// weather system spreads it with the wind and consumes `Planet::biomass` as
+/// fuel. This layer only records the consequence so burnt ground stays
+/// readable after the flames are gone. It is deterministic, single-pass and
+/// strictly bounded: one `u8` per tile, saturating at [`CHAR_MAX`] and floored
+/// at zero. No RNG, no allocation, no `WORLD_VERSION` change.
+pub fn step_char_layer(planet: &mut Planet, dt_days: f32) {
+    if dt_days <= 0.0 || planet.char.len() != planet.fire.len() {
+        return;
+    }
+    // A single tick can advance many days when the clock is accelerated; cap
+    // the per-call step so a huge seek cannot flash-burn or flash-clean the
+    // whole map in one frame. Repeated calls converge normally.
+    let dt = dt_days.min(8.0);
+    for idx in 0..planet.char.len() {
+        let scar = planet.char[idx];
+        let fire = planet.fire[idx];
+        if fire > 0.02 {
+            let gain = (fire.clamp(0.0, 1.0) * CHAR_GAIN_PER_DAY * dt).round() as u32;
+            planet.char[idx] = (scar as u32 + gain).min(CHAR_MAX as u32) as u8;
+        } else if scar > 0 {
+            // Rain washes ash out; wet, vegetated soil regrows over the scar.
+            let rain = planet.rainfall[idx].clamp(0.0, 1.0);
+            let wet = (planet.soil_moisture[idx] / 0.6).clamp(0.0, 1.0);
+            let decay = (CHAR_DECAY_PER_DAY + 4.0 * rain + 0.60 * wet) * dt;
+            let next = (scar as f32 - decay).floor().max(0.0) as u8;
+            planet.char[idx] = next;
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DisasterKind {
     Volcano,
@@ -581,6 +622,10 @@ impl HazardsSystem {
                             // Scorched ground loses soil fertility as well.
                             planet.soil_fertility[idx] =
                                 (planet.soil_fertility[idx] - 0.0015 * falloff * dt_days).max(0.02);
+                            let burn = (falloff * d.intensity * 24.0 * dt_days)
+                                .round()
+                                .clamp(0.0, CHAR_MAX as f32) as u8;
+                            planet.add_char(idx, burn);
                         }
                         DisasterKind::Drought => {
                             planet.temp[idx] += 14.0 * falloff * d.intensity;
@@ -610,6 +655,9 @@ impl HazardsSystem {
 
         self.disasters.retain(|d| d.remaining_days > 0.0);
         self.step_incidents(planet, dt_days);
+        // Fire damage becomes a slow, bounded burn scar on the same tick that
+        // it lands, so the renderer never sees flames without burnt ground.
+        step_char_layer(planet, dt_days);
         self.maybe_climate_incidents(planet, weather, dt_days, year);
     }
 
@@ -663,6 +711,12 @@ impl HazardsSystem {
                                 (planet.biomass[idx] - 0.22 * falloff * dt_days).max(0.0);
                             planet.soil_fertility[idx] =
                                 (planet.soil_fertility[idx] - 0.0010 * falloff * dt_days).max(0.02);
+                            // Incidents burn without a queued weather flame
+                            // cell, so record their scar directly.
+                            let burn = (falloff * intensity * 48.0 * dt_days)
+                                .round()
+                                .clamp(0.0, CHAR_MAX as f32) as u8;
+                            planet.add_char(idx, burn);
                         }
                         IncidentKind::Flood => {
                             planet.soil_moisture[idx] =
@@ -818,7 +872,8 @@ impl HazardsSystem {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::sim::planet::Planet;
+    use crate::sim::planet::{Biome, Planet};
+    use crate::sim::weather::WeatherSystem;
 
     #[test]
     fn lab_leak_creates_a_linked_pathogen_strain() {
@@ -856,5 +911,114 @@ mod tests {
         assert!(planet.biomass[idx] <= biomass_before);
         hazards.step(&mut planet, 40.0, 3.0, 100);
         assert!(!hazards.incidents.iter().any(|i| i.id == incident_id));
+    }
+
+    #[test]
+    fn fire_leaves_bounded_char_that_weathers_away() {
+        let mut planet = Planet::flat_test();
+        let idx = planet.idx_at(320.0, 320.0);
+
+        // Full-intensity flame for a day scars the tile.
+        planet.fire[idx] = 1.0;
+        step_char_layer(&mut planet, 1.0);
+        let first = planet.char[idx];
+        assert!(first >= 80, "fire barely scarred the tile ({first})");
+
+        // Sustained burning saturates at 255 instead of wrapping.
+        for _ in 0..8 {
+            planet.fire[idx] = 1.0;
+            step_char_layer(&mut planet, 2.0);
+        }
+        assert_eq!(planet.char[idx], CHAR_MAX);
+
+        // Once the flame dies, rain and wet soil reclaim the scar, down to 0.
+        planet.fire[idx] = 0.0;
+        planet.rainfall[idx] = 1.0;
+        planet.soil_moisture[idx] = 1.0;
+        step_char_layer(&mut planet, 1.0);
+        assert!(
+            planet.char[idx] < CHAR_MAX,
+            "weathered scar did not decay at all"
+        );
+        for _ in 0..400 {
+            step_char_layer(&mut planet, 1.0);
+        }
+        assert_eq!(planet.char[idx], 0, "scar should weather back to bare ground");
+        assert_eq!(planet.char_at(320.0, 320.0), 0);
+    }
+
+    #[test]
+    fn arson_incident_scars_ground_without_flames() {
+        let mut planet = Planet::flat_test();
+        let mut hazards = HazardsSystem::new(41);
+        let x = 400.0;
+        let y = 400.0;
+        let idx = planet.idx_at(x, y);
+        assert_eq!(planet.fire[idx], 0.0);
+        hazards.spawn_arson(x, y, 1.0);
+        hazards.step(&mut planet, 1.0, 1.0, 100);
+        // The incident paints char directly; no weather flame cell exists.
+        assert_eq!(planet.fire[idx], 0.0);
+        assert!(planet.char[idx] > 0, "arson left no burn scar");
+        assert!(planet.char[idx] <= CHAR_MAX);
+    }
+
+    #[test]
+    fn fire_spread_respects_wind_and_fuel() {
+        // `update_rainfall` derives a steady, mostly eastward wind at year 0.
+        // Starting from a dry, fuel-rich tile, the downwind (+x) neighbour must
+        // ignite far more often than the upwind (-x) one.
+        let (mut east, mut west) = (0u32, 0u32);
+        let trials = 48u64;
+        for seed in 0..trials {
+            let mut planet = Planet::flat_test();
+            planet.biome.fill(Biome::Grassland);
+            planet.biomass.fill(0.9);
+            planet.soil_fertility.fill(0.8);
+            planet.soil_moisture.fill(0.0);
+            planet.rainfall.fill(0.0);
+
+            let mut weather = WeatherSystem::new(seed + 1, &planet);
+            let (cx, cy) = (300usize, 300usize);
+            let idx = cy * GRID_W + cx;
+            assert!(weather.ignite_at(&mut planet, cx as f32, cy as f32, 0.0));
+
+            // One call advances four internal day-steps: the centre burns down
+            // and rolls spread onto its neighbours.
+            weather.step(&mut planet, 1.0, 0.0, 0.0);
+
+            if planet.fire[idx + 1] > 0.0 {
+                east += 1;
+            }
+            if planet.fire[idx - 1] > 0.0 {
+                west += 1;
+            }
+            assert!(planet.fire[idx].is_finite());
+            assert!(weather.burning.len() < planet.fire.len());
+            assert!(planet.fire[idx + 1].is_finite() && planet.fire[idx - 1].is_finite());
+        }
+
+        assert!(east >= 12, "downwind neighbour never ignited ({east})");
+        assert!(
+            east > west,
+            "wind did not bias spread: east={east} west={west}"
+        );
+    }
+
+    #[test]
+    fn char_layer_stays_in_bounds_and_deterministic() {
+        let mut a = Planet::flat_test();
+        let mut b = Planet::flat_test();
+        for i in (0..a.fire.len()).step_by(37) {
+            a.fire[i] = 0.9;
+            b.fire[i] = 0.9;
+        }
+        for _ in 0..10 {
+            step_char_layer(&mut a, 1.5);
+            step_char_layer(&mut b, 1.5);
+        }
+        assert_eq!(a.char, b.char, "char step must be deterministic");
+        assert!(a.char.iter().all(|&c| c <= CHAR_MAX));
+        assert!(a.char.iter().any(|&c| c > 0));
     }
 }

@@ -23,7 +23,8 @@ const MAX_BIOGRAPHY: usize = 8;
 const MAX_TRAITS: usize = 6;
 /// The autonomy layer clamps every goal weight to this maximum. Keeping the
 /// same scale makes the dossier values directly comparable with a 0..1 bar.
-const GOAL_WEIGHT_MAX: f32 = 2.60;
+/// Public so presentation code can show the raw weight behind a normalized one.
+pub const GOAL_WEIGHT_MAX: f32 = 2.60;
 /// `role_affinity` is clamped to this maximum by `practice_role`.
 const ROLE_AFFINITY_MAX: f32 = 1.80;
 

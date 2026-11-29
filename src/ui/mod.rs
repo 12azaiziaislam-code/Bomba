@@ -1,11 +1,15 @@
 mod arabic;
 mod inspector_panels;
+mod left_panel;
 mod menu;
 pub mod outfit_variants;
 pub mod pixel_sprites;
+mod remnants_panel;
 pub mod render_world;
+mod tech_tree;
 mod theme;
 
+use crate::audio::{AudioEngine, AudioSettings, SimAudioCounters, SoundId};
 use crate::sim::beings::BeingSnapshot;
 use crate::sim::brain::{
     Discovery, NeuralBrain, NodeKind, INPUT_LABELS, NUM_INPUTS, NUM_OUTPUTS, OUTPUT_LABELS,
@@ -14,8 +18,9 @@ use crate::sim::fauna::{SpatialGrid, Species};
 use crate::sim::hazards::DisasterKind;
 use crate::sim::planet::{MapOverlay, GRID_H, GRID_W, TEX_H, TEX_W};
 use crate::sim::planetary_map::{PLANETARY_H, PLANETARY_TEX_H, PLANETARY_TEX_W, PLANETARY_W};
+use crate::sim::save_slots::{self, SaveSlot};
 use crate::sim::solar_system::BodyKind;
-use crate::sim::tech::TechId;
+use crate::sim::tech::{TechEra, TechId};
 use crate::sim::terrain_25d::{sample_column, SunLight};
 use crate::sim::world_map::{ZoomTier, MAX_DEEP_ZOOM};
 use crate::sim::Simulation;
@@ -40,6 +45,7 @@ pub enum ViewMode {
     SolarSystem,
     EarthSurface,
     BodySurface,
+    TechTree,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -47,8 +53,10 @@ pub enum InspectorTab {
     Entity,
     Language,
     Civilization,
+    Tech,
     Space,
     Events,
+    Chronicle,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -61,18 +69,81 @@ enum AppScreen {
 enum MenuIcon {
     NewWorld,
     Continue,
+    SaveSlots,
     Settings,
     Exit,
+}
+
+/// Owned snapshot of the selected/leading tribe's research picture. Keeping it
+/// owned lets the inspector and tech screen render without borrowing the whole
+/// simulation while the player clicks target buttons.
+struct TechFocusSnapshot {
+    tribe_id: u32,
+    name: String,
+    era: TechEra,
+    completed: usize,
+    target: Option<TechId>,
+    active: Option<TechId>,
+    target_progress: f32,
+    target_missing: Vec<String>,
+    ready: Vec<TechId>,
+    waiting: Vec<(TechId, String)>,
+    locked_count: usize,
+}
+
+/// Pending destructive action, armed by the first click and executed by the
+/// second one. Kept on the app so the confirmation survives a repaint.
+#[derive(Clone, PartialEq, Eq)]
+enum SaveConfirm {
+    Overwrite(String),
+    Delete(String),
+}
+
+enum SavePanelAction {
+    SaveNew,
+    Overwrite(String),
+    Delete(String),
 }
 
 fn world_checkpoint_path() -> std::path::PathBuf {
     crate::sim::persistence::default_path().with_file_name("world.bin")
 }
 
+/// One cheap counter snapshot per frame. Only monotonic totals are needed;
+/// [`crate::audio::AudioWatcher`] does the de-duplication.
+fn sim_audio_counters(sim: &Simulation) -> SimAudioCounters {
+    let completed_buildings = sim
+        .civ
+        .tribes
+        .iter()
+        .flat_map(|tribe| tribe.buildings.iter())
+        .filter(|building| building.construction_left <= 0.0)
+        .count() as u64;
+    SimAudioCounters {
+        births: sim.beings.total_births,
+        deaths: sim.beings.total_deaths,
+        wars: sim.conflict.total_wars_declared,
+        raids: sim.civ.social_stats.raids,
+        discoveries: sim.beings.innovation.total_discoveries,
+        launches: sim.space.total_launches,
+        completed_buildings,
+    }
+}
+
 pub struct GenesisApp {
     screen: AppScreen,
     menu_cfg: MenuSettings,
     menu_settings_open: bool,
+    menu_saves_open: bool,
+    menu_save_slots: Vec<SaveSlot>,
+    menu_saves_loaded: bool,
+    menu_save_name: String,
+    menu_save_confirm: Option<SaveConfirm>,
+    menu_save_status: Option<(String, bool)>,
+    /// True once a real world has been launched or loaded. The menu keeps the
+    /// last world in memory, so manual saves must not capture the idle preview.
+    world_in_progress: bool,
+    current_slot: Option<String>,
     menu_preview_seed: u64,
     pub sim: Simulation,
     pub view_mode: ViewMode,
@@ -107,6 +178,11 @@ pub struct GenesisApp {
     show_day_night: bool,
     show_signals_and_vision: bool,
     show_tribes: bool,
+    /// REMNANTS overlay: massacre sites and ruined strategic sites today; the
+    /// hook for future ruins, graves and migrant markers.
+    show_remnants: bool,
+    chronicle_filter: remnants_panel::ChronicleFilter,
+    chronicle_search: String,
     show_terrain_25d: bool,
     last_terrain_stats: render_world::Terrain25dStats,
     atlas: Option<SpriteAtlas>,
@@ -123,6 +199,13 @@ pub struct GenesisApp {
 
     fps_smooth: f32,
     last_substeps: usize,
+    tech_tree: tech_tree::TechTreeState,
+    tech_notice: Option<String>,
+    tech_notice_error: bool,
+
+    /// Procedural, runtime-synthesized audio. Stays silent and harmless when
+    /// no output device exists.
+    audio: AudioEngine,
 }
 
 impl GenesisApp {
@@ -131,6 +214,8 @@ impl GenesisApp {
         theme::apply_theme(&cc.egui_ctx);
 
         let menu_cfg = MenuSettings::load();
+        let initial_save_name = save_slots::suggest_name(menu_cfg.seed).to_string();
+        let initial_slots = save_slots::list_slots(&save_slots::saves_dir());
         let mut sim = Simulation::new(menu_cfg.seed);
         // GPU compute is on by default. If no adapter can be opened the
         // accelerator stays on the CPU and the game continues unchanged.
@@ -169,10 +254,24 @@ impl GenesisApp {
             .collect();
 
         let menu_preview_seed = menu_cfg.seed;
+        let mut audio = AudioEngine::new(AudioSettings {
+            enabled: menu_cfg.audio_enabled,
+            volume: menu_cfg.audio_volume,
+            ambient: menu_cfg.ambient_audio,
+        });
+        audio.reset_events(sim_audio_counters(&sim));
         Self {
             screen: AppScreen::Menu,
             menu_cfg,
             menu_settings_open: false,
+            menu_saves_open: false,
+            menu_save_slots: initial_slots,
+            menu_saves_loaded: true,
+            menu_save_name: initial_save_name,
+            menu_save_confirm: None,
+            menu_save_status: None,
+            world_in_progress: false,
+            current_slot: None,
             menu_preview_seed,
             sim,
             view_mode: ViewMode::SolarSystem,
@@ -200,6 +299,9 @@ impl GenesisApp {
             show_day_night,
             show_signals_and_vision,
             show_tribes,
+            show_remnants: false,
+            chronicle_filter: remnants_panel::ChronicleFilter::All,
+            chronicle_search: String::new(),
             show_terrain_25d: true,
             last_terrain_stats: render_world::Terrain25dStats::default(),
             atlas: None,
@@ -215,6 +317,10 @@ impl GenesisApp {
             stars,
             fps_smooth: 60.0,
             last_substeps: 0,
+            tech_tree: tech_tree::TechTreeState::default(),
+            tech_notice: None,
+            tech_notice_error: false,
+            audio,
         }
     }
 
@@ -234,6 +340,11 @@ impl GenesisApp {
         self.show_day_night = self.menu_cfg.day_night;
         self.show_signals_and_vision = self.menu_cfg.signals;
         self.show_tribes = self.menu_cfg.tribes;
+        self.world_in_progress = true;
+        self.current_slot = None;
+        self.menu_save_confirm = None;
+        self.menu_save_status = None;
+        self.menu_save_name = save_slots::suggest_name(self.sim.seed).to_string();
         self.selected_being_id = None;
         self.selected_fauna_id = None;
         self.selected_tribe_id = None;
@@ -246,7 +357,19 @@ impl GenesisApp {
         self.save_timer = 0.0;
         self.enter_earth_surface();
         self.screen = AppScreen::Playing;
+        self.apply_audio_settings();
+        // Never replay "births", "wars" and so on that the loaded world
+        // inherited from a previous session.
+        self.audio.reset_events(sim_audio_counters(&self.sim));
         self.persist_menu_settings();
+    }
+
+    fn apply_audio_settings(&mut self) {
+        self.audio.apply_settings(AudioSettings {
+            enabled: self.menu_cfg.audio_enabled,
+            volume: self.menu_cfg.audio_volume,
+            ambient: self.menu_cfg.ambient_audio,
+        });
     }
 
     fn remember_runtime_settings(&mut self) {
@@ -260,6 +383,124 @@ impl GenesisApp {
     fn persist_menu_settings(&self) {
         if let Err(err) = self.menu_cfg.save() {
             eprintln!("Genesis 2D: could not save menu settings: {err}");
+        }
+    }
+
+    fn set_save_status(&mut self, message: impl Into<String>, ok: bool) {
+        self.menu_save_status = Some((message.into(), ok));
+    }
+
+    fn refresh_save_slots(&mut self) {
+        self.menu_save_slots = save_slots::list_slots(&save_slots::saves_dir());
+        self.menu_saves_loaded = true;
+    }
+
+    /// Saves the in-memory world into a brand-new slot. Metadata is derived
+    /// from the live simulation by `save_slots`, not from the preview seed.
+    fn save_new_slot(&mut self) {
+        if !self.world_in_progress {
+            self.set_save_status("Launch or load a world before saving.", false);
+            return;
+        }
+        self.refresh_save_slots();
+        let now = save_slots::now_unix();
+        let id = save_slots::new_slot_id(&self.menu_save_slots, now);
+        match save_slots::save_to_slot(
+            &save_slots::saves_dir(),
+            &id,
+            &self.menu_save_name,
+            &self.sim,
+            now,
+        ) {
+            Ok(slot) => {
+                self.current_slot = Some(slot.id.clone());
+                self.menu_save_name = slot.name.clone();
+                self.set_save_status(format!("Saved '{}'.", slot.name), true);
+                self.refresh_save_slots();
+            }
+            Err(err) => self.set_save_status(format!("Could not save world: {err}"), false),
+        }
+    }
+
+    fn overwrite_save_slot(&mut self, id: &str) {
+        if !self.world_in_progress {
+            self.set_save_status("Launch or load a world before saving.", false);
+            return;
+        }
+        self.refresh_save_slots();
+        let name = self
+            .menu_save_slots
+            .iter()
+            .find(|s| s.id == id)
+            .map(|s| s.name.clone())
+            .unwrap_or_else(|| self.menu_save_name.clone());
+        let now = save_slots::now_unix();
+        match save_slots::save_to_slot(&save_slots::saves_dir(), id, &name, &self.sim, now) {
+            Ok(slot) => {
+                self.current_slot = Some(slot.id.clone());
+                self.set_save_status(format!("Overwrote '{}'.", slot.name), true);
+                self.refresh_save_slots();
+            }
+            Err(err) => self.set_save_status(format!("Could not overwrite slot: {err}"), false),
+        }
+    }
+
+    fn delete_save_slot(&mut self, id: &str) {
+        let name = self
+            .menu_save_slots
+            .iter()
+            .find(|s| s.id == id)
+            .map(|s| s.name.clone())
+            .unwrap_or_else(|| id.to_string());
+        match save_slots::delete_slot(&save_slots::saves_dir(), id) {
+            Ok(()) => {
+                if self.current_slot.as_deref() == Some(id) {
+                    self.current_slot = None;
+                }
+                self.set_save_status(format!("Deleted '{}'.", name), true);
+                self.refresh_save_slots();
+            }
+            Err(err) => self.set_save_status(format!("Could not delete slot: {err}"), false),
+        }
+    }
+
+    /// Loads a manual slot from the archive and enters its world immediately.
+    fn load_save_slot(&mut self, id: &str) {
+        let slot_name = self
+            .menu_save_slots
+            .iter()
+            .find(|s| s.id == id)
+            .map(|s| s.name.clone())
+            .unwrap_or_else(|| save_slots::suggest_name(self.sim.seed).to_string());
+        match save_slots::load_slot(&save_slots::saves_dir(), id) {
+            Ok(sim) => {
+                self.sim = sim;
+                self.sim.max_beings = self.menu_cfg.max_citizens;
+                self.sim.time_scale = self.menu_cfg.initial_speed;
+                self.show_day_night = self.menu_cfg.day_night;
+                self.show_signals_and_vision = self.menu_cfg.signals;
+                self.show_tribes = self.menu_cfg.tribes;
+                self.selected_being_id = None;
+                self.selected_fauna_id = None;
+                self.selected_tribe_id = None;
+                self.selected_tile = None;
+                self.follow_selected_being = false;
+                self.menu_cfg.seed = self.sim.seed;
+                self.menu_preview_seed = self.sim.seed;
+                self.inspector_tab = InspectorTab::Entity;
+                self.tex_dirty_timer = 1.0;
+                self.offworld_dirty_timer = 1.0;
+                self.save_timer = 0.0;
+                self.world_in_progress = true;
+                self.current_slot = Some(id.to_string());
+                self.menu_save_name = slot_name.clone();
+                self.menu_save_confirm = None;
+                self.enter_earth_surface();
+                self.screen = AppScreen::Playing;
+                self.persist_menu_settings();
+                self.set_save_status(format!("Loaded '{slot_name}'."), true);
+            }
+            Err(err) => self.set_save_status(format!("Could not load save: {err}"), false),
         }
     }
 
@@ -436,6 +677,9 @@ impl eframe::App for GenesisApp {
         }
 
         self.last_substeps = self.sim.advance(dt);
+        // Event-driven cues: at most one sound per category per frame, with
+        // per-sound cooldowns so high warp speeds stay listenable.
+        self.audio.observe(sim_audio_counters(&self.sim));
         match self.view_mode {
             ViewMode::EarthSurface => {
                 if self.follow_selected_being {
@@ -450,7 +694,7 @@ impl eframe::App for GenesisApp {
             ViewMode::BodySurface => {
                 self.update_offworld_textures(ctx, dt);
             }
-            ViewMode::SolarSystem => {}
+            ViewMode::SolarSystem | ViewMode::TechTree => {}
         }
 
         // Top Bar
@@ -505,6 +749,18 @@ impl eframe::App for GenesisApp {
                             },
                         );
                         ui.add_space(4.0);
+                        let muted = !self.menu_cfg.audio_enabled;
+                        if theme::tab(ui, muted, if muted { "MUTED" } else { "SOUND" })
+                            .on_hover_text("Mute or unmute procedural sound effects (volume in the menu settings)")
+                            .clicked()
+                        {
+                            self.menu_cfg.audio_enabled = !self.menu_cfg.audio_enabled;
+                            self.apply_audio_settings();
+                            self.persist_menu_settings();
+                            if self.menu_cfg.audio_enabled {
+                                self.audio.play(SoundId::UiClick);
+                            }
+                        }
                         if theme::tab(
                             ui,
                             self.sim.paused,
@@ -514,6 +770,7 @@ impl eframe::App for GenesisApp {
                         .clicked()
                         {
                             self.sim.paused = !self.sim.paused;
+                            self.audio.play(SoundId::UiClick);
                         }
                         if theme::tab(ui, false, "MENU")
                             .on_hover_text("Save learning and return to the main menu")
@@ -524,6 +781,7 @@ impl eframe::App for GenesisApp {
                             self.remember_runtime_settings();
                             self.sim.paused = true;
                             self.screen = AppScreen::Menu;
+                            self.audio.play(SoundId::UiClick);
                         }
                     });
                 });
@@ -551,6 +809,14 @@ impl eframe::App for GenesisApp {
                     }
                     if theme::tab(ui, self.view_mode == ViewMode::EarthSurface, "EARTH").clicked() {
                         self.enter_earth_surface();
+                    }
+                    if theme::tab(ui, self.view_mode == ViewMode::TechTree, "TECH")
+                        .on_hover_text("Open the institutional technology DAG")
+                        .clicked()
+                    {
+                        self.view_mode = ViewMode::TechTree;
+                        self.tech_notice = None;
+                        self.tech_tree.reset();
                     }
                     let mut chosen_surface = None;
                     ui.menu_button("SURFACES", |ui| {
@@ -613,6 +879,7 @@ impl eframe::App for GenesisApp {
                         );
                         ui.separator();
                         ui.checkbox(&mut self.show_tribes, "Villages & buildings");
+                        ui.checkbox(&mut self.show_remnants, "Remnants & massacre sites");
                         ui.checkbox(&mut self.show_signals_and_vision, "Speech & vision");
                         ui.checkbox(&mut self.show_terrain_25d, "2.5D relief");
                         ui.checkbox(&mut self.show_day_night, "Day / night cycle");
@@ -671,6 +938,7 @@ impl eframe::App for GenesisApp {
                         ViewMode::SolarSystem => "ORBITAL VIEW",
                         ViewMode::EarthSurface => "EARTH SURFACE",
                         ViewMode::BodySurface => "PLANETARY SURFACE",
+                        ViewMode::TechTree => "TECHNOLOGY DAG",
                     };
                     theme::badge(ui, mode, theme::CYAN);
                     if detail != StatusBarDetail::Minimal {
@@ -711,451 +979,7 @@ impl eframe::App for GenesisApp {
             .frame(theme::panel_frame())
             .show(ctx, |ui| {
                 egui::ScrollArea::vertical().show(ui, |ui| {
-                    menu_panel_header(ui, "SYSTEM TELEMETRY", "LIVE FEED", theme::TEAL);
-                    theme::stat_row(
-                        ui,
-                        "Render FPS / Substeps",
-                        &format!("{:.1} (x{})", self.fps_smooth, self.last_substeps),
-                        theme::GREEN,
-                    );
-                    let gpu = self.sim.gpu_info();
-                    let (gpu_label, gpu_color) = if gpu.enabled {
-                        (
-                            format!(
-                                "{} · {}",
-                                gpu.adapter.as_deref().unwrap_or("GPU"),
-                                gpu.backend.as_deref().unwrap_or("")
-                            ),
-                            theme::GREEN,
-                        )
-                    } else if gpu.available {
-                        ("Available · CPU".to_string(), theme::AMBER)
-                    } else if gpu.feature_compiled {
-                        ("CPU fallback".to_string(), theme::AMBER)
-                    } else {
-                        ("CPU only".to_string(), theme::TEXT_FAINT)
-                    };
-                    theme::stat_row(ui, "GPU Compute", &gpu_label, gpu_color);
-                    theme::stat_row(
-                        ui,
-                        "Step (Wild / AI)",
-                        &format!(
-                            "{:.2} / {:.2} ms",
-                            self.sim.fauna.last_step_ms, self.sim.beings.last_step_ms
-                        ),
-                        theme::TEXT,
-                    );
-                    theme::stat_row(
-                        ui,
-                        "Humanoid Citizens",
-                        &format!("{}", self.sim.beings.len()),
-                        theme::GOLD,
-                    );
-                    theme::stat_row(
-                        ui,
-                        "Wildlife (H / P / Sea-Air)",
-                        &format!(
-                            "{} / {} / {}",
-                            self.sim.fauna.herbivore_count,
-                            self.sim.fauna.predator_count,
-                            self.sim.fauna.aquatic_aerial_count
-                        ),
-                        theme::TEXT,
-                    );
-                    let land_pct =
-                        (self.sim.planet.land_tiles as f32 / (GRID_W * GRID_H) as f32) * 100.0;
-                    theme::stat_row(
-                        ui,
-                        "Mean Temp / Land",
-                        &format!(
-                            "{:.1} C / {:.0}%",
-                            self.sim.planet.mean_surface_temp_c, land_pct
-                        ),
-                        theme::CYAN,
-                    );
-                    theme::stat_row(
-                        ui,
-                        "Seed / Biomass",
-                        &format!("{} / {:.0}", self.sim.seed, self.sim.planet.total_biomass),
-                        theme::TEXT,
-                    );
-
-                    theme::section_header_accent(ui, "AUTONOMOUS INTELLIGENCE", theme::VIOLET);
-                    theme::stat_row(
-                        ui,
-                        "Max Gen / Home Births",
-                        &format!(
-                            "G{} / {}",
-                            self.sim.beings.max_generation, self.sim.beings.home_births
-                        ),
-                        theme::TEXT,
-                    );
-                    theme::stat_row(
-                        ui,
-                        "Hidden / Links / Complexity",
-                        &format!(
-                            "{:.2} / {:.1} / {:.1}",
-                            self.sim.beings.avg_hidden_neurons,
-                            self.sim.beings.avg_connections,
-                            self.sim.beings.avg_complexity
-                        ),
-                        theme::TEXT,
-                    );
-                    theme::stat_row(
-                        ui,
-                        "Neural Inventions",
-                        &format!("{}", self.sim.beings.total_inventions),
-                        theme::GOLD,
-                    );
-                    theme::stat_row(
-                        ui,
-                        "Language Consensus",
-                        &format!(
-                            "{:.0}% ({}/16 words)",
-                            self.sim.beings.language_tracker.consensus_score * 100.0,
-                            self.sim.beings.language_tracker.established_words
-                        ),
-                        theme::GREEN,
-                    );
-                    theme::stat_row(
-                        ui,
-                        "Speaking / Sick",
-                        &format!(
-                            "{:.0}% / {} ({:.0}% imm)",
-                            self.sim.beings.signaling_ratio * 100.0,
-                            self.sim.beings.infected_count,
-                            self.sim.beings.avg_immunity * 100.0
-                        ),
-                        theme::TEXT,
-                    );
-                    theme::stat_row(
-                        ui,
-                        "Villages / Best Era",
-                        &format!(
-                            "{} ({})",
-                            self.sim.civ.tribes.len(),
-                            self.sim.civ.highest_era.name()
-                        ),
-                        theme::BLUE,
-                    );
-                    theme::stat_row(
-                        ui,
-                        "Homes / Votes / Tools",
-                        &format!(
-                            "{} / {} / {}",
-                            self.sim.civ.total_homes_built,
-                            self.sim.civ.total_elections_held,
-                            self.sim.civ.total_tools_crafted
-                        ),
-                        theme::TEXT,
-                    );
-                    theme::stat_row(
-                        ui,
-                        "Trades / Caravans / Craft",
-                        &format!(
-                            "{} / {} / {}",
-                            self.sim.beings.total_p2p_trades,
-                            self.sim.civ.total_caravan_trades,
-                            self.sim.civ.total_goods_manufactured
-                        ),
-                        theme::GOLD,
-                    );
-                    theme::stat_row(
-                        ui,
-                        "Academy Grads",
-                        &format!("{}", self.sim.beings.total_school_graduations),
-                        theme::TEXT,
-                    );
-                    theme::stat_row(
-                        ui,
-                        "Space Colonies / Pop",
-                        &format!(
-                            "{} ({} pop | {} launches)",
-                            self.sim.space.colonies.len(),
-                            self.sim.space.total_space_population(),
-                            self.sim.space.total_launches
-                        ),
-                        theme::GREEN,
-                    );
-
-                    ui.add_space(5.0);
-                    ui.horizontal(|ui| {
-                        ui.label(
-                            RichText::new("HISTORY")
-                                .font(theme::pixel_soft_font(6.6))
-                                .color(theme::TEXT_FAINT),
-                        );
-                        if let Some(last) = self.sim.history.back() {
-                            ui.label(
-                                RichText::new(format!("{:.1} yr", last.year))
-                                    .font(egui::FontId::monospace(9.4))
-                                    .color(theme::TEXT_FAINT),
-                            );
-                        }
-                    });
-                    ui.horizontal_wrapped(|ui| {
-                        for (color, text) in [
-                            (theme::GOLD, "AI"),
-                            (theme::VIOLET, "Brain"),
-                            (theme::RED, "Sick"),
-                            (theme::TEAL, "Herb"),
-                            (Color32::from_rgb(255, 105, 80), "Pred"),
-                        ] {
-                            let (dot, _) =
-                                ui.allocate_exact_size(Vec2::splat(5.0), egui::Sense::hover());
-                            ui.painter().rect_filled(dot, 0.0, color);
-                            ui.label(
-                                RichText::new(text)
-                                    .font(theme::pixel_soft_font(6.4))
-                                    .color(theme::TEXT_DIM),
-                            );
-                        }
-                    });
-                    self.draw_history_chart(ui);
-
-                    theme::section_header_accent(ui, "CLIMATE, SOIL & WILDFIRES", theme::AMBER);
-                    let weather = &self.sim.weather;
-                    theme::stat_row(
-                        ui,
-                        "Rain / Soil / Food stress",
-                        &format!(
-                            "{:.0}% / {:.0}% / {:.0}%",
-                            weather.mean_rainfall * 100.0,
-                            weather.mean_soil_moisture * 100.0,
-                            weather.global_food_pressure * 100.0
-                        ),
-                        theme::CYAN,
-                    );
-                    theme::stat_row(
-                        ui,
-                        "Fires / Drought / Flood days",
-                        &format!(
-                            "{} / {:.0} / {:.0}",
-                            weather.total_fires,
-                            weather.total_drought_days,
-                            weather.total_flood_days
-                        ),
-                        theme::TEXT,
-                    );
-                    if weather.mean_soil_moisture < 0.30 {
-                        ui.colored_label(
-                            theme::AMBER,
-                            "DROUGHT: soil moisture below survival threshold",
-                        );
-                    }
-                    if weather.total_flood_days > 0.0 && weather.mean_rainfall > 0.55 {
-                        ui.colored_label(
-                            theme::BLUE,
-                            "FLOOD RISK: heavy rain and saturated ground",
-                        );
-                    }
-                    for event in weather.recent_events(4) {
-                        ui.label(
-                            RichText::new(format!("Yr {:.1}: {}", event.year, event.message))
-                                .size(10.4)
-                                .color(theme::TEXT_DIM),
-                        );
-                    }
-                    ui.add_space(4.0);
-                    ui.horizontal_wrapped(|ui| {
-                        if theme::action_button(ui, "Rain Storm", theme::CYAN).clicked() {
-                            let x = GRID_W as f32 * 0.5;
-                            let y = GRID_H as f32 * 0.5;
-                            self.sim.weather.spawn_storm(x, y, 110.0, 0.9, 60.0, 0.0);
-                        }
-                        if theme::action_button(ui, "Drought", theme::AMBER).clicked() {
-                            let x = GRID_W as f32 * 0.5;
-                            let y = GRID_H as f32 * 0.5;
-                            self.sim.weather.spawn_drought(
-                                x,
-                                y,
-                                100.0,
-                                0.9,
-                                90.0,
-                                self.sim.years(),
-                            );
-                        }
-                    });
-
-                    theme::section_header_accent(ui, "HAZARD & EPIDEMIC LAB", theme::RED);
-                    let cur_yr = self.sim.years();
-                    ui.horizontal_wrapped(|ui| {
-                        if theme::action_button(ui, "Volcano", theme::RED).clicked() {
-                            self.sim.hazards.spawn_disaster(
-                                &self.sim.planet,
-                                DisasterKind::Volcano,
-                                cur_yr,
-                            );
-                            self.enter_earth_surface();
-                        }
-                        if theme::action_button(ui, "Meteor", theme::AMBER).clicked() {
-                            self.sim.hazards.spawn_disaster(
-                                &self.sim.planet,
-                                DisasterKind::Meteor,
-                                cur_yr,
-                            );
-                            self.enter_earth_surface();
-                        }
-                        if theme::action_button(ui, "Blizzard", theme::CYAN).clicked() {
-                            self.sim.hazards.spawn_disaster(
-                                &self.sim.planet,
-                                DisasterKind::Blizzard,
-                                cur_yr,
-                            );
-                            self.enter_earth_surface();
-                        }
-                        if theme::action_button(ui, "Drought", theme::AMBER).clicked() {
-                            self.sim.hazards.spawn_disaster(
-                                &self.sim.planet,
-                                DisasterKind::Drought,
-                                cur_yr,
-                            );
-                            self.enter_earth_surface();
-                        }
-                        if theme::action_button(ui, "Outbreak", theme::VIOLET).clicked() {
-                            self.sim.hazards.spawn_pathogen(cur_yr);
-                            self.enter_earth_surface();
-                        }
-                    });
-
-                    theme::section_header_accent(ui, "CAMERA & WORLD CONTROLS", theme::BLUE);
-                    ui.horizontal_wrapped(|ui| {
-                        if theme::action_button(ui, "Smartest Citizen", theme::GOLD).clicked() {
-                            self.focus_smartest_being();
-                        }
-                        if let Some(first_tribe) = self.sim.civ.tribes.first().cloned() {
-                            if theme::action_button(ui, "Zoom Village", theme::TEAL).clicked() {
-                                self.view_mode = ViewMode::EarthSurface;
-                                self.earth_center =
-                                    Vec2::new(first_tribe.center_x, first_tribe.center_y);
-                                self.earth_zoom = ZoomTier::Settlement.zoom();
-                                self.selected_tribe_id = Some(first_tribe.id);
-                                self.inspector_tab = InspectorTab::Civilization;
-                                self.follow_selected_being = false;
-                            }
-                        }
-                        if theme::action_button(ui, "Deep Zoom Interior", theme::VIOLET).clicked() {
-                            self.focus_deep_interior();
-                        }
-                    });
-                    // Live multi-scale LOD readout. The camera exposes planet,
-                    // region, settlement, person and interior tiers; only the
-                    // resident chunk set is kept in memory.
-                    let tier = ZoomTier::from_zoom(self.earth_zoom);
-                    let wm = &self.sim.world_map;
-                    theme::caption(
-                        ui,
-                        format!(
-                            "LOD {}  ·  zoom {:.2}  ·  {}/{} chunks  ·  {:.1} MB",
-                            tier.label(),
-                            self.earth_zoom,
-                            wm.active_chunk_count(),
-                            crate::sim::world_map::MAX_ACTIVE_CHUNKS,
-                            wm.memory_estimate_bytes() as f32 / (1024.0 * 1024.0)
-                        ),
-                    );
-                    theme::caption(
-                        ui,
-                        format!(
-                            "Distant world: {} continents  ·  {} oceans  ·  {} landmarks  ·  {} charted",
-                            wm.continents().count(),
-                            wm.oceans().count(),
-                            wm.landmarks().len(),
-                            wm.discovered_chunk_count()
-                        ),
-                    );
-                    ui.horizontal_wrapped(|ui| {
-                        if theme::action_button(ui, "+100 Humans", theme::GOLD).clicked() {
-                            self.sim.beings.spawn_proto_beings(&self.sim.planet, 100);
-                        }
-                        if theme::action_button(ui, "+600 Wildlife", theme::TEAL).clicked() {
-                            self.sim
-                                .fauna
-                                .spawn_batch(&self.sim.planet, Species::Deer, 200);
-                            self.sim
-                                .fauna
-                                .spawn_batch(&self.sim.planet, Species::Bison, 120);
-                            self.sim
-                                .fauna
-                                .spawn_batch(&self.sim.planet, Species::Boar, 100);
-                            self.sim
-                                .fauna
-                                .spawn_batch(&self.sim.planet, Species::Wolf, 80);
-                            self.sim
-                                .fauna
-                                .spawn_batch(&self.sim.planet, Species::Fish, 100);
-                        }
-                    });
-
-                    theme::subheading(ui, "Population ceilings", theme::TEXT_FAINT);
-                    ui.add(
-                        egui::Slider::new(&mut self.sim.max_beings, 200..=3500).text("Humans"),
-                    );
-                    ui.add(
-                        egui::Slider::new(&mut self.sim.max_population, 1000..=14000)
-                            .text("Wildlife"),
-                    );
-
-                    theme::subheading(ui, "Layers & visuals", theme::TEXT_FAINT);
-                    ui.checkbox(
-                        &mut self.sim.beings.nursery_enabled,
-                        "Nursery (Prevent Extinction)",
-                    );
-                    ui.checkbox(
-                        &mut self.show_signals_and_vision,
-                        "Show Words, Signals & Vision",
-                    );
-                    ui.checkbox(&mut self.show_tribes, "Show Villages, Homes & Buildings");
-                    ui.checkbox(&mut self.show_terrain_25d, "2.5D Terrain Relief");
-
-                    ui.horizontal_wrapped(|ui| {
-                        for (overlay, label) in [
-                            (MapOverlay::Biome, "Biomes"),
-                            (MapOverlay::Temperature, "Temp"),
-                            (MapOverlay::Biomass, "Biomass"),
-                        ] {
-                            if theme::tab(ui, self.overlay == overlay, label)
-                                .on_hover_text(format!("Colour the map by {label}"))
-                                .clicked()
-                            {
-                                self.overlay = overlay;
-                            }
-                        }
-                    });
-                    ui.checkbox(&mut self.show_day_night, "Day/Night Shadow Cycle");
-                    if self.show_day_night && self.sim.time_scale > 2.5 {
-                        ui.small("(Auto-dimmed at high warp)");
-                    }
-
-                    let lead = self
-                        .sim
-                        .civ
-                        .tribes
-                        .iter()
-                        .max_by_key(|t| t.member_count);
-                    if let Some(t) = lead {
-                        let ctx = t.tech_context(0.5);
-                        let next = t.tech.active_research(&ctx);
-                        ui.small(format!(
-                            "Tech DAG: {}/{} | Era: {} | {}",
-                            t.tech.completed_count(),
-                            TechId::COUNT,
-                            t.era.name(),
-                            next.map(|id| format!("researching {}", id.name()))
-                                .unwrap_or_else(|| "all known technologies complete".to_string())
-                        ));
-                    }
-
-                    if theme::action_button(ui, "New Earth Seed (1280×640)", theme::RED).clicked() {
-                        let new_seed: u64 = rand::thread_rng().gen();
-                        self.sim.reset(new_seed);
-                        self.selected_being_id = None;
-                        self.selected_fauna_id = None;
-                        self.selected_tribe_id = None;
-                        self.selected_tile = None;
-                        self.tex_dirty_timer = 1.0;
-                        self.offworld_dirty_timer = 1.0;
-                    }
+                    left_panel::show(ui, self);
                 });
             });
 
@@ -1172,6 +996,7 @@ impl eframe::App for GenesisApp {
                         ViewMode::SolarSystem => "ORBITAL CONSOLE",
                         ViewMode::EarthSurface => "PLANETARY LAB",
                         ViewMode::BodySurface => "PLANETARY LAB",
+                        ViewMode::TechTree => "RESEARCH DIRECTORATE",
                     };
                     menu_panel_header(ui, "SCIENTIFIC INSPECTOR", mode_label, theme::CYAN);
 
@@ -1334,6 +1159,7 @@ impl eframe::App for GenesisApp {
                             ui.add_space(8.0);
                             self.draw_space_summary(ui);
                         }
+                        ViewMode::TechTree => self.draw_tech_side_panel(ui),
                         ViewMode::BodySurface => {
                             let b_idx = self.surface_body_idx;
                             let body_name = self
@@ -1457,8 +1283,10 @@ impl eframe::App for GenesisApp {
                                             (InspectorTab::Entity, "CITIZEN"),
                                             (InspectorTab::Language, "LEXICON"),
                                             (InspectorTab::Civilization, "SOCIETY"),
+                                            (InspectorTab::Tech, "TECH"),
                                             (InspectorTab::Space, "SPACE"),
                                             (InspectorTab::Events, "EVENTS"),
+                                            (InspectorTab::Chronicle, "CHRONICLE"),
                                         ] {
                                             if theme::tab(ui, self.inspector_tab == tab, label).clicked() {
                                                 self.inspector_tab = tab;
@@ -1493,6 +1321,17 @@ impl eframe::App for GenesisApp {
                                         }
                                     } else if let Some(fid) = self.selected_fauna_id {
                                         if let Some(snap) = self.sim.fauna.snapshot_by_id(fid) {
+                                            let idx = self
+                                                .sim
+                                                .fauna
+                                                .ids
+                                                .iter()
+                                                .position(|&id| id == fid)
+                                                .unwrap_or(usize::MAX);
+                                            let dossier = crate::sim::dossier::fauna_dossier(
+                                                &self.sim.fauna,
+                                                idx,
+                                            );
                                             let extras = inspector_panels::FaunaExtras::collect(
                                                 &self.sim.fauna,
                                                 &snap,
@@ -1501,6 +1340,7 @@ impl eframe::App for GenesisApp {
                                             inspector_panels::draw_fauna_dossier(
                                                 ui,
                                                 &snap,
+                                                &dossier,
                                                 &extras,
                                                 self.atlas.as_ref(),
                                                 self.anim_time,
@@ -1510,56 +1350,97 @@ impl eframe::App for GenesisApp {
                                             self.selected_fauna_id = None;
                                         }
                                     } else {
-                                        theme::empty_state(
-                                            ui,
-                                            "◈",
-                                            "NOTHING SELECTED",
-                                            "Zoom in and click a pixel-art citizen, animal, building or village on the map to inspect it here.",
-                                        );
-                                        ui.add_space(2.0);
-                                        ui.horizontal_wrapped(|ui| {
-                                            if theme::action_button(ui, "Zoom Village", theme::TEAL).clicked() {
-                                                if let Some(t) = self.sim.civ.tribes.first().cloned() {
-                                                    self.view_mode = ViewMode::EarthSurface;
-                                                    self.earth_center = Vec2::new(t.center_x, t.center_y);
-                                                    self.earth_zoom = ZoomTier::Settlement.zoom();
-                                                    self.selected_tribe_id = Some(t.id);
-                                                    self.inspector_tab = InspectorTab::Civilization;
-                                                }
-                                            }
-                                            if theme::action_button(ui, "Smartest Citizen", theme::GOLD).clicked() {
-                                                self.focus_smartest_being();
-                                            }
-                                        });
+                                        self.draw_inspector_overview(ui);
                                     }
 
-                                    ui.add_space(6.0);
-                                    ui.separator();
                                     if let Some((tx, ty)) = self.selected_tile {
+                                        ui.add_space(6.0);
                                         let idx = ty * GRID_W + tx;
-                                        theme::content_heading(ui, format!("Tile ({}, {})", tx, ty));
-                                        ui.label(format!(
-                                            "Biome: {}{}{}",
-                                            self.sim.planet.biome[idx].name(),
-                                            if self.sim.planet.river[idx] { " (River)" } else { "" },
-                                            if self.sim.planet.road[idx] >= 28 { " [Road]" } else { "" }
-                                        ));
-                                        ui.label(format!("Temp: {:.1} °C | Ore: {:.2}", self.sim.planet.temp[idx], self.sim.planet.ore[idx]));
-                                        ui.label(format!("Elev: {:.2} | Moist: {:.2} | Bio: {:.2}", self.sim.planet.elevation[idx], self.sim.planet.moisture[idx], self.sim.planet.biomass[idx]));
-                                        let col = sample_column(
-                                            &self.sim.planet,
-                                            tx,
-                                            ty,
-                                            SunLight::DEFAULT,
+                                        inspector_panels::card(
+                                            ui,
+                                            theme::GOLD,
+                                            &format!("Tile {}, {}", tx, ty),
+                                            |ui| {
+                                                theme::stat_row(
+                                                    ui,
+                                                    "Biome",
+                                                    &format!(
+                                                        "{}{}{}",
+                                                        self.sim.planet.biome[idx].name(),
+                                                        if self.sim.planet.river[idx] {
+                                                            " · River"
+                                                        } else {
+                                                            ""
+                                                        },
+                                                        if self.sim.planet.road[idx] >= 28 {
+                                                            " · Road"
+                                                        } else {
+                                                            ""
+                                                        }
+                                                    ),
+                                                    theme::GREEN,
+                                                );
+                                                theme::stat_row(
+                                                    ui,
+                                                    "Temperature",
+                                                    &format!("{:.1} °C", self.sim.planet.temp[idx]),
+                                                    theme::AMBER,
+                                                );
+                                                theme::stat_row(
+                                                    ui,
+                                                    "Ore",
+                                                    &format!("{:.2}", self.sim.planet.ore[idx]),
+                                                    theme::GOLD,
+                                                );
+                                                theme::stat_row(
+                                                    ui,
+                                                    "Elevation",
+                                                    &format!("{:.2}", self.sim.planet.elevation[idx]),
+                                                    theme::TEXT_DIM,
+                                                );
+                                                theme::stat_row(
+                                                    ui,
+                                                    "Moisture / biomass",
+                                                    &format!(
+                                                        "{:.2} / {:.2}",
+                                                        self.sim.planet.moisture[idx],
+                                                        self.sim.planet.biomass[idx]
+                                                    ),
+                                                    theme::TEAL,
+                                                );
+                                                let col = sample_column(
+                                                    &self.sim.planet,
+                                                    tx,
+                                                    ty,
+                                                    SunLight::DEFAULT,
+                                                );
+                                                theme::stat_row(
+                                                    ui,
+                                                    "Relief",
+                                                    &format!(
+                                                        "{} · {}",
+                                                        col.height_class.label(),
+                                                        col.relief.label()
+                                                    ),
+                                                    theme::VIOLET,
+                                                );
+                                                theme::stat_row(
+                                                    ui,
+                                                    "Slope S/E",
+                                                    &format!(
+                                                        "{} / {}",
+                                                        col.south.kind.label(),
+                                                        col.east.kind.label()
+                                                    ),
+                                                    theme::TEXT_DIM,
+                                                );
+                                            },
                                         );
-                                        ui.label(format!(
-                                            "2.5D: {} / {} | south {} | east {}",
-                                            col.height_class.label(),
-                                            col.relief.label(),
-                                            col.south.kind.label(),
-                                            col.east.kind.label(),
-                                        ));
-                                    } else {
+                                    } else if self.selected_being_id.is_none()
+                                        && self.selected_building_id.is_none()
+                                        && self.selected_fauna_id.is_none()
+                                    {
+                                        ui.add_space(4.0);
                                         theme::caption(
                                             ui,
                                             "Click the map to read soil, biome, ore and 2.5D relief for a single tile.",
@@ -1568,8 +1449,10 @@ impl eframe::App for GenesisApp {
                                 }
                                 InspectorTab::Language => self.draw_language_tab(ui),
                                 InspectorTab::Civilization => self.draw_civilization_tab(ui),
+                                InspectorTab::Tech => self.draw_tech_tab(ui),
                                 InspectorTab::Space => self.draw_space_summary(ui),
                                 InspectorTab::Events => self.draw_events_tab(ui),
+                                InspectorTab::Chronicle => self.draw_chronicle_tab(ui),
                             }
                         }
                     }
@@ -1593,11 +1476,16 @@ impl eframe::App for GenesisApp {
             .frame(egui::Frame::NONE.fill(Color32::from_rgb(6, 9, 16)))
             .show(ctx, |ui| {
                 let rect = ui.available_rect_before_wrap();
-                let response = ui.allocate_rect(rect, egui::Sense::click_and_drag());
-                match self.view_mode {
-                    ViewMode::SolarSystem => self.render_solar_system(ui, rect, &response),
-                    ViewMode::EarthSurface => self.render_earth_surface(ui, rect, &response),
-                    ViewMode::BodySurface => self.render_body_surface(ui, rect, &response),
+                if self.view_mode == ViewMode::TechTree {
+                    self.render_tech_tree(ui, rect);
+                } else {
+                    let response = ui.allocate_rect(rect, egui::Sense::click_and_drag());
+                    match self.view_mode {
+                        ViewMode::SolarSystem => self.render_solar_system(ui, rect, &response),
+                        ViewMode::EarthSurface => self.render_earth_surface(ui, rect, &response),
+                        ViewMode::BodySurface => self.render_body_surface(ui, rect, &response),
+                        ViewMode::TechTree => unreachable!(),
+                    }
                 }
             });
 
@@ -2218,35 +2106,50 @@ impl GenesisApp {
             || crate::sim::persistence::default_path()
                 .metadata()
                 .map(|m| m.is_file() && m.len() > 0)
-                .unwrap_or(false);
+                .unwrap_or(false)
+            || !self.menu_save_slots.is_empty();
 
         let mut start_new_world = false;
         let mut continue_world = false;
         let mut exit_app = false;
         let mut settings_open = self.menu_settings_open;
+        let mut saves_open = self.menu_saves_open;
+        let mut load_slot_request: Option<String> = None;
+        let settings_was_open = self.menu_settings_open;
 
         // Keyboard-first access. No text fields are focused on this screen, so
         // plain key presses are safe and discoverable from the card badges.
-        let (enter, c_key, s_key, escape) = ctx.input(|i| {
+        let (enter, c_key, l_key, s_key, escape) = ctx.input(|i| {
             (
                 i.key_pressed(egui::Key::Enter),
                 i.key_pressed(egui::Key::C),
+                i.key_pressed(egui::Key::L),
                 i.key_pressed(egui::Key::S),
                 i.key_pressed(egui::Key::Escape),
             )
         });
         let typing = ctx.wants_keyboard_input();
-        if enter && !settings_open && !typing {
+        if enter && !settings_open && !saves_open && !typing {
             start_new_world = true;
         }
-        if c_key && has_save && !settings_open && !typing {
+        if c_key && has_save && !settings_open && !saves_open && !typing {
             continue_world = true;
+        }
+        if l_key && !typing {
+            saves_open = !saves_open;
+            if saves_open {
+                settings_open = false;
+            }
         }
         if s_key && !typing {
             settings_open = !settings_open;
+            if settings_open {
+                saves_open = false;
+            }
         }
-        if escape && settings_open {
+        if escape && (settings_open || saves_open) {
             settings_open = false;
+            saves_open = false;
         }
 
         let menu_cfg = self.menu_cfg.clone();
@@ -2304,6 +2207,7 @@ impl GenesisApp {
                                                         left_w,
                                                         has_save,
                                                         &mut settings_open,
+                                                        &mut saves_open,
                                                         &mut start_new_world,
                                                         &mut continue_world,
                                                         &mut exit_app,
@@ -2318,7 +2222,10 @@ impl GenesisApp {
                                                 Vec2::new(right_w, 0.0),
                                                 egui::Layout::top_down(egui::Align::Min),
                                                 |ui| {
-                                                    if settings_open {
+                                                    if saves_open {
+                                                        load_slot_request = self
+                                                            .draw_menu_saves(ui, right_w, dense);
+                                                    } else if settings_open {
                                                         self.draw_menu_settings(ui, right_w);
                                                     } else {
                                                         self.draw_menu_world_preview(
@@ -2338,6 +2245,7 @@ impl GenesisApp {
                                                     single_w,
                                                     has_save,
                                                     &mut settings_open,
+                                                    &mut saves_open,
                                                     &mut start_new_world,
                                                     &mut continue_world,
                                                     &mut exit_app,
@@ -2346,7 +2254,10 @@ impl GenesisApp {
                                                     dense,
                                                 );
                                                 ui.add_space(12.0);
-                                                if settings_open {
+                                                if saves_open {
+                                                    load_slot_request =
+                                                        self.draw_menu_saves(ui, single_w, dense);
+                                                } else if settings_open {
                                                     self.draw_menu_settings(ui, single_w);
                                                 } else {
                                                     self.draw_menu_world_preview(
@@ -2366,11 +2277,30 @@ impl GenesisApp {
                     });
             });
 
+        let opened_saves =
+            saves_open && (!self.menu_saves_open || !self.menu_saves_loaded);
         self.menu_settings_open = settings_open;
+        self.menu_saves_open = saves_open;
+        if opened_saves {
+            self.refresh_save_slots();
+            if self.menu_save_name.trim().is_empty() {
+                self.menu_save_name = save_slots::suggest_name(self.sim.seed).to_string();
+            }
+            self.menu_save_confirm = None;
+        }
+        let menu_acted = settings_open != settings_was_open
+            || start_new_world
+            || continue_world
+            || exit_app;
+        if menu_acted {
+            self.audio.play(SoundId::UiClick);
+        }
         if exit_app {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
-        if continue_world {
+        if let Some(id) = load_slot_request {
+            self.load_save_slot(&id);
+        } else if continue_world {
             self.launch_world(false);
         } else if start_new_world {
             self.launch_world(true);
@@ -2638,6 +2568,32 @@ impl GenesisApp {
                 );
 
                 theme::hairline(ui);
+                theme::subheading(ui, "Audio", theme::GOLD);
+                ui.checkbox(&mut self.menu_cfg.audio_enabled, "Sound effects");
+                theme::setting_row(
+                    ui,
+                    "Master volume",
+                    &format!("{:.0}%", self.menu_cfg.audio_volume * 100.0),
+                    theme::GOLD,
+                );
+                ui.add(
+                    egui::Slider::new(&mut self.menu_cfg.audio_volume, 0.0..=1.0)
+                        .show_value(false),
+                );
+                ui.checkbox(
+                    &mut self.menu_cfg.ambient_audio,
+                    "Ambient wind & birds (low volume)",
+                );
+                theme::caption(
+                    ui,
+                    if self.audio.available() {
+                        "All sounds are synthesized at runtime from sine and noise oscillators — no audio files."
+                    } else {
+                        "No audio device detected: the game stays silent, and these settings are remembered for next time."
+                    },
+                );
+
+                theme::hairline(ui);
                 theme::subheading(ui, "Procedural seed", theme::GOLD);
                 theme::setting_row(
                     ui,
@@ -2693,8 +2649,267 @@ impl GenesisApp {
 
         self.menu_cfg.normalize();
         if self.menu_cfg != before {
+            self.apply_audio_settings();
             self.persist_menu_settings();
         }
+    }
+
+    /// Full save-archive panel: name entry, newest-first slot cards, explicit
+    /// load/overwrite/delete actions and two-click confirmations. Returns a
+    /// slot id when the player asked to load one; the caller applies it after
+    /// the UI closure so the world swap happens at a clean boundary.
+    fn draw_menu_saves(&mut self, ui: &mut egui::Ui, width: f32, dense: bool) -> Option<String> {
+        let pad = if dense { 10.0 } else { 14.0 };
+        let inner_w = (width - pad * 2.0).max(300.0);
+        let slots = self.menu_save_slots.clone();
+        let mut load_request: Option<String> = None;
+        let mut action: Option<SavePanelAction> = None;
+
+        egui::Frame::NONE
+            .fill(Color32::from_rgba_unmultiplied(9, 15, 27, 243))
+            .stroke(Stroke::new(1.1, theme::STROKE))
+            .corner_radius(egui::CornerRadius::same(6))
+            .inner_margin(egui::Margin::same(pad as i8))
+            .show(ui, |ui| {
+                ui.set_width(inner_w);
+                menu_panel_header(
+                    ui,
+                    "SAVE ARCHIVE",
+                    &format!("{} SLOTS", slots.len()),
+                    theme::VIOLET,
+                );
+                ui.spacing_mut().item_spacing.y = 5.0;
+
+                theme::subheading(ui, "Save current world", theme::GOLD);
+                if self.world_in_progress {
+                    ui.horizontal_wrapped(|ui| {
+                        slot_meta_chip(
+                            ui,
+                            "SEED",
+                            &seed_display(self.sim.seed),
+                            theme::GOLD,
+                        );
+                        slot_meta_chip(
+                            ui,
+                            "YEAR",
+                            &format!("{:.1}", self.sim.years()),
+                            theme::CYAN,
+                        );
+                        slot_meta_chip(
+                            ui,
+                            "POP",
+                            &fmt_thousands(self.sim.beings.len()),
+                            theme::TEAL,
+                        );
+                    });
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.menu_save_name)
+                            .hint_text("Name this world")
+                            .desired_width(ui.available_width()),
+                    );
+                    let save_btn = egui::Button::new(
+                        RichText::new("SAVE AS NEW SLOT")
+                            .font(theme::pixel_soft_font(7.8))
+                            .color(theme::TEXT),
+                    )
+                    .fill(theme::BG_CARD_HI)
+                    .stroke(Stroke::new(1.0, theme::GREEN.gamma_multiply(0.6)))
+                    .corner_radius(egui::CornerRadius::same(3));
+                    if ui
+                        .add_sized(Vec2::new(ui.available_width(), 27.0), save_btn)
+                        .clicked()
+                    {
+                        self.menu_save_confirm = None;
+                        action = Some(SavePanelAction::SaveNew);
+                    }
+                } else {
+                    theme::caption(
+                        ui,
+                        "Launch a new world or load a slot below to enable manual saving.",
+                    );
+                }
+
+                ui.add_space(4.0);
+                theme::hairline(ui);
+                ui.add_space(3.0);
+                ui.horizontal(|ui| {
+                    theme::subheading(ui, "Manual saves", theme::VIOLET);
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.label(
+                            RichText::new("NEWEST FIRST")
+                                .font(theme::pixel_soft_font(6.4))
+                                .color(theme::TEXT_FAINT),
+                        );
+                    });
+                });
+
+                if slots.is_empty() {
+                    theme::empty_state(
+                        ui,
+                        "◇",
+                        "NO MANUAL SAVES",
+                        "Return here after launching a world to archive it under a name.",
+                    );
+                } else {
+                    for slot in &slots {
+                        let is_current = self.current_slot.as_deref() == Some(slot.id.as_str());
+                        let confirming_overwrite = self.menu_save_confirm
+                            == Some(SaveConfirm::Overwrite(slot.id.clone()));
+                        let confirming_delete = self.menu_save_confirm
+                            == Some(SaveConfirm::Delete(slot.id.clone()));
+
+                        egui::Frame::NONE
+                            .fill(Color32::from_rgba_unmultiplied(14, 22, 39, 220))
+                            .stroke(Stroke::new(
+                                1.0,
+                                if is_current {
+                                    theme::GREEN.gamma_multiply(0.45)
+                                } else {
+                                    theme::STROKE_DIM
+                                },
+                            ))
+                            .corner_radius(egui::CornerRadius::same(4))
+                            .inner_margin(egui::Margin::symmetric(9, 7))
+                            .show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        RichText::new(theme::truncate_middle(&slot.name, 28))
+                                            .font(theme::pixel_soft_font(8.3))
+                                            .color(theme::TEXT),
+                                    )
+                                    .on_hover_text(&slot.name);
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            ui.label(
+                                                RichText::new(save_slots::format_saved_at(
+                                                    slot.saved_at,
+                                                ))
+                                                .font(egui::FontId::monospace(9.2))
+                                                .color(theme::TEXT_FAINT),
+                                            );
+                                            if is_current {
+                                                theme::badge(ui, "CURRENT", theme::GREEN);
+                                            }
+                                        },
+                                    );
+                                });
+                                ui.horizontal_wrapped(|ui| {
+                                    slot_meta_chip(
+                                        ui,
+                                        "SEED",
+                                        &seed_display(slot.seed),
+                                        theme::GOLD,
+                                    );
+                                    slot_meta_chip(
+                                        ui,
+                                        "YEAR",
+                                        &format!("{:.1}", slot.year),
+                                        theme::CYAN,
+                                    );
+                                    slot_meta_chip(
+                                        ui,
+                                        "POP",
+                                        &fmt_thousands(slot.population),
+                                        theme::TEAL,
+                                    );
+                                    slot_meta_chip(
+                                        ui,
+                                        "SIZE",
+                                        &format!("{:.1} MB", slot.bytes as f64 / 1_048_576.0),
+                                        theme::TEXT_FAINT,
+                                    );
+                                });
+                                ui.add_space(3.0);
+                                ui.horizontal_wrapped(|ui| {
+                                    if menu_small_button(ui, "LOAD", theme::BLUE).clicked() {
+                                        self.menu_save_confirm = None;
+                                        load_request = Some(slot.id.clone());
+                                    }
+                                    if self.world_in_progress {
+                                        let label = if confirming_overwrite {
+                                            "CONFIRM OVERWRITE"
+                                        } else {
+                                            "OVERWRITE"
+                                        };
+                                        if menu_small_button(ui, label, theme::GOLD).clicked() {
+                                            if confirming_overwrite {
+                                                self.menu_save_confirm = None;
+                                                action = Some(SavePanelAction::Overwrite(
+                                                    slot.id.clone(),
+                                                ));
+                                            } else {
+                                                self.menu_save_confirm = Some(
+                                                    SaveConfirm::Overwrite(slot.id.clone()),
+                                                );
+                                            }
+                                        }
+                                    }
+                                    let delete_label = if confirming_delete {
+                                        "CONFIRM DELETE"
+                                    } else {
+                                        "DELETE"
+                                    };
+                                    if menu_small_button(ui, delete_label, theme::RED).clicked() {
+                                        if confirming_delete {
+                                            self.menu_save_confirm = None;
+                                            action =
+                                                Some(SavePanelAction::Delete(slot.id.clone()));
+                                        } else {
+                                            self.menu_save_confirm =
+                                                Some(SaveConfirm::Delete(slot.id.clone()));
+                                        }
+                                    }
+                                    if (confirming_overwrite || confirming_delete)
+                                        && menu_small_button(ui, "CANCEL", theme::TEXT_DIM)
+                                            .clicked()
+                                    {
+                                        self.menu_save_confirm = None;
+                                    }
+                                });
+                                if confirming_overwrite {
+                                    ui.label(
+                                        RichText::new(
+                                            "Replaces this slot with the current world state.",
+                                        )
+                                        .size(9.7)
+                                        .color(theme::AMBER),
+                                    );
+                                } else if confirming_delete {
+                                    ui.label(
+                                        RichText::new("This permanently removes the slot.")
+                                            .size(9.7)
+                                            .color(theme::RED),
+                                    );
+                                }
+                            });
+                        ui.add_space(4.0);
+                    }
+                }
+
+                if let Some((message, ok)) = &self.menu_save_status {
+                    ui.add_space(2.0);
+                    ui.label(
+                        RichText::new(message)
+                            .size(10.2)
+                            .color(if *ok { theme::GREEN } else { theme::RED }),
+                    );
+                }
+                ui.add_space(2.0);
+                theme::caption(
+                    ui,
+                    "The rolling autosave on the Command Deck stays separate from these named slots.",
+                );
+            });
+
+        match action {
+            Some(SavePanelAction::SaveNew) => self.save_new_slot(),
+            Some(SavePanelAction::Overwrite(id)) => self.overwrite_save_slot(&id),
+            Some(SavePanelAction::Delete(id)) => self.delete_save_slot(&id),
+            None => {}
+        }
+        load_request
     }
 
     fn draw_building_inspector(
@@ -2830,11 +3045,15 @@ impl GenesisApp {
     }
 
     fn draw_being_inspector(&mut self, ui: &mut egui::Ui, snap: &BeingSnapshot) {
+        let idx = self.sim.beings.index_of_id(snap.id).unwrap_or(usize::MAX);
+        let dossier =
+            crate::sim::dossier::being_dossier(&self.sim.beings, &self.sim.civ, idx);
         let extras = inspector_panels::BeingExtras::collect(&self.sim, snap);
         let mut follow = self.follow_selected_being;
         inspector_panels::draw_being_dossier(
             ui,
             snap,
+            &dossier,
             &extras,
             self.atlas.as_ref(),
             self.anim_time,
@@ -3163,6 +3382,496 @@ impl GenesisApp {
             snap.hair_color
         ));
             });
+    }
+
+    /// Living-citizen literacy for one village, matching the formula the
+    /// civilization tick uses for technology gating.
+    fn tribe_literacy(&self, tribe_id: u32) -> f32 {
+        let beings = &self.sim.beings;
+        let mut sum = 0.0f32;
+        let mut count = 0usize;
+        for i in 0..beings.len() {
+            if beings.tribe_id.get(i).copied().flatten() == Some(tribe_id) {
+                sum += beings.education_level.get(i).copied().unwrap_or(0.0);
+                count += 1;
+            }
+        }
+        if count == 0 {
+            0.15
+        } else {
+            (0.15 + (sum / count as f32) * 0.85).clamp(0.0, 1.0)
+        }
+    }
+
+    fn tech_focus_snapshot(&self) -> Option<TechFocusSnapshot> {
+        let idx = self.sim.civ.research_focus_index(self.selected_tribe_id)?;
+        let tribe = self.sim.civ.tribes.get(idx)?;
+        let literacy = self.tribe_literacy(tribe.id);
+        let ctx = tribe.tech_context(literacy);
+        let target = tribe.tech.research_target();
+        let active = tribe.tech.active_research(&ctx);
+        let target_progress = target
+            .map(|id| tribe.tech.progress_fraction(id))
+            .unwrap_or(0.0);
+        let target_missing = target
+            .map(|id| {
+                tribe
+                    .tech
+                    .missing(id, &ctx)
+                    .iter()
+                    .map(|r| r.describe())
+                    .collect()
+            })
+            .unwrap_or_default();
+        let mut ready = Vec::new();
+        let mut waiting = Vec::new();
+        let mut locked_count = 0usize;
+        for id in TechId::ALL {
+            if tribe.tech.is_complete(id) {
+                continue;
+            }
+            if tribe.tech.can_target(id, &ctx) {
+                let missing = tribe.tech.missing(id, &ctx);
+                if missing.is_empty() {
+                    ready.push(id);
+                } else {
+                    waiting.push((
+                        id,
+                        missing
+                            .iter()
+                            .take(2)
+                            .map(|r| r.describe())
+                            .collect::<Vec<_>>()
+                            .join("; "),
+                    ));
+                }
+            } else {
+                locked_count += 1;
+            }
+        }
+        Some(TechFocusSnapshot {
+            tribe_id: tribe.id,
+            name: tribe.name.clone(),
+            era: tribe.era,
+            completed: tribe.tech.completed_count(),
+            target,
+            active,
+            target_progress,
+            target_missing,
+            ready,
+            waiting,
+            locked_count,
+        })
+    }
+
+    fn set_tech_target(&mut self, id: TechId) {
+        let Some(snapshot) = self.tech_focus_snapshot() else {
+            self.tech_notice = Some("No village exists to receive a research order.".into());
+            self.tech_notice_error = true;
+            return;
+        };
+        let literacy = self.tribe_literacy(snapshot.tribe_id);
+        match self
+            .sim
+            .civ
+            .set_player_research_target(Some(snapshot.tribe_id), id, literacy)
+        {
+            Ok(_) => {
+                self.tech_notice = Some(format!(
+                    "{} will now prioritise {}.",
+                    snapshot.name,
+                    id.name()
+                ));
+                self.tech_notice_error = false;
+            }
+            Err(err) => {
+                self.tech_notice = Some(err.describe());
+                self.tech_notice_error = true;
+            }
+        }
+    }
+
+    fn clear_tech_target(&mut self) {
+        let Some(snapshot) = self.tech_focus_snapshot() else {
+            return;
+        };
+        self.sim
+            .civ
+            .clear_player_research_target(Some(snapshot.tribe_id));
+        self.tech_notice = Some(format!(
+            "{} returned to automatic research selection.",
+            snapshot.name
+        ));
+        self.tech_notice_error = false;
+    }
+
+    fn render_tech_tree(&mut self, ui: &mut egui::Ui, rect: Rect) {
+        ui.painter().rect_filled(rect, 0.0, theme::BG_VOID);
+        let Some(idx) = self.sim.civ.research_focus_index(self.selected_tribe_id) else {
+            theme::empty_state(
+                ui,
+                "◈",
+                "NO VILLAGE TO RESEARCH",
+                "Technology is owned by a real settlement. Once eight or more citizens settle, open this screen to steer their programme.",
+            );
+            return;
+        };
+        let tribe = &self.sim.civ.tribes[idx];
+        let literacy = self.tribe_literacy(tribe.id);
+        let ctx = tribe.tech_context(literacy);
+        let notice = self.tech_notice.clone();
+        let notice_error = self.tech_notice_error;
+        let action = tech_tree::show(
+            ui,
+            &mut self.tech_tree,
+            tech_tree::TechTreeView {
+                tribe,
+                ctx: &ctx,
+                notice: notice.as_deref(),
+                notice_error,
+            },
+        );
+        if action.clear_target {
+            self.clear_tech_target();
+        }
+        if let Some(id) = action.set_target {
+            self.set_tech_target(id);
+        }
+    }
+
+    fn draw_tech_side_panel(&mut self, ui: &mut egui::Ui) {
+        let Some(snapshot) = self.tech_focus_snapshot() else {
+            theme::empty_state(
+                ui,
+                "◈",
+                "NO VILLAGE",
+                "Research targets belong to a settlement. Wait for a village to form.",
+            );
+            return;
+        };
+        let mut wanted: Option<TechId> = None;
+        let mut clear = false;
+
+        theme::content_heading_accent(ui, "Research Directorate", theme::GOLD);
+        ui.label(
+            RichText::new(format!(
+                "{} · {} · {}/{} technologies",
+                snapshot.name,
+                snapshot.era.name(),
+                snapshot.completed,
+                TechId::COUNT
+            ))
+            .size(11.2)
+            .color(theme::TEXT_DIM),
+        );
+        ui.add_space(4.0);
+
+        if let Some(target) = snapshot.target {
+            theme::subheading(ui, "Player target", theme::GOLD);
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(target.name()).size(13.0).strong().color(theme::GOLD));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if theme::action_button(ui, "Auto", theme::AMBER).clicked() {
+                        clear = true;
+                    }
+                });
+            });
+            ui.add(
+                egui::ProgressBar::new(snapshot.target_progress)
+                    .text(format!("{:.0}%", snapshot.target_progress * 100.0)),
+            );
+            if snapshot.target_missing.is_empty() {
+                ui.colored_label(theme::GREEN, "All requirements met — progressing.");
+            } else {
+                for line in snapshot.target_missing.iter().take(4) {
+                    ui.colored_label(theme::AMBER, format!("• {}", line));
+                }
+            }
+        } else {
+            theme::subheading(ui, "Automatic research", theme::TEXT_FAINT);
+            if let Some(active) = snapshot.active {
+                ui.label(RichText::new(active.name()).size(12.4).color(theme::CYAN));
+                ui.small(active.node().description);
+            } else {
+                ui.small("All technologies complete.");
+            }
+            theme::caption(
+                ui,
+                "Pick any available node on the tree to give this village a priority.",
+            );
+        }
+
+        ui.add_space(6.0);
+        theme::subheading(ui, "Available now", theme::GREEN);
+        if snapshot.ready.is_empty() {
+            ui.small("No programme is fully ready; institutions or materials are still missing.");
+        }
+        for id in snapshot.ready.iter().take(8) {
+            let label = format!("{}  ·  {:.0} RP", id.name(), id.node().cost);
+            if theme::action_button(ui, &label, theme::GREEN).clicked() {
+                wanted = Some(*id);
+            }
+        }
+
+        ui.add_space(5.0);
+        theme::subheading(ui, "Reachable, waiting on institutions", theme::AMBER);
+        if snapshot.waiting.is_empty() {
+            ui.small("Nothing is waiting on a school, lab, workshop or materials.");
+        }
+        for (id, missing) in snapshot.waiting.iter().take(5) {
+            ui.label(RichText::new(id.name()).size(11.4).color(theme::TEXT_DIM));
+            ui.small(missing);
+        }
+        ui.add_space(3.0);
+        ui.small(format!(
+            "{} nodes are still locked by DAG prerequisites or their era gate.",
+            snapshot.locked_count
+        ));
+
+        ui.add_space(8.0);
+        ui.horizontal_wrapped(|ui| {
+            if theme::action_button(ui, "Back to Map", theme::CYAN).clicked() {
+                self.view_mode = ViewMode::EarthSurface;
+            }
+            if theme::action_button(ui, "Open Tech Tree", theme::GOLD).clicked() {
+                self.view_mode = ViewMode::TechTree;
+                self.tech_notice = None;
+                self.tech_tree.reset();
+            }
+        });
+
+        if let Some(id) = wanted {
+            self.set_tech_target(id);
+        }
+        if clear {
+            self.clear_tech_target();
+        }
+    }
+
+    fn draw_tech_tab(&mut self, ui: &mut egui::Ui) {
+        let Some(snapshot) = self.tech_focus_snapshot() else {
+            theme::empty_state(
+                ui,
+                "◈",
+                "NO VILLAGE",
+                "Wait for a settlement to form before steering research.",
+            );
+            return;
+        };
+        let mut wanted: Option<TechId> = None;
+        let mut clear = false;
+
+        theme::content_heading(ui, "Technology & Research");
+        ui.label(
+            RichText::new(format!(
+                "{} · Era {} · {}/{} complete",
+                snapshot.name,
+                snapshot.era.name(),
+                snapshot.completed,
+                TechId::COUNT
+            ))
+            .size(11.4)
+            .color(theme::TEXT_DIM),
+        );
+
+        if let Some(target) = snapshot.target {
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                theme::badge(ui, "PLAYER TARGET", theme::GOLD);
+                ui.label(RichText::new(target.name()).size(12.2).color(theme::GOLD));
+            });
+            ui.add(
+                egui::ProgressBar::new(snapshot.target_progress)
+                    .text(format!("{:.0}%", snapshot.target_progress * 100.0)),
+            );
+            if snapshot.target_missing.is_empty() {
+                ui.colored_label(theme::GREEN, "Requirements met.");
+            } else {
+                for line in snapshot.target_missing.iter().take(3) {
+                    ui.small(format!("• {}", line));
+                }
+            }
+            if theme::action_button(ui, "Clear Target / Auto Research", theme::AMBER).clicked() {
+                clear = true;
+            }
+        } else if let Some(active) = snapshot.active {
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                theme::badge(ui, "AUTO RESEARCH", theme::CYAN);
+                ui.label(RichText::new(active.name()).size(12.2).color(theme::CYAN));
+            });
+            ui.small(active.node().description);
+        }
+
+        ui.add_space(6.0);
+        theme::subheading(ui, "Available now", theme::GREEN);
+        for id in snapshot.ready.iter().take(6) {
+            if theme::action_button(
+                ui,
+                &format!("Target {}", id.name()),
+                theme::TEAL,
+            )
+            .clicked()
+            {
+                wanted = Some(*id);
+            }
+        }
+        if snapshot.ready.is_empty() {
+            ui.small("Nothing fully ready right now.");
+        }
+
+        ui.add_space(4.0);
+        theme::subheading(ui, "Waiting on institutions", theme::AMBER);
+        for (id, missing) in snapshot.waiting.iter().take(3) {
+            ui.small(format!("{} — {}", id.name(), missing));
+        }
+        if snapshot.waiting.is_empty() {
+            ui.small("No reachable programme is waiting on buildings.");
+        }
+
+        ui.add_space(6.0);
+        if theme::action_button(ui, "Open Interactive Tech Tree", theme::GOLD).clicked() {
+            self.view_mode = ViewMode::TechTree;
+            self.tech_notice = None;
+            self.tech_tree.reset();
+        }
+        ui.add_space(2.0);
+        theme::caption(
+            ui,
+            "The full tree shows every prerequisite, era gate, cost and unlock. Locked nodes explain exactly what is missing.",
+        );
+
+        if let Some(id) = wanted {
+            self.set_tech_target(id);
+        }
+        if clear {
+            self.clear_tech_target();
+        }
+    }
+
+    /// Empty-inspector dashboard. Instead of a lone "nothing selected" box,
+    /// the rail summarizes the living world, offers the four common camera
+    /// actions and lists the latest real chronicle entries, so an idle
+    /// inspector still reads as a finished scientific instrument.
+    fn draw_inspector_overview(&mut self, ui: &mut egui::Ui) {
+        let seed = self.sim.seed;
+        let time = inspector_panels::format_year_day(self.sim.elapsed_days);
+        let citizens = self.sim.beings.len();
+        let wildlife = self.sim.fauna.herbivore_count + self.sim.fauna.predator_count;
+        let era = self
+            .sim
+            .civ
+            .tribes
+            .iter()
+            .max_by_key(|t| t.member_count)
+            .map(|t| t.era.name())
+            .unwrap_or("Pre-settlement");
+        let villages = self.sim.civ.tribes.len();
+        let structures: usize = self.sim.civ.tribes.iter().map(|t| t.buildings.len()).sum();
+        let consensus = self.sim.beings.language_tracker.consensus_score * 100.0;
+        let launches = self.sim.space.total_launches;
+        let colonies = self.sim.space.colonies.len();
+
+        inspector_panels::card(ui, theme::CYAN, "World Summary", |ui| {
+            theme::stat_row(ui, "Seed", &seed.to_string(), theme::GOLD);
+            theme::stat_row(ui, "Time", &time, theme::TEXT);
+            theme::stat_row(ui, "Citizens", &fmt_thousands(citizens), theme::GREEN);
+            theme::stat_row(ui, "Wildlife", &fmt_thousands(wildlife), theme::TEAL);
+            theme::stat_row(ui, "Era", era, theme::VIOLET);
+            theme::stat_row(
+                ui,
+                "Villages",
+                &format!("{} · {} structures", villages, structures),
+                theme::AMBER,
+            );
+            theme::stat_row(
+                ui,
+                "Language consensus",
+                &format!("{:.0}% shared", consensus),
+                theme::CYAN,
+            );
+            theme::stat_row(
+                ui,
+                "Launches",
+                &format!("{} · {} colonies", launches, colonies),
+                theme::BLUE,
+            );
+        });
+
+        ui.add_space(6.0);
+        inspector_panels::card(ui, theme::TEAL, "Quick Actions", |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = Vec2::new(5.0, 5.0);
+                if theme::action_button(ui, "Smartest Citizen", theme::GOLD).clicked() {
+                    self.focus_smartest_being();
+                }
+                if theme::action_button(ui, "Zoom Village", theme::TEAL).clicked() {
+                    if let Some(t) = self.sim.civ.tribes.first().cloned() {
+                        self.view_mode = ViewMode::EarthSurface;
+                        self.earth_center = Vec2::new(t.center_x, t.center_y);
+                        self.earth_zoom = ZoomTier::Settlement.zoom();
+                        self.selected_tribe_id = Some(t.id);
+                        self.inspector_tab = InspectorTab::Civilization;
+                    }
+                }
+                if theme::action_button(ui, "Deep Zoom Interior", theme::VIOLET).clicked() {
+                    self.focus_deep_interior();
+                }
+            });
+            ui.checkbox(&mut self.follow_selected_being, "Follow camera")
+                .on_hover_text("Keep the camera locked on the selected citizen or animal.");
+        });
+
+        let mut entries =
+            inspector_panels::chronicle_from_log(self.sim.civ.event_log.iter(), "Society");
+        entries.extend(
+            self.sim
+                .hazards
+                .event_log
+                .iter()
+                .map(|ev| inspector_panels::ChronicleEntry {
+                    year: ev.year,
+                    source: "Hazards",
+                    text: ev.message.clone(),
+                }),
+        );
+        entries.extend(inspector_panels::chronicle_from_log(
+            self.sim.space.space_log.iter(),
+            "Space",
+        ));
+        let recent = inspector_panels::recent_chronicle(entries, 6);
+
+        ui.add_space(6.0);
+        inspector_panels::card(ui, theme::AMBER, "Recent Chronicle", |ui| {
+            if recent.is_empty() {
+                theme::caption(ui, "No events recorded yet — the timeline is still young.");
+            } else {
+                for entry in &recent {
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(entry.line()).size(10.4).color(theme::TEXT_DIM),
+                        )
+                        .wrap(),
+                    );
+                }
+            }
+        });
+
+        ui.add_space(6.0);
+        inspector_panels::card(ui, theme::BLUE, "How to Inspect", |ui| {
+            theme::caption(
+                ui,
+                "Click a citizen, animal, building or village for a full dossier with portrait.",
+            );
+            theme::caption(
+                ui,
+                "Click open ground to read biome, temperature, ore and 2.5D relief for that tile.",
+            );
+            theme::caption(
+                ui,
+                "Lexicon, Society, Space and Events stay live above while the world runs.",
+            );
+        });
     }
 
     fn draw_language_tab(&self, ui: &mut egui::Ui) {
@@ -3813,6 +4522,16 @@ impl GenesisApp {
             }
         }
         ui.add_space(10.0);
+    }
+
+    fn draw_chronicle_tab(&mut self, ui: &mut egui::Ui) {
+        remnants_panel::show(
+            ui,
+            &self.sim,
+            &mut self.chronicle_filter,
+            &mut self.chronicle_search,
+            &mut self.show_remnants,
+        );
     }
 
     fn draw_events_tab(&self, ui: &mut egui::Ui) {
@@ -4759,6 +5478,10 @@ impl GenesisApp {
             }
         }
 
+        if self.show_remnants {
+            remnants_panel::draw_remnant_markers(&painter, &self.sim, map_rect, self.earth_zoom);
+        }
+
         if response.clicked() {
             if let Some(cp) = response.interact_pointer_pos() {
                 let wx = ((cp.x - map_rect.left()) / self.earth_zoom).rem_euclid(GRID_W as f32);
@@ -5547,11 +6270,21 @@ fn menu_small_button(ui: &mut egui::Ui, label: &str, accent: Color32) -> egui::R
     .on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
+/// Compact `LABEL value` read-out used by save-slot cards.
+fn slot_meta_chip(ui: &mut egui::Ui, label: &str, value: &str, color: Color32) {
+    ui.label(
+        RichText::new(format!("{label} {value}"))
+            .font(egui::FontId::monospace(9.4))
+            .color(color),
+    );
+}
+
 fn menu_nav_card(
     ui: &mut egui::Ui,
     width: f32,
     has_save: bool,
     settings_open: &mut bool,
+    saves_open: &mut bool,
     start_new: &mut bool,
     cont: &mut bool,
     exit_app: &mut bool,
@@ -5619,6 +6352,36 @@ fn menu_nav_card(
                 *cont = true;
             }
 
+            let (slot_title, slot_desc) = if *saves_open {
+                (
+                    "Close Save Archive",
+                    "Return to the live world preview.",
+                )
+            } else {
+                (
+                    "Save / Load",
+                    "Archive full worlds under names, load, overwrite or delete slots.",
+                )
+            };
+            if menu_action_card(
+                ui,
+                card_w,
+                card_h,
+                MenuIcon::SaveSlots,
+                slot_title,
+                slot_desc,
+                "L",
+                theme::VIOLET,
+                true,
+            )
+            .clicked()
+            {
+                *saves_open = !*saves_open;
+                if *saves_open {
+                    *settings_open = false;
+                }
+            }
+
             let (set_title, set_desc) = if *settings_open {
                 ("Close Settings", "Return to the live world preview.")
             } else {
@@ -5641,6 +6404,9 @@ fn menu_nav_card(
             .clicked()
             {
                 *settings_open = !*settings_open;
+                if *settings_open {
+                    *saves_open = false;
+                }
             }
 
             if menu_action_card(
@@ -5983,6 +6749,47 @@ fn paint_menu_icon(p: &egui::Painter, rect: Rect, icon: MenuIcon, color: Color32
                 (2, 6),
                 (3, 6),
                 (2, 7),
+            ];
+        }
+        MenuIcon::SaveSlots => {
+            // Floppy disk: outer shell, top shutter notch, label band.
+            cells = &[
+                (1, 1),
+                (2, 1),
+                (3, 1),
+                (4, 1),
+                (5, 1),
+                (6, 1),
+                (1, 2),
+                (2, 2),
+                (5, 2),
+                (6, 2),
+                (1, 3),
+                (2, 3),
+                (3, 3),
+                (4, 3),
+                (5, 3),
+                (6, 3),
+                (1, 4),
+                (6, 4),
+                (1, 5),
+                (2, 5),
+                (3, 5),
+                (4, 5),
+                (5, 5),
+                (6, 5),
+                (1, 6),
+                (2, 6),
+                (3, 6),
+                (4, 6),
+                (5, 6),
+                (6, 6),
+                (1, 7),
+                (2, 7),
+                (3, 7),
+                (4, 7),
+                (5, 7),
+                (6, 7),
             ];
         }
         MenuIcon::Settings => {

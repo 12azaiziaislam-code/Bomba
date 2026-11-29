@@ -27,6 +27,7 @@ pub mod planet;
 pub mod planetary_map;
 pub mod prerequisites;
 pub mod proto_language;
+pub mod save_slots;
 pub mod social;
 pub mod solar_system;
 pub mod space;

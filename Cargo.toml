@@ -27,6 +27,7 @@ codegen-units = 16
 debug = false
 
 [dependencies]
+cpal = "0.18"
 eframe = "0.31"
 egui = "0.31"
 glam = "0.29"

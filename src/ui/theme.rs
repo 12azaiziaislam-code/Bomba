@@ -5,6 +5,10 @@
 //! Noto Naskh for Arabic and Noto Emoji for symbols. Keeping all of that in one
 //! module means the start menu and the in-game HUD cannot drift apart again.
 
+// This module is the shared design system: helpers land here before panels adopt
+// them, so allow unused items instead of warning on every new widget.
+#![allow(dead_code)]
+
 use eframe::egui::{
     self, Align, Color32, FontData, FontDefinitions, FontFamily, FontId, Margin, Response,
     RichText, Sense, Stroke, Ui, Vec2,
@@ -19,29 +23,50 @@ pub const ARABIC: &str = "arabic";
 // Palette
 // ---------------------------------------------------------------------------
 
-pub const BG_VOID: Color32 = Color32::from_rgb(4, 7, 14);
-pub const BG_PANEL: Color32 = Color32::from_rgb(9, 14, 25);
-pub const BG_PANEL_ALT: Color32 = Color32::from_rgb(12, 19, 33);
-pub const BG_CARD: Color32 = Color32::from_rgb(14, 22, 39);
-pub const BG_CARD_HI: Color32 = Color32::from_rgb(19, 31, 53);
-pub const BG_INSET: Color32 = Color32::from_rgb(6, 10, 18);
+// Background layers step up in even luminance so nested surfaces stay
+// readable: void < inset < panel < panel_alt < card < card_hovered.
+pub const BG_VOID: Color32 = Color32::from_rgb(5, 8, 16);
+pub const BG_PANEL: Color32 = Color32::from_rgb(10, 15, 27);
+pub const BG_PANEL_ALT: Color32 = Color32::from_rgb(13, 20, 35);
+pub const BG_CARD: Color32 = Color32::from_rgb(16, 25, 43);
+pub const BG_CARD_HI: Color32 = Color32::from_rgb(23, 36, 60);
+pub const BG_INSET: Color32 = Color32::from_rgb(7, 11, 20);
 
-pub const STROKE_DIM: Color32 = Color32::from_rgb(31, 45, 68);
-pub const STROKE: Color32 = Color32::from_rgb(47, 67, 98);
-pub const STROKE_HI: Color32 = Color32::from_rgb(83, 121, 168);
+pub const STROKE_DIM: Color32 = Color32::from_rgb(30, 44, 67);
+pub const STROKE: Color32 = Color32::from_rgb(52, 74, 107);
+pub const STROKE_HI: Color32 = Color32::from_rgb(96, 140, 190);
 
-pub const TEXT: Color32 = Color32::from_rgb(224, 233, 246);
-pub const TEXT_DIM: Color32 = Color32::from_rgb(146, 163, 188);
-pub const TEXT_FAINT: Color32 = Color32::from_rgb(98, 114, 138);
+pub const TEXT: Color32 = Color32::from_rgb(231, 239, 250);
+pub const TEXT_DIM: Color32 = Color32::from_rgb(154, 170, 194);
+pub const TEXT_FAINT: Color32 = Color32::from_rgb(106, 122, 146);
 
-pub const GOLD: Color32 = Color32::from_rgb(247, 205, 112);
-pub const CYAN: Color32 = Color32::from_rgb(112, 208, 245);
-pub const TEAL: Color32 = Color32::from_rgb(99, 224, 187);
-pub const GREEN: Color32 = Color32::from_rgb(116, 229, 151);
-pub const BLUE: Color32 = Color32::from_rgb(111, 166, 240);
-pub const VIOLET: Color32 = Color32::from_rgb(190, 146, 250);
-pub const AMBER: Color32 = Color32::from_rgb(240, 170, 82);
-pub const RED: Color32 = Color32::from_rgb(236, 112, 106);
+pub const GOLD: Color32 = Color32::from_rgb(250, 209, 116);
+pub const CYAN: Color32 = Color32::from_rgb(118, 214, 248);
+pub const TEAL: Color32 = Color32::from_rgb(104, 229, 192);
+pub const GREEN: Color32 = Color32::from_rgb(122, 232, 158);
+pub const BLUE: Color32 = Color32::from_rgb(118, 171, 244);
+pub const VIOLET: Color32 = Color32::from_rgb(195, 152, 252);
+pub const AMBER: Color32 = Color32::from_rgb(244, 176, 88);
+pub const RED: Color32 = Color32::from_rgb(240, 120, 114);
+
+// ---------------------------------------------------------------------------
+// Design tokens: one 4px spacing scale, one type scale, one corner scale.
+// ---------------------------------------------------------------------------
+
+pub const SPACE_1: f32 = 4.0;
+pub const SPACE_2: f32 = 8.0;
+pub const SPACE_3: f32 = 12.0;
+pub const SPACE_4: f32 = 16.0;
+
+pub const RADIUS_SM: u8 = 3;
+pub const RADIUS_MD: u8 = 4;
+pub const RADIUS_LG: u8 = 6;
+
+pub const FONT_MICRO: f32 = 8.0;
+pub const FONT_CAPTION: f32 = 10.4;
+pub const FONT_BODY: f32 = 11.4;
+pub const FONT_LABEL: f32 = 12.8;
+pub const FONT_TITLE: f32 = 14.2;
 
 // ---------------------------------------------------------------------------
 // Fonts
@@ -333,17 +358,257 @@ pub fn badge(ui: &mut Ui, text: &str, color: Color32) -> Response {
         .response
 }
 
+/// Label/value row. The label column is measured so long labels wrap onto a
+/// second line instead of being clipped by the right-aligned value.
 pub fn stat_row(ui: &mut Ui, label: &str, value: &str, color: Color32) {
-    ui.horizontal(|ui| {
-        ui.label(RichText::new(label).size(11.4).color(TEXT_DIM));
-        ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-            ui.label(
-                RichText::new(value)
-                    .font(egui::FontId::monospace(11.4))
-                    .color(color),
+    let value_font = egui::FontId::monospace(FONT_BODY);
+    let avail = ui.available_width();
+    let value_w = ui
+        .painter()
+        .layout_no_wrap(value.to_owned(), value_font.clone(), color)
+        .size()
+        .x
+        .min((avail * 0.62).max(48.0));
+    let label_w = (avail - value_w - SPACE_2).max(avail * 0.34);
+    ui.horizontal_top(|ui| {
+        ui.allocate_ui_with_layout(
+            Vec2::new(label_w, 0.0),
+            egui::Layout::top_down(Align::Min),
+            |ui| {
+                ui.add(
+                    egui::Label::new(RichText::new(label).size(FONT_BODY).color(TEXT_DIM))
+                        .wrap(),
+                );
+            },
+        );
+        ui.with_layout(egui::Layout::right_to_left(Align::Min), |ui| {
+            ui.add(
+                egui::Label::new(RichText::new(value).font(value_font).color(color)).wrap(),
             );
         });
     });
+}
+
+/// Three-argument convenience wrapper for `stat_row` that uses the primary text
+/// colour. Kept separate so the existing four-argument call sites still build.
+pub fn stat_row_plain(ui: &mut Ui, label: &str, value: &str) {
+    stat_row(ui, label, value, TEXT);
+}
+
+/// Full-width variant: label above, value below. Use for long values (sentence
+/// fragments, lists of names) where a side-by-side row would clip.
+pub fn stat_row_wide(ui: &mut Ui, label: &str, value: &str, color: Color32) {
+    ui.vertical(|ui| {
+        ui.add(
+            egui::Label::new(RichText::new(label).size(FONT_CAPTION).color(TEXT_FAINT)).wrap(),
+        );
+        ui.add_space(1.0);
+        ui.add(
+            egui::Label::new(RichText::new(value).size(FONT_BODY).color(color)).wrap(),
+        );
+    });
+}
+
+/// A framed dashboard section with an accent notch heading and uniform padding.
+/// Returns the frame response so callers can attach hover/scroll behaviour.
+pub fn section_card<R>(
+    ui: &mut Ui,
+    title: &str,
+    accent: Color32,
+    add_contents: impl FnOnce(&mut Ui) -> R,
+) -> egui::InnerResponse<R> {
+    egui::Frame::NONE
+        .fill(BG_CARD)
+        .stroke(Stroke::new(1.0, STROKE_DIM))
+        .corner_radius(egui::CornerRadius::same(RADIUS_LG))
+        .inner_margin(Margin::same(SPACE_3 as i8))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            let (rule, _) =
+                ui.allocate_exact_size(Vec2::new(ui.available_width(), 2.0), Sense::hover());
+            ui.painter().rect_filled(
+                egui::Rect::from_min_size(rule.min, Vec2::new(28.0, 2.0)),
+                egui::CornerRadius::same(1),
+                accent,
+            );
+            ui.painter().line_segment(
+                [rule.left_bottom(), rule.right_bottom()],
+                Stroke::new(1.0, STROKE_DIM),
+            );
+            ui.add_space(SPACE_2);
+            ui.horizontal(|ui| {
+                let (bar, _) = ui.allocate_exact_size(Vec2::new(3.0, 12.0), Sense::hover());
+                ui.painter().rect_filled(bar, 0.0, accent);
+                ui.add_space(SPACE_1);
+                ui.label(
+                    RichText::new(title.to_uppercase())
+                        .font(pixel_font(9.5))
+                        .color(TEXT),
+                );
+            });
+            ui.add_space(SPACE_1);
+            add_contents(ui)
+        })
+}
+
+/// Pill-shaped metadata chip. Same visual language as `badge` but with roomier
+/// proportions for values that sit inline with body text.
+pub fn chip(ui: &mut Ui, text: &str, color: Color32) -> Response {
+    egui::Frame::NONE
+        .fill(color.gamma_multiply(0.16))
+        .stroke(Stroke::new(1.0, color.gamma_multiply(0.60)))
+        .corner_radius(egui::CornerRadius::same(RADIUS_SM))
+        .inner_margin(Margin::symmetric(7, 3))
+        .show(ui, |ui| {
+            ui.label(RichText::new(text).size(FONT_CAPTION + 0.2).color(color));
+        })
+        .response
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+/// Red alert chip with the standard warning glyph.
+pub fn alert_chip(ui: &mut Ui, text: &str) -> Response {
+    chip(ui, &format!("\u{26A0} {text}"), RED)
+}
+
+/// Amber advisory chip, one step softer than `alert_chip`.
+pub fn warn_chip(ui: &mut Ui, text: &str) -> Response {
+    chip(ui, &format!("\u{26A0} {text}"), AMBER)
+}
+
+/// Dense toolbar button with an explicit selected state.
+pub fn toolbar_button(ui: &mut Ui, label: &str, active: bool) -> Response {
+    let (fill, stroke, text) = if active {
+        (
+            CYAN.gamma_multiply(0.18),
+            Stroke::new(1.0, CYAN.gamma_multiply(0.75)),
+            TEXT,
+        )
+    } else {
+        (BG_CARD, Stroke::new(1.0, STROKE_DIM), TEXT_DIM)
+    };
+    ui.add(
+        egui::Button::new(RichText::new(label).size(FONT_BODY).color(text))
+            .fill(fill)
+            .stroke(stroke)
+            .corner_radius(egui::CornerRadius::same(RADIUS_SM))
+            .min_size(Vec2::new(0.0, 22.0)),
+    )
+    .on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+/// Square glyph button for close/expand/step controls.
+pub fn icon_button(ui: &mut Ui, glyph: &str, tooltip: &str) -> Response {
+    ui.add(
+        egui::Button::new(RichText::new(glyph).size(12.0).color(TEXT_DIM))
+            .fill(BG_INSET)
+            .stroke(Stroke::new(1.0, STROKE_DIM))
+            .corner_radius(egui::CornerRadius::same(RADIUS_SM))
+            .min_size(Vec2::splat(22.0)),
+    )
+    .on_hover_text(tooltip)
+    .on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+/// Label + slider + unit on one row, with a quiet label column that wraps.
+pub fn slider_row<R: egui::emath::Numeric>(
+    ui: &mut Ui,
+    label: &str,
+    value: &mut R,
+    range: std::ops::RangeInclusive<R>,
+    unit: &str,
+) -> Response {
+    ui.horizontal(|ui| {
+        let label_w = 96.0_f32.min((ui.available_width() * 0.45).max(48.0));
+        ui.allocate_ui_with_layout(
+            Vec2::new(label_w, 0.0),
+            egui::Layout::top_down(Align::Min),
+            |ui| {
+                ui.add(
+                    egui::Label::new(RichText::new(label).size(11.2).color(TEXT_DIM)).wrap(),
+                );
+            },
+        );
+        ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+            let mut slider = egui::Slider::new(value, range).show_value(true);
+            if !unit.is_empty() {
+                slider = slider.suffix(format!(" {unit}"));
+            }
+            ui.add_sized(
+                Vec2::new(ui.available_width().max(72.0), 18.0),
+                slider,
+            )
+        })
+        .inner
+    })
+    .inner
+}
+
+/// Centred empty state with a title, explanation and caller-provided actions.
+pub fn empty_state_card(
+    ui: &mut Ui,
+    title: &str,
+    body: &str,
+    actions: impl FnOnce(&mut Ui),
+) -> Response {
+    egui::Frame::NONE
+        .fill(BG_INSET)
+        .stroke(Stroke::new(1.0, STROKE_DIM))
+        .corner_radius(egui::CornerRadius::same(RADIUS_LG))
+        .inner_margin(Margin::same(SPACE_3 as i8))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.vertical_centered(|ui| {
+                ui.label(RichText::new("\u{25C7}").size(18.0).color(STROKE_HI));
+                ui.add_space(SPACE_1);
+                ui.label(
+                    RichText::new(title)
+                        .size(FONT_LABEL)
+                        .strong()
+                        .color(TEXT_DIM),
+                );
+                ui.add_space(SPACE_1);
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(body).size(FONT_CAPTION).color(TEXT_FAINT),
+                    )
+                    .wrap(),
+                );
+                ui.add_space(SPACE_2);
+                actions(ui);
+            });
+        })
+        .response
+}
+
+/// Keycap used in shortcut hints, e.g. `kbd(ui, "F1")`.
+pub fn kbd(ui: &mut Ui, text: &str) -> Response {
+    egui::Frame::NONE
+        .fill(BG_PANEL_ALT)
+        .stroke(Stroke::new(1.0, STROKE))
+        .corner_radius(egui::CornerRadius::same(RADIUS_SM))
+        .inner_margin(Margin::symmetric(5, 1))
+        .show(ui, |ui| {
+            ui.label(
+                RichText::new(text)
+                    .font(pixel_soft_font(7.6))
+                    .color(TEXT_DIM),
+            );
+        })
+        .response
+}
+
+/// Group digits with commas. Pure helper so panels format counts identically.
+pub fn thousands(n: u64) -> String {
+    let digits = n.to_string();
+    let mut out = String::with_capacity(digits.len() + digits.len() / 3);
+    for (i, ch) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i) % 3 == 0 {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    out
 }
 
 /// A label/value row for a settings form. The value is right-aligned so the
@@ -472,6 +737,42 @@ mod tests {
     fn has_glyph(bytes: &[u8], ch: char) -> bool {
         let face = ttf_parser::Face::parse(bytes, 0).expect("font should parse");
         face.glyph_index(ch).is_some()
+    }
+
+    #[test]
+    fn thousands_groups_digits() {
+        assert_eq!(thousands(0), "0");
+        assert_eq!(thousands(42), "42");
+        assert_eq!(thousands(999), "999");
+        assert_eq!(thousands(1_000), "1,000");
+        assert_eq!(thousands(2_200), "2,200");
+        assert_eq!(thousands(1_234_567), "1,234,567");
+    }
+
+    #[test]
+    fn spacing_scale_is_4px_grid() {
+        for step in [SPACE_1, SPACE_2, SPACE_3, SPACE_4] {
+            assert_eq!(step % 4.0, 0.0);
+        }
+        assert!(SPACE_1 < SPACE_2 && SPACE_2 < SPACE_3 && SPACE_3 < SPACE_4);
+    }
+
+    #[test]
+    fn background_layers_increase_in_luminance() {
+        let lum = |c: Color32| 0.2126 * c.r() as f32 + 0.7152 * c.g() as f32 + 0.0722 * c.b() as f32;
+        assert!(lum(BG_VOID) < lum(BG_INSET));
+        assert!(lum(BG_INSET) < lum(BG_PANEL));
+        assert!(lum(BG_PANEL) < lum(BG_PANEL_ALT));
+        assert!(lum(BG_PANEL_ALT) < lum(BG_CARD));
+        assert!(lum(BG_CARD) < lum(BG_CARD_HI));
+    }
+
+    #[test]
+    fn text_contrast_is_legible_on_cards() {
+        let lum = |c: Color32| 0.2126 * c.r() as f32 + 0.7152 * c.g() as f32 + 0.0722 * c.b() as f32;
+        assert!((lum(TEXT) - lum(BG_CARD)).abs() > 100.0);
+        assert!((lum(TEXT_DIM) - lum(BG_CARD)).abs() > 50.0);
+        assert!((lum(TEXT_FAINT) - lum(BG_CARD)).abs() > 25.0);
     }
 
     #[test]

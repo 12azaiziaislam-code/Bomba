@@ -1,16 +1,18 @@
 use crate::sim::beings::BeingsWorld;
 use crate::sim::civilization::{
-    Building, BuildingKind, BuildingRoom, CitizenRole, CivilizationSystem, CultureStyle,
-    FurnitureKind, IndoorActivity, PublicEventKind, TechEra, TileRect, Tribe,
+    Building, BuildingKind, CitizenRole, CivilizationSystem, CultureStyle, FurnitureKind,
+    IndoorActivity, PublicEventKind, Room, TechEra, Tribe,
 };
 use crate::sim::espionage::SpyState;
 use crate::sim::fauna::{FaunaState, FaunaWorld, Species};
 use crate::sim::hazards::HazardsSystem;
 use crate::sim::language::CommContext;
 use crate::sim::planet::{Biome, Planet, GRID_H, GRID_W};
+use crate::sim::Simulation;
 use crate::sim::space::{OffworldBldKind, SpaceProgram};
 use crate::sim::terrain_25d::{
-    plan_columns, sample_column, SunLight, TerrainLayer, TerrainLod, TileView, YSortKey,
+    column_exposes_wall, plan_columns, sample_column, DepthKey, SunLight, TerrainColumn,
+    TerrainLod, TileView, WallDir, WorldKind,
 };
 use crate::sim::weather::WeatherSystem;
 use crate::ui::outfit_variants::{
@@ -21,13 +23,29 @@ use crate::ui::pixel_sprites::{
     SpriteFrame, WealthTier,
 };
 use eframe::egui::{self, Color32, Pos2, Rect, Stroke, Vec2};
+use std::cell::Cell;
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU32, Ordering};
 
 const UV_NORMAL: Rect = Rect::from_min_max(Pos2::new(0.0, 0.0), Pos2::new(1.0, 1.0));
 const UV_FLIP_X: Rect = Rect::from_min_max(Pos2::new(1.0, 0.0), Pos2::new(0.0, 1.0));
 
 const BUILDING_VOLUME_MIN_ZOOM: f32 = 4.5;
-const BUILDING_CUTAWAY_ZOOM: f32 = 1000.0;
+/// Deep-zoom entrance to the `ZoomTier::Interior` range. At and above this the
+/// finished 2.5D shell gives way to a plan-view cutaway, and only the selected
+/// building may open (see `draw_building_interiors`). Keeping both transitions
+/// on one constant guarantees the shell is gone before the interior is shown.
+const BUILDING_CUTAWAY_ZOOM: f32 = 48.0;
+/// Interior wall thickness in world tiles. Everything in the cutaway is
+/// expressed in tiles so the plan grows exactly with the camera.
+const INTERIOR_WALL_TILES: f32 = 0.11;
+/// Indoor occupant silhouette in world tiles, anchored at the sim's seat.
+/// There is deliberately no pixel clamp: it is `tiles * zoom` at every zoom.
+const INTERIOR_OCCUPANT_TILES: Vec2 = Vec2::new(0.62, 1.06);
+/// Hard render budget for one selected interior. The sim layouts are much
+/// smaller, but this keeps a malformed save from exploding a frame.
+const MAX_INTERIOR_FURNITURE: usize = 32;
+const MAX_INTERIOR_OCCUPANTS: usize = 48;
 const BUILDING_ROOF_TEXTURE_ZOOM: f32 = 5.6;
 const BUILDING_CHIMNEY_ZOOM: f32 = 6.0;
 const BUILDING_WINDOW_ZOOM: f32 = 7.5;
@@ -46,6 +64,32 @@ const VOLUME_BUILDING_KINDS: [BuildingKind; 8] = [
 /// Zoom at which the packed layer atlas becomes legible. Below this the
 /// legacy single-texture composite keeps the draw-call count flat.
 const LAYERED_HUMANOID_MIN_ZOOM: f32 = 6.0;
+
+// --- Unified depth compositing ---------------------------------------------
+//
+// Every world object uses `terrain_25d::world_key`. The app runs its passes in
+// a fixed order, so a pass re-paints already-drawn terrain geometry (walls,
+// trees) that is in front of the object it just drew. Re-painting is limited to
+// one tile of slack around the object and a hard tile count, so the repair cost
+// stays proportional to the object, not to the map.
+const DEPTH_REPAIR_MIN_ZOOM: f32 = 4.0;
+/// Hard cap on tiles sampled by one depth-repair pass (16x16).
+const MAX_DEPTH_REPAIR_TILES: usize = 256;
+
+thread_local! {
+    /// Sun used by the frame's terrain pass. The side-wall pass runs before the
+    /// structure/agent passes; the repair pass needs the same lighting so a
+    /// re-painted wall matches the wall it replaces pixel for pixel.
+    static FRAME_SUN: Cell<SunLight> = const { Cell::new(SunLight::DEFAULT) };
+}
+
+fn set_frame_sun(sun: SunLight) {
+    FRAME_SUN.with(|slot| slot.set(sun));
+}
+
+fn frame_sun() -> SunLight {
+    FRAME_SUN.with(Cell::get)
+}
 
 // --- Agent level of detail -------------------------------------------------
 //
@@ -442,6 +486,70 @@ fn mix_rgb(a: [u8; 3], b: [u8; 3], t: f32) -> Color32 {
     )
 }
 
+/// Deterministic vegetation placement for one tile. Shared by the vegetation
+/// pass and the depth-repair pass so a repaired tree is pixel-identical to the
+/// tree it replaces.
+fn tree_on_tile(planet: &Planet, tx: usize, ty: usize) -> Option<(Pos2, usize)> {
+    let idx = ty * GRID_W + tx;
+    let b = planet.biome[idx];
+    if !matches!(b, Biome::Forest | Biome::Taiga | Biome::Savanna)
+        || planet.river[idx]
+        || planet.road[idx] >= 25
+    {
+        return None;
+    }
+    let h = ((tx as u64).wrapping_mul(73856093) ^ (ty as u64).wrapping_mul(19349663)) & 63;
+    let threshold = if b == Biome::Savanna { 3 } else { 14 };
+    if h > threshold {
+        return None;
+    }
+    let ox = ((h % 3) as f32 - 1.0) * 0.28 + 0.5;
+    let oy = (((h / 3) % 3) as f32 - 1.0) * 0.28 + 0.5;
+    // Trunk base in tile space: the sprite grows up from this point.
+    let trunk = Pos2::new(tx as f32 + ox, ty as f32 + oy);
+    let tree_kind = match b {
+        Biome::Taiga => 1,
+        Biome::Savanna => 2,
+        _ => 0,
+    };
+    Some((trunk, tree_kind))
+}
+
+/// Shared depth key for a tree: contact line is the trunk base, elevation the
+/// tile it is rooted in.
+fn tree_depth_key(planet: &Planet, tx: usize, ty: usize, trunk: Pos2) -> DepthKey {
+    let id = (ty as u64).wrapping_mul(GRID_W as u64) + tx as u64;
+    crate::sim::terrain_25d::world_key(
+        WorldKind::Vegetation,
+        trunk.y,
+        planet.elevation[ty * GRID_W + tx],
+        id,
+    )
+}
+
+fn paint_tree(
+    painter: &egui::Painter,
+    atlas: &SpriteAtlas,
+    map_rect: Rect,
+    zoom: f32,
+    trunk: Pos2,
+    kind: usize,
+) {
+    contact_shadow(
+        painter,
+        ground_point(map_rect, trunk, zoom),
+        sprite_tiles::TREE,
+        zoom,
+        46,
+    );
+    painter.image(
+        atlas.trees[kind].id(),
+        tile_sprite_rect(map_rect, trunk, sprite_tiles::TREE, zoom),
+        UV_NORMAL,
+        Color32::WHITE,
+    );
+}
+
 pub fn draw_trees(
     painter: &egui::Painter,
     atlas: &SpriteAtlas,
@@ -466,44 +574,116 @@ pub fn draw_trees(
         painter, atlas, planet, map_rect, zoom, min_tx, max_tx, min_ty, max_ty,
     );
 
-    let tree_tiles = sprite_tiles::TREE;
+    // Trees share the unified depth key with walls, buildings and agents, so
+    // they sort back-to-front by trunk contact instead of tile row order.
+    let mut trees: Vec<(DepthKey, Pos2, usize)> = Vec::new();
     for ty in min_ty..=max_ty {
-        let row = ty * GRID_W;
         for tx in min_tx..=max_tx {
-            let idx = row + tx;
-            let b = planet.biome[idx];
-            if !matches!(b, Biome::Forest | Biome::Taiga | Biome::Savanna)
-                || planet.river[idx]
-                || planet.road[idx] >= 25
-            {
-                continue;
+            if let Some((trunk, kind)) = tree_on_tile(planet, tx, ty) {
+                trees.push((tree_depth_key(planet, tx, ty, trunk), trunk, kind));
             }
-            let h = ((tx as u64).wrapping_mul(73856093) ^ (ty as u64).wrapping_mul(19349663)) & 63;
-            let threshold = if b == Biome::Savanna { 3 } else { 14 };
-            if h > threshold {
-                continue;
+        }
+    }
+    trees.sort_by(|a, b| a.0.cmp(&b.0));
+
+    for (key, trunk, kind) in trees {
+        paint_tree(painter, atlas, map_rect, zoom, trunk, kind);
+        // A terrain wall between this tree and the camera must cover its trunk.
+        // The repair pass is bounded to the tree's own screen rect.
+        let rect = tile_sprite_rect(map_rect, trunk, sprite_tiles::TREE, zoom);
+        repaint_world_in_front(
+            painter,
+            atlas,
+            planet,
+            map_rect,
+            zoom,
+            key,
+            rect,
+            false,
+        );
+    }
+}
+
+/// Tile window sampled by one depth-repair pass. Returns `None` when the area
+/// is off-map, degenerate, or would exceed [`MAX_DEPTH_REPAIR_TILES`], which
+/// keeps the repair cost bounded no matter how large the caller's rectangle is.
+fn depth_repair_tiles(map_rect: Rect, zoom: f32, area: Rect) -> Option<TileView> {
+    if !zoom.is_finite() || zoom <= 0.0 {
+        return None;
+    }
+    let area = area.intersect(map_rect);
+    if area.width() <= 0.0 || area.height() <= 0.0 {
+        return None;
+    }
+    // One tile of slack: walls rise < 0.5 tile above their base, so a wall
+    // anchored more than a tile outside the object rect cannot overlap it.
+    let margin = zoom;
+    let tiles = TileView::from_screen(
+        map_rect.left(),
+        map_rect.top(),
+        zoom,
+        area.left() - margin,
+        area.top() - margin,
+        area.right() + margin,
+        area.bottom() + margin,
+    )?;
+    if tiles.width().saturating_mul(tiles.height()) > MAX_DEPTH_REPAIR_TILES {
+        return None;
+    }
+    Some(tiles)
+}
+
+/// Re-paint already-drawn terrain geometry that is in front of `behind`.
+///
+/// The app calls its passes in a fixed order (terrain, vegetation, structures,
+/// agents). When a later pass draws an object, anything from an earlier pass
+/// whose ground contact is further south must cover it. Walls are a handful of
+/// rects and a tree is one sprite, so re-painting only the occluders, clipped to
+/// the object rect, gives the same pixels as one globally sorted list without
+/// touching the expensive building/agent art.
+#[allow(clippy::too_many_arguments)]
+fn repaint_world_in_front(
+    painter: &egui::Painter,
+    atlas: &SpriteAtlas,
+    planet: &Planet,
+    map_rect: Rect,
+    zoom: f32,
+    behind: DepthKey,
+    area: Rect,
+    vegetation: bool,
+) {
+    if zoom < DEPTH_REPAIR_MIN_ZOOM || !TerrainLod::from_zoom(zoom).draws_side_walls() {
+        return;
+    }
+    let Some(tiles) = depth_repair_tiles(map_rect, zoom, area) else {
+        return;
+    };
+    let clip = area.intersect(map_rect);
+    if clip.width() <= 0.0 || clip.height() <= 0.0 {
+        return;
+    }
+    let clipped = painter.with_clip_rect(clip);
+    let sun = frame_sun();
+    for ty in tiles.min_y..tiles.max_y {
+        for tx in tiles.min_x..tiles.max_x {
+            // Cheap sun-independent exposure test first: most tiles have no
+            // wall at all, so the expensive column sample stays rare.
+            if column_exposes_wall(planet, tx, ty) {
+                let col = sample_column(planet, tx, ty, sun);
+                for dir in [WallDir::South, WallDir::East] {
+                    if crate::sim::terrain_25d::wall_key(&col, dir) > behind {
+                        paint_column_wall(&clipped, planet, &col, dir, map_rect, zoom);
+                    }
+                }
             }
-            let ox = ((h % 3) as f32 - 1.0) * 0.28 + 0.5;
-            let oy = (((h / 3) % 3) as f32 - 1.0) * 0.28 + 0.5;
-            // Trunk base in tile space: the sprite grows up from this point.
-            let trunk = Pos2::new(tx as f32 + ox, ty as f32 + oy);
-            let rect = tile_sprite_rect(map_rect, trunk, tree_tiles, zoom);
-            let tree_kind = match b {
-                Biome::Taiga => 1,
-                Biome::Savanna => 2,
-                _ => 0,
-            };
-            let tex = &atlas.trees[tree_kind];
-            contact_shadow(
-                painter,
-                ground_point(map_rect, trunk, zoom),
-                tree_tiles,
-                zoom,
-                46,
-            );
-            painter.image(tex.id(), rect, UV_NORMAL, Color32::WHITE);
-            // Snow overlays were covering entire trees as white triangles.
-            // Keep trees green until a proper layered snow cap is authored.
+            if vegetation {
+                if let Some((trunk, kind)) = tree_on_tile(planet, tx, ty) {
+                    let key = tree_depth_key(planet, tx, ty, trunk);
+                    if key > behind {
+                        paint_tree(&clipped, atlas, map_rect, zoom, trunk, kind);
+                    }
+                }
+            }
         }
     }
 }
@@ -638,6 +818,102 @@ fn shade_rgb(rgb: [u8; 3], light: f32) -> Color32 {
     )
 }
 
+/// Rise of a wall in screen px per unit of elevation drop, before clamping.
+const WALL_RISE_SCALE: f32 = 4.0;
+const WALL_SOUTH_MAX_TILE: f32 = 0.42;
+const WALL_EAST_MAX_TILE: f32 = 0.30;
+
+/// Screen rect of one visible wall of a sampled column, or `None` when the
+/// column does not expose that wall.
+fn wall_rect(col: &TerrainColumn, dir: WallDir, map_rect: Rect, tile_px: f32) -> Option<Rect> {
+    let (side, max_frac) = match dir {
+        WallDir::South => (col.south, WALL_SOUTH_MAX_TILE),
+        WallDir::East => (col.east, WALL_EAST_MAX_TILE),
+    };
+    if !side.exposed {
+        return None;
+    }
+    let x0 = map_rect.left() + col.x as f32 * tile_px;
+    let y0 = map_rect.top() + col.y as f32 * tile_px;
+    Some(match dir {
+        WallDir::South => {
+            let h = (side.drop * tile_px * WALL_RISE_SCALE).clamp(1.0, tile_px * max_frac);
+            Rect::from_min_size(
+                Pos2::new(x0, y0 + tile_px - h),
+                Vec2::new(tile_px, h),
+            )
+        }
+        WallDir::East => {
+            let w = (side.drop * tile_px * WALL_RISE_SCALE).clamp(1.0, tile_px * max_frac);
+            Rect::from_min_size(
+                Pos2::new(x0 + tile_px - w, y0),
+                Vec2::new(w, tile_px),
+            )
+        }
+    })
+}
+
+/// Colour of one wall, matching the terrain pass and the repair pass exactly.
+fn wall_colour(planet: &Planet, col: &TerrainColumn, dir: WallDir) -> Color32 {
+    use crate::sim::terrain_25d::SideKind;
+    let base = planet.biome[col.y * GRID_W + col.x].base_color();
+    let (side, shade) = match dir {
+        WallDir::South => (col.south, 0.86),
+        WallDir::East => (col.east, 0.78),
+    };
+    if side.kind == SideKind::Shoreline {
+        match dir {
+            WallDir::South => Color32::from_rgb(
+                (base[0] as f32 * 0.55 + 18.0) as u8,
+                (base[1] as f32 * 0.62 + 34.0) as u8,
+                (base[2] as f32 * 0.72 + 58.0) as u8,
+            ),
+            WallDir::East => Color32::from_rgb(
+                (base[0] as f32 * 0.50 + 14.0) as u8,
+                (base[1] as f32 * 0.58 + 30.0) as u8,
+                (base[2] as f32 * 0.70 + 52.0) as u8,
+            ),
+        }
+    } else {
+        shade_rgb(base, side.light * shade)
+    }
+}
+
+/// Paint the visible walls of one column. Returns the number of wall quads.
+fn paint_column_walls(
+    painter: &egui::Painter,
+    planet: &Planet,
+    col: &TerrainColumn,
+    map_rect: Rect,
+    tile_px: f32,
+) -> usize {
+    let mut walls = 0usize;
+    for dir in [WallDir::South, WallDir::East] {
+        if paint_column_wall(painter, planet, col, dir, map_rect, tile_px) {
+            walls += 1;
+        }
+    }
+    walls
+}
+
+/// Paint one wall of a column; `false` when that side is not exposed.
+fn paint_column_wall(
+    painter: &egui::Painter,
+    planet: &Planet,
+    col: &TerrainColumn,
+    dir: WallDir,
+    map_rect: Rect,
+    tile_px: f32,
+) -> bool {
+    match wall_rect(col, dir, map_rect, tile_px) {
+        Some(rect) => {
+            painter.rect_filled(rect, 0.0, wall_colour(planet, col, dir));
+            true
+        }
+        None => false,
+    }
+}
+
 /// 2.5D terrain pass: top-surface light/shadow plus extruded south/east walls.
 ///
 /// The base map texture already paints ground and water. This pass adds the
@@ -652,6 +928,7 @@ pub fn draw_terrain_25d(
     zoom: f32,
     sun: SunLight,
 ) -> Terrain25dStats {
+    set_frame_sun(sun);
     let lod = TerrainLod::from_zoom(zoom);
     let mut stats = Terrain25dStats {
         lod: Some(lod),
@@ -676,7 +953,6 @@ pub fn draw_terrain_25d(
     stats.stride = plan.stride;
     let tile_px = zoom.max(0.0001);
     let draw_walls = lod.draws_side_walls() && tile_px >= 4.0;
-    let wall_scale = 4.0;
 
     for &(tx, ty) in &plan.tiles {
         let col = sample_column(planet, tx, ty, sun);
@@ -699,43 +975,7 @@ pub fn draw_terrain_25d(
         }
 
         if draw_walls {
-            let base = planet.biome[ty * GRID_W + tx].base_color();
-            if col.south.exposed {
-                let h = (col.south.drop * zoom * wall_scale).clamp(1.0, tile_px * 0.42);
-                let wall = Rect::from_min_size(
-                    Pos2::new(x0, y0 + tile_px - h),
-                    Vec2::new(tile_px, h),
-                );
-                let colour = if col.south.kind == crate::sim::terrain_25d::SideKind::Shoreline {
-                    Color32::from_rgb(
-                        (base[0] as f32 * 0.55 + 18.0) as u8,
-                        (base[1] as f32 * 0.62 + 34.0) as u8,
-                        (base[2] as f32 * 0.72 + 58.0) as u8,
-                    )
-                } else {
-                    shade_rgb(base, col.south.light * 0.86)
-                };
-                painter.rect_filled(wall, 0.0, colour);
-                stats.walls += 1;
-            }
-            if col.east.exposed {
-                let w = (col.east.drop * zoom * wall_scale).clamp(1.0, tile_px * 0.30);
-                let wall = Rect::from_min_size(
-                    Pos2::new(x0 + tile_px - w, y0),
-                    Vec2::new(w, tile_px),
-                );
-                let colour = if col.east.kind == crate::sim::terrain_25d::SideKind::Shoreline {
-                    Color32::from_rgb(
-                        (base[0] as f32 * 0.50 + 14.0) as u8,
-                        (base[1] as f32 * 0.58 + 30.0) as u8,
-                        (base[2] as f32 * 0.70 + 52.0) as u8,
-                    )
-                } else {
-                    shade_rgb(base, col.east.light * 0.78)
-                };
-                painter.rect_filled(wall, 0.0, colour);
-                stats.walls += 1;
-            }
+            stats.walls += paint_column_walls(painter, planet, &col, map_rect, tile_px);
         }
     }
 
@@ -743,29 +983,24 @@ pub fn draw_terrain_25d(
     stats
 }
 
+/// Shared depth key for one building: the south edge of its footprint is the
+/// ground contact line the whole 2.5D silhouette is anchored to.
+pub fn building_depth_key(planet: &Planet, b: &Building) -> DepthKey {
+    crate::sim::terrain_25d::world_key(
+        WorldKind::Structure,
+        b.footprint.y as f32 + b.footprint.h as f32,
+        planet.elevation[planet.idx_at(b.x, b.y)],
+        b.id as u64,
+    )
+}
+
 /// Deterministic depth keys for buildings in one tribe. Used by
 /// `draw_villages_and_buildings` to keep occlusion stable frame to frame.
-pub fn building_depth_keys(
-    planet: &Planet,
-    buildings: &[Building],
-) -> Vec<(YSortKey, usize)> {
+pub fn building_depth_keys(planet: &Planet, buildings: &[Building]) -> Vec<(DepthKey, usize)> {
     buildings
         .iter()
         .enumerate()
-        .map(|(i, b)| {
-            let h = planet.elevation[planet.idx_at(b.x, b.y)];
-            (
-                crate::sim::terrain_25d::y_sort_key(
-                    TerrainLayer::Buildings,
-                    // Depth is the footprint's south edge: the ground contact
-                    // line that the whole 2.5D silhouette is anchored to.
-                    b.footprint.y as f32 + b.footprint.h as f32,
-                    h,
-                    b.id as u64,
-                ),
-                i,
-            )
-        })
+        .map(|(i, b)| (building_depth_key(planet, b), i))
         .collect()
 }
 
@@ -797,102 +1032,522 @@ pub fn draw_disasters(painter: &egui::Painter, hazards: &HazardsSystem, map_rect
     }
 }
 
-fn room_screen_rect(body: Rect, footprint: TileRect, room: &BuildingRoom) -> Rect {
-    let fw = footprint.w.max(1) as f32;
-    let fh = footprint.h.max(1) as f32;
-    let rel_x = (room.rect.x - footprint.x) as f32 / fw;
-    let rel_y = (room.rect.y - footprint.y) as f32 / fh;
-    let rel_w = room.rect.w.max(1) as f32 / fw;
-    let rel_h = room.rect.h.max(1) as f32 / fh;
-    Rect::from_min_max(
+// --- Selected-building cutaway interior -------------------------------------
+//
+// Everything below is expressed in *world tiles* (then multiplied by `zoom`),
+// never in fixed pixels. That keeps a room, a bed or a citizen aligned with the
+// footprint at every deep zoom instead of freezing at a screen-space size.
+
+fn cutaway_is_open(selected: Option<u32>, b: &Building, zoom: f32) -> bool {
+    selected == Some(b.id)
+        && zoom >= BUILDING_CUTAWAY_ZOOM
+        && b.construction_left <= 0.0
+        && b.is_operational()
+}
+
+fn interior_wall_width(zoom: f32) -> f32 {
+    INTERIOR_WALL_TILES * zoom
+}
+
+/// The plan floor: the authoritative footprint minus the wall ring. There is
+/// no percentage shrink or pixel clamp, so deep zoom always shows the whole
+/// reserved lot.
+fn interior_floor_rect(ground: Rect, zoom: f32) -> Rect {
+    ground.shrink(interior_wall_width(zoom))
+}
+
+fn interior_room_rect(floor: Rect, room: &Room) -> Rect {
+    let x = room.x.clamp(0.0, 1.0);
+    let y = room.y.clamp(0.0, 1.0);
+    let w = room.w.clamp(0.0, 1.0 - x);
+    let h = room.h.clamp(0.0, 1.0 - y);
+    Rect::from_min_size(
         Pos2::new(
-            body.left() + body.width() * rel_x.clamp(0.0, 1.0),
-            body.top() + body.height() * rel_y.clamp(0.0, 1.0),
+            floor.left() + floor.width() * x,
+            floor.top() + floor.height() * y,
         ),
-        Pos2::new(
-            body.left() + body.width() * (rel_x + rel_w).clamp(0.0, 1.0),
-            body.top() + body.height() * (rel_y + rel_h).clamp(0.0, 1.0),
+        Vec2::new(floor.width() * w, floor.height() * h),
+    )
+}
+
+fn clamp_span(value: f32, lo: f32, hi: f32) -> f32 {
+    if hi < lo {
+        (lo + hi) * 0.5
+    } else {
+        value.clamp(lo, hi)
+    }
+}
+
+fn indoor_occupant_size(zoom: f32) -> Vec2 {
+    sprite_px(INTERIOR_OCCUPANT_TILES, zoom)
+}
+
+/// Seat -> screen point. The simulation's `local_x/local_y` are normalised to
+/// the interior, and the point is snapped into the occupant's declared room and
+/// then the plan floor. The head is kept below the floor's north edge so an
+/// indoor citizen can never be drawn on top of the removed roof.
+fn indoor_occupant_center(floor: Rect, room: Rect, local: Pos2, size: Vec2) -> Pos2 {
+    let raw = Pos2::new(
+        floor.left() + local.x * floor.width(),
+        floor.top() + local.y * floor.height(),
+    );
+    let hw = size.x * 0.5;
+    let hh = size.y * 0.5;
+    let x = clamp_span(
+        raw.x,
+        (room.left() + hw).max(floor.left() + hw),
+        (room.right() - hw).min(floor.right() - hw),
+    );
+    let y = clamp_span(
+        raw.y,
+        (room.top() + hh).max(floor.top() + hh),
+        (room.bottom() - hh).min(floor.bottom() - hh),
+    );
+    Pos2::new(x, y)
+}
+
+/// Furniture footprint in tiles. The simulation stores a normalised anchor and
+/// a kind; the physical size belongs to the renderer, keyed by kind so a bed
+/// cannot be rendered as a chair-sized dot.
+fn furniture_tile_size(kind: FurnitureKind) -> Vec2 {
+    use FurnitureKind::*;
+    match kind {
+        Bed => Vec2::new(1.25, 0.68),
+        Cot => Vec2::new(1.05, 0.58),
+        Table => Vec2::new(1.00, 0.78),
+        Desk => Vec2::new(0.90, 0.58),
+        Bench => Vec2::new(1.10, 0.34),
+        Shelf => Vec2::new(0.80, 0.30),
+        Hearth => Vec2::new(0.85, 0.72),
+        Firepit => Vec2::new(0.80, 0.70),
+        CookingPot => Vec2::new(0.38, 0.38),
+        Anvil => Vec2::new(0.62, 0.46),
+        Workbench => Vec2::new(1.20, 0.62),
+        Loom => Vec2::new(0.80, 0.56),
+        Crate => Vec2::new(0.50, 0.50),
+        Blackboard => Vec2::new(1.30, 0.28),
+        HerbRack => Vec2::new(0.80, 0.30),
+        Counter => Vec2::new(1.35, 0.42),
+        Stage => Vec2::new(1.50, 0.80),
+        RocketCradle => Vec2::new(1.20, 1.50),
+        Plow => Vec2::new(1.10, 0.42),
+    }
+}
+
+fn furniture_center(floor: Rect, nx: f32, ny: f32, size: Vec2) -> Pos2 {
+    let hw = size.x * 0.5;
+    let hh = size.y * 0.5;
+    Pos2::new(
+        clamp_span(
+            floor.left() + nx.clamp(0.0, 1.0) * floor.width(),
+            floor.left() + hw,
+            floor.right() - hw,
+        ),
+        clamp_span(
+            floor.top() + ny.clamp(0.0, 1.0) * floor.height(),
+            floor.top() + hh,
+            floor.bottom() - hh,
         ),
     )
 }
 
-fn draw_building_interior(
-    painter: &egui::Painter,
-    atlas: &SpriteAtlas,
-    b: &Building,
-    beings: &BeingsWorld,
-    occupants: Option<&Vec<usize>>,
-    ground: Rect,
-    zoom: f32,
-) {
-    // The cutaway lives inside the reserved footprint, so rooms line up with
-    // the same world tiles the simulation uses.
-    let body = ground.shrink(ground.width().min(ground.height()) * 0.06);
-    painter.rect_filled(body, 1.5, Color32::from_rgb(68, 52, 40));
-    painter.rect_stroke(
-        body,
-        1.5,
-        Stroke::new(1.2, Color32::from_rgb(44, 32, 24)),
-        egui::StrokeKind::Inside,
-    );
+fn shade_color(c: Color32, factor: f32) -> Color32 {
+    let f = factor.clamp(0.0, 2.0);
+    Color32::from_rgb(
+        (c.r() as f32 * f).clamp(0.0, 255.0) as u8,
+        (c.g() as f32 * f).clamp(0.0, 255.0) as u8,
+        (c.b() as f32 * f).clamp(0.0, 255.0) as u8,
+    )
+}
 
-    for room in &b.rooms {
-        let rr = room_screen_rect(body, b.footprint, room);
-        let floor = match room.kind {
-            crate::sim::civilization::BuildingRoomKind::Living => Color32::from_rgb(126, 94, 68),
-            crate::sim::civilization::BuildingRoomKind::Storage => Color32::from_rgb(88, 76, 62),
-            crate::sim::civilization::BuildingRoomKind::Study
-            | crate::sim::civilization::BuildingRoomKind::Research => {
-                Color32::from_rgb(92, 104, 120)
-            }
-            crate::sim::civilization::BuildingRoomKind::Healing => Color32::from_rgb(110, 132, 118),
-            crate::sim::civilization::BuildingRoomKind::Trade => Color32::from_rgb(138, 112, 70),
-            crate::sim::civilization::BuildingRoomKind::Launch => Color32::from_rgb(96, 96, 106),
-            _ => Color32::from_rgb(116, 92, 70),
-        };
-        painter.rect_filled(rr.shrink(0.8), 0.0, floor);
-        painter.rect_stroke(
-            rr,
-            0.0,
-            Stroke::new(0.8, Color32::from_rgb(50, 38, 30)),
-            egui::StrokeKind::Inside,
-        );
+fn cutaway_wall_color(kind: BuildingKind) -> Color32 {
+    match kind {
+        BuildingKind::Hearth => Color32::from_rgb(112, 78, 52),
+        BuildingKind::Hut => Color32::from_rgb(108, 86, 60),
+        BuildingKind::House => Color32::from_rgb(124, 96, 70),
+        BuildingKind::Estate => Color32::from_rgb(136, 112, 88),
+        BuildingKind::FarmPlot => Color32::from_rgb(102, 88, 62),
+        BuildingKind::Barn => Color32::from_rgb(132, 74, 58),
+        BuildingKind::Clinic => Color32::from_rgb(116, 140, 128),
+        BuildingKind::Academy => Color32::from_rgb(108, 120, 142),
+        BuildingKind::Workshop => Color32::from_rgb(100, 98, 96),
+        BuildingKind::Lab => Color32::from_rgb(96, 110, 124),
+        BuildingKind::Market => Color32::from_rgb(148, 116, 72),
+        BuildingKind::Launchpad => Color32::from_rgb(104, 108, 120),
     }
+}
 
-    if zoom >= 6.0 {
-        if let Some(list) = occupants {
-            let mut room_counts = vec![0usize; b.rooms.len().max(1)];
-            for &idx in list {
-                if idx >= beings.len() {
-                    continue;
-                }
-                let ri = (beings.interior_room[idx] as usize).min(b.rooms.len().saturating_sub(1));
-                if b.rooms.is_empty() {
-                    break;
-                }
-                let slot = room_counts[ri];
-                room_counts[ri] += 1;
-                let rr = room_screen_rect(body, b.footprint, &b.rooms[ri]);
-                let col = slot % 3;
-                let row = slot / 3;
-                let p = Pos2::new(
-                    rr.left() + rr.width() * (col as f32 + 0.5) / 3.0,
-                    rr.top() + rr.height() * (row as f32 + 0.5) / 2.0,
-                );
-                let o_sz = Vec2::new(
-                    (zoom * 0.72).clamp(3.5, 10.0),
-                    (zoom * 1.0).clamp(5.0, 14.0),
-                );
-                let tex = atlas.humanoid_tex(beings.era[idx], beings.culture[idx], 0);
-                painter.image(
-                    tex.id(),
-                    Rect::from_center_size(p, o_sz),
-                    UV_NORMAL,
-                    Color32::from_white_alpha(235),
+/// Kind-specific furniture silhouettes. Each item costs at most a few small
+/// shapes and its size is the tile footprint above multiplied by zoom.
+fn draw_indoor_furniture(
+    painter: &egui::Painter,
+    center: Pos2,
+    kind: FurnitureKind,
+    size: Vec2,
+) {
+    use FurnitureKind::*;
+    let base = furniture_color(kind);
+    let dark = shade_color(base, 0.58);
+    let light = shade_color(base, 1.22);
+    let rect = Rect::from_center_size(center, size);
+    let leg_w = (size.x * 0.08).max(1.0);
+    match kind {
+        Bed | Cot => {
+            painter.rect_filled(rect, size.x * 0.06, dark);
+            painter.rect_filled(rect.shrink(size.y * 0.09), size.x * 0.05, base);
+            painter.rect_filled(
+                Rect::from_min_size(
+                    rect.min + Vec2::new(size.x * 0.07, size.y * 0.12),
+                    Vec2::new(size.x * 0.24, size.y * 0.52),
+                ),
+                1.0,
+                light,
+            );
+        }
+        Table | Desk | Counter | Workbench | Stage => {
+            let top = Rect::from_center_size(
+                Pos2::new(center.x, center.y - size.y * 0.12),
+                Vec2::new(size.x, size.y * 0.66),
+            );
+            painter.rect_filled(top, 1.0, base);
+            painter.rect_stroke(top, 1.0, Stroke::new(1.0, dark), egui::StrokeKind::Inside);
+            let leg_h = (size.y * 0.34).max(1.0);
+            for x in [top.left() + leg_w, top.right() - leg_w * 2.0] {
+                painter.rect_filled(
+                    Rect::from_min_size(
+                        Pos2::new(x, top.bottom() - 1.0),
+                        Vec2::new(leg_w, leg_h),
+                    ),
+                    0.0,
+                    dark,
                 );
             }
         }
+        Bench => {
+            painter.rect_filled(rect, 1.0, base);
+            painter.rect_filled(
+                Rect::from_min_size(
+                    Pos2::new(rect.left(), rect.top() - size.y * 0.55),
+                    Vec2::new(rect.width(), size.y * 0.34),
+                ),
+                1.0,
+                light,
+            );
+        }
+        Shelf | HerbRack => {
+            painter.rect_filled(rect, 1.0, dark);
+            for i in 0..2 {
+                let y = rect.top() + rect.height() * (0.28 + i as f32 * 0.40);
+                painter.line_segment(
+                    [
+                        Pos2::new(rect.left() + 1.0, y),
+                        Pos2::new(rect.right() - 1.0, y),
+                    ],
+                    Stroke::new((size.y * 0.14).max(1.0), base),
+                );
+            }
+            if kind == HerbRack {
+                for i in 0..3 {
+                    painter.circle_filled(
+                        Pos2::new(
+                            rect.left() + rect.width() * (0.22 + i as f32 * 0.28),
+                            rect.top() + rect.height() * 0.18,
+                        ),
+                        (size.y * 0.16).max(0.8),
+                        Color32::from_rgb(112, 200, 120),
+                    );
+                }
+            }
+        }
+        Hearth | Firepit => {
+            painter.circle_filled(center, size.x * 0.5, dark);
+            painter.circle_filled(center, size.x * 0.34, Color32::from_rgb(120, 58, 32));
+            painter.circle_filled(
+                center + Vec2::new(0.0, size.y * 0.05),
+                size.x * 0.20,
+                Color32::from_rgba_unmultiplied(255, 150, 60, 210),
+            );
+        }
+        CookingPot => {
+            painter.circle_filled(center, size.x * 0.5, dark);
+            painter.circle_filled(center, size.x * 0.36, base);
+            painter.circle_stroke(
+                center,
+                size.x * 0.36,
+                Stroke::new((size.x * 0.10).max(1.0), light),
+            );
+        }
+        Anvil => {
+            painter.rect_filled(
+                Rect::from_center_size(
+                    Pos2::new(center.x, center.y + size.y * 0.18),
+                    Vec2::new(size.x * 0.52, size.y * 0.56),
+                ),
+                0.5,
+                dark,
+            );
+            painter.rect_filled(
+                Rect::from_center_size(
+                    Pos2::new(center.x, center.y - size.y * 0.24),
+                    Vec2::new(size.x * 0.92, size.y * 0.38),
+                ),
+                0.5,
+                base,
+            );
+            painter.add(egui::Shape::convex_polygon(
+                vec![
+                    Pos2::new(center.x + size.x * 0.42, center.y - size.y * 0.24),
+                    Pos2::new(center.x + size.x * 0.68, center.y - size.y * 0.08),
+                    Pos2::new(center.x + size.x * 0.42, center.y + size.y * 0.02),
+                ],
+                base,
+                Stroke::NONE,
+            ));
+        }
+        Loom => {
+            let frame = Rect::from_center_size(center, Vec2::new(size.x * 0.86, size.y * 0.92));
+            painter.rect_stroke(
+                frame,
+                1.0,
+                Stroke::new((size.x * 0.08).max(1.0), dark),
+                egui::StrokeKind::Inside,
+            );
+            for i in 0..3 {
+                let x = frame.left() + frame.width() * (0.28 + i as f32 * 0.22);
+                painter.line_segment(
+                    [Pos2::new(x, frame.top() + 1.0), Pos2::new(x, frame.bottom() - 1.0)],
+                    Stroke::new((size.x * 0.05).max(1.0), base),
+                );
+            }
+        }
+        Crate => {
+            painter.rect_filled(rect, 1.0, base);
+            painter.rect_stroke(
+                rect,
+                1.0,
+                Stroke::new((size.x * 0.08).max(1.0), dark),
+                egui::StrokeKind::Inside,
+            );
+            let s = Stroke::new((size.x * 0.05).max(1.0), dark);
+            painter.line_segment([rect.left_top(), rect.right_bottom()], s);
+            painter.line_segment([rect.left_bottom(), rect.right_top()], s);
+        }
+        Blackboard => {
+            let board = Rect::from_center_size(
+                center,
+                Vec2::new(size.x, size.y.max(size.x * 0.16)),
+            );
+            painter.rect_filled(board, 1.0, Color32::from_rgb(52, 66, 62));
+            painter.rect_stroke(
+                board,
+                1.0,
+                Stroke::new((size.y * 0.10).max(1.0), Color32::from_rgb(120, 86, 52)),
+                egui::StrokeKind::Inside,
+            );
+            for i in 0..2 {
+                let y = board.top() + board.height() * (0.34 + i as f32 * 0.30);
+                painter.line_segment(
+                    [
+                        Pos2::new(board.left() + board.width() * 0.10, y),
+                        Pos2::new(board.right() - board.width() * 0.24, y),
+                    ],
+                    Stroke::new(1.0, Color32::from_rgb(214, 226, 216)),
+                );
+            }
+        }
+        RocketCradle => {
+            painter.rect_filled(
+                Rect::from_center_size(center, Vec2::new(size.x * 0.34, size.y)),
+                1.0,
+                dark,
+            );
+            painter.rect_filled(
+                Rect::from_center_size(center, Vec2::new(size.x * 0.22, size.y * 0.82)),
+                1.0,
+                light,
+            );
+            for side in [-1.0f32, 1.0] {
+                painter.rect_filled(
+                    Rect::from_center_size(
+                        Pos2::new(center.x + side * size.x * 0.34, center.y + size.y * 0.22),
+                        Vec2::new(size.x * 0.12, size.y * 0.44),
+                    ),
+                    0.5,
+                    base,
+                );
+            }
+        }
+        Plow => {
+            painter.rect_filled(
+                Rect::from_center_size(center, Vec2::new(size.x * 0.86, size.y * 0.30)),
+                0.5,
+                base,
+            );
+            painter.line_segment(
+                [
+                    Pos2::new(center.x - size.x * 0.40, center.y - size.y * 0.42),
+                    Pos2::new(center.x - size.x * 0.40, center.y + size.y * 0.10),
+                ],
+                Stroke::new((size.x * 0.06).max(1.0), dark),
+            );
+        }
     }
+}
+
+fn draw_indoor_occupant(
+    painter: &egui::Painter,
+    center: Pos2,
+    size: Vec2,
+    cloth: Color32,
+    skin: Color32,
+    covert: bool,
+) {
+    let hw = size.x * 0.5;
+    let hh = size.y * 0.5;
+    painter.circle_filled(
+        Pos2::new(center.x, center.y + hh * 0.82),
+        hw * 0.72,
+        Color32::from_black_alpha(64),
+    );
+    painter.rect_filled(
+        Rect::from_center_size(
+            Pos2::new(center.x, center.y + hh * 0.52),
+            Vec2::new(size.x * 0.52, size.y * 0.34),
+        ),
+        hw * 0.20,
+        shade_color(cloth, 0.62),
+    );
+    painter.rect_filled(
+        Rect::from_center_size(
+            Pos2::new(center.x, center.y + hh * 0.06),
+            Vec2::new(size.x * 0.82, size.y * 0.50),
+        ),
+        hw * 0.30,
+        cloth,
+    );
+    for side in [-1.0f32, 1.0] {
+        painter.line_segment(
+            [
+                Pos2::new(center.x + side * hw * 0.40, center.y - hh * 0.06),
+                Pos2::new(center.x + side * hw * 0.58, center.y + hh * 0.34),
+            ],
+            Stroke::new((size.x * 0.10).max(1.0), shade_color(cloth, 0.82)),
+        );
+    }
+    painter.circle_filled(
+        Pos2::new(center.x, center.y - hh * 0.52),
+        hw * 0.40,
+        skin,
+    );
+    painter.circle_filled(
+        Pos2::new(center.x, center.y - hh * 0.66),
+        hw * 0.34,
+        shade_color(skin, 0.45),
+    );
+    if covert {
+        painter.circle_stroke(
+            center,
+            hh * 0.78,
+            Stroke::new(1.4, Color32::from_rgb(210, 120, 255)),
+        );
+    }
+}
+
+fn draw_interior_walls(
+    painter: &egui::Painter,
+    b: &Building,
+    ground: Rect,
+    floor: Rect,
+    wall: f32,
+    zoom: f32,
+) {
+    let col = cutaway_wall_color(b.kind);
+    let cap = shade_color(col, 1.25);
+    let edge = shade_color(col, 0.62);
+    for c in [
+        Rect::from_min_max(ground.min, Pos2::new(ground.right(), ground.top() + wall)),
+        Rect::from_min_max(
+            Pos2::new(ground.left(), ground.bottom() - wall),
+            Pos2::new(ground.right(), ground.bottom()),
+        ),
+        Rect::from_min_max(
+            Pos2::new(ground.left(), ground.top() + wall),
+            Pos2::new(ground.left() + wall, ground.bottom() - wall),
+        ),
+        Rect::from_min_max(
+            Pos2::new(ground.right() - wall, ground.top() + wall),
+            Pos2::new(ground.right(), ground.bottom() - wall),
+        ),
+    ] {
+        painter.rect_filled(c, 0.0, cap);
+    }
+    painter.rect_stroke(
+        floor,
+        0.0,
+        Stroke::new(1.0, edge),
+        egui::StrokeKind::Inside,
+    );
+
+    // Door: the authoritative entrance tile projected onto the matching edge,
+    // with the wall cap cut out so the threshold is a real opening.
+    let fw = b.footprint.w.max(1) as f32;
+    let fh = b.footprint.h.max(1) as f32;
+    let rel_x = ((b.door.0 - b.footprint.x) as f32 + 0.5) / fw;
+    let rel_y = ((b.door.1 - b.footprint.y) as f32 + 0.5) / fh;
+    let half = 0.5 * zoom;
+    let gap = match b.orientation {
+        crate::sim::civilization::Orientation::South => Rect::from_min_max(
+            Pos2::new(
+                ground.left() + rel_x.clamp(0.0, 1.0) * ground.width() - half,
+                ground.bottom() - wall,
+            ),
+            Pos2::new(
+                ground.left() + rel_x.clamp(0.0, 1.0) * ground.width() + half,
+                ground.bottom(),
+            ),
+        ),
+        crate::sim::civilization::Orientation::North => Rect::from_min_max(
+            Pos2::new(
+                ground.left() + rel_x.clamp(0.0, 1.0) * ground.width() - half,
+                ground.top(),
+            ),
+            Pos2::new(
+                ground.left() + rel_x.clamp(0.0, 1.0) * ground.width() + half,
+                ground.top() + wall,
+            ),
+        ),
+        crate::sim::civilization::Orientation::East => Rect::from_min_max(
+            Pos2::new(
+                ground.right() - wall,
+                ground.top() + rel_y.clamp(0.0, 1.0) * ground.height() - half,
+            ),
+            Pos2::new(
+                ground.right(),
+                ground.top() + rel_y.clamp(0.0, 1.0) * ground.height() + half,
+            ),
+        ),
+        crate::sim::civilization::Orientation::West => Rect::from_min_max(
+            Pos2::new(
+                ground.left(),
+                ground.top() + rel_y.clamp(0.0, 1.0) * ground.height() - half,
+            ),
+            Pos2::new(
+                ground.left() + wall,
+                ground.top() + rel_y.clamp(0.0, 1.0) * ground.height() + half,
+            ),
+        ),
+    };
+    painter.rect_filled(gap, 0.0, Color32::from_rgb(124, 96, 62));
+    let leaf = gap.shrink2(Vec2::new(
+        (gap.width() * 0.20).min(wall * 0.5),
+        (gap.height() * 0.20).min(wall * 0.5),
+    ));
+    painter.rect_filled(leaf, 0.0, Color32::from_rgb(62, 42, 24));
+    painter.circle_filled(
+        leaf.center(),
+        (zoom * 0.035).max(1.0),
+        Color32::from_rgb(222, 188, 96),
+    );
 }
 
 // --- 2.5D building volumes --------------------------------------------------
@@ -2057,10 +2712,8 @@ fn draw_building(
     painter: &egui::Painter,
     atlas: &SpriteAtlas,
     civ: &CivilizationSystem,
-    beings: &BeingsWorld,
     t: &Tribe,
     b: &Building,
-    interior_occupants: &HashMap<u32, Vec<usize>>,
     map_rect: Rect,
     view_rect: Rect,
     zoom: f32,
@@ -2209,21 +2862,10 @@ fn draw_building(
             }
         }
 
-        // A completed building is rendered as a cutaway: rooms and the
-        // citizens currently occupying them are visible indoors. Only reveal
-        // the interior at true close-up; at medium zoom the facade/roof must
-        // remain intact instead of a flat box.
-        if b.is_operational() && zoom >= BUILDING_CUTAWAY_ZOOM {
-            draw_building_interior(
-                painter,
-                atlas,
-                b,
-                beings,
-                interior_occupants.get(&b.id),
-                ground,
-                zoom,
-            );
-        }
+        // Finished interiors are drawn by `draw_building_interiors` after the
+        // whole building pass. That function knows the selection and opens a
+        // cutaway for that one lot only, so this per-building path must never
+        // reveal every roof in the settlement.
 
         if let Some(v) = volume.as_ref() {
             draw_volume_door(painter, v, b);
@@ -2333,7 +2975,7 @@ pub fn draw_villages_and_buildings(
     painter: &egui::Painter,
     atlas: &SpriteAtlas,
     civ: &CivilizationSystem,
-    beings: &BeingsWorld,
+    _beings: &BeingsWorld,
     planet: &Planet,
     selected_tribe_id: Option<u32>,
     map_rect: Rect,
@@ -2341,21 +2983,16 @@ pub fn draw_villages_and_buildings(
     zoom: f32,
     anim_time: f32,
 ) {
-    let mut interior_occupants: HashMap<u32, Vec<usize>> = HashMap::new();
-    // Dormant cohort rows are statistically simulated and have no meaningful
-    // interior position; only the active prefix belongs in a cutaway.
-    for i in 0..beings.active_len() {
-        if let Some(bid) = beings.inside_building_id(i) {
-            interior_occupants.entry(bid).or_default().push(i);
-        }
-    }
+    // Occupancy is resolved per selected building by
+    // `draw_building_interiors`, which only runs for one lot. Do not build an
+    // all-settlement occupant map here.
 
     // Terrain discs are painted first, then every building in one global
     // back-to-front pass keyed on its footprint base. This lets buildings from
     // different tribes occlude each other correctly instead of relying on the
     // order the tribes happen to live in the vector.
     let mut visible_tribes: Vec<(usize, Pos2)> = Vec::new();
-    let mut building_draws: Vec<(YSortKey, usize, usize)> = Vec::new();
+    let mut building_draws: Vec<(DepthKey, usize, usize)> = Vec::new();
 
     for (ti, t) in civ.tribes.iter().enumerate() {
         let tx = map_rect.left() + t.center_x * zoom;
@@ -2410,7 +3047,7 @@ pub fn draw_villages_and_buildings(
     }
 
     building_draws.sort_by(|a, b| a.0.cmp(&b.0));
-    for (_, ti, b_idx) in building_draws {
+    for (key, ti, b_idx) in building_draws {
         let t = &civ.tribes[ti];
         let b = &t.buildings[b_idx];
         let faction = Color32::from_rgb(t.color[0], t.color[1], t.color[2]);
@@ -2418,16 +3055,20 @@ pub fn draw_villages_and_buildings(
             painter,
             atlas,
             civ,
-            beings,
             t,
             b,
-            &interior_occupants,
             map_rect,
             view_rect,
             zoom,
             anim_time,
             faction,
         );
+        // Depth repair: terrain walls and trees in front of this structure were
+        // drawn by earlier passes, so re-paint them over its silhouette. Later
+        // buildings are further forward and paint over them again.
+        let ground = building_footprint_rect(map_rect, zoom, b);
+        let b_rect = building_visual_rect(ground, zoom, b);
+        repaint_world_in_front(painter, atlas, planet, map_rect, zoom, key, b_rect, true);
     }
 
     for (ti, pos) in visible_tribes {
@@ -2532,178 +3173,188 @@ pub fn draw_building_interiors(
     zoom: f32,
     anim_time: f32,
 ) {
-    // The cutaway is a deep-zoom inspection feature, but the selection
-    // highlight is a world-space lot outline and stays visible at any zoom.
-    let show_cutaway = zoom >= 8.5;
-    // Interiors are an inspection/espionage feature: only the building the
-    // player selects may open. Never turn the whole settlement into cutaways.
-    let draw_all = false;
-    let mut drawn = 0usize;
-    for t in &civ.tribes {
-        for b in &t.buildings {
-            let selected = selected_building_id == Some(b.id);
-            if !draw_all && !selected {
-                continue;
-            }
-            let ground = building_footprint_rect(map_rect, zoom, b);
-            if !view_rect.expand(140.0).intersects(ground) {
-                continue;
-            }
+    // Interiors are an inspection/espionage feature: exactly one building -
+    // the one the player selected - may open. Never turn the whole settlement
+    // into cutaways. The selection outline itself is world-space and visible
+    // at any zoom.
+    let Some(selected_id) = selected_building_id else {
+        return;
+    };
+    let Some(b) = civ
+        .tribes
+        .iter()
+        .flat_map(|t| t.buildings.iter())
+        .find(|b| b.id == selected_id)
+    else {
+        return;
+    };
+    let ground = building_footprint_rect(map_rect, zoom, b);
+    if !view_rect.expand(140.0).intersects(ground) {
+        return;
+    }
 
-            // Selection is painted on the ground rectangle the simulation
-            // reserved for this building, never on a floating sprite box.
-            let outline = (zoom * 0.04).clamp(1.0, 3.0);
-            painter.rect_filled(
-                ground,
-                0.0,
-                Color32::from_rgba_unmultiplied(255, 220, 130, 32),
-            );
-            painter.rect_stroke(
-                ground,
-                0.0,
-                Stroke::new(outline, Color32::from_rgb(255, 238, 190)),
-                egui::StrokeKind::Inside,
-            );
+    // Selection is painted on the ground rectangle the simulation reserved for
+    // this building, never on a floating sprite box.
+    let outline = (zoom * 0.04).clamp(1.0, 3.0);
+    painter.rect_filled(
+        ground,
+        0.0,
+        Color32::from_rgba_unmultiplied(255, 220, 130, 32),
+    );
+    painter.rect_stroke(
+        ground,
+        0.0,
+        Stroke::new(outline, Color32::from_rgb(255, 238, 190)),
+        egui::StrokeKind::Inside,
+    );
 
-            if !show_cutaway || b.construction_left > 0.0 {
-                continue;
-            }
-            let Some(interior) = civ.interior(b.id) else {
-                continue;
-            };
-            // Cutaway fills the reserved lot (world space). No screen-space
-            // min/max size clamp: at deep zoom it grows with the tiles.
-            let rect = ground.shrink(ground.width().min(ground.height()) * 0.05);
-            let size = rect.width().min(rect.height());
+    if !cutaway_is_open(Some(selected_id), b, zoom) {
+        return;
+    }
+    let Some(interior) = civ.interior(b.id) else {
+        return;
+    };
 
-            painter.rect_filled(
-                rect.expand(outline),
-                (outline * 1.6).min(5.0),
-                Color32::from_rgba_unmultiplied(24, 22, 28, 225),
-            );
-            painter.rect_filled(
-                rect,
-                (outline * 1.2).min(3.0),
-                Color32::from_rgba_unmultiplied(76, 66, 55, 245),
-            );
+    let floor = interior_floor_rect(ground, zoom);
+    let wall = interior_wall_width(zoom);
+    let visual = building_visual_rect(ground, zoom, b);
+    let band = Rect::from_min_max(
+        visual.min,
+        Pos2::new(visual.right(), ground.top().max(visual.top())),
+    );
 
-            for room in &interior.rooms {
-                let rr = Rect::from_min_size(
-                    Pos2::new(
-                        rect.left() + room.x * rect.width(),
-                        rect.top() + room.y * rect.height(),
+    // Open the whole silhouette, not just the southern facade. The opaque
+    // sprite (and, below the cutaway zoom, the 2.5D shell) is replaced by a
+    // cut cavity so the plan on the authoritative footprint is fully visible.
+    painter.rect_filled(
+        visual,
+        (outline * 1.4).min(4.0),
+        Color32::from_rgb(20, 18, 20),
+    );
+    if band.height() > 1.0 {
+        painter.rect_filled(band, 0.0, Color32::from_rgb(52, 47, 43));
+        for t in [0.34f32, 0.68] {
+            let y = band.top() + band.height() * t;
+            painter.line_segment(
+                [
+                    Pos2::new(band.left() + outline, y),
+                    Pos2::new(band.right() - outline, y),
+                ],
+                Stroke::new(1.0, Color32::from_rgba_unmultiplied(130, 118, 102, 90)),
+            );
+        }
+    }
+
+    // Wall band, then the full footprint floor. No percentage shrink: the
+    // deep-zoom plan covers the whole reserved lot.
+    painter.rect_filled(ground, 0.0, cutaway_wall_color(b.kind));
+    painter.rect_filled(floor, 0.0, Color32::from_rgb(92, 79, 63));
+
+    for room in &interior.rooms {
+        let rr = interior_room_rect(floor, room);
+        painter.rect_filled(rr, 0.0, room_color(room.kind));
+        painter.rect_stroke(
+            rr,
+            0.0,
+            Stroke::new(
+                (zoom * 0.025).max(1.0),
+                Color32::from_rgba_unmultiplied(238, 224, 198, 115),
+            ),
+            egui::StrokeKind::Inside,
+        );
+    }
+
+    draw_interior_walls(painter, b, ground, floor, wall, zoom);
+
+    // Furniture: the sim generates the kind-specific set (beds and tables in a
+    // house, desks and a blackboard in an academy, benches and a counter in a
+    // market, ...); the renderer gives each piece its tile footprint.
+    for f in interior.furniture.iter().take(MAX_INTERIOR_FURNITURE) {
+        let size = sprite_px(furniture_tile_size(f.kind), zoom);
+        let center = furniture_center(floor, f.x, f.y, size);
+        draw_indoor_furniture(painter, center, f.kind, size);
+    }
+
+    // Library shelves get visible book spines on the cutaway.
+    if let Some(lib) = civ.knowledge.library_at_building(b.id) {
+        let book_count = lib.used_shelves().min(18);
+        let shelf = interior
+            .rooms
+            .iter()
+            .find(|r| {
+                matches!(
+                    r.kind,
+                    crate::sim::civilization::RoomKind::Scriptorium
+                        | crate::sim::civilization::RoomKind::Study
+                )
+            })
+            .or_else(|| interior.rooms.first());
+        if let Some(room) = shelf {
+            let rr = interior_room_rect(floor, room);
+            let bw = (zoom * 0.045).max(1.0);
+            let bh = (zoom * 0.11).max(1.5);
+            for i in 0..book_count {
+                painter.rect_filled(
+                    Rect::from_min_size(
+                        Pos2::new(
+                            rr.left() + rr.width() * (0.10 + (i % 6) as f32 * 0.13),
+                            rr.top() + rr.height() * (0.16 + (i / 6) as f32 * 0.10),
+                        ),
+                        Vec2::new(bw, bh),
                     ),
-                    Vec2::new(room.w * rect.width(), room.h * rect.height()),
+                    0.3,
+                    Color32::from_rgb(216, 180, 110),
                 );
-                painter.rect_filled(rr, 1.5, room_color(room.kind));
-                painter.rect_stroke(
-                    rr,
-                    1.5,
-                    Stroke::new(1.0, Color32::from_rgba_unmultiplied(235, 220, 196, 95)),
-                    egui::StrokeKind::Inside,
-                );
-            }
-
-            let f_size = (size * 0.034).clamp(1.2, 4.2);
-            for f in &interior.furniture {
-                let fp = Pos2::new(
-                    rect.left() + f.x * rect.width(),
-                    rect.top() + f.y * rect.height(),
-                );
-                let col = furniture_color(f.kind);
-                match f.kind {
-                    FurnitureKind::Bed | FurnitureKind::Cot => {
-                        painter.rect_filled(
-                            Rect::from_center_size(fp, Vec2::new(f_size * 2.2, f_size * 1.25)),
-                            0.8,
-                            col,
-                        );
-                    }
-                    FurnitureKind::Bench | FurnitureKind::Shelf | FurnitureKind::Counter => {
-                        painter.rect_filled(
-                            Rect::from_center_size(fp, Vec2::new(f_size * 2.4, f_size * 0.8)),
-                            0.4,
-                            col,
-                        );
-                    }
-                    FurnitureKind::Blackboard | FurnitureKind::Stage => {
-                        painter.rect_filled(
-                            Rect::from_center_size(fp, Vec2::new(f_size * 2.8, f_size * 1.5)),
-                            0.5,
-                            col,
-                        );
-                    }
-                    _ => {
-                        painter.circle_filled(fp, f_size * 0.85, col);
-                    }
-                }
-            }
-
-            // Library shelves get visible book spines on the cutaway.
-            if let Some(lib) = civ.knowledge.library_at_building(b.id) {
-                let book_count = lib.used_shelves().min(18);
-                let shelf = interior
-                    .rooms
-                    .iter()
-                    .find(|r| {
-                        matches!(
-                            r.kind,
-                            crate::sim::civilization::RoomKind::Scriptorium
-                                | crate::sim::civilization::RoomKind::Study
-                        )
-                    })
-                    .or_else(|| interior.rooms.first());
-                if let Some(room) = shelf {
-                    for i in 0..book_count {
-                        let bx =
-                            rect.left() + (room.x + 0.12 + (i % 6) as f32 * 0.12) * rect.width();
-                        let by =
-                            rect.top() + (room.y + 0.18 + (i / 6) as f32 * 0.08) * rect.height();
-                        painter.rect_filled(
-                            Rect::from_center_size(
-                                Pos2::new(bx, by),
-                                Vec2::new((size * 0.012).max(1.0), (size * 0.030).max(1.5)),
-                            ),
-                            0.3,
-                            Color32::from_rgb(216, 180, 110),
-                        );
-                    }
-                }
-            }
-
-            let occupants = civ.interior_occupants(b.id, beings);
-            for (i, occ) in occupants.iter().enumerate() {
-                let bob = (anim_time * 2.4 + i as f32 * 0.7).sin() * 0.5;
-                let op = Pos2::new(
-                    rect.left() + occ.local_x * rect.width() + bob,
-                    rect.top() + occ.local_y * rect.height(),
-                );
-                let r = (size * 0.018).clamp(1.6, 4.4);
-                painter.circle_filled(op, r, activity_color(occ.activity));
-                if occ.covert {
-                    painter.circle_stroke(
-                        op,
-                        r + 1.6,
-                        Stroke::new(1.2, Color32::from_rgb(210, 120, 255)),
-                    );
-                }
-            }
-
-            if zoom >= 12.0 {
-                painter.text(
-                    rect.left_top() + Vec2::new(3.0, -11.0),
-                    egui::Align2::LEFT_BOTTOM,
-                    format!("{:?} · {} inside", b.kind, occupants.len()),
-                    egui::FontId::proportional(9.0),
-                    Color32::from_rgb(238, 224, 198),
-                );
-            }
-            drawn += 1;
-            if drawn >= 10 {
-                return;
             }
         }
     }
+
+    // Occupants come straight from the simulation's interior API. Their seat
+    // is snapped into the declared room and floor, and the silhouette is
+    // `tiles * zoom`: no fixed pixel clamp, no synthetic population.
+    let occupants = civ.interior_occupants(b.id, beings);
+    for (i, occ) in occupants.iter().take(MAX_INTERIOR_OCCUPANTS).enumerate() {
+        let Some(room) = interior
+            .room(occ.room_id)
+            .or_else(|| interior.rooms.first())
+        else {
+            break;
+        };
+        let rr = interior_room_rect(floor, room);
+        let size = indoor_occupant_size(zoom);
+        let bob_tiles = (anim_time * 2.4 + i as f32 * 0.7).sin() * 0.012;
+        let local = Pos2::new(occ.local_x, occ.local_y + bob_tiles);
+        let center = indoor_occupant_center(floor, rr, local, size);
+        let skin = beings
+            .index_of_id(occ.being_id)
+            .map(|idx| {
+                let s = beings.genome[idx].skin_tone;
+                Color32::from_rgb(s[0], s[1], s[2])
+            })
+            .unwrap_or(Color32::from_rgb(198, 158, 122));
+        draw_indoor_occupant(
+            painter,
+            center,
+            size,
+            activity_color(occ.activity),
+            skin,
+            occ.covert,
+        );
+    }
+
+    painter.text(
+        ground.left_top() + Vec2::new(3.0, -11.0),
+        egui::Align2::LEFT_BOTTOM,
+        format!("{:?} · {} inside", b.kind, occupants.len()),
+        egui::FontId::proportional(11.0),
+        Color32::from_rgb(238, 224, 198),
+    );
+    painter.rect_stroke(
+        visual,
+        (outline * 1.4).min(4.0),
+        Stroke::new(outline, Color32::from_rgb(255, 238, 190)),
+        egui::StrokeKind::Outside,
+    );
 }
 
 pub fn draw_public_life(
@@ -2886,7 +3537,21 @@ pub fn draw_wildlife(
     // Wildlife silhouette is a fraction over one tile wide: body + head/antlers.
     let sz = sprite_px(sprite_tiles::WILDLIFE, zoom);
 
-    for i in 0..fauna.active_len() {
+    // Fauna sort by the same shared key as citizens. This pass has no planet
+    // reference, so the elevation term is zero: fauna order deterministically
+    // on their feet. (Wildlife is drawn before the actor pass; terrain repair
+    // for fauna is not possible without the terrain sampler here.)
+    let order: Vec<usize> = {
+        let mut v: Vec<usize> = (0..fauna.active_len()).collect();
+        if lod.draws_individuals() {
+            v.sort_by_key(|&i| {
+                crate::sim::terrain_25d::world_key(WorldKind::Actor, fauna.y[i], 0.0, fauna.ids[i])
+            });
+        }
+        v
+    };
+
+    for i in order {
         let is_selected = selected_fauna_id == Some(fauna.ids[i]);
         // Far zoom draws no individual fauna; the settlement cluster markers
         // from `draw_humanoids` carry the "life" read instead.
@@ -2961,6 +3626,101 @@ pub fn draw_wildlife(
             let center = ground_anchored_rect(pos, draw_tiles, 0.0, zoom).center();
             painter.circle_stroke(center, draw_sz.x * 0.72, Stroke::new(2.0, Color32::WHITE));
         }
+    }
+}
+
+/// Shared depth key for a citizen or animal: its feet are the ground contact.
+pub fn actor_depth_key(planet: &Planet, x: f32, y: f32, id: u64) -> DepthKey {
+    crate::sim::terrain_25d::world_key(
+        WorldKind::Actor,
+        y,
+        planet.elevation[planet.idx_at(x, y)],
+        id,
+    )
+}
+
+/// True when `building` is in front of `actor` and its silhouette covers the
+/// actor's feet, i.e. the actor is hidden behind it.
+fn structure_hides_actor(
+    building: DepthKey,
+    actor: DepthKey,
+    feet: Pos2,
+    silhouette: Rect,
+) -> bool {
+    building > actor && silhouette.contains(feet)
+}
+
+/// Per-frame index of structures that can hide an agent standing behind them.
+///
+/// Buildings are bucketed by the map tiles their silhouette covers, so the
+/// per-agent lookup stays O(1) and the index is bounded by the visible set.
+struct BuildingOccluders {
+    buckets: HashMap<(i32, i32), Vec<(DepthKey, Rect)>>,
+}
+
+impl BuildingOccluders {
+    fn collect(
+        civ: &CivilizationSystem,
+        planet: &Planet,
+        map_rect: Rect,
+        view_rect: Rect,
+        zoom: f32,
+    ) -> Self {
+        let mut index = Self {
+            buckets: HashMap::new(),
+        };
+        for t in &civ.tribes {
+            for b in &t.buildings {
+                let ground = building_footprint_rect(map_rect, zoom, b);
+                let silhouette = building_visual_rect(ground, zoom, b);
+                if !view_rect.expand(64.0).intersects(silhouette) {
+                    continue;
+                }
+                index.insert(
+                    building_depth_key(planet, b),
+                    silhouette,
+                    map_rect,
+                    zoom,
+                );
+            }
+        }
+        index
+    }
+
+    fn insert(&mut self, key: DepthKey, silhouette: Rect, map_rect: Rect, zoom: f32) {
+        if !zoom.is_finite() || zoom <= 0.0 {
+            return;
+        }
+        let min_tx = ((silhouette.left() - map_rect.left()) / zoom).floor() as i32;
+        let max_tx = ((silhouette.right() - map_rect.left()) / zoom).floor() as i32;
+        let min_ty = ((silhouette.top() - map_rect.top()) / zoom).floor() as i32;
+        let max_ty = ((silhouette.bottom() - map_rect.top()) / zoom).floor() as i32;
+        let cells = (max_tx as i64 - min_tx as i64 + 1).max(0)
+            * (max_ty as i64 - min_ty as i64 + 1).max(0);
+        // Hard bound: an absurd silhouette (bad zoom) never allocates.
+        if cells <= 0 || cells > 64 {
+            return;
+        }
+        for ty in min_ty..=max_ty {
+            for tx in min_tx..=max_tx {
+                self.buckets
+                    .entry((tx, ty))
+                    .or_default()
+                    .push((key, silhouette));
+            }
+        }
+    }
+
+    fn hides(&self, feet: Pos2, actor: DepthKey, map_rect: Rect, zoom: f32) -> bool {
+        if !zoom.is_finite() || zoom <= 0.0 {
+            return false;
+        }
+        let tx = ((feet.x - map_rect.left()) / zoom).floor() as i32;
+        let ty = ((feet.y - map_rect.top()) / zoom).floor() as i32;
+        self.buckets.get(&(tx, ty)).is_some_and(|list| {
+            list.iter()
+                .any(|(key, silhouette)| structure_hides_actor(*key, actor, feet, *silhouette))
+        })
     }
 }
 
@@ -3071,18 +3831,17 @@ pub fn draw_humanoids(
     }
     let stride = ((visible_count + cap - 1) / cap).max(1);
 
-    // Deterministic depth order: agents share the building layer, and their
-    // elevation shifts them slightly further back so hills occlude correctly.
+    // Deterministic depth order: agents use the shared world key on their feet,
+    // the same one that orders walls, trees and buildings.
     let mut order: Vec<usize> = (0..beings.len()).collect();
-    order.sort_by_key(|&i| {
-        let height = planet.elevation[planet.idx_at(beings.x[i], beings.y[i])];
-        crate::sim::terrain_25d::y_sort_key(
-            TerrainLayer::actor_layer(),
-            beings.y[i],
-            height,
-            beings.ids[i],
-        )
-    });
+    order.sort_by_key(|&i| actor_depth_key(planet, beings.x[i], beings.y[i], beings.ids[i]));
+
+    // Structures in front of an agent must cover it, but buildings were drawn
+    // by the previous pass and re-drawing them per citizen would be far too
+    // expensive. A citizen whose feet fall inside the silhouette of a nearer
+    // building is fully hidden by it (buildings are taller than citizens), so
+    // the index lets us skip exactly those citizens.
+    let occluders = BuildingOccluders::collect(civ, planet, map_rect, view_rect, zoom);
 
     for i in order {
         // Citizens who have entered a building are drawn inside its cutaway
@@ -3112,6 +3871,12 @@ pub fn draw_humanoids(
             continue;
         }
         let pos = Pos2::new(sx, sy);
+        let key = actor_depth_key(planet, beings.x[i], beings.y[i], beings.ids[i]);
+        // Hidden behind a nearer building: the selected citizen always stays
+        // visible so the inspector target can never be lost.
+        if !is_selected && occluders.hides(pos, key, map_rect, zoom) {
+            continue;
+        }
         // Feet/base on the citizen's ground point; all overlays use the body
         // rect so heads and labels follow the sprite at every zoom.
         let body = ground_anchored_rect(pos, sprite_tiles::CITIZEN, 0.0, zoom);
@@ -3340,6 +4105,11 @@ pub fn draw_humanoids(
             }
         }
 
+        // Depth repair: a terrain wall or tree in front of this citizen was
+        // drawn by an earlier pass; re-paint it over the sprite. Overlays
+        // (emote, selection, speech) stay above and are unaffected.
+        repaint_world_in_front(painter, atlas, planet, map_rect, zoom, key, body, true);
+
         if selected_being_id == Some(beings.ids[i]) {
             painter.circle_stroke(body.center(), sz.x * 0.78, Stroke::new(2.2, Color32::WHITE));
             if show_signals_and_vision {
@@ -3431,7 +4201,15 @@ pub fn draw_caravans(
     view_rect: Rect,
     zoom: f32,
 ) {
-    for c in &civ.caravans {
+    // Props share the world depth key too; ordering by contact point keeps carts
+    // back-to-front instead of relying on the simulation's vector order.
+    let mut order: Vec<usize> = (0..civ.caravans.len()).collect();
+    order.sort_by_key(|&i| {
+        let c = &civ.caravans[i];
+        crate::sim::terrain_25d::world_key(WorldKind::Prop, c.y, 0.0, i as u64)
+    });
+    for ci in order {
+        let c = &civ.caravans[ci];
         let sx = map_rect.left() + c.x * zoom;
         let sy = map_rect.top() + c.y * zoom;
         if sx < view_rect.left() - 30.0
@@ -3466,9 +4244,720 @@ pub fn draw_caravans(
     }
 }
 
+// ---------------------------------------------------------------------------
+// Wildfire rendering
+// ---------------------------------------------------------------------------
+//
+// Burning tiles are simulated as a scalar `planet.fire[idx]` with a fuel
+// budget in `planet.biomass[idx]`. Everything below is a *presentation* layer
+// over that authoritative state: the flame shapes, embers, smoke and scorch
+// marks are derived per tile from (intensity, fuel, tile hash, wind, time), so
+// the pass is deterministic, replay-safe and free of simulation state.
+//
+// Draw model, from the ground up:
+//
+// 1. scorch/char tile tint + ash specks (also lingers after the fire dies,
+//    driven by a short-lived burn memory kept in egui temp storage),
+// 2. warm ground light + additive-ish glow halo (layered radial gradients in a
+//    single mesh, alpha weighted by the night factor),
+// 3. 2-4 tapered flame tongues per tile, base dark red -> orange -> yellow
+//    tip, with per-tongue sway from `anim_time`, tile hash and wind,
+// 4. rising embers that drift with the wind and fade,
+// 5. translucent smoke columns for large fires, darker at the base,
+// 6. a whisper of heat shimmer above the tips at close zoom.
+//
+// Performance: at most `FIRE_TILE_CAP` visible burning tiles are considered,
+// with independent caps for embers and smoke. All glow/flame/ember geometry is
+// accumulated into two `egui::Mesh`es (one glow layer, one emissive layer) so
+// the pass costs two draw shapes regardless of tile count. Below
+// `FIRE_FLAME_MIN_ZOOM` the pass degrades to a compact glow marker.
+//
+// Atlas hook: `draw_fire_overlay` is the only entry point and every per-tile
+// flame is built by `flame_params` + `push_tongue`. Swapping in packed flame
+// sprite sheets later means replacing the `push_tongue` calls with
+// `painter.image(atlas.flame[...], rect, uv, tint)` inside the same loop; the
+// LOD, culling, caps, scorch and smoke passes stay unchanged.
+
+/// Zoom (screen px per tile) at and above which burning tiles get full
+/// procedural flames. Below it the pass draws a compact glow marker.
+pub const FIRE_FLAME_MIN_ZOOM: f32 = 2.4;
+/// Hard per-frame caps, independent of how many cells the sim tracks.
+pub const FIRE_TILE_CAP: usize = 600;
+pub const FIRE_EMBER_CAP: usize = 420;
+pub const FIRE_SMOKE_CAP: usize = 300;
+/// Smoke only reads once tiles are a few pixels wide; shimmer needs more.
+pub const FIRE_SMOKE_MIN_ZOOM: f32 = 3.2;
+pub const FIRE_SHIMMER_MIN_ZOOM: f32 = 6.0;
+pub const FIRE_SHIMMER_TILE_CAP: usize = 40;
+/// Close-zoom threshold for the incandescent white core of each fire.
+pub const FIRE_CORE_MIN_ZOOM: f32 = 4.5;
+/// Scorch memory: burnt tiles we remember, and how long they stay ashy.
+pub const SCORCH_TILE_CAP: usize = 2048;
+pub const SCORCH_FADE_SECONDS: f32 = 75.0;
+
+/// Salt so fire hashes never collide with building/citizen hashes.
+const FIRE_HASH_SALT: u64 = 0x0F17_7E4A_11CE_5EED;
+
+/// Ambient night factor used to weight fire glow (0 = day, 1 = deep night).
+///
+/// The world renderer in `ui::mod` owns the sun angle and does not pass it to
+/// `draw_weather_overlay`; this static is the one-line hook for the app shell
+/// (`render_world::set_fire_night_factor(night)`), and defaults to dusk so fire
+/// still glows before the wiring lands.
+static FIRE_NIGHT_FACTOR: AtomicU32 = AtomicU32::new(0.5_f32.to_bits());
+
+/// Set the ambient night factor (clamped to 0..=1) used by the fire pass.
+///
+/// One-line hook for the app shell: `render_world::set_fire_night_factor(night)`
+/// where `night` can be derived from the solar day angle. Left unused here
+/// because the fire pass defaults to dusk until the shell wires it up.
+#[allow(dead_code)]
+pub fn set_fire_night_factor(night: f32) {
+    FIRE_NIGHT_FACTOR.store(night.clamp(0.0, 1.0).to_bits(), Ordering::Relaxed);
+}
+
+/// Current ambient night factor (0 = day, 1 = deep night).
+pub fn fire_night_factor() -> f32 {
+    f32::from_bits(FIRE_NIGHT_FACTOR.load(Ordering::Relaxed)).clamp(0.0, 1.0)
+}
+
+/// Glow visibility weight: fire reads much stronger at night but never
+/// disappears in daylight.
+pub fn night_glow_weight(night: f32) -> f32 {
+    0.45 + 0.85 * night.clamp(0.0, 1.0)
+}
+
+/// Short-lived per-tile burn memory. `planet` has no char field, so the render
+/// pass remembers which tiles it recently saw burning and keeps them ashy for
+/// `SCORCH_FADE_SECONDS` after the last frame they were alight.
+#[derive(Clone, Default)]
+pub struct ScorchField {
+    seen: HashMap<u32, f32>,
+}
+
+impl ScorchField {
+    /// Record that `idx` is burning at `now` (seconds, `anim_time`).
+    pub fn observe(&mut self, idx: u32, now: f32) {
+        if self.seen.len() >= SCORCH_TILE_CAP && !self.seen.contains_key(&idx) {
+            self.prune(now);
+            // Still full: refuse to grow past the hard cap rather than churn.
+            if self.seen.len() >= SCORCH_TILE_CAP {
+                return;
+            }
+        }
+        self.seen.insert(idx, now);
+    }
+
+    /// Drop entries whose scorch has fully faded.
+    pub fn prune(&mut self, now: f32) {
+        self.seen
+            .retain(|_, t| now - *t <= SCORCH_FADE_SECONDS && now >= *t - 0.001);
+    }
+
+    /// 0..1 char amount at `now`, fading after the tile was last seen burning.
+    pub fn char_amount(&self, idx: u32, now: f32) -> f32 {
+        match self.seen.get(&idx) {
+            Some(&t) => {
+                let age = (now - t).max(0.0);
+                ((1.0 - age / SCORCH_FADE_SECONDS) * 0.9).clamp(0.0, 0.9)
+            }
+            None => 0.0,
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn len(&self) -> usize {
+        self.seen.len()
+    }
+
+    #[allow(dead_code)]
+    pub fn is_empty(&self) -> bool {
+        self.seen.is_empty()
+    }
+
+    /// Bounded iteration over remembered tiles (idx, last-seen time).
+    pub fn iter(&self) -> impl Iterator<Item = (u32, f32)> + '_ {
+        self.seen.iter().map(|(&i, &t)| (i, t))
+    }
+}
+
+/// Per-tile flame shape, derived purely from fire intensity, fuel load, tile
+/// hash, wind and time. Sizes are in world tiles; multiply by zoom for pixels.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FlameParams {
+    /// Clamped `planet.fire` for this tile (0..1).
+    pub intensity: f32,
+    /// Local fuel fraction (biomass / carrying capacity), 0..1.
+    pub fuel: f32,
+    /// Number of flame tongues, 2..=4 (0 when not burning).
+    pub tongues: u8,
+    /// Tallest tongue height in tiles.
+    pub height_tiles: f32,
+    /// Base width of a tongue in tiles.
+    pub width_tiles: f32,
+    /// Lateral lean from wind + sway, -0.85..=0.85.
+    pub lean: f32,
+    /// Glow halo radius in tiles.
+    pub glow_tiles: f32,
+    /// 0..1 flicker phase for brightness pulsing.
+    pub flicker: f32,
+    /// Stable per-tile animation offset, 0..1.
+    pub phase: f32,
+    /// Ember sparks for this tile, 0..=6.
+    pub embers: u8,
+    /// Smoke puffs for this tile, 0..=5 (0 for small fires).
+    pub smoke_puffs: u8,
+}
+
+impl FlameParams {
+    pub const NONE: Self = Self {
+        intensity: 0.0,
+        fuel: 0.0,
+        tongues: 0,
+        height_tiles: 0.0,
+        width_tiles: 0.0,
+        lean: 0.0,
+        glow_tiles: 0.0,
+        flicker: 0.0,
+        phase: 0.0,
+        embers: 0,
+        smoke_puffs: 0,
+    };
+}
+
+/// Deterministic flame shape for one burning tile.
+///
+/// Grass fires (low fuel) stay small and low; forest fires (high fuel) grow
+/// tall, wide tongues. `anim_time` only changes the flicker/sway, never the
+/// bounds, so a tile can never produce runaway geometry.
+pub fn flame_params(idx: u32, fire: f32, fuel: f32, wind_x: f32, anim_time: f32) -> FlameParams {
+    let intensity = if fire.is_finite() {
+        fire.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    if intensity <= 0.02 {
+        return FlameParams::NONE;
+    }
+    let fuel = if fuel.is_finite() {
+        fuel.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let h = variant_hash(FIRE_HASH_SALT ^ (idx as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15));
+    let r0 = (h & 0xFF) as f32 / 255.0;
+    let r1 = ((h >> 8) & 0xFF) as f32 / 255.0;
+
+    let flicker = ((anim_time * 7.3 + r0 * 6.283_185).sin() * 0.5 + 0.5).clamp(0.0, 1.0);
+    let tongues = 2 + ((h >> 24) % 3) as u8;
+    let size = 0.62 + 0.78 * fuel;
+    let height_tiles = (0.40 + 1.12 * intensity) * size * (0.88 + 0.24 * flicker);
+    let width_tiles = (0.30 + 0.52 * intensity) * (0.82 + 0.30 * fuel);
+    let lean = (wind_x.clamp(-1.0, 1.0) * 0.45
+        + 0.30 * (anim_time * 1.31 + r1 * 6.283_185).sin())
+    .clamp(-0.85, 0.85);
+    let glow_tiles = (0.50 + 1.05 * intensity) * (0.78 + 0.42 * fuel);
+    let embers = if intensity < 0.22 {
+        0
+    } else {
+        (((intensity * 4.4) as u8) + ((h >> 26) % 2) as u8 + 1).min(6)
+    };
+    let smoke_puffs = if intensity < 0.45 || fuel < 0.35 {
+        0
+    } else {
+        2 + ((h >> 28) % 4) as u8
+    };
+
+    FlameParams {
+        intensity,
+        fuel,
+        tongues,
+        height_tiles,
+        width_tiles,
+        lean,
+        glow_tiles,
+        flicker,
+        phase: r0,
+        embers,
+        smoke_puffs,
+    }
+}
+
+/// Compact far-zoom glow marker radius in screen pixels.
+pub fn fire_marker_px(zoom: f32, intensity: f32) -> f32 {
+    let i = intensity.clamp(0.0, 1.0);
+    ((0.42 + 0.52 * i) * zoom.max(0.0) * 0.55).clamp(0.7, 5.5)
+}
+
+fn push_vert(mesh: &mut egui::Mesh, pos: Pos2, color: Color32) -> u32 {
+    let i = mesh.vertices.len() as u32;
+    mesh.colored_vertex(pos, color);
+    i
+}
+
+/// Additive-ish radial gradient: bright centre fading to a transparent rim.
+fn push_glow(
+    mesh: &mut egui::Mesh,
+    center: Pos2,
+    radius: f32,
+    rgb: (u8, u8, u8),
+    alpha: f32,
+    segments: usize,
+) {
+    if radius <= 0.05 || !radius.is_finite() {
+        return;
+    }
+    let a = alpha.clamp(0.0, 255.0) as u8;
+    if a == 0 {
+        return;
+    }
+    let n = segments.max(3);
+    let core = push_vert(
+        mesh,
+        center,
+        Color32::from_rgba_unmultiplied(rgb.0, rgb.1, rgb.2, a),
+    );
+    let rim = Color32::from_rgba_unmultiplied(rgb.0, rgb.1, rgb.2, 0);
+    let mut first = u32::MAX;
+    let mut prev = u32::MAX;
+    for k in 0..n {
+        let ang = (k as f32 / n as f32) * std::f32::consts::TAU;
+        let p = center + Vec2::new(ang.cos(), ang.sin()) * radius;
+        let idx = push_vert(mesh, p, rim);
+        if prev != u32::MAX {
+            mesh.add_triangle(core, prev, idx);
+        } else {
+            first = idx;
+        }
+        prev = idx;
+    }
+    if first != u32::MAX && prev != u32::MAX {
+        mesh.add_triangle(core, prev, first);
+    }
+}
+
+/// Small square ember/speck (cheaper than a tessellated circle).
+fn push_dot(mesh: &mut egui::Mesh, center: Pos2, radius: f32, color: Color32) {
+    let r = radius.max(0.25);
+    let v0 = push_vert(mesh, center + Vec2::new(-r, -r), color);
+    let v1 = push_vert(mesh, center + Vec2::new(r, -r), color);
+    let v2 = push_vert(mesh, center + Vec2::new(r, r), color);
+    let v3 = push_vert(mesh, center + Vec2::new(-r, r), color);
+    mesh.add_triangle(v0, v1, v2);
+    mesh.add_triangle(v0, v2, v3);
+}
+
+/// Tapered flame tongue: wide dark base, orange waist, bright tip.
+fn push_tongue(
+    mesh: &mut egui::Mesh,
+    base: Pos2,
+    tip: Pos2,
+    half_base: f32,
+    half_mid: f32,
+    base_c: Color32,
+    mid_c: Color32,
+    tip_c: Color32,
+) {
+    if !base.x.is_finite() || !base.y.is_finite() || !tip.x.is_finite() || !tip.y.is_finite() {
+        return;
+    }
+    let hb = half_base.max(0.05);
+    let hm = half_mid.max(0.03);
+    let mid = Pos2::new(
+        base.x + (tip.x - base.x) * 0.55,
+        base.y + (tip.y - base.y) * 0.55,
+    );
+    let vb0 = push_vert(mesh, Pos2::new(base.x - hb, base.y), base_c);
+    let vb1 = push_vert(mesh, Pos2::new(base.x + hb, base.y), base_c);
+    let vm0 = push_vert(mesh, Pos2::new(mid.x - hm, mid.y), mid_c);
+    let vm1 = push_vert(mesh, Pos2::new(mid.x + hm, mid.y), mid_c);
+    let vt = push_vert(mesh, tip, tip_c);
+    mesh.add_triangle(vb0, vb1, vm1);
+    mesh.add_triangle(vb0, vm1, vm0);
+    mesh.add_triangle(vm0, vm1, vt);
+}
+
+/// Blend two RGB stops and apply an alpha, without allocating.
+fn mix_alpha(a: [u8; 3], b: [u8; 3], t: f32, alpha: u8) -> Color32 {
+    let t = t.clamp(0.0, 1.0);
+    Color32::from_rgba_unmultiplied(
+        (a[0] as f32 + (b[0] as f32 - a[0] as f32) * t) as u8,
+        (a[1] as f32 + (b[1] as f32 - a[1] as f32) * t) as u8,
+        (a[2] as f32 + (b[2] as f32 - a[2] as f32) * t) as u8,
+        alpha,
+    )
+}
+
+/// Ashy tile tint plus a few pale ash specks. `amount` is 0..1 char.
+fn draw_char(painter: &egui::Painter, center: Pos2, idx: u32, amount: f32, zoom: f32) {
+    let amount = amount.clamp(0.0, 1.0);
+    if amount <= 0.02 {
+        return;
+    }
+    painter.rect_filled(
+        Rect::from_center_size(center, Vec2::splat(zoom * 0.98)),
+        0.0,
+        Color32::from_rgba_unmultiplied(26, 22, 20, (amount * 168.0) as u8),
+    );
+    painter.rect_filled(
+        Rect::from_center_size(center, Vec2::splat(zoom * 0.60)),
+        0.0,
+        Color32::from_rgba_unmultiplied(11, 9, 8, (amount * 96.0) as u8),
+    );
+    let h = variant_hash(FIRE_HASH_SALT ^ idx as u64);
+    let specks = 1 + (h % 3) as usize;
+    for k in 0..specks {
+        let hk = variant_hash(h as u64 ^ (k as u64 + 1).wrapping_mul(0x9E37_79B9));
+        let ox = ((hk & 0xFF) as f32 / 255.0 - 0.5) * zoom * 0.78;
+        let oy = (((hk >> 8) & 0xFF) as f32 / 255.0 - 0.5) * zoom * 0.78;
+        let r = (zoom * 0.05).clamp(0.35, 1.3);
+        painter.circle_filled(
+            center + Vec2::new(ox, oy),
+            r,
+            Color32::from_rgba_unmultiplied(198, 194, 188, (amount * 150.0) as u8),
+        );
+    }
+}
+
+/// Draw layered animated fire for every visible burning tile.
+///
+/// `night` is the ambient night factor (0 day .. 1 night); `draw_weather_overlay`
+/// feeds it from [`fire_night_factor`]. This is the atlas swap point: keep the
+/// culling/caps, replace the `push_tongue` calls with flame sprite images.
+pub fn draw_fire_overlay(
+    painter: &egui::Painter,
+    weather: &WeatherSystem,
+    planet: &Planet,
+    map_rect: Rect,
+    view_rect: Rect,
+    zoom: f32,
+    anim_time: f32,
+    night: f32,
+) {
+    let sample = view_rect.intersect(map_rect);
+    if sample.width() <= 1.0 || sample.height() <= 1.0 || zoom <= 0.01 {
+        return;
+    }
+    let night = if night.is_finite() {
+        night.clamp(0.0, 1.0)
+    } else {
+        0.5
+    };
+    let glow_weight = night_glow_weight(night);
+    let cull = sample.expand(zoom * 3.2 + 6.0);
+    let wind_x = if weather.wind_x.is_finite() {
+        weather.wind_x.clamp(-1.0, 1.0)
+    } else {
+        0.0
+    };
+    let full = zoom >= FIRE_FLAME_MIN_ZOOM;
+
+    // --- bounded gather of visible burning tiles ---------------------------
+    // `burning` is a frontier deque that can hold thousands of cells; the scan
+    // is a few arithmetic ops per entry and stops at FIRE_TILE_CAP draws.
+    let mut tiles: Vec<(u32, FlameParams, Pos2)> = Vec::with_capacity(64);
+    for &raw in weather.burning.iter() {
+        if tiles.len() >= FIRE_TILE_CAP {
+            break;
+        }
+        let idx = raw as usize;
+        let fire = match planet.fire.get(idx) {
+            Some(&f) => f,
+            None => continue,
+        };
+        if fire <= 0.02 {
+            continue;
+        }
+        let center = Pos2::new(
+            map_rect.left() + (idx % GRID_W) as f32 * zoom + zoom * 0.5,
+            map_rect.top() + (idx / GRID_W) as f32 * zoom + zoom * 0.5,
+        );
+        if !cull.contains(center) {
+            continue;
+        }
+        let cap = planet.biome[idx].carrying_capacity().max(0.05);
+        let fuel = (planet.biomass[idx] / cap).clamp(0.0, 1.0);
+        tiles.push((raw, flame_params(raw, fire, fuel, wind_x, anim_time), center));
+    }
+
+    // --- scorch memory (char lingers after the flames die) ----------------
+    let mut charred: Vec<(u32, Pos2, f32)> = Vec::with_capacity(64);
+    {
+        let now = anim_time;
+        painter.ctx().data_mut(|d| {
+            let field = d
+                .get_temp_mut_or_default::<ScorchField>(egui::Id::new("genesis_fire_scorch"));
+            for &(idx, _, _) in &tiles {
+                field.observe(idx, now);
+            }
+            field.prune(now);
+            for (idx, _last) in field.iter() {
+                let p = Pos2::new(
+                    map_rect.left() + (idx as usize % GRID_W) as f32 * zoom + zoom * 0.5,
+                    map_rect.top() + (idx as usize / GRID_W) as f32 * zoom + zoom * 0.5,
+                );
+                if !cull.contains(p) {
+                    continue;
+                }
+                let amount = field.char_amount(idx, now);
+                if amount > 0.02 {
+                    charred.push((idx, p, amount));
+                }
+            }
+        });
+    }
+    for &(idx, p, amount) in &charred {
+        draw_char(painter, p, idx, amount, zoom);
+    }
+
+    if tiles.is_empty() {
+        return;
+    }
+
+    // --- glow + emissive geometry, batched into two meshes ----------------
+    let mut glow_mesh = egui::Mesh::default();
+    let mut flame_mesh = egui::Mesh::default();
+    glow_mesh.vertices.reserve(tiles.len() * 20);
+    glow_mesh.indices.reserve(tiles.len() * 60);
+    flame_mesh.vertices.reserve(tiles.len() * 40);
+    flame_mesh.indices.reserve(tiles.len() * 60);
+
+    let mut embers_drawn = 0usize;
+    for &(idx, params, center) in &tiles {
+        // Burning fuel is fully charred underneath the flames.
+        if full {
+            draw_char(painter, center, idx, 0.72 + 0.28 * params.intensity, zoom);
+        }
+
+        // Far zoom: compact glow marker instead of flames.
+        if !full {
+            let r = fire_marker_px(zoom, params.intensity);
+            push_glow(
+                &mut glow_mesh,
+                center,
+                r * 2.6,
+                (255, 108, 30),
+                24.0 * glow_weight * params.intensity,
+                6,
+            );
+            push_glow(
+                &mut glow_mesh,
+                center,
+                r,
+                (255, 168, 58),
+                70.0 * params.intensity,
+                6,
+            );
+            push_glow(
+                &mut glow_mesh,
+                center,
+                r * 0.48,
+                (255, 244, 190),
+                (150.0 + 70.0 * params.flicker) * params.intensity,
+                6,
+            );
+            continue;
+        }
+
+        // Warm light spilling onto nearby ground, stronger at night.
+        let ground_r = zoom * (1.10 + 0.95 * params.intensity);
+        push_glow(
+            &mut glow_mesh,
+            center,
+            ground_r,
+            (255, 146, 58),
+            (8.0 + 22.0 * night) * glow_weight * params.intensity,
+            7,
+        );
+        // Halo: translucent outer firelight, brighter core.
+        let halo = params.glow_tiles * zoom;
+        push_glow(
+            &mut glow_mesh,
+            center,
+            halo,
+            (255, 92, 22),
+            14.0 + 26.0 * night,
+            7,
+        );
+        push_glow(
+            &mut glow_mesh,
+            center,
+            halo * 0.62,
+            (255, 138, 40),
+            (24.0 + 38.0 * night) * params.intensity,
+            7,
+        );
+        push_glow(
+            &mut glow_mesh,
+            center,
+            halo * 0.30,
+            (255, 206, 96),
+            (36.0 + 56.0 * night) * params.intensity,
+            6,
+        );
+
+        // Layered flame tongues, base -> mid -> tip.
+        let base_y = center.y + zoom * 0.34;
+        let count = params.tongues.max(1) as f32;
+        for t in 0..params.tongues {
+            let ht = variant_hash(
+                FIRE_HASH_SALT ^ ((idx as u64) << 8) ^ (t as u64 + 1).wrapping_mul(0x1234_5678),
+            );
+            let r0 = (ht & 0xFF) as f32 / 255.0;
+            let r1 = ((ht >> 8) & 0xFF) as f32 / 255.0;
+            let spread =
+                (t as f32 / (count - 0.35) - 0.55) * params.width_tiles * zoom * 1.15;
+            let h = params.height_tiles * zoom * (0.58 + 0.42 * r0);
+            let sway = (params.lean * 0.55
+                + (anim_time * (2.1 + r1) + params.phase + t as f32 * 1.7).sin() * 0.22)
+                * h;
+            let bx = center.x + spread;
+            let by = base_y - r1 * zoom * 0.08;
+            let half_base = params.width_tiles * zoom * 0.34 * (0.8 + 0.4 * r0);
+            let half_mid = half_base * (0.52 + 0.16 * params.flicker);
+            let a = (200.0 * (0.55 + 0.45 * params.intensity)) as u8;
+            let base_c = Color32::from_rgba_unmultiplied(128, 26, 8, (a as f32 * 0.92) as u8);
+            let mid_c =
+                Color32::from_rgba_unmultiplied(255, 104 + (r0 * 44.0) as u8, 22, a);
+            let tip_c =
+                Color32::from_rgba_unmultiplied(255, 242, 198, (a as f32 * 0.95) as u8);
+            push_tongue(
+                &mut flame_mesh,
+                Pos2::new(bx, by),
+                Pos2::new(bx + sway, by - h),
+                half_base,
+                half_mid,
+                base_c,
+                mid_c,
+                tip_c,
+            );
+        }
+
+        // Hot white core at close zoom so the fire reads as a body, not a decal.
+        if zoom >= FIRE_CORE_MIN_ZOOM {
+            let h = params.height_tiles * zoom * 0.60;
+            let w = (params.width_tiles * zoom * 0.18).max(0.3);
+            push_tongue(
+                &mut flame_mesh,
+                Pos2::new(center.x, base_y),
+                Pos2::new(center.x + params.lean * 0.5 * h, base_y - h),
+                w,
+                w * 0.62,
+                Color32::from_rgba_unmultiplied(255, 178, 62, 205),
+                Color32::from_rgba_unmultiplied(255, 246, 212, 225),
+                Color32::from_rgba_unmultiplied(255, 255, 246, 238),
+            );
+        }
+
+        // Embers: deterministic sparks rising and drifting with the wind.
+        for e in 0..params.embers as usize {
+            if embers_drawn >= FIRE_EMBER_CAP {
+                break;
+            }
+            let he = variant_hash(
+                FIRE_HASH_SALT ^ ((idx as u64) << 12) ^ (e as u64 + 1).wrapping_mul(0x5BD1_E995),
+            );
+            let r0 = (he & 0xFF) as f32 / 255.0;
+            let r1 = ((he >> 8) & 0xFF) as f32 / 255.0;
+            let speed = 0.55 + r1 * 0.85;
+            let ph = (anim_time * speed + r0 + e as f32 * 0.37).fract();
+            let rise = ph * (1.2 + 1.6 * params.intensity) * zoom;
+            let drift = (wind_x * 0.9 + r0 * 0.25 - 0.12) * ph * zoom * 1.5;
+            let wobble = (anim_time * 4.0 + r1 * 6.283_185).sin() * zoom * 0.07;
+            let p = Pos2::new(
+                center.x + drift + wobble,
+                base_y - zoom * 0.25 - rise,
+            );
+            let radius = (zoom * 0.055).clamp(0.4, 1.6) * (1.0 - 0.4 * ph);
+            let alpha = ((1.0 - ph).powf(1.3) * 235.0 * params.intensity) as u8;
+            push_dot(
+                &mut flame_mesh,
+                p,
+                radius,
+                mix_alpha([255, 232, 150], [255, 84, 22], ph, alpha),
+            );
+            embers_drawn += 1;
+        }
+    }
+
+    painter.add(egui::Shape::mesh(glow_mesh));
+    painter.add(egui::Shape::mesh(flame_mesh));
+
+    // --- smoke columns on top of the flames -------------------------------
+    if zoom >= FIRE_SMOKE_MIN_ZOOM {
+        let mut smoke_drawn = 0usize;
+        'smoke: for &(idx, params, center) in &tiles {
+            let puffs = params.smoke_puffs as usize;
+            if puffs == 0 {
+                continue;
+            }
+            for s in 0..puffs {
+                if smoke_drawn >= FIRE_SMOKE_CAP {
+                    break 'smoke;
+                }
+                let hs = variant_hash(
+                    FIRE_HASH_SALT ^ ((idx as u64) << 16) ^ (s as u64 + 3).wrapping_mul(0x27D4_EB2F),
+                );
+                let r0 = (hs & 0xFF) as f32 / 255.0;
+                let ph = ((anim_time * (0.16 + r0 * 0.12)) + r0 + s as f32 / puffs as f32).fract();
+                let rise = ph * zoom * (2.0 + 2.6 * params.intensity);
+                let drift = (wind_x * 1.4 + params.lean * 0.5) * ph * zoom * 1.1
+                    + (anim_time * 0.7 + s as f32 * 1.9).sin() * zoom * 0.16 * ph;
+                let p = Pos2::new(
+                    center.x + drift,
+                    center.y + zoom * 0.1 - zoom * 0.55 - rise,
+                );
+                let radius = zoom * (0.16 + 0.42 * ph) * (0.8 + 0.4 * r0);
+                let alpha = ((1.0 - ph).powf(1.2) * (30.0 + 40.0 * params.intensity)) as u8;
+                painter.circle_filled(
+                    p,
+                    radius,
+                    mix_alpha([60, 54, 50], [178, 184, 190], ph, alpha),
+                );
+                painter.circle_filled(
+                    p,
+                    radius * 0.62,
+                    mix_alpha(
+                        [48, 43, 40],
+                        [168, 174, 180],
+                        ph,
+                        alpha.saturating_add(16),
+                    ),
+                );
+                smoke_drawn += 1;
+            }
+        }
+    }
+
+    // --- heat shimmer, only where individual flames are legible -----------
+    if zoom >= FIRE_SHIMMER_MIN_ZOOM {
+        for &(_, params, center) in tiles.iter().take(FIRE_SHIMMER_TILE_CAP) {
+            if params.intensity < 0.4 {
+                continue;
+            }
+            let h = params.height_tiles * zoom;
+            for k in 0..2 {
+                let y = center.y + zoom * 0.2 - h - k as f32 * zoom * 0.28;
+                let off = (anim_time * 2.6 + params.phase + k as f32 * 1.7).sin() * zoom * 0.14;
+                painter.line_segment(
+                    [
+                        Pos2::new(center.x - zoom * 0.30 + off, y),
+                        Pos2::new(center.x + zoom * 0.30 + off, y - zoom * 0.26),
+                    ],
+                    Stroke::new(
+                        (zoom * 0.05).clamp(0.5, 1.4),
+                        Color32::from_rgba_unmultiplied(255, 236, 200, 14),
+                    ),
+                );
+            }
+        }
+    }
+}
+
 /// Pixel-art climate overlay sampled on a bounded grid so it stays cheap even
-/// on the full 1280x640 map. Draws rain streaks, flood glints, embers and a
-/// dry haze. It reads the simulation state; it never invents weather.
+/// on the full 1280x640 map. Draws rain streaks, flood glints and a dry haze,
+/// then delegates burning tiles to [`draw_fire_overlay`]. It reads the
+/// simulation state; it never invents weather.
 pub fn draw_weather_overlay(
     painter: &egui::Painter,
     weather: &WeatherSystem,
@@ -3540,26 +5029,6 @@ pub fn draw_weather_overlay(
         }
     }
 
-    for &idx in weather.burning.iter().take(220) {
-        let wx = (idx as usize % GRID_W) as f32;
-        let wy = (idx as usize / GRID_W) as f32;
-        let p = Pos2::new(map_rect.left() + wx * zoom, map_rect.top() + wy * zoom);
-        if !view_rect.expand(8.0).contains(p) {
-            continue;
-        }
-        let flicker = (anim_time * 8.0 + idx as f32 * 0.37).sin() * 0.5 + 0.5;
-        painter.circle_filled(
-            p,
-            1.5 + flicker * 2.5,
-            Color32::from_rgba_unmultiplied(255, 120 + (flicker * 70.0) as u8, 40, 150),
-        );
-        painter.circle_filled(
-            p + Vec2::new(0.0, -3.0 - flicker * 2.0),
-            1.0 + flicker,
-            Color32::from_rgba_unmultiplied(90, 80, 70, 90),
-        );
-    }
-
     if weather.mean_soil_moisture < 0.30 {
         let dry = ((0.30 - weather.mean_soil_moisture) / 0.30).clamp(0.0, 1.0);
         painter.rect_filled(
@@ -3568,12 +5037,1202 @@ pub fn draw_weather_overlay(
             Color32::from_rgba_unmultiplied(200, 150, 70, (dry * 26.0) as u8),
         );
     }
+
+    // Fire is drawn last so the dry haze can never wash the flames out and the
+    // glow always sits on top of rain/snow/water. Rain and snow keep working
+    // unchanged above; burning tiles are handled by the dedicated fire pass.
+    draw_fire_overlay(
+        painter,
+        weather,
+        planet,
+        map_rect,
+        view_rect,
+        zoom,
+        anim_time,
+        fire_night_factor(),
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Remnants: what a place leaves behind
+// ---------------------------------------------------------------------------
+//
+// Settlement loss is not an instant texture swap. A place that is emptied by
+// famine, plague, war or disaster leaves layered evidence on the map:
+//
+// * a column of migrants walking out with their bundles and a dust trail,
+// * a collapsed silhouette where a finished building used to stand,
+// * graves/corpses and the belongings nobody came back for,
+// * a quarantine banner over a settlement that is still infected.
+//
+// These are *visual* remains only. The simulation that owns their lifetime
+// (`sim::remnants`) lands separately; `Remnant` is the narrow, self-contained
+// interface between the two, so this renderer compiles and can be tested on
+// its own. `derive_remnants_from_existing` is a temporary bridge that surfaces
+// only what the simulation already exposes today.
+
+/// Below this zoom remnants collapse to a single 2 px symbol.
+pub const REMNANT_SYMBOL_ZOOM: f32 = 0.7;
+/// At this zoom figures, rubble and bundles become individually legible.
+pub const REMNANT_DETAIL_ZOOM: f32 = 2.8;
+/// Labels are only worth their pixels once the map is read closely.
+pub const REMNANT_LABEL_ZOOM: f32 = 4.6;
+/// Per-frame budget so a graveyard-heavy region cannot flood the painter.
+pub const REMNANT_HARD_CAP: usize = 120;
+const MAX_COHORT_FIGURES: usize = 6;
+const MAX_GRAVE_MARKERS: usize = 6;
+const MAX_DERIVED_REMNANTS: usize = 64;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RemnantKind {
+    Ruin,
+    Grave,
+    Corpse,
+    Bundle,
+    MigrantCohort,
+    PlagueMarker,
+}
+
+impl RemnantKind {
+    /// Base tint used by the far-zoom symbol and by label text.
+    pub fn color(self) -> Color32 {
+        match self {
+            RemnantKind::Ruin => Color32::from_rgb(138, 130, 116),
+            RemnantKind::Grave => Color32::from_rgb(176, 172, 158),
+            RemnantKind::Corpse => Color32::from_rgb(196, 192, 184),
+            RemnantKind::Bundle => Color32::from_rgb(158, 124, 76),
+            RemnantKind::MigrantCohort => Color32::from_rgb(232, 206, 150),
+            RemnantKind::PlagueMarker => Color32::from_rgb(214, 176, 62),
+        }
+    }
+
+    pub fn fallback_label(self) -> &'static str {
+        match self {
+            RemnantKind::Ruin => "ruins",
+            RemnantKind::Grave => "graves",
+            RemnantKind::Corpse => "remains",
+            RemnantKind::Bundle => "left behind",
+            RemnantKind::MigrantCohort => "migrants",
+            RemnantKind::PlagueMarker => "plague",
+        }
+    }
+
+    fn default_footprint(self) -> (f32, f32) {
+        match self {
+            RemnantKind::Ruin => (2.4, 1.8),
+            RemnantKind::Grave => (0.8, 0.5),
+            RemnantKind::Corpse => (0.6, 0.4),
+            RemnantKind::Bundle => (1.2, 0.7),
+            RemnantKind::MigrantCohort => (2.0, 0.9),
+            RemnantKind::PlagueMarker => (1.8, 1.2),
+        }
+    }
+}
+
+/// One visible trace of loss at a world-tile position. All sizes are tiles;
+/// the renderer multiplies them by the current zoom, so remains keep their
+/// real footprint instead of being pasted at a fixed pixel size.
+#[derive(Clone, Debug)]
+pub struct Remnant {
+    pub kind: RemnantKind,
+    pub x: f32,
+    pub y: f32,
+    /// World footprint in tiles: width, height.
+    pub footprint: (f32, f32),
+    /// Deterministic layout seed (rubble, grave spacing, walk order).
+    pub seed: u32,
+    /// Years since the event. Drives smoke/ash and grave-vs-corpse tone.
+    pub age_years: f32,
+    /// People buried, infected, displaced or walking, depending on `kind`.
+    pub count: u32,
+    /// Short player-facing text ("leaving - famine", "plague: Pox").
+    pub label: String,
+    /// Screen-space travel direction in radians (0 = east, +y = south).
+    /// Only meaningful for `MigrantCohort`; carried so integration can pass a
+    /// real path direction instead of the renderer guessing one.
+    pub heading: f32,
+}
+
+impl Remnant {
+    /// Sensible footprint defaults plus a coordinate-derived seed.
+    pub fn new(kind: RemnantKind, x: f32, y: f32) -> Self {
+        let seed = (x.to_bits()
+            ^ y.to_bits().rotate_left(16)
+            ^ (kind as u32).wrapping_mul(0x9E37_79B9))
+            & 0x7FFF_FFFF;
+        Self {
+            kind,
+            x,
+            y,
+            footprint: kind.default_footprint(),
+            seed,
+            age_years: 0.0,
+            count: 0,
+            label: String::new(),
+            heading: 0.0,
+        }
+    }
+
+    fn text(&self) -> &str {
+        let t = self.label.trim();
+        if t.is_empty() {
+            self.kind.fallback_label()
+        } else {
+            t
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RemnantLod {
+    /// Far out: no remnants at all.
+    Hidden,
+    /// A single 2 px glyph per remnant.
+    Symbols,
+    /// Figures, rubble, bundles and smoke.
+    Detail,
+    /// Detail plus labels and counts.
+    Labelled,
+}
+
+impl RemnantLod {
+    pub fn from_zoom(zoom: f32) -> Self {
+        if !zoom.is_finite() || zoom < REMNANT_SYMBOL_ZOOM {
+            Self::Hidden
+        } else if zoom < REMNANT_DETAIL_ZOOM {
+            Self::Symbols
+        } else if zoom < REMNANT_LABEL_ZOOM {
+            Self::Detail
+        } else {
+            Self::Labelled
+        }
+    }
+
+    fn draws_detail(self) -> bool {
+        matches!(self, Self::Detail | Self::Labelled)
+    }
+
+    fn draws_labels(self) -> bool {
+        self == Self::Labelled
+    }
+}
+
+/// Per-frame draw budget for the current zoom tier.
+pub fn remnant_draw_cap(zoom: f32) -> usize {
+    match RemnantLod::from_zoom(zoom) {
+        RemnantLod::Hidden => 0,
+        RemnantLod::Symbols => 40,
+        RemnantLod::Detail => 84,
+        RemnantLod::Labelled => REMNANT_HARD_CAP,
+    }
+}
+
+/// How many remnants are actually painted out of `total` at `zoom`. Pure and
+/// deterministic so tests can assert the LOD budget without a painter.
+pub fn remnant_visible_count(total: usize, zoom: f32) -> usize {
+    let cap = remnant_draw_cap(zoom);
+    if cap == 0 || total == 0 {
+        0
+    } else if total <= cap {
+        total
+    } else {
+        total.div_ceil(subsample_stride(total, cap))
+    }
+}
+
+/// 3-6 tiny walkers; a cohort with an unknown crew size still reads as a group.
+pub fn migrant_figure_count(count: u32) -> usize {
+    if count == 0 {
+        4
+    } else {
+        count.clamp(3, MAX_COHORT_FIGURES as u32) as usize
+    }
+}
+
+/// Grave clusters grow with the death toll but stay readable and bounded.
+pub fn grave_marker_count(count: u32) -> usize {
+    count.clamp(1, MAX_GRAVE_MARKERS as u32) as usize
+}
+
+fn remnant_hash(seed: u32, salt: u32) -> u32 {
+    let mut x = seed ^ salt.wrapping_mul(0x9E37_79B9);
+    x ^= x >> 16;
+    x = x.wrapping_mul(0x7FEB_352D);
+    x ^= x >> 15;
+    x = x.wrapping_mul(0x846C_A68B);
+    x ^= x >> 16;
+    x
+}
+
+/// Deterministic `[0, 1)` value; the only randomness in this module.
+fn remnant_unit(seed: u32, salt: u32) -> f32 {
+    (remnant_hash(seed, salt) & 0xFFFF) as f32 / 65_536.0
+}
+
+fn remnant_c(color: [u8; 3], alpha: u8) -> Color32 {
+    Color32::from_rgba_unmultiplied(color[0], color[1], color[2], alpha)
+}
+
+/// Ellipse built from a 12-gon: egui 0.31 has no scaled-circle primitive and
+/// remains need wide, flat shapes (mounds, haze, scorch marks).
+fn remnant_ellipse(painter: &egui::Painter, center: Pos2, radii: Vec2, color: Color32) {
+    if radii.x <= 0.0 || radii.y <= 0.0 || color.a() == 0 {
+        return;
+    }
+    let mut points = Vec::with_capacity(12);
+    for i in 0..12 {
+        let a = i as f32 / 12.0 * std::f32::consts::TAU;
+        points.push(Pos2::new(
+            center.x + a.cos() * radii.x,
+            center.y + a.sin() * radii.y,
+        ));
+    }
+    painter.add(egui::Shape::convex_polygon(
+        points,
+        color,
+        Stroke::NONE,
+    ));
+}
+
+/// Dedicated carried-bundle cell.
+///
+/// `SpriteAtlas` has no bag/bundle sprite yet, so this returns `None` and the
+/// caller falls back to deterministic pixel sacks. Adding a bundle cell to the
+/// atlas (and returning it here) automatically upgrades every cohort and pile
+/// without touching the drawing code below.
+fn remnant_bundle_frame<'a>(_atlas: &'a SpriteAtlas) -> Option<SpriteFrame<'a>> {
+    None
+}
+
+fn remnant_bundle(
+    painter: &egui::Painter,
+    atlas: &SpriteAtlas,
+    center: Pos2,
+    zoom: f32,
+    seed: u32,
+    salt: u32,
+    alpha: u8,
+) {
+    let w = ((0.12 + 0.05 * remnant_unit(seed, salt)) * zoom).max(1.5);
+    let h = ((0.09 + 0.04 * remnant_unit(seed, salt + 1)) * zoom).max(1.5);
+    if let Some(frame) = remnant_bundle_frame(atlas) {
+        let rect = Rect::from_center_size(center, Vec2::new(w, h));
+        painter.image(
+            frame.texture.id(),
+            rect,
+            frame.uv,
+            Color32::from_white_alpha(alpha),
+        );
+        return;
+    }
+    let rect = Rect::from_center_size(center, Vec2::new(w, h));
+    painter.rect_filled(rect, (w * 0.25).min(2.0), remnant_c([124, 94, 54], alpha));
+    painter.line_segment(
+        [
+            Pos2::new(rect.center().x, rect.top()),
+            Pos2::new(rect.center().x, rect.top() - 1.0),
+        ],
+        Stroke::new(1.0, remnant_c([72, 54, 34], alpha)),
+    );
+}
+
+/// Top-level remnant pass. Call after ground/building passes and before
+/// weather/UI so the dust, haze and labels sit on top of the world but under
+/// the interface.
+pub fn draw_remnants(
+    painter: &egui::Painter,
+    atlas: &SpriteAtlas,
+    remnants: &[Remnant],
+    map_rect: Rect,
+    view_rect: Rect,
+    zoom: f32,
+    anim_time: f32,
+) {
+    let lod = RemnantLod::from_zoom(zoom);
+    if lod == RemnantLod::Hidden || remnants.is_empty() {
+        return;
+    }
+    let stride = subsample_stride(remnants.len(), remnant_draw_cap(zoom));
+    if stride == usize::MAX {
+        return;
+    }
+
+    // Cull by world position, then depth-sort the survivors so a grave in
+    // front of a ruin is painted over it. Bounded by the draw cap.
+    let mut order: Vec<(f32, usize)> = Vec::with_capacity(remnants.len().min(64));
+    let mut i = 0usize;
+    while i < remnants.len() {
+        let r = &remnants[i];
+        if r.x.is_finite() && r.y.is_finite() {
+            let sx = map_rect.left() + r.x * zoom;
+            let sy = map_rect.top() + r.y * zoom;
+            let pad = 48.0 + r.footprint.0.max(r.footprint.1) * zoom;
+            if sx >= view_rect.left() - pad
+                && sx <= view_rect.right() + pad
+                && sy >= view_rect.top() - pad
+                && sy <= view_rect.bottom() + pad
+            {
+                order.push((r.y, i));
+            }
+        }
+        i = i.saturating_add(stride.max(1));
+    }
+    order.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+
+    for (_, idx) in order {
+        let r = &remnants[idx];
+        let ground = Pos2::new(map_rect.left() + r.x * zoom, map_rect.top() + r.y * zoom);
+        match r.kind {
+            RemnantKind::Ruin => draw_ruin(painter, atlas, r, ground, zoom, lod, anim_time),
+            RemnantKind::Grave | RemnantKind::Corpse => {
+                draw_burial(painter, atlas, r, ground, zoom, lod)
+            }
+            RemnantKind::Bundle => draw_belongings(painter, atlas, r, ground, zoom, lod),
+            RemnantKind::MigrantCohort => {
+                draw_migrant_cohort(painter, atlas, r, ground, zoom, lod, anim_time)
+            }
+            RemnantKind::PlagueMarker => draw_plague_marker(painter, r, ground, zoom, lod, anim_time),
+        }
+    }
+}
+
+fn remnant_symbol(painter: &egui::Painter, ground: Pos2, kind: RemnantKind, labels: bool) {
+    let c = kind.color();
+    painter.rect_filled(Rect::from_center_size(ground, Vec2::splat(2.0)), 0.5, c);
+    if labels {
+        painter.circle_stroke(
+            ground,
+            4.0,
+            Stroke::new(1.0, Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), 120)),
+        );
+    }
+}
+
+fn draw_ruin(
+    painter: &egui::Painter,
+    atlas: &SpriteAtlas,
+    r: &Remnant,
+    ground: Pos2,
+    zoom: f32,
+    lod: RemnantLod,
+    anim_time: f32,
+) {
+    let fw = r.footprint.0.clamp(0.9, 7.0);
+    let fh = r.footprint.1.clamp(0.9, 7.0);
+    let size = Vec2::new(fw * zoom, fh * zoom);
+    let base = Rect::from_center_size(ground, size);
+    if !lod.draws_detail() {
+        // Far view: two broken wall stubs read as a ruin without any rubble.
+        painter.rect_filled(
+            Rect::from_min_size(
+                Pos2::new(base.left() + size.x * 0.18, base.top() + size.y * 0.30),
+                Vec2::new(size.x * 0.26, size.y * 0.40),
+            ),
+            0.0,
+            Color32::from_rgb(104, 98, 88),
+        );
+        painter.rect_filled(
+            Rect::from_min_size(
+                Pos2::new(base.left() + size.x * 0.58, base.top() + size.y * 0.48),
+                Vec2::new(size.x * 0.24, size.y * 0.26),
+            ),
+            0.0,
+            Color32::from_rgb(88, 82, 74),
+        );
+        remnant_symbol(painter, ground, RemnantKind::Ruin, lod.draws_labels());
+        return;
+    }
+
+    // Sunken, scorched apron where the finished building used to sit.
+    remnant_ellipse(
+        painter,
+        ground + Vec2::new(0.0, size.y * 0.12),
+        Vec2::new(size.x * 0.58, size.y * 0.30),
+        Color32::from_rgba_unmultiplied(52, 44, 36, 92),
+    );
+
+    // Collapsed mass: never the finished building sheet.
+    painter.rect_filled(
+        Rect::from_min_max(
+            base.left_top() + Vec2::new(size.x * 0.12, size.y * 0.50),
+            base.right_bottom() - Vec2::new(size.x * 0.10, size.y * 0.12),
+        ),
+        1.5,
+        Color32::from_rgb(84, 78, 68),
+    );
+
+    // Broken wall stubs around the footprint. Heights and gaps are seeded so
+    // the same ruin looks the same every frame and after a reload.
+    for k in 0..5u32 {
+        let u = remnant_unit(r.seed, k * 7 + 1);
+        let v = remnant_unit(r.seed, k * 7 + 2);
+        let w = size.x * (0.14 + 0.20 * u);
+        let h = size.y * (0.20 + 0.30 * v);
+        let left = base.left() + size.x * (0.10 + 0.62 * remnant_unit(r.seed, k * 7 + 3));
+        let top = base.top() + size.y * (0.16 + 0.34 * remnant_unit(r.seed, k * 7 + 4));
+        let stone = if k % 2 == 0 {
+            Color32::from_rgb(122, 114, 102)
+        } else {
+            Color32::from_rgb(98, 92, 82)
+        };
+        painter.rect_filled(Rect::from_min_size(Pos2::new(left, top), Vec2::new(w, h)), 0.5, stone);
+        // A notch in the top edge makes the silhouette read as broken rather
+        // than as a small building.
+        painter.rect_filled(
+            Rect::from_min_size(
+                Pos2::new(left + w * 0.32, top),
+                Vec2::new(w * 0.30, h * (0.18 + 0.22 * u)),
+            ),
+            0.0,
+            Color32::from_rgb(84, 78, 68),
+        );
+    }
+
+    // Fallen roof beams.
+    for k in 0..2u32 {
+        let a = Pos2::new(
+            base.left() + size.x * (0.18 + 0.30 * remnant_unit(r.seed, 40 + k)),
+            base.top() + size.y * (0.58 + 0.18 * remnant_unit(r.seed, 42 + k)),
+        );
+        let b = a + Vec2::new(
+            size.x * (0.28 + 0.24 * remnant_unit(r.seed, 44 + k)),
+            size.y * (0.08 + 0.16 * remnant_unit(r.seed, 46 + k)),
+        );
+        painter.line_segment([a, b], Stroke::new(1.5, Color32::from_rgb(74, 58, 42)));
+    }
+
+    // Rubble field, pixel-sized at close zoom so it never dominates.
+    for k in 0..9u32 {
+        let px = base.left()
+            + size.x * (0.08 + 0.84 * remnant_unit(r.seed, 60 + k * 2));
+        let py = base.top()
+            + size.y * (0.48 + 0.44 * remnant_unit(r.seed, 61 + k * 2));
+        let d = (1.5 + 2.5 * remnant_unit(r.seed, 62 + k * 2)).min(zoom * 0.12);
+        painter.rect_filled(
+            Rect::from_center_size(Pos2::new(px, py), Vec2::splat(d)),
+            0.5,
+            remnant_c([116, 108, 94], 210),
+        );
+    }
+
+    // Overgrowth reclaims old sites; fresh ruins still have bare stone.
+    if lod.draws_detail() && r.age_years > 0.5 {
+        let grow = (r.age_years / 12.0).clamp(0.0, 1.0);
+        let tuft = atlas.ground_detail(GroundDetail::GrassTuftA);
+        let n = 2 + (grow * 3.0) as u32;
+        for k in 0..n {
+            let c = Pos2::new(
+                base.left() + size.x * remnant_unit(r.seed, 80 + k * 3),
+                base.top() + size.y * (0.62 + 0.34 * remnant_unit(r.seed, 81 + k * 3)),
+            );
+            let ts = Vec2::new((0.30 * zoom).max(1.5), (0.38 * zoom).max(1.8));
+            painter.image(
+                tuft.texture.id(),
+                Rect::from_center_size(c, ts),
+                tuft.uv,
+                Color32::from_rgba_unmultiplied(118, 146, 92, (120.0 + grow * 95.0) as u8),
+            );
+        }
+    }
+
+    // Recent destruction: rising ash/smoke wisps, plus embers while it is
+    // still fresh. Fades out over ~1.5 years.
+    let recency = (1.0 - r.age_years / 1.5).clamp(0.0, 1.0);
+    if recency > 0.0 {
+        for k in 0..3u32 {
+            let phase = (anim_time * 0.28 + k as f32 * 0.31
+                + remnant_unit(r.seed, 100 + k))
+            .fract();
+            let pos = ground
+                + Vec2::new(
+                    (remnant_unit(r.seed, 104 + k) - 0.5) * size.x * 0.72,
+                    -size.y * 0.22 - phase * size.y * 0.95,
+                );
+            let radius = ((0.045 + 0.07 * phase) * fw * zoom).max(1.0);
+            painter.circle_filled(
+                pos,
+                radius,
+                Color32::from_rgba_unmultiplied(
+                    124,
+                    119,
+                    112,
+                    (58.0 * recency * (1.0 - phase)) as u8,
+                ),
+            );
+        }
+        if r.age_years < 0.25 {
+            let ember = (anim_time * 3.4 + r.seed as f32).sin() * 0.5 + 0.5;
+            painter.circle_filled(
+                ground + Vec2::new(size.x * 0.12, -size.y * 0.06),
+                (1.0 + ember * 1.4).max(1.0),
+                Color32::from_rgba_unmultiplied(255, 126, 54, (110.0 + ember * 90.0) as u8),
+            );
+        }
+    }
+
+    if lod.draws_labels() {
+        painter.text(
+            Pos2::new(ground.x, base.top() - 3.0),
+            egui::Align2::CENTER_BOTTOM,
+            r.text(),
+            egui::FontId::proportional(10.0),
+            Color32::from_rgba_unmultiplied(198, 190, 176, 220),
+        );
+    }
+}
+
+fn draw_burial(
+    painter: &egui::Painter,
+    atlas: &SpriteAtlas,
+    r: &Remnant,
+    ground: Pos2,
+    zoom: f32,
+    lod: RemnantLod,
+) {
+    let corpse = r.kind == RemnantKind::Corpse;
+    let markers = if lod.draws_detail() {
+        grave_marker_count(r.count.max(1))
+    } else {
+        1
+    };
+    let spread = r.footprint.0.max(0.6) * zoom * 0.5;
+    for k in 0..markers {
+        let angle = remnant_unit(r.seed, k as u32 * 3 + 1) * std::f32::consts::TAU;
+        let radius = spread * (0.15 + 0.85 * remnant_unit(r.seed, k as u32 * 3 + 2));
+        let offset = Vec2::new(angle.cos() * radius, angle.sin() * radius * 0.5);
+        let g = ground + offset;
+
+        if corpse {
+            // Shrouded remains, flat on the ground.
+            remnant_ellipse(
+                painter,
+                g,
+                Vec2::new((0.20 * zoom).max(2.0), (0.07 * zoom).max(1.2)),
+                Color32::from_rgba_unmultiplied(196, 192, 182, 225),
+            );
+            painter.circle_filled(
+                g - Vec2::new((0.15 * zoom).max(1.5), 0.0),
+                (0.045 * zoom).max(0.8),
+                Color32::from_rgba_unmultiplied(212, 206, 194, 230),
+            );
+            if lod.draws_detail() {
+                for line in 0..2 {
+                    let x = g.x - (0.06 * zoom) + line as f32 * (0.10 * zoom);
+                    painter.line_segment(
+                        [
+                            Pos2::new(x, g.y - (0.06 * zoom).max(1.0)),
+                            Pos2::new(x, g.y + (0.06 * zoom).max(1.0)),
+                        ],
+                        Stroke::new(1.0, Color32::from_rgba_unmultiplied(148, 142, 132, 170)),
+                    );
+                }
+            }
+            continue;
+        }
+
+        // Soil mound and a leaning headstone.
+        remnant_ellipse(
+            painter,
+            g + Vec2::new(0.0, 0.5),
+            Vec2::new((0.22 * zoom).max(2.0), (0.09 * zoom).max(1.2)),
+            Color32::from_rgba_unmultiplied(78, 64, 48, 190),
+        );
+        if lod.draws_detail() {
+            let stone_w = (0.10 * zoom).max(1.5);
+            let stone_h = (0.20 * zoom).max(2.0);
+            let stone = Rect::from_min_size(
+                Pos2::new(g.x - stone_w * 0.5, g.y - stone_h),
+                Vec2::new(stone_w, stone_h),
+            );
+            painter.rect_filled(stone, 0.8, Color32::from_rgb(152, 148, 138));
+            painter.line_segment(
+                [
+                    Pos2::new(stone.center().x, stone.top() + stone.height() * 0.30),
+                    Pos2::new(
+                        stone.center().x,
+                        stone.top() + stone.height() * 0.72,
+                    ),
+                ],
+                Stroke::new(1.0, Color32::from_rgba_unmultiplied(96, 92, 84, 190)),
+            );
+            // Grass reclaiming the mound.
+            let tuft = atlas.ground_detail(GroundDetail::GrassTuftB);
+            if k % 2 == 0 {
+                painter.image(
+                    tuft.texture.id(),
+                    Rect::from_center_size(
+                        g + Vec2::new((0.18 * zoom).max(1.5), 1.0),
+                        Vec2::new((0.20 * zoom).max(1.2), (0.26 * zoom).max(1.5)),
+                    ),
+                    tuft.uv,
+                    Color32::from_rgba_unmultiplied(124, 148, 92, 170),
+                );
+            }
+        } else {
+            painter.rect_filled(
+                Rect::from_center_size(
+                    g - Vec2::new(0.0, (0.05 * zoom).max(1.0)),
+                    Vec2::splat((0.08 * zoom).max(1.0)),
+                ),
+                0.0,
+                Color32::from_rgb(152, 148, 138),
+            );
+        }
+    }
+
+    if lod.draws_labels() {
+        let what = if corpse { "remains" } else { "buried" };
+        let text = if r.count > 0 {
+            format!("{} {what} · {}", r.count, r.text())
+        } else {
+            r.text().to_string()
+        };
+        painter.text(
+            Pos2::new(ground.x, ground.y - (0.45 * zoom).max(8.0)),
+            egui::Align2::CENTER_BOTTOM,
+            text,
+            egui::FontId::proportional(9.5),
+            Color32::from_rgba_unmultiplied(214, 208, 196, 205),
+        );
+    }
+}
+
+fn draw_belongings(
+    painter: &egui::Painter,
+    atlas: &SpriteAtlas,
+    r: &Remnant,
+    ground: Pos2,
+    zoom: f32,
+    lod: RemnantLod,
+) {
+    if !lod.draws_detail() {
+        remnant_symbol(painter, ground, RemnantKind::Bundle, lod.draws_labels());
+        return;
+    }
+    let n = 3 + (remnant_hash(r.seed, 7) % 3);
+    let spread = r.footprint.0.max(0.7) * zoom * 0.42;
+    for k in 0..n {
+        let off = Vec2::new(
+            (remnant_unit(r.seed, 20 + k) - 0.5) * spread * 2.0,
+            (remnant_unit(r.seed, 30 + k) - 0.5) * spread,
+        );
+        remnant_bundle(painter, atlas, ground + off, zoom, r.seed, 40 + k, 210);
+    }
+
+    // A cart only when the site really held one (count) or the footprint is
+    // large enough to be a yard, not a single dropped sack.
+    if r.count >= 3 || r.footprint.0 >= 1.4 {
+        let cart = ground + Vec2::new(spread * 0.55, spread * 0.15);
+        let bed_w = (0.52 * zoom).max(4.0);
+        let bed_h = (0.14 * zoom).max(1.5);
+        let bed = Rect::from_center_size(cart - Vec2::new(0.0, bed_h * 0.9), Vec2::new(bed_w, bed_h));
+        painter.rect_filled(bed, 1.0, Color32::from_rgba_unmultiplied(96, 74, 46, 215));
+        for wheel in 0..2 {
+            let wx = bed.left() + bed.width() * (0.22 + 0.56 * wheel as f32);
+            let wc = Pos2::new(wx, bed.bottom());
+            let wr = (bed_h * 0.85).max(1.5);
+            painter.circle_stroke(
+                wc,
+                wr,
+                Stroke::new(1.0, Color32::from_rgba_unmultiplied(70, 54, 34, 220)),
+            );
+            painter.line_segment(
+                [wc - Vec2::new(0.0, wr), wc + Vec2::new(0.0, wr)],
+                Stroke::new(0.8, Color32::from_rgba_unmultiplied(70, 54, 34, 160)),
+            );
+        }
+        // Broken shaft, pointing where the owners meant to go.
+        painter.line_segment(
+            [bed.right_top(), bed.right_top() + Vec2::new((0.30 * zoom).max(3.0), -2.0)],
+            Stroke::new(1.2, Color32::from_rgba_unmultiplied(82, 62, 38, 210)),
+        );
+    }
+
+    if lod.draws_labels() {
+        painter.text(
+            Pos2::new(ground.x, ground.y - (0.35 * zoom).max(7.0)),
+            egui::Align2::CENTER_BOTTOM,
+            r.text(),
+            egui::FontId::proportional(9.5),
+            Color32::from_rgba_unmultiplied(198, 168, 118, 200),
+        );
+    }
+}
+
+fn draw_migrant_cohort(
+    painter: &egui::Painter,
+    atlas: &SpriteAtlas,
+    r: &Remnant,
+    ground: Pos2,
+    zoom: f32,
+    lod: RemnantLod,
+    anim_time: f32,
+) {
+    let dir = Vec2::new(r.heading.cos(), r.heading.sin() * 0.45);
+    if dir.length_sq() < 0.01 {
+        return;
+    }
+    let dir = dir.normalized();
+    let span = r.footprint.0.clamp(1.2, 4.0) * 0.45 * zoom;
+    let figures = migrant_figure_count(r.count);
+
+    if !lod.draws_detail() {
+        // Far view: a short dust smear plus the direction, no figures.
+        painter.line_segment(
+            [ground - dir * span, ground + dir * span],
+            Stroke::new(1.5, Color32::from_rgba_unmultiplied(214, 190, 146, 150)),
+        );
+        remnant_symbol(painter, ground, RemnantKind::MigrantCohort, lod.draws_labels());
+        return;
+    }
+
+    // Dust trail behind the column.
+    for k in 0..6u32 {
+        let back = (k as f32 + 1.0) / 6.0;
+        let side = (remnant_unit(r.seed, 200 + k) - 0.5) * 4.0;
+        let p = ground - dir * span * 1.5 * back + Vec2::new(-dir.y * side, dir.x * side);
+        let r_px = ((0.10 - 0.012 * k as f32) * zoom).max(1.0);
+        painter.circle_filled(
+            p + Vec2::new(0.0, 1.0),
+            r_px,
+            Color32::from_rgba_unmultiplied(190, 170, 138, (46.0 * (1.0 - back * 0.6)) as u8),
+        );
+    }
+
+    // Faint path dashes along the direction of travel.
+    for k in 0..3u32 {
+        let t = -0.9 + k as f32 * 0.9;
+        let p = ground + dir * span * t;
+        painter.circle_filled(
+            p,
+            0.9,
+            Color32::from_rgba_unmultiplied(236, 218, 176, 90),
+        );
+    }
+
+    for i in 0..figures {
+        let t = ((anim_time * 0.11 + i as f32 * 0.17) % 1.0) - 0.5;
+        let p = ground + dir * (t * span * 1.8);
+        let phase = anim_time * 6.5 + i as f32 * 1.7;
+        let bob = phase.sin() * 0.5;
+
+        // Contact shadow.
+        remnant_ellipse(
+            painter,
+            p + Vec2::new(0.0, 1.0),
+            Vec2::new((0.075 * zoom).max(1.0), (0.030 * zoom).max(0.7)),
+            Color32::from_rgba_unmultiplied(40, 32, 24, 70),
+        );
+
+        let body_h = (0.30 * zoom).max(3.0);
+        let body_w = ((0.095 * zoom).max(1.2)).max(1.0);
+        let hip = p - Vec2::new(0.0, body_h * 0.42 + bob);
+        let head = hip - Vec2::new(0.0, body_h * 0.62);
+        let shoulder = hip - Vec2::new(0.0, body_h * 0.42);
+
+        // Legs: alternating step, in world units.
+        let stride = (0.045 * zoom).max(0.9);
+        let step = phase.cos() * stride;
+        painter.line_segment(
+            [hip, hip + Vec2::new(-step, body_h * 0.42)],
+            Stroke::new(1.1, Color32::from_rgb(92, 74, 56)),
+        );
+        painter.line_segment(
+            [hip, hip + Vec2::new(step, body_h * 0.42)],
+            Stroke::new(1.1, Color32::from_rgb(78, 62, 48)),
+        );
+
+        // Torso and head.
+        painter.rect_filled(
+            Rect::from_min_max(
+                Pos2::new(hip.x - body_w * 0.5, shoulder.y),
+                Pos2::new(hip.x + body_w * 0.5, hip.y),
+            ),
+            0.8,
+            Color32::from_rgb(176, 150, 112),
+        );
+        painter.circle_filled(
+            head,
+            ((0.040 * zoom).max(0.9)).min(body_w * 0.7),
+            Color32::from_rgb(206, 172, 134),
+        );
+
+        // Bundle slung over the shoulder (atlas cell when one exists).
+        let bundle_side = if i % 2 == 0 { -1.0 } else { 1.0 };
+        remnant_bundle(
+            painter,
+            atlas,
+            shoulder + Vec2::new(bundle_side * body_w * 0.85, -body_h * 0.12),
+            zoom,
+            r.seed,
+            300 + i as u32,
+            235,
+        );
+    }
+
+    // Subtle direction chevron ahead of the column.
+    let tip = ground + dir * (span + (0.45 * zoom).max(3.0));
+    let wing = (0.18 * zoom).max(2.0);
+    let perp = Vec2::new(-dir.y, dir.x);
+    painter.line_segment(
+        [tip - dir * wing + perp * wing * 0.6, tip],
+        Stroke::new(1.4, Color32::from_rgba_unmultiplied(238, 214, 160, 180)),
+    );
+    painter.line_segment(
+        [tip - dir * wing - perp * wing * 0.6, tip],
+        Stroke::new(1.4, Color32::from_rgba_unmultiplied(238, 214, 160, 180)),
+    );
+
+    if lod.draws_labels() {
+        let text = if r.count > 0 {
+            format!("{} · {}", r.text(), r.count)
+        } else {
+            r.text().to_string()
+        };
+        painter.text(
+            Pos2::new(ground.x, ground.y - (0.55 * zoom).max(10.0) - span * 0.2),
+            egui::Align2::CENTER_BOTTOM,
+            text,
+            egui::FontId::proportional(10.0),
+            Color32::from_rgb(238, 214, 160),
+        );
+    }
+}
+
+fn draw_plague_marker(
+    painter: &egui::Painter,
+    r: &Remnant,
+    ground: Pos2,
+    zoom: f32,
+    lod: RemnantLod,
+    anim_time: f32,
+) {
+    let radius = (0.55 * r.footprint.0.max(1.0) * zoom).max(4.0);
+    let pulse = (anim_time * 1.7 + r.seed as f32 * 0.013).sin() * 0.5 + 0.5;
+    remnant_ellipse(
+        painter,
+        ground,
+        Vec2::new(radius, radius * 0.52),
+        Color32::from_rgba_unmultiplied(150, 156, 78, (20.0 + pulse * 14.0) as u8),
+    );
+    painter.circle_stroke(
+        ground,
+        radius * 0.82,
+        Stroke::new(
+            1.0,
+            Color32::from_rgba_unmultiplied(196, 176, 78, (70.0 + pulse * 40.0) as u8),
+        ),
+    );
+
+    if !lod.draws_detail() {
+        remnant_symbol(
+            painter,
+            ground,
+            RemnantKind::PlagueMarker,
+            lod.draws_labels(),
+        );
+        return;
+    }
+
+    // Quarantine banner: pole + waving two-tone cloth with a red cross.
+    let pole_h = (1.15 * zoom).max(8.0);
+    let pole_top = ground - Vec2::new(0.0, pole_h);
+    painter.line_segment(
+        [ground, pole_top],
+        Stroke::new(1.4, Color32::from_rgb(88, 72, 48)),
+    );
+    let wave = (anim_time * 2.6 + r.seed as f32 * 0.01).sin();
+    let fw = (0.52 * zoom).max(5.0);
+    let fh = (0.30 * zoom).max(3.0);
+    let cloth = vec![
+        pole_top,
+        pole_top + Vec2::new(fw, wave * fh * 0.18),
+        pole_top + Vec2::new(fw * 0.92, fh + wave * fh * 0.22),
+        pole_top + Vec2::new(0.0, fh),
+    ];
+    painter.add(egui::Shape::convex_polygon(
+        cloth,
+        Color32::from_rgba_unmultiplied(218, 180, 62, 235),
+        Stroke::new(1.0, Color32::from_rgba_unmultiplied(92, 70, 30, 220)),
+    ));
+    // Cross.
+    let cross_c = pole_top + Vec2::new(fw * 0.45, fh * 0.5);
+    let cross = (fh * 0.22).max(1.0);
+    painter.line_segment(
+        [cross_c - Vec2::new(cross, 0.0), cross_c + Vec2::new(cross, 0.0)],
+        Stroke::new(1.2, Color32::from_rgb(150, 42, 46)),
+    );
+    painter.line_segment(
+        [cross_c - Vec2::new(0.0, cross), cross_c + Vec2::new(0.0, cross)],
+        Stroke::new(1.2, Color32::from_rgb(150, 42, 46)),
+    );
+
+    // Miasma motes drifting up from the settlement.
+    for k in 0..3u32 {
+        let phase = (anim_time * 0.22 + k as f32 * 0.29 + remnant_unit(r.seed, 400 + k)).fract();
+        let p = ground
+            + Vec2::new(
+                (remnant_unit(r.seed, 404 + k) - 0.5) * radius * 1.6,
+                -phase * radius * 0.9,
+            );
+        painter.circle_filled(
+            p,
+            (1.0 + phase * 1.2).max(1.0),
+            Color32::from_rgba_unmultiplied(184, 192, 118, (60.0 * (1.0 - phase)) as u8),
+        );
+    }
+
+    if lod.draws_labels() {
+        painter.text(
+            Pos2::new(ground.x, pole_top.y - 3.0),
+            egui::Align2::CENTER_BOTTOM,
+            format!("plague · {}", r.text()),
+            egui::FontId::proportional(10.0),
+            Color32::from_rgb(224, 196, 96),
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Temporary bridge from today's simulation
+// ---------------------------------------------------------------------------
+
+/// Derive only remains the simulation can already prove. Everything else is
+/// left for `sim::remnants` and the final integration.
+///
+/// Today this surfaces:
+/// * active trade caravans as migrant cohorts (real x/y, velocity heading),
+/// * volcano/meteor disasters as fresh ruins,
+/// * hazard incidents with a pathogen as plague markers,
+/// * destructive incidents as ruins, their casualties as graves and their
+///   displaced people as abandoned belongings.
+///
+/// A fresh world with none of those returns an empty vector: no decorative
+/// remains are invented.
+pub fn derive_remnants_from_existing(sim: &Simulation) -> Vec<Remnant> {
+    let mut out: Vec<Remnant> = Vec::with_capacity(16);
+
+    for c in sim.civ.caravans.iter().take(12) {
+        if !c.x.is_finite() || !c.y.is_finite() {
+            continue;
+        }
+        let mut r = Remnant::new(RemnantKind::MigrantCohort, c.x, c.y);
+        r.seed = c.id;
+        r.count = 0; // crew size is not tracked; renderer uses 4 walkers
+        r.heading = c.vy.atan2(c.vx);
+        r.footprint = (2.0, 0.9);
+        r.label = format!("{} → {}", c.from_name, c.to_name);
+        out.push(r);
+    }
+
+    for d in sim.hazards.disasters.iter().take(8) {
+        if !matches!(
+            d.kind,
+            crate::sim::hazards::DisasterKind::Volcano | crate::sim::hazards::DisasterKind::Meteor
+        ) {
+            continue;
+        }
+        let mut r = Remnant::new(RemnantKind::Ruin, d.x, d.y);
+        r.footprint = (
+            (d.radius * 1.2).clamp(1.5, 5.0),
+            (d.radius * 0.9).clamp(1.2, 4.0),
+        );
+        r.label = d.kind.name().to_string();
+        // Still active, so smoke/ash wisps read as "just destroyed".
+        r.age_years = 0.0;
+        out.push(r);
+    }
+
+    for inc in sim.hazards.incidents.iter().take(24) {
+        let elapsed_days = (inc.total_days - inc.remaining_days).max(0.0);
+        let age_years = elapsed_days / 365.0;
+
+        if let Some(pathogen_id) = inc.pathogen_id {
+            let strain = sim
+                .hazards
+                .strains
+                .iter()
+                .find(|s| s.id == pathogen_id);
+            let mut r = Remnant::new(RemnantKind::PlagueMarker, inc.x, inc.y);
+            r.seed = inc.id;
+            r.footprint = (
+                inc.radius.clamp(0.9, 3.0),
+                (inc.radius * 0.7).clamp(0.7, 2.2),
+            );
+            r.age_years = age_years;
+            r.count = inc.casualties.min(u32::MAX as u64) as u32;
+            r.label = strain
+                .map(|s| s.name.clone())
+                .unwrap_or_else(|| "outbreak".to_string());
+            out.push(r);
+        }
+
+        if incident_leaves_ruin(inc.kind) {
+            let mut r = Remnant::new(RemnantKind::Ruin, inc.x, inc.y);
+            r.seed = inc.id.wrapping_add(0x51ED);
+            r.footprint = (
+                (inc.radius * 1.4).clamp(1.2, 5.0),
+                (inc.radius * 1.0).clamp(1.0, 4.0),
+            );
+            r.age_years = age_years;
+            r.count = inc.casualties.min(u32::MAX as u64) as u32;
+            r.label = inc.kind.name().to_string();
+            out.push(r);
+        }
+
+        if inc.casualties > 0 {
+            let (gx, gy) = nudge(inc.x, inc.y, inc.id, 0xBEEF, 1.1);
+            let mut r = Remnant::new(RemnantKind::Grave, gx, gy);
+            r.seed = inc.id.wrapping_add(0xA11E);
+            r.footprint = (0.9, 0.6);
+            r.age_years = age_years;
+            r.count = inc.casualties.min(999) as u32;
+            r.label = format!("{} dead", inc.kind.name());
+            out.push(r);
+        }
+
+        if inc.displaced > 0 {
+            let (bx, by) = nudge(inc.x, inc.y, inc.id, 0xF00D, 1.6);
+            let mut r = Remnant::new(RemnantKind::Bundle, bx, by);
+            r.seed = inc.id.wrapping_add(0xB0B);
+            r.footprint = (1.3, 0.8);
+            r.age_years = age_years;
+            r.count = inc.displaced.min(99) as u32;
+            r.label = "abandoned belongings".to_string();
+            out.push(r);
+        }
+    }
+
+    out.truncate(MAX_DERIVED_REMNANTS);
+    out
+}
+
+fn incident_leaves_ruin(kind: crate::sim::hazards::IncidentKind) -> bool {
+    use crate::sim::hazards::IncidentKind;
+    kind.is_man_made()
+        || matches!(
+            kind,
+            IncidentKind::Wildfire
+                | IncidentKind::Storm
+                | IncidentKind::NuclearFallout
+        )
+}
+
+/// Deterministic offset around an incident so its ruin, grave and bundle do
+/// not stack on exactly the same pixel.
+fn nudge(x: f32, y: f32, seed: u32, salt: u32, tiles: f32) -> (f32, f32) {
+    let angle = remnant_unit(seed, salt) * std::f32::consts::TAU;
+    (
+        (x + angle.cos() * tiles).clamp(1.0, (GRID_W - 2) as f32),
+        (y + angle.sin() * tiles * 0.6).clamp(1.0, (GRID_H - 2) as f32),
+    )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::sim::civilization::TileRect;
     use crate::ui::pixel_sprites::SpriteFrame;
+
+    #[test]
+    fn flame_params_are_deterministic_and_bounded() {
+        // Same inputs must always produce the same shape (replay-safe).
+        for idx in 0..64u32 {
+            let a = flame_params(idx, 0.75, 0.6, 0.4, 12.5);
+            let b = flame_params(idx, 0.75, 0.6, 0.4, 12.5);
+            assert_eq!(a, b, "flame params must be deterministic for tile {idx}");
+            assert!(a.tongues > 0, "a burning tile always has tongues");
+            assert!((2..=4).contains(&a.tongues), "tongues 2..=4, got {}", a.tongues);
+            assert!(a.embers <= 6);
+            assert!(a.smoke_puffs <= 5);
+            assert!(a.height_tiles > 0.0 && a.height_tiles <= 2.6);
+            assert!(a.width_tiles > 0.0 && a.width_tiles <= 1.0);
+            assert!(a.glow_tiles > 0.0 && a.glow_tiles <= 2.0);
+            assert!((-0.85..=0.85).contains(&a.lean));
+            assert!((0.0..=1.0).contains(&a.flicker));
+            // Flicker moves over time but never changes the bounds.
+            let later = flame_params(idx, 0.75, 0.6, 0.4, 12.5 + 0.37);
+            assert!(later.height_tiles <= 2.6 && later.width_tiles <= 1.0);
+        }
+        // Dead or invalid fire collapses to a no-op so nothing is drawn.
+        assert_eq!(flame_params(7, 0.0, 1.0, 0.5, 3.0), FlameParams::NONE);
+        assert_eq!(flame_params(7, f32::NAN, 1.0, 0.5, 3.0), FlameParams::NONE);
+        let clamped = flame_params(7, 9.0, 9.0, -9.0, 3.0);
+        assert_eq!(clamped.intensity, 1.0);
+        assert_eq!(clamped.fuel, 1.0);
+        assert!((-0.85..=0.85).contains(&clamped.lean));
+    }
+
+    #[test]
+    fn flame_size_scales_with_intensity_fuel_zoom_and_lod() {
+        // Intensity: a roaring fire is taller/wider than a smouldering one.
+        let low = flame_params(11, 0.2, 0.7, 0.0, 4.0);
+        let high = flame_params(11, 1.0, 0.7, 0.0, 4.0);
+        assert!(high.height_tiles > low.height_tiles);
+        assert!(high.width_tiles > low.width_tiles);
+        assert!(high.glow_tiles > low.glow_tiles);
+
+        // Fuel: grass fire (low fuel) stays small, forest fire (high) grows.
+        let grass = flame_params(11, 0.9, 0.05, 0.0, 4.0);
+        let forest = flame_params(11, 0.9, 1.0, 0.0, 4.0);
+        assert!(forest.height_tiles > grass.height_tiles * 1.4);
+        assert!(grass.smoke_puffs == 0);
+        assert!(forest.smoke_puffs >= 2);
+
+        // Zoom: pixel height is linear in zoom for a fixed tile.
+        let p = flame_params(11, 0.8, 0.8, 0.3, 4.0);
+        let h4 = p.height_tiles * 4.0;
+        let h8 = p.height_tiles * 8.0;
+        assert!((h8 - h4 * 2.0).abs() < 0.001);
+        assert!(h8 > h4);
+
+        // LOD: below the flame threshold the pass switches to a compact marker.
+        let marker = fire_marker_px(2.0, 1.0);
+        assert!(marker >= 0.7 && marker <= 5.5);
+        assert!(fire_marker_px(3.0, 0.3) < fire_marker_px(3.0, 1.0));
+        assert!(FIRE_FLAME_MIN_ZOOM > 0.0);
+        assert!(FIRE_FLAME_MIN_ZOOM < FIRE_SHIMMER_MIN_ZOOM);
+        // Caps are ordered and finite so the pass can never explode.
+        assert_eq!(FIRE_TILE_CAP, 600);
+        assert!(FIRE_EMBER_CAP < FIRE_TILE_CAP);
+        assert!(FIRE_SMOKE_CAP < FIRE_TILE_CAP);
+        assert!(FIRE_SHIMMER_TILE_CAP < FIRE_TILE_CAP);
+    }
+
+    #[test]
+    fn night_glow_is_stronger_at_night_and_bounded() {
+        assert!(night_glow_weight(1.0) > night_glow_weight(0.0));
+        assert!(night_glow_weight(0.0) > 0.0, "fire still glows in daylight");
+        for n in [-2.0, 0.0, 0.5, 1.0, 4.0] {
+            let w = night_glow_weight(n);
+            assert!((0.45..=1.3).contains(&w), "weight {w} out of bounds for {n}");
+        }
+        // The public hook clamps writes so a bad caller cannot blow up glow.
+        assert!((0.0..=1.0).contains(&fire_night_factor()));
+    }
+
+    #[test]
+    fn scorch_memory_fades_and_stays_bounded() {
+        let mut field = ScorchField::default();
+        field.observe(123, 10.0);
+        assert!(field.char_amount(123, 10.0) > 0.8);
+        assert_eq!(field.char_amount(124, 10.0), 0.0);
+        // Fades monotonically over the memory window, then disappears.
+        let mid = field.char_amount(123, 10.0 + SCORCH_FADE_SECONDS * 0.5);
+        let late = field.char_amount(123, 10.0 + SCORCH_FADE_SECONDS * 0.9);
+        assert!(mid < 0.8 && mid > late);
+        assert_eq!(field.char_amount(123, 10.0 + SCORCH_FADE_SECONDS + 1.0), 0.0);
+        field.prune(10.0 + SCORCH_FADE_SECONDS + 1.0);
+        assert!(field.is_empty());
+
+        // Hard cap: feeding far more tiles than the budget never overflows it.
+        for i in 0..(SCORCH_TILE_CAP as u32 * 2) {
+            field.observe(i, 100.0 + (i as f32) * 0.001);
+        }
+        assert!(field.len() <= SCORCH_TILE_CAP);
+        field.prune(100.0 + SCORCH_FADE_SECONDS * 2.0);
+        assert!(field.len() <= SCORCH_TILE_CAP);
+    }
 
     #[test]
     fn construction_crop_anchors_to_foundation() {
@@ -4161,7 +6820,7 @@ mod tests {
             CultureStyle::Verdant,
             CultureStyle::Highland,
         ];
-        let zooms = [0.0, 2.2, 4.4, 4.5, 5.6, 6.0, 7.5, 11.9, 12.0, 20.0];
+        let zooms = [0.0, 2.2, 4.4, 4.5, 5.6, 6.0, 7.5, 11.9, 12.0, 20.0, 48.0, 96.0];
 
         for kind in kinds {
             for material in BuildingMaterial::ALL {
@@ -4211,6 +6870,126 @@ mod tests {
     }
 
     #[test]
+    fn building_depth_key_uses_footprint_south_edge() {
+        let planet = Planet::flat_test();
+        let b = Building::completed(
+            7,
+            BuildingKind::House,
+            TileRect::new(10, 20, 2, 3),
+            crate::sim::civilization::Orientation::South,
+        );
+        let key = building_depth_key(&planet, &b);
+        assert_eq!(key.band, crate::sim::terrain_25d::DepthBand::World);
+        let expected = crate::sim::terrain_25d::world_key(
+            WorldKind::Structure,
+            23.0,
+            planet.elevation[planet.idx_at(b.x, b.y)],
+            7,
+        );
+        assert_eq!(key, expected);
+        // The wall of the column the building stands on shares the contact
+        // line, so the building (a structure) paints after it.
+        let wall = crate::sim::terrain_25d::world_key(WorldKind::Wall, 23.0, 0.5, 1);
+        assert!(key.occludes(wall));
+    }
+
+    #[test]
+    fn actor_uses_feet_and_buildings_occlude_only_the_back() {
+        let planet = Planet::flat_test();
+        let b = Building::completed(
+            7,
+            BuildingKind::House,
+            TileRect::new(10, 20, 2, 3),
+            crate::sim::civilization::Orientation::South,
+        );
+        let building = building_depth_key(&planet, &b);
+        // Feet north of the footprint's south edge (23): behind the house.
+        let behind = actor_depth_key(&planet, 10.5, 22.5, 1);
+        // Feet south of it: in front, draws over the house.
+        let front = actor_depth_key(&planet, 10.5, 23.5, 2);
+        assert!(building.occludes(behind));
+        assert!(!behind.occludes(building));
+        assert!(front.occludes(building));
+        assert!(!building.occludes(front));
+    }
+
+    #[test]
+    fn structure_hides_only_feet_inside_a_nearer_silhouette() {
+        let silhouette = Rect::from_min_max(Pos2::new(100.0, 100.0), Pos2::new(140.0, 160.0));
+        let feet = Pos2::new(120.0, 150.0);
+        let behind = crate::sim::terrain_25d::world_key(WorldKind::Actor, 5.0, 0.5, 1);
+        let building = crate::sim::terrain_25d::world_key(WorldKind::Structure, 6.0, 0.5, 2);
+        assert!(structure_hides_actor(building, behind, feet, silhouette));
+        // Feet outside the silhouette: the citizen is beside the house.
+        assert!(!structure_hides_actor(
+            building,
+            behind,
+            Pos2::new(90.0, 150.0),
+            silhouette
+        ));
+        // In front of the house: never hidden, even inside the rect.
+        let front = crate::sim::terrain_25d::world_key(WorldKind::Actor, 7.0, 0.5, 3);
+        assert!(!structure_hides_actor(building, front, feet, silhouette));
+    }
+
+    #[test]
+    fn building_occluder_index_is_tile_bucketed_and_bounded() {
+        let map = Rect::from_min_size(Pos2::new(0.0, 0.0), Vec2::new(1280.0, 640.0));
+        let zoom = 8.0;
+        let mut index = BuildingOccluders {
+            buckets: HashMap::new(),
+        };
+        let building = crate::sim::terrain_25d::world_key(WorldKind::Structure, 20.0, 0.5, 5);
+        index.insert(
+            building,
+            Rect::from_min_max(Pos2::new(80.0, 80.0), Pos2::new(120.0, 140.0)),
+            map,
+            zoom,
+        );
+        let feet = Pos2::new(100.0, 130.0);
+        let behind = crate::sim::terrain_25d::world_key(WorldKind::Actor, 19.0, 0.5, 1);
+        let front = crate::sim::terrain_25d::world_key(WorldKind::Actor, 21.0, 0.5, 1);
+        assert!(index.hides(feet, behind, map, zoom));
+        assert!(!index.hides(feet, front, map, zoom));
+        // Bucket count is bounded by the silhouette, never by map size.
+        assert!(index.buckets.len() <= 64);
+        // Invalid zoom never panics.
+        assert!(!index.hides(feet, behind, map, 0.0));
+    }
+
+    #[test]
+    fn depth_repair_window_is_bounded() {
+        let map = Rect::from_min_size(
+            Pos2::new(0.0, 0.0),
+            Vec2::new(GRID_W as f32 * 8.0, GRID_H as f32 * 8.0),
+        );
+        // An actor-sized rect samples a handful of tiles.
+        let small = Rect::from_min_size(Pos2::new(4000.0, 4000.0), Vec2::new(12.0, 18.0));
+        let view = depth_repair_tiles(map, 8.0, small).expect("on-map rect has a window");
+        assert!(view.width() * view.height() <= MAX_DEPTH_REPAIR_TILES);
+        assert!(view.width() > 0 && view.height() > 0);
+        // A whole-map rect is rejected instead of sampling every tile.
+        assert!(depth_repair_tiles(map, 1.0, map).is_none());
+        assert!(depth_repair_tiles(map, 8.0, Rect::NOTHING).is_none());
+        assert!(depth_repair_tiles(map, 0.0, small).is_none());
+    }
+
+    #[test]
+    fn depth_repair_and_agent_lod_keep_their_limits() {
+        assert!(DEPTH_REPAIR_MIN_ZOOM >= 4.0);
+        assert!(MAX_DEPTH_REPAIR_TILES <= 256);
+        // Walls only exist at settlement scale and closer, so repair follows.
+        assert!(!TerrainLod::Region.draws_side_walls());
+        assert!(TerrainLod::Settlement.draws_side_walls());
+        assert!(TerrainLod::Room.draws_side_walls());
+        // The agent caps are untouched by the depth work.
+        assert_eq!(agent_draw_cap(8.0, false), AGENT_HARD_CAP);
+        assert_eq!(agent_draw_cap(3.0, false), AGENT_DOT_CAP);
+        assert_eq!(agent_draw_cap(3.0, true), FAUNA_DOT_CAP);
+        assert_eq!(agent_draw_cap(1.0, false), 0);
+    }
+
+    #[test]
     fn workshop_volume_adds_bounded_industrial_roof_details() {
         for material in BuildingMaterial::ALL {
             let style = roof_style_for(
@@ -4250,5 +7029,306 @@ mod tests {
                     <= MAX_BUILDING_OVERLAY_DRAWS
             );
         }
+    }
+
+    #[test]
+    fn cutaway_opens_only_for_the_selected_finished_building_at_deep_zoom() {
+        let b = Building::completed(
+            7,
+            BuildingKind::House,
+            TileRect::new(10, 10, 2, 2),
+            crate::sim::civilization::Orientation::South,
+        );
+        assert!(!cutaway_is_open(None, &b, 256.0), "nothing selected");
+        assert!(
+            !cutaway_is_open(Some(7), &b, BUILDING_CUTAWAY_ZOOM - 0.1),
+            "must stay gated below the interior zoom"
+        );
+        assert!(cutaway_is_open(Some(7), &b, BUILDING_CUTAWAY_ZOOM));
+        assert!(cutaway_is_open(Some(7), &b, 256.0));
+        assert!(
+            !cutaway_is_open(Some(8), &b, 256.0),
+            "only the selected building may open"
+        );
+
+        let mut site = Building::new(
+            8,
+            BuildingKind::House,
+            TileRect::new(20, 20, 2, 2),
+            crate::sim::civilization::Orientation::South,
+        );
+        assert!(
+            !cutaway_is_open(Some(8), &site, 256.0),
+            "an unfinished site must keep its scaffolding"
+        );
+        site.construction_left = 0.0;
+        assert!(cutaway_is_open(Some(8), &site, 256.0));
+        site.condition = 0.0;
+        assert!(
+            !cutaway_is_open(Some(8), &site, 256.0),
+            "a ruined building has no inhabited interior"
+        );
+    }
+
+    #[test]
+    fn cutaway_floor_uses_the_full_world_footprint() {
+        let map = Rect::from_min_size(Pos2::new(100.0, 50.0), Vec2::new(4000.0, 4000.0));
+        let b = Building::completed(
+            1,
+            BuildingKind::Estate,
+            TileRect::new(10, 10, 3, 2),
+            crate::sim::civilization::Orientation::South,
+        );
+        for zoom in [BUILDING_CUTAWAY_ZOOM, 96.0, 256.0] {
+            let ground = building_footprint_rect(map, zoom, &b);
+            let wall = interior_wall_width(zoom);
+            assert!((wall - INTERIOR_WALL_TILES * zoom).abs() < 1e-4);
+            let floor = interior_floor_rect(ground, zoom);
+            assert!(
+                (floor.width() - (ground.width() - 2.0 * wall)).abs() < 1e-3,
+                "zoom={zoom} floor={:?} ground={:?} wall={wall}",
+                floor,
+                ground
+            );
+            assert!(
+                (floor.height() - (ground.height() - 2.0 * wall)).abs() < 1e-3,
+                "zoom={zoom} floor={:?} ground={:?} wall={wall}",
+                floor,
+                ground
+            );
+            assert!(ground.contains_rect(floor), "floor escaped its footprint");
+            assert!(
+                floor.width() * floor.height() > 0.80 * ground.width() * ground.height(),
+                "deep zoom must open the whole footprint, not a small inset box"
+            );
+
+            // Pure linear world scaling: half the zoom is half the plan.
+            let half = interior_floor_rect(building_footprint_rect(map, zoom * 0.5, &b), zoom * 0.5);
+            assert!((floor.width() * 0.5 - half.width()).abs() < 1e-2);
+            assert!((floor.height() * 0.5 - half.height()).abs() < 1e-2);
+        }
+    }
+
+    #[test]
+    fn remnant_lod_hides_details_when_far_out() {
+        assert_eq!(RemnantLod::from_zoom(0.2), RemnantLod::Hidden);
+        assert_eq!(RemnantLod::from_zoom(f32::NAN), RemnantLod::Hidden);
+        assert_eq!(RemnantLod::from_zoom(1.0), RemnantLod::Symbols);
+        assert_eq!(RemnantLod::from_zoom(3.5), RemnantLod::Detail);
+        assert_eq!(RemnantLod::from_zoom(8.0), RemnantLod::Labelled);
+
+        assert_eq!(remnant_draw_cap(0.2), 0);
+        assert_eq!(remnant_visible_count(500, 0.2), 0);
+        assert!(remnant_draw_cap(8.0) <= REMNANT_HARD_CAP);
+    }
+
+    #[test]
+    fn remnant_visible_count_is_bounded_and_deterministic() {
+        for zoom in [1.0_f32, 3.0, 5.0, 20.0] {
+            let a = remnant_visible_count(1_000, zoom);
+            let b = remnant_visible_count(1_000, zoom);
+            assert_eq!(a, b);
+            assert!(a <= remnant_draw_cap(zoom));
+            assert!(a <= 1_000);
+        }
+        assert_eq!(remnant_visible_count(0, 10.0), 0);
+    }
+
+    #[test]
+    fn cohort_and_grave_counts_stay_readable() {
+        assert_eq!(migrant_figure_count(0), 4);
+        for count in [1_u32, 2, 4, 9, 1_000] {
+            let n = migrant_figure_count(count);
+            assert!((3..=MAX_COHORT_FIGURES).contains(&n), "figures={n}");
+        }
+        assert_eq!(grave_marker_count(0), 1);
+        for count in [1_u32, 3, 12, 10_000] {
+            let n = grave_marker_count(count);
+            assert!((1..=MAX_GRAVE_MARKERS).contains(&n), "markers={n}");
+        }
+    }
+
+    #[test]
+    fn indoor_occupant_size_is_world_space_without_pixel_clamp() {
+        for zoom in [BUILDING_CUTAWAY_ZOOM, 96.0, 256.0] {
+            let s = indoor_occupant_size(zoom);
+            assert!((s.x - INTERIOR_OCCUPANT_TILES.x * zoom).abs() < 1e-4);
+            assert!((s.y - INTERIOR_OCCUPANT_TILES.y * zoom).abs() < 1e-4);
+        }
+        assert!(
+            indoor_occupant_size(256.0).y > 200.0,
+            "occupant sprites must grow past the old 14 px ceiling"
+        );
+        assert!(indoor_occupant_size(96.0).y > indoor_occupant_size(48.0).y * 1.99);
+    }
+
+    #[test]
+    fn indoor_occupants_snap_into_their_room_and_never_the_roof() {
+        use crate::sim::civilization::{BuildingInterior, RoomKind};
+
+        let ground = Rect::from_min_size(Pos2::new(10.0, 20.0), Vec2::new(300.0, 240.0));
+        let floor = interior_floor_rect(ground, 96.0);
+        let interior = BuildingInterior::generate(1, 1, BuildingKind::House);
+        let room = interior
+            .rooms
+            .iter()
+            .find(|r| r.kind == RoomKind::Sleeping)
+            .expect("house layout has a sleeping room");
+        let rr = interior_room_rect(floor, room);
+        let size = indoor_occupant_size(96.0);
+
+        for local in [
+            Pos2::ZERO,
+            Pos2::new(1.0, 1.0),
+            Pos2::new(0.5, 0.5),
+            Pos2::new(0.0, 0.9),
+        ] {
+            let c = indoor_occupant_center(floor, rr, local, size);
+            assert!((c.x - size.x * 0.5) >= floor.left() - 1e-3);
+            assert!((c.x + size.x * 0.5) <= floor.right() + 1e-3);
+            assert!((c.y - size.y * 0.5) >= floor.top() - 1e-3, "head on the roof");
+            assert!((c.y + size.y * 0.5) <= floor.bottom() + 1e-3);
+            assert!(
+                c.x >= rr.left() - 1e-3 && c.x <= rr.right() + 1e-3,
+                "occupant drifted out of its declared room"
+            );
+        }
+
+        // A footprint smaller than the occupant must still yield a finite,
+        // in-plan anchor instead of a clamp panic.
+        let tiny = Rect::from_min_size(Pos2::ZERO, Vec2::splat(48.0));
+        let tiny_floor = interior_floor_rect(tiny, 48.0);
+        let c = indoor_occupant_center(
+            tiny_floor,
+            tiny_floor,
+            Pos2::new(0.5, 0.5),
+            indoor_occupant_size(48.0),
+        );
+        assert!(c.x.is_finite() && c.y.is_finite());
+    }
+
+    #[test]
+    fn furniture_is_kind_specific_and_stays_inside_the_floor() {
+        use FurnitureKind::*;
+        let kinds = [
+            Bed,
+            Bench,
+            Table,
+            Shelf,
+            Hearth,
+            CookingPot,
+            Desk,
+            Blackboard,
+            Anvil,
+            Workbench,
+            Loom,
+            Crate,
+            Cot,
+            HerbRack,
+            Counter,
+            Stage,
+            RocketCradle,
+            Plow,
+            Firepit,
+        ];
+        assert!(
+            furniture_tile_size(Bed).x > furniture_tile_size(Crate).x,
+            "beds must read larger than crates"
+        );
+        assert!(
+            furniture_tile_size(Blackboard).x > furniture_tile_size(Blackboard).y * 3.0,
+            "blackboards are wide boards"
+        );
+        assert_eq!(furniture_tile_size(Anvil), furniture_tile_size(Anvil));
+
+        let floor = Rect::from_min_size(Pos2::ZERO, Vec2::new(240.0, 180.0));
+        for kind in kinds {
+            let size = sprite_px(furniture_tile_size(kind), 96.0);
+            assert!(size.x > 0.0 && size.y > 0.0);
+            for (nx, ny) in [(0.0, 0.0), (1.0, 1.0), (0.5, 0.5)] {
+                let c = furniture_center(floor, nx, ny, size);
+                let r = Rect::from_center_size(c, size);
+                assert!(
+                    floor.expand(1e-3).contains_rect(r),
+                    "{kind:?} furniture escaped the plan floor"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn interiors_carry_kind_specific_furniture() {
+        use crate::sim::civilization::BuildingInterior;
+
+        let cases: &[(BuildingKind, &[FurnitureKind])] = &[
+            (
+                BuildingKind::House,
+                &[FurnitureKind::Bed, FurnitureKind::Table],
+            ),
+            (
+                BuildingKind::Academy,
+                &[FurnitureKind::Desk, FurnitureKind::Blackboard],
+            ),
+            (
+                BuildingKind::Market,
+                &[FurnitureKind::Bench, FurnitureKind::Counter],
+            ),
+            (
+                BuildingKind::Clinic,
+                &[FurnitureKind::Cot, FurnitureKind::HerbRack],
+            ),
+            (
+                BuildingKind::Workshop,
+                &[FurnitureKind::Anvil, FurnitureKind::Workbench],
+            ),
+            (BuildingKind::Barn, &[FurnitureKind::Crate]),
+            (BuildingKind::Lab, &[FurnitureKind::Workbench]),
+            (BuildingKind::Launchpad, &[FurnitureKind::RocketCradle]),
+        ];
+
+        for (i, (kind, required)) in cases.iter().enumerate() {
+            let interior = BuildingInterior::generate(100 + i as u32, 1, *kind);
+            assert!(!interior.rooms.is_empty(), "{kind:?} has no rooms");
+            for req in *required {
+                assert!(
+                    interior.furniture.iter().any(|f| f.kind == *req),
+                    "{kind:?} interior is missing {req:?}"
+                );
+            }
+            for f in &interior.furniture {
+                assert!(
+                    (0.0..=1.0).contains(&f.x) && (0.0..=1.0).contains(&f.y),
+                    "{kind:?} furniture anchor outside the layout: {f:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn remnant_seed_only_depends_on_position_and_kind() {
+        let a = Remnant::new(RemnantKind::Ruin, 12.5, 40.25);
+        let b = Remnant::new(RemnantKind::Ruin, 12.5, 40.25);
+        let c = Remnant::new(RemnantKind::Grave, 12.5, 40.25);
+        assert_eq!(a.seed, b.seed);
+        assert_ne!(a.seed, c.seed);
+        assert_eq!(a.text(), "ruins");
+        assert_eq!(c.text(), "graves");
+    }
+
+    #[test]
+    fn only_destructive_incidents_leave_a_ruin() {
+        use crate::sim::hazards::IncidentKind;
+        for kind in IncidentKind::ALL {
+            let expected = kind.is_man_made()
+                || matches!(
+                    kind,
+                    IncidentKind::Wildfire
+                        | IncidentKind::Storm
+                        | IncidentKind::NuclearFallout
+                );
+            assert_eq!(incident_leaves_ruin(kind), expected, "{kind:?}");
+        }
+        assert!(!incident_leaves_ruin(IncidentKind::Flood));
+        assert!(incident_leaves_ruin(IncidentKind::Arson));
     }
 }

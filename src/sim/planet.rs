@@ -210,6 +210,12 @@ pub struct Planet {
     pub standing_water: Vec<f32>,
     /// Active fire intensity per tile (0..1). 0 means no fire.
     pub fire: Vec<f32>,
+    /// Bounded burnt/char scar per tile (0..255). Fire raises it and weather
+    /// slowly weathers it away, so burned ground stays readable after the
+    /// flames are gone. Derived visual state, not saved: an old save reloads
+    /// with fresh ground rather than a stale scar map, and the world format is
+    /// unchanged.
+    pub char: Vec<u8>,
     pub road: Vec<u8>,
     /// Pavement class per tile (`RoadSurface as u8`). Kept separate from the
     /// wear byte so ages of road can coexist and be rendered distinctly.
@@ -394,6 +400,7 @@ impl Planet {
         let mut soil_fertility = vec![0.0_f32; len];
         let standing_water = vec![0.0_f32; len];
         let fire = vec![0.0_f32; len];
+        let char = vec![0_u8; len];
         for i in 0..len {
             let cap = soil_capacity(biome[i], river[i]);
             rainfall[i] = if biome[i].is_water() {
@@ -426,6 +433,7 @@ impl Planet {
             soil_fertility,
             standing_water,
             fire,
+            char,
             road,
             road_surface,
             water_service,
@@ -554,6 +562,7 @@ impl Planet {
             soil_fertility: vec![0.8; len],
             standing_water: vec![0.0; len],
             fire: vec![0.0; len],
+            char: vec![0; len],
             road: vec![0; len],
             road_surface: vec![0; len],
             water_service: vec![0; len],
@@ -587,6 +596,22 @@ impl Planet {
         let idx = self.idx_at(x, y);
         let cap = self.soil_capacity_at(x, y).max(0.05);
         (self.soil_moisture[idx] / cap).clamp(0.0, 1.0)
+    }
+
+    /// Burn/char scar (0..255) at a world position. Feeds
+    /// `SpriteAtlas::char_overlay`; 0 means untouched ground.
+    #[inline]
+    pub fn char_at(&self, x: f32, y: f32) -> u8 {
+        self.char[self.idx_at(x, y)]
+    }
+
+    /// Raise a tile's burn scar by `amount`, saturating at 255. Used by the
+    /// hazard layer for fires that burn without a queued flame cell.
+    #[inline]
+    pub fn add_char(&mut self, idx: usize, amount: u8) -> u8 {
+        let next = self.char[idx].saturating_add(amount);
+        self.char[idx] = next;
+        next
     }
 
     /// Apply irrigation to the topsoil, capped by the tile's holding capacity.
@@ -882,6 +907,7 @@ impl Planet {
                 self.road[idx] = 0;
                 self.road_surface[idx] = 0;
                 self.fire[idx] = 0.0;
+                self.char[idx] = 0;
                 self.standing_water[idx] = 0.0;
                 cleared_biomass += self.biomass[idx] as f64;
                 self.biomass[idx] = 0.0;

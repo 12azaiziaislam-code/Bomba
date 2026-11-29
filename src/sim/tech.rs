@@ -341,6 +341,43 @@ pub enum TechRequirement {
     AirframeIndustry,
 }
 
+/// Why a player-selected research target was refused. A target never bypasses
+/// the DAG: if prerequisites or the era gate are missing the order is rejected
+/// and the unmet requirements are returned so the UI can explain the lock.
+#[derive(Clone, Debug, PartialEq)]
+pub enum ResearchTargetError {
+    AlreadyComplete(TechId),
+    Blocked {
+        id: TechId,
+        missing: Vec<TechRequirement>,
+    },
+}
+
+impl ResearchTargetError {
+    pub fn describe(&self) -> String {
+        match self {
+            ResearchTargetError::AlreadyComplete(id) => {
+                format!("{} is already complete", id.name())
+            }
+            ResearchTargetError::Blocked { id, missing } => {
+                if missing.is_empty() {
+                    format!("{} cannot be targeted yet", id.name())
+                } else {
+                    format!(
+                        "{} is locked: {}",
+                        id.name(),
+                        missing
+                            .iter()
+                            .map(|r| r.describe())
+                            .collect::<Vec<_>>()
+                            .join("; ")
+                    )
+                }
+            }
+        }
+    }
+}
+
 impl TechRequirement {
     pub fn describe(&self) -> String {
         match self {
@@ -369,6 +406,13 @@ impl TechRequirement {
 pub struct TechState {
     completed: u64,
     progress: [f32; TechId::COUNT],
+    /// Player-directed programme. `None` means the simulation chooses the next
+    /// available node automatically. This is a preference only: research still
+    /// flows through [`TechState::add_research`], which enforces every
+    /// prerequisite, era gate, institution, material, literacy and industry
+    /// requirement. It is intentionally not part of the save format; after a
+    /// reload the settlement simply resumes automatic selection.
+    target: Option<TechId>,
 }
 
 impl Default for TechState {
@@ -382,6 +426,7 @@ impl TechState {
         Self {
             completed: 0,
             progress: [0.0; TechId::COUNT],
+            target: None,
         }
     }
 
@@ -490,12 +535,66 @@ impl TechState {
         !self.is_complete(id) && self.missing(id, ctx).is_empty()
     }
 
-    /// Next programme to work on. Prefer a node whose full requirements are
-    /// already met; otherwise continue an existing project, and only then
-    /// start a blocked node. This lets a village that has not built its school
-    /// still research metallurgy, while Writing remains visibly blocked until
-    /// the school exists.
+    /// The player's current research order, if any. A completed node is never
+    /// reported as an active target.
+    pub fn research_target(&self) -> Option<TechId> {
+        self.target.filter(|id| !self.is_complete(*id))
+    }
+
+    /// Clear the player order so the simulation returns to automatic selection.
+    pub fn clear_research_target(&mut self) {
+        self.target = None;
+    }
+
+    /// True when a node may be chosen as a player target: it is incomplete,
+    /// every prerequisite is complete, and the settlement's current era
+    /// satisfies the node's era gate. Missing schools, laboratories, materials
+    /// or literacy do not block *choosing* a target; they only hold progress
+    /// until the village catches up, exactly as they do for automatic research.
+    pub fn can_target(&self, id: TechId, ctx: &TechContext) -> bool {
+        !self.is_complete(id) && self.prerequisites_met(id) && self.era_gate_met(id, ctx)
+    }
+
+    /// Give the leading/selected tribe a research priority. This is the only
+    /// way a player can steer the DAG; it refuses anything whose DAG
+    /// prerequisites or era gate are unmet, so a click can never jump the
+    /// queue or grant a technology.
+    pub fn set_research_target(
+        &mut self,
+        id: TechId,
+        ctx: &TechContext,
+    ) -> Result<(), ResearchTargetError> {
+        if self.is_complete(id) {
+            return Err(ResearchTargetError::AlreadyComplete(id));
+        }
+        if !self.can_target(id, ctx) {
+            let missing: Vec<TechRequirement> = self
+                .missing(id, ctx)
+                .into_iter()
+                .filter(|req| {
+                    matches!(
+                        req,
+                        TechRequirement::Prerequisite(_) | TechRequirement::EraGate(_)
+                    )
+                })
+                .collect();
+            return Err(ResearchTargetError::Blocked { id, missing });
+        }
+        self.target = Some(id);
+        Ok(())
+    }
+
+    /// Next programme to work on. A valid player target always wins. Otherwise
+    /// prefer a node whose full requirements are already met; then continue an
+    /// existing project, and only then start a blocked node. This lets a
+    /// village that has not built its school still research metallurgy, while
+    /// Writing remains visibly blocked until the school exists.
     pub fn next_research(&self, ctx: &TechContext) -> Option<TechId> {
+        if let Some(target) = self.research_target() {
+            if self.prerequisites_met(target) && self.era_gate_met(target, ctx) {
+                return Some(target);
+            }
+        }
         let available: Vec<TechId> = TechId::ALL
             .into_iter()
             .filter(|id| {
@@ -517,8 +616,15 @@ impl TechState {
             .or_else(|| available.first().copied())
     }
 
-    /// The programme currently closest to completion, for UI display.
+    /// The programme currently closest to completion, for UI display. A valid
+    /// player target is always reported first so the interface reflects the
+    /// order the player actually gave.
     pub fn active_research(&self, ctx: &TechContext) -> Option<TechId> {
+        if let Some(target) = self.research_target() {
+            if self.prerequisites_met(target) && self.era_gate_met(target, ctx) {
+                return Some(target);
+            }
+        }
         TechId::ALL
             .into_iter()
             .filter(|id| {
@@ -557,6 +663,9 @@ impl TechState {
         }
         if self.progress[id.index()] + 1e-4 >= node.cost && self.missing(id, ctx).is_empty() {
             self.completed |= id.bit();
+            if self.target == Some(id) {
+                self.target = None;
+            }
             Some(id)
         } else {
             None
@@ -1350,5 +1459,116 @@ mod tests {
         assert!(tech.progress(TechId::Aerospace).is_finite());
         assert!(tech.completed_count() <= TechId::COUNT);
         assert!(tech.era(&ctx) <= TechEra::Aerospace);
+    }
+
+    #[test]
+    fn player_target_steers_research_and_clears_on_completion() {
+        let ctx = full_context();
+        let mut tech = TechState::new();
+        for id in [TechId::Fire, TechId::Tools, TechId::Agriculture] {
+            tech.add_research(id, 1_000_000.0, &ctx);
+        }
+
+        // A far-future node is refused; the DAG is not a shortcut menu.
+        match tech.set_research_target(TechId::Rocketry, &ctx) {
+            Err(ResearchTargetError::Blocked { missing, .. }) => {
+                assert!(missing
+                    .iter()
+                    .any(|r| matches!(r, TechRequirement::Prerequisite(_))));
+            }
+            other => panic!("Rocketry should be blocked, got {other:?}"),
+        }
+        assert_eq!(tech.research_target(), None);
+
+        // An available branch can be prioritised even though automatic
+        // selection would otherwise pick the first ready node.
+        tech.set_research_target(TechId::Schooling, &ctx)
+            .expect("Schooling is available");
+        assert_eq!(tech.research_target(), Some(TechId::Schooling));
+        assert_eq!(tech.next_research(&ctx), Some(TechId::Schooling));
+        assert_eq!(tech.active_research(&ctx), Some(TechId::Schooling));
+
+        assert_eq!(
+            tech.add_research(TechId::Schooling, 1_000_000.0, &ctx),
+            Some(TechId::Schooling)
+        );
+        assert_eq!(tech.research_target(), None);
+        // Automatic selection resumes for the next node.
+        assert!(tech.next_research(&ctx).is_some());
+    }
+
+    #[test]
+    fn target_refuses_unmet_era_gate_and_completed_nodes() {
+        // Writing + Mathematics need an operational school to lift the era.
+        let ctx = TechContext {
+            schools: 0,
+            ..full_context()
+        };
+        let mut tech = TechState::from_parts(
+            TechId::Fire.bit()
+                | TechId::Tools.bit()
+                | TechId::Agriculture.bit()
+                | TechId::Masonry.bit()
+                | TechId::Schooling.bit()
+                | TechId::Writing.bit()
+                | TechId::Mathematics.bit(),
+            [0.0; TechId::COUNT],
+        );
+        // Writing + Mathematics without an operational school stay in the
+        // Agriculture era, so Universities' era gate is unmet even though its
+        // prerequisites are complete.
+        assert_eq!(tech.era(&ctx), TechEra::Agriculture);
+        assert!(tech.prerequisites_met(TechId::Universities));
+        match tech.set_research_target(TechId::Universities, &ctx) {
+            Err(ResearchTargetError::Blocked { missing, .. }) => {
+                assert_eq!(missing, vec![TechRequirement::EraGate(TechEra::WritingAndSchools)]);
+            }
+            other => panic!("Universities should fail its era gate, got {other:?}"),
+        }
+        assert!(matches!(
+            tech.set_research_target(TechId::Writing, &ctx),
+            Err(ResearchTargetError::AlreadyComplete(TechId::Writing))
+        ));
+    }
+
+    #[test]
+    fn target_waits_for_missing_institutions_instead_of_bypassing_them() {
+        let no_school = TechContext {
+            schools: 0,
+            ..full_context()
+        };
+        let mut tech = TechState::new();
+        for id in [
+            TechId::Fire,
+            TechId::Tools,
+            TechId::Agriculture,
+            TechId::Masonry,
+            TechId::Schooling,
+        ] {
+            tech.add_research(id, 1_000_000.0, &no_school);
+        }
+        // Prerequisites and era gate are satisfied, but the school is not.
+        // The player may still choose Writing as a goal; progress is capped
+        // and the node cannot complete until the academy exists.
+        tech.set_research_target(TechId::Writing, &no_school)
+            .expect("Writing may be targeted while waiting for its school");
+        assert_eq!(tech.next_research(&no_school), Some(TechId::Writing));
+        assert_eq!(
+            tech.add_research(TechId::Writing, 1_000_000.0, &no_school),
+            None
+        );
+        assert!(!tech.is_complete(TechId::Writing));
+        assert!(tech.progress(TechId::Writing) <= TechId::Writing.node().cost + 1e-4);
+        assert_eq!(tech.research_target(), Some(TechId::Writing));
+
+        let with_school = TechContext {
+            schools: 1,
+            ..no_school
+        };
+        assert_eq!(
+            tech.add_research(TechId::Writing, 1_000_000.0, &with_school),
+            Some(TechId::Writing)
+        );
+        assert_eq!(tech.research_target(), None);
     }
 }
