@@ -27,17 +27,20 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 40
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
-      # eframe/winit/wgpu mostly dlopen their system libraries, but a few
-      # dev-time pkg-config probes are cheaper to satisfy than to diagnose.
-      - name: System libraries (best effort)
-        continue-on-error: true
+      # eframe/winit/wgpu mostly dlopen their system libraries, but cpal's
+      # alsa-sys build script is a hard pkg-config dependency, so ALSA headers
+      # are required (the previous best-effort step let this fail silently).
+      - name: System libraries
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            libxkbcommon-dev libwayland-dev libx11-xcb-dev libxcb1-dev \
-            libxrandr-dev libxi-dev libxcursor-dev libgl1-mesa-dev
+            libasound2-dev \
+            libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev \
+            libx11-dev libxi-dev libxrandr-dev libxcursor-dev \
+            libxinerama-dev libxcb-render0-dev libxcb-shape0-dev \
+            libxcb-xfixes0-dev libegl1-mesa-dev libgl1-mesa-dev
 
       - name: Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -68,7 +71,7 @@ jobs:
           fi
         shell: bash
 
-      - name: Check (default features, no GPU)
+      - name: Check (default features, GPU enabled)
         run: cargo check --release --locked
 
       # Compile-only validation of the optional backend: no adapter is probed
