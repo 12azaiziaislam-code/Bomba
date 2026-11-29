@@ -10858,4 +10858,374 @@ mod tests {
 
         let _ = std::fs::remove_file(&path);
     }
+
+    /// One compact summary of everything the v12 checkpoint must reproduce.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    struct SaveFingerprint {
+        population: usize,
+        neat: usize,
+        recurrent: usize,
+        elapsed_days_bits: u64,
+        mutation_rate_bits: u32,
+        recurrent_hash: u64,
+    }
+
+    fn save_fingerprint(sim: &Simulation) -> SaveFingerprint {
+        let (neat, recurrent) = sim.beings.architecture_census();
+        let recurrent_hash = sim
+            .beings
+            .brains
+            .iter()
+            .take(sim.beings.len())
+            .find_map(|brain| brain.recurrent_mind().map(|mind| mind.genome().hash()))
+            .unwrap_or(0);
+        SaveFingerprint {
+            population: sim.beings.len(),
+            neat,
+            recurrent,
+            elapsed_days_bits: sim.elapsed_days.to_bits(),
+            mutation_rate_bits: sim
+                .beings
+                .genome
+                .first()
+                .map(|genome| genome.mutation_rate.to_bits())
+                .unwrap_or(0),
+            recurrent_hash,
+        }
+    }
+
+    /// Make sure the sampled world really has a recurring lineage to fingerprint.
+    fn ensure_recurrent_brain(sim: &mut Simulation) -> u64 {
+        if sim.beings.architecture_census().1 == 0 {
+            let mut rng = StdRng::seed_from_u64(sim.seed ^ 0x5A17_2026);
+            sim.beings.brains[0] = NeuralBrain::new_recurrent(&mut rng);
+        }
+        sim.beings
+            .brains
+            .iter()
+            .take(sim.beings.len())
+            .find_map(|brain| brain.recurrent_mind().map(|mind| mind.genome().hash()))
+            .expect("world must contain a recurrent brain")
+    }
+
+    fn median(mut values: Vec<f64>) -> f64 {
+        values.sort_by(|a, b| a.partial_cmp(b).expect("finite benchmark sample"));
+        values[values.len() / 2]
+    }
+
+    #[test]
+    fn save_roundtrip_identity_preserves_v12_state() {
+        let path = temp_path("v12_identity");
+        let mut sim = sample_sim();
+        sim.time_scale = 200.0;
+        sim.paused = false;
+        sim.cpu_pressure = 0.0;
+        for _ in 0..12 {
+            sim.advance(0.05);
+        }
+        ensure_recurrent_brain(&mut sim);
+        sim.beings.genome[0].mutation_rate = 0.047;
+        sim.beings.genome[1].mutation_rate = 0.599;
+        let before = save_fingerprint(&sim);
+        assert!(before.recurrent > 0, "sample world needs an RNN lineage");
+
+        sim.save_world(&path).expect("save v12 world");
+        let loaded = Simulation::load_world(&path).expect("load v12 world");
+
+        assert_eq!(save_fingerprint(&loaded), before, "v12 roundtrip drifted");
+        assert_eq!(loaded.time_scale, 200.0);
+        assert!(!loaded.paused);
+        for (before, after) in sim.beings.genome.iter().zip(&loaded.beings.genome) {
+            assert_eq!(
+                before.mutation_rate.to_bits(),
+                after.mutation_rate.to_bits(),
+                "mutation gene changed on load"
+            );
+        }
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn save_preserves_mutation_gene() {
+        let path = temp_path("mutation_gene");
+        let mut sim = sample_sim();
+        sim.beings.genome[0].mutation_rate = 0.041;
+        sim.beings.genome[1].mutation_rate = 0.313;
+        sim.beings.genome[2].mutation_rate = 0.598;
+        let rates: Vec<u32> = sim
+            .beings
+            .genome
+            .iter()
+            .map(|genome| genome.mutation_rate.to_bits())
+            .collect();
+
+        sim.save_world(&path).expect("save world");
+        let loaded = Simulation::load_world(&path).expect("load world");
+        let loaded_rates: Vec<u32> = loaded
+            .beings
+            .genome
+            .iter()
+            .map(|genome| genome.mutation_rate.to_bits())
+            .collect();
+        assert_eq!(loaded_rates, rates, "mutation gene must survive v12");
+        assert_eq!(loaded.beings.genome[0].mutation_rate, 0.041);
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn save_preserves_recurrent_genome_and_learned_state() {
+        let path = temp_path("rnn_genome");
+        let mut sim = sample_sim();
+        ensure_recurrent_brain(&mut sim);
+        let index = sim
+            .beings
+            .brains
+            .iter()
+            .take(sim.beings.len())
+            .position(|brain| brain.is_recurrent())
+            .expect("recurrent brain");
+        let before = sim.beings.brains[index]
+            .export_recurrent()
+            .expect("recurrent export");
+        let hash = sim.beings.brains[index]
+            .recurrent_mind()
+            .expect("recurrent mind")
+            .genome()
+            .hash();
+
+        sim.save_world(&path).expect("save world");
+        let loaded = Simulation::load_world(&path).expect("load world");
+        let after = loaded.beings.brains[index]
+            .export_recurrent()
+            .expect("recurrent export after load");
+        assert_eq!(
+            after, before,
+            "recurrent genome or phenotype changed on load"
+        );
+        assert_eq!(
+            loaded.beings.brains[index]
+                .recurrent_mind()
+                .expect("recurrent mind after load")
+                .genome()
+                .hash(),
+            hash
+        );
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn save_v10_and_v11_files_load_with_v12_mutation_default() {
+        let sim = {
+            let mut sim = sample_sim();
+            ensure_recurrent_brain(&mut sim);
+            sim
+        };
+        let census_before = sim.beings.architecture_census();
+        assert!(census_before.1 > 0, "fixture needs a recurrent lineage");
+        let recurrent_hash = sim
+            .beings
+            .brains
+            .iter()
+            .find_map(|brain| brain.recurrent_mind().map(|mind| mind.genome().hash()))
+            .expect("recurrent genome");
+
+        let path10 = temp_path("legacy_v10");
+        write_world(&path10, &sim, 10).expect("save v10 world");
+        let mut loaded10 = Simulation::new_fresh(sim.seed);
+        load_world(&path10, &mut loaded10).expect("load v10 world");
+        assert_eq!(loaded10.beings.len(), sim.beings.len());
+        assert_eq!(
+            loaded10.beings.architecture_census().1,
+            0,
+            "v10 files predate recurrent brains"
+        );
+        for genome in &loaded10.beings.genome {
+            assert_eq!(
+                genome.mutation_rate.to_bits(),
+                0.20f32.to_bits(),
+                "v10 genome must migrate to the neutral mutation baseline"
+            );
+        }
+        advance_frames(&mut loaded10, 3);
+        let _ = std::fs::remove_file(&path10);
+
+        let path11 = temp_path("legacy_v11");
+        write_world(&path11, &sim, 11).expect("save v11 world");
+        let mut loaded11 = Simulation::new_fresh(sim.seed);
+        load_world(&path11, &mut loaded11).expect("load v11 world");
+        assert_eq!(loaded11.beings.len(), sim.beings.len());
+        assert_eq!(
+            loaded11.beings.architecture_census(),
+            census_before,
+            "v11 files must preserve their recurrent architecture census"
+        );
+        let hash11 = loaded11
+            .beings
+            .brains
+            .iter()
+            .find_map(|brain| brain.recurrent_mind().map(|mind| mind.genome().hash()))
+            .expect("v11 recurrent genome");
+        assert_eq!(hash11, recurrent_hash, "v11 recurrent genome changed");
+        for genome in &loaded11.beings.genome {
+            assert_eq!(
+                genome.mutation_rate.to_bits(),
+                0.20f32.to_bits(),
+                "v11 genomes default to the neutral mutation baseline"
+            );
+        }
+        advance_frames(&mut loaded11, 3);
+        let _ = std::fs::remove_file(&path11);
+    }
+
+    #[test]
+    fn save_corrupt_and_truncated_files_are_rejected_without_panic() {
+        let path = temp_path("save_integrity");
+        let sim = sample_sim();
+        save_world(&path, &sim).expect("save world");
+        let bytes = std::fs::read(&path).expect("read saved world");
+        assert!(bytes.starts_with(WORLD_MAGIC));
+
+        let truncations = [
+            0,
+            4,
+            8,
+            9,
+            10,
+            32,
+            bytes.len() / 2,
+            bytes.len().saturating_sub(4),
+            bytes.len().saturating_sub(1),
+        ];
+        for cut in truncations {
+            let broken = temp_path(&format!("truncated_{cut}"));
+            std::fs::write(&broken, &bytes[..cut.min(bytes.len())]).unwrap();
+            let mut loaded = Simulation::new_fresh(sim.seed);
+            assert!(
+                load_world(&broken, &mut loaded).is_err(),
+                "truncated file with {cut} bytes must be rejected"
+            );
+            let _ = std::fs::remove_file(&broken);
+        }
+
+        let mut bad_magic = bytes.clone();
+        bad_magic[0] = b'X';
+        let broken = temp_path("bad_magic");
+        std::fs::write(&broken, &bad_magic).unwrap();
+        let mut loaded = Simulation::new_fresh(sim.seed);
+        assert!(load_world(&broken, &mut loaded).is_err());
+        let _ = std::fs::remove_file(&broken);
+
+        let mut future = bytes.clone();
+        future[8..10].copy_from_slice(&(WORLD_VERSION + 1).to_le_bytes());
+        let broken = temp_path("future_version");
+        std::fs::write(&broken, &future).unwrap();
+        let mut loaded = Simulation::new_fresh(sim.seed);
+        assert!(load_world(&broken, &mut loaded).is_err());
+        let _ = std::fs::remove_file(&broken);
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn save_file_size_stays_bounded_and_is_stable() {
+        let path = temp_path("size_stable");
+        let second = temp_path("size_stable_second");
+        let sim = sample_sim();
+        save_world(&path, &sim).expect("save world");
+        let size = std::fs::metadata(&path).expect("metadata").len();
+        assert!(size > 1_024, "a real world checkpoint is not a stub");
+        assert!(
+            size < 64 * 1024 * 1024,
+            "unexpectedly large world checkpoint: {size} bytes"
+        );
+
+        let loaded = Simulation::load_world(&path).expect("load world");
+        save_world(&second, &loaded).expect("save loaded world");
+        let second_size = std::fs::metadata(&second).expect("metadata").len();
+        assert_eq!(second_size, size, "save/load must be byte-stable in size");
+
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(&second);
+    }
+
+    #[test]
+    #[ignore = "save/load benchmark; run via scripts/save_bench.ps1 in release mode"]
+    fn save_bench_v12_roundtrip_reports_cost() {
+        const FRAMES: usize = 120;
+        const ROUNDS: usize = 3;
+        const FRAME_DT: f32 = 0.05;
+        println!(
+            "save_bench: v12 seeds=[1, 42, 2026] frames={FRAMES} dt={FRAME_DT}s time_scale=200"
+        );
+
+        for seed in [1u64, 42, 2026] {
+            let mut sim = Simulation::new_fresh(seed);
+            sim.time_scale = 200.0;
+            sim.paused = false;
+            sim.cpu_pressure = 0.0;
+            let advance_start = std::time::Instant::now();
+            for _ in 0..FRAMES {
+                sim.advance(FRAME_DT);
+            }
+            let advance_ms = advance_start.elapsed().as_secs_f64() * 1_000.0;
+            ensure_recurrent_brain(&mut sim);
+            let baseline = save_fingerprint(&sim);
+            assert!(baseline.population > 0, "seed {seed} went extinct");
+            assert!(
+                baseline.recurrent > 0,
+                "seed {seed} has no recurrent lineage to benchmark"
+            );
+
+            let mut save_ms = Vec::with_capacity(ROUNDS);
+            let mut load_ms = Vec::with_capacity(ROUNDS);
+            let mut sizes = Vec::with_capacity(ROUNDS);
+            for round in 0..ROUNDS {
+                let path = temp_path(&format!("bench_{seed}_{round}"));
+                let start = std::time::Instant::now();
+                sim.save_world(&path).expect("benchmark save");
+                save_ms.push(start.elapsed().as_secs_f64() * 1_000.0);
+                let size = std::fs::metadata(&path).expect("metadata").len();
+                sizes.push(size);
+
+                let start = std::time::Instant::now();
+                let loaded = Simulation::load_world(&path).expect("benchmark load");
+                load_ms.push(start.elapsed().as_secs_f64() * 1_000.0);
+                assert_eq!(
+                    save_fingerprint(&loaded),
+                    baseline,
+                    "seed {seed} round {round} drifted across save/load"
+                );
+                sim = loaded;
+                let _ = std::fs::remove_file(&path);
+            }
+            assert!(
+                sizes.iter().all(|size| *size == sizes[0]),
+                "seed {seed} checkpoint size changed between rounds: {sizes:?}"
+            );
+
+            let mb = sizes[0] as f64 / (1024.0 * 1024.0);
+            println!(
+                "save_bench: seed={seed} pop={} neat={} rnn={} days={:.2} mutation={:.4} rnn_hash=0x{:016x} advance_ms={:.0}",
+                baseline.population,
+                baseline.neat,
+                baseline.recurrent,
+                f64::from_bits(baseline.elapsed_days_bits),
+                f32::from_bits(baseline.mutation_rate_bits),
+                baseline.recurrent_hash,
+                advance_ms
+            );
+            println!(
+                "save_bench: seed={seed} save_ms min={:.2} median={:.2} max={:.2} | load_ms min={:.2} median={:.2} max={:.2} | size_mb={:.2}",
+                save_ms.iter().copied().fold(f64::INFINITY, f64::min),
+                median(save_ms.clone()),
+                save_ms.iter().copied().fold(f64::NEG_INFINITY, f64::max),
+                load_ms.iter().copied().fold(f64::INFINITY, f64::min),
+                median(load_ms.clone()),
+                load_ms.iter().copied().fold(f64::NEG_INFINITY, f64::max),
+                mb
+            );
+        }
+    }
 }
