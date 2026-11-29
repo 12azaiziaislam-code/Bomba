@@ -57,6 +57,10 @@ mod lab_core;
 // Standalone and deterministic; exercised by its tests.
 #[allow(dead_code)]
 mod lab_selection;
+// Tool use and proto-mathematics (counting, value comparison, measurement).
+// Standalone, deterministic and bounded; exercised by its tests.
+#[allow(dead_code)]
+mod lab_tools;
 mod sim;
 mod snapshot;
 mod ui;
