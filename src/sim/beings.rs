@@ -12,6 +12,7 @@ use crate::sim::civilization::{CitizenRole, CultureStyle, TechEra};
 use crate::sim::cohorts::{
     cohort_region_at, cohort_region_center, CohortSystem, ACTIVE_REGION, COHORT_REGIONS,
 };
+use crate::sim::courtship::CourtshipSystem;
 use crate::sim::fauna::{FaunaWorld, SpatialGrid};
 use crate::sim::family::FamilyRegistry;
 use crate::sim::hazards::HazardsSystem;
@@ -1108,6 +1109,47 @@ impl BeingsWorld {
     /// civilization layer turns these into public celebrations.
     pub fn take_births(&mut self) -> Vec<BirthRecord> {
         self.recent_births.drain(..).collect()
+    }
+
+    /// Record the courtship that leads to a real family birth. The partner is
+    /// the nearest co-located adult; a lone parent pairs with itself so the
+    /// animation still reads as family life. Presentation only.
+    fn record_birth_courtship(
+        &self,
+        courtship: &mut CourtshipSystem,
+        i: usize,
+        bx: f32,
+        by: f32,
+    ) {
+        if i >= self.ids.len() {
+            return;
+        }
+        let partner = self.nearest_adult_partner(i, 8.0);
+        courtship.record_human(self.ids[i], partner, bx, by);
+    }
+
+    fn nearest_adult_partner(&self, i: usize, radius: f32) -> u64 {
+        let mut best = self.ids[i];
+        let mut best_d2 = radius * radius;
+        let x = self.x[i];
+        let y = self.y[i];
+        let half_w = GRID_W as f32 * 0.5;
+        for j in 0..self.active_len() {
+            if j == i || self.age_days[j] < 10.0 {
+                continue;
+            }
+            let mut dx = (self.x[j] - x).abs();
+            if dx > half_w {
+                dx = GRID_W as f32 - dx;
+            }
+            let dy = self.y[j] - y;
+            let d2 = dx * dx + dy * dy;
+            if d2 < best_d2 {
+                best_d2 = d2;
+                best = self.ids[j];
+            }
+        }
+        best
     }
 
     pub fn trigger_emote(&mut self, idx: usize, em: ReactionEmote, dur_days: f32) {
@@ -2311,6 +2353,7 @@ impl BeingsWorld {
         day_phase: f32,
         max_beings: usize,
         cohorts: &mut CohortSystem,
+        courtship: &mut CourtshipSystem,
     ) {
         let t0 = Instant::now();
         self.step_count = self.step_count.wrapping_add(1);
@@ -4068,6 +4111,11 @@ impl BeingsWorld {
                         (self.x[i], self.y[i])
                     }
                 };
+
+                // Presentation: the real birth was just committed, so a short
+                // courtship now plays at the parents' position and ends in a
+                // birth flash. This never affects the birth itself.
+                self.record_birth_courtship(courtship, i, bx, by);
 
                 let child_name = FIRST_NAMES[self.rng.gen_range(0..FIRST_NAMES.len())].to_string();
                 let child_pers = if self.rng.gen_bool(0.55) {

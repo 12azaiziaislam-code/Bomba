@@ -117,7 +117,8 @@ mod tests {
         assert!(sim.fauna.len() >= 5000);
 
         for _ in 0..20 {
-            sim.fauna.step(&mut sim.planet, 0.25, sim.max_population);
+            sim.fauna
+                .step(&mut sim.planet, 0.25, sim.max_population, &mut sim.courtship);
         }
         println!(
             "Last fauna tick with {} agents: {:.3} ms",

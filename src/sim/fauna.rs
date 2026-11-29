@@ -1,6 +1,7 @@
 ﻿use crate::sim::cohorts::{
     cohort_region_at, cohort_region_center, CohortSystem, FaunaTier, ACTIVE_REGION, COHORT_REGIONS,
 };
+use crate::sim::courtship::CourtshipSystem;
 use crate::sim::planet::{Biome, Planet, GRID_H, GRID_W};
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
@@ -1708,8 +1709,14 @@ impl FaunaWorld {
         true
     }
 
-    pub fn step(&mut self, planet: &mut Planet, dt_days: f32, max_population: usize) {
-        self.step_internal(planet, dt_days, max_population);
+    pub fn step(
+        &mut self,
+        planet: &mut Planet,
+        dt_days: f32,
+        max_population: usize,
+        courtship: &mut CourtshipSystem,
+    ) {
+        self.step_internal(planet, dt_days, max_population, courtship);
     }
 
     /// Cohort-aware fauna tick used by `Simulation::advance`.
@@ -1721,13 +1728,20 @@ impl FaunaWorld {
         cohorts: &mut CohortSystem,
         focus: (f32, f32, f32),
         transition_budget: usize,
+        courtship: &mut CourtshipSystem,
     ) {
         self.sync_cohort_lod(planet, cohorts, focus, transition_budget);
         self.reconcile_cohorts(planet, cohorts, max_population);
-        self.step_internal(planet, dt_days, max_population);
+        self.step_internal(planet, dt_days, max_population, courtship);
     }
 
-    fn step_internal(&mut self, planet: &mut Planet, dt_days: f32, max_population: usize) {
+    fn step_internal(
+        &mut self,
+        planet: &mut Planet,
+        dt_days: f32,
+        max_population: usize,
+        courtship: &mut CourtshipSystem,
+    ) {
         self.ensure_lod_layout();
         let t0 = Instant::now();
         let n = self.active_len();
@@ -2300,6 +2314,7 @@ impl FaunaWorld {
                     cur_herb += 1;
                     let child_sex = u8::from(self.rng.gen::<bool>());
                     let hid = self.child_herd_id(i, sp);
+                    self.record_birth_courtship(courtship, i, bx, by);
                     newborns.push((
                         sp,
                         bx,
@@ -2333,6 +2348,7 @@ impl FaunaWorld {
                     cur_pred += 1;
                     let child_sex = u8::from(self.rng.gen::<bool>());
                     let hid = self.child_herd_id(i, sp);
+                    self.record_birth_courtship(courtship, i, bx, by);
                     newborns.push((
                         sp,
                         bx,
@@ -2356,6 +2372,7 @@ impl FaunaWorld {
                     cur_other += 1;
                     let child_sex = u8::from(self.rng.gen::<bool>());
                     let hid = self.child_herd_id(i, sp);
+                    self.record_birth_courtship(courtship, i, self.x[i], self.y[i]);
                     newborns.push((
                         sp,
                         self.x[i],
@@ -2558,6 +2575,47 @@ impl FaunaWorld {
                 self.moving[i] = true;
             }
         }
+    }
+    /// Record the courtship that leads to a juvenile at a real breeding event.
+    /// Partner is the nearest same-species adult; a lone parent pairs with
+    /// itself so the animation still reads as family life.
+    fn record_birth_courtship(
+        &self,
+        courtship: &mut CourtshipSystem,
+        i: usize,
+        bx: f32,
+        by: f32,
+    ) {
+        if i >= self.ids.len() {
+            return;
+        }
+        let partner = self.nearest_same_species_adult(i, 12.0);
+        courtship.record_animal(self.ids[i], partner, self.species[i], bx, by);
+    }
+
+    fn nearest_same_species_adult(&self, i: usize, radius: f32) -> u64 {
+        let sp = self.species[i];
+        let mut best = self.ids[i];
+        let mut best_d2 = radius * radius;
+        let x = self.x[i];
+        let y = self.y[i];
+        let half_w = GRID_W as f32 * 0.5;
+        for j in 0..self.active_len() {
+            if j == i || self.species[j] != sp || self.age_days[j] < 6.0 {
+                continue;
+            }
+            let mut dx = (self.x[j] - x).abs();
+            if dx > half_w {
+                dx = GRID_W as f32 - dx;
+            }
+            let dy = self.y[j] - y;
+            let d2 = dx * dx + dy * dy;
+            if d2 < best_d2 {
+                best_d2 = d2;
+                best = self.ids[j];
+            }
+        }
+        best
     }
 
     pub fn remove_at(&mut self, i: usize) {
@@ -2802,12 +2860,13 @@ mod tests {
     #[test]
     fn health_is_a_separate_pool_from_energy() {
         let (mut world, mut planet) = empty_world(0xE0A1);
+        let mut courtship = CourtshipSystem::new(0xE0A1);
         let (x, y) = land_point(&planet);
         // Same species, same energy, very different tissue health.
         let a = add(&mut world, Species::Deer, x, y, 0, 0, 100.0, 6.0, 5.0);
         let b = add(&mut world, Species::Deer, x + 2.0, y, 1, 0, 100.0, 70.0, 5.0);
         for _ in 0..30 {
-            world.step(&mut planet, 0.1, 10_000);
+            world.step(&mut planet, 0.1, 10_000, &mut courtship);
         }
         assert!(
             world.health[a] > 6.0,
@@ -2835,6 +2894,7 @@ mod tests {
     #[test]
     fn stored_herd_keeps_cohesion_around_its_leader() {
         let (mut world, mut planet) = empty_world(0x4E4D);
+        let mut courtship = CourtshipSystem::new(0x4E4D);
         let (cx, cy) = land_point(&planet);
         let mut herd = Vec::new();
         for k in 0..7 {
@@ -2865,7 +2925,7 @@ mod tests {
             20.0,
         );
         for _ in 0..80 {
-            world.step(&mut planet, 0.1, 10_000);
+            world.step(&mut planet, 0.1, 10_000, &mut courtship);
         }
         let lx = world.x[herd[0]];
         let ly = world.y[herd[0]];
@@ -2897,6 +2957,7 @@ mod tests {
     #[test]
     fn predation_reduces_prey_population_and_leaves_carrion() {
         let (mut world, mut planet) = empty_world(0xB10D);
+        let mut courtship = CourtshipSystem::new(0xB10D);
         let (cx, cy) = land_point(&planet);
         let initial;
         {
@@ -2916,7 +2977,7 @@ mod tests {
             initial = world.herbivore_count;
         }
         for _ in 0..160 {
-            world.step(&mut planet, 0.2, 5_000);
+            world.step(&mut planet, 0.2, 5_000, &mut courtship);
         }
         assert!(
             world.total_predation_kills > 0,
@@ -2934,13 +2995,14 @@ mod tests {
     #[test]
     fn scavengers_convert_carrion_into_energy() {
         let (mut world, mut planet) = empty_world(0x5CA7);
+        let mut courtship = CourtshipSystem::new(0x5CA7);
         let (x, y) = land_point(&planet);
         world.spawn_carcass(x, y, 40.0);
         let v = add(&mut world, Species::Vulture, x + 2.0, y, 0, 0, 30.0, 32.0, 30.0);
         let before_energy = world.energy[v];
         let before_mass = world.carcasses[0].biomass;
         for _ in 0..10 {
-            world.step(&mut planet, 0.5, 5_000);
+            world.step(&mut planet, 0.5, 5_000, &mut courtship);
         }
         assert!(
             world.total_scavenge_events > 0,

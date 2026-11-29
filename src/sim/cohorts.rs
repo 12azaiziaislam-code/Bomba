@@ -890,6 +890,7 @@ mod tests {
                 0.5,
                 a.max_beings,
                 &mut a.cohorts,
+                &mut a.courtship,
             );
             b.beings.step(
                 &mut b.planet,
@@ -900,6 +901,7 @@ mod tests {
                 0.5,
                 b.max_beings,
                 &mut b.cohorts,
+                &mut b.courtship,
             );
         }
 
@@ -1060,6 +1062,7 @@ mod tests {
                 0.5,
                 20_000,
                 &mut sim.cohorts,
+                &mut sim.courtship,
             );
             full_ms.push(t.elapsed().as_secs_f64() * 1000.0);
         }
@@ -1084,6 +1087,7 @@ mod tests {
                 0.5,
                 20_000,
                 &mut sim.cohorts,
+                &mut sim.courtship,
             );
             step_ms.push(t.elapsed().as_secs_f64() * 1000.0);
         }
