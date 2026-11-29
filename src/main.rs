@@ -83,6 +83,10 @@ mod lab_signaling;
 // and headless; no renderer or game-loop dependency. Exercised by its tests.
 #[allow(dead_code)]
 mod cog_core;
+// Cognitive A/B experiments: composes signaling, culture and tools in one
+// shared village and writes `lab_out/cog/` reports. Headless and deterministic.
+#[allow(dead_code)]
+mod cog_exp;
 mod sim;
 mod snapshot;
 mod ui;
