@@ -1,5 +1,6 @@
 pub mod appearance;
 mod arabic;
+pub mod gpu_panel;
 mod inspector_panels;
 mod left_panel;
 mod menu;

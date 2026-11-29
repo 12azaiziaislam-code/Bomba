@@ -446,6 +446,7 @@ fn performance(ui: &mut egui::Ui, app: &mut GenesisApp) {
         &format!("{:.1}", app.sim.beings.avg_complexity),
         theme::TEXT_DIM,
     );
+    gpu_panel::section(ui, app);
 }
 
 fn developer(ui: &mut egui::Ui, app: &mut GenesisApp) {
