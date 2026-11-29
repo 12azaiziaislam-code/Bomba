@@ -91,6 +91,12 @@ mod cog_exp;
 // deterministic; exercised by its tests and the `mind_transfer` binary.
 #[allow(dead_code)]
 mod mind_transfer;
+// Source-level audit of design/atlas_manifest.json against the real packed
+// atlas constants. Report generation is test-driven; the module is compiled
+// only into the test harness and is not part of the running game.
+#[cfg(test)]
+#[allow(dead_code)]
+mod design_coverage;
 mod sim;
 mod snapshot;
 mod ui;

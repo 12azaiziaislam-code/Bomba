@@ -1,0 +1,1556 @@
+{
+  "schema_version": 1,
+  "generated_by": "src/design_coverage.rs",
+  "manifest": {
+    "path": "design/atlas_manifest.json",
+    "schema_version": 1,
+    "generated_by": "tools/gen_atlas_manifest.py",
+    "description": "Mechanical design inventory for the 5000+ asset upgrade. One entry per art slot; alias_of entries reuse a shared slot."
+  },
+  "threshold": {
+    "minimum_percent": 98.0,
+    "implemented_percent": 98.47,
+    "passed": true
+  },
+  "totals": {
+    "entries": 5938,
+    "slots": 6279,
+    "alias_entries": 13,
+    "categories": 14,
+    "sheets": 20,
+    "exists_entries": 5696,
+    "exists_slots": 5923,
+    "procedural_entries": 151,
+    "procedural_slots": 260,
+    "implemented_entries": 5847,
+    "implemented_slots": 6183,
+    "missing_entries": 91,
+    "missing_slots": 96,
+    "missing_with_stand_in": 15,
+    "missing_without_stand_in": 76,
+    "manifest_packed_cells": 5951,
+    "runtime_packed_frames": 6443,
+    "packed_delta": 492,
+    "stale_humanoid_entries": 272,
+    "stale_humanoid_start_indices": 271
+  },
+  "validation": {
+    "errors": [],
+    "duplicate_id_count": 0,
+    "duplicate_ids": [],
+    "unknown_category_count": 0,
+    "unknown_categories": [],
+    "unknown_source_count": 0,
+    "unknown_sources": [],
+    "out_of_range_count": 0,
+    "overlap_count": 0,
+    "summary_mismatch_count": 0,
+    "ordering_ok": true
+  },
+  "categories": [
+    {
+      "category": "character",
+      "entries": 235,
+      "slots": 427,
+      "exists_entries": 235,
+      "exists_slots": 427,
+      "procedural_entries": 0,
+      "procedural_slots": 0,
+      "missing_entries": 0,
+      "missing_slots": 0,
+      "coverage_percent": 100.0,
+      "generators": [
+        "humanoid_body",
+        "humanoid_head",
+        "humanoid_hair",
+        "humanoid_age",
+        "humanoid_garment",
+        "humanoid_disaster",
+        "appearance::agent_appearance"
+      ],
+      "sheets": [
+        "humanoid_parts"
+      ]
+    },
+    {
+      "category": "tool",
+      "entries": 21,
+      "slots": 74,
+      "exists_entries": 16,
+      "exists_slots": 64,
+      "procedural_entries": 5,
+      "procedural_slots": 10,
+      "missing_entries": 0,
+      "missing_slots": 0,
+      "coverage_percent": 100.0,
+      "generators": [
+        "humanoid_tool",
+        "make_caravan_sprite",
+        "make_hauler_sprite"
+      ],
+      "sheets": [
+        "humanoid_parts",
+        "vehicles"
+      ]
+    },
+    {
+      "category": "hat",
+      "entries": 24,
+      "slots": 11,
+      "exists_entries": 21,
+      "exists_slots": 8,
+      "procedural_entries": 0,
+      "procedural_slots": 0,
+      "missing_entries": 3,
+      "missing_slots": 3,
+      "coverage_percent": 72.73,
+      "generators": [
+        "humanoid_hat"
+      ],
+      "sheets": [
+        "character_expansion",
+        "humanoid_parts"
+      ]
+    },
+    {
+      "category": "animal",
+      "entries": 19,
+      "slots": 38,
+      "exists_entries": 0,
+      "exists_slots": 0,
+      "procedural_entries": 14,
+      "procedural_slots": 28,
+      "missing_entries": 5,
+      "missing_slots": 10,
+      "coverage_percent": 73.68,
+      "generators": [
+        "wildlife_tex / packed wildlife gait",
+        "Species::ALL (14 x 4 frames)"
+      ],
+      "sheets": [
+        "livestock_planned",
+        "wildlife"
+      ]
+    },
+    {
+      "category": "building",
+      "entries": 1068,
+      "slots": 1068,
+      "exists_entries": 1068,
+      "exists_slots": 1068,
+      "procedural_entries": 0,
+      "procedural_slots": 0,
+      "missing_entries": 0,
+      "missing_slots": 0,
+      "coverage_percent": 100.0,
+      "generators": [
+        "building_variant_explicit",
+        "building_overlay",
+        "appearance::building_appearance"
+      ],
+      "sheets": [
+        "building_variants"
+      ]
+    },
+    {
+      "category": "construction",
+      "entries": 2160,
+      "slots": 2160,
+      "exists_entries": 2160,
+      "exists_slots": 2160,
+      "procedural_entries": 0,
+      "procedural_slots": 0,
+      "missing_entries": 0,
+      "missing_slots": 0,
+      "coverage_percent": 100.0,
+      "generators": [
+        "construction_frame"
+      ],
+      "sheets": [
+        "construction_stages"
+      ]
+    },
+    {
+      "category": "ruin",
+      "entries": 2125,
+      "slots": 2125,
+      "exists_entries": 2125,
+      "exists_slots": 2125,
+      "procedural_entries": 0,
+      "procedural_slots": 0,
+      "missing_entries": 0,
+      "missing_slots": 0,
+      "coverage_percent": 100.0,
+      "generators": [
+        "ruin_frame",
+        "remnant_frame"
+      ],
+      "sheets": [
+        "remnants"
+      ]
+    },
+    {
+      "category": "fire",
+      "entries": 48,
+      "slots": 48,
+      "exists_entries": 48,
+      "exists_slots": 48,
+      "procedural_entries": 0,
+      "procedural_slots": 0,
+      "missing_entries": 0,
+      "missing_slots": 0,
+      "coverage_percent": 100.0,
+      "generators": [
+        "flame_frame",
+        "crown_fire_frame",
+        "ground_fire_frame",
+        "ember_frame",
+        "smoke_frame",
+        "ember_bed_frame",
+        "char_overlay"
+      ],
+      "sheets": [
+        "fire"
+      ]
+    },
+    {
+      "category": "terrain",
+      "entries": 52,
+      "slots": 52,
+      "exists_entries": 23,
+      "exists_slots": 23,
+      "procedural_entries": 29,
+      "procedural_slots": 29,
+      "missing_entries": 0,
+      "missing_slots": 0,
+      "coverage_percent": 100.0,
+      "generators": [
+        "ground_detail",
+        "draw_terrain_25d",
+        "classify_biome"
+      ],
+      "sheets": [
+        "ground_details",
+        "terrain_tiles"
+      ]
+    },
+    {
+      "category": "road",
+      "entries": 6,
+      "slots": 96,
+      "exists_entries": 0,
+      "exists_slots": 0,
+      "procedural_entries": 6,
+      "procedural_slots": 96,
+      "missing_entries": 0,
+      "missing_slots": 0,
+      "coverage_percent": 100.0,
+      "generators": [
+        "map_screen::draw_roads / RoadSurface"
+      ],
+      "sheets": [
+        "roads_planned"
+      ]
+    },
+    {
+      "category": "bridge",
+      "entries": 24,
+      "slots": 24,
+      "exists_entries": 0,
+      "exists_slots": 0,
+      "procedural_entries": 24,
+      "procedural_slots": 24,
+      "missing_entries": 0,
+      "missing_slots": 0,
+      "coverage_percent": 100.0,
+      "generators": [
+        "draw_bridge_geometry"
+      ],
+      "sheets": [
+        "bridges_planned"
+      ]
+    },
+    {
+      "category": "ui",
+      "entries": 65,
+      "slots": 65,
+      "exists_entries": 0,
+      "exists_slots": 0,
+      "procedural_entries": 0,
+      "procedural_slots": 0,
+      "missing_entries": 65,
+      "missing_slots": 65,
+      "coverage_percent": 0.0,
+      "generators": [
+        "theme::icon_button",
+        "ViewMode",
+        "InspectorTab",
+        "MenuIcon"
+      ],
+      "sheets": [
+        "ui_icons_planned"
+      ]
+    },
+    {
+      "category": "space",
+      "entries": 61,
+      "slots": 61,
+      "exists_entries": 0,
+      "exists_slots": 0,
+      "procedural_entries": 43,
+      "procedural_slots": 43,
+      "missing_entries": 18,
+      "missing_slots": 18,
+      "coverage_percent": 70.49,
+      "generators": [
+        "make_planet_sprite",
+        "make_mars_terra_sprite",
+        "make_rocket_sprite",
+        "draw_offworld_surface",
+        "planet::redraw_overlay"
+      ],
+      "sheets": [
+        "celestial",
+        "offworld_buildings",
+        "offworld_surfaces",
+        "rockets"
+      ]
+    },
+    {
+      "category": "effect",
+      "entries": 30,
+      "slots": 30,
+      "exists_entries": 0,
+      "exists_slots": 0,
+      "procedural_entries": 30,
+      "procedural_slots": 30,
+      "missing_entries": 0,
+      "missing_slots": 0,
+      "coverage_percent": 100.0,
+      "generators": [
+        "emote_tex",
+        "draw_weather_overlay",
+        "draw_disasters",
+        "draw_ground_ring"
+      ],
+      "sheets": [
+        "emotes",
+        "weather_effects"
+      ]
+    }
+  ],
+  "sheets": [
+    {
+      "name": "bridges_planned",
+      "cell": [
+        32,
+        48
+      ],
+      "cols": 8,
+      "rows": 8,
+      "capacity": 64,
+      "used": 24,
+      "free": 40,
+      "status": "planned",
+      "texture": "bridges_planned"
+    },
+    {
+      "name": "building_variants",
+      "cell": [
+        32,
+        32
+      ],
+      "cols": 32,
+      "rows": 36,
+      "capacity": 1152,
+      "used": 1068,
+      "free": 84,
+      "status": "exists",
+      "texture": "packed_building_variants",
+      "runtime": {
+        "name": "building_variants",
+        "cols": 32,
+        "rows": 36,
+        "capacity": 1152,
+        "used": 1068
+      }
+    },
+    {
+      "name": "celestial",
+      "cell": [
+        48,
+        48
+      ],
+      "cols": 4,
+      "rows": 3,
+      "capacity": 12,
+      "used": 9,
+      "free": 3,
+      "status": "unpacked",
+      "texture": "planet_px_* / mars_terra_px"
+    },
+    {
+      "name": "character_expansion",
+      "cell": [
+        20,
+        24
+      ],
+      "cols": 32,
+      "rows": 16,
+      "capacity": 512,
+      "used": 3,
+      "free": 509,
+      "status": "planned",
+      "texture": "character_expansion"
+    },
+    {
+      "name": "construction_stages",
+      "cell": [
+        32,
+        32
+      ],
+      "cols": 48,
+      "rows": 46,
+      "capacity": 2208,
+      "used": 2160,
+      "free": 48,
+      "status": "exists",
+      "texture": "packed_construction_stages",
+      "runtime": {
+        "name": "construction_stages",
+        "cols": 48,
+        "rows": 46,
+        "capacity": 2208,
+        "used": 2160
+      }
+    },
+    {
+      "name": "emotes",
+      "cell": [
+        10,
+        10
+      ],
+      "cols": 8,
+      "rows": 1,
+      "capacity": 8,
+      "used": 8,
+      "free": 0,
+      "status": "unpacked",
+      "texture": "em_*"
+    },
+    {
+      "name": "fire",
+      "cell": [
+        24,
+        32
+      ],
+      "cols": 8,
+      "rows": 6,
+      "capacity": 48,
+      "used": 48,
+      "free": 0,
+      "status": "exists",
+      "texture": "packed_fire",
+      "runtime": {
+        "name": "fire",
+        "cols": 8,
+        "rows": 6,
+        "capacity": 48,
+        "used": 48
+      }
+    },
+    {
+      "name": "ground_details",
+      "cell": [
+        16,
+        20
+      ],
+      "cols": 16,
+      "rows": 4,
+      "capacity": 64,
+      "used": 23,
+      "free": 41,
+      "status": "exists",
+      "texture": "packed_ground_details",
+      "runtime": {
+        "name": "ground_details",
+        "cols": 16,
+        "rows": 4,
+        "capacity": 64,
+        "used": 23
+      }
+    },
+    {
+      "name": "humanoid_parts",
+      "cell": [
+        20,
+        24
+      ],
+      "cols": 51,
+      "rows": 16,
+      "capacity": 816,
+      "used": 499,
+      "free": 317,
+      "status": "exists",
+      "texture": "packed_humanoid_parts",
+      "runtime": {
+        "name": "humanoid_parts",
+        "cols": 64,
+        "rows": 16,
+        "capacity": 1024,
+        "used": 963
+      }
+    },
+    {
+      "name": "livestock_planned",
+      "cell": [
+        18,
+        16
+      ],
+      "cols": 4,
+      "rows": 4,
+      "capacity": 16,
+      "used": 10,
+      "free": 6,
+      "status": "planned",
+      "texture": "livestock_planned"
+    },
+    {
+      "name": "offworld_buildings",
+      "cell": [
+        32,
+        32
+      ],
+      "cols": 8,
+      "rows": 4,
+      "capacity": 32,
+      "used": 18,
+      "free": 14,
+      "status": "planned",
+      "texture": "offworld_buildings"
+    },
+    {
+      "name": "offworld_surfaces",
+      "cell": [
+        64,
+        64
+      ],
+      "cols": 8,
+      "rows": 8,
+      "capacity": 64,
+      "used": 32,
+      "free": 32,
+      "status": "planned",
+      "texture": "offworld_surfaces"
+    },
+    {
+      "name": "remnants",
+      "cell": [
+        32,
+        32
+      ],
+      "cols": 32,
+      "rows": 67,
+      "capacity": 2144,
+      "used": 2125,
+      "free": 19,
+      "status": "exists",
+      "texture": "packed_remnants",
+      "runtime": {
+        "name": "remnants",
+        "cols": 32,
+        "rows": 67,
+        "capacity": 2144,
+        "used": 2125
+      }
+    },
+    {
+      "name": "roads_planned",
+      "cell": [
+        32,
+        32
+      ],
+      "cols": 8,
+      "rows": 16,
+      "capacity": 128,
+      "used": 96,
+      "free": 32,
+      "status": "planned",
+      "texture": "roads_planned"
+    },
+    {
+      "name": "rockets",
+      "cell": [
+        16,
+        24
+      ],
+      "cols": 2,
+      "rows": 1,
+      "capacity": 2,
+      "used": 2,
+      "free": 0,
+      "status": "unpacked",
+      "texture": "rocket_liftoff / rocket_space"
+    },
+    {
+      "name": "terrain_tiles",
+      "cell": [
+        32,
+        32
+      ],
+      "cols": 16,
+      "rows": 16,
+      "capacity": 256,
+      "used": 29,
+      "free": 227,
+      "status": "planned",
+      "texture": "terrain_tiles"
+    },
+    {
+      "name": "ui_icons_planned",
+      "cell": [
+        16,
+        16
+      ],
+      "cols": 16,
+      "rows": 8,
+      "capacity": 128,
+      "used": 65,
+      "free": 63,
+      "status": "planned",
+      "texture": "ui_icons_planned"
+    },
+    {
+      "name": "vehicles",
+      "cell": [
+        20,
+        16
+      ],
+      "cols": 8,
+      "rows": 2,
+      "capacity": 16,
+      "used": 10,
+      "free": 6,
+      "status": "unpacked",
+      "texture": "caravan_* / hauler_*"
+    },
+    {
+      "name": "weather_effects",
+      "cell": [
+        64,
+        64
+      ],
+      "cols": 8,
+      "rows": 8,
+      "capacity": 64,
+      "used": 22,
+      "free": 42,
+      "status": "planned",
+      "texture": "weather_effects"
+    },
+    {
+      "name": "wildlife",
+      "cell": [
+        18,
+        16
+      ],
+      "cols": 8,
+      "rows": 4,
+      "capacity": 32,
+      "used": 28,
+      "free": 4,
+      "status": "unpacked",
+      "texture": "w_{species}_{frame}",
+      "runtime": {
+        "name": "wildlife",
+        "cols": 14,
+        "rows": 4,
+        "capacity": 56,
+        "used": 56
+      }
+    }
+  ],
+  "gaps": [
+    {
+      "category": "hat",
+      "id": "hat/stone_and_fire/forager",
+      "sheet": "character_expansion",
+      "atlas_index": 0,
+      "frames": 1,
+      "source": "src/ui/pixel_sprites.rs::humanoid_hat",
+      "reason": "Stone & Fire roles are deliberately bare-headed: humanoid_hat returns None and the renderer draws hair.",
+      "stand_in": "pixel_sprites::humanoid_hair"
+    },
+    {
+      "category": "hat",
+      "id": "hat/stone_and_fire/builder",
+      "sheet": "character_expansion",
+      "atlas_index": 1,
+      "frames": 1,
+      "source": "src/ui/pixel_sprites.rs::humanoid_hat",
+      "reason": "Stone & Fire roles are deliberately bare-headed: humanoid_hat returns None and the renderer draws hair.",
+      "stand_in": "pixel_sprites::humanoid_hair"
+    },
+    {
+      "category": "hat",
+      "id": "hat/stone_and_fire/scholar",
+      "sheet": "character_expansion",
+      "atlas_index": 2,
+      "frames": 1,
+      "source": "src/ui/pixel_sprites.rs::humanoid_hat",
+      "reason": "Stone & Fire roles are deliberately bare-headed: humanoid_hat returns None and the renderer draws hair.",
+      "stand_in": "pixel_sprites::humanoid_hair"
+    },
+    {
+      "category": "animal",
+      "id": "animal/livestock/cattle",
+      "sheet": "livestock_planned",
+      "atlas_index": 0,
+      "frames": 2,
+      "source": "src/sim/agriculture.rs::LivestockKind",
+      "reason": "No livestock sprite generator exists; the wildlife atlas only covers 14 Species."
+    },
+    {
+      "category": "animal",
+      "id": "animal/livestock/sheep",
+      "sheet": "livestock_planned",
+      "atlas_index": 2,
+      "frames": 2,
+      "source": "src/sim/agriculture.rs::LivestockKind",
+      "reason": "No livestock sprite generator exists; the wildlife atlas only covers 14 Species."
+    },
+    {
+      "category": "animal",
+      "id": "animal/livestock/goat",
+      "sheet": "livestock_planned",
+      "atlas_index": 4,
+      "frames": 2,
+      "source": "src/sim/agriculture.rs::LivestockKind",
+      "reason": "No livestock sprite generator exists; the wildlife atlas only covers 14 Species."
+    },
+    {
+      "category": "animal",
+      "id": "animal/livestock/pig",
+      "sheet": "livestock_planned",
+      "atlas_index": 6,
+      "frames": 2,
+      "source": "src/sim/agriculture.rs::LivestockKind",
+      "reason": "No livestock sprite generator exists; the wildlife atlas only covers 14 Species."
+    },
+    {
+      "category": "animal",
+      "id": "animal/livestock/chicken",
+      "sheet": "livestock_planned",
+      "atlas_index": 8,
+      "frames": 2,
+      "source": "src/sim/agriculture.rs::LivestockKind",
+      "reason": "No livestock sprite generator exists; the wildlife atlas only covers 14 Species."
+    },
+    {
+      "category": "ui",
+      "id": "ui/view/solar_system",
+      "sheet": "ui_icons_planned",
+      "atlas_index": 0,
+      "frames": 1,
+      "source": "src/ui/mod.rs::ViewMode",
+      "reason": "No dedicated UI-atlas icon; the UI renders text/vector widgets instead."
+    },
+    {
+      "category": "ui",
+      "id": "ui/view/earth_surface",
+      "sheet": "ui_icons_planned",
+      "atlas_index": 1,
+      "frames": 1,
+      "source": "src/ui/mod.rs::ViewMode",
+      "reason": "No dedicated UI-atlas icon; the UI renders text/vector widgets instead."
+    },
+    {
+      "category": "ui",
+      "id": "ui/view/body_surface",
+      "sheet": "ui_icons_planned",
+      "atlas_index": 2,
+      "frames": 1,
+      "source": "src/ui/mod.rs::ViewMode",
+      "reason": "No dedicated UI-atlas icon; the UI renders text/vector widgets instead."
+    },
+    {
+      "category": "ui",
+      "id": "ui/view/tech_tree",
+      "sheet": "ui_icons_planned",
+      "atlas_index": 3,
+      "frames": 1,
+      "source": "src/ui/mod.rs::ViewMode",
+      "reason": "No dedicated UI-atlas icon; the UI renders text/vector widgets instead."
+    },
+    {
+      "category": "ui",
+      "id": "ui/inspector/entity",
+      "sheet": "ui_icons_planned",
+      "atlas_index": 4,
+      "frames": 1,
+      "source": "src/ui/mod.rs::InspectorTab",
+      "reason": "No dedicated UI-atlas icon; the UI renders text/vector widgets instead."
+    },
+    {
+      "category": "ui",
+      "id": "ui/inspector/language",
+      "sheet": "ui_icons_planned",
+      "atlas_index": 5,
+      "frames": 1,
+      "source": "src/ui/mod.rs::InspectorTab",
+      "reason": "No dedicated UI-atlas icon; the UI renders text/vector widgets instead."
+    },
+    {
+      "category": "ui",
+      "id": "ui/inspector/civilization",
+      "sheet": "ui_icons_planned",
+      "atlas_index": 6,
+      "frames": 1,
+      "source": "src/ui/mod.rs::InspectorTab",
+      "reason": "No dedicated UI-atlas icon; the UI renders text/vector widgets instead."
+    },
+    {
+      "category": "ui",
+      "id": "ui/inspector/tech",
+      "sheet": "ui_icons_planned",
+      "atlas_index": 7,
+      "frames": 1,
+      "source": "src/ui/mod.rs::InspectorTab",
+      "reason": "No dedicated UI-atlas icon; the UI renders text/vector widgets instead."
+    },
+    {
+      "category": "ui",
+      "id": "ui/inspector/space",
+      "sheet": "ui_icons_planned",
+      "atlas_index": 8,
+      "frames": 1,
+      "source": "src/ui/mod.rs::InspectorTab",
+      "reason": "No dedicated UI-atlas icon; the UI renders text/vector widgets instead."
+    },
+    {
+      "category": "ui",
+      "id": "ui/inspector/events",
+      "sheet": "ui_icons_planned",
+      "atlas_index": 9,
+      "frames": 1,
+      "source": "src/ui/mod.rs::InspectorTab",
+      "reason": "No dedicated UI-atlas icon; the UI renders text/vector widgets instead."
+    },
+    {
+      "category": "ui",
+      "id": "ui/inspector/chronicle",
+      "sheet": "ui_icons_planned",
+      "atlas_index": 10,
+      "frames": 1,
+      "source": "src/ui/mod.rs::InspectorTab",
+      "reason": "No dedicated UI-atlas icon; the UI renders text/vector widgets instead."
+    },
+    {
+      "category": "ui",
+      "id": "ui/menu/new_world",
+      "sheet": "ui_icons_planned",
+      "atlas_index": 11,
+      "frames": 1,
+      "source": "src/ui/mod.rs::MenuIcon",
+      "reason": "No dedicated UI-atlas icon; the UI renders text/vector widgets instead."
+    },
+    {
+      "category": "ui",
+      "id": "ui/menu/continue",
+      "sheet": "ui_icons_planned",
+      "atlas_index": 12,
+      "frames": 1,
+      "source": "src/ui/mod.rs::MenuIcon",
+      "reason": "No dedicated UI-atlas icon; the UI renders text/vector widgets instead."
+    },
+    {
+      "category": "ui",
+      "id": "ui/menu/save_slots",
+      "sheet": "ui_icons_planned",
+      "atlas_index": 13,
+      "frames": 1,
+      "source": "src/ui/mod.rs::MenuIcon",
+      "reason": "No dedicated UI-atlas icon; the UI renders text/vector widgets instead."
+    },
+    {
+      "category": "ui",
+      "id": "ui/menu/settings",
+      "sheet": "ui_icons_planned",
+      "atlas_index": 14,
+      "frames": 1,
+      "source": "src/ui/mod.rs::MenuIcon",
+      "reason": "No dedicated UI-atlas icon; the UI renders text/vector widgets instead."
+    },
+    {
+      "category": "ui",
+      "id": "ui/menu/exit",
+      "sheet": "ui_icons_planned",
+      "atlas_index": 15,
+      "frames": 1,
+      "source": "src/ui/mod.rs::MenuIcon",
+      "reason": "No dedicated UI-atlas icon; the UI renders text/vector widgets instead."
+    },
+    {
+      "category": "ui",
+      "id": "ui/emote/alert",
+      "sheet": "ui_icons_planned",
+      "atlas_index": 16,
+      "frames": 1,
+      "source": "src/ui/pixel_sprites.rs::ReactionEmote",
+      "reason": "No dedicated UI-atlas icon; a 10x10 ReactionEmote texture exists outside the UI sheet.",
+      "stand_in": "pixel_sprites::emote_tex"
+    },
+    {
+      "category": "ui",
+      "id": "ui/emote/discovery",
+      "sheet": "ui_icons_planned",
+      "atlas_index": 17,
+      "frames": 1,
+      "source": "src/ui/pixel_sprites.rs::ReactionEmote",
+      "reason": "No dedicated UI-atlas icon; a 10x10 ReactionEmote texture exists outside the UI sheet.",
+      "stand_in": "pixel_sprites::emote_tex"
+    },
+    {
+      "category": "ui",
+      "id": "ui/emote/love",
+      "sheet": "ui_icons_planned",
+      "atlas_index": 18,
+      "frames": 1,
+      "source": "src/ui/pixel_sprites.rs::ReactionEmote",
+      "reason": "No dedicated UI-atlas icon; a 10x10 ReactionEmote texture exists outside the UI sheet.",
+      "stand_in": "pixel_sprites::emote_tex"
+    },
+    {
+      "category": "ui",
+      "id": "ui/emote/build",
+      "sheet": "ui_icons_planned",
+      "atlas_index": 19,
+      "frames": 1,
+      "source": "src/ui/pixel_sprites.rs::ReactionEmote",
+      "reason": "No dedicated UI-atlas icon; a 10x10 ReactionEmote texture exists outside the UI sheet.",
+      "stand_in": "pixel_sprites::emote_tex"
+    },
+    {
+      "category": "ui",
+      "id": "ui/emote/sick",
+      "sheet": "ui_icons_planned",
+      "atlas_index": 20,
+      "frames": 1,
+      "source": "src/ui/pixel_sprites.rs::ReactionEmote",
+      "reason": "No dedicated UI-atlas icon; a 10x10 ReactionEmote texture exists outside the UI sheet.",
+      "stand_in": "pixel_sprites::emote_tex"
+    },
+    {
+      "category": "ui",
+      "id": "ui/emote/harvest",
+      "sheet": "ui_icons_planned",
+      "atlas_index": 21,
+      "frames": 1,
+      "source": "src/ui/pixel_sprites.rs::ReactionEmote",
+      "reason": "No dedicated UI-atlas icon; a 10x10 ReactionEmote texture exists outside the UI sheet.",
+      "stand_in": "pixel_sprites::emote_tex"
+    },
+    {
+      "category": "ui",
+      "id": "ui/emote/trade",
+      "sheet": "ui_icons_planned",
+      "atlas_index": 22,
+      "frames": 1,
+      "source": "src/ui/pixel_sprites.rs::ReactionEmote",
+      "reason": "No dedicated UI-atlas icon; a 10x10 ReactionEmote texture exists outside the UI sheet.",
+      "stand_in": "pixel_sprites::emote_tex"
+    },
+    {
+      "category": "ui",
+      "id": "ui/emote/study",
+      "sheet": "ui_icons_planned",
+      "atlas_index": 23,
+      "frames": 1,
+      "source": "src/ui/pixel_sprites.rs::ReactionEmote",
+      "reason": "No dedicated UI-atlas icon; a 10x10 ReactionEmote texture exists outside the UI sheet.",
+      "stand_in": "pixel_sprites::emote_tex"
+    },
+    {
+      "category": "ui",
+      "id": "ui/item_class/food",
+      "sheet": "ui_icons_planned",
+      "atlas_index": 24,
+      "frames": 1,
+      "source": "src/sim/economy.rs::ItemClass",
+      "reason": "No dedicated UI-atlas icon; the UI renders text/vector widgets instead."
+    },
+    {
+      "category": "ui",
+      "id": "ui/item_class/raw_material",
+      "sheet": "ui_icons_planned",
+      "atlas_index": 25,
+      "frames": 1,
+      "source": "src/sim/economy.rs::ItemClass",
+      "reason": "No dedicated UI-atlas icon; the UI renders text/vector widgets instead."
+    },
+    {
+      "category": "ui",
+      "id": "ui/item_class/manufactured",
+      "sheet": "ui_icons_planned",
+      "atlas_index": 26,
+      "frames": 1,
+      "source": "src/sim/economy.rs::ItemClass",
+      "reason": "No dedicated UI-atlas icon; the UI renders text/vector widgets instead."
+    },
+    {
+      "category": "ui",
+      "id": "ui/item_class/capital",
+      "sheet": "ui_icons_planned",
+      "atlas_index": 27,
+      "frames": 1,
+      "source": "src/sim/economy.rs::ItemClass",
+      "reason": "No dedicated UI-atlas icon; the UI renders text/vector widgets instead."
+    },
+    {
+      "category": "ui",
+      "id": "ui/goods/food",
+      "sheet": "ui_icons_planned",
+      "atlas_index": 28,
+      "frames": 1,
+      "source": "assets/data/goods.json",
+      "reason": "No dedicated UI-atlas icon; the UI renders text/vector widgets instead."
+    },
+    {
+      "category": "ui",
+      "id": "ui/goods/wood",
+      "sheet": "ui_icons_planned",
+      "atlas_index": 29,
+      "frames": 1,
+      "source": "assets/data/goods.json",
+      "reason": "No dedicated UI-atlas icon; the UI renders text/vector widgets instead."
+    },
+    {
+      "category": "ui",
+      "id": "ui/goods/ore",
+      "sheet": "ui_icons_planned",
+      "atlas_index": 30,
+      "frames": 1,
+      "source": "assets/data/goods.json",
+      "reason": "No dedicated UI-atlas icon; the UI renders text/vector widgets instead."
+    },
+    {
+      "category": "ui",
+      "id": "ui/goods/goods",
+      "sheet": "ui_icons_planned",
+      "atlas_index": 31,
+      "frames": 1,
+      "source": "assets/data/goods.json",
+      "reason": "No dedicated UI-atlas icon; the UI renders text/vector widgets instead."
+    },
+    {
+      "category": "ui",
+      "id": "ui/goods/tools",
+      "sheet": "ui_icons_planned",
+      "atlas_index": 32,
+      "frames": 1,
+      "source": "assets/data/goods.json",
+      "reason": "No dedicated UI-atlas icon; the UI renders text/vector widgets instead."
+    },
+    {
+      "category": "ui",
+      "id": "ui/building/hearth",
+      "sheet": "ui_icons_planned",
+      "atlas_index": 33,
+      "frames": 1,
+      "source": "src/sim/civilization.rs::BuildingKind::key",
+      "reason": "No dedicated UI-atlas icon; the UI renders text/vector widgets instead."
+    },
+    {
+      "category": "ui",
+      "id": "ui/building/hut",
+      "sheet": "ui_icons_planned",
+      "atlas_index": 34,
+      "frames": 1,
+      "source": "src/sim/civilization.rs::BuildingKind::key",
+      "reason": "No dedicated UI-atlas icon; the UI renders text/vector widgets instead."
+    },
+    {
+      "category": "ui",
+      "id": "ui/building/house",
+      "sheet": "ui_icons_planned",
+      "atlas_index": 35,
+      "frames": 1,
+      "source": "src/sim/civilization.rs::BuildingKind::key",
+      "reason": "No dedicated UI-atlas icon; the UI renders text/vector widgets instead."
+    },
+    {
+      "category": "ui",
+      "id": "ui/building/estate",
+      "sheet": "ui_icons_planned",
+      "atlas_index": 36,
+      "frames": 1,
+      "source": "src/sim/civilization.rs::BuildingKind::key",
+      "reason": "No dedicated UI-atlas icon; the UI renders text/vector widgets instead."
+    },
+    {
+      "category": "ui",
+      "id": "ui/building/farm_plot",
+      "sheet": "ui_icons_planned",
+      "atlas_index": 37,
+      "frames": 1,
+      "source": "src/sim/civilization.rs::BuildingKind::key",
+      "reason": "No dedicated UI-atlas icon; the UI renders text/vector widgets instead."
+    },
+    {
+      "category": "ui",
+      "id": "ui/building/barn",
+      "sheet": "ui_icons_planned",
+      "atlas_index": 38,
+      "frames": 1,
+      "source": "src/sim/civilization.rs::BuildingKind::key",
+      "reason": "No dedicated UI-atlas icon; the UI renders text/vector widgets instead."
+    },
+    {
+      "category": "ui",
+      "id": "ui/building/clinic",
+      "sheet": "ui_icons_planned",
+      "atlas_index": 39,
+      "frames": 1,
+      "source": "src/sim/civilization.rs::BuildingKind::key",
+      "reason": "No dedicated UI-atlas icon; the UI renders text/vector widgets instead."
+    },
+    {
+      "category": "ui",
+      "id": "ui/building/academy",
+      "sheet": "ui_icons_planned",
+      "atlas_index": 40,
+      "frames": 1,
+      "source": "src/sim/civilization.rs::BuildingKind::key",
+      "reason": "No dedicated UI-atlas icon; the UI renders text/vector widgets instead."
+    },
+    {
+      "category": "ui",
+      "id": "ui/building/workshop",
+      "sheet": "ui_icons_planned",
+      "atlas_index": 41,
+      "frames": 1,
+      "source": "src/sim/civilization.rs::BuildingKind::key",
+      "reason": "No dedicated UI-atlas icon; the UI renders text/vector widgets instead."
+    },
+    {
+      "category": "ui",
+      "id": "ui/building/lab",
+      "sheet": "ui_icons_planned",
+      "atlas_index": 42,
+      "frames": 1,
+      "source": "src/sim/civilization.rs::BuildingKind::key",
+      "reason": "No dedicated UI-atlas icon; the UI renders text/vector widgets instead."
+    },
+    {
+      "category": "ui",
+      "id": "ui/building/market",
+      "sheet": "ui_icons_planned",
+      "atlas_index": 43,
+      "frames": 1,
+      "source": "src/sim/civilization.rs::BuildingKind::key",
+      "reason": "No dedicated UI-atlas icon; the UI renders text/vector widgets instead."
+    },
+    {
+      "category": "ui",
+      "id": "ui/building/launchpad",
+      "sheet": "ui_icons_planned",
+      "atlas_index": 44,
+      "frames": 1,
+      "source": "src/sim/civilization.rs::BuildingKind::key",
+      "reason": "No dedicated UI-atlas icon; the UI renders text/vector widgets instead."
+    },
+    {
+      "category": "ui",
+      "id": "ui/resource/iron",
+      "sheet": "ui_icons_planned",
+      "atlas_index": 45,
+      "frames": 1,
+      "source": "src/sim/planetary_map.rs::ResourceKind",
+      "reason": "No dedicated UI-atlas icon; the UI renders text/vector widgets instead."
+    },
+    {
+      "category": "ui",
+      "id": "ui/resource/silicates",
+      "sheet": "ui_icons_planned",
+      "atlas_index": 46,
+      "frames": 1,
+      "source": "src/sim/planetary_map.rs::ResourceKind",
+      "reason": "No dedicated UI-atlas icon; the UI renders text/vector widgets instead."
+    },
+    {
+      "category": "ui",
+      "id": "ui/resource/water_ice",
+      "sheet": "ui_icons_planned",
+      "atlas_index": 47,
+      "frames": 1,
+      "source": "src/sim/planetary_map.rs::ResourceKind",
+      "reason": "No dedicated UI-atlas icon; the UI renders text/vector widgets instead."
+    },
+    {
+      "category": "ui",
+      "id": "ui/resource/carbon",
+      "sheet": "ui_icons_planned",
+      "atlas_index": 48,
+      "frames": 1,
+      "source": "src/sim/planetary_map.rs::ResourceKind",
+      "reason": "No dedicated UI-atlas icon; the UI renders text/vector widgets instead."
+    },
+    {
+      "category": "ui",
+      "id": "ui/resource/rare_metals",
+      "sheet": "ui_icons_planned",
+      "atlas_index": 49,
+      "frames": 1,
+      "source": "src/sim/planetary_map.rs::ResourceKind",
+      "reason": "No dedicated UI-atlas icon; the UI renders text/vector widgets instead."
+    },
+    {
+      "category": "ui",
+      "id": "ui/resource/helium3",
+      "sheet": "ui_icons_planned",
+      "atlas_index": 50,
+      "frames": 1,
+      "source": "src/sim/planetary_map.rs::ResourceKind",
+      "reason": "No dedicated UI-atlas icon; the UI renders text/vector widgets instead."
+    },
+    {
+      "category": "ui",
+      "id": "ui/resource/hydrogen",
+      "sheet": "ui_icons_planned",
+      "atlas_index": 51,
+      "frames": 1,
+      "source": "src/sim/planetary_map.rs::ResourceKind",
+      "reason": "No dedicated UI-atlas icon; the UI renders text/vector widgets instead."
+    },
+    {
+      "category": "ui",
+      "id": "ui/resource/sulfur",
+      "sheet": "ui_icons_planned",
+      "atlas_index": 52,
+      "frames": 1,
+      "source": "src/sim/planetary_map.rs::ResourceKind",
+      "reason": "No dedicated UI-atlas icon; the UI renders text/vector widgets instead."
+    },
+    {
+      "category": "ui",
+      "id": "ui/resource/organics",
+      "sheet": "ui_icons_planned",
+      "atlas_index": 53,
+      "frames": 1,
+      "source": "src/sim/planetary_map.rs::ResourceKind",
+      "reason": "No dedicated UI-atlas icon; the UI renders text/vector widgets instead."
+    },
+    {
+      "category": "ui",
+      "id": "ui/resource/uranium",
+      "sheet": "ui_icons_planned",
+      "atlas_index": 54,
+      "frames": 1,
+      "source": "src/sim/planetary_map.rs::ResourceKind",
+      "reason": "No dedicated UI-atlas icon; the UI renders text/vector widgets instead."
+    },
+    {
+      "category": "ui",
+      "id": "ui/hud/play",
+      "sheet": "ui_icons_planned",
+      "atlas_index": 55,
+      "frames": 1,
+      "source": "src/ui/theme.rs::icon_button",
+      "reason": "No dedicated UI-atlas icon; the UI renders text/vector widgets instead."
+    },
+    {
+      "category": "ui",
+      "id": "ui/hud/pause",
+      "sheet": "ui_icons_planned",
+      "atlas_index": 56,
+      "frames": 1,
+      "source": "src/ui/theme.rs::icon_button",
+      "reason": "No dedicated UI-atlas icon; the UI renders text/vector widgets instead."
+    },
+    {
+      "category": "ui",
+      "id": "ui/hud/speed_1",
+      "sheet": "ui_icons_planned",
+      "atlas_index": 57,
+      "frames": 1,
+      "source": "src/ui/theme.rs::icon_button",
+      "reason": "No dedicated UI-atlas icon; the UI renders text/vector widgets instead."
+    },
+    {
+      "category": "ui",
+      "id": "ui/hud/speed_2",
+      "sheet": "ui_icons_planned",
+      "atlas_index": 58,
+      "frames": 1,
+      "source": "src/ui/theme.rs::icon_button",
+      "reason": "No dedicated UI-atlas icon; the UI renders text/vector widgets instead."
+    },
+    {
+      "category": "ui",
+      "id": "ui/hud/speed_3",
+      "sheet": "ui_icons_planned",
+      "atlas_index": 59,
+      "frames": 1,
+      "source": "src/ui/theme.rs::icon_button",
+      "reason": "No dedicated UI-atlas icon; the UI renders text/vector widgets instead."
+    },
+    {
+      "category": "ui",
+      "id": "ui/hud/zoom_in",
+      "sheet": "ui_icons_planned",
+      "atlas_index": 60,
+      "frames": 1,
+      "source": "src/ui/theme.rs::icon_button",
+      "reason": "No dedicated UI-atlas icon; the UI renders text/vector widgets instead."
+    },
+    {
+      "category": "ui",
+      "id": "ui/hud/zoom_out",
+      "sheet": "ui_icons_planned",
+      "atlas_index": 61,
+      "frames": 1,
+      "source": "src/ui/theme.rs::icon_button",
+      "reason": "No dedicated UI-atlas icon; the UI renders text/vector widgets instead."
+    },
+    {
+      "category": "ui",
+      "id": "ui/hud/map",
+      "sheet": "ui_icons_planned",
+      "atlas_index": 62,
+      "frames": 1,
+      "source": "src/ui/theme.rs::icon_button",
+      "reason": "No dedicated UI-atlas icon; the UI renders text/vector widgets instead."
+    },
+    {
+      "category": "ui",
+      "id": "ui/hud/save",
+      "sheet": "ui_icons_planned",
+      "atlas_index": 63,
+      "frames": 1,
+      "source": "src/ui/theme.rs::icon_button",
+      "reason": "No dedicated UI-atlas icon; the UI renders text/vector widgets instead."
+    },
+    {
+      "category": "ui",
+      "id": "ui/hud/load",
+      "sheet": "ui_icons_planned",
+      "atlas_index": 64,
+      "frames": 1,
+      "source": "src/ui/theme.rs::icon_button",
+      "reason": "No dedicated UI-atlas icon; the UI renders text/vector widgets instead."
+    },
+    {
+      "category": "space",
+      "id": "space/building/landing_pad",
+      "sheet": "offworld_buildings",
+      "atlas_index": 0,
+      "frames": 1,
+      "source": "src/sim/space.rs::OffworldBldKind",
+      "reason": "No dedicated offworld building icon; the renderer reuses a finished building frame.",
+      "stand_in": "render_world::draw_offworld_surface + building_variant"
+    },
+    {
+      "category": "space",
+      "id": "space/building/biodome",
+      "sheet": "offworld_buildings",
+      "atlas_index": 1,
+      "frames": 1,
+      "source": "src/sim/space.rs::OffworldBldKind",
+      "reason": "No dedicated offworld building icon; the renderer reuses a finished building frame.",
+      "stand_in": "render_world::draw_offworld_surface + building_variant"
+    },
+    {
+      "category": "space",
+      "id": "space/building/terra_tower",
+      "sheet": "offworld_buildings",
+      "atlas_index": 2,
+      "frames": 1,
+      "source": "src/sim/space.rs::OffworldBldKind",
+      "reason": "No dedicated offworld building icon; the renderer reuses a finished building frame.",
+      "stand_in": "render_world::draw_offworld_surface + building_variant"
+    },
+    {
+      "category": "space",
+      "id": "space/building/research_lab",
+      "sheet": "offworld_buildings",
+      "atlas_index": 3,
+      "frames": 1,
+      "source": "src/sim/space.rs::OffworldBldKind",
+      "reason": "No dedicated offworld building icon; the renderer reuses a finished building frame.",
+      "stand_in": "render_world::draw_offworld_surface + building_variant"
+    },
+    {
+      "category": "space",
+      "id": "space/colony/surface",
+      "sheet": "offworld_buildings",
+      "atlas_index": 4,
+      "frames": 1,
+      "source": "src/sim/space.rs::ColonyKind",
+      "reason": "No dedicated offworld icon; the space UI draws text/vector markers."
+    },
+    {
+      "category": "space",
+      "id": "space/colony/aerostat",
+      "sheet": "offworld_buildings",
+      "atlas_index": 5,
+      "frames": 1,
+      "source": "src/sim/space.rs::ColonyKind",
+      "reason": "No dedicated offworld icon; the space UI draws text/vector markers."
+    },
+    {
+      "category": "space",
+      "id": "space/colony/mining_outpost",
+      "sheet": "offworld_buildings",
+      "atlas_index": 6,
+      "frames": 1,
+      "source": "src/sim/space.rs::ColonyKind",
+      "reason": "No dedicated offworld icon; the space UI draws text/vector markers."
+    },
+    {
+      "category": "space",
+      "id": "space/mission/moon_outpost",
+      "sheet": "offworld_buildings",
+      "atlas_index": 7,
+      "frames": 1,
+      "source": "src/sim/space.rs::MissionKind",
+      "reason": "No dedicated offworld icon; the space UI draws text/vector markers."
+    },
+    {
+      "category": "space",
+      "id": "space/mission/mars_colony",
+      "sheet": "offworld_buildings",
+      "atlas_index": 8,
+      "frames": 1,
+      "source": "src/sim/space.rs::MissionKind",
+      "reason": "No dedicated offworld icon; the space UI draws text/vector markers."
+    },
+    {
+      "category": "space",
+      "id": "space/mission/asteroid_mine",
+      "sheet": "offworld_buildings",
+      "atlas_index": 9,
+      "frames": 1,
+      "source": "src/sim/space.rs::MissionKind",
+      "reason": "No dedicated offworld icon; the space UI draws text/vector markers."
+    },
+    {
+      "category": "space",
+      "id": "space/mission/gas_giant_station",
+      "sheet": "offworld_buildings",
+      "atlas_index": 10,
+      "frames": 1,
+      "source": "src/sim/space.rs::MissionKind",
+      "reason": "No dedicated offworld icon; the space UI draws text/vector markers."
+    },
+    {
+      "category": "space",
+      "id": "space/mission/body_outpost",
+      "sheet": "offworld_buildings",
+      "atlas_index": 11,
+      "frames": 1,
+      "source": "src/sim/space.rs::MissionKind",
+      "reason": "No dedicated offworld icon; the space UI draws text/vector markers."
+    },
+    {
+      "category": "space",
+      "id": "space/mission/supply_run",
+      "sheet": "offworld_buildings",
+      "atlas_index": 12,
+      "frames": 1,
+      "source": "src/sim/space.rs::MissionKind",
+      "reason": "No dedicated offworld icon; the space UI draws text/vector markers."
+    },
+    {
+      "category": "space",
+      "id": "space/body/star",
+      "sheet": "offworld_buildings",
+      "atlas_index": 13,
+      "frames": 1,
+      "source": "src/sim/solar_system.rs::BodyKind",
+      "reason": "No dedicated offworld icon; the space UI draws text/vector markers."
+    },
+    {
+      "category": "space",
+      "id": "space/body/terrestrial",
+      "sheet": "offworld_buildings",
+      "atlas_index": 14,
+      "frames": 1,
+      "source": "src/sim/solar_system.rs::BodyKind",
+      "reason": "No dedicated offworld icon; the space UI draws text/vector markers."
+    },
+    {
+      "category": "space",
+      "id": "space/body/gas_giant",
+      "sheet": "offworld_buildings",
+      "atlas_index": 15,
+      "frames": 1,
+      "source": "src/sim/solar_system.rs::BodyKind",
+      "reason": "No dedicated offworld icon; the space UI draws text/vector markers."
+    },
+    {
+      "category": "space",
+      "id": "space/body/moon",
+      "sheet": "offworld_buildings",
+      "atlas_index": 16,
+      "frames": 1,
+      "source": "src/sim/solar_system.rs::BodyKind",
+      "reason": "No dedicated offworld icon; the space UI draws text/vector markers."
+    },
+    {
+      "category": "space",
+      "id": "space/body/asteroid_belt",
+      "sheet": "offworld_buildings",
+      "atlas_index": 17,
+      "frames": 1,
+      "source": "src/sim/solar_system.rs::BodyKind",
+      "reason": "No dedicated offworld icon; the space UI draws text/vector markers."
+    }
+  ],
+  "findings": [
+    {
+      "id": "humanoid-sheet-grid",
+      "severity": "drift",
+      "summary": "humanoid_parts grid and used-cell count are stale",
+      "details": "Manifest says cells=51x16 (816 capacity, 499 used); pixel_sprites uses 64x16 (1024 capacity, 963 used). The manifest counts two-frame strips while the renderer packs four-frame walk cycles and the larger head/hair/hat/tool blocks.",
+      "entries_affected": 272,
+      "slots_affected": 499
+    },
+    {
+      "id": "humanoid-atlas-indices",
+      "severity": "drift",
+      "summary": "packed humanoid/tool/hat atlas indices no longer address the current cells",
+      "details": "272 humanoid-sheet entries are stale (271 have a different start index). Current blocks: body 0..767, heads 768..787, hair 788..799, tools 800..927, hats 928..939, age 940..942, garments 943..958, disasters 959..962. Manifest blocks still use body step 2 (0, 2, 4...), head base 384, hair base 396, tool base 404, hat base 468 and overlay base 476.",
+      "entries_affected": 272,
+      "slots_affected": 499
+    },
+    {
+      "id": "wildlife-sheet-grid",
+      "severity": "drift",
+      "summary": "wildlife sheet is a logical two-frame layout, not the runtime gait sheet",
+      "details": "Manifest says cells=8x4 (28 used) for 14 species x 2 frames; pixel_sprites packs 14x4 (56 used) for 14 species x 4 gait frames. Species cell = species_index * 4, not species_index * 2. The entries remain valid as procedural designs, but their atlas indices are not runtime cells.",
+      "entries_affected": 14,
+      "slots_affected": 28
+    },
+    {
+      "id": "packed-frame-undercount",
+      "severity": "info",
+      "summary": "runtime packs more frames than the manifest inventories",
+      "details": "Manifest cells on runtime-packed sheets: 5951; current runtime packed frames: 6443; difference: +492 (humanoid +464, wildlife +28). The extra frames are head/hair/hat/tool walk variants and the four-frame wildlife gait.",
+      "entries_affected": 0,
+      "slots_affected": 5951
+    }
+  ],
+  "external_imports": {
+    "imported_json_present": true,
+    "png_files": 3,
+    "report_total": 3,
+    "report_ok": 3,
+    "report_error": 0,
+    "report_warn": 0,
+    "asset_ids": [
+      "animal/deer",
+      "building/hearth/hide/timberland/humble",
+      "ui/view/solar_system"
+    ]
+  }
+}
