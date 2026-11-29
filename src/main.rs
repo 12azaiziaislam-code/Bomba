@@ -74,6 +74,11 @@ mod lab_tools;
 // loss events across non-overlapping generations. Headless and deterministic.
 #[allow(dead_code)]
 mod lab_culture;
+// Emergent referential signaling: iterated learning, mutual information and
+// compositionality in a bounded deterministic population. Not wired into the
+// game binary yet; exercised by its tests and the ignored smoke run.
+#[allow(dead_code)]
+mod lab_signaling;
 mod sim;
 mod snapshot;
 mod ui;
