@@ -15,6 +15,10 @@ mod audio;
 #[allow(dead_code)]
 mod gpu_perception;
 mod gpu_mind;
+// GPU evolution operators (mutation/crossover/clamping). CPU parity is always
+// compiled; the wgpu path is opt-in via `GpuEvolver::enable`.
+#[allow(dead_code)]
+mod gpu_evolution;
 mod mind;
 // Phase 0 headless research harness: not used by the game binary yet.
 #[allow(dead_code)]
