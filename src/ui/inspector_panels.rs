@@ -863,7 +863,7 @@ pub fn draw_being_dossier(
             (format_age(dossier.age_days), theme::TEXT_DIM),
             (emote_label(snap.emote).to_string(), theme::VIOLET),
         ],
-        accent: theme::CYAN,
+        accent: theme::lineage_color(snap.hue),
         seed: snap.id,
     };
     portrait_header(ui, &portrait, anim_time);
@@ -1243,6 +1243,12 @@ pub fn draw_being_dossier(
             "Mutation rate",
             &format!("{:.1}%", snap.mutation_rate * 100.0),
             theme::VIOLET,
+        );
+        theme::stat_row(
+            ui,
+            "Clade colour",
+            &format!("Hue {:.0}%", snap.hue * 100.0),
+            theme::lineage_color(snap.hue),
         );
     });
 

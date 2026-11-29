@@ -49,6 +49,29 @@ pub const VIOLET: Color32 = Color32::from_rgb(195, 152, 252);
 pub const AMBER: Color32 = Color32::from_rgb(244, 176, 88);
 pub const RED: Color32 = Color32::from_rgb(240, 120, 114);
 
+/// Stable clade colour for a heritable hue in `[0, 1)`. The value is kept
+/// bright enough for dark HUD cards and for a one-pixel world accent, so the
+/// same lineage reads identically in the inspector, the map and the world.
+pub fn lineage_color(hue: f32) -> Color32 {
+    let h = hue.rem_euclid(1.0) * 6.0;
+    let c = 0.64;
+    let x = c * (1.0 - (h % 2.0 - 1.0).abs());
+    let (r, g, b) = match h as i32 {
+        0 => (c, x, 0.0),
+        1 => (x, c, 0.0),
+        2 => (0.0, c, x),
+        3 => (0.0, x, c),
+        4 => (x, 0.0, c),
+        _ => (c, 0.0, x),
+    };
+    let m = 0.34;
+    Color32::from_rgb(
+        ((r + m).min(1.0) * 255.0) as u8,
+        ((g + m).min(1.0) * 255.0) as u8,
+        ((b + m).min(1.0) * 255.0) as u8,
+    )
+}
+
 // ---------------------------------------------------------------------------
 // Design tokens: one 4px spacing scale, one type scale, one corner scale.
 // ---------------------------------------------------------------------------
@@ -913,6 +936,22 @@ mod tests {
         // Non-finite layout values never panic or produce a giant label.
         assert_eq!(header_right_budget(f32::NAN, 90.0, 3.2), 0);
         assert_eq!(header_right_budget(276.0, 90.0, 0.0), 0);
+    }
+
+    #[test]
+    fn lineage_colours_are_stable_bright_and_distinct() {
+        let a = lineage_color(0.10);
+        let b = lineage_color(0.45);
+        let c = lineage_color(0.80);
+        assert_eq!(a, lineage_color(0.10));
+        assert_ne!(a, b);
+        assert_ne!(b, c);
+        for color in [a, b, c, lineage_color(-0.3), lineage_color(1.7)] {
+            let lum = 0.2126 * color.r() as f32
+                + 0.7152 * color.g() as f32
+                + 0.0722 * color.b() as f32;
+            assert!(lum > 90.0, "clade colour too dark for the HUD: {color:?}");
+        }
     }
 
     #[test]

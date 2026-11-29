@@ -516,6 +516,18 @@ fn contact_shadow(painter: &egui::Painter, ground: Pos2, tiles: Vec2, zoom: f32,
     painter.circle_filled(ground, radius, Color32::from_black_alpha(alpha));
 }
 
+/// Flat ellipse points on the ground plane. Used for the selection ring so it
+/// reads as a footprint rather than a bubble around the citizen's chest.
+fn ground_ellipse_points(center: Pos2, rx: f32, ry: f32) -> Vec<Pos2> {
+    const SEGMENTS: usize = 28;
+    (0..=SEGMENTS)
+        .map(|k| {
+            let a = k as f32 / SEGMENTS as f32 * std::f32::consts::TAU;
+            Pos2::new(center.x + a.cos() * rx, center.y + a.sin() * ry)
+        })
+        .collect()
+}
+
 /// Which part of the citizen stack a composited layer belongs to. The world
 /// renderer uses this to drop optional decoration in dense crowds while the
 /// inspector always draws the full stack.
@@ -5044,6 +5056,76 @@ fn draw_emote_badge(painter: &egui::Painter, center: Pos2, emote: ReactionEmote,
 }
 
 
+/// Five forward rays for the selected citizen, sampled from the real world.
+/// This is a visualisation of what the being can actually sense, not a
+/// decorative cone: each ray stops at the first food, water, fire or building
+/// tile it meets. Green = food, blue = water, red = fire, amber = structure,
+/// faint grey = nothing in range.
+fn draw_selected_vision(
+    painter: &egui::Painter,
+    beings: &BeingsWorld,
+    planet: &Planet,
+    i: usize,
+    body: Rect,
+    zoom: f32,
+    view_rect: Rect,
+) {
+    if zoom < 5.0 {
+        return;
+    }
+    let origin = Pos2::new(body.center().x, body.top() + body.height() * 0.34);
+    let base = beings.angle[i];
+    let max_tiles = beings.genome[i].sensor_range.clamp(4.0, 14.0);
+    let step = 0.35_f32;
+    let steps = (max_tiles / step).ceil() as usize;
+    let clipped = painter.with_clip_rect(view_rect);
+    for ray in 0..5 {
+        let angle = base + (ray as f32 - 2.0) * 0.26;
+        let dx = angle.cos();
+        let dy = angle.sin();
+        let mut hit: Option<(f32, Color32)> = None;
+        for s in 1..=steps {
+            let d = s as f32 * step;
+            let tx = beings.x[i] + dx * d;
+            let ty = beings.y[i] + dy * d;
+            let idx = planet.idx_at(tx, ty);
+            if planet.fire[idx] > 0.04 {
+                hit = Some((d, Color32::from_rgb(255, 105, 88)));
+                break;
+            }
+            if planet.biome[idx].is_water() || planet.standing_water[idx] > 0.08 {
+                hit = Some((d, Color32::from_rgb(92, 166, 255)));
+                break;
+            }
+            if planet.building_id[idx] != 0 {
+                hit = Some((d, Color32::from_rgb(232, 190, 96)));
+                break;
+            }
+            if planet.biomass[idx] > 0.08 {
+                hit = Some((d, Color32::from_rgb(108, 228, 140)));
+                break;
+            }
+        }
+        let (dist, color) = hit.unwrap_or((max_tiles, Color32::from_gray(130)));
+        let end = Pos2::new(origin.x + dx * dist * zoom, origin.y + dy * dist * zoom);
+        let alpha = if hit.is_some() { 165 } else { 55 };
+        clipped.line_segment(
+            [origin, end],
+            Stroke::new(
+                1.0,
+                Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), alpha),
+            ),
+        );
+        if hit.is_some() {
+            clipped.circle_filled(
+                end,
+                (zoom * 0.055).clamp(1.4, 3.0),
+                Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 220),
+            );
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn draw_humanoids(
     painter: &egui::Painter,
@@ -5250,6 +5332,31 @@ pub fn draw_humanoids(
         // rect so heads and labels follow the sprite at every zoom.
         let body = ground_anchored_rect(pos, sprite_tiles::CITIZEN, 0.0, zoom);
         contact_shadow(painter, pos, sprite_tiles::CITIZEN, zoom, 55);
+
+        // A one-pixel clade accent at the feet. It is derived from the same
+        // heritable hue as the inspector, so lineages read as colour families
+        // without changing the body sprite or its outfit.
+        if zoom >= 14.0 {
+            let clade = crate::ui::theme::lineage_color(beings.genome[i].hue);
+            let half = (body.width() * 0.30).max(2.5);
+            let y = body.bottom() - (zoom * 0.025).clamp(0.8, 1.8);
+            painter.line_segment(
+                [
+                    Pos2::new(body.center().x - half, y),
+                    Pos2::new(body.center().x + half, y),
+                ],
+                Stroke::new(
+                    (zoom * 0.035).clamp(1.0, 2.0),
+                    Color32::from_rgba_unmultiplied(clade.r(), clade.g(), clade.b(), 180),
+                ),
+            );
+        }
+
+        // Real sensor rays (not a decorative cone) for the selected citizen.
+        if is_selected && show_signals_and_vision {
+            draw_selected_vision(painter, beings, planet, i, body, zoom, view_rect);
+        }
+
         let is_sick = beings.infection_strain[i].is_some();
 
         if show_signals_and_vision
@@ -5397,9 +5504,12 @@ pub fn draw_humanoids(
         }
 
         // Depth repair: a terrain wall or tree in front of this citizen was
-        // drawn by an earlier pass; re-paint it over the sprite. Overlays
-        // (emote, selection, speech) stay above and are unaffected.
-        repaint_world_in_front(painter, atlas, planet, map_rect, zoom, key, body, true);
+        // drawn by an earlier pass; re-paint it over the sprite. The selected
+        // citizen is the one exception: its inspector target must never be
+        // buried under a roof or canopy, so the front layer is skipped for it.
+        if !is_selected {
+            repaint_world_in_front(painter, atlas, planet, map_rect, zoom, key, body, true);
+        }
 
         // Remember the head area of everybody already drawn (including the
         // front-most). Later emotes cannot be placed on top of these faces.
@@ -5412,7 +5522,26 @@ pub fn draw_humanoids(
         ));
 
         if selected_being_id == Some(beings.ids[i]) {
-            painter.circle_stroke(body.center(), sz.x * 0.78, Stroke::new(2.2, Color32::WHITE));
+            // A flat ground ring plus a dark halo. Shape and value carry the
+            // selection, so it survives snow, sand and pale roofs without
+            // relying on the white colour alone.
+            let rx = (sz.x * 0.68).max(4.0);
+            let ry = (sz.x * 0.30).max(2.0);
+            let halo = ground_ellipse_points(pos, rx + 2.0, ry + 1.4);
+            painter.add(egui::Shape::closed_line(
+                halo,
+                Stroke::new(3.2, Color32::from_rgba_unmultiplied(8, 12, 18, 190)),
+            ));
+            let ring = ground_ellipse_points(pos, rx, ry);
+            painter.add(egui::Shape::convex_polygon(
+                ring.clone(),
+                Color32::from_rgba_unmultiplied(255, 224, 136, 24),
+                Stroke::NONE,
+            ));
+            painter.add(egui::Shape::closed_line(
+                ring,
+                Stroke::new(2.0, Color32::WHITE),
+            ));
             if show_signals_and_vision {
                 let sr_px = beings.genome[i].sensor_range * zoom;
                 painter.circle_stroke(
@@ -7435,6 +7564,20 @@ mod tests {
     use super::*;
     use crate::sim::civilization::TileRect;
     use crate::ui::pixel_sprites::SpriteFrame;
+
+    #[test]
+    fn selection_ground_ring_is_flat_closed_and_finite() {
+        let pts = ground_ellipse_points(Pos2::new(10.0, 20.0), 8.0, 3.0);
+        assert_eq!(pts.len(), 29);
+        assert_eq!(pts.first(), pts.last(), "ground ring must be closed");
+        let min_x = pts.iter().map(|p| p.x).fold(f32::INFINITY, f32::min);
+        let max_x = pts.iter().map(|p| p.x).fold(f32::NEG_INFINITY, f32::max);
+        let min_y = pts.iter().map(|p| p.y).fold(f32::INFINITY, f32::min);
+        let max_y = pts.iter().map(|p| p.y).fold(f32::NEG_INFINITY, f32::max);
+        assert!((max_x - min_x - 16.0).abs() < 0.01);
+        assert!((max_y - min_y - 6.0).abs() < 0.01);
+        assert!(pts.iter().all(|p| p.x.is_finite() && p.y.is_finite()));
+    }
 
     #[test]
     fn flame_params_are_deterministic_and_bounded() {
