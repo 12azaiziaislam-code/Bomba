@@ -5,6 +5,12 @@
 //! embedded into the binary so a release build is self-contained, but the
 //! loader also prefers a mutable directory at runtime when one is present.
 //!
+//! On top of the base pack, `mods/<pack>/data/*.json` content packs are
+//! appended. Each pack is optional and may contain any subset of the seven
+//! files; its arrays are appended to the base arrays in deterministic pack-name
+//! order. A pack that does not validate is rejected as a whole and reported,
+//! while the base game keeps running. See `mods/README.md` for the format.
+//!
 //! Design rules:
 //! * ids are deterministic: they are the zero-based position of an entry in
 //!   its source file. Reordering a file changes ids, so append instead.
@@ -25,6 +31,25 @@ pub const TECH_FILE: &str = "tech.json";
 pub const CROPS_FILE: &str = "crops.json";
 pub const ANIMALS_FILE: &str = "animals.json";
 pub const BIOMES_FILE: &str = "biomes.json";
+
+/// Every data file the loader understands, in report order.
+pub const CONTENT_FILES: [&str; 7] = [
+    GOODS_FILE,
+    RECIPES_FILE,
+    BUILDINGS_FILE,
+    TECH_FILE,
+    CROPS_FILE,
+    ANIMALS_FILE,
+    BIOMES_FILE,
+];
+
+/// Environment override for the mods directory (`--mods` sets the same value
+/// programmatically through [`set_mods_dir`]).
+pub const MODS_DIR_ENV: &str = "GENESIS_MODS_DIR";
+/// Default directory scanned for content packs, relative to the working dir.
+pub const MODS_DIR: &str = "mods";
+/// Directory inside a pack that holds the JSON data.
+pub const PACK_DATA_DIR: &str = "data";
 
 pub const EMBEDDED_GOODS: &str = include_str!("../../assets/data/goods.json");
 pub const EMBEDDED_RECIPES: &str = include_str!("../../assets/data/recipes.json");
@@ -351,6 +376,113 @@ pub const EMBEDDED_SOURCES: DataSources<'static> = DataSources {
 };
 
 // ---------------------------------------------------------------------------
+// Content report
+// ---------------------------------------------------------------------------
+
+/// One successfully loaded `mods/<pack>` content pack.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LoadedPackReport {
+    pub name: String,
+    pub path: PathBuf,
+    /// Number of entries this pack appended per file. Files it did not
+    /// contribute to are absent.
+    pub added: BTreeMap<&'static str, usize>,
+}
+
+impl LoadedPackReport {
+    pub fn entries_added(&self) -> usize {
+        self.added.values().sum()
+    }
+}
+
+/// One content pack that failed validation and was skipped as a whole.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RejectedPackReport {
+    pub name: String,
+    pub path: PathBuf,
+    pub reasons: Vec<String>,
+}
+
+/// Human- and machine-readable summary of a content load.
+///
+/// Rejected packs never abort startup: they are listed here with the exact
+/// validation errors while the game continues with the base pack plus the
+/// packs that did validate.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ContentReport {
+    /// "embedded", or the base data directory that was read.
+    pub base_source: String,
+    /// Directory that was scanned for packs, if any.
+    pub mods_dir: Option<PathBuf>,
+    /// Whether [`Self::mods_dir`] actually existed when loading.
+    pub mods_dir_found: bool,
+    /// Set when the mods directory exists but could not be read.
+    pub mods_dir_error: Option<String>,
+    pub packs: Vec<LoadedPackReport>,
+    pub rejected: Vec<RejectedPackReport>,
+    /// Final entry count per registry.
+    pub entries: BTreeMap<&'static str, usize>,
+}
+
+impl ContentReport {
+    pub fn total_entries(&self) -> usize {
+        self.entries.values().sum()
+    }
+
+    /// `true` when at least one pack was rejected.
+    pub fn has_rejections(&self) -> bool {
+        !self.rejected.is_empty()
+    }
+}
+
+impl std::fmt::Display for ContentReport {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        writeln!(f, "content source: {}", self.base_source)?;
+        match &self.mods_dir {
+            Some(dir) if self.mods_dir_found => writeln!(
+                f,
+                "mods directory: {} ({} packs loaded, {} rejected)",
+                dir.display(),
+                self.packs.len(),
+                self.rejected.len()
+            )?,
+            Some(dir) => writeln!(f, "mods directory: {} (not present)", dir.display())?,
+            None => writeln!(f, "mods directory: disabled")?,
+        }
+        if let Some(error) = &self.mods_dir_error {
+            writeln!(f, "mods directory error: {error}")?;
+        }
+        for pack in &self.packs {
+            write!(f, "  loaded {} [{}]:", pack.name, pack.path.display())?;
+            let mut any = false;
+            for file in CONTENT_FILES {
+                if let Some(count) = pack.added.get(file) {
+                    write!(f, " {file}+{count}")?;
+                    any = true;
+                }
+            }
+            if !any {
+                write!(f, " no entries")?;
+            }
+            writeln!(f)?;
+        }
+        for pack in &self.rejected {
+            writeln!(f, "  rejected {} [{}]:", pack.name, pack.path.display())?;
+            for reason in &pack.reasons {
+                writeln!(f, "    - {reason}")?;
+            }
+        }
+        write!(f, "entries:")?;
+        for file in CONTENT_FILES {
+            if let Some(count) = self.entries.get(file) {
+                write!(f, " {}={count}", file.trim_end_matches(".json"))?;
+            }
+        }
+        writeln!(f)
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Raw serde shapes
 // ---------------------------------------------------------------------------
 
@@ -520,6 +652,221 @@ fn require_all(
             ));
         }
     }
+}
+
+/// Owned copy of the seven JSON texts, used to append packs incrementally.
+#[derive(Clone, Debug, Default)]
+struct OwnedSources {
+    goods: String,
+    recipes: String,
+    buildings: String,
+    tech: String,
+    crops: String,
+    animals: String,
+    biomes: String,
+}
+
+impl OwnedSources {
+    fn from_sources(sources: DataSources<'_>) -> Self {
+        Self {
+            goods: sources.goods.to_string(),
+            recipes: sources.recipes.to_string(),
+            buildings: sources.buildings.to_string(),
+            tech: sources.tech.to_string(),
+            crops: sources.crops.to_string(),
+            animals: sources.animals.to_string(),
+            biomes: sources.biomes.to_string(),
+        }
+    }
+
+    fn as_sources(&self) -> DataSources<'_> {
+        DataSources {
+            goods: &self.goods,
+            recipes: &self.recipes,
+            buildings: &self.buildings,
+            tech: &self.tech,
+            crops: &self.crops,
+            animals: &self.animals,
+            biomes: &self.biomes,
+        }
+    }
+
+    fn slot_mut(&mut self, file: &'static str) -> &mut String {
+        match file {
+            GOODS_FILE => &mut self.goods,
+            RECIPES_FILE => &mut self.recipes,
+            BUILDINGS_FILE => &mut self.buildings,
+            TECH_FILE => &mut self.tech,
+            CROPS_FILE => &mut self.crops,
+            ANIMALS_FILE => &mut self.animals,
+            BIOMES_FILE => &mut self.biomes,
+            other => panic!("unknown content file {other}"),
+        }
+    }
+
+    /// Append raw JSON entries to one registry source. Returns how many
+    /// entries were added.
+    fn append_values(
+        &mut self,
+        file: &'static str,
+        values: Vec<serde_json::Value>,
+    ) -> Result<usize, String> {
+        let slot = self.slot_mut(file);
+        let mut array: Vec<serde_json::Value> = serde_json::from_str(slot)
+            .map_err(|err| format!("{file}: cannot re-read base content: {err}"))?;
+        let added = values.len();
+        array.extend(values);
+        *slot = serde_json::to_string(&array)
+            .map_err(|err| format!("{file}: cannot serialize merged content: {err}"))?;
+        Ok(added)
+    }
+}
+
+fn registry_counts(db: &ContentDb) -> BTreeMap<&'static str, usize> {
+    BTreeMap::from([
+        (GOODS_FILE, db.goods.len()),
+        (RECIPES_FILE, db.recipes.len()),
+        (BUILDINGS_FILE, db.buildings.len()),
+        (TECH_FILE, db.tech.len()),
+        (CROPS_FILE, db.crops.len()),
+        (ANIMALS_FILE, db.animals.len()),
+        (BIOMES_FILE, db.biomes.len()),
+    ])
+}
+
+fn read_owned_sources(dir: &Path) -> Result<OwnedSources, Vec<ValidationError>> {
+    let mut errors = Vec::new();
+    let mut read = |file: &'static str| -> String {
+        let path = dir.join(file);
+        match std::fs::read_to_string(&path) {
+            Ok(text) => text,
+            Err(err) => {
+                errors.push(ValidationError::new(
+                    file,
+                    "",
+                    format!("cannot read {}: {err}", path.display()),
+                ));
+                String::new()
+            }
+        }
+    };
+    let sources = OwnedSources {
+        goods: read(GOODS_FILE),
+        recipes: read(RECIPES_FILE),
+        buildings: read(BUILDINGS_FILE),
+        tech: read(TECH_FILE),
+        crops: read(CROPS_FILE),
+        animals: read(ANIMALS_FILE),
+        biomes: read(BIOMES_FILE),
+    };
+    if errors.is_empty() {
+        Ok(sources)
+    } else {
+        Err(errors)
+    }
+}
+
+/// Read the optional JSON files of one `mods/<pack>` directory. Unknown JSON
+/// names are rejected so a typo cannot silently disable a file.
+fn read_pack_files(
+    pack_dir: &Path,
+) -> Result<BTreeMap<&'static str, Vec<serde_json::Value>>, Vec<String>> {
+    let data_dir = pack_dir.join(PACK_DATA_DIR);
+    if !data_dir.is_dir() {
+        return Err(vec![format!(
+            "missing {PACK_DATA_DIR}/ directory in {}",
+            pack_dir.display()
+        )]);
+    }
+    let mut paths = Vec::new();
+    match std::fs::read_dir(&data_dir) {
+        Ok(entries) => {
+            for entry in entries {
+                match entry {
+                    Ok(entry) => paths.push(entry.path()),
+                    Err(err) => {
+                        return Err(vec![format!("cannot read {}: {err}", data_dir.display())])
+                    }
+                }
+            }
+        }
+        Err(err) => return Err(vec![format!("cannot read {}: {err}", data_dir.display())]),
+    }
+    // Directory iteration order is platform dependent; sort for determinism.
+    paths.sort();
+
+    let mut files = BTreeMap::new();
+    let mut errors = Vec::new();
+    for path in paths {
+        if path.extension().and_then(|ext| ext.to_str()) != Some("json") {
+            continue;
+        }
+        let Some(file) = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .and_then(|name| CONTENT_FILES.iter().copied().find(|file| *file == name))
+        else {
+            errors.push(format!(
+                "unknown data file '{}' (expected one of {})",
+                path.display(),
+                CONTENT_FILES.join(", ")
+            ));
+            continue;
+        };
+        match std::fs::read_to_string(&path) {
+            Ok(text) => match serde_json::from_str::<Vec<serde_json::Value>>(&text) {
+                Ok(values) => {
+                    files.insert(file, values);
+                }
+                Err(err) => errors.push(format!(
+                    "{}: expected a JSON array of objects: {err}",
+                    path.display()
+                )),
+            },
+            Err(err) => errors.push(format!("cannot read {}: {err}", path.display())),
+        }
+    }
+    if files.is_empty() && errors.is_empty() {
+        errors.push(format!(
+            "no content files in {} (expected at least one of {})",
+            data_dir.display(),
+            CONTENT_FILES.join(", ")
+        ));
+    }
+    if errors.is_empty() {
+        Ok(files)
+    } else {
+        Err(errors)
+    }
+}
+
+/// Sorted pack directories under the mods directory. Missing directories are
+/// not an error: mods are optional.
+fn list_pack_dirs(mods_dir: &Path) -> Result<Vec<PathBuf>, String> {
+    if !mods_dir.exists() {
+        return Ok(Vec::new());
+    }
+    if !mods_dir.is_dir() {
+        return Err(format!("{} is not a directory", mods_dir.display()));
+    }
+    let entries = std::fs::read_dir(mods_dir)
+        .map_err(|err| format!("cannot read {}: {err}", mods_dir.display()))?;
+    let mut packs = Vec::new();
+    for entry in entries {
+        let path = entry
+            .map_err(|err| format!("cannot read {}: {err}", mods_dir.display()))?
+            .path();
+        if path.is_dir() {
+            packs.push(path);
+        }
+    }
+    // Pack order is part of the deterministic id assignment.
+    packs.sort_by_key(|path| {
+        path.file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_default()
+    });
+    Ok(packs)
 }
 
 impl ContentDb {
@@ -982,68 +1329,167 @@ impl ContentDb {
     }
 
     /// Load from a directory. All seven files must be present; otherwise the
-    /// embedded pack is used instead by [`load`].
+    /// embedded pack is used instead by [`load`]. This does not scan mods.
     pub fn load_from_dir(dir: &Path) -> Result<Self, Vec<ValidationError>> {
-        let mut errors = Vec::new();
-        let mut read = |file: &'static str| -> String {
-            let path = dir.join(file);
-            match std::fs::read_to_string(&path) {
-                Ok(text) => text,
-                Err(err) => {
-                    errors.push(ValidationError::new(
-                        file,
-                        "",
-                        format!("cannot read {}: {err}", path.display()),
-                    ));
-                    String::new()
-                }
-            }
+        let sources = read_owned_sources(dir)?;
+        Self::load_sources(sources.as_sources())
+    }
+
+    /// Load a base directory plus the content packs in `mods_dir`.
+    pub fn load_dir_with_mods(
+        dir: &Path,
+        mods_dir: Option<&Path>,
+    ) -> Result<(Self, ContentReport), Vec<ValidationError>> {
+        let sources = read_owned_sources(dir)?;
+        Self::load_sources_with_mods(
+            sources.as_sources(),
+            &format!("dir: {}", dir.display()),
+            mods_dir,
+        )
+    }
+
+    /// Validate base sources, then append every pack under `mods_dir`.
+    ///
+    /// Packs are processed in sorted directory-name order. A pack is validated
+    /// against the base plus all previously accepted packs; if it fails it is
+    /// rolled back and reported in [`ContentReport::rejected`], so one broken
+    /// mod cannot stop the game or corrupt ids from earlier packs.
+    pub fn load_sources_with_mods(
+        sources: DataSources<'_>,
+        base_source: &str,
+        mods_dir: Option<&Path>,
+    ) -> Result<(Self, ContentReport), Vec<ValidationError>> {
+        // A broken base pack is fatal: there is no safe fallback.
+        let base = Self::load_sources(sources)?;
+        let mut combined = OwnedSources::from_sources(sources);
+        let mut db = base;
+
+        let mut report = ContentReport {
+            base_source: base_source.to_string(),
+            mods_dir: mods_dir.map(Path::to_path_buf),
+            ..ContentReport::default()
         };
-        let goods = read(GOODS_FILE);
-        let recipes = read(RECIPES_FILE);
-        let buildings = read(BUILDINGS_FILE);
-        let tech = read(TECH_FILE);
-        let crops = read(CROPS_FILE);
-        let animals = read(ANIMALS_FILE);
-        let biomes = read(BIOMES_FILE);
-        if !errors.is_empty() {
-            return Err(errors);
+
+        if let Some(dir) = mods_dir {
+            if dir.is_dir() {
+                report.mods_dir_found = true;
+                match list_pack_dirs(dir) {
+                    Ok(pack_dirs) => {
+                        for pack_dir in pack_dirs {
+                            let name = pack_dir
+                                .file_name()
+                                .map(|name| name.to_string_lossy().into_owned())
+                                .unwrap_or_else(|| "?".to_string());
+                            let files = match read_pack_files(&pack_dir) {
+                                Ok(files) => files,
+                                Err(reasons) => {
+                                    report.rejected.push(RejectedPackReport {
+                                        name,
+                                        path: pack_dir,
+                                        reasons,
+                                    });
+                                    continue;
+                                }
+                            };
+
+                            let mut candidate = combined.clone();
+                            let mut added = BTreeMap::new();
+                            let mut append_error = None;
+                            for (file, values) in files {
+                                match candidate.append_values(file, values) {
+                                    Ok(count) => {
+                                        if count > 0 {
+                                            added.insert(file, count);
+                                        }
+                                    }
+                                    Err(error) => {
+                                        append_error = Some(error);
+                                        break;
+                                    }
+                                }
+                            }
+                            if let Some(error) = append_error {
+                                report.rejected.push(RejectedPackReport {
+                                    name,
+                                    path: pack_dir,
+                                    reasons: vec![error],
+                                });
+                                continue;
+                            }
+
+                            match Self::load_sources(candidate.as_sources()) {
+                                Ok(candidate_db) => {
+                                    combined = candidate;
+                                    db = candidate_db;
+                                    report.packs.push(LoadedPackReport {
+                                        name,
+                                        path: pack_dir,
+                                        added,
+                                    });
+                                }
+                                Err(errors) => report.rejected.push(RejectedPackReport {
+                                    name,
+                                    path: pack_dir,
+                                    reasons: errors.iter().map(|e| e.to_string()).collect(),
+                                }),
+                            }
+                        }
+                    }
+                    Err(error) => report.mods_dir_error = Some(error),
+                }
+            } else if dir.exists() {
+                report.mods_dir_error = Some(format!("{} is not a directory", dir.display()));
+            }
         }
-        Self::load_sources(DataSources {
-            goods: &goods,
-            recipes: &recipes,
-            buildings: &buildings,
-            tech: &tech,
-            crops: &crops,
-            animals: &animals,
-            biomes: &biomes,
-        })
+
+        report.entries = registry_counts(&db);
+        Ok((db, report))
     }
 
     /// Best-effort runtime load: an explicit `GENESIS_DATA_DIR`, then
     /// `assets/data` relative to the working directory, then the pack next to
-    /// the executable. Falls back to the embedded pack.
+    /// the executable. Falls back to the embedded pack. Content packs from the
+    /// mods directory are appended on top when present.
     pub fn load() -> Result<Self, Vec<ValidationError>> {
-        if let Ok(dir) = std::env::var("GENESIS_DATA_DIR") {
-            return Self::load_from_dir(Path::new(&dir));
-        }
-        let mut candidates: Vec<PathBuf> = vec![PathBuf::from("assets/data")];
-        if let Ok(exe) = std::env::current_exe() {
-            if let Some(parent) = exe.parent() {
-                candidates.push(parent.join("assets/data"));
-            }
-        }
-        for dir in candidates {
-            if dir.join(GOODS_FILE).is_file() {
-                return Self::load_from_dir(&dir);
-            }
-        }
-        Self::load_embedded()
+        Self::load_with_mods(active_mods_dir().as_deref()).map(|(db, _)| db)
+    }
+
+    /// Like [`load`] but returns the content report as well.
+    pub fn load_with_mods(
+        mods_dir: Option<&Path>,
+    ) -> Result<(Self, ContentReport), Vec<ValidationError>> {
+        let (base_source, sources) = discover_base_sources()?;
+        Self::load_sources_with_mods(sources.as_sources(), &base_source, mods_dir)
     }
 
     pub fn biome(&self, ordinal: usize) -> Option<&BiomeDef> {
         self.biomes.entries().get(ordinal)
     }
+}
+
+/// Locate the base pack in the documented precedence order.
+fn discover_base_sources() -> Result<(String, OwnedSources), Vec<ValidationError>> {
+    if let Ok(dir) = std::env::var("GENESIS_DATA_DIR") {
+        let dir = PathBuf::from(dir);
+        return read_owned_sources(&dir)
+            .map(|sources| (format!("{} (GENESIS_DATA_DIR)", dir.display()), sources));
+    }
+    let mut candidates: Vec<PathBuf> = vec![PathBuf::from("assets/data")];
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(parent) = exe.parent() {
+            candidates.push(parent.join("assets/data"));
+        }
+    }
+    for dir in candidates {
+        if dir.join(GOODS_FILE).is_file() {
+            return read_owned_sources(&dir)
+                .map(|sources| (format!("dir: {}", dir.display()), sources));
+        }
+    }
+    Ok((
+        "embedded".to_string(),
+        OwnedSources::from_sources(EMBEDDED_SOURCES),
+    ))
 }
 
 fn validate_biome_refs(
@@ -1179,20 +1625,53 @@ fn detect_building_cycles(db: &ContentDb, errors: &mut Vec<ValidationError>) {
 }
 
 static CONTENT: OnceLock<ContentDb> = OnceLock::new();
+static CONTENT_REPORT: OnceLock<ContentReport> = OnceLock::new();
+static MODS_DIR_OVERRIDE: OnceLock<PathBuf> = OnceLock::new();
 
-/// The process-wide content database. Invalid content panics at first use; the
-/// validation tests catch this before release.
+/// Override the mods directory before content is first loaded.
+///
+/// Used by the `--mods <dir>` command-line flag. Returns the attempted path if
+/// content was already initialized or another override was set first.
+pub fn set_mods_dir(dir: impl Into<PathBuf>) -> Result<(), PathBuf> {
+    MODS_DIR_OVERRIDE.set(dir.into())
+}
+
+fn active_mods_dir() -> Option<PathBuf> {
+    if let Some(dir) = MODS_DIR_OVERRIDE.get() {
+        return Some(dir.clone());
+    }
+    match std::env::var(MODS_DIR_ENV) {
+        Ok(dir) if !dir.trim().is_empty() => Some(PathBuf::from(dir)),
+        _ => Some(PathBuf::from(MODS_DIR)),
+    }
+}
+
+/// The process-wide content database. Invalid base content panics at first
+/// use; rejected mod packs never panic and are listed by [`content_report`].
 pub fn content() -> &'static ContentDb {
     CONTENT.get_or_init(|| {
-        ContentDb::load().unwrap_or_else(|errors| {
-            let details = errors
-                .iter()
-                .map(|error| error.to_string())
-                .collect::<Vec<_>>()
-                .join("\n  ");
-            panic!("invalid game content:\n  {details}");
-        })
+        let (db, report) =
+            ContentDb::load_with_mods(active_mods_dir().as_deref()).unwrap_or_else(|errors| {
+                let details = errors
+                    .iter()
+                    .map(|error| error.to_string())
+                    .collect::<Vec<_>>()
+                    .join("\n  ");
+                panic!("invalid game content:\n  {details}");
+            });
+        let _ = CONTENT_REPORT.set(report);
+        db
     })
+}
+
+/// Content report for the process-wide database: base source, mods directory,
+/// loaded packs with appended entry counts, final registry sizes and every
+/// rejected pack with its reasons.
+pub fn content_report() -> &'static ContentReport {
+    let _ = content();
+    CONTENT_REPORT
+        .get()
+        .expect("content() must initialize the content report")
 }
 
 #[cfg(test)]
@@ -1247,6 +1726,186 @@ mod tests {
 
     fn errors_for(sources: DataSources<'static>) -> Vec<ValidationError> {
         ContentDb::load_sources(sources).expect_err("content should be rejected")
+    }
+
+    fn mods_fixture_root(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "genesis_mods_{tag}_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn write_pack(root: &Path, name: &str, files: &[(&str, &str)]) {
+        let data = root.join(name).join(PACK_DATA_DIR);
+        std::fs::create_dir_all(&data).unwrap();
+        for (file, contents) in files {
+            std::fs::write(data.join(file), contents).unwrap();
+        }
+    }
+
+    fn good_entry(key: &str, name: &str) -> String {
+        format!(
+            r#"{{"key":"{key}","name":"{name}","class":"raw_material","base_price":1.0,"perishable":false,"rarity":"common"}}"#
+        )
+    }
+
+    fn load_mods(root: &Path) -> (ContentDb, ContentReport) {
+        ContentDb::load_sources_with_mods(EMBEDDED_SOURCES, "embedded", Some(root))
+            .expect("base content is valid")
+    }
+
+    #[test]
+    fn example_mod_pack_loads_and_appends_entries() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join(MODS_DIR);
+        let (db, report) = load_mods(&root);
+
+        let example = report
+            .packs
+            .iter()
+            .find(|pack| pack.name == "example")
+            .expect("example pack is loaded");
+        assert_eq!(example.added.get(GOODS_FILE), Some(&2));
+        assert_eq!(example.added.get(RECIPES_FILE), Some(&1));
+        assert_eq!(example.added.get(BUILDINGS_FILE), Some(&1));
+        assert!(report.rejected.is_empty(), "{report}");
+
+        // Appended after the five base goods, in pack-file order.
+        assert_eq!(db.goods.get("clay").unwrap().id, 5);
+        assert_eq!(db.goods.get("bricks").unwrap().id, 6);
+        assert_eq!(db.recipes.get("fire_bricks").unwrap().id, 5);
+        assert_eq!(db.buildings.get("kiln").unwrap().id, 12);
+        assert_eq!(
+            db.recipes.get("fire_bricks").unwrap().inputs[0].good,
+            "clay"
+        );
+        assert_eq!(
+            db.buildings.get("kiln").unwrap().tech.as_deref(),
+            Some("masonry")
+        );
+
+        let text = report.to_string();
+        assert!(text.contains("loaded example"), "{text}");
+        assert!(text.contains("goods=7"), "{text}");
+    }
+
+    #[test]
+    fn bad_pack_is_rejected_without_breaking_base_or_later_packs() {
+        let root = mods_fixture_root("bad_pack");
+        write_pack(
+            &root,
+            "a_broken",
+            &[(
+                RECIPES_FILE,
+                r#"[{"key":"bad_recipe","name":"Bad","output":"mithril","output_qty":1.0,"inputs":[],"labor_days":1.0}]"#,
+            )],
+        );
+        let silver = format!("[{}]", good_entry("silver", "Silver"));
+        write_pack(&root, "b_good", &[(GOODS_FILE, silver.as_str())]);
+
+        let (db, report) = load_mods(&root);
+        assert_eq!(report.rejected.len(), 1, "{report}");
+        assert_eq!(report.rejected[0].name, "a_broken");
+        assert!(
+            report.rejected[0]
+                .reasons
+                .iter()
+                .any(|reason| reason.contains("mithril")),
+            "{report}"
+        );
+        assert_eq!(report.packs.len(), 1);
+        assert_eq!(report.packs[0].name, "b_good");
+
+        // Rejected entries are rolled back; the late pack still applies.
+        assert!(!db.recipes.contains("bad_recipe"));
+        assert!(db.goods.contains("food"));
+        assert!(db.goods.contains("silver"));
+        assert_eq!(db.goods.get("silver").unwrap().id, 5);
+        assert!(report.to_string().contains("rejected a_broken"));
+    }
+
+    #[test]
+    fn duplicate_keys_and_cycles_reject_whole_packs() {
+        let root = mods_fixture_root("duplicates");
+        let food = format!("[{}]", good_entry("food", "Food"));
+        write_pack(&root, "a_duplicate", &[(GOODS_FILE, food.as_str())]);
+        write_pack(
+            &root,
+            "b_cycle",
+            &[(
+                TECH_FILE,
+                r#"[
+                    {"key":"mod_alpha","name":"Alpha","era":1,"prerequisites":["mod_beta"],"cost":1.0},
+                    {"key":"mod_beta","name":"Beta","era":1,"prerequisites":["mod_alpha"],"cost":1.0}
+                ]"#,
+            )],
+        );
+        let silver = format!("[{}]", good_entry("silver", "Silver"));
+        write_pack(&root, "c_good", &[(GOODS_FILE, silver.as_str())]);
+
+        let (db, report) = load_mods(&root);
+        assert_eq!(report.rejected.len(), 2, "{report}");
+        assert_eq!(report.rejected[0].name, "a_duplicate");
+        assert!(
+            report.rejected[0]
+                .reasons
+                .iter()
+                .any(|reason| reason.contains("duplicate key")),
+            "{report}"
+        );
+        assert_eq!(report.rejected[1].name, "b_cycle");
+        assert!(
+            report.rejected[1]
+                .reasons
+                .iter()
+                .any(|reason| reason.contains("cycle")),
+            "{report}"
+        );
+
+        assert!(!db.tech.contains("mod_alpha"));
+        assert!(!db.tech.contains("mod_beta"));
+        assert!(db.goods.contains("food"));
+        assert!(db.goods.contains("silver"));
+        assert_eq!(report.packs.len(), 1);
+        assert_eq!(report.packs[0].name, "c_good");
+    }
+
+    #[test]
+    fn pack_order_and_ids_are_deterministic() {
+        let root = mods_fixture_root("deterministic");
+        // Create in reverse order; the loader sorts by directory name.
+        let silver = format!("[{}]", good_entry("silver", "Silver"));
+        let clay = format!("[{}]", good_entry("clay", "Clay"));
+        write_pack(&root, "beta", &[(GOODS_FILE, silver.as_str())]);
+        write_pack(&root, "alpha", &[(GOODS_FILE, clay.as_str())]);
+
+        let (first, report) = load_mods(&root);
+        let (second, _) = load_mods(&root);
+        assert_eq!(
+            report
+                .packs
+                .iter()
+                .map(|p| p.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["alpha", "beta"]
+        );
+        assert_eq!(first.goods.get("clay").unwrap().id, 5);
+        assert_eq!(first.goods.get("silver").unwrap().id, 6);
+        assert_eq!(first.goods.len(), 7);
+        for key in ["clay", "silver"] {
+            assert_eq!(first.goods.id_of(key), second.goods.id_of(key));
+            assert_eq!(
+                first.goods.get(key).unwrap().id,
+                second.goods.get(key).unwrap().id
+            );
+        }
+        assert_eq!(report.packs[0].added.get(GOODS_FILE), Some(&1));
+        assert_eq!(report.packs[1].added.get(GOODS_FILE), Some(&1));
     }
 
     #[test]

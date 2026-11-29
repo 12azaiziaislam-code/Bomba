@@ -28,6 +28,11 @@ restart the game. No recompile is needed when the mutable pack is found. If the
 game falls back to the embedded pack, rebuild once (`cargo build --release`) to
 bake the new data into the executable, still without changing any code.
 
+Content can also be extended without touching this base pack: packs under
+`mods/<pack>/data/` are appended in sorted pack-name order. See
+[`../../mods/README.md`](../../mods/README.md) for the pack format, validation,
+`--mods`/`GENESIS_MODS_DIR` selection and the content report.
+
 A content pack is all-or-nothing: all seven files must be present and valid.
 
 ## Rules
