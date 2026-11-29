@@ -10,13 +10,11 @@
 //!
 //! # Persistence
 //!
-//! Remnants are deliberately **in-memory only**. They are *derived* evidence:
-//! they can be rebuilt from migrations, deaths and building losses that the
-//! world already simulates. Keeping them out of `world_save` means
-//! `WORLD_VERSION` and the save stream stay untouched, and loading a world
-//! never rejects an older save just because this layer did not exist yet.
-//! A loaded world starts with an empty remnant layer and fills it as the
-//! simulation continues, exactly as it did when the world was first played.
+//! Remnants survive a checkpoint from `WORLD_VERSION` 10 on. Older saves load
+//! with an empty layer and fill it as the simulation continues, so they are
+//! never rejected just because this layer did not exist yet. The writer and
+//! reader both respect the hard caps below, and [`RemnantsSystem::restore`]
+//! trims a hostile file to them as well.
 //!
 //! Everything here is deterministic: ids and render seeds come from hashing
 //! positions/ids, and no global RNG is consulted.
@@ -226,6 +224,44 @@ impl RemnantsSystem {
 
     pub fn plague_markers(&self) -> &[PlagueMarker] {
         &self.plague_markers
+    }
+
+    /// Next ruin id to assign. Persisted so a loaded world never reuses an id
+    /// whose ruin has already been evicted by the bound.
+    pub fn next_ruin_id(&self) -> u32 {
+        self.next_ruin_id
+    }
+
+    /// Rebuild the ledger from a checkpoint. Every vector is trimmed to its
+    /// hard cap (keeping the newest rows, matching `push_bounded`), so a
+    /// corrupt or hand-edited file cannot grow memory without bound.
+    #[allow(clippy::too_many_arguments)]
+    pub fn restore(
+        mut ruins: Vec<Ruin>,
+        mut graves: Vec<Grave>,
+        mut corpses: Vec<CorpseMark>,
+        mut cohorts: Vec<MigrantCohort>,
+        mut bundles: Vec<Bundle>,
+        mut plague_markers: Vec<PlagueMarker>,
+        next_ruin_id: u32,
+        dropped: u64,
+    ) -> Self {
+        trim_tail(&mut ruins, MAX_RUINS);
+        trim_tail(&mut graves, MAX_GRAVES);
+        trim_tail(&mut corpses, MAX_CORPSES);
+        trim_tail(&mut cohorts, MAX_COHORTS);
+        trim_tail(&mut bundles, MAX_BUNDLES);
+        trim_tail(&mut plague_markers, MAX_PLAGUE_MARKERS);
+        Self {
+            ruins,
+            graves,
+            corpses,
+            cohorts,
+            bundles,
+            plague_markers,
+            next_ruin_id: next_ruin_id.max(1),
+            dropped,
+        }
     }
 
     pub fn is_empty(&self) -> bool {
@@ -526,6 +562,13 @@ fn push_bounded<T>(v: &mut Vec<T>, item: T, max: usize, dropped: &mut u64) {
         *dropped = dropped.saturating_add(1);
     }
     v.push(item);
+}
+
+/// Keep only the newest `max` entries of a restored vector.
+fn trim_tail<T>(v: &mut Vec<T>, max: usize) {
+    if v.len() > max {
+        v.drain(..v.len() - max);
+    }
 }
 
 #[inline]

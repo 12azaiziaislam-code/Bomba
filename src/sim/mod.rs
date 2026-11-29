@@ -92,20 +92,19 @@ pub struct Simulation {
     pub weather: WeatherSystem,
     pub civ: CivilizationSystem,
     pub conflict: ConflictSystem,
-    /// Courtship / birth animation: bounded, in-memory, never saved.
+    /// Courtship / birth animation: bounded, saved from v10 on.
     pub courtship: CourtshipSystem,
     pub space: SpaceProgram,
     /// Bounded, deterministic chronicle of deaths, migrations, outbreaks and
-    /// lost settlements. In-memory only: rebuilt from live signals after a
-    /// load, never written into the world save.
+    /// lost settlements. The event log is saved from v10 on; watches and
+    /// pending buckets are rebuilt from live signals after a load.
     pub aftermath: aftermath::AftermathWorld,
     /// Planet-wide hierarchical map above the detailed home `Planet`.
     pub world_map: WorldMap,
     /// Caves, shafts and mined-out chambers under the home planet.
     pub underground: UndergroundWorld,
     /// Physical evidence left by lost buildings, deaths and migrations.
-    /// In-memory/derived only: not part of the save stream (see
-    /// [`remnants`]) so `WORLD_VERSION` is unchanged.
+    /// Saved from v10 on (see [`remnants`]); older files start empty.
     pub remnants: RemnantsSystem,
 
     pub elapsed_days: f64,

@@ -17,9 +17,9 @@
 //!   tracked settlements and [`MAX_PENDING_DEATHS`] partial death buckets.
 //! * **Deterministic**: no RNG is consumed. Everything is a fold over iteration
 //!   order that is already deterministic (being rows, tribe order, pulse order).
-//! * **Rebuildable / in-memory**: nothing here is written to the world save and
-//!   [`crate::sim::world_save::WORLD_VERSION`] is untouched. After loading a
-//!   checkpoint the log starts empty and is rebuilt from live signals.
+//! * **Rebuildable / in-memory**: the event log is persisted from
+//!   `WORLD_VERSION` 10 on, but the per-settlement watches and pending death
+//!   buckets are rebuilt from live signals. Older saves load with an empty log.
 //! * **No repeat spam**: abandonment, famine, outbreak and extinction are each
 //!   latched per settlement, so one collapse produces one line, not one per
 //!   frame.
@@ -222,6 +222,25 @@ impl AftermathLog {
 
     pub fn clear(&mut self) {
         self.events.clear();
+    }
+
+    /// Rebuild the ring from a checkpoint. More than
+    /// [`MAX_AFTERMATH_EVENTS`] restored rows keep only the newest, matching
+    /// [`AftermathLog::record`]'s eviction order.
+    pub fn restore(
+        mut events: VecDeque<AftermathEvent>,
+        total_recorded: u64,
+        dropped: u64,
+    ) -> Self {
+        if events.len() > MAX_AFTERMATH_EVENTS {
+            let excess = events.len() - MAX_AFTERMATH_EVENTS;
+            events.drain(..excess);
+        }
+        Self {
+            events,
+            total_recorded,
+            dropped,
+        }
     }
 }
 
