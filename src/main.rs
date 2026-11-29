@@ -79,6 +79,10 @@ mod lab_culture;
 // game binary yet; exercised by its tests and the ignored smoke run.
 #[allow(dead_code)]
 mod lab_signaling;
+// Cognitive population: language, culture and tools in one loop. Standalone
+// and headless; no renderer or game-loop dependency. Exercised by its tests.
+#[allow(dead_code)]
+mod cog_core;
 mod sim;
 mod snapshot;
 mod ui;
