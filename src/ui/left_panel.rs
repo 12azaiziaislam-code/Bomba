@@ -282,6 +282,10 @@ fn overview(ui: &mut egui::Ui, app: &mut GenesisApp, density: RailDensity) {
         }
     });
 
+    // Living lineage census: one pass over the genomes, capped to eight rows.
+    // It sits under the overview stats and just above the history chart.
+    lineage::show(ui, app);
+
     // History keeps its legend and chart, sized from the current rail density
     // so it never runs under the scrollbar or off the panel edge.
     ui.add_space(GAP);
