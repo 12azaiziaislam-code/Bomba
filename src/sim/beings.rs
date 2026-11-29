@@ -29,7 +29,7 @@ use crate::ui::pixel_sprites::ReactionEmote;
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
 use rayon::prelude::*;
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{HashMap, VecDeque};
 use std::f32::consts::TAU;
 use std::time::Instant;
 
@@ -2576,9 +2576,11 @@ impl BeingsWorld {
         let autonomy_day = year * 365.25;
         self.innovation.expire_demos(autonomy_day as f32);
         // Real partnerships form from mutual remembered bonds, then every
-        // planner sees the resulting partner/children/kin geography.
-        self.update_partnerships(year, autonomy_day);
-        let kin_proximity = self.real_kin_proximity();
+        // planner sees the resulting partner/children/kin geography. One
+        // id->row map serves both passes instead of rebuilding it twice.
+        let idx_of = self.id_index_map();
+        self.update_partnerships(year, autonomy_day, &idx_of);
+        let kin_proximity = self.real_kin_proximity(&idx_of);
         let autonomy_intents = self.compute_autonomy_intents(
             planet,
             hazards,
@@ -5079,14 +5081,21 @@ impl BeingsWorld {
 
     /// Form real partnerships from mutual remembered bonds of nearby, single
     /// adults. This is deterministic and bounded; no random spouse is spawned.
-    fn update_partnerships(&mut self, year: f64, day: f64) {
+    /// Stable id -> row index for the current population. Parked (cohort)
+    /// citizens are included; callers that may only pair active rows check the
+    /// index against `active_len()`.
+    fn id_index_map(&self) -> HashMap<u64, usize> {
+        let mut idx_of = HashMap::with_capacity(self.ids.len());
+        for (i, &id) in self.ids.iter().enumerate() {
+            idx_of.insert(id, i);
+        }
+        idx_of
+    }
+
+    fn update_partnerships(&mut self, year: f64, day: f64, idx_of: &HashMap<u64, usize>) {
         let n = self.active_len();
         if n < 2 {
             return;
-        }
-        let mut idx_of = BTreeMap::new();
-        for i in 0..n {
-            idx_of.insert(self.ids[i], i);
         }
         for i in 0..n {
             let id = self.ids[i];
@@ -5110,8 +5119,13 @@ impl BeingsWorld {
                 let Some(&j) = idx_of.get(&partner_id) else {
                     continue;
                 };
-                // Each pair is considered once, from the lower row index.
-                if j <= i || !self.is_adult(j) || self.family.live_partner(partner_id).is_some() {
+                // Parked rows cannot form a fully simulated partnership, and
+                // each pair is considered once, from the lower row index.
+                if j >= n
+                    || j <= i
+                    || !self.is_adult(j)
+                    || self.family.live_partner(partner_id).is_some()
+                {
                     continue;
                 }
                 let dx = SpatialGrid::wrapped_dx(self.x[i], self.x[j]);
@@ -5144,12 +5158,8 @@ impl BeingsWorld {
     }
 
     /// One bounded pass over real partner/child/parent links for every row.
-    fn real_kin_proximity(&self) -> Vec<KinProximity> {
+    fn real_kin_proximity(&self, idx_of: &HashMap<u64, usize>) -> Vec<KinProximity> {
         let n = self.ids.len();
-        let mut idx_of = BTreeMap::new();
-        for i in 0..n {
-            idx_of.insert(self.ids[i], i);
-        }
         let mut out = Vec::with_capacity(n);
         for i in 0..n {
             let mut prox = KinProximity::default();
@@ -5625,7 +5635,8 @@ mod tests {
             .remember_person(0, ids[1], w.x[1], w.y[1], 0.90, 365.0);
         w.autonomy
             .remember_person(1, ids[0], w.x[0], w.y[0], 0.80, 365.0);
-        w.update_partnerships(1.0, 365.0);
+        let idx_of = w.id_index_map();
+        w.update_partnerships(1.0, 365.0, &idx_of);
         assert_eq!(w.family.partner_of(ids[0]), Some(ids[1]));
         assert_eq!(w.family.partner_of(ids[1]), Some(ids[0]));
 

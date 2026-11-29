@@ -464,6 +464,22 @@ fn performance(ui: &mut egui::Ui, app: &mut GenesisApp) {
         &format!("{:.1} (x{})", app.fps_smooth, app.last_substeps),
         theme::GREEN,
     );
+    // Frame budget: the sim cost is measured around `Simulation::advance`, the
+    // draw cost around everything else in the frame (layout, world passes and
+    // the surface texture refresh).
+    let budget_total = app.frame_sim_ms + app.frame_draw_ms;
+    theme::stat_row(
+        ui,
+        "Frame sim / draw",
+        &frame_budget_summary(app.frame_sim_ms, app.frame_draw_ms),
+        frame_budget_tone(budget_total),
+    );
+    theme::stat_row(
+        ui,
+        "Frame total (16.7 = 60)",
+        &format!("{budget_total:.1} ms"),
+        frame_budget_tone(budget_total),
+    );
     let gpu = app.sim.gpu_info();
     let (gpu_label, gpu_color) = if gpu.enabled {
         (
@@ -587,7 +603,7 @@ fn developer(ui: &mut egui::Ui, app: &mut GenesisApp) {
         app.selected_fauna_id = None;
         app.selected_tribe_id = None;
         app.selected_tile = None;
-        app.tex_dirty_timer = 1.0;
+        app.mark_earth_surface_changed();
         app.offworld_dirty_timer = 1.0;
     }
 }
@@ -981,6 +997,26 @@ pub(super) fn wildlife_summary(herbivores: usize, predators: usize, aquatic_aeri
     format!("{herbivores} / {predators} / {aquatic_aerial}")
 }
 
+/// One-line frame budget: simulation milliseconds then everything else.
+/// Pure so the PERFORMANCE readout can be unit tested.
+pub(super) fn frame_budget_summary(sim_ms: f32, draw_ms: f32) -> String {
+    format!("{:.1} / {:.1} ms", sim_ms.max(0.0), draw_ms.max(0.0))
+}
+
+/// Colour for the frame budget readout. 16.7 ms is one 60 Hz frame; going over
+/// 20 ms means the frame is visibly late, and over 33 ms drops below 30 Hz.
+pub(super) fn frame_budget_tone(total_ms: f32) -> Color32 {
+    if total_ms <= 16.7 {
+        theme::GREEN
+    } else if total_ms <= 20.0 {
+        theme::TEAL
+    } else if total_ms <= 33.0 {
+        theme::AMBER
+    } else {
+        theme::RED
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1002,6 +1038,17 @@ mod tests {
         assert!(!section_default_open("PERFORMANCE"));
         assert!(!section_default_open("DEVELOPER"));
         assert!(!section_default_open("UNKNOWN"));
+    }
+
+    #[test]
+    fn frame_budget_readout_is_bounded_and_colour_coded() {
+        assert_eq!(frame_budget_summary(9.5, 4.25), "9.5 / 4.2 ms");
+        assert_eq!(frame_budget_summary(-1.0, -2.0), "0.0 / 0.0 ms");
+        assert_eq!(frame_budget_tone(12.0), theme::GREEN);
+        assert_eq!(frame_budget_tone(16.7), theme::GREEN);
+        assert_eq!(frame_budget_tone(18.0), theme::TEAL);
+        assert_eq!(frame_budget_tone(25.0), theme::AMBER);
+        assert_eq!(frame_budget_tone(40.0), theme::RED);
     }
 
     #[test]

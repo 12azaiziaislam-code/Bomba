@@ -1830,6 +1830,26 @@ impl Planet {
         overlay: MapOverlay,
     ) -> Vec<u8> {
         let mut out = vec![255_u8; TEX_W * TEX_H * 4];
+        self.render_rgba_into(sun_day_angle, day_night_strength, overlay, &mut out);
+        out
+    }
+
+    /// Render into a caller-owned buffer so per-frame callers can reuse one
+    /// allocation instead of allocating (and zeroing) 13 MB every refresh.
+    /// `out` must already hold at least `TEX_W * TEX_H * 4` bytes; shorter
+    /// slices are ignored rather than reallocated.
+    pub fn render_rgba_into(
+        &self,
+        sun_day_angle: f64,
+        day_night_strength: f32,
+        overlay: MapOverlay,
+        out: &mut [u8],
+    ) {
+        let need = TEX_W * TEX_H * 4;
+        if out.len() < need {
+            return;
+        }
+        out[..need].fill(255);
         let sun_lon = sun_day_angle as f32;
         let dn_strength = day_night_strength.clamp(0.0, 1.0);
 
@@ -2264,7 +2284,57 @@ impl Planet {
                     }
                 }
             });
-        out
+    }
+
+    /// Re-apply only the day/night lighting to an *unlit* RGBA buffer that was
+    /// produced with `day_night_strength = 0.0`.
+    ///
+    /// The expensive terrain art depends on biomass/roads/elevation, which
+    /// change slowly; the baked night term depends on the sun longitude, which
+    /// changes every frame. Splitting the two means a per-frame refresh copies
+    /// and multiplies instead of recomputing every texel's art.
+    pub fn apply_day_night_light(
+        base: &[u8],
+        out: &mut [u8],
+        sun_day_angle: f64,
+        day_night_strength: f32,
+    ) {
+        let need = TEX_W * TEX_H * 4;
+        if base.len() < need || out.len() < need {
+            return;
+        }
+        let dn_strength = day_night_strength.clamp(0.0, 1.0);
+        if dn_strength <= 0.01 {
+            out[..need].copy_from_slice(&base[..need]);
+            return;
+        }
+        let sun_lon = sun_day_angle as f32;
+        // Light only varies with the tile column, so compute 2,560 factors once
+        // instead of a cosine per texel.
+        let mut lights = [(0.0f32, 0.0f32); TEX_W];
+        for (px, slot) in lights.iter_mut().enumerate() {
+            let x = px / TEX_SCALE;
+            let lon = (x as f32 / GRID_W as f32) * 2.0 * PI;
+            let solar = (lon - sun_lon).cos();
+            let raw_light = (solar * 0.52 + 0.74).clamp(0.55, 1.0);
+            let light = 1.0 - (1.0 - raw_light) * dn_strength;
+            *slot = (light, (1.0 - light).clamp(0.0, 1.0));
+        }
+        out[..need]
+            .par_chunks_mut(TEX_W * 4)
+            .zip(base[..need].par_chunks(TEX_W * 4))
+            .for_each(|(dst, src)| {
+                for (px, (light, lift)) in lights.iter().copied().enumerate() {
+                    let p = px * 4;
+                    dst[p] = (src[p] as f32 * light + lift * NIGHT_AMBIENT_LIFT[0])
+                        .clamp(0.0, 255.0) as u8;
+                    dst[p + 1] = (src[p + 1] as f32 * light + lift * NIGHT_AMBIENT_LIFT[1])
+                        .clamp(0.0, 255.0) as u8;
+                    dst[p + 2] = (src[p + 2] as f32 * light + lift * NIGHT_AMBIENT_LIFT[2])
+                        .clamp(0.0, 255.0) as u8;
+                    dst[p + 3] = 255;
+                }
+            });
     }
 }
 
@@ -4521,6 +4591,35 @@ mod terrain_art_tests {
             night_ratio > day_ratio * 1.03,
             "night tint is not warm/neutral (day r/b {day_ratio:.3}, night r/b {night_ratio:.3})"
         );
+    }
+
+    /// The cached bake + cheap relight must be pixel-identical to the old
+    /// single-pass render, otherwise the surface would visibly change when a
+    /// citizen zooms or the overlay is toggled.
+    #[test]
+    fn split_day_night_light_matches_full_render() {
+        let planet = varied_planet();
+        for (angle, dn) in [(0.0_f64, 1.0_f32), (1.3, 0.65), (4.2, 0.0)] {
+            let full = planet.render_rgba(angle, dn, MapOverlay::Biome);
+            let mut base = vec![0u8; full.len()];
+            planet.render_rgba_into(0.0, 0.0, MapOverlay::Biome, &mut base);
+            let mut lit = vec![0u8; full.len()];
+            Planet::apply_day_night_light(&base, &mut lit, angle, dn);
+            assert_eq!(full, lit, "relight diverged at angle {angle} dn {dn}");
+        }
+    }
+
+    /// In-place bake reuses its buffer and reproduces the allocating wrapper.
+    #[test]
+    fn render_rgba_into_reuses_and_matches() {
+        let planet = varied_planet();
+        let expected = planet.render_rgba(2.0, 0.5, MapOverlay::Biome);
+        let mut buf = vec![0u8; expected.len()];
+        planet.render_rgba_into(2.0, 0.5, MapOverlay::Biome, &mut buf);
+        assert_eq!(expected, buf);
+        let ptr = buf.as_ptr();
+        planet.render_rgba_into(3.0, 0.2, MapOverlay::Biome, &mut buf);
+        assert_eq!(buf.as_ptr(), ptr, "buffer must not be reallocated");
     }
 
     /// Manual probe for the TEX_SCALE decision. Run with:
