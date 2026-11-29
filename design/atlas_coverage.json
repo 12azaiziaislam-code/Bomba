@@ -9,30 +9,34 @@
   },
   "threshold": {
     "minimum_percent": 98.0,
-    "implemented_percent": 98.47,
+    "implemented_percent": 98.57,
     "passed": true
   },
   "totals": {
     "entries": 5938,
-    "slots": 6279,
+    "slots": 6691,
     "alias_entries": 13,
     "categories": 14,
     "sheets": 20,
     "exists_entries": 5696,
-    "exists_slots": 5923,
+    "exists_slots": 6307,
     "procedural_entries": 151,
-    "procedural_slots": 260,
+    "procedural_slots": 288,
     "implemented_entries": 5847,
-    "implemented_slots": 6183,
+    "implemented_slots": 6595,
     "missing_entries": 91,
     "missing_slots": 96,
     "missing_with_stand_in": 15,
     "missing_without_stand_in": 76,
-    "manifest_packed_cells": 5951,
+    "manifest_packed_cells": 6443,
     "runtime_packed_frames": 6443,
-    "packed_delta": 492,
-    "stale_humanoid_entries": 272,
-    "stale_humanoid_start_indices": 271
+    "packed_delta": 0,
+    "stale_humanoid_entries": 0,
+    "stale_humanoid_start_indices": 0,
+    "stale_wildlife_entries": 0,
+    "stale_wildlife_start_indices": 0,
+    "humanoid_grid_ok": true,
+    "wildlife_grid_ok": true
   },
   "validation": {
     "errors": [],
@@ -51,9 +55,9 @@
     {
       "category": "character",
       "entries": 235,
-      "slots": 427,
+      "slots": 811,
       "exists_entries": 235,
-      "exists_slots": 427,
+      "exists_slots": 811,
       "procedural_entries": 0,
       "procedural_slots": 0,
       "missing_entries": 0,
@@ -115,14 +119,14 @@
     {
       "category": "animal",
       "entries": 19,
-      "slots": 38,
+      "slots": 66,
       "exists_entries": 0,
       "exists_slots": 0,
       "procedural_entries": 14,
-      "procedural_slots": 28,
+      "procedural_slots": 56,
       "missing_entries": 5,
       "missing_slots": 10,
-      "coverage_percent": 73.68,
+      "coverage_percent": 84.85,
       "generators": [
         "wildlife_tex / packed wildlife gait",
         "Species::ALL (14 x 4 frames)"
@@ -486,11 +490,11 @@
         20,
         24
       ],
-      "cols": 51,
+      "cols": 64,
       "rows": 16,
-      "capacity": 816,
-      "used": 499,
-      "free": 317,
+      "capacity": 1024,
+      "used": 963,
+      "free": 61,
       "status": "exists",
       "texture": "packed_humanoid_parts",
       "runtime": {
@@ -654,13 +658,13 @@
         18,
         16
       ],
-      "cols": 8,
+      "cols": 14,
       "rows": 4,
-      "capacity": 32,
-      "used": 28,
-      "free": 4,
-      "status": "unpacked",
-      "texture": "w_{species}_{frame}",
+      "capacity": 56,
+      "used": 56,
+      "free": 0,
+      "status": "exists",
+      "texture": "packed_wildlife_gait",
       "runtime": {
         "name": "wildlife",
         "cols": 14,
@@ -1508,36 +1512,12 @@
   ],
   "findings": [
     {
-      "id": "humanoid-sheet-grid",
-      "severity": "drift",
-      "summary": "humanoid_parts grid and used-cell count are stale",
-      "details": "Manifest says cells=51x16 (816 capacity, 499 used); pixel_sprites uses 64x16 (1024 capacity, 963 used). The manifest counts two-frame strips while the renderer packs four-frame walk cycles and the larger head/hair/hat/tool blocks.",
-      "entries_affected": 272,
-      "slots_affected": 499
-    },
-    {
-      "id": "humanoid-atlas-indices",
-      "severity": "drift",
-      "summary": "packed humanoid/tool/hat atlas indices no longer address the current cells",
-      "details": "272 humanoid-sheet entries are stale (271 have a different start index). Current blocks: body 0..767, heads 768..787, hair 788..799, tools 800..927, hats 928..939, age 940..942, garments 943..958, disasters 959..962. Manifest blocks still use body step 2 (0, 2, 4...), head base 384, hair base 396, tool base 404, hat base 468 and overlay base 476.",
-      "entries_affected": 272,
-      "slots_affected": 499
-    },
-    {
-      "id": "wildlife-sheet-grid",
-      "severity": "drift",
-      "summary": "wildlife sheet is a logical two-frame layout, not the runtime gait sheet",
-      "details": "Manifest says cells=8x4 (28 used) for 14 species x 2 frames; pixel_sprites packs 14x4 (56 used) for 14 species x 4 gait frames. Species cell = species_index * 4, not species_index * 2. The entries remain valid as procedural designs, but their atlas indices are not runtime cells.",
-      "entries_affected": 14,
-      "slots_affected": 28
-    },
-    {
-      "id": "packed-frame-undercount",
-      "severity": "info",
-      "summary": "runtime packs more frames than the manifest inventories",
-      "details": "Manifest cells on runtime-packed sheets: 5951; current runtime packed frames: 6443; difference: +492 (humanoid +464, wildlife +28). The extra frames are head/hair/hat/tool walk variants and the four-frame wildlife gait.",
+      "id": "atlas-alignment",
+      "severity": "pass",
+      "summary": "packed atlas coordinates match the runtime renderer",
+      "details": "humanoid_parts is 64x16 (1024 capacity, 963 used): body 0..767, heads 768..787, hair 788..799, tools 800..927, hats 928..939, age 940..942, garments 943..958, disasters 959..962. wildlife is 14x4 (56 capacity, 56 used), species cell = species_index * 4 + frame. 259 non-alias humanoid-sheet entries (883 design slots) and 14 wildlife entries address valid runtime cells; 0 stale humanoid and 0 stale wildlife entries.",
       "entries_affected": 0,
-      "slots_affected": 5951
+      "slots_affected": 6443
     }
   ],
   "external_imports": {

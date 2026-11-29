@@ -9,27 +9,27 @@ This is a source-level coverage audit, not a pixel-by-pixel art review. The mani
 | Check | Result |
 |---|---:|
 | Manifest entries | 5938 |
-| Design slots (non-alias frames) | 6279 |
-| Packed art (`exists`) | 5696 entries / 5923 slots |
-| Procedural runtime art (`procedural`) | 151 entries / 260 slots |
+| Design slots (non-alias frames) | 6691 |
+| Packed art (`exists`) | 5696 entries / 6307 slots |
+| Procedural runtime art (`procedural`) | 151 entries / 288 slots |
 | No dedicated art (`missing`) | 91 entries / 96 slots |
-| Implemented design coverage | 98.47% (minimum 98.00%): PASS |
+| Implemented design coverage | 98.57% (minimum 98.00%): PASS |
 | Manifest validation | PASS (0 errors) |
 | Unique ids | 5938 of 5938 (0 duplicates) |
 | Unknown categories / sources | 0 / 0 |
 | Out-of-range / overlapping slots | 0 / 0 |
 | Deterministic category ordering | yes |
-| Runtime packed frames | 6443 (manifest inventories 5951 on those sheets, +492) |
-| Packed atlas alignment | DRIFT: 272 stale humanoid entries; `humanoid_parts` and `wildlife` grids differ |
+| Runtime packed frames | 6443 (manifest inventories 6443 on those sheets, +0) |
+| Packed atlas alignment | PASS: 0 stale humanoid and 0 stale wildlife entries; grids match runtime |
 
 ## Coverage by category
 
 | Category | Entries | Slots | Packed | Procedural | Missing | Coverage | Generator(s) | Sheet(s) |
 |---|---:|---:|---:|---:|---:|---:|---|---|
-| `character` | 235 | 427 | 235 | 0 | 0 | 100.00% | humanoid_body, humanoid_head, humanoid_hair, humanoid_age, humanoid_garment, humanoid_disaster, appearance::agent_appearance | `humanoid_parts` |
+| `character` | 235 | 811 | 235 | 0 | 0 | 100.00% | humanoid_body, humanoid_head, humanoid_hair, humanoid_age, humanoid_garment, humanoid_disaster, appearance::agent_appearance | `humanoid_parts` |
 | `tool` | 21 | 74 | 16 | 5 | 0 | 100.00% | humanoid_tool, make_caravan_sprite, make_hauler_sprite | `humanoid_parts`, `vehicles` |
 | `hat` | 24 | 11 | 21 | 0 | 3 | 72.73% | humanoid_hat | `character_expansion`, `humanoid_parts` |
-| `animal` | 19 | 38 | 0 | 14 | 5 | 73.68% | wildlife_tex / packed wildlife gait, Species::ALL (14 x 4 frames) | `livestock_planned`, `wildlife` |
+| `animal` | 19 | 66 | 0 | 14 | 5 | 84.85% | wildlife_tex / packed wildlife gait, Species::ALL (14 x 4 frames) | `livestock_planned`, `wildlife` |
 | `building` | 1068 | 1068 | 1068 | 0 | 0 | 100.00% | building_variant_explicit, building_overlay, appearance::building_appearance | `building_variants` |
 | `construction` | 2160 | 2160 | 2160 | 0 | 0 | 100.00% | construction_frame | `construction_stages` |
 | `ruin` | 2125 | 2125 | 2125 | 0 | 0 | 100.00% | ruin_frame, remnant_frame | `remnants` |
@@ -40,7 +40,7 @@ This is a source-level coverage audit, not a pixel-by-pixel art review. The mani
 | `ui` | 65 | 65 | 0 | 0 | 65 | 0.00% | theme::icon_button, ViewMode, InspectorTab, MenuIcon | `ui_icons_planned` |
 | `space` | 61 | 61 | 0 | 43 | 18 | 70.49% | make_planet_sprite, make_mars_terra_sprite, make_rocket_sprite, draw_offworld_surface, planet::redraw_overlay | `celestial`, `offworld_buildings`, `offworld_surfaces`, `rockets` |
 | `effect` | 30 | 30 | 0 | 30 | 0 | 100.00% | emote_tex, draw_weather_overlay, draw_disasters, draw_ground_ring | `emotes`, `weather_effects` |
-| **Total** | **5938** | **6279** | **5696** | **151** | **91** | **98.47%** | | |
+| **Total** | **5938** | **6691** | **5696** | **151** | **91** | **98.57%** | | |
 
 ## What exists today
 
@@ -180,42 +180,24 @@ Imported override ids: `animal/deer`, `building/hearth/hide/timberland/humble`, 
 
 ## Packed atlas alignment
 
-Schema validation passes for the manifest as written. The manifest's `atlas_index` values, however, describe an older humanoid/wildlife layout. This is documentation drift, not broken JSON:
+The manifest's `atlas_index` values are checked against the packed sheets the renderer builds from `src/ui/pixel_sprites.rs`. Every non-alias humanoid, tool, hat and wildlife cell now addresses a real runtime frame:
 
-### `humanoid-sheet-grid` (drift)
+### `atlas-alignment` (pass)
 
-humanoid_parts grid and used-cell count are stale
+packed atlas coordinates match the runtime renderer
 
-Manifest says cells=51x16 (816 capacity, 499 used); pixel_sprites uses 64x16 (1024 capacity, 963 used). The manifest counts two-frame strips while the renderer packs four-frame walk cycles and the larger head/hair/hat/tool blocks.
-
-### `humanoid-atlas-indices` (drift)
-
-packed humanoid/tool/hat atlas indices no longer address the current cells
-
-272 humanoid-sheet entries are stale (271 have a different start index). Current blocks: body 0..767, heads 768..787, hair 788..799, tools 800..927, hats 928..939, age 940..942, garments 943..958, disasters 959..962. Manifest blocks still use body step 2 (0, 2, 4...), head base 384, hair base 396, tool base 404, hat base 468 and overlay base 476.
-
-### `wildlife-sheet-grid` (drift)
-
-wildlife sheet is a logical two-frame layout, not the runtime gait sheet
-
-Manifest says cells=8x4 (28 used) for 14 species x 2 frames; pixel_sprites packs 14x4 (56 used) for 14 species x 4 gait frames. Species cell = species_index * 4, not species_index * 2. The entries remain valid as procedural designs, but their atlas indices are not runtime cells.
-
-### `packed-frame-undercount` (info)
-
-runtime packs more frames than the manifest inventories
-
-Manifest cells on runtime-packed sheets: 5951; current runtime packed frames: 6443; difference: +492 (humanoid +464, wildlife +28). The extra frames are head/hair/hat/tool walk variants and the four-frame wildlife gait.
+humanoid_parts is 64x16 (1024 capacity, 963 used): body 0..767, heads 768..787, hair 788..799, tools 800..927, hats 928..939, age 940..942, garments 943..958, disasters 959..962. wildlife is 14x4 (56 capacity, 56 used), species cell = species_index * 4 + frame. 259 non-alias humanoid-sheet entries (883 design slots) and 14 wildlife entries address valid runtime cells; 0 stale humanoid and 0 stale wildlife entries.
 
 | Sheet | Manifest grid | Manifest used | Runtime grid | Runtime used |
 |---|---:|---:|---:|---:|
-| `humanoid_parts` | 51x16 (816 capacity) | 499 | 64x16 (1024 capacity) | 963 |
-| `wildlife` | 8x4 (32 capacity) | 28 | 14x4 (56 capacity) | 56 |
+| `humanoid_parts` | 64x16 (1024 capacity) | 963 | 64x16 (1024 capacity) | 963 |
+| `wildlife` | 14x4 (56 capacity) | 56 | 14x4 (56 capacity) | 56 |
 
-Only these two sheets drift. `building_variants` (32x36), `construction_stages` (48x46), `remnants` (32x67), `fire` (8x6) and `ground_details` (16x4) match the Rust constants exactly.
+The `humanoid_parts` and `wildlife` grids match the Rust constants exactly, as do `building_variants` (32x36), `construction_stages` (48x46), `remnants` (32x67), `fire` (8x6) and `ground_details` (16x4).
 
 ## Threshold and reproduction
 
-The enforced threshold is **98.00% implemented design slots**. The current value is **98.47%** (6183 of 6279 slots). The test fails if coverage drops below the threshold, if a manifest id/category/sheet/range is invalid, if summary totals drift, or if the committed report is stale.
+The enforced threshold is **98.00% implemented design slots**. The current value is **98.57%** (6595 of 6691 slots). The test fails if coverage drops below the threshold, if a manifest id/category/sheet/range is invalid, if summary totals drift, or if the committed report is stale.
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File scripts\design_coverage.ps1
@@ -226,7 +208,7 @@ The audit checks: unique ids; known categories and sources; known sheets and cel
 ## Known limitations
 
 - The audit proves a generator and slot budget exist; it does not judge whether a sprite reads well at 8-14 px.
-- `exists` is a packed-sheet claim. The two humanoid/wildlife drifts above must be fixed before treating those `atlas_index` values as renderer coordinates.
+- `exists` is a packed-sheet claim. Non-alias `atlas_index` values are verified against the packed runtime grids; the 91 `missing` entries remain reserved design slots.
 - The 91 missing entries are honest reservations. The report does not invent art, alias livestock to wildlife, or count the 3 sample importer PNGs as completion.
 - No production external PNG import has happened; the procedural atlases remain the only shipped sprite source.
 

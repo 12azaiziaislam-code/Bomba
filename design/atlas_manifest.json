@@ -4,18 +4,18 @@
   "description": "Mechanical design inventory for the 5000+ asset upgrade. One entry per art slot; alias_of entries reuse a shared slot.",
   "summary": {
     "entry_count": 5938,
-    "slot_count": 6279,
+    "slot_count": 6691,
     "alias_entry_count": 13,
     "category_count": 14,
     "sheet_count": 20,
     "categories": {
       "character": {
         "entries": 235,
-        "slots": 427
+        "slots": 811
       },
       "animal": {
         "entries": 19,
-        "slots": 38
+        "slots": 66
       },
       "building": {
         "entries": 1068,
@@ -69,11 +69,11 @@
     "statuses": {
       "procedural": {
         "entries": 151,
-        "slots": 260
+        "slots": 288
       },
       "exists": {
         "entries": 5696,
-        "slots": 5923
+        "slots": 6307
       },
       "missing": {
         "entries": 91,
@@ -114,8 +114,8 @@
         "capacity": 64
       },
       "humanoid_parts": {
-        "used": 499,
-        "capacity": 816
+        "used": 963,
+        "capacity": 1024
       },
       "livestock_planned": {
         "used": 10,
@@ -158,8 +158,8 @@
         "capacity": 64
       },
       "wildlife": {
-        "used": 28,
-        "capacity": 32
+        "used": 56,
+        "capacity": 56
       }
     }
   },
@@ -290,14 +290,14 @@
         20,
         24
       ],
-      "cols": 51,
+      "cols": 64,
       "rows": 16,
-      "capacity": 816,
-      "used": 499,
-      "free": 317,
+      "capacity": 1024,
+      "used": 963,
+      "free": 61,
       "status": "exists",
       "texture": "packed_humanoid_parts",
-      "note": "Body/outfit 384 + heads 12 + hair 8 + tools 64 + hats 8 + outfit tail 23."
+      "note": "Body/outfit 0..768 (192 outfits x 4 walk frames), heads 768..788, hair 788..800, tools 800..928, hats 928..940, age/garment/disaster 940..963."
     },
     {
       "name": "livestock_planned",
@@ -455,14 +455,14 @@
         18,
         16
       ],
-      "cols": 8,
+      "cols": 14,
       "rows": 4,
-      "capacity": 32,
-      "used": 28,
-      "free": 4,
-      "status": "unpacked",
-      "texture": "w_{species}_{frame}",
-      "note": "Logical sheet. One 18x16 texture per species/frame today; packing is a future optimisation."
+      "capacity": 56,
+      "used": 56,
+      "free": 0,
+      "status": "exists",
+      "texture": "packed_wildlife_gait",
+      "note": "Packed 14 x 4 gait sheet: 14 species x 4 frames; cell = species_index * 4 + frame."
     }
   ],
   "entries": [
@@ -473,12 +473,12 @@
         16,
         22
       ],
-      "frames": 2,
+      "frames": 4,
       "sheet": "humanoid_parts",
       "atlas_index": 0,
       "status": "exists",
       "source": "src/ui/pixel_sprites.rs::humanoid_body",
-      "notes": "era_tier=0 (TechEra::StoneAndFire); walk frames 0..1; outfit_index=0"
+      "notes": "era_tier=0 (TechEra::StoneAndFire); walk frames 0..3; outfit_index=0"
     },
     {
       "id": "character/outfit/stone_and_fire/timberland/forager/comfortable",
@@ -487,12 +487,12 @@
         16,
         22
       ],
-      "frames": 2,
+      "frames": 4,
       "sheet": "humanoid_parts",
-      "atlas_index": 2,
+      "atlas_index": 4,
       "status": "exists",
       "source": "src/ui/pixel_sprites.rs::humanoid_body",
-      "notes": "era_tier=0 (TechEra::StoneAndFire); walk frames 0..1; outfit_index=1"
+      "notes": "era_tier=0 (TechEra::StoneAndFire); walk frames 0..3; outfit_index=1"
     },
     {
       "id": "character/outfit/stone_and_fire/timberland/forager/wealthy",
@@ -501,12 +501,12 @@
         16,
         22
       ],
-      "frames": 2,
+      "frames": 4,
       "sheet": "humanoid_parts",
-      "atlas_index": 4,
+      "atlas_index": 8,
       "status": "exists",
       "source": "src/ui/pixel_sprites.rs::humanoid_body",
-      "notes": "era_tier=0 (TechEra::StoneAndFire); walk frames 0..1; outfit_index=2"
+      "notes": "era_tier=0 (TechEra::StoneAndFire); walk frames 0..3; outfit_index=2"
     },
     {
       "id": "character/outfit/stone_and_fire/timberland/builder/humble",
@@ -515,12 +515,12 @@
         16,
         22
       ],
-      "frames": 2,
+      "frames": 4,
       "sheet": "humanoid_parts",
-      "atlas_index": 6,
+      "atlas_index": 12,
       "status": "exists",
       "source": "src/ui/pixel_sprites.rs::humanoid_body",
-      "notes": "era_tier=0 (TechEra::StoneAndFire); walk frames 0..1; outfit_index=3"
+      "notes": "era_tier=0 (TechEra::StoneAndFire); walk frames 0..3; outfit_index=3"
     },
     {
       "id": "character/outfit/stone_and_fire/timberland/builder/comfortable",
@@ -529,12 +529,12 @@
         16,
         22
       ],
-      "frames": 2,
+      "frames": 4,
       "sheet": "humanoid_parts",
-      "atlas_index": 8,
+      "atlas_index": 16,
       "status": "exists",
       "source": "src/ui/pixel_sprites.rs::humanoid_body",
-      "notes": "era_tier=0 (TechEra::StoneAndFire); walk frames 0..1; outfit_index=4"
+      "notes": "era_tier=0 (TechEra::StoneAndFire); walk frames 0..3; outfit_index=4"
     },
     {
       "id": "character/outfit/stone_and_fire/timberland/builder/wealthy",
@@ -543,12 +543,12 @@
         16,
         22
       ],
-      "frames": 2,
+      "frames": 4,
       "sheet": "humanoid_parts",
-      "atlas_index": 10,
+      "atlas_index": 20,
       "status": "exists",
       "source": "src/ui/pixel_sprites.rs::humanoid_body",
-      "notes": "era_tier=0 (TechEra::StoneAndFire); walk frames 0..1; outfit_index=5"
+      "notes": "era_tier=0 (TechEra::StoneAndFire); walk frames 0..3; outfit_index=5"
     },
     {
       "id": "character/outfit/stone_and_fire/timberland/scholar/humble",
@@ -557,12 +557,12 @@
         16,
         22
       ],
-      "frames": 2,
+      "frames": 4,
       "sheet": "humanoid_parts",
-      "atlas_index": 12,
+      "atlas_index": 24,
       "status": "exists",
       "source": "src/ui/pixel_sprites.rs::humanoid_body",
-      "notes": "era_tier=0 (TechEra::StoneAndFire); walk frames 0..1; outfit_index=6"
+      "notes": "era_tier=0 (TechEra::StoneAndFire); walk frames 0..3; outfit_index=6"
     },
     {
       "id": "character/outfit/stone_and_fire/timberland/scholar/comfortable",
@@ -571,12 +571,12 @@
         16,
         22
       ],
-      "frames": 2,
+      "frames": 4,
       "sheet": "humanoid_parts",
-      "atlas_index": 14,
+      "atlas_index": 28,
       "status": "exists",
       "source": "src/ui/pixel_sprites.rs::humanoid_body",
-      "notes": "era_tier=0 (TechEra::StoneAndFire); walk frames 0..1; outfit_index=7"
+      "notes": "era_tier=0 (TechEra::StoneAndFire); walk frames 0..3; outfit_index=7"
     },
     {
       "id": "character/outfit/stone_and_fire/timberland/scholar/wealthy",
@@ -585,12 +585,12 @@
         16,
         22
       ],
-      "frames": 2,
+      "frames": 4,
       "sheet": "humanoid_parts",
-      "atlas_index": 16,
+      "atlas_index": 32,
       "status": "exists",
       "source": "src/ui/pixel_sprites.rs::humanoid_body",
-      "notes": "era_tier=0 (TechEra::StoneAndFire); walk frames 0..1; outfit_index=8"
+      "notes": "era_tier=0 (TechEra::StoneAndFire); walk frames 0..3; outfit_index=8"
     },
     {
       "id": "character/outfit/stone_and_fire/timberland/healer/humble",
@@ -599,12 +599,12 @@
         16,
         22
       ],
-      "frames": 2,
+      "frames": 4,
       "sheet": "humanoid_parts",
-      "atlas_index": 18,
+      "atlas_index": 36,
       "status": "exists",
       "source": "src/ui/pixel_sprites.rs::humanoid_body",
-      "notes": "era_tier=0 (TechEra::StoneAndFire); walk frames 0..1; outfit_index=9"
+      "notes": "era_tier=0 (TechEra::StoneAndFire); walk frames 0..3; outfit_index=9"
     },
     {
       "id": "character/outfit/stone_and_fire/timberland/healer/comfortable",
@@ -613,12 +613,12 @@
         16,
         22
       ],
-      "frames": 2,
+      "frames": 4,
       "sheet": "humanoid_parts",
-      "atlas_index": 20,
+      "atlas_index": 40,
       "status": "exists",
       "source": "src/ui/pixel_sprites.rs::humanoid_body",
-      "notes": "era_tier=0 (TechEra::StoneAndFire); walk frames 0..1; outfit_index=10"
+      "notes": "era_tier=0 (TechEra::StoneAndFire); walk frames 0..3; outfit_index=10"
     },
     {
       "id": "character/outfit/stone_and_fire/timberland/healer/wealthy",
@@ -627,12 +627,12 @@
         16,
         22
       ],
-      "frames": 2,
+      "frames": 4,
       "sheet": "humanoid_parts",
-      "atlas_index": 22,
+      "atlas_index": 44,
       "status": "exists",
       "source": "src/ui/pixel_sprites.rs::humanoid_body",
-      "notes": "era_tier=0 (TechEra::StoneAndFire); walk frames 0..1; outfit_index=11"
+      "notes": "era_tier=0 (TechEra::StoneAndFire); walk frames 0..3; outfit_index=11"
     },
     {
       "id": "character/outfit/stone_and_fire/sunstone/forager/humble",
@@ -641,12 +641,12 @@
         16,
         22
       ],
-      "frames": 2,
+      "frames": 4,
       "sheet": "humanoid_parts",
-      "atlas_index": 24,
+      "atlas_index": 48,
       "status": "exists",
       "source": "src/ui/pixel_sprites.rs::humanoid_body",
-      "notes": "era_tier=0 (TechEra::StoneAndFire); walk frames 0..1; outfit_index=12"
+      "notes": "era_tier=0 (TechEra::StoneAndFire); walk frames 0..3; outfit_index=12"
     },
     {
       "id": "character/outfit/stone_and_fire/sunstone/forager/comfortable",
@@ -655,12 +655,12 @@
         16,
         22
       ],
-      "frames": 2,
+      "frames": 4,
       "sheet": "humanoid_parts",
-      "atlas_index": 26,
+      "atlas_index": 52,
       "status": "exists",
       "source": "src/ui/pixel_sprites.rs::humanoid_body",
-      "notes": "era_tier=0 (TechEra::StoneAndFire); walk frames 0..1; outfit_index=13"
+      "notes": "era_tier=0 (TechEra::StoneAndFire); walk frames 0..3; outfit_index=13"
     },
     {
       "id": "character/outfit/stone_and_fire/sunstone/forager/wealthy",
@@ -669,12 +669,12 @@
         16,
         22
       ],
-      "frames": 2,
+      "frames": 4,
       "sheet": "humanoid_parts",
-      "atlas_index": 28,
+      "atlas_index": 56,
       "status": "exists",
       "source": "src/ui/pixel_sprites.rs::humanoid_body",
-      "notes": "era_tier=0 (TechEra::StoneAndFire); walk frames 0..1; outfit_index=14"
+      "notes": "era_tier=0 (TechEra::StoneAndFire); walk frames 0..3; outfit_index=14"
     },
     {
       "id": "character/outfit/stone_and_fire/sunstone/builder/humble",
@@ -683,12 +683,12 @@
         16,
         22
       ],
-      "frames": 2,
+      "frames": 4,
       "sheet": "humanoid_parts",
-      "atlas_index": 30,
+      "atlas_index": 60,
       "status": "exists",
       "source": "src/ui/pixel_sprites.rs::humanoid_body",
-      "notes": "era_tier=0 (TechEra::StoneAndFire); walk frames 0..1; outfit_index=15"
+      "notes": "era_tier=0 (TechEra::StoneAndFire); walk frames 0..3; outfit_index=15"
     },
     {
       "id": "character/outfit/stone_and_fire/sunstone/builder/comfortable",
@@ -697,12 +697,12 @@
         16,
         22
       ],
-      "frames": 2,
+      "frames": 4,
       "sheet": "humanoid_parts",
-      "atlas_index": 32,
+      "atlas_index": 64,
       "status": "exists",
       "source": "src/ui/pixel_sprites.rs::humanoid_body",
-      "notes": "era_tier=0 (TechEra::StoneAndFire); walk frames 0..1; outfit_index=16"
+      "notes": "era_tier=0 (TechEra::StoneAndFire); walk frames 0..3; outfit_index=16"
     },
     {
       "id": "character/outfit/stone_and_fire/sunstone/builder/wealthy",
@@ -711,12 +711,12 @@
         16,
         22
       ],
-      "frames": 2,
+      "frames": 4,
       "sheet": "humanoid_parts",
-      "atlas_index": 34,
+      "atlas_index": 68,
       "status": "exists",
       "source": "src/ui/pixel_sprites.rs::humanoid_body",
-      "notes": "era_tier=0 (TechEra::StoneAndFire); walk frames 0..1; outfit_index=17"
+      "notes": "era_tier=0 (TechEra::StoneAndFire); walk frames 0..3; outfit_index=17"
     },
     {
       "id": "character/outfit/stone_and_fire/sunstone/scholar/humble",
@@ -725,12 +725,12 @@
         16,
         22
       ],
-      "frames": 2,
+      "frames": 4,
       "sheet": "humanoid_parts",
-      "atlas_index": 36,
+      "atlas_index": 72,
       "status": "exists",
       "source": "src/ui/pixel_sprites.rs::humanoid_body",
-      "notes": "era_tier=0 (TechEra::StoneAndFire); walk frames 0..1; outfit_index=18"
+      "notes": "era_tier=0 (TechEra::StoneAndFire); walk frames 0..3; outfit_index=18"
     },
     {
       "id": "character/outfit/stone_and_fire/sunstone/scholar/comfortable",
@@ -739,12 +739,12 @@
         16,
         22
       ],
-      "frames": 2,
+      "frames": 4,
       "sheet": "humanoid_parts",
-      "atlas_index": 38,
+      "atlas_index": 76,
       "status": "exists",
       "source": "src/ui/pixel_sprites.rs::humanoid_body",
-      "notes": "era_tier=0 (TechEra::StoneAndFire); walk frames 0..1; outfit_index=19"
+      "notes": "era_tier=0 (TechEra::StoneAndFire); walk frames 0..3; outfit_index=19"
     },
     {
       "id": "character/outfit/stone_and_fire/sunstone/scholar/wealthy",
@@ -753,12 +753,12 @@
         16,
         22
       ],
-      "frames": 2,
+      "frames": 4,
       "sheet": "humanoid_parts",
-      "atlas_index": 40,
+      "atlas_index": 80,
       "status": "exists",
       "source": "src/ui/pixel_sprites.rs::humanoid_body",
-      "notes": "era_tier=0 (TechEra::StoneAndFire); walk frames 0..1; outfit_index=20"
+      "notes": "era_tier=0 (TechEra::StoneAndFire); walk frames 0..3; outfit_index=20"
     },
     {
       "id": "character/outfit/stone_and_fire/sunstone/healer/humble",
@@ -767,12 +767,12 @@
         16,
         22
       ],
-      "frames": 2,
+      "frames": 4,
       "sheet": "humanoid_parts",
-      "atlas_index": 42,
+      "atlas_index": 84,
       "status": "exists",
       "source": "src/ui/pixel_sprites.rs::humanoid_body",
-      "notes": "era_tier=0 (TechEra::StoneAndFire); walk frames 0..1; outfit_index=21"
+      "notes": "era_tier=0 (TechEra::StoneAndFire); walk frames 0..3; outfit_index=21"
     },
     {
       "id": "character/outfit/stone_and_fire/sunstone/healer/comfortable",
@@ -781,12 +781,12 @@
         16,
         22
       ],
-      "frames": 2,
+      "frames": 4,
       "sheet": "humanoid_parts",
-      "atlas_index": 44,
+      "atlas_index": 88,
       "status": "exists",
       "source": "src/ui/pixel_sprites.rs::humanoid_body",
-      "notes": "era_tier=0 (TechEra::StoneAndFire); walk frames 0..1; outfit_index=22"
+      "notes": "era_tier=0 (TechEra::StoneAndFire); walk frames 0..3; outfit_index=22"
     },
     {
       "id": "character/outfit/stone_and_fire/sunstone/healer/wealthy",
@@ -795,12 +795,12 @@
         16,
         22
       ],
-      "frames": 2,
+      "frames": 4,
       "sheet": "humanoid_parts",
-      "atlas_index": 46,
+      "atlas_index": 92,
       "status": "exists",
       "source": "src/ui/pixel_sprites.rs::humanoid_body",
-      "notes": "era_tier=0 (TechEra::StoneAndFire); walk frames 0..1; outfit_index=23"
+      "notes": "era_tier=0 (TechEra::StoneAndFire); walk frames 0..3; outfit_index=23"
     },
     {
       "id": "character/outfit/stone_and_fire/verdant/forager/humble",
@@ -809,12 +809,12 @@
         16,
         22
       ],
-      "frames": 2,
+      "frames": 4,
       "sheet": "humanoid_parts",
-      "atlas_index": 48,
+      "atlas_index": 96,
       "status": "exists",
       "source": "src/ui/pixel_sprites.rs::humanoid_body",
-      "notes": "era_tier=0 (TechEra::StoneAndFire); walk frames 0..1; outfit_index=24"
+      "notes": "era_tier=0 (TechEra::StoneAndFire); walk frames 0..3; outfit_index=24"
     },
     {
       "id": "character/outfit/stone_and_fire/verdant/forager/comfortable",
@@ -823,12 +823,12 @@
         16,
         22
       ],
-      "frames": 2,
+      "frames": 4,
       "sheet": "humanoid_parts",
-      "atlas_index": 50,
+      "atlas_index": 100,
       "status": "exists",
       "source": "src/ui/pixel_sprites.rs::humanoid_body",
-      "notes": "era_tier=0 (TechEra::StoneAndFire); walk frames 0..1; outfit_index=25"
+      "notes": "era_tier=0 (TechEra::StoneAndFire); walk frames 0..3; outfit_index=25"
     },
     {
       "id": "character/outfit/stone_and_fire/verdant/forager/wealthy",
@@ -837,12 +837,12 @@
         16,
         22
       ],
-      "frames": 2,
+      "frames": 4,
       "sheet": "humanoid_parts",
-      "atlas_index": 52,
+      "atlas_index": 104,
       "status": "exists",
       "source": "src/ui/pixel_sprites.rs::humanoid_body",
-      "notes": "era_tier=0 (TechEra::StoneAndFire); walk frames 0..1; outfit_index=26"
+      "notes": "era_tier=0 (TechEra::StoneAndFire); walk frames 0..3; outfit_index=26"
     },
     {
       "id": "character/outfit/stone_and_fire/verdant/builder/humble",
@@ -851,12 +851,12 @@
         16,
         22
       ],
-      "frames": 2,
+      "frames": 4,
       "sheet": "humanoid_parts",
-      "atlas_index": 54,
+      "atlas_index": 108,
       "status": "exists",
       "source": "src/ui/pixel_sprites.rs::humanoid_body",
-      "notes": "era_tier=0 (TechEra::StoneAndFire); walk frames 0..1; outfit_index=27"
+      "notes": "era_tier=0 (TechEra::StoneAndFire); walk frames 0..3; outfit_index=27"
     },
     {
       "id": "character/outfit/stone_and_fire/verdant/builder/comfortable",
@@ -865,12 +865,12 @@
         16,
         22
       ],
-      "frames": 2,
+      "frames": 4,
       "sheet": "humanoid_parts",
-      "atlas_index": 56,
+      "atlas_index": 112,
       "status": "exists",
       "source": "src/ui/pixel_sprites.rs::humanoid_body",
-      "notes": "era_tier=0 (TechEra::StoneAndFire); walk frames 0..1; outfit_index=28"
+      "notes": "era_tier=0 (TechEra::StoneAndFire); walk frames 0..3; outfit_index=28"
     },
     {
       "id": "character/outfit/stone_and_fire/verdant/builder/wealthy",
@@ -879,12 +879,12 @@
         16,
         22
       ],
-      "frames": 2,
+      "frames": 4,
       "sheet": "humanoid_parts",
-      "atlas_index": 58,
+      "atlas_index": 116,
       "status": "exists",
       "source": "src/ui/pixel_sprites.rs::humanoid_body",
-      "notes": "era_tier=0 (TechEra::StoneAndFire); walk frames 0..1; outfit_index=29"
+      "notes": "era_tier=0 (TechEra::StoneAndFire); walk frames 0..3; outfit_index=29"
     },
     {
       "id": "character/outfit/stone_and_fire/verdant/scholar/humble",
@@ -893,12 +893,12 @@
         16,
         22
       ],
-      "frames": 2,
+      "frames": 4,
       "sheet": "humanoid_parts",
-      "atlas_index": 60,
+      "atlas_index": 120,
       "status": "exists",
       "source": "src/ui/pixel_sprites.rs::humanoid_body",
-      "notes": "era_tier=0 (TechEra::StoneAndFire); walk frames 0..1; outfit_index=30"
+      "notes": "era_tier=0 (TechEra::StoneAndFire); walk frames 0..3; outfit_index=30"
     },
     {
       "id": "character/outfit/stone_and_fire/verdant/scholar/comfortable",
@@ -907,12 +907,12 @@
         16,
         22
       ],
-      "frames": 2,
+      "frames": 4,
       "sheet": "humanoid_parts",
-      "atlas_index": 62,
+      "atlas_index": 124,
       "status": "exists",
       "source": "src/ui/pixel_sprites.rs::humanoid_body",
-      "notes": "era_tier=0 (TechEra::StoneAndFire); walk frames 0..1; outfit_index=31"
+      "notes": "era_tier=0 (TechEra::StoneAndFire); walk frames 0..3; outfit_index=31"
     },
     {
       "id": "character/outfit/stone_and_fire/verdant/scholar/wealthy",
@@ -921,12 +921,12 @@
         16,
         22
       ],
-      "frames": 2,
+      "frames": 4,
       "sheet": "humanoid_parts",
-      "atlas_index": 64,
+      "atlas_index": 128,
       "status": "exists",
       "source": "src/ui/pixel_sprites.rs::humanoid_body",
-      "notes": "era_tier=0 (TechEra::StoneAndFire); walk frames 0..1; outfit_index=32"
+      "notes": "era_tier=0 (TechEra::StoneAndFire); walk frames 0..3; outfit_index=32"
     },
     {
       "id": "character/outfit/stone_and_fire/verdant/healer/humble",
@@ -935,12 +935,12 @@
         16,
         22
       ],
-      "frames": 2,
+      "frames": 4,
       "sheet": "humanoid_parts",
-      "atlas_index": 66,
+      "atlas_index": 132,
       "status": "exists",
       "source": "src/ui/pixel_sprites.rs::humanoid_body",
-      "notes": "era_tier=0 (TechEra::StoneAndFire); walk frames 0..1; outfit_index=33"
+      "notes": "era_tier=0 (TechEra::StoneAndFire); walk frames 0..3; outfit_index=33"
     },
     {
       "id": "character/outfit/stone_and_fire/verdant/healer/comfortable",
@@ -949,12 +949,12 @@
         16,
         22
       ],
-      "frames": 2,
+      "frames": 4,
       "sheet": "humanoid_parts",
-      "atlas_index": 68,
+      "atlas_index": 136,
       "status": "exists",
       "source": "src/ui/pixel_sprites.rs::humanoid_body",
-      "notes": "era_tier=0 (TechEra::StoneAndFire); walk frames 0..1; outfit_index=34"
+      "notes": "era_tier=0 (TechEra::StoneAndFire); walk frames 0..3; outfit_index=34"
     },
     {
       "id": "character/outfit/stone_and_fire/verdant/healer/wealthy",
@@ -963,12 +963,12 @@
         16,
         22
       ],
-      "frames": 2,
+      "frames": 4,
       "sheet": "humanoid_parts",
-      "atlas_index": 70,
+      "atlas_index": 140,
       "status": "exists",
       "source": "src/ui/pixel_sprites.rs::humanoid_body",
-      "notes": "era_tier=0 (TechEra::StoneAndFire); walk frames 0..1; outfit_index=35"
+      "notes": "era_tier=0 (TechEra::StoneAndFire); walk frames 0..3; outfit_index=35"
     },
     {
       "id": "character/outfit/stone_and_fire/highland/forager/humble",
@@ -977,12 +977,12 @@
         16,
         22
       ],
-      "frames": 2,
+      "frames": 4,
       "sheet": "humanoid_parts",
-      "atlas_index": 72,
+      "atlas_index": 144,
       "status": "exists",
       "source": "src/ui/pixel_sprites.rs::humanoid_body",
-      "notes": "era_tier=0 (TechEra::StoneAndFire); walk frames 0..1; outfit_index=36"
+      "notes": "era_tier=0 (TechEra::StoneAndFire); walk frames 0..3; outfit_index=36"
     },
     {
       "id": "character/outfit/stone_and_fire/highland/forager/comfortable",
@@ -991,12 +991,12 @@
         16,
         22
       ],
-      "frames": 2,
+      "frames": 4,
       "sheet": "humanoid_parts",
-      "atlas_index": 74,
+      "atlas_index": 148,
       "status": "exists",
       "source": "src/ui/pixel_sprites.rs::humanoid_body",
-      "notes": "era_tier=0 (TechEra::StoneAndFire); walk frames 0..1; outfit_index=37"
+      "notes": "era_tier=0 (TechEra::StoneAndFire); walk frames 0..3; outfit_index=37"
     },
     {
       "id": "character/outfit/stone_and_fire/highland/forager/wealthy",
@@ -1005,12 +1005,12 @@
         16,
         22
       ],
-      "frames": 2,
+      "frames": 4,
       "sheet": "humanoid_parts",
-      "atlas_index": 76,
+      "atlas_index": 152,
       "status": "exists",
       "source": "src/ui/pixel_sprites.rs::humanoid_body",
-      "notes": "era_tier=0 (TechEra::StoneAndFire); walk frames 0..1; outfit_index=38"
+      "notes": "era_tier=0 (TechEra::StoneAndFire); walk frames 0..3; outfit_index=38"
     },
     {
       "id": "character/outfit/stone_and_fire/highland/builder/humble",
@@ -1019,12 +1019,12 @@
         16,
         22
       ],
-      "frames": 2,
+      "frames": 4,
       "sheet": "humanoid_parts",
-      "atlas_index": 78,
+      "atlas_index": 156,
       "status": "exists",
       "source": "src/ui/pixel_sprites.rs::humanoid_body",
-      "notes": "era_tier=0 (TechEra::StoneAndFire); walk frames 0..1; outfit_index=39"
+      "notes": "era_tier=0 (TechEra::StoneAndFire); walk frames 0..3; outfit_index=39"
     },
     {
       "id": "character/outfit/stone_and_fire/highland/builder/comfortable",
@@ -1033,12 +1033,12 @@
         16,
         22
       ],
-      "frames": 2,
+      "frames": 4,
       "sheet": "humanoid_parts",
-      "atlas_index": 80,
+      "atlas_index": 160,
       "status": "exists",
       "source": "src/ui/pixel_sprites.rs::humanoid_body",
-      "notes": "era_tier=0 (TechEra::StoneAndFire); walk frames 0..1; outfit_index=40"
+      "notes": "era_tier=0 (TechEra::StoneAndFire); walk frames 0..3; outfit_index=40"
     },
     {
       "id": "character/outfit/stone_and_fire/highland/builder/wealthy",
@@ -1047,12 +1047,12 @@
         16,
         22
       ],
-      "frames": 2,
+      "frames": 4,
       "sheet": "humanoid_parts",
-      "atlas_index": 82,
+      "atlas_index": 164,
       "status": "exists",
       "source": "src/ui/pixel_sprites.rs::humanoid_body",
-      "notes": "era_tier=0 (TechEra::StoneAndFire); walk frames 0..1; outfit_index=41"
+      "notes": "era_tier=0 (TechEra::StoneAndFire); walk frames 0..3; outfit_index=41"
     },
     {
       "id": "character/outfit/stone_and_fire/highland/scholar/humble",
@@ -1061,12 +1061,12 @@
         16,
         22
       ],
-      "frames": 2,
+      "frames": 4,
       "sheet": "humanoid_parts",
-      "atlas_index": 84,
+      "atlas_index": 168,
       "status": "exists",
       "source": "src/ui/pixel_sprites.rs::humanoid_body",
-      "notes": "era_tier=0 (TechEra::StoneAndFire); walk frames 0..1; outfit_index=42"
+      "notes": "era_tier=0 (TechEra::StoneAndFire); walk frames 0..3; outfit_index=42"
     },
     {
       "id": "character/outfit/stone_and_fire/highland/scholar/comfortable",
@@ -1075,12 +1075,12 @@
         16,
         22
       ],
-      "frames": 2,
+      "frames": 4,
       "sheet": "humanoid_parts",
-      "atlas_index": 86,
+      "atlas_index": 172,
       "status": "exists",
       "source": "src/ui/pixel_sprites.rs::humanoid_body",
-      "notes": "era_tier=0 (TechEra::StoneAndFire); walk frames 0..1; outfit_index=43"
+      "notes": "era_tier=0 (TechEra::StoneAndFire); walk frames 0..3; outfit_index=43"
     },
     {
       "id": "character/outfit/stone_and_fire/highland/scholar/wealthy",
@@ -1089,12 +1089,12 @@
         16,
         22
       ],
-      "frames": 2,
+      "frames": 4,
       "sheet": "humanoid_parts",
-      "atlas_index": 88,
+      "atlas_index": 176,
       "status": "exists",
       "source": "src/ui/pixel_sprites.rs::humanoid_body",
-      "notes": "era_tier=0 (TechEra::StoneAndFire); walk frames 0..1; outfit_index=44"
+      "notes": "era_tier=0 (TechEra::StoneAndFire); walk frames 0..3; outfit_index=44"
     },
     {
       "id": "character/outfit/stone_and_fire/highland/healer/humble",
@@ -1103,12 +1103,12 @@
         16,
         22
       ],
-      "frames": 2,
+      "frames": 4,
       "sheet": "humanoid_parts",
-      "atlas_index": 90,
+      "atlas_index": 180,
       "status": "exists",
       "source": "src/ui/pixel_sprites.rs::humanoid_body",
-      "notes": "era_tier=0 (TechEra::StoneAndFire); walk frames 0..1; outfit_index=45"
+      "notes": "era_tier=0 (TechEra::StoneAndFire); walk frames 0..3; outfit_index=45"
     },
     {
       "id": "character/outfit/stone_and_fire/highland/healer/comfortable",
@@ -1117,12 +1117,12 @@
         16,
         22
       ],
-      "frames": 2,
+      "frames": 4,
       "sheet": "humanoid_parts",
-      "atlas_index": 92,
+      "atlas_index": 184,
       "status": "exists",
       "source": "src/ui/pixel_sprites.rs::humanoid_body",
-      "notes": "era_tier=0 (TechEra::StoneAndFire); walk frames 0..1; outfit_index=46"
+      "notes": "era_tier=0 (TechEra::StoneAndFire); walk frames 0..3; outfit_index=46"
     },
     {
       "id": "character/outfit/stone_and_fire/highland/healer/wealthy",
@@ -1131,12 +1131,12 @@
         16,
         22
       ],
-      "frames": 2,
+      "frames": 4,
       "sheet": "humanoid_parts",
-      "atlas_index": 94,
+      "atlas_index": 188,
       "status": "exists",
       "source": "src/ui/pixel_sprites.rs::humanoid_body",
-      "notes": "era_tier=0 (TechEra::StoneAndFire); walk frames 0..1; outfit_index=47"
+      "notes": "era_tier=0 (TechEra::StoneAndFire); walk frames 0..3; outfit_index=47"
     },
     {
       "id": "character/outfit/agriculture/timberland/forager/humble",
@@ -1145,12 +1145,12 @@
         16,
         22
       ],
-      "frames": 2,
+      "frames": 4,
       "sheet": "humanoid_parts",
-      "atlas_index": 96,
+      "atlas_index": 192,
       "status": "exists",
       "source": "src/ui/pixel_sprites.rs::humanoid_body",
-      "notes": "era_tier=1 (TechEra::Agriculture | TechEra::Medicine); walk frames 0..1; outfit_index=48"
+      "notes": "era_tier=1 (TechEra::Agriculture | TechEra::Medicine); walk frames 0..3; outfit_index=48"
     },
     {
       "id": "character/outfit/agriculture/timberland/forager/comfortable",
@@ -1159,12 +1159,12 @@
         16,
         22
       ],
-      "frames": 2,
+      "frames": 4,
       "sheet": "humanoid_parts",
-      "atlas_index": 98,
+      "atlas_index": 196,
       "status": "exists",
       "source": "src/ui/pixel_sprites.rs::humanoid_body",
-      "notes": "era_tier=1 (TechEra::Agriculture | TechEra::Medicine); walk frames 0..1; outfit_index=49"
+      "notes": "era_tier=1 (TechEra::Agriculture | TechEra::Medicine); walk frames 0..3; outfit_index=49"
     },
     {
       "id": "character/outfit/agriculture/timberland/forager/wealthy",
@@ -1173,12 +1173,12 @@
         16,
         22
       ],
-      "frames": 2,
+      "frames": 4,
       "sheet": "humanoid_parts",
-      "atlas_index": 100,
+      "atlas_index": 200,
       "status": "exists",
       "source": "src/ui/pixel_sprites.rs::humanoid_body",
-      "notes": "era_tier=1 (TechEra::Agriculture | TechEra::Medicine); walk frames 0..1; outfit_index=50"
+      "notes": "era_tier=1 (TechEra::Agriculture | TechEra::Medicine); walk frames 0..3; outfit_index=50"
     },
     {
       "id": "character/outfit/agriculture/timberland/builder/humble",
@@ -1187,12 +1187,12 @@
         16,
         22
       ],
-      "frames": 2,
+      "frames": 4,
       "sheet": "humanoid_parts",
-      "atlas_index": 102,
+      "atlas_index": 204,
       "status": "exists",
       "source": "src/ui/pixel_sprites.rs::humanoid_body",
-      "notes": "era_tier=1 (TechEra::Agriculture | TechEra::Medicine); walk frames 0..1; outfit_index=51"
+      "notes": "era_tier=1 (TechEra::Agriculture | TechEra::Medicine); walk frames 0..3; outfit_index=51"
     },
     {
       "id": "character/outfit/agriculture/timberland/builder/comfortable",
@@ -1201,12 +1201,12 @@
         16,
         22
       ],
-      "frames": 2,
+      "frames": 4,
       "sheet": "humanoid_parts",
-      "atlas_index": 104,
+      "atlas_index": 208,
       "status": "exists",
       "source": "src/ui/pixel_sprites.rs::humanoid_body",
-      "notes": "era_tier=1 (TechEra::Agriculture | TechEra::Medicine); walk frames 0..1; outfit_index=52"
+      "notes": "era_tier=1 (TechEra::Agriculture | TechEra::Medicine); walk frames 0..3; outfit_index=52"
     },
     {
       "id": "character/outfit/agriculture/timberland/builder/wealthy",
@@ -1215,12 +1215,12 @@
         16,
         22
       ],
-      "frames": 2,
+      "frames": 4,
       "sheet": "humanoid_parts",
-      "atlas_index": 106,
+      "atlas_index": 212,
       "status": "exists",
       "source": "src/ui/pixel_sprites.rs::humanoid_body",
-      "notes": "era_tier=1 (TechEra::Agriculture | TechEra::Medicine); walk frames 0..1; outfit_index=53"
+      "notes": "era_tier=1 (TechEra::Agriculture | TechEra::Medicine); walk frames 0..3; outfit_index=53"
     },
     {
       "id": "character/outfit/agriculture/timberland/scholar/humble",
@@ -1229,12 +1229,12 @@
         16,
         22
       ],
-      "frames": 2,
+      "frames": 4,
       "sheet": "humanoid_parts",
-      "atlas_index": 108,
+      "atlas_index": 216,
       "status": "exists",
       "source": "src/ui/pixel_sprites.rs::humanoid_body",
-      "notes": "era_tier=1 (TechEra::Agriculture | TechEra::Medicine); walk frames 0..1; outfit_index=54"
+      "notes": "era_tier=1 (TechEra::Agriculture | TechEra::Medicine); walk frames 0..3; outfit_index=54"
     },
     {
       "id": "character/outfit/agriculture/timberland/scholar/comfortable",
@@ -1243,12 +1243,12 @@
         16,
         22
       ],
-      "frames": 2,
+      "frames": 4,
       "sheet": "humanoid_parts",
-      "atlas_index": 110,
+      "atlas_index": 220,
       "status": "exists",
       "source": "src/ui/pixel_sprites.rs::humanoid_body",
-      "notes": "era_tier=1 (TechEra::Agriculture | TechEra::Medicine); walk frames 0..1; outfit_index=55"
+      "notes": "era_tier=1 (TechEra::Agriculture | TechEra::Medicine); walk frames 0..3; outfit_index=55"
     },
     {
       "id": "character/outfit/agriculture/timberland/scholar/wealthy",
@@ -1257,12 +1257,12 @@
         16,
         22
       ],
-      "frames": 2,
+      "frames": 4,
       "sheet": "humanoid_parts",
-      "atlas_index": 112,
+      "atlas_index": 224,
       "status": "exists",
       "source": "src/ui/pixel_sprites.rs::humanoid_body",
-      "notes": "era_tier=1 (TechEra::Agriculture | TechEra::Medicine); walk frames 0..1; outfit_index=56"
+      "notes": "era_tier=1 (TechEra::Agriculture | TechEra::Medicine); walk frames 0..3; outfit_index=56"
     },
     {
       "id": "character/outfit/agriculture/timberland/healer/humble",
@@ -1271,12 +1271,12 @@
         16,
         22
       ],
-      "frames": 2,
+      "frames": 4,
       "sheet": "humanoid_parts",
-      "atlas_index": 114,
+      "atlas_index": 228,
       "status": "exists",
       "source": "src/ui/pixel_sprites.rs::humanoid_body",
-      "notes": "era_tier=1 (TechEra::Agriculture | TechEra::Medicine); walk frames 0..1; outfit_index=57"
+      "notes": "era_tier=1 (TechEra::Agriculture | TechEra::Medicine); walk frames 0..3; outfit_index=57"
     },
     {
       "id": "character/outfit/agriculture/timberland/healer/comfortable",
@@ -1285,12 +1285,12 @@
         16,
         22
       ],
-      "frames": 2,
+      "frames": 4,
       "sheet": "humanoid_parts",
-      "atlas_index": 116,
+      "atlas_index": 232,
       "status": "exists",
       "source": "src/ui/pixel_sprites.rs::humanoid_body",
-      "notes": "era_tier=1 (TechEra::Agriculture | TechEra::Medicine); walk frames 0..1; outfit_index=58"
+      "notes": "era_tier=1 (TechEra::Agriculture | TechEra::Medicine); walk frames 0..3; outfit_index=58"
     },
     {
       "id": "character/outfit/agriculture/timberland/healer/wealthy",
@@ -1299,12 +1299,12 @@
         16,
         22
       ],
-      "frames": 2,
+      "frames": 4,
       "sheet": "humanoid_parts",
-      "atlas_index": 118,
+      "atlas_index": 236,
       "status": "exists",
       "source": "src/ui/pixel_sprites.rs::humanoid_body",
-      "notes": "era_tier=1 (TechEra::Agriculture | TechEra::Medicine); walk frames 0..1; outfit_index=59"
+      "notes": "era_tier=1 (TechEra::Agriculture | TechEra::Medicine); walk frames 0..3; outfit_index=59"
     },
     {
       "id": "character/outfit/agriculture/sunstone/forager/humble",
@@ -1313,12 +1313,12 @@
         16,
         22
       ],
-      "frames": 2,
+      "frames": 4,
       "sheet": "humanoid_parts",
-      "atlas_index": 120,
+      "atlas_index": 240,
       "status": "exists",
       "source": "src/ui/pixel_sprites.rs::humanoid_body",
-      "notes": "era_tier=1 (TechEra::Agriculture | TechEra::Medicine); walk frames 0..1; outfit_index=60"
+      "notes": "era_tier=1 (TechEra::Agriculture | TechEra::Medicine); walk frames 0..3; outfit_index=60"
     },
     {
       "id": "character/outfit/agriculture/sunstone/forager/comfortable",
@@ -1327,12 +1327,12 @@
         16,
         22
       ],
-      "frames": 2,
+      "frames": 4,
       "sheet": "humanoid_parts",
-      "atlas_index": 122,
+      "atlas_index": 244,
       "status": "exists",
       "source": "src/ui/pixel_sprites.rs::humanoid_body",
-      "notes": "era_tier=1 (TechEra::Agriculture | TechEra::Medicine); walk frames 0..1; outfit_index=61"
+      "notes": "era_tier=1 (TechEra::Agriculture | TechEra::Medicine); walk frames 0..3; outfit_index=61"
     },
     {
       "id": "character/outfit/agriculture/sunstone/forager/wealthy",
@@ -1341,12 +1341,12 @@
         16,
         22
       ],
-      "frames": 2,
+      "frames": 4,
       "sheet": "humanoid_parts",
-      "atlas_index": 124,
+      "atlas_index": 248,
       "status": "exists",
       "source": "src/ui/pixel_sprites.rs::humanoid_body",
-      "notes": "era_tier=1 (TechEra::Agriculture | TechEra::Medicine); walk frames 0..1; outfit_index=62"
+      "notes": "era_tier=1 (TechEra::Agriculture | TechEra::Medicine); walk frames 0..3; outfit_index=62"
     },
     {
       "id": "character/outfit/agriculture/sunstone/builder/humble",
@@ -1355,12 +1355,12 @@
         16,
         22
       ],
-      "frames": 2,
+      "frames": 4,
       "sheet": "humanoid_parts",
-      "atlas_index": 126,
+      "atlas_index": 252,
       "status": "exists",
       "source": "src/ui/pixel_sprites.rs::humanoid_body",
-      "notes": "era_tier=1 (TechEra::Agriculture | TechEra::Medicine); walk frames 0..1; outfit_index=63"
+      "notes": "era_tier=1 (TechEra::Agriculture | TechEra::Medicine); walk frames 0..3; outfit_index=63"
     },
     {
       "id": "character/outfit/agriculture/sunstone/builder/comfortable",
@@ -1369,12 +1369,12 @@
         16,
         22
       ],
-      "frames": 2,
+      "frames": 4,
       "sheet": "humanoid_parts",
-      "atlas_index": 128,
+      "atlas_index": 256,
       "status": "exists",
       "source": "src/ui/pixel_sprites.rs::humanoid_body",
-      "notes": "era_tier=1 (TechEra::Agriculture | TechEra::Medicine); walk frames 0..1; outfit_index=64"
+      "notes": "era_tier=1 (TechEra::Agriculture | TechEra::Medicine); walk frames 0..3; outfit_index=64"
     },
     {
       "id": "character/outfit/agriculture/sunstone/builder/wealthy",
@@ -1383,12 +1383,12 @@
         16,
         22
       ],
-      "frames": 2,
+      "frames": 4,
       "sheet": "humanoid_parts",
-      "atlas_index": 130,
+      "atlas_index": 260,
       "status": "exists",
       "source": "src/ui/pixel_sprites.rs::humanoid_body",
-      "notes": "era_tier=1 (TechEra::Agriculture | TechEra::Medicine); walk frames 0..1; outfit_index=65"
+      "notes": "era_tier=1 (TechEra::Agriculture | TechEra::Medicine); walk frames 0..3; outfit_index=65"
     },
     {
       "id": "character/outfit/agriculture/sunstone/scholar/humble",
@@ -1397,12 +1397,12 @@
         16,
         22
       ],
-      "frames": 2,
+      "frames": 4,
       "sheet": "humanoid_parts",
-      "atlas_index": 132,
+      "atlas_index": 264,
       "status": "exists",
       "source": "src/ui/pixel_sprites.rs::humanoid_body",
-      "notes": "era_tier=1 (TechEra::Agriculture | TechEra::Medicine); walk frames 0..1; outfit_index=66"
+      "notes": "era_tier=1 (TechEra::Agriculture | TechEra::Medicine); walk frames 0..3; outfit_index=66"
     },
     {
       "id": "character/outfit/agriculture/sunstone/scholar/comfortable",
@@ -1411,12 +1411,12 @@
         16,
         22
       ],
-      "frames": 2,
+      "frames": 4,
       "sheet": "humanoid_parts",
-      "atlas_index": 134,
+      "atlas_index": 268,
       "status": "exists",
       "source": "src/ui/pixel_sprites.rs::humanoid_body",
-      "notes": "era_tier=1 (TechEra::Agriculture | TechEra::Medicine); walk frames 0..1; outfit_index=67"
+      "notes": "era_tier=1 (TechEra::Agriculture | TechEra::Medicine); walk frames 0..3; outfit_index=67"
     },
     {
       "id": "character/outfit/agriculture/sunstone/scholar/wealthy",
@@ -1425,12 +1425,12 @@
         16,
         22
       ],
-      "frames": 2,
+      "frames": 4,
       "sheet": "humanoid_parts",
-      "atlas_index": 136,
+      "atlas_index": 272,
       "status": "exists",
       "source": "src/ui/pixel_sprites.rs::humanoid_body",
-      "notes": "era_tier=1 (TechEra::Agriculture | TechEra::Medicine); walk frames 0..1; outfit_index=68"
+      "notes": "era_tier=1 (TechEra::Agriculture | TechEra::Medicine); walk frames 0..3; outfit_index=68"
     },
     {
       "id": "character/outfit/agriculture/sunstone/healer/humble",
@@ -1439,12 +1439,12 @@
         16,
         22
       ],
-      "frames": 2,
+      "frames": 4,
       "sheet": "humanoid_parts",
-      "atlas_index": 138,
+      "atlas_index": 276,
       "status": "exists",
       "source": "src/ui/pixel_sprites.rs::humanoid_body",
-      "notes": "era_tier=1 (TechEra::Agriculture | TechEra::Medicine); walk frames 0..1; outfit_index=69"
+      "notes": "era_tier=1 (TechEra::Agriculture | TechEra::Medicine); walk frames 0..3; outfit_index=69"
     },
     {
       "id": "character/outfit/agriculture/sunstone/healer/comfortable",
@@ -1453,12 +1453,12 @@
         16,
         22
       ],
-      "frames": 2,
+      "frames": 4,
       "sheet": "humanoid_parts",
-      "atlas_index": 140,
+      "atlas_index": 280,
       "status": "exists",
       "source": "src/ui/pixel_sprites.rs::humanoid_body",
-      "notes": "era_tier=1 (TechEra::Agriculture | TechEra::Medicine); walk frames 0..1; outfit_index=70"
+      "notes": "era_tier=1 (TechEra::Agriculture | TechEra::Medicine); walk frames 0..3; outfit_index=70"
     },
     {
       "id": "character/outfit/agriculture/sunstone/healer/wealthy",
@@ -1467,12 +1467,12 @@
         16,
         22
       ],
-      "frames": 2,
+      "frames": 4,
       "sheet": "humanoid_parts",
-      "atlas_index": 142,
+      "atlas_index": 284,
       "status": "exists",
       "source": "src/ui/pixel_sprites.rs::humanoid_body",
-      "notes": "era_tier=1 (TechEra::Agriculture | TechEra::Medicine); walk frames 0..1; outfit_index=71"
+      "notes": "era_tier=1 (TechEra::Agriculture | TechEra::Medicine); walk frames 0..3; outfit_index=71"
     },
     {
       "id": "character/outfit/agriculture/verdant/forager/humble",
@@ -1481,12 +1481,12 @@
         16,
         22
       ],
-      "frames": 2,
+      "frames": 4,
       "sheet": "humanoid_parts",
-      "atlas_index": 144,
+      "atlas_index": 288,
       "status": "exists",
       "source": "src/ui/pixel_sprites.rs::humanoid_body",
-      "notes": "era_tier=1 (TechEra::Agriculture | TechEra::Medicine); walk frames 0..1; outfit_index=72"
+      "notes": "era_tier=1 (TechEra::Agriculture | TechEra::Medicine); walk frames 0..3; outfit_index=72"
     },
     {
       "id": "character/outfit/agriculture/verdant/forager/comfortable",
@@ -1495,12 +1495,12 @@
         16,
         22
       ],
-      "frames": 2,
+      "frames": 4,
       "sheet": "humanoid_parts",
-      "atlas_index": 146,
+      "atlas_index": 292,
       "status": "exists",
       "source": "src/ui/pixel_sprites.rs::humanoid_body",
-      "notes": "era_tier=1 (TechEra::Agriculture | TechEra::Medicine); walk frames 0..1; outfit_index=73"
+      "notes": "era_tier=1 (TechEra::Agriculture | TechEra::Medicine); walk frames 0..3; outfit_index=73"
     },
     {
       "id": "character/outfit/agriculture/verdant/forager/wealthy",
@@ -1509,12 +1509,12 @@
         16,
         22
       ],
-      "frames": 2,
+      "frames": 4,
       "sheet": "humanoid_parts",
-      "atlas_index": 148,
+      "atlas_index": 296,
       "status": "exists",
       "source": "src/ui/pixel_sprites.rs::humanoid_body",
-      "notes": "era_tier=1 (TechEra::Agriculture | TechEra::Medicine); walk frames 0..1; outfit_index=74"
+      "notes": "era_tier=1 (TechEra::Agriculture | TechEra::Medicine); walk frames 0..3; outfit_index=74"
     },
     {
       "id": "character/outfit/agriculture/verdant/builder/humble",
@@ -1523,12 +1523,12 @@
         16,
         22
       ],
-      "frames": 2,
+      "frames": 4,
       "sheet": "humanoid_parts",
-      "atlas_index": 150,
+      "atlas_index": 300,
       "status": "exists",
       "source": "src/ui/pixel_sprites.rs::humanoid_body",
-      "notes": "era_tier=1 (TechEra::Agriculture | TechEra::Medicine); walk frames 0..1; outfit_index=75"
+      "notes": "era_tier=1 (TechEra::Agriculture | TechEra::Medicine); walk frames 0..3; outfit_index=75"
     },
     {
       "id": "character/outfit/agriculture/verdant/builder/comfortable",
@@ -1537,12 +1537,12 @@
         16,
         22
       ],
-      "frames": 2,
+      "frames": 4,
       "sheet": "humanoid_parts",
-      "atlas_index": 152,
+      "atlas_index": 304,
       "status": "exists",
       "source": "src/ui/pixel_sprites.rs::humanoid_body",
-      "notes": "era_tier=1 (TechEra::Agriculture | TechEra::Medicine); walk frames 0..1; outfit_index=76"
+      "notes": "era_tier=1 (TechEra::Agriculture | TechEra::Medicine); walk frames 0..3; outfit_index=76"
     },
     {
       "id": "character/outfit/agriculture/verdant/builder/wealthy",
@@ -1551,12 +1551,12 @@
         16,
         22
       ],
-      "frames": 2,
+      "frames": 4,
       "sheet": "humanoid_parts",
-      "atlas_index": 154,
+      "atlas_index": 308,
       "status": "exists",
       "source": "src/ui/pixel_sprites.rs::humanoid_body",
-      "notes": "era_tier=1 (TechEra::Agriculture | TechEra::Medicine); walk frames 0..1; outfit_index=77"
+      "notes": "era_tier=1 (TechEra::Agriculture | TechEra::Medicine); walk frames 0..3; outfit_index=77"
     },
     {
       "id": "character/outfit/agriculture/verdant/scholar/humble",
@@ -1565,12 +1565,12 @@
         16,
         22
       ],
-      "frames": 2,
+      "frames": 4,
       "sheet": "humanoid_parts",
-      "atlas_index": 156,
+      "atlas_index": 312,
       "status": "exists",
       "source": "src/ui/pixel_sprites.rs::humanoid_body",
-      "notes": "era_tier=1 (TechEra::Agriculture | TechEra::Medicine); walk frames 0..1; outfit_index=78"
+      "notes": "era_tier=1 (TechEra::Agriculture | TechEra::Medicine); walk frames 0..3; outfit_index=78"
     },
     {
       "id": "character/outfit/agriculture/verdant/scholar/comfortable",
@@ -1579,12 +1579,12 @@
         16,
         22
       ],
-      "frames": 2,
+      "frames": 4,
       "sheet": "humanoid_parts",
-      "atlas_index": 158,
+      "atlas_index": 316,
       "status": "exists",
       "source": "src/ui/pixel_sprites.rs::humanoid_body",
-      "notes": "era_tier=1 (TechEra::Agriculture | TechEra::Medicine); walk frames 0..1; outfit_index=79"
+      "notes": "era_tier=1 (TechEra::Agriculture | TechEra::Medicine); walk frames 0..3; outfit_index=79"
     },
     {
       "id": "character/outfit/agriculture/verdant/scholar/wealthy",
@@ -1593,12 +1593,12 @@
         16,
         22
       ],
-      "frames": 2,
+      "frames": 4,
       "sheet": "humanoid_parts",
-      "atlas_index": 160,
+      "atlas_index": 320,
       "status": "exists",
       "source": "src/ui/pixel_sprites.rs::humanoid_body",
-      "notes": "era_tier=1 (TechEra::Agriculture | TechEra::Medicine); walk frames 0..1; outfit_index=80"
+      "notes": "era_tier=1 (TechEra::Agriculture | TechEra::Medicine); walk frames 0..3; outfit_index=80"
     },
     {
       "id": "character/outfit/agriculture/verdant/healer/humble",
@@ -1607,12 +1607,12 @@
         16,
         22
       ],
-      "frames": 2,
+      "frames": 4,
       "sheet": "humanoid_parts",
-      "atlas_index": 162,
+      "atlas_index": 324,
       "status": "exists",
       "source": "src/ui/pixel_sprites.rs::humanoid_body",
-      "notes": "era_tier=1 (TechEra::Agriculture | TechEra::Medicine); walk frames 0..1; outfit_index=81"
+      "notes": "era_tier=1 (TechEra::Agriculture | TechEra::Medicine); walk frames 0..3; outfit_index=81"
     },
     {
       "id": "character/outfit/agriculture/verdant/healer/comfortable",
@@ -1621,12 +1621,12 @@
         16,
         22
       ],
-      "frames": 2,
+      "frames": 4,
       "sheet": "humanoid_parts",
-      "atlas_index": 164,
+      "atlas_index": 328,
       "status": "exists",
       "source": "src/ui/pixel_sprites.rs::humanoid_body",
-      "notes": "era_tier=1 (TechEra::Agriculture | TechEra::Medicine); walk frames 0..1; outfit_index=82"
+      "notes": "era_tier=1 (TechEra::Agriculture | TechEra::Medicine); walk frames 0..3; outfit_index=82"
     },
     {
       "id": "character/outfit/agriculture/verdant/healer/wealthy",
@@ -1635,12 +1635,12 @@
         16,
         22
       ],
-      "frames": 2,
+      "frames": 4,
       "sheet": "humanoid_parts",
-      "atlas_index": 166,
+      "atlas_index": 332,
       "status": "exists",
       "source": "src/ui/pixel_sprites.rs::humanoid_body",
-      "notes": "era_tier=1 (TechEra::Agriculture | TechEra::Medicine); walk frames 0..1; outfit_index=83"
+      "notes": "era_tier=1 (TechEra::Agriculture | TechEra::Medicine); walk frames 0..3; outfit_index=83"
     },
     {
       "id": "character/outfit/agriculture/highland/forager/humble",
@@ -1649,12 +1649,12 @@
         16,
         22
       ],
-      "frames": 2,
+      "frames": 4,
       "sheet": "humanoid_parts",
-      "atlas_index": 168,
+      "atlas_index": 336,
       "status": "exists",
       "source": "src/ui/pixel_sprites.rs::humanoid_body",
-      "notes": "era_tier=1 (TechEra::Agriculture | TechEra::Medicine); walk frames 0..1; outfit_index=84"
+      "notes": "era_tier=1 (TechEra::Agriculture | TechEra::Medicine); walk frames 0..3; outfit_index=84"
     },
     {
       "id": "character/outfit/agriculture/highland/forager/comfortable",
@@ -1663,12 +1663,12 @@
         16,
         22
       ],
-      "frames": 2,
+      "frames": 4,
       "sheet": "humanoid_parts",
-      "atlas_index": 170,
+      "atlas_index": 340,
       "status": "exists",
       "source": "src/ui/pixel_sprites.rs::humanoid_body",
-      "notes": "era_tier=1 (TechEra::Agriculture | TechEra::Medicine); walk frames 0..1; outfit_index=85"
+      "notes": "era_tier=1 (TechEra::Agriculture | TechEra::Medicine); walk frames 0..3; outfit_index=85"
     },
     {
       "id": "character/outfit/agriculture/highland/forager/wealthy",
@@ -1677,12 +1677,12 @@
         16,
         22
       ],
-      "frames": 2,
+      "frames": 4,
       "sheet": "humanoid_parts",
-      "atlas_index": 172,
+      "atlas_index": 344,
       "status": "exists",
       "source": "src/ui/pixel_sprites.rs::humanoid_body",
-      "notes": "era_tier=1 (TechEra::Agriculture | TechEra::Medicine); walk frames 0..1; outfit_index=86"
+      "notes": "era_tier=1 (TechEra::Agriculture | TechEra::Medicine); walk frames 0..3; outfit_index=86"
     },
     {
       "id": "character/outfit/agriculture/highland/builder/humble",
@@ -1691,12 +1691,12 @@
         16,
         22
       ],
-      "frames": 2,
+      "frames": 4,
       "sheet": "humanoid_parts",
-      "atlas_index": 174,
+      "atlas_index": 348,
       "status": "exists",
       "source": "src/ui/pixel_sprites.rs::humanoid_body",
-      "notes": "era_tier=1 (TechEra::Agriculture | TechEra::Medicine); walk frames 0..1; outfit_index=87"
+      "notes": "era_tier=1 (TechEra::Agriculture | TechEra::Medicine); walk frames 0..3; outfit_index=87"
     },
     {
       "id": "character/outfit/agriculture/highland/builder/comfortable",
@@ -1705,12 +1705,12 @@
         16,
         22
       ],
-      "frames": 2,
+      "frames": 4,
       "sheet": "humanoid_parts",
-      "atlas_index": 176,
+      "atlas_index": 352,
       "status": "exists",
       "source": "src/ui/pixel_sprites.rs::humanoid_body",
-      "notes": "era_tier=1 (TechEra::Agriculture | TechEra::Medicine); walk frames 0..1; outfit_index=88"
+      "notes": "era_tier=1 (TechEra::Agriculture | TechEra::Medicine); walk frames 0..3; outfit_index=88"
     },
     {
       "id": "character/outfit/agriculture/highland/builder/wealthy",
@@ -1719,12 +1719,12 @@
         16,
         22
       ],
-      "frames": 2,
+      "frames": 4,
       "sheet": "humanoid_parts",
-      "atlas_index": 178,
+      "atlas_index": 356,
       "status": "exists",
       "source": "src/ui/pixel_sprites.rs::humanoid_body",
-      "notes": "era_tier=1 (TechEra::Agriculture | TechEra::Medicine); walk frames 0..1; outfit_index=89"
+      "notes": "era_tier=1 (TechEra::Agriculture | TechEra::Medicine); walk frames 0..3; outfit_index=89"
     },
     {
       "id": "character/outfit/agriculture/highland/scholar/humble",
@@ -1733,12 +1733,12 @@
         16,
         22
       ],
-      "frames": 2,
+      "frames": 4,
       "sheet": "humanoid_parts",
-      "atlas_index": 180,
+      "atlas_index": 360,
       "status": "exists",
       "source": "src/ui/pixel_sprites.rs::humanoid_body",
-      "notes": "era_tier=1 (TechEra::Agriculture | TechEra::Medicine); walk frames 0..1; outfit_index=90"
+      "notes": "era_tier=1 (TechEra::Agriculture | TechEra::Medicine); walk frames 0..3; outfit_index=90"
     },
     {
       "id": "character/outfit/agriculture/highland/scholar/comfortable",
@@ -1747,12 +1747,12 @@
         16,
         22
       ],
-      "frames": 2,
+      "frames": 4,
       "sheet": "humanoid_parts",
-      "atlas_index": 182,
+      "atlas_index": 364,
       "status": "exists",
       "source": "src/ui/pixel_sprites.rs::humanoid_body",
-      "notes": "era_tier=1 (TechEra::Agriculture | TechEra::Medicine); walk frames 0..1; outfit_index=91"
+      "notes": "era_tier=1 (TechEra::Agriculture | TechEra::Medicine); walk frames 0..3; outfit_index=91"
     },
     {
       "id": "character/outfit/agriculture/highland/scholar/wealthy",
@@ -1761,12 +1761,12 @@
         16,
         22
       ],
-      "frames": 2,
+      "frames": 4,
       "sheet": "humanoid_parts",
-      "atlas_index": 184,
+      "atlas_index": 368,
       "status": "exists",
       "source": "src/ui/pixel_sprites.rs::humanoid_body",
-      "notes": "era_tier=1 (TechEra::Agriculture | TechEra::Medicine); walk frames 0..1; outfit_index=92"
+      "notes": "era_tier=1 (TechEra::Agriculture | TechEra::Medicine); walk frames 0..3; outfit_index=92"
     },
     {
       "id": "character/outfit/agriculture/highland/healer/humble",
@@ -1775,12 +1775,12 @@
         16,
         22
       ],
-      "frames": 2,
+      "frames": 4,
       "sheet": "humanoid_parts",
-      "atlas_index": 186,
+      "atlas_index": 372,
       "status": "exists",
       "source": "src/ui/pixel_sprites.rs::humanoid_body",
-      "notes": "era_tier=1 (TechEra::Agriculture | TechEra::Medicine); walk frames 0..1; outfit_index=93"
+      "notes": "era_tier=1 (TechEra::Agriculture | TechEra::Medicine); walk frames 0..3; outfit_index=93"
     },
     {
       "id": "character/outfit/agriculture/highland/healer/comfortable",
@@ -1789,12 +1789,12 @@
         16,
         22
       ],
-      "frames": 2,
+      "frames": 4,
       "sheet": "humanoid_parts",
-      "atlas_index": 188,
+      "atlas_index": 376,
       "status": "exists",
       "source": "src/ui/pixel_sprites.rs::humanoid_body",
-      "notes": "era_tier=1 (TechEra::Agriculture | TechEra::Medicine); walk frames 0..1; outfit_index=94"
+      "notes": "era_tier=1 (TechEra::Agriculture | TechEra::Medicine); walk frames 0..3; outfit_index=94"
     },
     {
       "id": "character/outfit/agriculture/highland/healer/wealthy",
@@ -1803,12 +1803,12 @@
         16,
         22
       ],
-      "frames": 2,
+      "frames": 4,
       "sheet": "humanoid_parts",
-      "atlas_index": 190,
+      "atlas_index": 380,
       "status": "exists",
       "source": "src/ui/pixel_sprites.rs::humanoid_body",
-      "notes": "era_tier=1 (TechEra::Agriculture | TechEra::Medicine); walk frames 0..1; outfit_index=95"
+      "notes": "era_tier=1 (TechEra::Agriculture | TechEra::Medicine); walk frames 0..3; outfit_index=95"
     },
     {
       "id": "character/outfit/metallurgy/timberland/forager/humble",
@@ -1817,12 +1817,12 @@
         16,
         22
       ],
-      "frames": 2,
+      "frames": 4,
       "sheet": "humanoid_parts",
-      "atlas_index": 192,
+      "atlas_index": 384,
       "status": "exists",
       "source": "src/ui/pixel_sprites.rs::humanoid_body",
-      "notes": "era_tier=2 (TechEra::Metallurgy | TechEra::WritingAndSchools); walk frames 0..1; outfit_index=96"
+      "notes": "era_tier=2 (TechEra::Metallurgy | TechEra::WritingAndSchools); walk frames 0..3; outfit_index=96"
     },
     {
       "id": "character/outfit/metallurgy/timberland/forager/comfortable",
@@ -1831,12 +1831,12 @@
         16,
         22
       ],
-      "frames": 2,
+      "frames": 4,
       "sheet": "humanoid_parts",
-      "atlas_index": 194,
+      "atlas_index": 388,
       "status": "exists",
       "source": "src/ui/pixel_sprites.rs::humanoid_body",
-      "notes": "era_tier=2 (TechEra::Metallurgy | TechEra::WritingAndSchools); walk frames 0..1; outfit_index=97"
+      "notes": "era_tier=2 (TechEra::Metallurgy | TechEra::WritingAndSchools); walk frames 0..3; outfit_index=97"
     },
     {
       "id": "character/outfit/metallurgy/timberland/forager/wealthy",
@@ -1845,12 +1845,12 @@
         16,
         22
       ],
-      "frames": 2,
+      "frames": 4,
       "sheet": "humanoid_parts",
-      "atlas_index": 196,
+      "atlas_index": 392,
       "status": "exists",
       "source": "src/ui/pixel_sprites.rs::humanoid_body",
-      "notes": "era_tier=2 (TechEra::Metallurgy | TechEra::WritingAndSchools); walk frames 0..1; outfit_index=98"
+      "notes": "era_tier=2 (TechEra::Metallurgy | TechEra::WritingAndSchools); walk frames 0..3; outfit_index=98"
     },
     {
       "id": "character/outfit/metallurgy/timberland/builder/humble",
@@ -1859,12 +1859,12 @@
         16,
         22
       ],
-      "frames": 2,
+      "frames": 4,
       "sheet": "humanoid_parts",
-      "atlas_index": 198,
+      "atlas_index": 396,
       "status": "exists",
       "source": "src/ui/pixel_sprites.rs::humanoid_body",
-      "notes": "era_tier=2 (TechEra::Metallurgy | TechEra::WritingAndSchools); walk frames 0..1; outfit_index=99"
+      "notes": "era_tier=2 (TechEra::Metallurgy | TechEra::WritingAndSchools); walk frames 0..3; outfit_index=99"
     },
     {
       "id": "character/outfit/metallurgy/timberland/builder/comfortable",
@@ -1873,12 +1873,12 @@
         16,
         22
       ],
-      "frames": 2,
+      "frames": 4,
       "sheet": "humanoid_parts",
-      "atlas_index": 200,
+      "atlas_index": 400,
       "status": "exists",
       "source": "src/ui/pixel_sprites.rs::humanoid_body",
-      "notes": "era_tier=2 (TechEra::Metallurgy | TechEra::WritingAndSchools); walk frames 0..1; outfit_index=100"
+      "notes": "era_tier=2 (TechEra::Metallurgy | TechEra::WritingAndSchools); walk frames 0..3; outfit_index=100"
     },
     {
       "id": "character/outfit/metallurgy/timberland/builder/wealthy",
@@ -1887,12 +1887,12 @@
         16,
         22
       ],
-      "frames": 2,
+      "frames": 4,
       "sheet": "humanoid_parts",
-      "atlas_index": 202,
+      "atlas_index": 404,
       "status": "exists",
       "source": "src/ui/pixel_sprites.rs::humanoid_body",
-      "notes": "era_tier=2 (TechEra::Metallurgy | TechEra::WritingAndSchools); walk frames 0..1; outfit_index=101"
+      "notes": "era_tier=2 (TechEra::Metallurgy | TechEra::WritingAndSchools); walk frames 0..3; outfit_index=101"
     },
     {
       "id": "character/outfit/metallurgy/timberland/scholar/humble",
@@ -1901,12 +1901,12 @@
         16,
         22
       ],
-      "frames": 2,
+      "frames": 4,
       "sheet": "humanoid_parts",
-      "atlas_index": 204,
+      "atlas_index": 408,
       "status": "exists",
       "source": "src/ui/pixel_sprites.rs::humanoid_body",
-      "notes": "era_tier=2 (TechEra::Metallurgy | TechEra::WritingAndSchools); walk frames 0..1; outfit_index=102"
+      "notes": "era_tier=2 (TechEra::Metallurgy | TechEra::WritingAndSchools); walk frames 0..3; outfit_index=102"
     },
     {
       "id": "character/outfit/metallurgy/timberland/scholar/comfortable",
@@ -1915,12 +1915,12 @@
         16,
         22
       ],
-      "frames": 2,
+      "frames": 4,
       "sheet": "humanoid_parts",
-      "atlas_index": 206,
+      "atlas_index": 412,
       "status": "exists",
       "source": "src/ui/pixel_sprites.rs::humanoid_body",
-      "notes": "era_tier=2 (TechEra::Metallurgy | TechEra::WritingAndSchools); walk frames 0..1; outfit_index=103"
+      "notes": "era_tier=2 (TechEra::Metallurgy | TechEra::WritingAndSchools); walk frames 0..3; outfit_index=103"
     },
     {
       "id": "character/outfit/metallurgy/timberland/scholar/wealthy",
@@ -1929,12 +1929,12 @@
         16,
         22
       ],
-      "frames": 2,
+      "frames": 4,
       "sheet": "humanoid_parts",
-      "atlas_index": 208,
+      "atlas_index": 416,
       "status": "exists",
       "source": "src/ui/pixel_sprites.rs::humanoid_body",
-      "notes": "era_tier=2 (TechEra::Metallurgy | TechEra::WritingAndSchools); walk frames 0..1; outfit_index=104"
+      "notes": "era_tier=2 (TechEra::Metallurgy | TechEra::WritingAndSchools); walk frames 0..3; outfit_index=104"
     },
     {
       "id": "character/outfit/metallurgy/timberland/healer/humble",
@@ -1943,12 +1943,12 @@
         16,
         22
       ],
-      "frames": 2,
+      "frames": 4,
       "sheet": "humanoid_parts",
-      "atlas_index": 210,
+      "atlas_index": 420,
       "status": "exists",
       "source": "src/ui/pixel_sprites.rs::humanoid_body",
-      "notes": "era_tier=2 (TechEra::Metallurgy | TechEra::WritingAndSchools); walk frames 0..1; outfit_index=105"
+      "notes": "era_tier=2 (TechEra::Metallurgy | TechEra::WritingAndSchools); walk frames 0..3; outfit_index=105"
     },
     {
       "id": "character/outfit/metallurgy/timberland/healer/comfortable",
@@ -1957,12 +1957,12 @@
         16,
         22
       ],
-      "frames": 2,
+      "frames": 4,
       "sheet": "humanoid_parts",
-      "atlas_index": 212,
+      "atlas_index": 424,
       "status": "exists",
       "source": "src/ui/pixel_sprites.rs::humanoid_body",
-      "notes": "era_tier=2 (TechEra::Metallurgy | TechEra::WritingAndSchools); walk frames 0..1; outfit_index=106"
+      "notes": "era_tier=2 (TechEra::Metallurgy | TechEra::WritingAndSchools); walk frames 0..3; outfit_index=106"
     },
     {
       "id": "character/outfit/metallurgy/timberland/healer/wealthy",
@@ -1971,12 +1971,12 @@
         16,
         22
       ],
-      "frames": 2,
+      "frames": 4,
       "sheet": "humanoid_parts",
-      "atlas_index": 214,
+      "atlas_index": 428,
       "status": "exists",
       "source": "src/ui/pixel_sprites.rs::humanoid_body",
-      "notes": "era_tier=2 (TechEra::Metallurgy | TechEra::WritingAndSchools); walk frames 0..1; outfit_index=107"
+      "notes": "era_tier=2 (TechEra::Metallurgy | TechEra::WritingAndSchools); walk frames 0..3; outfit_index=107"
     },
     {
       "id": "character/outfit/metallurgy/sunstone/forager/humble",
@@ -1985,12 +1985,12 @@
         16,
         22
       ],
-      "frames": 2,
+      "frames": 4,
       "sheet": "humanoid_parts",
-      "atlas_index": 216,
+      "atlas_index": 432,
       "status": "exists",
       "source": "src/ui/pixel_sprites.rs::humanoid_body",
-      "notes": "era_tier=2 (TechEra::Metallurgy | TechEra::WritingAndSchools); walk frames 0..1; outfit_index=108"
+      "notes": "era_tier=2 (TechEra::Metallurgy | TechEra::WritingAndSchools); walk frames 0..3; outfit_index=108"
     },
     {
       "id": "character/outfit/metallurgy/sunstone/forager/comfortable",
@@ -1999,12 +1999,12 @@
         16,
         22
       ],
-      "frames": 2,
+      "frames": 4,
       "sheet": "humanoid_parts",
-      "atlas_index": 218,
+      "atlas_index": 436,
       "status": "exists",
       "source": "src/ui/pixel_sprites.rs::humanoid_body",
-      "notes": "era_tier=2 (TechEra::Metallurgy | TechEra::WritingAndSchools); walk frames 0..1; outfit_index=109"
+      "notes": "era_tier=2 (TechEra::Metallurgy | TechEra::WritingAndSchools); walk frames 0..3; outfit_index=109"
     },
     {
       "id": "character/outfit/metallurgy/sunstone/forager/wealthy",
@@ -2013,12 +2013,12 @@
         16,
         22
       ],
-      "frames": 2,
+      "frames": 4,
       "sheet": "humanoid_parts",
-      "atlas_index": 220,
+      "atlas_index": 440,
       "status": "exists",
       "source": "src/ui/pixel_sprites.rs::humanoid_body",
-      "notes": "era_tier=2 (TechEra::Metallurgy | TechEra::WritingAndSchools); walk frames 0..1; outfit_index=110"
+      "notes": "era_tier=2 (TechEra::Metallurgy | TechEra::WritingAndSchools); walk frames 0..3; outfit_index=110"
     },
     {
       "id": "character/outfit/metallurgy/sunstone/builder/humble",
@@ -2027,12 +2027,12 @@
         16,
         22
       ],
-      "frames": 2,
+      "frames": 4,
       "sheet": "humanoid_parts",
-      "atlas_index": 222,
+      "atlas_index": 444,
       "status": "exists",
       "source": "src/ui/pixel_sprites.rs::humanoid_body",
-      "notes": "era_tier=2 (TechEra::Metallurgy | TechEra::WritingAndSchools); walk frames 0..1; outfit_index=111"
+      "notes": "era_tier=2 (TechEra::Metallurgy | TechEra::WritingAndSchools); walk frames 0..3; outfit_index=111"
     },
     {
       "id": "character/outfit/metallurgy/sunstone/builder/comfortable",
@@ -2041,12 +2041,12 @@
         16,
         22
       ],
-      "frames": 2,
+      "frames": 4,
       "sheet": "humanoid_parts",
-      "atlas_index": 224,
+      "atlas_index": 448,
       "status": "exists",
       "source": "src/ui/pixel_sprites.rs::humanoid_body",
-      "notes": "era_tier=2 (TechEra::Metallurgy | TechEra::WritingAndSchools); walk frames 0..1; outfit_index=112"
+      "notes": "era_tier=2 (TechEra::Metallurgy | TechEra::WritingAndSchools); walk frames 0..3; outfit_index=112"
     },
     {
       "id": "character/outfit/metallurgy/sunstone/builder/wealthy",
@@ -2055,12 +2055,12 @@
         16,
         22
       ],
-      "frames": 2,
+      "frames": 4,
       "sheet": "humanoid_parts",
-      "atlas_index": 226,
+      "atlas_index": 452,
       "status": "exists",
       "source": "src/ui/pixel_sprites.rs::humanoid_body",
-      "notes": "era_tier=2 (TechEra::Metallurgy | TechEra::WritingAndSchools); walk frames 0..1; outfit_index=113"
+      "notes": "era_tier=2 (TechEra::Metallurgy | TechEra::WritingAndSchools); walk frames 0..3; outfit_index=113"
     },
     {
       "id": "character/outfit/metallurgy/sunstone/scholar/humble",
@@ -2069,12 +2069,12 @@
         16,
         22
       ],
-      "frames": 2,
+      "frames": 4,
       "sheet": "humanoid_parts",
-      "atlas_index": 228,
+      "atlas_index": 456,
       "status": "exists",
       "source": "src/ui/pixel_sprites.rs::humanoid_body",
-      "notes": "era_tier=2 (TechEra::Metallurgy | TechEra::WritingAndSchools); walk frames 0..1; outfit_index=114"
+      "notes": "era_tier=2 (TechEra::Metallurgy | TechEra::WritingAndSchools); walk frames 0..3; outfit_index=114"
     },
     {
       "id": "character/outfit/metallurgy/sunstone/scholar/comfortable",
@@ -2083,12 +2083,12 @@
         16,
         22
       ],
-      "frames": 2,
+      "frames": 4,
       "sheet": "humanoid_parts",
-      "atlas_index": 230,
+      "atlas_index": 460,
       "status": "exists",
       "source": "src/ui/pixel_sprites.rs::humanoid_body",
-      "notes": "era_tier=2 (TechEra::Metallurgy | TechEra::WritingAndSchools); walk frames 0..1; outfit_index=115"
+      "notes": "era_tier=2 (TechEra::Metallurgy | TechEra::WritingAndSchools); walk frames 0..3; outfit_index=115"
     },
     {
       "id": "character/outfit/metallurgy/sunstone/scholar/wealthy",
@@ -2097,12 +2097,12 @@
         16,
         22
       ],
-      "frames": 2,
+      "frames": 4,
       "sheet": "humanoid_parts",
-      "atlas_index": 232,
+      "atlas_index": 464,
       "status": "exists",
       "source": "src/ui/pixel_sprites.rs::humanoid_body",
-      "notes": "era_tier=2 (TechEra::Metallurgy | TechEra::WritingAndSchools); walk frames 0..1; outfit_index=116"
+      "notes": "era_tier=2 (TechEra::Metallurgy | TechEra::WritingAndSchools); walk frames 0..3; outfit_index=116"
     },
     {
       "id": "character/outfit/metallurgy/sunstone/healer/humble",
@@ -2111,12 +2111,12 @@
         16,
         22
       ],
-      "frames": 2,
+      "frames": 4,
       "sheet": "humanoid_parts",
-      "atlas_index": 234,
+      "atlas_index": 468,
       "status": "exists",
       "source": "src/ui/pixel_sprites.rs::humanoid_body",
-      "notes": "era_tier=2 (TechEra::Metallurgy | TechEra::WritingAndSchools); walk frames 0..1; outfit_index=117"
+      "notes": "era_tier=2 (TechEra::Metallurgy | TechEra::WritingAndSchools); walk frames 0..3; outfit_index=117"
     },
     {
       "id": "character/outfit/metallurgy/sunstone/healer/comfortable",
@@ -2125,12 +2125,12 @@
         16,
         22
       ],
-      "frames": 2,
+      "frames": 4,
       "sheet": "humanoid_parts",
-      "atlas_index": 236,
+      "atlas_index": 472,
       "status": "exists",
       "source": "src/ui/pixel_sprites.rs::humanoid_body",
-      "notes": "era_tier=2 (TechEra::Metallurgy | TechEra::WritingAndSchools); walk frames 0..1; outfit_index=118"
+      "notes": "era_tier=2 (TechEra::Metallurgy | TechEra::WritingAndSchools); walk frames 0..3; outfit_index=118"
     },
     {
       "id": "character/outfit/metallurgy/sunstone/healer/wealthy",
@@ -2139,12 +2139,12 @@
         16,
         22
       ],
-      "frames": 2,
+      "frames": 4,
       "sheet": "humanoid_parts",
-      "atlas_index": 238,
+      "atlas_index": 476,
       "status": "exists",
       "source": "src/ui/pixel_sprites.rs::humanoid_body",
-      "notes": "era_tier=2 (TechEra::Metallurgy | TechEra::WritingAndSchools); walk frames 0..1; outfit_index=119"
+      "notes": "era_tier=2 (TechEra::Metallurgy | TechEra::WritingAndSchools); walk frames 0..3; outfit_index=119"
     },
     {
       "id": "character/outfit/metallurgy/verdant/forager/humble",
@@ -2153,12 +2153,12 @@
         16,
         22
       ],
-      "frames": 2,
+      "frames": 4,
       "sheet": "humanoid_parts",
-      "atlas_index": 240,
+      "atlas_index": 480,
       "status": "exists",
       "source": "src/ui/pixel_sprites.rs::humanoid_body",
-      "notes": "era_tier=2 (TechEra::Metallurgy | TechEra::WritingAndSchools); walk frames 0..1; outfit_index=120"
+      "notes": "era_tier=2 (TechEra::Metallurgy | TechEra::WritingAndSchools); walk frames 0..3; outfit_index=120"
     },
     {
       "id": "character/outfit/metallurgy/verdant/forager/comfortable",
@@ -2167,12 +2167,12 @@
         16,
         22
       ],
-      "frames": 2,
+      "frames": 4,
       "sheet": "humanoid_parts",
-      "atlas_index": 242,
+      "atlas_index": 484,
       "status": "exists",
       "source": "src/ui/pixel_sprites.rs::humanoid_body",
-      "notes": "era_tier=2 (TechEra::Metallurgy | TechEra::WritingAndSchools); walk frames 0..1; outfit_index=121"
+      "notes": "era_tier=2 (TechEra::Metallurgy | TechEra::WritingAndSchools); walk frames 0..3; outfit_index=121"
     },
     {
       "id": "character/outfit/metallurgy/verdant/forager/wealthy",
@@ -2181,12 +2181,12 @@
         16,
         22
       ],
-      "frames": 2,
+      "frames": 4,
       "sheet": "humanoid_parts",
-      "atlas_index": 244,
+      "atlas_index": 488,
       "status": "exists",
       "source": "src/ui/pixel_sprites.rs::humanoid_body",
-      "notes": "era_tier=2 (TechEra::Metallurgy | TechEra::WritingAndSchools); walk frames 0..1; outfit_index=122"
+      "notes": "era_tier=2 (TechEra::Metallurgy | TechEra::WritingAndSchools); walk frames 0..3; outfit_index=122"
     },
     {
       "id": "character/outfit/metallurgy/verdant/builder/humble",
@@ -2195,12 +2195,12 @@
         16,
         22
       ],
-      "frames": 2,
+      "frames": 4,
       "sheet": "humanoid_parts",
-      "atlas_index": 246,
+      "atlas_index": 492,
       "status": "exists",
       "source": "src/ui/pixel_sprites.rs::humanoid_body",
-      "notes": "era_tier=2 (TechEra::Metallurgy | TechEra::WritingAndSchools); walk frames 0..1; outfit_index=123"
+      "notes": "era_tier=2 (TechEra::Metallurgy | TechEra::WritingAndSchools); walk frames 0..3; outfit_index=123"
     },
     {
       "id": "character/outfit/metallurgy/verdant/builder/comfortable",
@@ -2209,12 +2209,12 @@
         16,
         22
       ],
-      "frames": 2,
+      "frames": 4,
       "sheet": "humanoid_parts",
-      "atlas_index": 248,
+      "atlas_index": 496,
       "status": "exists",
       "source": "src/ui/pixel_sprites.rs::humanoid_body",
-      "notes": "era_tier=2 (TechEra::Metallurgy | TechEra::WritingAndSchools); walk frames 0..1; outfit_index=124"
+      "notes": "era_tier=2 (TechEra::Metallurgy | TechEra::WritingAndSchools); walk frames 0..3; outfit_index=124"
     },
     {
       "id": "character/outfit/metallurgy/verdant/builder/wealthy",
@@ -2223,12 +2223,12 @@
         16,
         22
       ],
-      "frames": 2,
+      "frames": 4,
       "sheet": "humanoid_parts",
-      "atlas_index": 250,
+      "atlas_index": 500,
       "status": "exists",
       "source": "src/ui/pixel_sprites.rs::humanoid_body",
-      "notes": "era_tier=2 (TechEra::Metallurgy | TechEra::WritingAndSchools); walk frames 0..1; outfit_index=125"
+      "notes": "era_tier=2 (TechEra::Metallurgy | TechEra::WritingAndSchools); walk frames 0..3; outfit_index=125"
     },
     {
       "id": "character/outfit/metallurgy/verdant/scholar/humble",
@@ -2237,12 +2237,12 @@
         16,
         22
       ],
-      "frames": 2,
+      "frames": 4,
       "sheet": "humanoid_parts",
-      "atlas_index": 252,
+      "atlas_index": 504,
       "status": "exists",
       "source": "src/ui/pixel_sprites.rs::humanoid_body",
-      "notes": "era_tier=2 (TechEra::Metallurgy | TechEra::WritingAndSchools); walk frames 0..1; outfit_index=126"
+      "notes": "era_tier=2 (TechEra::Metallurgy | TechEra::WritingAndSchools); walk frames 0..3; outfit_index=126"
     },
     {
       "id": "character/outfit/metallurgy/verdant/scholar/comfortable",
@@ -2251,12 +2251,12 @@
         16,
         22
       ],
-      "frames": 2,
+      "frames": 4,
       "sheet": "humanoid_parts",
-      "atlas_index": 254,
+      "atlas_index": 508,
       "status": "exists",
       "source": "src/ui/pixel_sprites.rs::humanoid_body",
-      "notes": "era_tier=2 (TechEra::Metallurgy | TechEra::WritingAndSchools); walk frames 0..1; outfit_index=127"
+      "notes": "era_tier=2 (TechEra::Metallurgy | TechEra::WritingAndSchools); walk frames 0..3; outfit_index=127"
     },
     {
       "id": "character/outfit/metallurgy/verdant/scholar/wealthy",
@@ -2265,12 +2265,12 @@
         16,
         22
       ],
-      "frames": 2,
+      "frames": 4,
       "sheet": "humanoid_parts",
-      "atlas_index": 256,
+      "atlas_index": 512,
       "status": "exists",
       "source": "src/ui/pixel_sprites.rs::humanoid_body",
-      "notes": "era_tier=2 (TechEra::Metallurgy | TechEra::WritingAndSchools); walk frames 0..1; outfit_index=128"
+      "notes": "era_tier=2 (TechEra::Metallurgy | TechEra::WritingAndSchools); walk frames 0..3; outfit_index=128"
     },
     {
       "id": "character/outfit/metallurgy/verdant/healer/humble",
@@ -2279,12 +2279,12 @@
         16,
         22
       ],
-      "frames": 2,
+      "frames": 4,
       "sheet": "humanoid_parts",
-      "atlas_index": 258,
+      "atlas_index": 516,
       "status": "exists",
       "source": "src/ui/pixel_sprites.rs::humanoid_body",
-      "notes": "era_tier=2 (TechEra::Metallurgy | TechEra::WritingAndSchools); walk frames 0..1; outfit_index=129"
+      "notes": "era_tier=2 (TechEra::Metallurgy | TechEra::WritingAndSchools); walk frames 0..3; outfit_index=129"
     },
     {
       "id": "character/outfit/metallurgy/verdant/healer/comfortable",
@@ -2293,12 +2293,12 @@
         16,
         22
       ],
-      "frames": 2,
+      "frames": 4,
       "sheet": "humanoid_parts",
-      "atlas_index": 260,
+      "atlas_index": 520,
       "status": "exists",
       "source": "src/ui/pixel_sprites.rs::humanoid_body",
-      "notes": "era_tier=2 (TechEra::Metallurgy | TechEra::WritingAndSchools); walk frames 0..1; outfit_index=130"
+      "notes": "era_tier=2 (TechEra::Metallurgy | TechEra::WritingAndSchools); walk frames 0..3; outfit_index=130"
     },
     {
       "id": "character/outfit/metallurgy/verdant/healer/wealthy",
@@ -2307,12 +2307,12 @@
         16,
         22
       ],
-      "frames": 2,
+      "frames": 4,
       "sheet": "humanoid_parts",
-      "atlas_index": 262,
+      "atlas_index": 524,
       "status": "exists",
       "source": "src/ui/pixel_sprites.rs::humanoid_body",
-      "notes": "era_tier=2 (TechEra::Metallurgy | TechEra::WritingAndSchools); walk frames 0..1; outfit_index=131"
+      "notes": "era_tier=2 (TechEra::Metallurgy | TechEra::WritingAndSchools); walk frames 0..3; outfit_index=131"
     },
     {
       "id": "character/outfit/metallurgy/highland/forager/humble",
@@ -2321,12 +2321,12 @@
         16,
         22
       ],
-      "frames": 2,
+      "frames": 4,
       "sheet": "humanoid_parts",
-      "atlas_index": 264,
+      "atlas_index": 528,
       "status": "exists",
       "source": "src/ui/pixel_sprites.rs::humanoid_body",
-      "notes": "era_tier=2 (TechEra::Metallurgy | TechEra::WritingAndSchools); walk frames 0..1; outfit_index=132"
+      "notes": "era_tier=2 (TechEra::Metallurgy | TechEra::WritingAndSchools); walk frames 0..3; outfit_index=132"
     },
     {
       "id": "character/outfit/metallurgy/highland/forager/comfortable",
@@ -2335,12 +2335,12 @@
         16,
         22
       ],
-      "frames": 2,
+      "frames": 4,
       "sheet": "humanoid_parts",
-      "atlas_index": 266,
+      "atlas_index": 532,
       "status": "exists",
       "source": "src/ui/pixel_sprites.rs::humanoid_body",
-      "notes": "era_tier=2 (TechEra::Metallurgy | TechEra::WritingAndSchools); walk frames 0..1; outfit_index=133"
+      "notes": "era_tier=2 (TechEra::Metallurgy | TechEra::WritingAndSchools); walk frames 0..3; outfit_index=133"
     },
     {
       "id": "character/outfit/metallurgy/highland/forager/wealthy",
@@ -2349,12 +2349,12 @@
         16,
         22
       ],
-      "frames": 2,
+      "frames": 4,
       "sheet": "humanoid_parts",
-      "atlas_index": 268,
+      "atlas_index": 536,
       "status": "exists",
       "source": "src/ui/pixel_sprites.rs::humanoid_body",
-      "notes": "era_tier=2 (TechEra::Metallurgy | TechEra::WritingAndSchools); walk frames 0..1; outfit_index=134"
+      "notes": "era_tier=2 (TechEra::Metallurgy | TechEra::WritingAndSchools); walk frames 0..3; outfit_index=134"
     },
     {
       "id": "character/outfit/metallurgy/highland/builder/humble",
@@ -2363,12 +2363,12 @@
         16,
         22
       ],
-      "frames": 2,
+      "frames": 4,
       "sheet": "humanoid_parts",
-      "atlas_index": 270,
+      "atlas_index": 540,
       "status": "exists",
       "source": "src/ui/pixel_sprites.rs::humanoid_body",
-      "notes": "era_tier=2 (TechEra::Metallurgy | TechEra::WritingAndSchools); walk frames 0..1; outfit_index=135"
+      "notes": "era_tier=2 (TechEra::Metallurgy | TechEra::WritingAndSchools); walk frames 0..3; outfit_index=135"
     },
     {
       "id": "character/outfit/metallurgy/highland/builder/comfortable",
@@ -2377,12 +2377,12 @@
         16,
         22
       ],
-      "frames": 2,
+      "frames": 4,
       "sheet": "humanoid_parts",
-      "atlas_index": 272,
+      "atlas_index": 544,
       "status": "exists",
       "source": "src/ui/pixel_sprites.rs::humanoid_body",
-      "notes": "era_tier=2 (TechEra::Metallurgy | TechEra::WritingAndSchools); walk frames 0..1; outfit_index=136"
+      "notes": "era_tier=2 (TechEra::Metallurgy | TechEra::WritingAndSchools); walk frames 0..3; outfit_index=136"
     },
     {
       "id": "character/outfit/metallurgy/highland/builder/wealthy",
@@ -2391,12 +2391,12 @@
         16,
         22
       ],
-      "frames": 2,
+      "frames": 4,
       "sheet": "humanoid_parts",
-      "atlas_index": 274,
+      "atlas_index": 548,
       "status": "exists",
       "source": "src/ui/pixel_sprites.rs::humanoid_body",
-      "notes": "era_tier=2 (TechEra::Metallurgy | TechEra::WritingAndSchools); walk frames 0..1; outfit_index=137"
+      "notes": "era_tier=2 (TechEra::Metallurgy | TechEra::WritingAndSchools); walk frames 0..3; outfit_index=137"
     },
     {
       "id": "character/outfit/metallurgy/highland/scholar/humble",
@@ -2405,12 +2405,12 @@
         16,
         22
       ],
-      "frames": 2,
+      "frames": 4,
       "sheet": "humanoid_parts",
-      "atlas_index": 276,
+      "atlas_index": 552,
       "status": "exists",
       "source": "src/ui/pixel_sprites.rs::humanoid_body",
-      "notes": "era_tier=2 (TechEra::Metallurgy | TechEra::WritingAndSchools); walk frames 0..1; outfit_index=138"
+      "notes": "era_tier=2 (TechEra::Metallurgy | TechEra::WritingAndSchools); walk frames 0..3; outfit_index=138"
     },
     {
       "id": "character/outfit/metallurgy/highland/scholar/comfortable",
@@ -2419,12 +2419,12 @@
         16,
         22
       ],
-      "frames": 2,
+      "frames": 4,
       "sheet": "humanoid_parts",
-      "atlas_index": 278,
+      "atlas_index": 556,
       "status": "exists",
       "source": "src/ui/pixel_sprites.rs::humanoid_body",
-      "notes": "era_tier=2 (TechEra::Metallurgy | TechEra::WritingAndSchools); walk frames 0..1; outfit_index=139"
+      "notes": "era_tier=2 (TechEra::Metallurgy | TechEra::WritingAndSchools); walk frames 0..3; outfit_index=139"
     },
     {
       "id": "character/outfit/metallurgy/highland/scholar/wealthy",
@@ -2433,12 +2433,12 @@
         16,
         22
       ],
-      "frames": 2,
+      "frames": 4,
       "sheet": "humanoid_parts",
-      "atlas_index": 280,
+      "atlas_index": 560,
       "status": "exists",
       "source": "src/ui/pixel_sprites.rs::humanoid_body",
-      "notes": "era_tier=2 (TechEra::Metallurgy | TechEra::WritingAndSchools); walk frames 0..1; outfit_index=140"
+      "notes": "era_tier=2 (TechEra::Metallurgy | TechEra::WritingAndSchools); walk frames 0..3; outfit_index=140"
     },
     {
       "id": "character/outfit/metallurgy/highland/healer/humble",
@@ -2447,12 +2447,12 @@
         16,
         22
       ],
-      "frames": 2,
+      "frames": 4,
       "sheet": "humanoid_parts",
-      "atlas_index": 282,
+      "atlas_index": 564,
       "status": "exists",
       "source": "src/ui/pixel_sprites.rs::humanoid_body",
-      "notes": "era_tier=2 (TechEra::Metallurgy | TechEra::WritingAndSchools); walk frames 0..1; outfit_index=141"
+      "notes": "era_tier=2 (TechEra::Metallurgy | TechEra::WritingAndSchools); walk frames 0..3; outfit_index=141"
     },
     {
       "id": "character/outfit/metallurgy/highland/healer/comfortable",
@@ -2461,12 +2461,12 @@
         16,
         22
       ],
-      "frames": 2,
+      "frames": 4,
       "sheet": "humanoid_parts",
-      "atlas_index": 284,
+      "atlas_index": 568,
       "status": "exists",
       "source": "src/ui/pixel_sprites.rs::humanoid_body",
-      "notes": "era_tier=2 (TechEra::Metallurgy | TechEra::WritingAndSchools); walk frames 0..1; outfit_index=142"
+      "notes": "era_tier=2 (TechEra::Metallurgy | TechEra::WritingAndSchools); walk frames 0..3; outfit_index=142"
     },
     {
       "id": "character/outfit/metallurgy/highland/healer/wealthy",
@@ -2475,12 +2475,12 @@
         16,
         22
       ],
-      "frames": 2,
+      "frames": 4,
       "sheet": "humanoid_parts",
-      "atlas_index": 286,
+      "atlas_index": 572,
       "status": "exists",
       "source": "src/ui/pixel_sprites.rs::humanoid_body",
-      "notes": "era_tier=2 (TechEra::Metallurgy | TechEra::WritingAndSchools); walk frames 0..1; outfit_index=143"
+      "notes": "era_tier=2 (TechEra::Metallurgy | TechEra::WritingAndSchools); walk frames 0..3; outfit_index=143"
     },
     {
       "id": "character/outfit/engineering/timberland/forager/humble",
@@ -2489,12 +2489,12 @@
         16,
         22
       ],
-      "frames": 2,
+      "frames": 4,
       "sheet": "humanoid_parts",
-      "atlas_index": 288,
+      "atlas_index": 576,
       "status": "exists",
       "source": "src/ui/pixel_sprites.rs::humanoid_body",
-      "notes": "era_tier=3 (TechEra::Engineering | TechEra::Computing | TechEra::Aerospace); walk frames 0..1; outfit_index=144"
+      "notes": "era_tier=3 (TechEra::Engineering | TechEra::Computing | TechEra::Aerospace); walk frames 0..3; outfit_index=144"
     },
     {
       "id": "character/outfit/engineering/timberland/forager/comfortable",
@@ -2503,12 +2503,12 @@
         16,
         22
       ],
-      "frames": 2,
+      "frames": 4,
       "sheet": "humanoid_parts",
-      "atlas_index": 290,
+      "atlas_index": 580,
       "status": "exists",
       "source": "src/ui/pixel_sprites.rs::humanoid_body",
-      "notes": "era_tier=3 (TechEra::Engineering | TechEra::Computing | TechEra::Aerospace); walk frames 0..1; outfit_index=145"
+      "notes": "era_tier=3 (TechEra::Engineering | TechEra::Computing | TechEra::Aerospace); walk frames 0..3; outfit_index=145"
     },
     {
       "id": "character/outfit/engineering/timberland/forager/wealthy",
@@ -2517,12 +2517,12 @@
         16,
         22
       ],
-      "frames": 2,
+      "frames": 4,
       "sheet": "humanoid_parts",
-      "atlas_index": 292,
+      "atlas_index": 584,
       "status": "exists",
       "source": "src/ui/pixel_sprites.rs::humanoid_body",
-      "notes": "era_tier=3 (TechEra::Engineering | TechEra::Computing | TechEra::Aerospace); walk frames 0..1; outfit_index=146"
+      "notes": "era_tier=3 (TechEra::Engineering | TechEra::Computing | TechEra::Aerospace); walk frames 0..3; outfit_index=146"
     },
     {
       "id": "character/outfit/engineering/timberland/builder/humble",
@@ -2531,12 +2531,12 @@
         16,
         22
       ],
-      "frames": 2,
+      "frames": 4,
       "sheet": "humanoid_parts",
-      "atlas_index": 294,
+      "atlas_index": 588,
       "status": "exists",
       "source": "src/ui/pixel_sprites.rs::humanoid_body",
-      "notes": "era_tier=3 (TechEra::Engineering | TechEra::Computing | TechEra::Aerospace); walk frames 0..1; outfit_index=147"
+      "notes": "era_tier=3 (TechEra::Engineering | TechEra::Computing | TechEra::Aerospace); walk frames 0..3; outfit_index=147"
     },
     {
       "id": "character/outfit/engineering/timberland/builder/comfortable",
@@ -2545,12 +2545,12 @@
         16,
         22
       ],
-      "frames": 2,
+      "frames": 4,
       "sheet": "humanoid_parts",
-      "atlas_index": 296,
+      "atlas_index": 592,
       "status": "exists",
       "source": "src/ui/pixel_sprites.rs::humanoid_body",
-      "notes": "era_tier=3 (TechEra::Engineering | TechEra::Computing | TechEra::Aerospace); walk frames 0..1; outfit_index=148"
+      "notes": "era_tier=3 (TechEra::Engineering | TechEra::Computing | TechEra::Aerospace); walk frames 0..3; outfit_index=148"
     },
     {
       "id": "character/outfit/engineering/timberland/builder/wealthy",
@@ -2559,12 +2559,12 @@
         16,
         22
       ],
-      "frames": 2,
+      "frames": 4,
       "sheet": "humanoid_parts",
-      "atlas_index": 298,
+      "atlas_index": 596,
       "status": "exists",
       "source": "src/ui/pixel_sprites.rs::humanoid_body",
-      "notes": "era_tier=3 (TechEra::Engineering | TechEra::Computing | TechEra::Aerospace); walk frames 0..1; outfit_index=149"
+      "notes": "era_tier=3 (TechEra::Engineering | TechEra::Computing | TechEra::Aerospace); walk frames 0..3; outfit_index=149"
     },
     {
       "id": "character/outfit/engineering/timberland/scholar/humble",
@@ -2573,12 +2573,12 @@
         16,
         22
       ],
-      "frames": 2,
+      "frames": 4,
       "sheet": "humanoid_parts",
-      "atlas_index": 300,
+      "atlas_index": 600,
       "status": "exists",
       "source": "src/ui/pixel_sprites.rs::humanoid_body",
-      "notes": "era_tier=3 (TechEra::Engineering | TechEra::Computing | TechEra::Aerospace); walk frames 0..1; outfit_index=150"
+      "notes": "era_tier=3 (TechEra::Engineering | TechEra::Computing | TechEra::Aerospace); walk frames 0..3; outfit_index=150"
     },
     {
       "id": "character/outfit/engineering/timberland/scholar/comfortable",
@@ -2587,12 +2587,12 @@
         16,
         22
       ],
-      "frames": 2,
+      "frames": 4,
       "sheet": "humanoid_parts",
-      "atlas_index": 302,
+      "atlas_index": 604,
       "status": "exists",
       "source": "src/ui/pixel_sprites.rs::humanoid_body",
-      "notes": "era_tier=3 (TechEra::Engineering | TechEra::Computing | TechEra::Aerospace); walk frames 0..1; outfit_index=151"
+      "notes": "era_tier=3 (TechEra::Engineering | TechEra::Computing | TechEra::Aerospace); walk frames 0..3; outfit_index=151"
     },
     {
       "id": "character/outfit/engineering/timberland/scholar/wealthy",
@@ -2601,12 +2601,12 @@
         16,
         22
       ],
-      "frames": 2,
+      "frames": 4,
       "sheet": "humanoid_parts",
-      "atlas_index": 304,
+      "atlas_index": 608,
       "status": "exists",
       "source": "src/ui/pixel_sprites.rs::humanoid_body",
-      "notes": "era_tier=3 (TechEra::Engineering | TechEra::Computing | TechEra::Aerospace); walk frames 0..1; outfit_index=152"
+      "notes": "era_tier=3 (TechEra::Engineering | TechEra::Computing | TechEra::Aerospace); walk frames 0..3; outfit_index=152"
     },
     {
       "id": "character/outfit/engineering/timberland/healer/humble",
@@ -2615,12 +2615,12 @@
         16,
         22
       ],
-      "frames": 2,
+      "frames": 4,
       "sheet": "humanoid_parts",
-      "atlas_index": 306,
+      "atlas_index": 612,
       "status": "exists",
       "source": "src/ui/pixel_sprites.rs::humanoid_body",
-      "notes": "era_tier=3 (TechEra::Engineering | TechEra::Computing | TechEra::Aerospace); walk frames 0..1; outfit_index=153"
+      "notes": "era_tier=3 (TechEra::Engineering | TechEra::Computing | TechEra::Aerospace); walk frames 0..3; outfit_index=153"
     },
     {
       "id": "character/outfit/engineering/timberland/healer/comfortable",
@@ -2629,12 +2629,12 @@
         16,
         22
       ],
-      "frames": 2,
+      "frames": 4,
       "sheet": "humanoid_parts",
-      "atlas_index": 308,
+      "atlas_index": 616,
       "status": "exists",
       "source": "src/ui/pixel_sprites.rs::humanoid_body",
-      "notes": "era_tier=3 (TechEra::Engineering | TechEra::Computing | TechEra::Aerospace); walk frames 0..1; outfit_index=154"
+      "notes": "era_tier=3 (TechEra::Engineering | TechEra::Computing | TechEra::Aerospace); walk frames 0..3; outfit_index=154"
     },
     {
       "id": "character/outfit/engineering/timberland/healer/wealthy",
@@ -2643,12 +2643,12 @@
         16,
         22
       ],
-      "frames": 2,
+      "frames": 4,
       "sheet": "humanoid_parts",
-      "atlas_index": 310,
+      "atlas_index": 620,
       "status": "exists",
       "source": "src/ui/pixel_sprites.rs::humanoid_body",
-      "notes": "era_tier=3 (TechEra::Engineering | TechEra::Computing | TechEra::Aerospace); walk frames 0..1; outfit_index=155"
+      "notes": "era_tier=3 (TechEra::Engineering | TechEra::Computing | TechEra::Aerospace); walk frames 0..3; outfit_index=155"
     },
     {
       "id": "character/outfit/engineering/sunstone/forager/humble",
@@ -2657,12 +2657,12 @@
         16,
         22
       ],
-      "frames": 2,
+      "frames": 4,
       "sheet": "humanoid_parts",
-      "atlas_index": 312,
+      "atlas_index": 624,
       "status": "exists",
       "source": "src/ui/pixel_sprites.rs::humanoid_body",
-      "notes": "era_tier=3 (TechEra::Engineering | TechEra::Computing | TechEra::Aerospace); walk frames 0..1; outfit_index=156"
+      "notes": "era_tier=3 (TechEra::Engineering | TechEra::Computing | TechEra::Aerospace); walk frames 0..3; outfit_index=156"
     },
     {
       "id": "character/outfit/engineering/sunstone/forager/comfortable",
@@ -2671,12 +2671,12 @@
         16,
         22
       ],
-      "frames": 2,
+      "frames": 4,
       "sheet": "humanoid_parts",
-      "atlas_index": 314,
+      "atlas_index": 628,
       "status": "exists",
       "source": "src/ui/pixel_sprites.rs::humanoid_body",
-      "notes": "era_tier=3 (TechEra::Engineering | TechEra::Computing | TechEra::Aerospace); walk frames 0..1; outfit_index=157"
+      "notes": "era_tier=3 (TechEra::Engineering | TechEra::Computing | TechEra::Aerospace); walk frames 0..3; outfit_index=157"
     },
     {
       "id": "character/outfit/engineering/sunstone/forager/wealthy",
@@ -2685,12 +2685,12 @@
         16,
         22
       ],
-      "frames": 2,
+      "frames": 4,
       "sheet": "humanoid_parts",
-      "atlas_index": 316,
+      "atlas_index": 632,
       "status": "exists",
       "source": "src/ui/pixel_sprites.rs::humanoid_body",
-      "notes": "era_tier=3 (TechEra::Engineering | TechEra::Computing | TechEra::Aerospace); walk frames 0..1; outfit_index=158"
+      "notes": "era_tier=3 (TechEra::Engineering | TechEra::Computing | TechEra::Aerospace); walk frames 0..3; outfit_index=158"
     },
     {
       "id": "character/outfit/engineering/sunstone/builder/humble",
@@ -2699,12 +2699,12 @@
         16,
         22
       ],
-      "frames": 2,
+      "frames": 4,
       "sheet": "humanoid_parts",
-      "atlas_index": 318,
+      "atlas_index": 636,
       "status": "exists",
       "source": "src/ui/pixel_sprites.rs::humanoid_body",
-      "notes": "era_tier=3 (TechEra::Engineering | TechEra::Computing | TechEra::Aerospace); walk frames 0..1; outfit_index=159"
+      "notes": "era_tier=3 (TechEra::Engineering | TechEra::Computing | TechEra::Aerospace); walk frames 0..3; outfit_index=159"
     },
     {
       "id": "character/outfit/engineering/sunstone/builder/comfortable",
@@ -2713,12 +2713,12 @@
         16,
         22
       ],
-      "frames": 2,
+      "frames": 4,
       "sheet": "humanoid_parts",
-      "atlas_index": 320,
+      "atlas_index": 640,
       "status": "exists",
       "source": "src/ui/pixel_sprites.rs::humanoid_body",
-      "notes": "era_tier=3 (TechEra::Engineering | TechEra::Computing | TechEra::Aerospace); walk frames 0..1; outfit_index=160"
+      "notes": "era_tier=3 (TechEra::Engineering | TechEra::Computing | TechEra::Aerospace); walk frames 0..3; outfit_index=160"
     },
     {
       "id": "character/outfit/engineering/sunstone/builder/wealthy",
@@ -2727,12 +2727,12 @@
         16,
         22
       ],
-      "frames": 2,
+      "frames": 4,
       "sheet": "humanoid_parts",
-      "atlas_index": 322,
+      "atlas_index": 644,
       "status": "exists",
       "source": "src/ui/pixel_sprites.rs::humanoid_body",
-      "notes": "era_tier=3 (TechEra::Engineering | TechEra::Computing | TechEra::Aerospace); walk frames 0..1; outfit_index=161"
+      "notes": "era_tier=3 (TechEra::Engineering | TechEra::Computing | TechEra::Aerospace); walk frames 0..3; outfit_index=161"
     },
     {
       "id": "character/outfit/engineering/sunstone/scholar/humble",
@@ -2741,12 +2741,12 @@
         16,
         22
       ],
-      "frames": 2,
+      "frames": 4,
       "sheet": "humanoid_parts",
-      "atlas_index": 324,
+      "atlas_index": 648,
       "status": "exists",
       "source": "src/ui/pixel_sprites.rs::humanoid_body",
-      "notes": "era_tier=3 (TechEra::Engineering | TechEra::Computing | TechEra::Aerospace); walk frames 0..1; outfit_index=162"
+      "notes": "era_tier=3 (TechEra::Engineering | TechEra::Computing | TechEra::Aerospace); walk frames 0..3; outfit_index=162"
     },
     {
       "id": "character/outfit/engineering/sunstone/scholar/comfortable",
@@ -2755,12 +2755,12 @@
         16,
         22
       ],
-      "frames": 2,
+      "frames": 4,
       "sheet": "humanoid_parts",
-      "atlas_index": 326,
+      "atlas_index": 652,
       "status": "exists",
       "source": "src/ui/pixel_sprites.rs::humanoid_body",
-      "notes": "era_tier=3 (TechEra::Engineering | TechEra::Computing | TechEra::Aerospace); walk frames 0..1; outfit_index=163"
+      "notes": "era_tier=3 (TechEra::Engineering | TechEra::Computing | TechEra::Aerospace); walk frames 0..3; outfit_index=163"
     },
     {
       "id": "character/outfit/engineering/sunstone/scholar/wealthy",
@@ -2769,12 +2769,12 @@
         16,
         22
       ],
-      "frames": 2,
+      "frames": 4,
       "sheet": "humanoid_parts",
-      "atlas_index": 328,
+      "atlas_index": 656,
       "status": "exists",
       "source": "src/ui/pixel_sprites.rs::humanoid_body",
-      "notes": "era_tier=3 (TechEra::Engineering | TechEra::Computing | TechEra::Aerospace); walk frames 0..1; outfit_index=164"
+      "notes": "era_tier=3 (TechEra::Engineering | TechEra::Computing | TechEra::Aerospace); walk frames 0..3; outfit_index=164"
     },
     {
       "id": "character/outfit/engineering/sunstone/healer/humble",
@@ -2783,12 +2783,12 @@
         16,
         22
       ],
-      "frames": 2,
+      "frames": 4,
       "sheet": "humanoid_parts",
-      "atlas_index": 330,
+      "atlas_index": 660,
       "status": "exists",
       "source": "src/ui/pixel_sprites.rs::humanoid_body",
-      "notes": "era_tier=3 (TechEra::Engineering | TechEra::Computing | TechEra::Aerospace); walk frames 0..1; outfit_index=165"
+      "notes": "era_tier=3 (TechEra::Engineering | TechEra::Computing | TechEra::Aerospace); walk frames 0..3; outfit_index=165"
     },
     {
       "id": "character/outfit/engineering/sunstone/healer/comfortable",
@@ -2797,12 +2797,12 @@
         16,
         22
       ],
-      "frames": 2,
+      "frames": 4,
       "sheet": "humanoid_parts",
-      "atlas_index": 332,
+      "atlas_index": 664,
       "status": "exists",
       "source": "src/ui/pixel_sprites.rs::humanoid_body",
-      "notes": "era_tier=3 (TechEra::Engineering | TechEra::Computing | TechEra::Aerospace); walk frames 0..1; outfit_index=166"
+      "notes": "era_tier=3 (TechEra::Engineering | TechEra::Computing | TechEra::Aerospace); walk frames 0..3; outfit_index=166"
     },
     {
       "id": "character/outfit/engineering/sunstone/healer/wealthy",
@@ -2811,12 +2811,12 @@
         16,
         22
       ],
-      "frames": 2,
+      "frames": 4,
       "sheet": "humanoid_parts",
-      "atlas_index": 334,
+      "atlas_index": 668,
       "status": "exists",
       "source": "src/ui/pixel_sprites.rs::humanoid_body",
-      "notes": "era_tier=3 (TechEra::Engineering | TechEra::Computing | TechEra::Aerospace); walk frames 0..1; outfit_index=167"
+      "notes": "era_tier=3 (TechEra::Engineering | TechEra::Computing | TechEra::Aerospace); walk frames 0..3; outfit_index=167"
     },
     {
       "id": "character/outfit/engineering/verdant/forager/humble",
@@ -2825,12 +2825,12 @@
         16,
         22
       ],
-      "frames": 2,
+      "frames": 4,
       "sheet": "humanoid_parts",
-      "atlas_index": 336,
+      "atlas_index": 672,
       "status": "exists",
       "source": "src/ui/pixel_sprites.rs::humanoid_body",
-      "notes": "era_tier=3 (TechEra::Engineering | TechEra::Computing | TechEra::Aerospace); walk frames 0..1; outfit_index=168"
+      "notes": "era_tier=3 (TechEra::Engineering | TechEra::Computing | TechEra::Aerospace); walk frames 0..3; outfit_index=168"
     },
     {
       "id": "character/outfit/engineering/verdant/forager/comfortable",
@@ -2839,12 +2839,12 @@
         16,
         22
       ],
-      "frames": 2,
+      "frames": 4,
       "sheet": "humanoid_parts",
-      "atlas_index": 338,
+      "atlas_index": 676,
       "status": "exists",
       "source": "src/ui/pixel_sprites.rs::humanoid_body",
-      "notes": "era_tier=3 (TechEra::Engineering | TechEra::Computing | TechEra::Aerospace); walk frames 0..1; outfit_index=169"
+      "notes": "era_tier=3 (TechEra::Engineering | TechEra::Computing | TechEra::Aerospace); walk frames 0..3; outfit_index=169"
     },
     {
       "id": "character/outfit/engineering/verdant/forager/wealthy",
@@ -2853,12 +2853,12 @@
         16,
         22
       ],
-      "frames": 2,
+      "frames": 4,
       "sheet": "humanoid_parts",
-      "atlas_index": 340,
+      "atlas_index": 680,
       "status": "exists",
       "source": "src/ui/pixel_sprites.rs::humanoid_body",
-      "notes": "era_tier=3 (TechEra::Engineering | TechEra::Computing | TechEra::Aerospace); walk frames 0..1; outfit_index=170"
+      "notes": "era_tier=3 (TechEra::Engineering | TechEra::Computing | TechEra::Aerospace); walk frames 0..3; outfit_index=170"
     },
     {
       "id": "character/outfit/engineering/verdant/builder/humble",
@@ -2867,12 +2867,12 @@
         16,
         22
       ],
-      "frames": 2,
+      "frames": 4,
       "sheet": "humanoid_parts",
-      "atlas_index": 342,
+      "atlas_index": 684,
       "status": "exists",
       "source": "src/ui/pixel_sprites.rs::humanoid_body",
-      "notes": "era_tier=3 (TechEra::Engineering | TechEra::Computing | TechEra::Aerospace); walk frames 0..1; outfit_index=171"
+      "notes": "era_tier=3 (TechEra::Engineering | TechEra::Computing | TechEra::Aerospace); walk frames 0..3; outfit_index=171"
     },
     {
       "id": "character/outfit/engineering/verdant/builder/comfortable",
@@ -2881,12 +2881,12 @@
         16,
         22
       ],
-      "frames": 2,
+      "frames": 4,
       "sheet": "humanoid_parts",
-      "atlas_index": 344,
+      "atlas_index": 688,
       "status": "exists",
       "source": "src/ui/pixel_sprites.rs::humanoid_body",
-      "notes": "era_tier=3 (TechEra::Engineering | TechEra::Computing | TechEra::Aerospace); walk frames 0..1; outfit_index=172"
+      "notes": "era_tier=3 (TechEra::Engineering | TechEra::Computing | TechEra::Aerospace); walk frames 0..3; outfit_index=172"
     },
     {
       "id": "character/outfit/engineering/verdant/builder/wealthy",
@@ -2895,12 +2895,12 @@
         16,
         22
       ],
-      "frames": 2,
+      "frames": 4,
       "sheet": "humanoid_parts",
-      "atlas_index": 346,
+      "atlas_index": 692,
       "status": "exists",
       "source": "src/ui/pixel_sprites.rs::humanoid_body",
-      "notes": "era_tier=3 (TechEra::Engineering | TechEra::Computing | TechEra::Aerospace); walk frames 0..1; outfit_index=173"
+      "notes": "era_tier=3 (TechEra::Engineering | TechEra::Computing | TechEra::Aerospace); walk frames 0..3; outfit_index=173"
     },
     {
       "id": "character/outfit/engineering/verdant/scholar/humble",
@@ -2909,12 +2909,12 @@
         16,
         22
       ],
-      "frames": 2,
+      "frames": 4,
       "sheet": "humanoid_parts",
-      "atlas_index": 348,
+      "atlas_index": 696,
       "status": "exists",
       "source": "src/ui/pixel_sprites.rs::humanoid_body",
-      "notes": "era_tier=3 (TechEra::Engineering | TechEra::Computing | TechEra::Aerospace); walk frames 0..1; outfit_index=174"
+      "notes": "era_tier=3 (TechEra::Engineering | TechEra::Computing | TechEra::Aerospace); walk frames 0..3; outfit_index=174"
     },
     {
       "id": "character/outfit/engineering/verdant/scholar/comfortable",
@@ -2923,12 +2923,12 @@
         16,
         22
       ],
-      "frames": 2,
+      "frames": 4,
       "sheet": "humanoid_parts",
-      "atlas_index": 350,
+      "atlas_index": 700,
       "status": "exists",
       "source": "src/ui/pixel_sprites.rs::humanoid_body",
-      "notes": "era_tier=3 (TechEra::Engineering | TechEra::Computing | TechEra::Aerospace); walk frames 0..1; outfit_index=175"
+      "notes": "era_tier=3 (TechEra::Engineering | TechEra::Computing | TechEra::Aerospace); walk frames 0..3; outfit_index=175"
     },
     {
       "id": "character/outfit/engineering/verdant/scholar/wealthy",
@@ -2937,12 +2937,12 @@
         16,
         22
       ],
-      "frames": 2,
+      "frames": 4,
       "sheet": "humanoid_parts",
-      "atlas_index": 352,
+      "atlas_index": 704,
       "status": "exists",
       "source": "src/ui/pixel_sprites.rs::humanoid_body",
-      "notes": "era_tier=3 (TechEra::Engineering | TechEra::Computing | TechEra::Aerospace); walk frames 0..1; outfit_index=176"
+      "notes": "era_tier=3 (TechEra::Engineering | TechEra::Computing | TechEra::Aerospace); walk frames 0..3; outfit_index=176"
     },
     {
       "id": "character/outfit/engineering/verdant/healer/humble",
@@ -2951,12 +2951,12 @@
         16,
         22
       ],
-      "frames": 2,
+      "frames": 4,
       "sheet": "humanoid_parts",
-      "atlas_index": 354,
+      "atlas_index": 708,
       "status": "exists",
       "source": "src/ui/pixel_sprites.rs::humanoid_body",
-      "notes": "era_tier=3 (TechEra::Engineering | TechEra::Computing | TechEra::Aerospace); walk frames 0..1; outfit_index=177"
+      "notes": "era_tier=3 (TechEra::Engineering | TechEra::Computing | TechEra::Aerospace); walk frames 0..3; outfit_index=177"
     },
     {
       "id": "character/outfit/engineering/verdant/healer/comfortable",
@@ -2965,12 +2965,12 @@
         16,
         22
       ],
-      "frames": 2,
+      "frames": 4,
       "sheet": "humanoid_parts",
-      "atlas_index": 356,
+      "atlas_index": 712,
       "status": "exists",
       "source": "src/ui/pixel_sprites.rs::humanoid_body",
-      "notes": "era_tier=3 (TechEra::Engineering | TechEra::Computing | TechEra::Aerospace); walk frames 0..1; outfit_index=178"
+      "notes": "era_tier=3 (TechEra::Engineering | TechEra::Computing | TechEra::Aerospace); walk frames 0..3; outfit_index=178"
     },
     {
       "id": "character/outfit/engineering/verdant/healer/wealthy",
@@ -2979,12 +2979,12 @@
         16,
         22
       ],
-      "frames": 2,
+      "frames": 4,
       "sheet": "humanoid_parts",
-      "atlas_index": 358,
+      "atlas_index": 716,
       "status": "exists",
       "source": "src/ui/pixel_sprites.rs::humanoid_body",
-      "notes": "era_tier=3 (TechEra::Engineering | TechEra::Computing | TechEra::Aerospace); walk frames 0..1; outfit_index=179"
+      "notes": "era_tier=3 (TechEra::Engineering | TechEra::Computing | TechEra::Aerospace); walk frames 0..3; outfit_index=179"
     },
     {
       "id": "character/outfit/engineering/highland/forager/humble",
@@ -2993,12 +2993,12 @@
         16,
         22
       ],
-      "frames": 2,
+      "frames": 4,
       "sheet": "humanoid_parts",
-      "atlas_index": 360,
+      "atlas_index": 720,
       "status": "exists",
       "source": "src/ui/pixel_sprites.rs::humanoid_body",
-      "notes": "era_tier=3 (TechEra::Engineering | TechEra::Computing | TechEra::Aerospace); walk frames 0..1; outfit_index=180"
+      "notes": "era_tier=3 (TechEra::Engineering | TechEra::Computing | TechEra::Aerospace); walk frames 0..3; outfit_index=180"
     },
     {
       "id": "character/outfit/engineering/highland/forager/comfortable",
@@ -3007,12 +3007,12 @@
         16,
         22
       ],
-      "frames": 2,
+      "frames": 4,
       "sheet": "humanoid_parts",
-      "atlas_index": 362,
+      "atlas_index": 724,
       "status": "exists",
       "source": "src/ui/pixel_sprites.rs::humanoid_body",
-      "notes": "era_tier=3 (TechEra::Engineering | TechEra::Computing | TechEra::Aerospace); walk frames 0..1; outfit_index=181"
+      "notes": "era_tier=3 (TechEra::Engineering | TechEra::Computing | TechEra::Aerospace); walk frames 0..3; outfit_index=181"
     },
     {
       "id": "character/outfit/engineering/highland/forager/wealthy",
@@ -3021,12 +3021,12 @@
         16,
         22
       ],
-      "frames": 2,
+      "frames": 4,
       "sheet": "humanoid_parts",
-      "atlas_index": 364,
+      "atlas_index": 728,
       "status": "exists",
       "source": "src/ui/pixel_sprites.rs::humanoid_body",
-      "notes": "era_tier=3 (TechEra::Engineering | TechEra::Computing | TechEra::Aerospace); walk frames 0..1; outfit_index=182"
+      "notes": "era_tier=3 (TechEra::Engineering | TechEra::Computing | TechEra::Aerospace); walk frames 0..3; outfit_index=182"
     },
     {
       "id": "character/outfit/engineering/highland/builder/humble",
@@ -3035,12 +3035,12 @@
         16,
         22
       ],
-      "frames": 2,
+      "frames": 4,
       "sheet": "humanoid_parts",
-      "atlas_index": 366,
+      "atlas_index": 732,
       "status": "exists",
       "source": "src/ui/pixel_sprites.rs::humanoid_body",
-      "notes": "era_tier=3 (TechEra::Engineering | TechEra::Computing | TechEra::Aerospace); walk frames 0..1; outfit_index=183"
+      "notes": "era_tier=3 (TechEra::Engineering | TechEra::Computing | TechEra::Aerospace); walk frames 0..3; outfit_index=183"
     },
     {
       "id": "character/outfit/engineering/highland/builder/comfortable",
@@ -3049,12 +3049,12 @@
         16,
         22
       ],
-      "frames": 2,
+      "frames": 4,
       "sheet": "humanoid_parts",
-      "atlas_index": 368,
+      "atlas_index": 736,
       "status": "exists",
       "source": "src/ui/pixel_sprites.rs::humanoid_body",
-      "notes": "era_tier=3 (TechEra::Engineering | TechEra::Computing | TechEra::Aerospace); walk frames 0..1; outfit_index=184"
+      "notes": "era_tier=3 (TechEra::Engineering | TechEra::Computing | TechEra::Aerospace); walk frames 0..3; outfit_index=184"
     },
     {
       "id": "character/outfit/engineering/highland/builder/wealthy",
@@ -3063,12 +3063,12 @@
         16,
         22
       ],
-      "frames": 2,
+      "frames": 4,
       "sheet": "humanoid_parts",
-      "atlas_index": 370,
+      "atlas_index": 740,
       "status": "exists",
       "source": "src/ui/pixel_sprites.rs::humanoid_body",
-      "notes": "era_tier=3 (TechEra::Engineering | TechEra::Computing | TechEra::Aerospace); walk frames 0..1; outfit_index=185"
+      "notes": "era_tier=3 (TechEra::Engineering | TechEra::Computing | TechEra::Aerospace); walk frames 0..3; outfit_index=185"
     },
     {
       "id": "character/outfit/engineering/highland/scholar/humble",
@@ -3077,12 +3077,12 @@
         16,
         22
       ],
-      "frames": 2,
+      "frames": 4,
       "sheet": "humanoid_parts",
-      "atlas_index": 372,
+      "atlas_index": 744,
       "status": "exists",
       "source": "src/ui/pixel_sprites.rs::humanoid_body",
-      "notes": "era_tier=3 (TechEra::Engineering | TechEra::Computing | TechEra::Aerospace); walk frames 0..1; outfit_index=186"
+      "notes": "era_tier=3 (TechEra::Engineering | TechEra::Computing | TechEra::Aerospace); walk frames 0..3; outfit_index=186"
     },
     {
       "id": "character/outfit/engineering/highland/scholar/comfortable",
@@ -3091,12 +3091,12 @@
         16,
         22
       ],
-      "frames": 2,
+      "frames": 4,
       "sheet": "humanoid_parts",
-      "atlas_index": 374,
+      "atlas_index": 748,
       "status": "exists",
       "source": "src/ui/pixel_sprites.rs::humanoid_body",
-      "notes": "era_tier=3 (TechEra::Engineering | TechEra::Computing | TechEra::Aerospace); walk frames 0..1; outfit_index=187"
+      "notes": "era_tier=3 (TechEra::Engineering | TechEra::Computing | TechEra::Aerospace); walk frames 0..3; outfit_index=187"
     },
     {
       "id": "character/outfit/engineering/highland/scholar/wealthy",
@@ -3105,12 +3105,12 @@
         16,
         22
       ],
-      "frames": 2,
+      "frames": 4,
       "sheet": "humanoid_parts",
-      "atlas_index": 376,
+      "atlas_index": 752,
       "status": "exists",
       "source": "src/ui/pixel_sprites.rs::humanoid_body",
-      "notes": "era_tier=3 (TechEra::Engineering | TechEra::Computing | TechEra::Aerospace); walk frames 0..1; outfit_index=188"
+      "notes": "era_tier=3 (TechEra::Engineering | TechEra::Computing | TechEra::Aerospace); walk frames 0..3; outfit_index=188"
     },
     {
       "id": "character/outfit/engineering/highland/healer/humble",
@@ -3119,12 +3119,12 @@
         16,
         22
       ],
-      "frames": 2,
+      "frames": 4,
       "sheet": "humanoid_parts",
-      "atlas_index": 378,
+      "atlas_index": 756,
       "status": "exists",
       "source": "src/ui/pixel_sprites.rs::humanoid_body",
-      "notes": "era_tier=3 (TechEra::Engineering | TechEra::Computing | TechEra::Aerospace); walk frames 0..1; outfit_index=189"
+      "notes": "era_tier=3 (TechEra::Engineering | TechEra::Computing | TechEra::Aerospace); walk frames 0..3; outfit_index=189"
     },
     {
       "id": "character/outfit/engineering/highland/healer/comfortable",
@@ -3133,12 +3133,12 @@
         16,
         22
       ],
-      "frames": 2,
+      "frames": 4,
       "sheet": "humanoid_parts",
-      "atlas_index": 380,
+      "atlas_index": 760,
       "status": "exists",
       "source": "src/ui/pixel_sprites.rs::humanoid_body",
-      "notes": "era_tier=3 (TechEra::Engineering | TechEra::Computing | TechEra::Aerospace); walk frames 0..1; outfit_index=190"
+      "notes": "era_tier=3 (TechEra::Engineering | TechEra::Computing | TechEra::Aerospace); walk frames 0..3; outfit_index=190"
     },
     {
       "id": "character/outfit/engineering/highland/healer/wealthy",
@@ -3147,12 +3147,12 @@
         16,
         22
       ],
-      "frames": 2,
+      "frames": 4,
       "sheet": "humanoid_parts",
-      "atlas_index": 382,
+      "atlas_index": 764,
       "status": "exists",
       "source": "src/ui/pixel_sprites.rs::humanoid_body",
-      "notes": "era_tier=3 (TechEra::Engineering | TechEra::Computing | TechEra::Aerospace); walk frames 0..1; outfit_index=191"
+      "notes": "era_tier=3 (TechEra::Engineering | TechEra::Computing | TechEra::Aerospace); walk frames 0..3; outfit_index=191"
     },
     {
       "id": "character/head/face_0/clean",
@@ -3163,7 +3163,7 @@
       ],
       "frames": 1,
       "sheet": "humanoid_parts",
-      "atlas_index": 384,
+      "atlas_index": 768,
       "status": "exists",
       "source": "src/ui/pixel_sprites.rs::humanoid_head",
       "notes": "style=0; grayscale, multiply-tinted by genome skin tone"
@@ -3177,7 +3177,7 @@
       ],
       "frames": 1,
       "sheet": "humanoid_parts",
-      "atlas_index": 385,
+      "atlas_index": 769,
       "status": "exists",
       "source": "src/ui/pixel_sprites.rs::humanoid_head",
       "notes": "style=1; grayscale, multiply-tinted by genome skin tone"
@@ -3191,7 +3191,7 @@
       ],
       "frames": 1,
       "sheet": "humanoid_parts",
-      "atlas_index": 386,
+      "atlas_index": 770,
       "status": "exists",
       "source": "src/ui/pixel_sprites.rs::humanoid_head",
       "notes": "style=2; grayscale, multiply-tinted by genome skin tone"
@@ -3205,10 +3205,10 @@
       ],
       "frames": 1,
       "sheet": "humanoid_parts",
-      "atlas_index": 387,
+      "atlas_index": 772,
       "status": "exists",
       "source": "src/ui/pixel_sprites.rs::humanoid_head",
-      "notes": "style=3; grayscale, multiply-tinted by genome skin tone"
+      "notes": "style=4; grayscale, multiply-tinted by genome skin tone"
     },
     {
       "id": "character/head/face_1/moustache",
@@ -3219,10 +3219,10 @@
       ],
       "frames": 1,
       "sheet": "humanoid_parts",
-      "atlas_index": 388,
+      "atlas_index": 773,
       "status": "exists",
       "source": "src/ui/pixel_sprites.rs::humanoid_head",
-      "notes": "style=4; grayscale, multiply-tinted by genome skin tone"
+      "notes": "style=5; grayscale, multiply-tinted by genome skin tone"
     },
     {
       "id": "character/head/face_1/full_beard",
@@ -3233,10 +3233,10 @@
       ],
       "frames": 1,
       "sheet": "humanoid_parts",
-      "atlas_index": 389,
+      "atlas_index": 774,
       "status": "exists",
       "source": "src/ui/pixel_sprites.rs::humanoid_head",
-      "notes": "style=5; grayscale, multiply-tinted by genome skin tone"
+      "notes": "style=6; grayscale, multiply-tinted by genome skin tone"
     },
     {
       "id": "character/head/face_2/clean",
@@ -3247,10 +3247,10 @@
       ],
       "frames": 1,
       "sheet": "humanoid_parts",
-      "atlas_index": 390,
+      "atlas_index": 776,
       "status": "exists",
       "source": "src/ui/pixel_sprites.rs::humanoid_head",
-      "notes": "style=6; grayscale, multiply-tinted by genome skin tone"
+      "notes": "style=8; grayscale, multiply-tinted by genome skin tone"
     },
     {
       "id": "character/head/face_2/moustache",
@@ -3261,10 +3261,10 @@
       ],
       "frames": 1,
       "sheet": "humanoid_parts",
-      "atlas_index": 391,
+      "atlas_index": 777,
       "status": "exists",
       "source": "src/ui/pixel_sprites.rs::humanoid_head",
-      "notes": "style=7; grayscale, multiply-tinted by genome skin tone"
+      "notes": "style=9; grayscale, multiply-tinted by genome skin tone"
     },
     {
       "id": "character/head/face_2/full_beard",
@@ -3275,10 +3275,10 @@
       ],
       "frames": 1,
       "sheet": "humanoid_parts",
-      "atlas_index": 392,
+      "atlas_index": 778,
       "status": "exists",
       "source": "src/ui/pixel_sprites.rs::humanoid_head",
-      "notes": "style=8; grayscale, multiply-tinted by genome skin tone"
+      "notes": "style=10; grayscale, multiply-tinted by genome skin tone"
     },
     {
       "id": "character/head/face_3/clean",
@@ -3289,10 +3289,10 @@
       ],
       "frames": 1,
       "sheet": "humanoid_parts",
-      "atlas_index": 393,
+      "atlas_index": 780,
       "status": "exists",
       "source": "src/ui/pixel_sprites.rs::humanoid_head",
-      "notes": "style=9; grayscale, multiply-tinted by genome skin tone"
+      "notes": "style=12; grayscale, multiply-tinted by genome skin tone"
     },
     {
       "id": "character/head/face_3/moustache",
@@ -3303,10 +3303,10 @@
       ],
       "frames": 1,
       "sheet": "humanoid_parts",
-      "atlas_index": 394,
+      "atlas_index": 781,
       "status": "exists",
       "source": "src/ui/pixel_sprites.rs::humanoid_head",
-      "notes": "style=10; grayscale, multiply-tinted by genome skin tone"
+      "notes": "style=13; grayscale, multiply-tinted by genome skin tone"
     },
     {
       "id": "character/head/face_3/full_beard",
@@ -3317,10 +3317,10 @@
       ],
       "frames": 1,
       "sheet": "humanoid_parts",
-      "atlas_index": 395,
+      "atlas_index": 782,
       "status": "exists",
       "source": "src/ui/pixel_sprites.rs::humanoid_head",
-      "notes": "style=11; grayscale, multiply-tinted by genome skin tone"
+      "notes": "style=14; grayscale, multiply-tinted by genome skin tone"
     },
     {
       "id": "character/hair/style_0_short",
@@ -3331,7 +3331,7 @@
       ],
       "frames": 1,
       "sheet": "humanoid_parts",
-      "atlas_index": 396,
+      "atlas_index": 788,
       "status": "exists",
       "source": "src/ui/pixel_sprites.rs::humanoid_hair",
       "notes": "style=0; grayscale, tinted by hair colour and greyed with age"
@@ -3345,7 +3345,7 @@
       ],
       "frames": 1,
       "sheet": "humanoid_parts",
-      "atlas_index": 397,
+      "atlas_index": 789,
       "status": "exists",
       "source": "src/ui/pixel_sprites.rs::humanoid_hair",
       "notes": "style=1; grayscale, tinted by hair colour and greyed with age"
@@ -3359,7 +3359,7 @@
       ],
       "frames": 1,
       "sheet": "humanoid_parts",
-      "atlas_index": 398,
+      "atlas_index": 790,
       "status": "exists",
       "source": "src/ui/pixel_sprites.rs::humanoid_hair",
       "notes": "style=2; grayscale, tinted by hair colour and greyed with age"
@@ -3373,7 +3373,7 @@
       ],
       "frames": 1,
       "sheet": "humanoid_parts",
-      "atlas_index": 399,
+      "atlas_index": 791,
       "status": "exists",
       "source": "src/ui/pixel_sprites.rs::humanoid_hair",
       "notes": "style=3; grayscale, tinted by hair colour and greyed with age"
@@ -3387,7 +3387,7 @@
       ],
       "frames": 1,
       "sheet": "humanoid_parts",
-      "atlas_index": 400,
+      "atlas_index": 792,
       "status": "exists",
       "source": "src/ui/pixel_sprites.rs::humanoid_hair",
       "notes": "style=4; grayscale, tinted by hair colour and greyed with age"
@@ -3401,7 +3401,7 @@
       ],
       "frames": 1,
       "sheet": "humanoid_parts",
-      "atlas_index": 401,
+      "atlas_index": 793,
       "status": "exists",
       "source": "src/ui/pixel_sprites.rs::humanoid_hair",
       "notes": "style=5; grayscale, tinted by hair colour and greyed with age"
@@ -3415,7 +3415,7 @@
       ],
       "frames": 1,
       "sheet": "humanoid_parts",
-      "atlas_index": 402,
+      "atlas_index": 794,
       "status": "exists",
       "source": "src/ui/pixel_sprites.rs::humanoid_hair",
       "notes": "style=6; grayscale, tinted by hair colour and greyed with age"
@@ -3429,7 +3429,7 @@
       ],
       "frames": 1,
       "sheet": "humanoid_parts",
-      "atlas_index": 403,
+      "atlas_index": 795,
       "status": "exists",
       "source": "src/ui/pixel_sprites.rs::humanoid_hair",
       "notes": "style=7; grayscale, tinted by hair colour and greyed with age"
@@ -3443,7 +3443,7 @@
       ],
       "frames": 1,
       "sheet": "humanoid_parts",
-      "atlas_index": 476,
+      "atlas_index": 940,
       "status": "exists",
       "source": "src/ui/pixel_sprites.rs::humanoid_age",
       "notes": "AgeStage::Child; height_scale=0.78"
@@ -3457,7 +3457,7 @@
       ],
       "frames": 1,
       "sheet": "humanoid_parts",
-      "atlas_index": 477,
+      "atlas_index": 941,
       "status": "exists",
       "source": "src/ui/pixel_sprites.rs::humanoid_age",
       "notes": "AgeStage::Adult; height_scale=1.0"
@@ -3471,7 +3471,7 @@
       ],
       "frames": 1,
       "sheet": "humanoid_parts",
-      "atlas_index": 478,
+      "atlas_index": 942,
       "status": "exists",
       "source": "src/ui/pixel_sprites.rs::humanoid_age",
       "notes": "AgeStage::Elder; height_scale=0.94"
@@ -3485,7 +3485,7 @@
       ],
       "frames": 1,
       "sheet": "humanoid_parts",
-      "atlas_index": 479,
+      "atlas_index": 943,
       "status": "exists",
       "source": "src/ui/pixel_sprites.rs::humanoid_garment",
       "notes": "Season::Spring x ClimateBand::Desert; season-major slot"
@@ -3499,7 +3499,7 @@
       ],
       "frames": 1,
       "sheet": "humanoid_parts",
-      "atlas_index": 480,
+      "atlas_index": 944,
       "status": "exists",
       "source": "src/ui/pixel_sprites.rs::humanoid_garment",
       "notes": "Season::Spring x ClimateBand::Temperate; season-major slot"
@@ -3513,7 +3513,7 @@
       ],
       "frames": 1,
       "sheet": "humanoid_parts",
-      "atlas_index": 481,
+      "atlas_index": 945,
       "status": "exists",
       "source": "src/ui/pixel_sprites.rs::humanoid_garment",
       "notes": "Season::Spring x ClimateBand::Cold; season-major slot"
@@ -3527,7 +3527,7 @@
       ],
       "frames": 1,
       "sheet": "humanoid_parts",
-      "atlas_index": 482,
+      "atlas_index": 946,
       "status": "exists",
       "source": "src/ui/pixel_sprites.rs::humanoid_garment",
       "notes": "Season::Spring x ClimateBand::Tropical; season-major slot"
@@ -3541,7 +3541,7 @@
       ],
       "frames": 1,
       "sheet": "humanoid_parts",
-      "atlas_index": 483,
+      "atlas_index": 947,
       "status": "exists",
       "source": "src/ui/pixel_sprites.rs::humanoid_garment",
       "notes": "Season::Summer x ClimateBand::Desert; season-major slot"
@@ -3555,7 +3555,7 @@
       ],
       "frames": 1,
       "sheet": "humanoid_parts",
-      "atlas_index": 484,
+      "atlas_index": 948,
       "status": "exists",
       "source": "src/ui/pixel_sprites.rs::humanoid_garment",
       "notes": "Season::Summer x ClimateBand::Temperate; season-major slot"
@@ -3569,7 +3569,7 @@
       ],
       "frames": 1,
       "sheet": "humanoid_parts",
-      "atlas_index": 485,
+      "atlas_index": 949,
       "status": "exists",
       "source": "src/ui/pixel_sprites.rs::humanoid_garment",
       "notes": "Season::Summer x ClimateBand::Cold; season-major slot"
@@ -3583,7 +3583,7 @@
       ],
       "frames": 1,
       "sheet": "humanoid_parts",
-      "atlas_index": 486,
+      "atlas_index": 950,
       "status": "exists",
       "source": "src/ui/pixel_sprites.rs::humanoid_garment",
       "notes": "Season::Summer x ClimateBand::Tropical; season-major slot"
@@ -3597,7 +3597,7 @@
       ],
       "frames": 1,
       "sheet": "humanoid_parts",
-      "atlas_index": 487,
+      "atlas_index": 951,
       "status": "exists",
       "source": "src/ui/pixel_sprites.rs::humanoid_garment",
       "notes": "Season::Autumn x ClimateBand::Desert; season-major slot"
@@ -3611,7 +3611,7 @@
       ],
       "frames": 1,
       "sheet": "humanoid_parts",
-      "atlas_index": 488,
+      "atlas_index": 952,
       "status": "exists",
       "source": "src/ui/pixel_sprites.rs::humanoid_garment",
       "notes": "Season::Autumn x ClimateBand::Temperate; season-major slot"
@@ -3625,7 +3625,7 @@
       ],
       "frames": 1,
       "sheet": "humanoid_parts",
-      "atlas_index": 489,
+      "atlas_index": 953,
       "status": "exists",
       "source": "src/ui/pixel_sprites.rs::humanoid_garment",
       "notes": "Season::Autumn x ClimateBand::Cold; season-major slot"
@@ -3639,7 +3639,7 @@
       ],
       "frames": 1,
       "sheet": "humanoid_parts",
-      "atlas_index": 490,
+      "atlas_index": 954,
       "status": "exists",
       "source": "src/ui/pixel_sprites.rs::humanoid_garment",
       "notes": "Season::Autumn x ClimateBand::Tropical; season-major slot"
@@ -3653,7 +3653,7 @@
       ],
       "frames": 1,
       "sheet": "humanoid_parts",
-      "atlas_index": 491,
+      "atlas_index": 955,
       "status": "exists",
       "source": "src/ui/pixel_sprites.rs::humanoid_garment",
       "notes": "Season::Winter x ClimateBand::Desert; season-major slot"
@@ -3667,7 +3667,7 @@
       ],
       "frames": 1,
       "sheet": "humanoid_parts",
-      "atlas_index": 492,
+      "atlas_index": 956,
       "status": "exists",
       "source": "src/ui/pixel_sprites.rs::humanoid_garment",
       "notes": "Season::Winter x ClimateBand::Temperate; season-major slot"
@@ -3681,7 +3681,7 @@
       ],
       "frames": 1,
       "sheet": "humanoid_parts",
-      "atlas_index": 493,
+      "atlas_index": 957,
       "status": "exists",
       "source": "src/ui/pixel_sprites.rs::humanoid_garment",
       "notes": "Season::Winter x ClimateBand::Cold; season-major slot"
@@ -3695,7 +3695,7 @@
       ],
       "frames": 1,
       "sheet": "humanoid_parts",
-      "atlas_index": 494,
+      "atlas_index": 958,
       "status": "exists",
       "source": "src/ui/pixel_sprites.rs::humanoid_garment",
       "notes": "Season::Winter x ClimateBand::Tropical; season-major slot"
@@ -3709,7 +3709,7 @@
       ],
       "frames": 1,
       "sheet": "humanoid_parts",
-      "atlas_index": 495,
+      "atlas_index": 959,
       "status": "exists",
       "source": "src/ui/pixel_sprites.rs::humanoid_disaster",
       "notes": "DisasterOverlay::soot_ash; Clean deliberately draws no layer"
@@ -3723,7 +3723,7 @@
       ],
       "frames": 1,
       "sheet": "humanoid_parts",
-      "atlas_index": 496,
+      "atlas_index": 960,
       "status": "exists",
       "source": "src/ui/pixel_sprites.rs::humanoid_disaster",
       "notes": "DisasterOverlay::flood_mud; Clean deliberately draws no layer"
@@ -3737,7 +3737,7 @@
       ],
       "frames": 1,
       "sheet": "humanoid_parts",
-      "atlas_index": 497,
+      "atlas_index": 961,
       "status": "exists",
       "source": "src/ui/pixel_sprites.rs::humanoid_disaster",
       "notes": "DisasterOverlay::fire_scorch; Clean deliberately draws no layer"
@@ -3751,7 +3751,7 @@
       ],
       "frames": 1,
       "sheet": "humanoid_parts",
-      "atlas_index": 498,
+      "atlas_index": 962,
       "status": "exists",
       "source": "src/ui/pixel_sprites.rs::humanoid_disaster",
       "notes": "DisasterOverlay::snowstorm_gear; Clean deliberately draws no layer"
@@ -3765,10 +3765,10 @@
       ],
       "frames": 4,
       "sheet": "humanoid_parts",
-      "atlas_index": 404,
+      "atlas_index": 804,
       "status": "exists",
       "source": "src/ui/pixel_sprites.rs::humanoid_tool",
-      "notes": "2 carried/empty states x 2 walk frames; tier=0"
+      "notes": "carried state x 4 walk frames; tier=0"
     },
     {
       "id": "tool/stone_and_fire/builder",
@@ -3779,10 +3779,10 @@
       ],
       "frames": 4,
       "sheet": "humanoid_parts",
-      "atlas_index": 408,
+      "atlas_index": 812,
       "status": "exists",
       "source": "src/ui/pixel_sprites.rs::humanoid_tool",
-      "notes": "2 carried/empty states x 2 walk frames; tier=0"
+      "notes": "carried state x 4 walk frames; tier=0"
     },
     {
       "id": "tool/stone_and_fire/scholar",
@@ -3793,10 +3793,10 @@
       ],
       "frames": 4,
       "sheet": "humanoid_parts",
-      "atlas_index": 412,
+      "atlas_index": 820,
       "status": "exists",
       "source": "src/ui/pixel_sprites.rs::humanoid_tool",
-      "notes": "2 carried/empty states x 2 walk frames; tier=0"
+      "notes": "carried state x 4 walk frames; tier=0"
     },
     {
       "id": "tool/stone_and_fire/healer",
@@ -3807,10 +3807,10 @@
       ],
       "frames": 4,
       "sheet": "humanoid_parts",
-      "atlas_index": 416,
+      "atlas_index": 828,
       "status": "exists",
       "source": "src/ui/pixel_sprites.rs::humanoid_tool",
-      "notes": "2 carried/empty states x 2 walk frames; tier=0"
+      "notes": "carried state x 4 walk frames; tier=0"
     },
     {
       "id": "tool/agriculture/forager",
@@ -3821,10 +3821,10 @@
       ],
       "frames": 4,
       "sheet": "humanoid_parts",
-      "atlas_index": 420,
+      "atlas_index": 836,
       "status": "exists",
       "source": "src/ui/pixel_sprites.rs::humanoid_tool",
-      "notes": "2 carried/empty states x 2 walk frames; tier=1"
+      "notes": "carried state x 4 walk frames; tier=1"
     },
     {
       "id": "tool/agriculture/builder",
@@ -3835,10 +3835,10 @@
       ],
       "frames": 4,
       "sheet": "humanoid_parts",
-      "atlas_index": 424,
+      "atlas_index": 844,
       "status": "exists",
       "source": "src/ui/pixel_sprites.rs::humanoid_tool",
-      "notes": "2 carried/empty states x 2 walk frames; tier=1"
+      "notes": "carried state x 4 walk frames; tier=1"
     },
     {
       "id": "tool/agriculture/scholar",
@@ -3849,10 +3849,10 @@
       ],
       "frames": 4,
       "sheet": "humanoid_parts",
-      "atlas_index": 428,
+      "atlas_index": 852,
       "status": "exists",
       "source": "src/ui/pixel_sprites.rs::humanoid_tool",
-      "notes": "2 carried/empty states x 2 walk frames; tier=1"
+      "notes": "carried state x 4 walk frames; tier=1"
     },
     {
       "id": "tool/agriculture/healer",
@@ -3863,10 +3863,10 @@
       ],
       "frames": 4,
       "sheet": "humanoid_parts",
-      "atlas_index": 432,
+      "atlas_index": 860,
       "status": "exists",
       "source": "src/ui/pixel_sprites.rs::humanoid_tool",
-      "notes": "2 carried/empty states x 2 walk frames; tier=1"
+      "notes": "carried state x 4 walk frames; tier=1"
     },
     {
       "id": "tool/metallurgy/forager",
@@ -3877,10 +3877,10 @@
       ],
       "frames": 4,
       "sheet": "humanoid_parts",
-      "atlas_index": 436,
+      "atlas_index": 868,
       "status": "exists",
       "source": "src/ui/pixel_sprites.rs::humanoid_tool",
-      "notes": "2 carried/empty states x 2 walk frames; tier=2"
+      "notes": "carried state x 4 walk frames; tier=2"
     },
     {
       "id": "tool/metallurgy/builder",
@@ -3891,10 +3891,10 @@
       ],
       "frames": 4,
       "sheet": "humanoid_parts",
-      "atlas_index": 440,
+      "atlas_index": 876,
       "status": "exists",
       "source": "src/ui/pixel_sprites.rs::humanoid_tool",
-      "notes": "2 carried/empty states x 2 walk frames; tier=2"
+      "notes": "carried state x 4 walk frames; tier=2"
     },
     {
       "id": "tool/metallurgy/scholar",
@@ -3905,10 +3905,10 @@
       ],
       "frames": 4,
       "sheet": "humanoid_parts",
-      "atlas_index": 444,
+      "atlas_index": 884,
       "status": "exists",
       "source": "src/ui/pixel_sprites.rs::humanoid_tool",
-      "notes": "2 carried/empty states x 2 walk frames; tier=2"
+      "notes": "carried state x 4 walk frames; tier=2"
     },
     {
       "id": "tool/metallurgy/healer",
@@ -3919,10 +3919,10 @@
       ],
       "frames": 4,
       "sheet": "humanoid_parts",
-      "atlas_index": 448,
+      "atlas_index": 892,
       "status": "exists",
       "source": "src/ui/pixel_sprites.rs::humanoid_tool",
-      "notes": "2 carried/empty states x 2 walk frames; tier=2"
+      "notes": "carried state x 4 walk frames; tier=2"
     },
     {
       "id": "tool/engineering/forager",
@@ -3933,10 +3933,10 @@
       ],
       "frames": 4,
       "sheet": "humanoid_parts",
-      "atlas_index": 452,
+      "atlas_index": 900,
       "status": "exists",
       "source": "src/ui/pixel_sprites.rs::humanoid_tool",
-      "notes": "2 carried/empty states x 2 walk frames; tier=3"
+      "notes": "carried state x 4 walk frames; tier=3"
     },
     {
       "id": "tool/engineering/builder",
@@ -3947,10 +3947,10 @@
       ],
       "frames": 4,
       "sheet": "humanoid_parts",
-      "atlas_index": 456,
+      "atlas_index": 908,
       "status": "exists",
       "source": "src/ui/pixel_sprites.rs::humanoid_tool",
-      "notes": "2 carried/empty states x 2 walk frames; tier=3"
+      "notes": "carried state x 4 walk frames; tier=3"
     },
     {
       "id": "tool/engineering/scholar",
@@ -3961,10 +3961,10 @@
       ],
       "frames": 4,
       "sheet": "humanoid_parts",
-      "atlas_index": 460,
+      "atlas_index": 916,
       "status": "exists",
       "source": "src/ui/pixel_sprites.rs::humanoid_tool",
-      "notes": "2 carried/empty states x 2 walk frames; tier=3"
+      "notes": "carried state x 4 walk frames; tier=3"
     },
     {
       "id": "tool/engineering/healer",
@@ -3975,10 +3975,10 @@
       ],
       "frames": 4,
       "sheet": "humanoid_parts",
-      "atlas_index": 464,
+      "atlas_index": 924,
       "status": "exists",
       "source": "src/ui/pixel_sprites.rs::humanoid_tool",
-      "notes": "2 carried/empty states x 2 walk frames; tier=3"
+      "notes": "carried state x 4 walk frames; tier=3"
     },
     {
       "id": "tool/vehicle/caravan",
@@ -4059,7 +4059,7 @@
       ],
       "frames": 1,
       "sheet": "humanoid_parts",
-      "atlas_index": 468,
+      "atlas_index": 928,
       "status": "exists",
       "source": "src/ui/pixel_sprites.rs::humanoid_hat",
       "notes": "Humanoid hat style=0; shared by several era/role mappings"
@@ -4073,7 +4073,7 @@
       ],
       "frames": 1,
       "sheet": "humanoid_parts",
-      "atlas_index": 469,
+      "atlas_index": 929,
       "status": "exists",
       "source": "src/ui/pixel_sprites.rs::humanoid_hat",
       "notes": "Humanoid hat style=1; shared by several era/role mappings"
@@ -4087,7 +4087,7 @@
       ],
       "frames": 1,
       "sheet": "humanoid_parts",
-      "atlas_index": 470,
+      "atlas_index": 930,
       "status": "exists",
       "source": "src/ui/pixel_sprites.rs::humanoid_hat",
       "notes": "Humanoid hat style=2; shared by several era/role mappings"
@@ -4101,7 +4101,7 @@
       ],
       "frames": 1,
       "sheet": "humanoid_parts",
-      "atlas_index": 471,
+      "atlas_index": 931,
       "status": "exists",
       "source": "src/ui/pixel_sprites.rs::humanoid_hat",
       "notes": "Humanoid hat style=3; shared by several era/role mappings"
@@ -4115,7 +4115,7 @@
       ],
       "frames": 1,
       "sheet": "humanoid_parts",
-      "atlas_index": 472,
+      "atlas_index": 932,
       "status": "exists",
       "source": "src/ui/pixel_sprites.rs::humanoid_hat",
       "notes": "Humanoid hat style=4; shared by several era/role mappings"
@@ -4129,7 +4129,7 @@
       ],
       "frames": 1,
       "sheet": "humanoid_parts",
-      "atlas_index": 473,
+      "atlas_index": 933,
       "status": "exists",
       "source": "src/ui/pixel_sprites.rs::humanoid_hat",
       "notes": "Humanoid hat style=5; shared by several era/role mappings"
@@ -4143,7 +4143,7 @@
       ],
       "frames": 1,
       "sheet": "humanoid_parts",
-      "atlas_index": 474,
+      "atlas_index": 934,
       "status": "exists",
       "source": "src/ui/pixel_sprites.rs::humanoid_hat",
       "notes": "Humanoid hat style=6; shared by several era/role mappings"
@@ -4157,7 +4157,7 @@
       ],
       "frames": 1,
       "sheet": "humanoid_parts",
-      "atlas_index": 475,
+      "atlas_index": 935,
       "status": "exists",
       "source": "src/ui/pixel_sprites.rs::humanoid_hat",
       "notes": "Humanoid hat style=7; shared by several era/role mappings"
@@ -4213,7 +4213,7 @@
       ],
       "frames": 1,
       "sheet": "humanoid_parts",
-      "atlas_index": 472,
+      "atlas_index": 932,
       "status": "exists",
       "source": "src/ui/pixel_sprites.rs::humanoid_hat",
       "notes": "tier=0, role=healer; maps to shared style 4. Forager uses style 7 at Wealthy.",
@@ -4228,7 +4228,7 @@
       ],
       "frames": 1,
       "sheet": "humanoid_parts",
-      "atlas_index": 470,
+      "atlas_index": 930,
       "status": "exists",
       "source": "src/ui/pixel_sprites.rs::humanoid_hat",
       "notes": "tier=1, role=forager; maps to shared style 2. Forager uses style 7 at Wealthy.",
@@ -4243,7 +4243,7 @@
       ],
       "frames": 1,
       "sheet": "humanoid_parts",
-      "atlas_index": 469,
+      "atlas_index": 929,
       "status": "exists",
       "source": "src/ui/pixel_sprites.rs::humanoid_hat",
       "notes": "tier=1, role=builder; maps to shared style 1. Forager uses style 7 at Wealthy.",
@@ -4258,7 +4258,7 @@
       ],
       "frames": 1,
       "sheet": "humanoid_parts",
-      "atlas_index": 472,
+      "atlas_index": 932,
       "status": "exists",
       "source": "src/ui/pixel_sprites.rs::humanoid_hat",
       "notes": "tier=1, role=scholar; maps to shared style 4. Forager uses style 7 at Wealthy.",
@@ -4273,7 +4273,7 @@
       ],
       "frames": 1,
       "sheet": "humanoid_parts",
-      "atlas_index": 472,
+      "atlas_index": 932,
       "status": "exists",
       "source": "src/ui/pixel_sprites.rs::humanoid_hat",
       "notes": "tier=1, role=healer; maps to shared style 4. Forager uses style 7 at Wealthy.",
@@ -4288,7 +4288,7 @@
       ],
       "frames": 1,
       "sheet": "humanoid_parts",
-      "atlas_index": 470,
+      "atlas_index": 930,
       "status": "exists",
       "source": "src/ui/pixel_sprites.rs::humanoid_hat",
       "notes": "tier=2, role=forager; maps to shared style 2. Forager uses style 7 at Wealthy.",
@@ -4303,7 +4303,7 @@
       ],
       "frames": 1,
       "sheet": "humanoid_parts",
-      "atlas_index": 469,
+      "atlas_index": 929,
       "status": "exists",
       "source": "src/ui/pixel_sprites.rs::humanoid_hat",
       "notes": "tier=2, role=builder; maps to shared style 1. Forager uses style 7 at Wealthy.",
@@ -4318,7 +4318,7 @@
       ],
       "frames": 1,
       "sheet": "humanoid_parts",
-      "atlas_index": 471,
+      "atlas_index": 931,
       "status": "exists",
       "source": "src/ui/pixel_sprites.rs::humanoid_hat",
       "notes": "tier=2, role=scholar; maps to shared style 3. Forager uses style 7 at Wealthy.",
@@ -4333,7 +4333,7 @@
       ],
       "frames": 1,
       "sheet": "humanoid_parts",
-      "atlas_index": 472,
+      "atlas_index": 932,
       "status": "exists",
       "source": "src/ui/pixel_sprites.rs::humanoid_hat",
       "notes": "tier=2, role=healer; maps to shared style 4. Forager uses style 7 at Wealthy.",
@@ -4348,7 +4348,7 @@
       ],
       "frames": 1,
       "sheet": "humanoid_parts",
-      "atlas_index": 470,
+      "atlas_index": 930,
       "status": "exists",
       "source": "src/ui/pixel_sprites.rs::humanoid_hat",
       "notes": "tier=3, role=forager; maps to shared style 2. Forager uses style 7 at Wealthy.",
@@ -4363,7 +4363,7 @@
       ],
       "frames": 1,
       "sheet": "humanoid_parts",
-      "atlas_index": 468,
+      "atlas_index": 928,
       "status": "exists",
       "source": "src/ui/pixel_sprites.rs::humanoid_hat",
       "notes": "tier=3, role=builder; maps to shared style 0. Forager uses style 7 at Wealthy.",
@@ -4378,7 +4378,7 @@
       ],
       "frames": 1,
       "sheet": "humanoid_parts",
-      "atlas_index": 471,
+      "atlas_index": 931,
       "status": "exists",
       "source": "src/ui/pixel_sprites.rs::humanoid_hat",
       "notes": "tier=3, role=scholar; maps to shared style 3. Forager uses style 7 at Wealthy.",
@@ -4393,7 +4393,7 @@
       ],
       "frames": 1,
       "sheet": "humanoid_parts",
-      "atlas_index": 473,
+      "atlas_index": 933,
       "status": "exists",
       "source": "src/ui/pixel_sprites.rs::humanoid_hat",
       "notes": "tier=3, role=healer; maps to shared style 5. Forager uses style 7 at Wealthy.",
@@ -4406,12 +4406,12 @@
         18,
         16
       ],
-      "frames": 2,
+      "frames": 4,
       "sheet": "wildlife",
       "atlas_index": 0,
       "status": "procedural",
       "source": "src/ui/pixel_sprites.rs::wildlife_tex",
-      "notes": "Species::deer; frame 0/1 walk or flap cycle; 18x16 texture"
+      "notes": "Species::deer; 4-frame walk/flap gait; cell = species_index * 4"
     },
     {
       "id": "animal/bison",
@@ -4420,12 +4420,12 @@
         18,
         16
       ],
-      "frames": 2,
+      "frames": 4,
       "sheet": "wildlife",
-      "atlas_index": 2,
+      "atlas_index": 4,
       "status": "procedural",
       "source": "src/ui/pixel_sprites.rs::wildlife_tex",
-      "notes": "Species::bison; frame 0/1 walk or flap cycle; 18x16 texture"
+      "notes": "Species::bison; 4-frame walk/flap gait; cell = species_index * 4"
     },
     {
       "id": "animal/boar",
@@ -4434,12 +4434,12 @@
         18,
         16
       ],
-      "frames": 2,
+      "frames": 4,
       "sheet": "wildlife",
-      "atlas_index": 4,
+      "atlas_index": 8,
       "status": "procedural",
       "source": "src/ui/pixel_sprites.rs::wildlife_tex",
-      "notes": "Species::boar; frame 0/1 walk or flap cycle; 18x16 texture"
+      "notes": "Species::boar; 4-frame walk/flap gait; cell = species_index * 4"
     },
     {
       "id": "animal/wolf",
@@ -4448,12 +4448,12 @@
         18,
         16
       ],
-      "frames": 2,
+      "frames": 4,
       "sheet": "wildlife",
-      "atlas_index": 6,
+      "atlas_index": 12,
       "status": "procedural",
       "source": "src/ui/pixel_sprites.rs::wildlife_tex",
-      "notes": "Species::wolf; frame 0/1 walk or flap cycle; 18x16 texture"
+      "notes": "Species::wolf; 4-frame walk/flap gait; cell = species_index * 4"
     },
     {
       "id": "animal/bear",
@@ -4462,12 +4462,12 @@
         18,
         16
       ],
-      "frames": 2,
+      "frames": 4,
       "sheet": "wildlife",
-      "atlas_index": 8,
+      "atlas_index": 16,
       "status": "procedural",
       "source": "src/ui/pixel_sprites.rs::wildlife_tex",
-      "notes": "Species::bear; frame 0/1 walk or flap cycle; 18x16 texture"
+      "notes": "Species::bear; 4-frame walk/flap gait; cell = species_index * 4"
     },
     {
       "id": "animal/eagle",
@@ -4476,12 +4476,12 @@
         18,
         16
       ],
-      "frames": 2,
+      "frames": 4,
       "sheet": "wildlife",
-      "atlas_index": 10,
+      "atlas_index": 20,
       "status": "procedural",
       "source": "src/ui/pixel_sprites.rs::wildlife_tex",
-      "notes": "Species::eagle; frame 0/1 walk or flap cycle; 18x16 texture"
+      "notes": "Species::eagle; 4-frame walk/flap gait; cell = species_index * 4"
     },
     {
       "id": "animal/fish",
@@ -4490,12 +4490,12 @@
         18,
         16
       ],
-      "frames": 2,
+      "frames": 4,
       "sheet": "wildlife",
-      "atlas_index": 12,
+      "atlas_index": 24,
       "status": "procedural",
       "source": "src/ui/pixel_sprites.rs::wildlife_tex",
-      "notes": "Species::fish; frame 0/1 walk or flap cycle; 18x16 texture"
+      "notes": "Species::fish; 4-frame walk/flap gait; cell = species_index * 4"
     },
     {
       "id": "animal/hare",
@@ -4504,12 +4504,12 @@
         18,
         16
       ],
-      "frames": 2,
+      "frames": 4,
       "sheet": "wildlife",
-      "atlas_index": 14,
+      "atlas_index": 28,
       "status": "procedural",
       "source": "src/ui/pixel_sprites.rs::wildlife_tex",
-      "notes": "Species::hare; frame 0/1 walk or flap cycle; 18x16 texture"
+      "notes": "Species::hare; 4-frame walk/flap gait; cell = species_index * 4"
     },
     {
       "id": "animal/elk",
@@ -4518,12 +4518,12 @@
         18,
         16
       ],
-      "frames": 2,
+      "frames": 4,
       "sheet": "wildlife",
-      "atlas_index": 16,
+      "atlas_index": 32,
       "status": "procedural",
       "source": "src/ui/pixel_sprites.rs::wildlife_tex",
-      "notes": "Species::elk; frame 0/1 walk or flap cycle; 18x16 texture"
+      "notes": "Species::elk; 4-frame walk/flap gait; cell = species_index * 4"
     },
     {
       "id": "animal/fox",
@@ -4532,12 +4532,12 @@
         18,
         16
       ],
-      "frames": 2,
+      "frames": 4,
       "sheet": "wildlife",
-      "atlas_index": 18,
+      "atlas_index": 36,
       "status": "procedural",
       "source": "src/ui/pixel_sprites.rs::wildlife_tex",
-      "notes": "Species::fox; frame 0/1 walk or flap cycle; 18x16 texture"
+      "notes": "Species::fox; 4-frame walk/flap gait; cell = species_index * 4"
     },
     {
       "id": "animal/cougar",
@@ -4546,12 +4546,12 @@
         18,
         16
       ],
-      "frames": 2,
+      "frames": 4,
       "sheet": "wildlife",
-      "atlas_index": 20,
+      "atlas_index": 40,
       "status": "procedural",
       "source": "src/ui/pixel_sprites.rs::wildlife_tex",
-      "notes": "Species::cougar; frame 0/1 walk or flap cycle; 18x16 texture"
+      "notes": "Species::cougar; 4-frame walk/flap gait; cell = species_index * 4"
     },
     {
       "id": "animal/vulture",
@@ -4560,12 +4560,12 @@
         18,
         16
       ],
-      "frames": 2,
+      "frames": 4,
       "sheet": "wildlife",
-      "atlas_index": 22,
+      "atlas_index": 44,
       "status": "procedural",
       "source": "src/ui/pixel_sprites.rs::wildlife_tex",
-      "notes": "Species::vulture; frame 0/1 walk or flap cycle; 18x16 texture"
+      "notes": "Species::vulture; 4-frame walk/flap gait; cell = species_index * 4"
     },
     {
       "id": "animal/seal",
@@ -4574,12 +4574,12 @@
         18,
         16
       ],
-      "frames": 2,
+      "frames": 4,
       "sheet": "wildlife",
-      "atlas_index": 24,
+      "atlas_index": 48,
       "status": "procedural",
       "source": "src/ui/pixel_sprites.rs::wildlife_tex",
-      "notes": "Species::seal; frame 0/1 walk or flap cycle; 18x16 texture"
+      "notes": "Species::seal; 4-frame walk/flap gait; cell = species_index * 4"
     },
     {
       "id": "animal/crab",
@@ -4588,12 +4588,12 @@
         18,
         16
       ],
-      "frames": 2,
+      "frames": 4,
       "sheet": "wildlife",
-      "atlas_index": 26,
+      "atlas_index": 52,
       "status": "procedural",
       "source": "src/ui/pixel_sprites.rs::wildlife_tex",
-      "notes": "Species::crab; frame 0/1 walk or flap cycle; 18x16 texture"
+      "notes": "Species::crab; 4-frame walk/flap gait; cell = species_index * 4"
     },
     {
       "id": "animal/livestock/cattle",
