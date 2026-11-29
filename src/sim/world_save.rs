@@ -9102,7 +9102,11 @@ mod tests {
         assert_eq!(e.stock(), before_entrance.stock());
 
         advance_frames(&mut loaded, 20);
-        assert_eq!(loaded.underground.entrance_count(), 1);
+        // The loaded world keeps the saved entrance; a living tribe may also
+        // open a new shaft during the 20 advanced frames, so assert the saved
+        // one survived rather than forbidding legitimate new mining.
+        assert!(loaded.underground.entrance(entrance_id).is_some());
+        assert!(loaded.underground.entrance_count() >= 1);
         let _ = std::fs::remove_file(&path);
     }
 

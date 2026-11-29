@@ -4895,7 +4895,7 @@ impl BeingsWorld {
         // between people who are otherwise identical. The gateway is low: the
         // culture mostly changes how often conception is attempted, not
         // whether family life is conceivable at all.
-        if family_desire < 0.0 {
+        if family_desire < 0.03 {
             return None;
         }
         // Body condition: a hungry, sick, exhausted or traumatised person does
