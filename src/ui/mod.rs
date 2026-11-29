@@ -5616,6 +5616,7 @@ impl GenesisApp {
                 map_rect,
                 rect,
                 self.earth_zoom,
+                &self.sim.courtship,
             );
             draw_courtship(
                 &painter,

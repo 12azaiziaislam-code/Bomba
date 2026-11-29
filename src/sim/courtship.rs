@@ -1,13 +1,13 @@
 //! Courtship, mating and birth presentation.
 //!
-//! This is a bounded, in-memory *presentation* layer that is recorded by the
-//! real reproduction paths (`beings` family births and `fauna` breeding). It
-//! does not gate, alter or fake a birth: the simulation still decides births
-//! exactly as before, and a pair is only recorded at the moment a birth is
-//! actually produced (or, for a courtship, when the same path commits to it).
-//!
-//! The renderer reads the pairs to draw a short courtship dance and then a
-//! birth burst. Nothing here is serialized, so `WORLD_VERSION` is unchanged.
+//! This is a bounded, in-memory *presentation* layer recorded by the real
+//! reproduction paths (`beings` conception and `fauna` breeding). For humans a
+//! pair is recorded when the couple conceives, lives for several simulated days
+//! and follows the two real beings; the child itself is only created later by
+//! the gestation registry. Animal pairs are recorded at the actual breeding
+//! event. The renderer reads the pairs to draw a ring/hearts around the two
+//! normal citizen sprites and then a birth burst. Nothing here is serialized,
+//! so `WORLD_VERSION` is unchanged.
 //!
 //! All advancement is a pure function of the pair's total duration and the
 //! elapsed simulated days; the small `seed` values are produced by a local
@@ -21,8 +21,10 @@ use crate::sim::fauna::Species;
 pub const MAX_PAIRS: usize = 128;
 /// Hard cap on concurrent birth flashes.
 pub const MAX_BURSTS: usize = 96;
-/// Human courtship runs about two simulated days before the birth flash.
-pub const HUMAN_COURTSHIP_DAYS: f32 = 2.0;
+/// Human courtship runs for 2.5 simulated days (~260 real days on the
+/// compressed clock) before the pair settles. It is shorter than gestation, so
+/// the child appears after the courtship has ended rather than during it.
+pub const HUMAN_COURTSHIP_DAYS: f32 = 2.5;
 /// Animal courtship is a little shorter; herd births are frequent.
 pub const ANIMAL_COURTSHIP_DAYS: f32 = 1.4;
 /// A birth flash lives for a fraction of a day and then expires.
@@ -51,19 +53,30 @@ impl PairKind {
 }
 
 /// One courting pair. `phase` is the normalized progress (0 at the start, 1 at
-/// the birth flash) and `days_left` counts down to that flash.
+/// the end of the courtship) and `days_left` counts down. `ax..by` are the two
+/// participants' live positions, refreshed every tick from the real beings, so
+/// the renderer never has to invent a place for them.
 #[derive(Clone, Copy, Debug)]
 pub struct CourtingPair {
     pub a_id: u64,
     pub b_id: u64,
     pub kind: PairKind,
+    /// Pair midpoint. Updated together with the individual positions.
     pub x: f32,
     pub y: f32,
+    pub ax: f32,
+    pub ay: f32,
+    pub bx: f32,
+    pub by: f32,
     pub phase: f32,
     pub days_left: f32,
     pub seed: u32,
     /// Total duration, kept so `phase` can be derived without drift.
     pub duration: f32,
+    /// True when the pair is recorded at a birth (animal breeding and the
+    /// legacy human presentation path). Human conception courtships end
+    /// silently and the real birth later emits its own flash.
+    pub ends_in_birth: bool,
 }
 
 impl CourtingPair {
@@ -141,7 +154,8 @@ impl CourtshipSystem {
         (x.wrapping_mul(0x2545_F491_4F6C_DD1D) >> 32) as u32
     }
 
-    /// Record a human courtship at a real birth decision.
+    /// Record a human courtship that ends in a birth flash. Kept for the few
+    /// legacy/presentation paths that record a pair at the birth moment.
     pub fn record_human(&mut self, a_id: u64, b_id: u64, x: f32, y: f32) -> bool {
         let seed = self.next_seed();
         self.record(CourtingPair {
@@ -150,10 +164,88 @@ impl CourtshipSystem {
             kind: PairKind::Human,
             x,
             y,
+            ax: x,
+            ay: y,
+            bx: x,
+            by: y,
             phase: 0.0,
             days_left: HUMAN_COURTSHIP_DAYS,
             seed,
             duration: HUMAN_COURTSHIP_DAYS,
+            ends_in_birth: true,
+        })
+    }
+
+    /// Start a real human courtship at conception. It lasts several simulated
+    /// days, follows the couple and ends silently: the child appears only
+    /// after the actual gestation, when the birth flash is emitted.
+    pub fn begin_human_courtship(
+        &mut self,
+        a_id: u64,
+        b_id: u64,
+        x: f32,
+        y: f32,
+    ) -> bool {
+        let seed = self.next_seed();
+        self.record(CourtingPair {
+            a_id,
+            b_id,
+            kind: PairKind::Human,
+            x,
+            y,
+            ax: x,
+            ay: y,
+            bx: x,
+            by: y,
+            phase: 0.0,
+            days_left: HUMAN_COURTSHIP_DAYS,
+            seed,
+            duration: HUMAN_COURTSHIP_DAYS,
+            ends_in_birth: false,
+        })
+    }
+
+    /// Refresh a live pair's positions from the real beings. Returns false when
+    /// the pair is not currently recorded, so a dead or separated pair can be
+    /// cleaned up by the caller.
+    pub fn track_human(&mut self, a_id: u64, b_id: u64, ax: f32, ay: f32, bx: f32, by: f32) -> bool {
+        if !ax.is_finite() || !ay.is_finite() || !bx.is_finite() || !by.is_finite() {
+            return false;
+        }
+        let Some(pair) = self
+            .pairs
+            .iter_mut()
+            .find(|p| p.kind.is_human() && p.a_id == a_id && p.b_id == b_id)
+        else {
+            return false;
+        };
+        pair.ax = ax;
+        pair.ay = ay;
+        pair.bx = bx;
+        pair.by = by;
+        pair.x = (ax + bx) * 0.5;
+        pair.y = (ay + by) * 0.5;
+        true
+    }
+
+    /// End a courtship without a birth (partner died, pair separated for good).
+    pub fn end_human(&mut self, a_id: u64, b_id: u64) {
+        self.pairs
+            .retain(|p| !(p.kind.is_human() && p.a_id == a_id && p.b_id == b_id));
+    }
+
+    /// True when this citizen is currently part of a recorded courtship. The
+    /// renderer uses it to keep both partners out of the crowd culling pass.
+    pub fn is_courting(&self, id: u64) -> bool {
+        self.pairs
+            .iter()
+            .any(|p| p.kind.is_human() && (p.a_id == id || p.b_id == id))
+    }
+
+    pub fn is_courting_between(&self, a: u64, b: u64) -> bool {
+        self.pairs.iter().any(|p| {
+            p.kind.is_human()
+                && ((p.a_id == a && p.b_id == b) || (p.a_id == b && p.b_id == a))
         })
     }
 
@@ -173,10 +265,15 @@ impl CourtshipSystem {
             kind: PairKind::Animal(species),
             x,
             y,
+            ax: x,
+            ay: y,
+            bx: x,
+            by: y,
             phase: 0.0,
             days_left: ANIMAL_COURTSHIP_DAYS,
             seed,
             duration: ANIMAL_COURTSHIP_DAYS,
+            ends_in_birth: true,
         })
     }
 
@@ -233,10 +330,12 @@ impl CourtshipSystem {
         for pair in &mut self.pairs {
             pair.days_left -= dt_days;
             pair.phase = pair.progress();
-            if pair.days_left <= 0.0 {
+            if pair.days_left <= 0.0 && pair.ends_in_birth {
                 born.push((pair.x, pair.y, pair.kind, pair.seed));
             }
         }
+        // A human conception courtship ends silently; its child is born later,
+        // when the gestation registry says so and the birth flash is emitted.
         self.pairs.retain(|p| p.days_left > 0.0);
 
         for (x, y, kind, seed) in born {
@@ -447,6 +546,61 @@ mod tests {
         assert!(!sim.courtship.active_bursts().is_empty());
         sim.courtship.step(BIRTH_FLASH_DAYS + 0.01);
         assert!(sim.courtship.active_bursts().is_empty());
+    }
+
+    #[test]
+    fn human_conception_courtship_lasts_days_follows_the_pair_and_ends_silently() {
+        let mut c = CourtshipSystem::new(1234);
+        assert!(c.begin_human_courtship(7, 8, 10.0, 20.0));
+        assert!(c.is_courting(7) && c.is_courting(8));
+        assert!(c.is_courting_between(8, 7));
+        assert!(!c.is_courting(9));
+        let seed = c.active()[0].seed;
+
+        // It survives for several simulated days instead of one frame.
+        assert!(HUMAN_COURTSHIP_DAYS >= 2.0);
+        c.step(HUMAN_COURTSHIP_DAYS * 0.5);
+        assert_eq!(c.len(), 1);
+        assert_eq!(c.active()[0].seed, seed);
+        let phase = c.active()[0].progress();
+        assert!((phase - 0.5).abs() < 0.02, "phase {phase}");
+
+        // The pair is refreshed from the real beings and never teleports:
+        // the midpoint and the two participant positions move together.
+        assert!(c.track_human(7, 8, 14.0, 24.0, 18.0, 28.0));
+        let pair = c.active()[0];
+        assert_eq!((pair.ax, pair.ay, pair.bx, pair.by), (14.0, 24.0, 18.0, 28.0));
+        assert!((pair.x - 16.0).abs() < 1e-6 && (pair.y - 26.0).abs() < 1e-6);
+
+        c.step(HUMAN_COURTSHIP_DAYS * 0.5 + 0.01);
+        assert!(c.is_empty(), "courtship ends after its duration");
+        assert!(
+            c.active_bursts().is_empty(),
+            "a conception courtship must not fake a birth flash"
+        );
+        assert!(!c.is_courting(7));
+    }
+
+    #[test]
+    fn human_courtship_advancement_is_deterministic_in_game_time() {
+        let mut a = CourtshipSystem::new(77);
+        let mut b = CourtshipSystem::new(77);
+        a.begin_human_courtship(1, 2, 30.0, 40.0);
+        b.begin_human_courtship(1, 2, 30.0, 40.0);
+        for _ in 0..12 {
+            a.track_human(1, 2, 30.0, 40.0, 31.0, 40.0);
+            b.track_human(1, 2, 30.0, 40.0, 31.0, 40.0);
+            a.step(0.2);
+            b.step(0.2);
+        }
+        let pa = a.active()[0];
+        let pb = b.active()[0];
+        assert_eq!(pa.seed, pb.seed);
+        assert_eq!(pa.phase.to_bits(), pb.phase.to_bits());
+        assert_eq!(pa.days_left.to_bits(), pb.days_left.to_bits());
+        assert_eq!(pa.x.to_bits(), pb.x.to_bits());
+        // Phase is driven by in-game days, not by wall-clock frames.
+        assert!((pa.progress() - (1.0 - pa.days_left / HUMAN_COURTSHIP_DAYS)).abs() < 1e-6);
     }
 
     #[test]

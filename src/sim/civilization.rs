@@ -6520,6 +6520,11 @@ impl CivilizationSystem {
         if n < 12 {
             return;
         }
+        // The very first camp can be founded by one extended family; later
+        // villages still need a real cluster of eight. Realistic births mean
+        // the first generation arrives over days rather than instantly, so a
+        // strict eight-adult rule could leave a viable map village-less.
+        let min_cluster = if self.tribes.is_empty() { 4 } else { 8 };
         for _ in 0..32 {
             let i = self.rng.gen_range(0..n);
             if beings.tribe_id[i].is_some() {
@@ -6551,7 +6556,7 @@ impl CivilizationSystem {
                 }
             }
 
-            if cluster.len() >= 8 {
+            if cluster.len() >= min_cluster {
                 let Some(hearth_rect) =
                     find_settlement_rect(planet, cx, cy, BuildingKind::Hearth)
                 else {

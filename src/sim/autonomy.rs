@@ -1217,6 +1217,30 @@ impl BeingMind {
             .unwrap_or(0.0)
     }
 
+    /// Cultural pronatalism: the part of the desire to have a child that comes
+    /// from learned values rather than from the body. The Family goal, the
+    /// person's aspiration and their culture all contribute, so two equally
+    /// fed couples can make different choices. Bounded so it can nudge a
+    /// decision but never override starvation or homelessness.
+    pub fn pronatalism(&self, culture: CultureStyle) -> f32 {
+        let family = (self.goals[Goal::Family.index()] - 1.0).clamp(-0.65, 1.6);
+        let aspiration = match self.aspiration {
+            Aspiration::Steward => 0.10,
+            Aspiration::Leader => 0.06,
+            Aspiration::Revolutionary => 0.02,
+            Aspiration::Scientist => -0.05,
+            Aspiration::Explorer => -0.08,
+        };
+        let style = match culture {
+            CultureStyle::Verdant => 0.07,
+            CultureStyle::Highland => 0.04,
+            CultureStyle::Timberland => 0.03,
+            CultureStyle::Sunstone => 0.01,
+        };
+        (family * 0.30 + aspiration + style + (self.culture_openness - 0.50) * 0.08)
+            .clamp(-0.40, 0.60)
+    }
+
     pub fn leadership_score(&self) -> f32 {
         (self.ambition * 0.55
             + self.goals[Goal::Status.index()] * 0.16
@@ -1917,6 +1941,11 @@ impl AutonomySystem {
             .map(|m| m.family_desire(energy_frac, food_security, partner_bond, offspring))
     }
 
+    /// Cultural/aspiration contribution to the decision to have a child.
+    pub fn pronatalism(&self, idx: usize, culture: CultureStyle) -> Option<f32> {
+        self.minds.get(idx).map(|m| m.pronatalism(culture))
+    }
+
     pub fn strongest_bond(&self, idx: usize) -> f32 {
         self.minds.get(idx).map(|m| m.strongest_bond()).unwrap_or(0.0)
     }
@@ -2269,6 +2298,31 @@ mod tests {
         let high = m.family_desire(0.9, 0.9, 0.9, 0);
         let low = m.family_desire(0.9, 0.9, 0.0, 0);
         assert!(high > low);
+    }
+
+    #[test]
+    fn culture_and_family_goal_raise_pronatalism() {
+        let mut m = mind(Personality::Social);
+        m.goals = [1.0; GOAL_COUNT];
+        m.aspiration = Aspiration::Scientist;
+        let low = m.pronatalism(CultureStyle::Sunstone);
+
+        m.goals[Goal::Family.index()] = 2.0;
+        let high_goal = m.pronatalism(CultureStyle::Sunstone);
+        assert!(
+            high_goal > low,
+            "Family goal must raise cultural pronatalism ({low} -> {high_goal})"
+        );
+
+        m.aspiration = Aspiration::Steward;
+        let steward = m.pronatalism(CultureStyle::Verdant);
+        assert!(
+            steward > high_goal,
+            "child-friendly aspiration/culture must raise it further ({high_goal} -> {steward})"
+        );
+
+        // Bounded: culture can nudge, never guarantee, a birth.
+        assert!((-0.40..=0.60).contains(&steward));
     }
 
     #[test]

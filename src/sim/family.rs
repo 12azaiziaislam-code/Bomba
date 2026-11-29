@@ -31,6 +31,228 @@ pub const MAX_PARENTS: usize = 2;
 /// Upper bound for one relationship listing handed to the inspector.
 pub const MAX_KIN_LINKS: usize = MAX_CHILDREN + MAX_PARENTS + 1;
 
+// --- Real gestation and birth spacing ---------------------------------------
+//
+// The civilization clock is compressed: a human lifespan is ~280 simulated
+// days (~80 real years), so one simulated day is roughly 104 real days. A real
+// human gestation of ~270 days is therefore ~2.6 simulated days. Expressing it
+// this way keeps the biological relationship honest while staying on the same
+// clock as ageing, seasons and food.
+/// Real-world human gestation, in real days.
+pub const HUMAN_GESTATION_REAL_DAYS: f32 = 270.0;
+/// Simulated days per real day (280 sim-day lifespan / ~80 real years).
+pub const SIM_DAYS_PER_REAL_DAY: f32 = 280.0 / (80.0 * 365.25);
+/// Gestation before a human child can appear, in simulated days (~2.6).
+pub const HUMAN_GESTATION_DAYS: f32 = HUMAN_GESTATION_REAL_DAYS * SIM_DAYS_PER_REAL_DAY;
+/// Minimum spacing between two births of the same couple (~3.3 real years).
+/// A real pregnancy, recovery and nursing interval, not a per-frame dice roll.
+pub const BIRTH_COOLDOWN_DAYS: f32 = 12.0;
+/// Hard bound on simultaneous pregnancies. Only fertile couples occupy rows.
+pub const MAX_PREGNANCIES: usize = 512;
+
+/// One real pregnancy: both parents (when a partner exists), the conception
+/// day, the due day and where the couple conceived. Keyed by the birth parent's
+/// stable citizen id, never by a row index.
+#[derive(Clone, Copy, Debug)]
+pub struct Pregnancy {
+    pub parent_a: u64,
+    pub parent_b: Option<u64>,
+    pub conceived_day: f64,
+    pub due_day: f64,
+    pub x: f32,
+    pub y: f32,
+    pub home_id: Option<u32>,
+    pub tribe_id: Option<u32>,
+}
+
+impl Pregnancy {
+    #[inline]
+    pub fn is_due(&self, day: f64) -> bool {
+        day >= self.due_day
+    }
+
+    /// 0 at conception, 1 at the due day.
+    #[inline]
+    pub fn progress(&self, day: f64) -> f32 {
+        let span = (self.due_day - self.conceived_day) as f32;
+        if span <= 0.0 {
+            1.0
+        } else {
+            (((day - self.conceived_day) as f32) / span).clamp(0.0, 1.0)
+        }
+    }
+}
+
+/// Bounded gestation registry plus per-couple and per-parent birth spacing.
+/// This is *simulation* state (unlike the courtship presentation layer): the
+/// child is only created when a real due date is reached. It is intentionally
+/// keyed by citizen id so LOD row swaps cannot point a pregnancy at a stranger.
+#[derive(Clone, Debug, Default)]
+pub struct PregnancyRegistry {
+    /// At most one pregnancy per birth parent.
+    rows: BTreeMap<u64, Pregnancy>,
+    /// Last completed birth day per couple (ids sorted).
+    pair_last_birth: BTreeMap<(u64, u64), f64>,
+    /// Last completed birth day per birth parent, so a new partner cannot be
+    /// used to bypass the recovery interval.
+    mother_last_birth: BTreeMap<u64, f64>,
+    pub total_conceptions: u64,
+    pub total_completed_births: u64,
+}
+
+impl PregnancyRegistry {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn pair_key(a: u64, b: Option<u64>) -> (u64, u64) {
+        let b = b.unwrap_or(0);
+        if a <= b {
+            (a, b)
+        } else {
+            (b, a)
+        }
+    }
+
+    /// True when this couple may conceive now: mother is not already pregnant,
+    /// the pair has completed its spacing interval, the mother has recovered,
+    /// and the registry is not full.
+    pub fn can_conceive(&self, parent_a: u64, parent_b: Option<u64>, day: f64) -> bool {
+        if parent_a == 0 || self.rows.len() >= MAX_PREGNANCIES || self.rows.contains_key(&parent_a)
+        {
+            return false;
+        }
+        let cooldown = BIRTH_COOLDOWN_DAYS as f64;
+        if let Some(last) = self.mother_last_birth.get(&parent_a) {
+            if day - *last < cooldown {
+                return false;
+            }
+        }
+        if let Some(last) = self.pair_last_birth.get(&Self::pair_key(parent_a, parent_b)) {
+            if day - *last < cooldown {
+                return false;
+            }
+        }
+        if let Some(b) = parent_b {
+            if b == parent_a || self.rows.contains_key(&b) {
+                return false;
+            }
+            // A person who is already a parent (carrying or co-parent) in an
+            // active pregnancy does not start a second one.
+            if self
+                .rows
+                .values()
+                .any(|p| p.parent_a == b || p.parent_b == Some(b))
+            {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Record a conception. Returns false when the couple is not eligible or
+    /// the inputs are invalid; never creates an impossible row.
+    pub fn conceive(
+        &mut self,
+        parent_a: u64,
+        parent_b: Option<u64>,
+        day: f64,
+        x: f32,
+        y: f32,
+        home_id: Option<u32>,
+        tribe_id: Option<u32>,
+    ) -> bool {
+        if !day.is_finite() || !x.is_finite() || !y.is_finite() {
+            return false;
+        }
+        if !self.can_conceive(parent_a, parent_b, day) {
+            return false;
+        }
+        self.rows.insert(
+            parent_a,
+            Pregnancy {
+                parent_a,
+                parent_b,
+                conceived_day: day,
+                due_day: day + HUMAN_GESTATION_DAYS as f64,
+                x,
+                y,
+                home_id,
+                tribe_id,
+            },
+        );
+        self.total_conceptions += 1;
+        true
+    }
+
+    pub fn pregnancy_of(&self, parent_a: u64) -> Option<&Pregnancy> {
+        self.rows.get(&parent_a)
+    }
+
+    /// The pregnancy if it has reached its due day. The row stays until
+    /// [`Self::complete`] is called, so a starving or homeless parent can be
+    /// delayed instead of silently losing the child.
+    pub fn due(&self, parent_a: u64, day: f64) -> Option<Pregnancy> {
+        self.rows
+            .get(&parent_a)
+            .filter(|p| p.is_due(day))
+            .copied()
+    }
+
+    /// Finish a pregnancy and start the couple's birth-spacing interval.
+    pub fn complete(&mut self, parent_a: u64, day: f64) -> Option<Pregnancy> {
+        let row = self.rows.remove(&parent_a)?;
+        self.pair_last_birth
+            .insert(Self::pair_key(row.parent_a, row.parent_b), day);
+        self.mother_last_birth.insert(row.parent_a, day);
+        self.total_completed_births += 1;
+        Some(row)
+    }
+
+    /// Drop a dead parent's row (the child is not born) and forget old
+    /// cooldown entries so a long world cannot grow the registry forever.
+    pub fn remove(&mut self, id: u64) {
+        if id == 0 {
+            return;
+        }
+        self.rows.remove(&id);
+        self.mother_last_birth.remove(&id);
+        self.pair_last_birth
+            .retain(|(a, b), _| *a != id && *b != id);
+    }
+
+    /// Bound the cooldown maps; called once per simulation step.
+    pub fn prune(&mut self, day: f64) {
+        let horizon = (BIRTH_COOLDOWN_DAYS * 4.0) as f64;
+        self.mother_last_birth
+            .retain(|_, last| day - *last <= horizon);
+        self.pair_last_birth
+            .retain(|_, last| day - *last <= horizon);
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.rows.len()
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.rows.is_empty()
+    }
+
+    pub fn clear(&mut self) {
+        self.rows.clear();
+        self.pair_last_birth.clear();
+        self.mother_last_birth.clear();
+    }
+
+    /// Deterministic iteration order (raised ids) for saves, inspectors and
+    /// tests.
+    pub fn iter(&self) -> impl Iterator<Item = (u64, &Pregnancy)> {
+        self.rows.iter().map(|(id, p)| (*id, p))
+    }
+}
+
 /// How `to` is related to the queried citizen.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum KinKind {
@@ -508,5 +730,56 @@ mod tests {
         let child_rel = fam.relationships(3);
         assert!(child_rel.iter().any(|l| l.id == 1 && l.kind == KinKind::Parent));
         assert!(child_rel.iter().any(|l| l.id == 4 && l.kind == KinKind::Sibling));
+    }
+
+    #[test]
+    fn pregnancy_needs_real_gestation_and_enforces_couple_cooldown() {
+        let mut reg = PregnancyRegistry::new();
+        assert!(HUMAN_GESTATION_DAYS > 1.0, "gestation must span real days");
+        assert!(BIRTH_COOLDOWN_DAYS > HUMAN_GESTATION_DAYS);
+
+        // A couple conceives on day 100 and the child is not due immediately.
+        assert!(reg.conceive(1, Some(2), 100.0, 10.0, 20.0, Some(7), Some(3)));
+        assert_eq!(reg.len(), 1);
+        assert!(reg.due(1, 100.0).is_none());
+        assert!(reg.due(1, 100.0 + HUMAN_GESTATION_DAYS as f64 * 0.5).is_none());
+        assert!(!reg.can_conceive(1, Some(2), 101.0), "no overlapping pregnancy");
+        assert!(
+            !reg.can_conceive(3, Some(2), 101.0),
+            "the partner is already expecting"
+        );
+
+        let due = 100.0 + HUMAN_GESTATION_DAYS as f64;
+        let born = reg.due(1, due).expect("real due day");
+        assert_eq!(born.parent_b, Some(2));
+        assert_eq!(reg.complete(1, due).map(|p| p.parent_a), Some(1));
+        assert_eq!(reg.total_completed_births, 1);
+        assert!(reg.pregnancy_of(1).is_none());
+
+        // The same couple must wait out the spacing interval.
+        assert!(!reg.can_conceive(1, Some(2), due + 1.0));
+        assert!(
+            reg.can_conceive(1, Some(2), due + BIRTH_COOLDOWN_DAYS as f64),
+            "cooldown expires"
+        );
+        // A different partner does not bypass the mother's recovery.
+        assert!(!reg.can_conceive(1, Some(9), due + 1.0));
+    }
+
+    #[test]
+    fn dead_parent_drops_pregnancy_and_registry_stays_bounded() {
+        let mut reg = PregnancyRegistry::new();
+        assert!(reg.conceive(11, Some(12), 0.0, 1.0, 2.0, None, None));
+        reg.remove(12);
+        // The carrying parent keeps the pregnancy; the partner id just has no
+        // surviving link. Killing the carrying parent drops the row.
+        assert!(reg.pregnancy_of(11).is_some());
+        reg.remove(11);
+        assert!(reg.is_empty());
+
+        for id in 1..=(MAX_PREGNANCIES as u64 * 2) {
+            reg.conceive(id, Some(id + 10_000), 500.0, 0.0, 0.0, None, None);
+        }
+        assert!(reg.len() <= MAX_PREGNANCIES);
     }
 }
