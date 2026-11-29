@@ -79,6 +79,10 @@ mod lab_culture;
 // game binary yet; exercised by its tests and the ignored smoke run.
 #[allow(dead_code)]
 mod lab_signaling;
+// Portable mind export/import and cross-world evaluation. Headless and
+// deterministic; exercised by its tests and the `mind_transfer` binary.
+#[allow(dead_code)]
+mod mind_transfer;
 mod sim;
 mod snapshot;
 mod ui;

@@ -390,6 +390,22 @@ impl LabCore {
         views
     }
 
+    /// Express the highest-energy live organism as a portable mind artifact.
+    ///
+    /// Ties break towards the lower genome id, so repeated calls on an
+    /// unchanged population return the same artifact. Returns `None` when the
+    /// population is extinct or the selected genome cannot be expressed.
+    pub fn best_mind(&self) -> Option<crate::mind::MindArtifact> {
+        self.agents
+            .iter()
+            .max_by(|a, b| {
+                a.energy
+                    .total_cmp(&b.energy)
+                    .then_with(|| b.genome.id.cmp(&a.genome.id))
+            })
+            .and_then(|agent| agent.genome.to_mind().ok())
+    }
+
     /// Route used by the most recent batched inference.
     pub fn route(&self) -> LabRoute {
         self.last_route
