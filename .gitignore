@@ -7,6 +7,9 @@ Thumbs.db
 
 *.log
 
+# Generated lab sweep outputs.
+/lab_out/
+
 # Local checkpoints and saves. The default user-data directory is outside the
 # repository; these catch the current-directory fallback and manual copies.
 /world.bin
