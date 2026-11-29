@@ -186,6 +186,9 @@ pub struct GenesisApp {
     show_remnants: bool,
     chronicle_filter: remnants_panel::ChronicleFilter,
     chronicle_search: String,
+    /// Free-text filter for the compact Recent Chronicle card in the empty
+    /// inspector. Kept separate from the full CHRONICLE tab's query.
+    overview_chronicle_search: String,
     show_terrain_25d: bool,
     last_terrain_stats: render_world::Terrain25dStats,
     atlas: Option<SpriteAtlas>,
@@ -322,6 +325,7 @@ impl GenesisApp {
             show_remnants: false,
             chronicle_filter: remnants_panel::ChronicleFilter::All,
             chronicle_search: String::new(),
+            overview_chronicle_search: String::new(),
             show_terrain_25d: true,
             last_terrain_stats: render_world::Terrain25dStats::default(),
             atlas: None,
@@ -3793,9 +3797,11 @@ impl GenesisApp {
     }
 
     /// Empty-inspector dashboard. Instead of a lone "nothing selected" box,
-    /// the rail summarizes the living world, offers the four common camera
-    /// actions and lists the latest real chronicle entries, so an idle
-    /// inspector still reads as a finished scientific instrument.
+    /// the rail summarizes the living world, offers the common camera and
+    /// archive actions, reports the research/compute state and lists the latest
+    /// real chronicle entries, so an idle inspector still reads as a finished
+    /// scientific instrument. Section presence and order live in
+    /// [`inspector_panels::overview_sections`] so it can be unit-tested.
     fn draw_inspector_overview(&mut self, ui: &mut egui::Ui) {
         let seed = self.sim.seed;
         let time = inspector_panels::format_year_day(self.sim.elapsed_days);
@@ -3815,106 +3821,290 @@ impl GenesisApp {
         let launches = self.sim.space.total_launches;
         let colonies = self.sim.space.colonies.len();
 
-        inspector_panels::card(ui, theme::CYAN, "World Summary", |ui| {
-            theme::stat_row(ui, "Seed", &seed.to_string(), theme::GOLD);
-            theme::stat_row(ui, "Time", &time, theme::TEXT);
-            theme::stat_row(ui, "Citizens", &fmt_thousands(citizens), theme::GREEN);
-            theme::stat_row(ui, "Wildlife", &fmt_thousands(wildlife), theme::TEAL);
-            theme::stat_row(ui, "Era", era, theme::VIOLET);
-            theme::stat_row(
-                ui,
-                "Villages",
-                &format!("{} · {} structures", villages, structures),
-                theme::AMBER,
-            );
-            theme::stat_row(
-                ui,
-                "Language consensus",
-                &format!("{:.0}% shared", consensus),
-                theme::CYAN,
-            );
-            theme::stat_row(
-                ui,
-                "Launches",
-                &format!("{} · {} colonies", launches, colonies),
-                theme::BLUE,
-            );
-        });
-
-        ui.add_space(6.0);
-        inspector_panels::card(ui, theme::TEAL, "Quick Actions", |ui| {
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing = Vec2::new(5.0, 5.0);
-                if theme::action_button(ui, "Smartest Citizen", theme::GOLD).clicked() {
-                    self.focus_smartest_being();
+        for (index, section) in inspector_panels::overview_sections(false).iter().enumerate() {
+            if index > 0 {
+                ui.add_space(6.0);
+            }
+            match section {
+                inspector_panels::OverviewSection::WorldSummary => {
+                    inspector_panels::card(ui, theme::CYAN, "World Summary", |ui| {
+                        theme::stat_row(ui, "Seed", &seed.to_string(), theme::GOLD);
+                        theme::stat_row(ui, "Year / day", &time, theme::TEXT);
+                        theme::stat_row(
+                            ui,
+                            "Population",
+                            &format!(
+                                "{} citizens · {} wildlife",
+                                fmt_thousands(citizens),
+                                fmt_thousands(wildlife)
+                            ),
+                            theme::GREEN,
+                        );
+                        theme::stat_row(ui, "Era", era, theme::VIOLET);
+                        theme::stat_row(
+                            ui,
+                            "Tribes",
+                            &format!("{} villages · {} structures", villages, structures),
+                            theme::AMBER,
+                        );
+                        theme::stat_row(
+                            ui,
+                            "Language",
+                            &format!("{:.0}% shared", consensus),
+                            theme::CYAN,
+                        );
+                        theme::stat_row(
+                            ui,
+                            "Launches",
+                            &format!("{} · {} colonies", launches, colonies),
+                            theme::BLUE,
+                        );
+                    });
                 }
-                if theme::action_button(ui, "Zoom Village", theme::TEAL).clicked() {
-                    if let Some(t) = self.sim.civ.tribes.first().cloned() {
-                        self.view_mode = ViewMode::EarthSurface;
-                        self.earth_center = Vec2::new(t.center_x, t.center_y);
-                        self.earth_zoom = ZoomTier::Settlement.zoom();
-                        self.selected_tribe_id = Some(t.id);
-                        self.inspector_tab = InspectorTab::Civilization;
-                    }
+                inspector_panels::OverviewSection::QuickActions => {
+                    inspector_panels::card(ui, theme::TEAL, "Quick Actions", |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = Vec2::new(5.0, 5.0);
+                            if theme::action_button(ui, "Smartest Citizen", theme::GOLD).clicked()
+                            {
+                                self.focus_smartest_being();
+                            }
+                            if theme::action_button(ui, "Zoom Village", theme::TEAL).clicked() {
+                                if let Some(t) = self.sim.civ.tribes.first().cloned() {
+                                    self.view_mode = ViewMode::EarthSurface;
+                                    self.earth_center = Vec2::new(t.center_x, t.center_y);
+                                    self.earth_zoom = ZoomTier::Settlement.zoom();
+                                    self.selected_tribe_id = Some(t.id);
+                                    self.inspector_tab = InspectorTab::Civilization;
+                                }
+                            }
+                            if theme::action_button(ui, "Deep Zoom Interior", theme::VIOLET)
+                                .clicked()
+                            {
+                                self.focus_deep_interior();
+                            }
+                            if theme::action_button(ui, "Chronicle", theme::AMBER).clicked() {
+                                self.inspector_tab = InspectorTab::Chronicle;
+                            }
+                            if theme::action_button(ui, "Tech Tree", theme::BLUE).clicked() {
+                                self.view_mode = ViewMode::TechTree;
+                                self.tech_notice = None;
+                                self.tech_tree.reset();
+                            }
+                        });
+                        ui.checkbox(&mut self.follow_selected_being, "Follow camera")
+                            .on_hover_text(
+                                "Keep the camera locked on the selected citizen or animal.",
+                            );
+                    });
                 }
-                if theme::action_button(ui, "Deep Zoom Interior", theme::VIOLET).clicked() {
-                    self.focus_deep_interior();
-                }
-            });
-            ui.checkbox(&mut self.follow_selected_being, "Follow camera")
-                .on_hover_text("Keep the camera locked on the selected citizen or animal.");
-        });
-
-        let mut entries =
-            inspector_panels::chronicle_from_log(self.sim.civ.event_log.iter(), "Society");
-        entries.extend(
-            self.sim
-                .hazards
-                .event_log
-                .iter()
-                .map(|ev| inspector_panels::ChronicleEntry {
-                    year: ev.year,
-                    source: "Hazards",
-                    text: ev.message.clone(),
-                }),
-        );
-        entries.extend(inspector_panels::chronicle_from_log(
-            self.sim.space.space_log.iter(),
-            "Space",
-        ));
-        let recent = inspector_panels::recent_chronicle(entries, 6);
-
-        ui.add_space(6.0);
-        inspector_panels::card(ui, theme::AMBER, "Recent Chronicle", |ui| {
-            if recent.is_empty() {
-                theme::caption(ui, "No events recorded yet — the timeline is still young.");
-            } else {
-                for entry in &recent {
-                    ui.add(
-                        egui::Label::new(
-                            RichText::new(entry.line()).size(10.4).color(theme::TEXT_DIM),
-                        )
-                        .wrap(),
+                inspector_panels::OverviewSection::Research => {
+                    let research = {
+                        let labs: usize =
+                            self.sim.civ.tribes.iter().map(|t| t.labs as usize).sum();
+                        // Cheap direct read; the full readiness snapshot is only
+                        // needed by the TECH tab, not by this per-frame card.
+                        let (programme, completed) = self
+                            .sim
+                            .civ
+                            .research_focus_index(self.selected_tribe_id)
+                            .and_then(|idx| self.sim.civ.tribes.get(idx))
+                            .map(|tribe| {
+                                let literacy = self.tribe_literacy(tribe.id);
+                                let ctx = tribe.tech_context(literacy);
+                                (
+                                    tribe
+                                        .tech
+                                        .research_target()
+                                        .or_else(|| tribe.tech.active_research(&ctx))
+                                        .map(|id| id.name().to_string()),
+                                    tribe.tech.completed_count(),
+                                )
+                            })
+                            .unwrap_or((None, 0));
+                        inspector_panels::ResearchOverview {
+                            labs,
+                            villages,
+                            programme,
+                            completed,
+                            total: TechId::COUNT,
+                        }
+                    };
+                    let gpu = self.sim.gpu_info();
+                    let route = format!(
+                        "{} · {}",
+                        gpu_panel::status_chip_label(&gpu),
+                        gpu_panel::adapter_text(&gpu, 24)
                     );
+                    let kernel =
+                        gpu_panel::kernel_time_text(self.sim.beings.gpu.last_kernel_ms);
+                    let digest = inspector_panels::latest_lab_digest();
+
+                    inspector_panels::card(ui, theme::GOLD, "Research", |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = Vec2::new(5.0, 5.0);
+                            let tone = gpu_panel::status_tone(&gpu);
+                            theme::chip(
+                                ui,
+                                gpu_panel::status_chip_label(&gpu),
+                                gpu_panel::tone_color(tone),
+                            );
+                            theme::chip(
+                                ui,
+                                &if research.labs == 0 {
+                                    "NO LAB".to_string()
+                                } else {
+                                    format!("{} LABS", research.labs)
+                                },
+                                if research.labs == 0 {
+                                    theme::TEXT_FAINT
+                                } else {
+                                    theme::GREEN
+                                },
+                            );
+                        });
+                        theme::stat_row(
+                            ui,
+                            "Labs",
+                            &research.availability(),
+                            theme::TEAL,
+                        );
+                        theme::stat_row(
+                            ui,
+                            "Programme",
+                            &research.programme_label(),
+                            theme::GOLD,
+                        );
+                        theme::stat_row_wide(
+                            ui,
+                            "Compute route",
+                            &format!("{} · last kernel {}", route, kernel),
+                            theme::BLUE,
+                        );
+                        let experiment = digest
+                            .as_ref()
+                            .map(inspector_panels::lab_digest_line)
+                            .unwrap_or_else(|| {
+                                "No sweep in lab_out — run scripts\\lab_experiment.ps1"
+                                    .to_string()
+                            });
+                        theme::stat_row_wide(
+                            ui,
+                            "Last experiment",
+                            &experiment,
+                            theme::VIOLET,
+                        );
+                        ui.add_space(2.0);
+                        if theme::action_button(ui, "Open Tech Tree", theme::GOLD).clicked() {
+                            self.view_mode = ViewMode::TechTree;
+                            self.tech_notice = None;
+                            self.tech_tree.reset();
+                        }
+                    });
+                }
+                inspector_panels::OverviewSection::RecentChronicle => {
+                    let mut entries =
+                        inspector_panels::chronicle_from_log(self.sim.civ.event_log.iter(), "Society");
+                    entries.extend(
+                        self.sim
+                            .hazards
+                            .event_log
+                            .iter()
+                            .map(|ev| inspector_panels::ChronicleEntry {
+                                year: ev.year,
+                                source: "Hazards",
+                                text: ev.message.clone(),
+                            }),
+                    );
+                    entries.extend(inspector_panels::chronicle_from_log(
+                        self.sim.space.space_log.iter(),
+                        "Space",
+                    ));
+                    let total = entries.len();
+
+                    inspector_panels::card(ui, theme::AMBER, "Recent Chronicle", |ui| {
+                        ui.horizontal(|ui| {
+                            let width = (ui.available_width() - 58.0).max(80.0);
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.overview_chronicle_search)
+                                    .hint_text("Find an event…")
+                                    .desired_width(width),
+                            );
+                            if theme::action_button(ui, "CLEAR", theme::TEXT_DIM).clicked() {
+                                self.overview_chronicle_search.clear();
+                            }
+                        });
+                        let matched = entries
+                            .iter()
+                            .filter(|entry| {
+                                inspector_panels::chronicle_matches(
+                                    entry,
+                                    &self.overview_chronicle_search,
+                                )
+                            })
+                            .count();
+                        let recent = inspector_panels::filter_chronicle(
+                            entries.clone(),
+                            &self.overview_chronicle_search,
+                            6,
+                        );
+                        theme::caption(
+                            ui,
+                            inspector_panels::chronicle_count_label(
+                                recent.len(),
+                                matched,
+                                total,
+                            ),
+                        );
+                        if total == 0 {
+                            theme::caption(
+                                ui,
+                                "No events recorded yet — the timeline is still young.",
+                            );
+                        } else if recent.is_empty() {
+                            theme::caption(
+                                ui,
+                                "No event matches this search. Clear it or wait for the next entry.",
+                            );
+                        } else {
+                            for entry in &recent {
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(inspector_panels::clamp_line(
+                                            &entry.line(),
+                                            96,
+                                        ))
+                                        .size(10.4)
+                                        .color(theme::TEXT_DIM),
+                                    )
+                                    .wrap(),
+                                );
+                            }
+                        }
+                    });
+                }
+                inspector_panels::OverviewSection::HowToInspect => {
+                    inspector_panels::card(ui, theme::BLUE, "How to Inspect", |ui| {
+                        theme::caption(
+                            ui,
+                            "Click a citizen, animal, building or village for a full dossier with portrait.",
+                        );
+                        theme::caption(
+                            ui,
+                            "Click open ground to read biome, temperature, ore and 2.5D relief for that tile.",
+                        );
+                        theme::caption(
+                            ui,
+                            "Lexicon, Society, Space and Events stay live above while the world runs.",
+                        );
+                        theme::caption(
+                            ui,
+                            "RESEARCH tracks labs and the compute route; open the tech tree to steer a programme.",
+                        );
+                    });
                 }
             }
-        });
-
-        ui.add_space(6.0);
-        inspector_panels::card(ui, theme::BLUE, "How to Inspect", |ui| {
-            theme::caption(
-                ui,
-                "Click a citizen, animal, building or village for a full dossier with portrait.",
-            );
-            theme::caption(
-                ui,
-                "Click open ground to read biome, temperature, ore and 2.5D relief for that tile.",
-            );
-            theme::caption(
-                ui,
-                "Lexicon, Society, Space and Events stay live above while the world runs.",
-            );
-        });
+        }
     }
 
     fn draw_language_tab(&self, ui: &mut egui::Ui) {

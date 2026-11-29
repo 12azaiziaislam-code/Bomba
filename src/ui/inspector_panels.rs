@@ -1547,6 +1547,238 @@ pub fn recent_chronicle(mut entries: Vec<ChronicleEntry>, limit: usize) -> Vec<C
     entries
 }
 
+/// Case-insensitive search over the year tag, source and body of one entry.
+/// A blank query matches everything so the caller can always route through it.
+pub fn chronicle_matches(entry: &ChronicleEntry, query: &str) -> bool {
+    let needle = query.trim().to_lowercase();
+    if needle.is_empty() {
+        return true;
+    }
+    entry.source.to_lowercase().contains(&needle)
+        || entry.text.to_lowercase().contains(&needle)
+        || entry.year_label().to_lowercase().contains(&needle)
+}
+
+/// Search then order by recency, capped at `limit`. The empty inspector uses
+/// this so typing in the compact search box narrows the same real log lines
+/// that the full CHRONICLE tab shows.
+pub fn filter_chronicle(
+    entries: Vec<ChronicleEntry>,
+    query: &str,
+    limit: usize,
+) -> Vec<ChronicleEntry> {
+    let filtered: Vec<ChronicleEntry> = entries
+        .into_iter()
+        .filter(|entry| chronicle_matches(entry, query))
+        .collect();
+    recent_chronicle(filtered, limit)
+}
+
+/// Compact "3 of 12 matching · 40 total" read-out for the chronicle card.
+/// Shown counts are clamped so a caller can never print more rows than match.
+pub fn chronicle_count_label(shown: usize, matched: usize, total: usize) -> String {
+    let shown = shown.min(matched);
+    if total == 0 {
+        "No events recorded".to_string()
+    } else if matched < total {
+        format!("{} of {} matching · {} total", shown, matched, total)
+    } else {
+        format!("{} newest of {} events", shown, total)
+    }
+}
+
+/// Clip a single line to `max_chars` characters (not bytes) with an ellipsis.
+/// Newlines collapse to spaces so a wrapped log message can never break the
+/// compact card layout, and the result always stays inside the bound.
+pub fn clamp_line(text: &str, max_chars: usize) -> String {
+    if max_chars == 0 {
+        return String::new();
+    }
+    let clean: String = text
+        .chars()
+        .map(|c| if c == '\n' || c == '\r' { ' ' } else { c })
+        .collect();
+    let chars: Vec<char> = clean.chars().collect();
+    if chars.len() <= max_chars {
+        return clean;
+    }
+    if max_chars == 1 {
+        return "…".to_string();
+    }
+    let mut out: String = chars.iter().take(max_chars - 1).collect();
+    out.push('…');
+    out
+}
+
+/// One card in the empty inspector. Kept as an enum so the section order and
+/// presence can be unit-tested without an egui context.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OverviewSection {
+    WorldSummary,
+    QuickActions,
+    Research,
+    RecentChronicle,
+    HowToInspect,
+}
+
+/// Sections rendered when nothing is selected, in display order. The selected
+/// state never reaches this list: it keeps the portrait dossier instead.
+pub fn overview_sections(has_selection: bool) -> &'static [OverviewSection] {
+    if has_selection {
+        &[]
+    } else {
+        &[
+            OverviewSection::WorldSummary,
+            OverviewSection::QuickActions,
+            OverviewSection::Research,
+            OverviewSection::RecentChronicle,
+            OverviewSection::HowToInspect,
+        ]
+    }
+}
+
+/// Real values behind the compact RESEARCH card in the empty inspector.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ResearchOverview {
+    pub labs: usize,
+    pub villages: usize,
+    /// Player target or automatic programme for the leading village.
+    pub programme: Option<String>,
+    pub completed: usize,
+    pub total: usize,
+}
+
+impl ResearchOverview {
+    pub fn availability(&self) -> String {
+        match (self.labs, self.villages) {
+            (0, 0) => "No settlement yet".to_string(),
+            (0, _) => "No lab · academy first".to_string(),
+            (1, 1) => "1 lab online".to_string(),
+            (labs, 1) => format!("{} labs online", labs),
+            (labs, villages) => format!("{} labs · {} villages", labs, villages),
+        }
+    }
+
+    pub fn programme_label(&self) -> String {
+        if self.total > 0 && self.completed >= self.total {
+            return "All technologies complete".to_string();
+        }
+        match &self.programme {
+            Some(programme) => format!(
+                "{} · {}/{}",
+                clamp_line(programme, 24),
+                self.completed,
+                self.total
+            ),
+            None => format!("Idle · {}/{}", self.completed, self.total),
+        }
+    }
+}
+
+/// Compact digest of the most recent headless lab sweep (`lab_out/*/summary.json`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct LabDigest {
+    pub name: String,
+    pub runs: usize,
+    pub ticks: u32,
+    pub best: Option<String>,
+    pub extinctions: usize,
+}
+
+/// Parse only the fields the card needs. Truncated or unrelated JSON returns
+/// `None` instead of a fabricated experiment.
+pub fn parse_lab_digest(json: &str) -> Option<LabDigest> {
+    let doc: serde_json::Value = serde_json::from_str(json).ok()?;
+    let name = doc.get("name")?.as_str()?.trim();
+    if name.is_empty() {
+        return None;
+    }
+    let runs = doc
+        .get("runs")
+        .and_then(|v| v.as_array())
+        .map(|runs| runs.len())
+        .unwrap_or(0);
+    let ticks = doc
+        .get("ticks")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0)
+        .min(u32::MAX as u64) as u32;
+    let extinctions = doc
+        .get("extinctions")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0)
+        .min(usize::MAX as u64) as usize;
+    let best = doc
+        .get("ranking")
+        .and_then(|v| v.as_array())
+        .and_then(|ranking| ranking.first())
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .map(str::to_string);
+    Some(LabDigest {
+        name: clamp_line(name, 28),
+        runs,
+        ticks,
+        best,
+        extinctions,
+    })
+}
+
+/// One-line summary of a sweep, bounded for the narrow rail.
+pub fn lab_digest_line(digest: &LabDigest) -> String {
+    let mut line = format!(
+        "{} · {} runs · {} ticks",
+        digest.name, digest.runs, digest.ticks
+    );
+    if let Some(best) = &digest.best {
+        line.push_str(&format!(" · best {}", best));
+    }
+    if digest.extinctions > 0 {
+        line.push_str(&format!(" · {} extinct", digest.extinctions));
+    }
+    clamp_line(&line, 78)
+}
+
+/// Newest `lab_out/<experiment>/summary.json` by modification time, read once
+/// per process. `None` simply means no sweep has been run yet; the card then
+/// shows the command that creates one.
+pub fn latest_lab_digest() -> Option<LabDigest> {
+    use std::sync::OnceLock;
+    static CACHE: OnceLock<Option<LabDigest>> = OnceLock::new();
+    CACHE.get_or_init(scan_lab_out).clone()
+}
+
+fn scan_lab_out() -> Option<LabDigest> {
+    let root = std::env::current_dir().ok()?.join("lab_out");
+    let mut best: Option<(std::time::SystemTime, LabDigest)> = None;
+    let mut consider = |path: &std::path::Path| {
+        let Ok(text) = std::fs::read_to_string(path) else {
+            return;
+        };
+        let Some(digest) = parse_lab_digest(&text) else {
+            return;
+        };
+        let stamp = std::fs::metadata(path)
+            .and_then(|meta| meta.modified())
+            .unwrap_or(std::time::UNIX_EPOCH);
+        if best
+            .as_ref()
+            .map(|(older, _)| stamp > *older)
+            .unwrap_or(true)
+        {
+            best = Some((stamp, digest));
+        }
+    };
+    consider(&root.join("summary.json"));
+    if let Ok(entries) = std::fs::read_dir(&root) {
+        for entry in entries.flatten() {
+            consider(&entry.path().join("summary.json"));
+        }
+    }
+    best.map(|(_, digest)| digest)
+}
+
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
@@ -1559,6 +1791,7 @@ mod tests {
     use crate::sim::dossier::{being_dossier, fauna_dossier};
     use crate::sim::fauna::{FaunaState, FaunaWorld, Species};
     use crate::sim::planet::Planet;
+    use crate::sim::tech::TechId;
 
     fn worlds(seed: u64, beings: usize) -> (BeingsWorld, CivilizationSystem) {
         let planet = Planet::generate(seed);
@@ -1816,5 +2049,171 @@ mod tests {
         assert_eq!(species_habitat(Species::Eagle), "Aerial");
         assert_eq!(species_habitat(Species::Fish), "Aquatic");
         assert_eq!(species_habitat(Species::Bear), "Terrestrial");
+    }
+
+    #[test]
+    fn chronicle_search_matches_source_text_and_year() {
+        let entries = vec![
+            entry(1.0, "Society", "First village founded"),
+            entry(2.0, "Hazards", "Wildfire reaches the lowlands"),
+            entry(3.5, "Space", "First orbital launch"),
+        ];
+
+        assert!(chronicle_matches(&entries[0], ""));
+        assert!(chronicle_matches(&entries[0], "  "));
+        assert!(chronicle_matches(&entries[0], "village"));
+        assert!(chronicle_matches(&entries[1], "HAZARD"));
+        assert!(chronicle_matches(&entries[2], "yr 3.5"));
+        assert!(!chronicle_matches(&entries[2], "plague"));
+
+        // Filtering searches before ordering so the cap keeps newest matches.
+        let filtered = filter_chronicle(entries, "society", 4);
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0].text, "First village founded");
+
+        let all = filter_chronicle(
+            vec![
+                entry(1.0, "Society", "a"),
+                entry(2.0, "Hazards", "hazard b"),
+                entry(3.0, "Society", "hazard c"),
+            ],
+            "hazard",
+            1,
+        );
+        assert_eq!(all.len(), 1);
+        assert_eq!(all[0].text, "hazard c");
+        assert!(filter_chronicle(Vec::new(), "anything", 3).is_empty());
+    }
+
+    #[test]
+    fn chronicle_count_label_is_bounded_and_honest() {
+        assert_eq!(chronicle_count_label(0, 0, 0), "No events recorded");
+        assert_eq!(chronicle_count_label(6, 12, 40), "6 of 12 matching · 40 total");
+        assert_eq!(chronicle_count_label(6, 6, 6), "6 newest of 6 events");
+        // A caller passing more shown rows than matches cannot overstate.
+        assert_eq!(chronicle_count_label(9, 3, 3), "3 newest of 3 events");
+    }
+
+    #[test]
+    fn clamp_line_respects_character_bounds() {
+        assert_eq!(clamp_line("short", 10), "short");
+        assert_eq!(clamp_line("a\nb", 10), "a b");
+        assert_eq!(clamp_line("abcdef", 4), "abc…");
+        assert_eq!(clamp_line("abcdef", 1), "…");
+        assert_eq!(clamp_line("abcdef", 0), "");
+        // Multibyte text is clipped by chars, never by bytes.
+        let greek = "ΩΩΩΩΩΩΩΩ";
+        let clipped = clamp_line(greek, 5);
+        assert_eq!(clipped.chars().count(), 5);
+        assert!(clipped.ends_with('…'));
+        assert!(clamp_line(&"x".repeat(200), 40).chars().count() <= 40);
+    }
+
+    #[test]
+    fn empty_state_always_offers_the_full_section_set() {
+        let sections = overview_sections(false);
+        assert_eq!(
+            sections,
+            &[
+                OverviewSection::WorldSummary,
+                OverviewSection::QuickActions,
+                OverviewSection::Research,
+                OverviewSection::RecentChronicle,
+                OverviewSection::HowToInspect,
+            ]
+        );
+        // Selected dossier takes the rail; the overview list stays empty.
+        assert!(overview_sections(true).is_empty());
+    }
+
+    #[test]
+    fn research_availability_and_programme_labels_are_compact() {
+        let empty = ResearchOverview {
+            labs: 0,
+            villages: 0,
+            programme: None,
+            completed: 0,
+            total: TechId::COUNT,
+        };
+        assert_eq!(empty.availability(), "No settlement yet");
+        assert_eq!(
+            empty.programme_label(),
+            format!("Idle · 0/{}", TechId::COUNT)
+        );
+
+        let early = ResearchOverview {
+            labs: 0,
+            villages: 2,
+            programme: Some("Universities".to_string()),
+            completed: 3,
+            total: TechId::COUNT,
+        };
+        assert_eq!(early.availability(), "No lab · academy first");
+        assert_eq!(
+            early.programme_label(),
+            format!("Universities · 3/{}", TechId::COUNT)
+        );
+
+        let labs = ResearchOverview {
+            labs: 4,
+            villages: 2,
+            programme: None,
+            completed: 7,
+            total: 20,
+        };
+        assert_eq!(labs.availability(), "4 labs · 2 villages");
+        assert_eq!(labs.programme_label(), "Idle · 7/20");
+
+        let done = ResearchOverview {
+            labs: 1,
+            villages: 1,
+            programme: Some("Ignored".to_string()),
+            completed: 20,
+            total: 20,
+        };
+        assert_eq!(done.availability(), "1 lab online");
+        assert_eq!(done.programme_label(), "All technologies complete");
+    }
+
+    #[test]
+    fn lab_digest_parses_real_summary_and_rejects_noise() {
+        let json = r#"{
+            "name": "baseline",
+            "ticks": 300,
+            "agents": 60,
+            "extinctions": 2,
+            "ranking": ["learning_evolution", "learning", "no_learning"],
+            "runs": [{"seed": 1}, {"seed": 2}]
+        }"#;
+        let digest = parse_lab_digest(json).expect("valid digest");
+        assert_eq!(digest.name, "baseline");
+        assert_eq!(digest.runs, 2);
+        assert_eq!(digest.ticks, 300);
+        assert_eq!(digest.best.as_deref(), Some("learning_evolution"));
+        assert_eq!(digest.extinctions, 2);
+        let line = lab_digest_line(&digest);
+        assert!(line.contains("baseline"));
+        assert!(line.contains("2 runs"));
+        assert!(line.contains("learning_evolution"));
+        assert!(line.chars().count() <= 78);
+
+        assert!(parse_lab_digest("not json").is_none());
+        assert!(parse_lab_digest(r#"{"runs": []}"#).is_none());
+        assert!(parse_lab_digest(r#"{"name": "   "}"#).is_none());
+        assert!(parse_lab_digest(r#"{"name": 42}"#).is_none());
+    }
+
+    #[test]
+    fn lab_digest_line_stays_bounded_for_long_names() {
+        let digest = LabDigest {
+            name: clamp_line(&"very-long-experiment-name-".repeat(4), 28),
+            runs: 123,
+            ticks: 9_999,
+            best: Some("a".repeat(60)),
+            extinctions: 7,
+        };
+        let line = lab_digest_line(&digest);
+        assert!(line.chars().count() <= 78, "digest line too long: {line}");
+        assert!(line.ends_with('…'));
     }
 }
