@@ -7,6 +7,10 @@ Thumbs.db
 
 *.log
 
+# Python bytecode from the tools/ helpers.
+__pycache__/
+*.pyc
+
 # Generated lab sweep outputs.
 /lab_out/
 

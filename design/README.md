@@ -183,6 +183,17 @@ without bumping its capacity and the corresponding Rust constants.
 
 Do not hand-edit `atlas_manifest.json`; it will be overwritten.
 
+### Importing external / AI pixel art
+
+Third-party art enters through `tools/import_assets.py`, not by editing this
+manifest or an atlas texture. It maps PNGs named after entry ids, validates
+exact frame size, alpha, palette, padding and watermark metadata, and writes
+accepted images to `assets/ai/<id>.png` plus `assets/ai/imported.json`. The
+manifest stays the single source of atlas truth: imported files are overrides
+that a renderer may use, with the existing procedural/packed art as fallback.
+See `docs/AI_ASSETS.md` for the naming, validation table and loader contract.
+Fixtures live in `tools/fixtures/ai_sample/`.
+
 ## How the manifest drives art work
 
 - **Sprint planning.** Group by `category`, then rank `missing` and
