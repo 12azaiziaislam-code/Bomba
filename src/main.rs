@@ -19,6 +19,7 @@ mod gpu_mind;
 // compiled; the wgpu path is opt-in via `GpuEvolver::enable`.
 #[allow(dead_code)]
 mod gpu_evolution;
+mod gpu_batch;
 mod mind;
 // Phase 0 headless research harness: not used by the game binary yet.
 #[allow(dead_code)]
