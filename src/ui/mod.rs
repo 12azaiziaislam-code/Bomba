@@ -29,7 +29,7 @@ use eframe::egui::{
 };
 use glam::{DVec2, Vec3};
 use menu::MenuSettings;
-use outfit_variants::Season;
+use outfit_variants::{OutfitEnvironment, OutfitStabilizer, Season};
 use pixel_sprites::SpriteAtlas;
 use rand::Rng;
 use render_world::{
@@ -197,6 +197,10 @@ pub struct GenesisApp {
     last_dn_state: bool,
     anim_time: f32,
     stars: Vec<(f32, f32, f32, u8)>,
+    /// Cross-frame memory that keeps citizen outfits stable (disaster
+    /// hysteresis + per-being change cooldown). Shared by the world pass and
+    /// the inspector portrait so both resolve the same environment.
+    outfits: OutfitStabilizer,
 
     fps_smooth: f32,
     last_substeps: usize,
@@ -329,6 +333,7 @@ impl GenesisApp {
             last_dn_state: true,
             anim_time: 0.0,
             stars,
+            outfits: OutfitStabilizer::new(),
             fps_smooth: 60.0,
             last_substeps: 0,
             tech_tree: tech_tree::TechTreeState::default(),
@@ -684,6 +689,9 @@ impl eframe::App for GenesisApp {
 
         let dt = ctx.input(|i| i.unstable_dt).clamp(0.001, 0.1);
         self.anim_time += dt;
+        // Bounded outfit memory: only kicks in on very large, long-lived
+        // populations and never touches recently drawn citizens.
+        self.outfits.prune(self.sim.elapsed_days);
 
         if self.screen == AppScreen::Menu {
             self.draw_menu(ctx);
@@ -3076,6 +3084,14 @@ impl GenesisApp {
             crate::sim::dossier::being_dossier(&self.sim.beings, &self.sim.civ, idx);
         let extras = inspector_panels::BeingExtras::collect(&self.sim, snap);
         let mut follow = self.follow_selected_being;
+        // Resolve the same stabilised environment the world pass uses, so the
+        // portrait can never show a different outfit than the map sprite.
+        let season = Season::from_orbit_angle(self.sim.solar.earth_year_angle());
+        let raw_env =
+            OutfitEnvironment::sample_planet(&self.sim.planet, snap.x, snap.y, season);
+        let outfit_env = self
+            .outfits
+            .resolve(snap.id, self.sim.elapsed_days, raw_env);
         inspector_panels::draw_being_dossier(
             ui,
             snap,
@@ -3083,8 +3099,7 @@ impl GenesisApp {
             &extras,
             self.atlas.as_ref(),
             self.anim_time,
-            Some(&self.sim.planet),
-            self.sim.solar.earth_day_angle,
+            outfit_env,
             &mut follow,
         );
         self.follow_selected_being = follow;
@@ -5615,7 +5630,10 @@ impl GenesisApp {
                 self.earth_zoom,
                 self.anim_time,
             );
-            let season = Season::from_orbit_angle(self.sim.solar.earth_day_angle);
+            // Seasons come from Earth's orbital (year) angle — one turn per
+            // ~365 days — never from `earth_day_angle`, which cycles every
+            // in-game day and used to repaint every citizen four times a day.
+            let season = Season::from_orbit_angle(self.sim.solar.earth_year_angle());
             draw_humanoids(
                 &painter,
                 at,
@@ -5628,6 +5646,8 @@ impl GenesisApp {
                 map_rect,
                 rect,
                 self.earth_zoom,
+                &mut self.outfits,
+                self.sim.elapsed_days,
             );
             draw_courtship(
                 &painter,

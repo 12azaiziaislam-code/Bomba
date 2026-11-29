@@ -365,6 +365,9 @@ pub struct BeingSnapshot {
     /// Detailed, bounded injuries for inspection UI. Never rendered as gore.
     pub injuries: Vec<Injury>,
     pub age_days: f32,
+    /// Walk-cycle frame (0/1) at snapshot time. The inspector portrait uses
+    /// this so its body/tool pose matches the world sprite exactly.
+    pub walk_frame: u8,
     pub sensor_range: f32,
     pub speed_gene: f32,
     pub immunity_gene: f32,
@@ -5145,6 +5148,7 @@ impl BeingsWorld {
                 .map(|set| set.iter().copied().collect())
                 .unwrap_or_default(),
             age_days: self.age_days[idx],
+            walk_frame: if self.walk_phase[idx].sin() >= 0.0 { 0 } else { 1 },
             sensor_range: self.genome[idx].sensor_range,
             speed_gene: self.genome[idx].speed_gene,
             immunity_gene: self.genome[idx].immunity_gene,
