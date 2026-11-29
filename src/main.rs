@@ -77,6 +77,15 @@ use eframe::egui;
 use ui::GenesisApp;
 
 fn main() -> eframe::Result<()> {
+    // GUI binaries have no visible stderr; persist any panic so a crash can be
+    // diagnosed instead of the window simply vanishing.
+    std::panic::set_hook(Box::new(|info| {
+        let bt = std::backtrace::Backtrace::force_capture();
+        let msg = format!("{info}\n\nBacktrace:\n{bt}");
+        let _ = std::fs::write(std::env::temp_dir().join("genesis_crash.log"), &msg);
+        eprintln!("{msg}");
+    }));
+
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1480.0, 880.0])

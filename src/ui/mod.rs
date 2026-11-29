@@ -274,7 +274,7 @@ impl GenesisApp {
         audio.reset_events(sim_audio_counters(&sim));
         crate::startup_log("app new: counters reset");
         crate::startup_log("app new: constructing Self");
-        let app = Self {
+        let mut app = Self {
             screen: AppScreen::Menu,
             menu_cfg,
             menu_settings_open: false,
@@ -337,6 +337,13 @@ impl GenesisApp {
             audio,
         };
         crate::startup_log("app new: complete");
+        // Debug entry point for reproducing view-specific crashes headlessly.
+        if std::env::var_os("GENESIS_START_SOLAR").is_some() {
+            app.screen = AppScreen::Playing;
+            app.view_mode = ViewMode::SolarSystem;
+            app.world_in_progress = true;
+            crate::startup_log("debug: starting directly in solar view");
+        }
         app
     }
 
@@ -5148,7 +5155,12 @@ impl GenesisApp {
                 ));
             }
 
-            let tex = atlas.map(|at| at.planets[i].id());
+            // The solar system has more bodies (moons, asteroid belt) than the
+            // atlas has planet textures. Indexing directly panicked when the
+            // player opened the Solar view; fall back to a shaded colour disc.
+            let tex = atlas
+                .and_then(|at| at.planets.get(i))
+                .map(|t| t.id());
             solar_shaded_disc(
                 &painter,
                 tex,
