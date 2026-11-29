@@ -674,23 +674,27 @@ impl TechState {
 
     /// Knowledge diffusion (teachers, caravans, copied books). It can never
     /// complete a node and it refuses nodes whose prerequisites or era gate are
-    /// absent. The cap keeps a single caravan from carrying a village through
-    /// an entire research programme.
+    /// absent. A receiver must also already have the schools, laboratories,
+    /// workshops, literacy, materials and industrial base the programme needs;
+    /// knowledge cannot be absorbed by a village that lacks the institutions to
+    /// understand it. The cap keeps a single caravan or teacher from carrying a
+    /// village through a meaningful part of a research programme.
     pub fn diffuse(&mut self, id: TechId, amount: f32, ctx: &TechContext) -> bool {
         if self.is_complete(id)
             || !self.prerequisites_met(id)
             || !self.era_gate_met(id, ctx)
             || !amount.is_finite()
             || amount <= 0.0
+            || !self.missing(id, ctx).is_empty()
         {
             return false;
         }
         let node = id.node();
         let slot = &mut self.progress[id.index()];
         let before = *slot;
-        // Diffusion can fill at most half of a programme on its own, and it
+        // Diffusion can fill at most a fifth of a programme on its own, and it
         // must never erase progress already earned by local research.
-        let limit = (node.cost * 0.5).max(before).min(node.cost);
+        let limit = (node.cost * 0.20).max(before).min(node.cost);
         *slot = (*slot + amount).min(limit);
         *slot > before
     }
@@ -1179,11 +1183,17 @@ pub const NODES: [TechNode; TechId::COUNT] = [
         cost: 900.0,
         materials: 120.0,
         literacy: 0.55,
+        // Deliberately no `launchpads` building requirement. The rocket
+        // programme is the *knowledge* that makes launch-site construction
+        // possible; requiring an operational pad here would close a cycle
+        // (Rocketry -> pad -> Rocketry). Launch Infrastructure is the acyclic
+        // technology gate, while the operational pad is required later by
+        // Aerospace and by `launch_ready()`.
         institutions: InstitutionRequirement {
             schools: 1,
             universities: 2,
             workshops: 3,
-            launchpads: 1,
+            launchpads: 0,
             population: 20,
             ..InstitutionRequirement::NONE
         },
@@ -1258,6 +1268,35 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn rocketry_is_gated_by_launch_infrastructure_not_a_building_cycle() {
+        // Launchpad construction requires both Launch Infrastructure and
+        // Rocketry. Rocketry therefore must not require an operational pad:
+        // that would close the cycle Rocketry -> pad -> Rocketry. Launch
+        // Infrastructure is the acyclic technology gate; the physical pad is
+        // required later by Aerospace and by `launch_ready()`.
+        assert!(TechId::Rocketry
+            .node()
+            .prerequisites
+            .contains(&TechId::LaunchInfrastructure));
+        assert_eq!(
+            TechId::Rocketry.node().institutions.launchpads,
+            0,
+            "Rocketry must not require an operational launchpad (building/tech cycle)"
+        );
+        assert!(
+            !TechId::LaunchInfrastructure
+                .node()
+                .prerequisites
+                .contains(&TechId::Rocketry),
+            "Launch Infrastructure must not depend on Rocketry"
+        );
+        assert!(TechId::Aerospace
+            .node()
+            .prerequisites
+            .contains(&TechId::Rocketry));
     }
 
     #[test]

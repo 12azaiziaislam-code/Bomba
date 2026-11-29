@@ -402,6 +402,19 @@ impl CivRequirements {
         self.meets(structure.requirements())
     }
 
+    /// Like [`Self::structure_allowed`], but discovery prerequisites are
+    /// treated as proven by the caller's authoritative completed-technology
+    /// state. Use this only where the caller checks the `TechState` directly;
+    /// the legacy citizen-knowledge mask is a cache and can lag behind a
+    /// completed programme when its original knowers die. Institutional,
+    /// industrial, food, material and building requirements are still enforced.
+    pub fn structure_allowed_with_proven_tech(&self, structure: Structure) -> bool {
+        structure.requirements().iter().all(|requirement| match requirement {
+            Prerequisite::Discovery(_) => true,
+            other => other.is_met(&self.profile),
+        })
+    }
+
     pub fn structure_missing(&self, structure: Structure) -> Vec<PrerequisiteStatus> {
         self.missing(structure.requirements())
     }
@@ -737,6 +750,11 @@ const MARKET_REQUIREMENTS: &[Prerequisite] = &[
     Prerequisite::Population(12),
 ];
 
+// A launch pad is a *physical* structure that proves Rocketry in the world.
+// The Rocketry technology itself deliberately does not require an operational
+// pad (only Launch Infrastructure and the industrial chain), so this
+// structure -> technology edge is acyclic. Aerospace and `launch_ready()`
+// enforce the operational pad after Rocketry is complete.
 const LAUNCHPAD_REQUIREMENTS: &[Prerequisite] = &[
     Prerequisite::Discovery(Rocketry),
     Prerequisite::Industry,

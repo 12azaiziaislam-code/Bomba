@@ -516,6 +516,113 @@ fn save_load_roundtrip_stability() {
     let _ = std::fs::remove_file(&path);
 }
 
+#[test]
+fn no_rocket_in_a_normal_world_for_fifty_years() {
+    // A normal (not scripted) world must not race up the institutional DAG.
+    // The user's bug was a launchpad/rocket by year 9-10 while the village was
+    // still in the Agriculture era. Fifty in-game years is the hard envelope:
+    // even a well-fed settlement should still be pre-Computing and must not
+    // own a pad, let alone launch.
+    const YEARS: f64 = 50.0;
+    let mut sim = Simulation::new_fresh(0x5CA7_0050);
+    // Keep the long test bounded. This is the same LOD/cohort path the player
+    // uses at high speed; it does not change any technology or building rule.
+    sim.max_beings = 260;
+    sim.cpu_pressure = 0.0;
+    let start = sim.elapsed_days;
+    let target_days = YEARS * 365.25;
+    let mut frames = 0usize;
+    while sim.elapsed_days - start < target_days {
+        // One simulated year per frame; still the real `advance` path and the
+        // same adaptive substep clamp as fast-forward.
+        sim.time_scale = 365.25 / 0.05;
+        sim.cpu_pressure = 0.0;
+        if let Some(t) = sim
+            .civ
+            .tribes
+            .iter()
+            .max_by_key(|t| (t.member_count, std::cmp::Reverse(t.id)))
+        {
+            sim.beings.cognition_focus = (t.center_x, t.center_y, 140.0);
+        }
+        sim.advance(0.05);
+        frames += 1;
+        assert!(frames < 400, "simulation failed to advance {YEARS} years");
+    }
+
+    assert!(sim.elapsed_days - start >= target_days - 1.0);
+    // The run must be a real, progressing settlement, not an extinct world
+    // that passes the space gates vacuously.
+    assert!(
+        !sim.civ.tribes.is_empty(),
+        "no village survived {YEARS} years"
+    );
+    assert!(
+        sim.civ.highest_era >= TechEra::Agriculture,
+        "the world never left the Stone Age in {YEARS} years (era {:?})",
+        sim.civ.highest_era
+    );
+    assert!(
+        sim.civ.highest_era <= TechEra::Engineering,
+        "normal world reached {:?} inside {YEARS} years",
+        sim.civ.highest_era
+    );
+    for tribe in &sim.civ.tribes {
+        assert!(
+            tribe.era <= TechEra::Engineering,
+            "{} reached {:?} inside {YEARS} years",
+            tribe.name,
+            tribe.era
+        );
+        assert!(
+            !tribe.buildings.iter().any(|b| b.kind == BuildingKind::Launchpad),
+            "{} started a launchpad inside {YEARS} years without Rocketry",
+            tribe.name
+        );
+        assert_eq!(
+            tribe.operational_buildings(BuildingKind::Launchpad),
+            0,
+            "{} has an operational launchpad without the institutional chain",
+            tribe.name
+        );
+        assert!(!tribe.has_launchpad, "{} claimed a launchpad", tribe.name);
+        assert!(
+            !tribe.tech.is_complete(TechId::Rocketry),
+            "{} completed Rocketry inside {YEARS} years",
+            tribe.name
+        );
+        assert!(
+            !tribe.tech.is_complete(TechId::Aerospace),
+            "{} completed Aerospace inside {YEARS} years",
+            tribe.name
+        );
+        assert!(
+            !tribe.launch_ready(),
+            "{} was launch-ready inside {YEARS} years",
+            tribe.name
+        );
+    }
+    assert_eq!(
+        sim.space.total_launches, 0,
+        "a rocket launched inside {YEARS} years of a normal world"
+    );
+    assert!(sim.space.ships_in_transit.is_empty());
+    assert!(sim.space.colonies.is_empty());
+
+    // Positive half: the explicitly test-only scripted scenario still installs
+    // the whole chain and permits a real launch. Normal gameplay never calls
+    // this helper (`install_scripted_space_scenario` is `#[cfg(test)]`).
+    let mut scripted = Simulation::new_fresh(0x5CA7_0051);
+    let (cx, cy) = free_scenario_center(&scripted);
+    scripted.civ.tribes.push(blank_tribe(1, 40, cx, cy));
+    scripted.install_scripted_space_scenario();
+    let tribe = &scripted.civ.tribes[0];
+    assert!(tribe.tech.is_complete(TechId::Rocketry));
+    assert!(tribe.tech.is_complete(TechId::Aerospace));
+    assert!(tribe.operational_buildings(BuildingKind::Launchpad) > 0);
+    assert!(tribe.launch_ready(), "full test-only chain must launch");
+}
+
 /// Find a free land location far enough from existing villages for a scripted
 /// advanced settlement. Uses the same footprint checks construction uses.
 fn free_scenario_center(sim: &Simulation) -> (f32, f32) {
