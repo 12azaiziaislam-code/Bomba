@@ -66,6 +66,10 @@ mod lab_selection;
 // standalone; exercised by its tests and ignored smoke run.
 #[allow(dead_code)]
 mod lab_openended;
+// Tool use and proto-mathematics (counting, value comparison, measurement).
+// Standalone, deterministic and bounded; exercised by its tests.
+#[allow(dead_code)]
+mod lab_tools;
 mod sim;
 mod snapshot;
 mod ui;
