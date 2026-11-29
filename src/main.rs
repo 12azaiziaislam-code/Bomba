@@ -57,6 +57,10 @@ mod lab_core;
 // Standalone and deterministic; exercised by its tests.
 #[allow(dead_code)]
 mod lab_selection;
+// Cumulative culture (ratchet): teaching fidelity, imitation noise, books and
+// loss events across non-overlapping generations. Headless and deterministic.
+#[allow(dead_code)]
+mod lab_culture;
 mod sim;
 mod snapshot;
 mod ui;
