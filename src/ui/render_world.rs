@@ -19,9 +19,7 @@ use crate::sim::terrain_25d::{
     TerrainLod, TileView, WallDir, WorldKind,
 };
 use crate::sim::weather::WeatherSystem;
-use crate::ui::outfit_variants::{
-    ClimateBand, DisasterOverlay, DisasterSample, OutfitVariant, Season,
-};
+use crate::ui::outfit_variants::{OutfitEnvironment, OutfitStabilizer, Season};
 use crate::ui::pixel_sprites::{
     variant_hash, BuildingMaterial, BuildingOverlay, BuildingStage, GroundDetail, ReactionEmote,
     SpriteAtlas, SpriteFrame, WealthTier,
@@ -499,9 +497,40 @@ fn contact_shadow(painter: &egui::Painter, ground: Pos2, tiles: Vec2, zoom: f32,
     painter.circle_filled(ground, radius, Color32::from_black_alpha(alpha));
 }
 
+/// Which part of the citizen stack a composited layer belongs to. The world
+/// renderer uses this to drop optional decoration in dense crowds while the
+/// inspector always draws the full stack.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HumanoidLayerKind {
+    Body,
+    Age,
+    Garment,
+    Head,
+    Headwear,
+    Tool,
+    Disaster,
+}
+
+impl HumanoidLayerKind {
+    /// Optional layers are skipped at low detail budgets; identity layers are
+    /// always drawn.
+    #[inline]
+    pub fn visible_at_budget(self, budget: usize) -> bool {
+        match self {
+            HumanoidLayerKind::Body
+            | HumanoidLayerKind::Age
+            | HumanoidLayerKind::Garment
+            | HumanoidLayerKind::Head => true,
+            HumanoidLayerKind::Tool => budget >= 4,
+            HumanoidLayerKind::Headwear | HumanoidLayerKind::Disaster => budget >= 7,
+        }
+    }
+}
+
 /// One composited sprite layer (texture + sub-rect + tint). Owned so it can
 /// outlive the atlas borrow and be drawn by the inspector portrait card.
 pub struct HumanoidLayer {
+    pub kind: HumanoidLayerKind,
     pub texture: egui::TextureHandle,
     pub uv: Rect,
     pub tint: Color32,
@@ -524,9 +553,7 @@ pub fn humanoid_layers(
     hair: [u8; 3],
     has_tool: bool,
     frame: usize,
-    climate: ClimateBand,
-    season: Season,
-    disaster: DisasterOverlay,
+    env: OutfitEnvironment,
 ) -> Vec<HumanoidLayer> {
     let seed = variant_hash(id);
     let role_bonus = match role {
@@ -535,21 +562,27 @@ pub fn humanoid_layers(
         CitizenRole::Forager => 0.0,
     };
     let wealth = WealthTier::from_personal_wealth(personal_wealth + role_bonus);
-    let outfit = OutfitVariant::select(id, age_days, climate, season, disaster);
+    let outfit = env.select(id, age_days);
     let outfit_frames = atlas.outfit_frames(&outfit);
     let mut out = Vec::with_capacity(8);
 
-    let mut push = |frame: SpriteFrame<'_>, tint: Color32| {
+    let mut push = |kind: HumanoidLayerKind, frame: SpriteFrame<'_>, tint: Color32| {
         out.push(HumanoidLayer {
+            kind,
             texture: frame.texture.clone(),
             uv: frame.uv,
             tint,
         });
     };
 
-    push(atlas.humanoid_body(era, cult, role, wealth, frame), Color32::WHITE);
-    push(outfit_frames.age, Color32::WHITE);
     push(
+        HumanoidLayerKind::Body,
+        atlas.humanoid_body(era, cult, role, wealth, frame),
+        Color32::WHITE,
+    );
+    push(HumanoidLayerKind::Age, outfit_frames.age, Color32::WHITE);
+    push(
+        HumanoidLayerKind::Garment,
         outfit_frames.garment,
         Color32::from_rgba_unmultiplied(
             outfit.garment_tint[0],
@@ -569,6 +602,7 @@ pub fn humanoid_layers(
     };
     let head_style = (seed as usize & 3) + facial * 4;
     push(
+        HumanoidLayerKind::Head,
         atlas.humanoid_head(head_style),
         Color32::from_rgb(skin[0], skin[1], skin[2]),
     );
@@ -578,22 +612,49 @@ pub fn humanoid_layers(
         let hair_style = ((seed >> 2) as usize) & 7;
         let gray = ((age_days - 170.0) / 110.0).clamp(0.0, 0.78);
         push(
+            HumanoidLayerKind::Headwear,
             atlas.humanoid_hair(hair_style),
             mix_rgb(hair, [204, 204, 210], gray),
         );
     }
     if let Some(hat) = hat {
-        push(hat, Color32::WHITE);
+        push(HumanoidLayerKind::Headwear, hat, Color32::WHITE);
     }
 
     push(
+        HumanoidLayerKind::Tool,
         atlas.humanoid_tool(era, role, has_tool, frame),
         Color32::WHITE,
     );
     if let Some(residue) = outfit_frames.disaster {
-        push(residue, Color32::WHITE);
+        push(HumanoidLayerKind::Disaster, residue, Color32::WHITE);
     }
     out
+}
+
+/// World-renderer entry point for one citizen: read every identity field from
+/// the live being and hand it to [`humanoid_layers`].
+pub fn being_layers(
+    atlas: &SpriteAtlas,
+    beings: &BeingsWorld,
+    i: usize,
+    frame: usize,
+    env: OutfitEnvironment,
+) -> Vec<HumanoidLayer> {
+    humanoid_layers(
+        atlas,
+        beings.era[i],
+        beings.culture[i],
+        beings.role[i],
+        beings.wealth[i],
+        beings.ids[i],
+        beings.age_days[i],
+        beings.genome[i].skin_tone,
+        beings.genome[i].hair_color,
+        beings.has_tool[i],
+        frame,
+        env,
+    )
 }
 
 fn mix_rgb(a: [u8; 3], b: [u8; 3], t: f32) -> Color32 {
@@ -4914,6 +4975,8 @@ pub fn draw_humanoids(
     map_rect: Rect,
     view_rect: Rect,
     zoom: f32,
+    outfits: &mut OutfitStabilizer,
+    day: f64,
 ) {
     let lod = AgentLod::from_zoom(zoom);
     let sprite_mode = lod == AgentLod::Sprites;
@@ -5187,146 +5250,38 @@ pub fn draw_humanoids(
             let legacy_uv = if flip_x { UV_FLIP_X } else { UV_NORMAL };
             let rect = body;
             if layered_mode {
-                let role = beings.role[i];
-                let role_bonus = match role {
-                    CitizenRole::Scholar | CitizenRole::Healer => 2.0,
-                    CitizenRole::Builder => 1.0,
-                    CitizenRole::Forager => 0.0,
-                };
-                let wealth = WealthTier::from_personal_wealth(beings.wealth[i] + role_bonus);
-                let seed = variant_hash(beings.ids[i]);
-                let era = beings.era[i];
-                let cult = beings.culture[i];
-
-                // Local environment drives the deterministic outfit choice.
-                // This is read-only: no simulation state is touched.
-                let tile = planet.idx_at(beings.x[i] + 0.5, beings.y[i] + 0.5);
-                let climate = ClimateBand::from_biome(planet.biome[tile]);
-                let disaster = DisasterOverlay::classify(DisasterSample {
-                    fire: planet.fire[tile],
-                    standing_water: planet.standing_water[tile],
-                    temperature_c: planet.temp[tile],
-                    soot: 0.0,
-                });
-                let outfit = OutfitVariant::select(
-                    beings.ids[i],
-                    beings.age_days[i],
-                    climate,
-                    season,
-                    disaster,
-                );
+                // The raw environment sample is stabilised per citizen
+                // (disaster hysteresis + change cooldown) before anything is
+                // drawn, so continuous fire/water/temperature values hovering
+                // on a classifier threshold cannot repaint the citizen every
+                // frame.
+                let raw =
+                    OutfitEnvironment::sample_planet(planet, beings.x[i], beings.y[i], season);
+                let env = outfits.resolve(beings.ids[i], day, raw);
                 // Keep the citizen's feet planted while the age stage changes
                 // the rig's proportions; only the height above the ground
                 // changes, never the anchor.
+                let outfit = env.select(beings.ids[i], beings.age_days[i]);
                 let draw_tiles = Vec2::new(
                     sprite_tiles::CITIZEN.x * outfit.width_scale,
                     sprite_tiles::CITIZEN.y * outfit.height_scale,
                 );
                 let rect = ground_anchored_rect(pos, draw_tiles, 0.0, zoom);
-                let layers = atlas.outfit_frames(&outfit);
-
-                // Body/outfit layer (era + culture + role + wealth + walk).
-                let body = atlas.humanoid_body(era, cult, role, wealth, frame);
-                painter.image(
-                    body.texture.id(),
-                    rect,
-                    oriented_sheet_uv(body.uv, flip_x),
-                    Color32::WHITE,
-                );
-
-                // Age proportions/styles and climate/season garment, behind
-                // the head so hoods frame the face instead of hiding it.
-                // Dropped in dense crowds: unreadable at that sprite size.
-                if layer_budget >= 4 {
-                    painter.image(
-                        layers.age.texture.id(),
-                        rect,
-                        oriented_sheet_uv(layers.age.uv, flip_x),
-                        Color32::WHITE,
-                    );
-                    painter.image(
-                        layers.garment.texture.id(),
-                        rect,
-                        oriented_sheet_uv(layers.garment.uv, flip_x),
-                        Color32::from_rgba_unmultiplied(
-                            outfit.garment_tint[0],
-                            outfit.garment_tint[1],
-                            outfit.garment_tint[2],
-                            outfit.garment_tint[3],
-                        ),
-                    );
-                }
-
-                // Skin-tinted head with baked eyes/brows/mouth. Facial hair
-                // is deterministic per citizen: older citizens always wear a
-                // full beard, others get a clean face or moustache/stubble.
-                let older = beings.age_days[i] > 170.0;
-                let facial = if older {
-                    2
-                } else if ((seed >> 3) & 1) == 1 {
-                    1
-                } else {
-                    0
-                };
-                let head_style = (seed as usize & 3) + facial * 4;
-                let head = atlas.humanoid_head(head_style);
-                let skin = beings.genome[i].skin_tone;
-                painter.image(
-                    head.texture.id(),
-                    rect,
-                    oriented_sheet_uv(head.uv, flip_x),
-                    Color32::from_rgb(skin[0], skin[1], skin[2]),
-                );
-
-                // Hair is hidden under role headwear. Hair colour fades with
-                // age and comes from the citizen's own genome.
-                if layer_budget >= 7 {
-                    let hat = atlas.humanoid_hat(era, role, wealth);
-                    if hat.is_none() {
-                        let hair_style = ((seed >> 2) as usize) & 7;
-                        let hair = atlas.humanoid_hair(hair_style);
-                        let gray = ((beings.age_days[i] - 170.0) / 110.0).clamp(0.0, 0.78);
-                        let hair_col = mix_rgb(beings.genome[i].hair_color, [204, 204, 210], gray);
-                        painter.image(
-                            hair.texture.id(),
-                            rect,
-                            oriented_sheet_uv(hair.uv, flip_x),
-                            hair_col,
-                        );
+                // One shared function builds the whole stack (body, age,
+                // garment, head, headwear, tool, disaster). The inspector
+                // portrait calls the same function with the same inputs, so
+                // the two views cannot diverge.
+                let layers = being_layers(atlas, beings, i, frame, env);
+                for layer in &layers {
+                    if !layer.kind.visible_at_budget(layer_budget) {
+                        continue;
                     }
-                    if let Some(hat) = hat {
-                        painter.image(
-                            hat.texture.id(),
-                            rect,
-                            oriented_sheet_uv(hat.uv, flip_x),
-                            Color32::WHITE,
-                        );
-                    }
-                }
-
-                // Profession tool: basket, hammer, book or healer's satchel,
-                // upgraded by the tribe's material/era tier and [Tool] status.
-                if layer_budget >= 4 {
-                    let tool = atlas.humanoid_tool(era, role, beings.has_tool[i], frame);
                     painter.image(
-                        tool.texture.id(),
+                        layer.texture.id(),
                         rect,
-                        oriented_sheet_uv(tool.uv, flip_x),
-                        Color32::WHITE,
+                        oriented_sheet_uv(layer.uv, flip_x),
+                        layer.tint,
                     );
-                }
-
-                // Disaster residue is last so soot, mud, scorch or snow reads
-                // as sitting on top of the whole figure.
-                if layer_budget >= 7 {
-                    if let Some(disaster) = layers.disaster {
-                        painter.image(
-                            disaster.texture.id(),
-                            rect,
-                            oriented_sheet_uv(disaster.uv, flip_x),
-                            Color32::WHITE,
-                        );
-                    }
                 }
             } else {
                 let tex = atlas.humanoid_tex(beings.era[i], beings.culture[i], frame);
@@ -7545,6 +7500,74 @@ mod tests {
         let cropped = bottom_crop(uv, 0.5);
         assert!((cropped.top() - 0.5).abs() < 0.001);
         assert!((cropped.bottom() - 0.75).abs() < 0.001);
+    }
+
+    fn assert_same_layers(a: &[HumanoidLayer], b: &[HumanoidLayer]) {
+        assert_eq!(a.len(), b.len(), "layer count differs");
+        for (x, y) in a.iter().zip(b.iter()) {
+            assert_eq!(x.kind, y.kind);
+            assert_eq!(x.uv, y.uv, "uv differs for {:?}", x.kind);
+            assert_eq!(x.tint, y.tint, "tint differs for {:?}", x.kind);
+            assert_eq!(x.texture.id(), y.texture.id());
+        }
+    }
+
+    #[test]
+    fn portrait_layers_equal_world_layers_for_the_same_snapshot() {
+        use crate::sim::planet::Planet;
+        use crate::ui::outfit_variants::{ClimateBand, DisasterOverlay};
+
+        let ctx = egui::Context::default();
+        let atlas = SpriteAtlas::build(&ctx);
+        let planet = Planet::generate(21);
+        let beings = BeingsWorld::new(21, &planet, 8);
+        assert!(beings.len() > 0, "test needs at least one citizen");
+        let i = 0;
+        let snap = beings
+            .snapshot_by_id(beings.ids[i])
+            .expect("snapshot for first citizen");
+        let env = OutfitEnvironment {
+            climate: ClimateBand::Cold,
+            season: Season::Winter,
+            disaster: DisasterOverlay::FloodMud,
+        };
+        let world = being_layers(&atlas, &beings, i, snap.walk_frame as usize, env);
+        let portrait = crate::ui::inspector_panels::snapshot_layers(&atlas, &snap, env);
+        assert_same_layers(&portrait, &world);
+        // And both stay identical when the call is repeated (no per-frame RNG).
+        let portrait_again =
+            crate::ui::inspector_panels::snapshot_layers(&atlas, &snap, env);
+        assert_same_layers(&portrait, &portrait_again);
+    }
+
+    #[test]
+    fn walk_frame_only_changes_pose_never_garment_or_disaster() {
+        use crate::sim::planet::Planet;
+        use crate::ui::outfit_variants::{ClimateBand, DisasterOverlay};
+
+        let ctx = egui::Context::default();
+        let atlas = SpriteAtlas::build(&ctx);
+        let planet = Planet::generate(22);
+        let beings = BeingsWorld::new(22, &planet, 8);
+        let i = 0;
+        let env = OutfitEnvironment {
+            climate: ClimateBand::Tropical,
+            season: Season::Summer,
+            disaster: DisasterOverlay::SootAsh,
+        };
+        let a = being_layers(&atlas, &beings, i, 0, env);
+        let b = being_layers(&atlas, &beings, i, 1, env);
+        for kind in [
+            HumanoidLayerKind::Garment,
+            HumanoidLayerKind::Head,
+            HumanoidLayerKind::Headwear,
+            HumanoidLayerKind::Disaster,
+        ] {
+            let la = a.iter().find(|l| l.kind == kind).expect("layer a");
+            let lb = b.iter().find(|l| l.kind == kind).expect("layer b");
+            assert_eq!(la.uv, lb.uv, "{kind:?} changed with the walk frame");
+            assert_eq!(la.tint, lb.tint, "{kind:?} tint changed with the walk frame");
+        }
     }
 
     #[test]

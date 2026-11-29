@@ -13,8 +13,7 @@ use super::render_world::{humanoid_layers, HumanoidLayer};
 use super::theme;
 use crate::sim::autonomy::{Goal, NeedState, Outcome};
 use crate::sim::beings::BeingSnapshot;
-use crate::sim::planet::Planet;
-use crate::ui::outfit_variants::{ClimateBand, DisasterOverlay, DisasterSample, Season};
+use crate::ui::outfit_variants::OutfitEnvironment;
 use crate::sim::brain::Discovery;
 use crate::sim::dossier::{BeingDossier, FaunaDossier, GOAL_WEIGHT_MAX};
 use crate::sim::fauna::{FaunaSnapshot, FaunaState, FaunaWorld, SpatialGrid};
@@ -799,6 +798,29 @@ fn derived_biography(snap: &BeingSnapshot, extras: &BeingExtras) -> String {
 // Citizen dossier
 // ---------------------------------------------------------------------------
 
+/// Portrait entry point: build the exact layer stack the world renderer uses,
+/// from the snapshot's identity fields and the already-stabilised environment.
+pub fn snapshot_layers(
+    atlas: &SpriteAtlas,
+    snap: &BeingSnapshot,
+    env: OutfitEnvironment,
+) -> Vec<HumanoidLayer> {
+    humanoid_layers(
+        atlas,
+        snap.era,
+        snap.culture,
+        snap.role,
+        snap.wealth,
+        snap.id,
+        snap.age_days,
+        snap.skin_tone,
+        snap.hair_color,
+        snap.has_tool,
+        snap.walk_frame as usize,
+        env,
+    )
+}
+
 pub fn draw_being_dossier(
     ui: &mut Ui,
     snap: &BeingSnapshot,
@@ -806,50 +828,16 @@ pub fn draw_being_dossier(
     extras: &BeingExtras,
     atlas: Option<&SpriteAtlas>,
     anim_time: f32,
-    planet: Option<&Planet>,
-    orbit_angle: f64,
+    outfit_env: OutfitEnvironment,
     follow: &mut bool,
 ) {
-    let frame = ((anim_time * 1.6) as usize + snap.id as usize) % 2;
-    // Match the exact outfit the citizen wears on the map: same biome climate,
-    // season, disaster residue, era/culture/role/wealth body and head/hat/tool
-    // layers. The old single `humanoid_tex` showed a different person.
-    let (climate, disaster) = match planet {
-        Some(p) => {
-            let tile = p.idx_at(snap.x + 0.5, snap.y + 0.5);
-            (
-                ClimateBand::from_biome(p.biome[tile]),
-                DisasterOverlay::classify(DisasterSample {
-                    fire: p.fire[tile],
-                    standing_water: p.standing_water[tile],
-                    temperature_c: p.temp[tile],
-                    soot: 0.0,
-                }),
-            )
-        }
-        None => (ClimateBand::Temperate, DisasterOverlay::Clean),
-    };
-    let season = Season::from_orbit_angle(orbit_angle);
+    // Match the exact outfit the citizen wears on the map: the caller resolves
+    // the same stabilised environment and this uses the same shared layer
+    // builder, so portrait and world sprite cannot diverge.
     let layers = atlas
-        .map(|a| {
-            humanoid_layers(
-                a,
-                snap.era,
-                snap.culture,
-                snap.role,
-                snap.wealth,
-                snap.id,
-                snap.age_days,
-                snap.skin_tone,
-                snap.hair_color,
-                snap.has_tool,
-                frame,
-                climate,
-                season,
-                disaster,
-            )
-        })
+        .map(|a| snapshot_layers(a, snap, outfit_env))
         .unwrap_or_default();
+    let frame = snap.walk_frame as usize;
     let texture = if layers.is_empty() {
         atlas.map(|a| a.humanoid_tex(snap.era, snap.culture, frame))
     } else {

@@ -11,7 +11,9 @@
 //! changes gameplay balance; it is purely a description of which garment,
 //! age-shape and disaster layer to draw.
 
-use crate::sim::planet::Biome;
+use std::collections::HashMap;
+
+use crate::sim::planet::{Biome, Planet};
 
 /// Number of age-stage overlays baked into the humanoid atlas.
 pub const AGE_VARIANT_FRAMES: usize = 3;
@@ -174,7 +176,11 @@ pub struct GarmentPalette {
 
 /// Calendar season. `from_year_fraction` uses an even four-way split so the
 /// mapping is trivial to test; `from_orbit_angle` converts the solar system's
-/// radian angle into the same fraction.
+/// *year* angle (one turn per orbit, ~365 days) into the same fraction.
+///
+/// Do not feed Earth's daily rotation angle here: that angle advances a full
+/// turn every in-game day, so it would sweep all four seasons every day and
+/// repaint every citizen's clothes several times per second.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Season {
     Spring,
@@ -313,6 +319,163 @@ impl DisasterOverlay {
         } else {
             DisasterOverlay::Clean
         }
+    }
+}
+
+/// The complete quantised environment that drives one citizen's outfit.
+///
+/// Every field is discrete: climate comes from the (stable) biome, season from
+/// the orbital *year* angle, and the disaster residue is a classified overlay.
+/// Continuous simulation fields (fire, standing water, temperature) are only
+/// sampled once, by [`OutfitEnvironment::sample_planet`], and must then be fed
+/// through [`OutfitStabilizer`] so a value hovering on a threshold cannot
+/// repaint the citizen from frame to frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OutfitEnvironment {
+    pub climate: ClimateBand,
+    pub season: Season,
+    pub disaster: DisasterOverlay,
+}
+
+impl OutfitEnvironment {
+    /// Raw, unstabilised sample of the environment at a world position. Both
+    /// the world renderer and the inspector portrait call this, so they sample
+    /// the exact same tile.
+    pub fn sample_planet(planet: &Planet, x: f32, y: f32, season: Season) -> Self {
+        let tile = planet.idx_at(x + 0.5, y + 0.5);
+        Self {
+            climate: ClimateBand::from_biome(planet.biome[tile]),
+            season,
+            disaster: DisasterOverlay::classify(DisasterSample {
+                fire: planet.fire[tile],
+                standing_water: planet.standing_water[tile],
+                temperature_c: planet.temp[tile],
+                soot: 0.0,
+            }),
+        }
+    }
+
+    /// Pure outfit selection for this environment.
+    #[inline]
+    pub fn select(self, id: u64, age_days: f32) -> OutfitVariant {
+        OutfitVariant::select(id, age_days, self.climate, self.season, self.disaster)
+    }
+}
+
+/// Minimum in-game days between two outfit changes for one citizen. Even a
+/// legitimate transition (season turn, disaster ending) is forced to hold for
+/// this long, which absorbs the "last frame of the storm" flicker.
+pub const OUTFIT_CHANGE_COOLDOWN_DAYS: f64 = 2.0;
+/// A newly observed disaster layer must persist this many in-game days before
+/// the citizen is drawn wearing it.
+pub const DISASTER_HYSTERESIS_DAYS: f64 = 3.0;
+/// Citizens unseen for this long are dropped from the stabiliser.
+const OUTFIT_STATE_PRUNE_DAYS: f64 = 365.0;
+/// Only bother pruning once the map grew past this many entries.
+const OUTFIT_STATE_PRUNE_AT: usize = 8192;
+
+#[derive(Clone, Copy, Debug)]
+struct StableOutfit {
+    env: OutfitEnvironment,
+    changed_day: f64,
+    candidate: DisasterOverlay,
+    candidate_since: f64,
+    last_seen_day: f64,
+}
+
+/// Per-citizen memory that turns a noisy environment sample into a stable
+/// outfit. Resolution depends only on the being id, the in-game day and the
+/// quantised environment: never on the frame counter or animation time.
+#[derive(Debug, Default)]
+pub struct OutfitStabilizer {
+    states: HashMap<u64, StableOutfit>,
+}
+
+impl OutfitStabilizer {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Resolve the outfit environment for `id` at in-game `day`.
+    ///
+    /// * A disaster overlay only appears once its raw classification has been
+    ///   stable for [`DISASTER_HYSTERESIS_DAYS`].
+    /// * No outfit at all changes twice inside
+    ///   [`OUTFIT_CHANGE_COOLDOWN_DAYS`].
+    /// * Repeated calls with the same inputs (any number of frames) return the
+    ///   same environment.
+    pub fn resolve(&mut self, id: u64, day: f64, raw: OutfitEnvironment) -> OutfitEnvironment {
+        if !day.is_finite() {
+            return raw;
+        }
+        if !self.states.contains_key(&id) {
+            self.states.insert(
+                id,
+                StableOutfit {
+                    env: raw,
+                    changed_day: day,
+                    candidate: raw.disaster,
+                    candidate_since: day,
+                    last_seen_day: day,
+                },
+            );
+            return raw;
+        }
+        let st = self
+            .states
+            .get_mut(&id)
+            .expect("outfit state inserted above");
+        // A save reload can move the clock backwards; restart from the raw
+        // environment instead of trusting stale timestamps.
+        if day < st.changed_day || day < st.candidate_since {
+            *st = StableOutfit {
+                env: raw,
+                changed_day: day,
+                candidate: raw.disaster,
+                candidate_since: day,
+                last_seen_day: day,
+            };
+            return raw;
+        }
+        st.last_seen_day = day;
+
+        // Hysteresis: track how long the *new* disaster classification has
+        // been observed. Any interruption restarts the window.
+        if raw.disaster != st.candidate {
+            st.candidate = raw.disaster;
+            st.candidate_since = day;
+        }
+        let disaster = if raw.disaster == st.env.disaster {
+            st.env.disaster
+        } else if day - st.candidate_since >= DISASTER_HYSTERESIS_DAYS {
+            raw.disaster
+        } else {
+            st.env.disaster
+        };
+        let desired = OutfitEnvironment {
+            climate: raw.climate,
+            season: raw.season,
+            disaster,
+        };
+        if desired == st.env {
+            return st.env;
+        }
+        if day - st.changed_day < OUTFIT_CHANGE_COOLDOWN_DAYS {
+            return st.env;
+        }
+        st.env = desired;
+        st.changed_day = day;
+        st.env
+    }
+
+    /// Drop state for citizens that have not been drawn for a long time. Keeps
+    /// memory bounded across long simulations without touching active beings.
+    pub fn prune(&mut self, day: f64) {
+        if !day.is_finite() || self.states.len() < OUTFIT_STATE_PRUNE_AT {
+            return;
+        }
+        self.states
+            .retain(|_, st| day - st.last_seen_day <= OUTFIT_STATE_PRUNE_DAYS);
     }
 }
 
@@ -573,5 +736,111 @@ mod tests {
         // Different people in the same place should not all be identical.
         let c = OutfitVariant::select(100, 30.0, ClimateBand::Cold, Season::Winter, DisasterOverlay::Clean);
         assert_ne!(a.variation, c.variation);
+    }
+
+    fn env(climate: ClimateBand, season: Season, disaster: DisasterOverlay) -> OutfitEnvironment {
+        OutfitEnvironment {
+            climate,
+            season,
+            disaster,
+        }
+    }
+
+    #[test]
+    fn same_environment_over_many_frames_yields_one_outfit() {
+        let mut stab = OutfitStabilizer::new();
+        let raw = env(ClimateBand::Cold, Season::Winter, DisasterOverlay::SootAsh);
+        let first = stab.resolve(42, 10.0, raw);
+        let first_outfit = first.select(42, 57.0);
+        // 600 frames spread over half a day: all identical.
+        for frame in 1..600 {
+            let day = 10.0 + frame as f64 * (0.5 / 600.0);
+            let resolved = stab.resolve(42, day, raw);
+            assert_eq!(resolved, first, "frame {frame} changed the environment");
+            assert_eq!(
+                resolved.select(42, 57.0),
+                first_outfit,
+                "frame {frame} changed the outfit"
+            );
+        }
+    }
+
+    #[test]
+    fn disaster_toggle_shorter_than_hysteresis_does_not_change_the_outfit() {
+        let mut stab = OutfitStabilizer::new();
+        let clean = env(ClimateBand::Temperate, Season::Summer, DisasterOverlay::Clean);
+        let fire = env(ClimateBand::Temperate, Season::Summer, DisasterOverlay::FireScorch);
+        assert_eq!(stab.resolve(7, 0.0, clean).disaster, DisasterOverlay::Clean);
+        // Fire flickers on and off every half day for 10 days: hysteresis is
+        // 3 days, so the raw candidate never survives long enough.
+        let mut day = 0.0;
+        for _ in 0..20 {
+            day += 0.5;
+            assert_eq!(
+                stab.resolve(7, day, fire).disaster,
+                DisasterOverlay::Clean,
+                "flicker at day {day} reached the sprite"
+            );
+            day += 0.5;
+            assert_eq!(stab.resolve(7, day, clean).disaster, DisasterOverlay::Clean);
+        }
+        // A sustained hazard does eventually change the clothes.
+        let start = day;
+        let mut changed_at = None;
+        for _ in 0..80 {
+            day += 0.25;
+            if stab.resolve(7, day, fire).disaster == DisasterOverlay::FireScorch {
+                changed_at = Some(day - start);
+                break;
+            }
+        }
+        let changed_at = changed_at.expect("sustained disaster never took effect");
+        assert!(
+            changed_at >= DISASTER_HYSTERESIS_DAYS,
+            "disaster was worn after only {changed_at} days"
+        );
+    }
+
+    #[test]
+    fn outfit_transitions_respect_the_cooldown() {
+        let mut stab = OutfitStabilizer::new();
+        let spring = env(ClimateBand::Temperate, Season::Spring, DisasterOverlay::Clean);
+        let summer = env(ClimateBand::Temperate, Season::Summer, DisasterOverlay::Clean);
+        assert_eq!(stab.resolve(3, 5.0, spring).season, Season::Spring);
+        // One day later the season flips: still too early to change clothes.
+        assert_eq!(stab.resolve(3, 6.0, summer).season, Season::Spring);
+        assert_eq!(stab.resolve(3, 6.9, summer).season, Season::Spring);
+        // Once the cooldown elapsed the new season is worn.
+        assert_eq!(stab.resolve(3, 7.0, summer).season, Season::Summer);
+        // And the next flip cannot happen immediately either.
+        assert_eq!(stab.resolve(3, 7.5, spring).season, Season::Summer);
+        assert_eq!(stab.resolve(3, 9.0, spring).season, Season::Spring);
+    }
+
+    #[test]
+    fn seasons_follow_the_orbital_year_not_the_daily_rotation() {
+        use crate::sim::solar_system::SolarSystem;
+        let mut sys = SolarSystem::new(1);
+        let start_season = Season::from_orbit_angle(sys.earth_year_angle());
+        // A quarter of an in-game day rotates the planet by ~90 degrees, but
+        // barely moves it along its orbit, so the season must not budge.
+        for _ in 0..8 {
+            sys.step(0.03125);
+            assert_eq!(
+                Season::from_orbit_angle(sys.earth_year_angle()),
+                start_season,
+                "season changed within a single day"
+            );
+        }
+        // The daily rotation does sweep all four quadrants, which is exactly
+        // why it must never be used as the season input.
+        assert!(
+            (sys.earth_day_angle - 0.0).abs() > 0.1,
+            "daily rotation should have advanced"
+        );
+        // A full orbit advances a full year of seasons.
+        let start = sys.earth_year_angle();
+        sys.step(365.25);
+        assert!((sys.earth_year_angle() - start).abs() < 1e-6);
     }
 }

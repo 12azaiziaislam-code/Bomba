@@ -724,6 +724,14 @@ impl SolarSystem {
     pub fn earth_pos(&self) -> DVec2 {
         self.bodies[self.earth_index].pos
     }
+
+    /// Earth's orbital (year) angle in radians, `0..TAU`. One full turn is one
+    /// orbit (~365 days). This is the seasonal phase; the separate
+    /// [`Self::earth_day_angle`] field is the daily rotation and must never
+    /// drive seasons or outfits.
+    pub fn earth_year_angle(&self) -> f64 {
+        self.bodies[self.earth_index].angle
+    }
 }
 
 #[cfg(test)]
