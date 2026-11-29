@@ -5,6 +5,7 @@ mod inspector_panels;
 pub mod lab_view;
 pub mod lab_world_view;
 mod left_panel;
+pub mod map_screen;
 mod menu;
 pub mod outfit_variants;
 pub mod pixel_sprites;
@@ -51,6 +52,7 @@ const UV_NORMAL: Rect = Rect::from_min_max(Pos2::new(0.0, 0.0), Pos2::new(1.0, 1
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ViewMode {
     SolarSystem,
+    Map,
     EarthSurface,
     BodySurface,
     TechTree,
@@ -189,6 +191,9 @@ pub struct GenesisApp {
     solar_zoom_target: f64,
     follow_earth: bool,
     selected_body_idx: Option<usize>,
+
+    /// Full-planet strategic map (layers, cached texture, camera).
+    map: map_screen::MapScreen,
 
     // Planet surface camera
     earth_center: Vec2,
@@ -348,6 +353,7 @@ impl GenesisApp {
             solar_zoom_target: 120.0,
             follow_earth: false,
             selected_body_idx: Some(3),
+            map: map_screen::MapScreen::default(),
             earth_center: Vec2::new(GRID_W as f32 * 0.5, GRID_H as f32 * 0.5),
             earth_zoom: 0.95,
             earth_fit_pending: true,
@@ -599,6 +605,42 @@ impl GenesisApp {
         self.tex_dirty_timer = 1.0;
     }
 
+    /// Open the strategic atlas. The camera refits on the next frame so it
+    /// always accounts for the real central viewport size.
+    fn enter_map(&mut self) {
+        self.view_mode = ViewMode::Map;
+        self.map.camera.fit_pending = true;
+    }
+
+    /// Jump from the atlas into the close Earth camera at a world position.
+    fn focus_earth_at(&mut self, world: Vec2) {
+        let x = world.x.rem_euclid(GRID_W as f32);
+        let y = world.y.clamp(0.0, GRID_H as f32);
+        self.earth_center = Vec2::new(x, y);
+        self.earth_zoom = 6.0;
+        self.earth_fit_pending = false;
+        self.follow_selected_being = false;
+        self.selected_building_id = None;
+        self.selected_tile = Some(map_screen::tile_at(Vec2::new(x, y)));
+        self.view_mode = ViewMode::EarthSurface;
+        self.tex_dirty_timer = 1.0;
+    }
+
+    /// Apply a click/selection coming from the atlas or its side rail.
+    fn apply_map_action(&mut self, action: map_screen::MapAction) {
+        if let Some((tx, ty)) = action.select_tile {
+            self.selected_tile = Some((tx.min(GRID_W - 1), ty.min(GRID_H - 1)));
+            self.selected_building_id = None;
+        }
+        if let Some(id) = action.select_tribe {
+            self.selected_tribe_id = Some(id);
+            self.inspector_tab = InspectorTab::Civilization;
+        }
+        if let Some(world) = action.open_earth {
+            self.focus_earth_at(world);
+        }
+    }
+
     fn enter_body_surface(&mut self, body_idx: usize) {
         if body_idx == self.sim.solar.earth_index {
             self.enter_earth_surface();
@@ -800,7 +842,7 @@ impl eframe::App for GenesisApp {
             ViewMode::BodySurface => {
                 self.update_offworld_textures(ctx, dt);
             }
-            ViewMode::SolarSystem | ViewMode::TechTree | ViewMode::Lab => {}
+            ViewMode::SolarSystem | ViewMode::TechTree | ViewMode::Lab | ViewMode::Map => {}
         }
 
         // Top Bar
@@ -961,6 +1003,12 @@ impl eframe::App for GenesisApp {
                     {
                         self.space_open = !self.space_open;
                     }
+                    if theme::tab(ui, self.view_mode == ViewMode::Map, "MAP")
+                        .on_hover_text("Full-planet strategic atlas with toggleable layers")
+                        .clicked()
+                    {
+                        self.enter_map();
+                    }
                     if theme::tab(ui, self.view_mode == ViewMode::TechTree, "TECH")
                         .on_hover_text("Open the institutional technology DAG")
                         .clicked()
@@ -1093,6 +1141,7 @@ impl eframe::App for GenesisApp {
                 ui.horizontal(|ui| {
                     let mode = match self.view_mode {
                         ViewMode::SolarSystem => "ORBITAL VIEW",
+                        ViewMode::Map => "STRATEGIC MAP",
                         ViewMode::EarthSurface => "EARTH SURFACE",
                         ViewMode::BodySurface => "PLANETARY SURFACE",
                         ViewMode::TechTree => "TECHNOLOGY DAG",
@@ -1170,20 +1219,49 @@ impl eframe::App for GenesisApp {
 
         let narrow_panels = ctx.screen_rect().width() < 900.0;
 
-        // Left Panel
-        egui::SidePanel::left("telemetry_panel")
-            .default_width(if narrow_panels { 200.0 } else { 260.0 })
-            .width_range(if narrow_panels {
-                170.0..=240.0
-            } else {
-                220.0..=360.0
-            })
-            .frame(theme::panel_frame())
-            .show(ctx, |ui| {
-                egui::ScrollArea::vertical().show(ui, |ui| {
-                    left_panel::show(ui, self);
+        // Left Panel: the atlas owns the rail while it is open; every other
+        // view keeps the normal system telemetry.
+        let mut map_action = None;
+        if self.view_mode == ViewMode::Map {
+            egui::SidePanel::left("map_controls_panel")
+                .default_width(if narrow_panels { 218.0 } else { 286.0 })
+                .width_range(if narrow_panels {
+                    190.0..=250.0
+                } else {
+                    240.0..=360.0
+                })
+                .frame(theme::panel_frame())
+                .show(ctx, |ui| {
+                    egui::ScrollArea::vertical()
+                        .id_salt("map_controls_scroll")
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            map_action = Some(self.map.controls(
+                                ui,
+                                &self.sim,
+                                self.selected_tile,
+                                self.selected_tribe_id,
+                            ));
+                        });
                 });
-            });
+        } else {
+            egui::SidePanel::left("telemetry_panel")
+                .default_width(if narrow_panels { 200.0 } else { 260.0 })
+                .width_range(if narrow_panels {
+                    170.0..=240.0
+                } else {
+                    220.0..=360.0
+                })
+                .frame(theme::panel_frame())
+                .show(ctx, |ui| {
+                    egui::ScrollArea::vertical().show(ui, |ui| {
+                        left_panel::show(ui, self);
+                    });
+                });
+        }
+        if let Some(action) = map_action {
+            self.apply_map_action(action);
+        }
 
         // Right Panel
         egui::SidePanel::right("inspector_panel")
@@ -1197,6 +1275,7 @@ impl eframe::App for GenesisApp {
             .show(ctx, |ui| {
                 let scroll_key = match self.view_mode {
                     ViewMode::EarthSurface => self.inspector_tab.scroll_key(),
+                    ViewMode::Map => "inspector_scroll_map",
                     ViewMode::SolarSystem => "inspector_scroll_solar",
                     ViewMode::BodySurface => "inspector_scroll_body",
                     ViewMode::TechTree => "inspector_scroll_tech_tree",
@@ -1208,6 +1287,7 @@ impl eframe::App for GenesisApp {
                     .show(ui, |ui| {
                     let mode_label = match self.view_mode {
                         ViewMode::SolarSystem => "ORBITAL CONSOLE",
+                        ViewMode::Map => "PLANETARY ATLAS",
                         ViewMode::EarthSurface => "PLANETARY LAB",
                         ViewMode::BodySurface => "PLANETARY LAB",
                         ViewMode::TechTree => "RESEARCH DIRECTORATE",
@@ -1373,6 +1453,14 @@ impl eframe::App for GenesisApp {
 
                             ui.add_space(8.0);
                             self.draw_space_panel(ui);
+                        }
+                        ViewMode::Map => {
+                            self.map.inspector(
+                                ui,
+                                &self.sim,
+                                self.selected_tile,
+                                self.selected_tribe_id,
+                            );
                         }
                         ViewMode::TechTree => self.draw_tech_side_panel(ui),
                         ViewMode::Lab => {
@@ -1706,6 +1794,7 @@ impl eframe::App for GenesisApp {
                     let response = ui.allocate_rect(rect, egui::Sense::click_and_drag());
                     match self.view_mode {
                         ViewMode::SolarSystem => self.render_solar_system(ui, rect, &response),
+                        ViewMode::Map => self.render_map_screen(ui, rect, &response),
                         ViewMode::EarthSurface => self.render_earth_surface(ui, rect, &response),
                         ViewMode::BodySurface => self.render_body_surface(ui, rect, &response),
                         ViewMode::TechTree | ViewMode::Lab => unreachable!(),
@@ -5734,6 +5823,18 @@ impl GenesisApp {
             self.selected_body_idx = Some(idx);
         }
     }
+    fn render_map_screen(&mut self, ui: &mut egui::Ui, rect: Rect, response: &egui::Response) {
+        let action = self.map.draw(
+            ui,
+            rect,
+            response,
+            &self.sim,
+            self.selected_tile,
+            self.selected_tribe_id,
+        );
+        self.apply_map_action(action);
+    }
+
     fn render_earth_surface(&mut self, ui: &mut egui::Ui, rect: Rect, response: &egui::Response) {
         if response.dragged() {
             self.follow_selected_being = false;
