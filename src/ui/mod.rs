@@ -67,6 +67,24 @@ pub enum InspectorTab {
     Systems,
 }
 
+impl InspectorTab {
+    /// Stable per-tab scroll identity. The inspector reuses one ScrollArea;
+    /// without a distinct salt, switching from a long tab to a short one kept
+    /// the previous offset and opened the new tab halfway down.
+    fn scroll_key(self) -> &'static str {
+        match self {
+            InspectorTab::Entity => "inspector_scroll_entity",
+            InspectorTab::Language => "inspector_scroll_language",
+            InspectorTab::Civilization => "inspector_scroll_civilization",
+            InspectorTab::Tech => "inspector_scroll_tech",
+            InspectorTab::Space => "inspector_scroll_space",
+            InspectorTab::Events => "inspector_scroll_events",
+            InspectorTab::Chronicle => "inspector_scroll_chronicle",
+            InspectorTab::Systems => "inspector_scroll_systems",
+        }
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum AppScreen {
     Menu,
@@ -1129,7 +1147,15 @@ impl eframe::App for GenesisApp {
             })
             .frame(theme::panel_frame())
             .show(ctx, |ui| {
+                let scroll_key = match self.view_mode {
+                    ViewMode::EarthSurface => self.inspector_tab.scroll_key(),
+                    ViewMode::SolarSystem => "inspector_scroll_solar",
+                    ViewMode::BodySurface => "inspector_scroll_body",
+                    ViewMode::TechTree => "inspector_scroll_tech_tree",
+                    ViewMode::Lab => "inspector_scroll_lab",
+                };
                 egui::ScrollArea::vertical()
+                    .id_salt(scroll_key)
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
                     let mode_label = match self.view_mode {
@@ -3233,182 +3259,201 @@ impl GenesisApp {
         egui::CollapsingHeader::new("Field Telemetry (simulation detail)")
             .default_open(false)
             .show(ui, |ui| {
-        egui::Grid::new("being_info_grid")
-            .num_columns(2)
-            .spacing([10.0, 2.0])
-            .show(ui, |ui| {
-                ui.label("Gen / Lineage:");
-                ui.monospace(format!("Gen {} (L#{})", snap.generation, snap.lineage_id));
-                ui.end_row();
-
-                ui.label("Village / Role:");
-                let tribe_txt = match snap.tribe_id {
-                    Some(tid) => format!("T#{} ({})", tid, snap.role.name()),
-                    None => "Nomad".to_string(),
-                };
-                ui.monospace(format!(
-                    "{}{}",
-                    tribe_txt,
-                    if snap.has_tool { " [Tool]" } else { "" }
-                ));
-                ui.end_row();
-
-                ui.label("Home / Carrying:");
-                let home_txt = match snap.home_id {
-                    Some(hid) => format!(
-                        "Home #{}{}",
-                        hid,
-                        if snap.inside_home { " (In)" } else { "" }
-                    ),
-                    None => "No Home".to_string(),
-                };
-                ui.monospace(format!("{} | {:.1} mats", home_txt, snap.carried_mats));
-                ui.end_row();
-
-                ui.label("Affection / Civic Trust:");
-                ui.monospace(format!(
-                    "{:.0}% / {:.0}%",
-                    snap.affection * 100.0,
-                    snap.civic_trust * 100.0
-                ));
-                ui.end_row();
-
-                ui.label("Workplace / School:");
-                let work = snap
-                    .work_building_id
-                    .map(|id| format!("Work #{}{}", id, if snap.working { " (In)" } else { "" }))
-                    .unwrap_or_else(|| "No workplace".to_string());
-                let school = snap
-                    .school_building_id
-                    .map(|id| format!("School #{}", id))
-                    .unwrap_or_else(|| "No school".to_string());
-                ui.monospace(format!("{} | {}", work, school));
-                ui.end_row();
-
-                ui.label("Wealth / Education:");
-                ui.colored_label(
-                    Color32::from_rgb(245, 205, 95),
-                    format!(
-                        "{:.1}g | {:.0}%{}",
-                        snap.wealth,
-                        snap.education_level * 100.0,
-                        if snap.studying_at_school {
-                            " [Studying]"
-                        } else {
-                            ""
-                        }
-                    ),
-                );
-                ui.end_row();
-
-                ui.label("Bag (F/W/O/G):");
-                ui.monospace(format!(
-                    "{:.1} / {:.1} / {:.1} / {:.1}",
-                    snap.food_inv, snap.wood_inv, snap.ore_inv, snap.goods_inv
-                ));
-                ui.end_row();
-
-                ui.label("Age / Fitness:");
-                ui.monospace(format!(
-                    "{:.1}d / {:.1} (Era {})",
-                    snap.age_days, snap.fitness, snap.era as usize
-                ));
-                ui.end_row();
-
-                ui.label("Health / Immunity:");
-                if let Some(sid) = snap.infected_strain {
-                    ui.colored_label(
-                        Color32::from_rgb(255, 95, 170),
-                        format!("SICK (Strain #{})", sid),
-                    );
+        // Stacked rows instead of a two-column Grid: long telemetry values
+        // (wounds, speech, workplaces) would otherwise push the value column
+        // through the inspector border at 220-300 px panel widths.
+        theme::stat_row_wide(
+            ui,
+            "Gen / Lineage",
+            &format!("Gen {} (L#{})", snap.generation, snap.lineage_id),
+            theme::TEXT_DIM,
+        );
+        let tribe_txt = match snap.tribe_id {
+            Some(tid) => format!("T#{} ({})", tid, snap.role.name()),
+            None => "Nomad".to_string(),
+        };
+        theme::stat_row_wide(
+            ui,
+            "Village / Role",
+            &format!(
+                "{}{}",
+                tribe_txt,
+                if snap.has_tool { " [Tool]" } else { "" }
+            ),
+            theme::TEXT_DIM,
+        );
+        let home_txt = match snap.home_id {
+            Some(hid) => format!(
+                "Home #{}{}",
+                hid,
+                if snap.inside_home { " (In)" } else { "" }
+            ),
+            None => "No Home".to_string(),
+        };
+        theme::stat_row_wide(
+            ui,
+            "Home / Carrying",
+            &format!("{} | {:.1} mats", home_txt, snap.carried_mats),
+            theme::TEXT_DIM,
+        );
+        theme::stat_row_wide(
+            ui,
+            "Affection / Civic Trust",
+            &format!(
+                "{:.0}% / {:.0}%",
+                snap.affection * 100.0,
+                snap.civic_trust * 100.0
+            ),
+            theme::TEXT_DIM,
+        );
+        let work = snap
+            .work_building_id
+            .map(|id| format!("Work #{}{}", id, if snap.working { " (In)" } else { "" }))
+            .unwrap_or_else(|| "No workplace".to_string());
+        let school = snap
+            .school_building_id
+            .map(|id| format!("School #{}", id))
+            .unwrap_or_else(|| "No school".to_string());
+        theme::stat_row_wide(
+            ui,
+            "Workplace / School",
+            &format!("{} | {}", work, school),
+            theme::TEXT_DIM,
+        );
+        theme::stat_row_wide(
+            ui,
+            "Wealth / Education",
+            &format!(
+                "{:.1}g | {:.0}%{}",
+                snap.wealth,
+                snap.education_level * 100.0,
+                if snap.studying_at_school {
+                    " [Studying]"
                 } else {
-                    ui.colored_label(
-                        Color32::from_rgb(110, 225, 140),
-                        format!(
-                            "Healthy ({:.0}% / +{:.0}%)",
-                            snap.immunity_gene * 100.0,
-                            snap.recovered_immunity * 100.0
-                        ),
-                    );
+                    ""
                 }
-                ui.end_row();
-
-                ui.label("Wounds / Shock / Morale:");
-                let wound_txt = if snap.injuries.is_empty() {
-                    "none".to_string()
-                } else {
-                    snap.injuries
-                        .iter()
-                        .map(|w| {
-                            format!(
-                                "{} {} {:.0}%",
-                                w.kind.name(),
-                                w.location.name(),
-                                w.severity * 100.0
-                            )
-                        })
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                };
-                ui.monospace(format!(
-                    "{} | shock {:.0}% | morale {:.0}%",
-                    wound_txt,
-                    snap.shock * 100.0,
-                    snap.morale * 100.0
-                ));
-                ui.end_row();
-
-                ui.label("Food / Hunt / Kids:");
-                ui.monospace(format!(
-                    "{:.1} / {} / {}",
-                    snap.food_eaten, snap.prey_hunted, snap.offspring_count
-                ));
-                ui.end_row();
-
-                ui.label("Plasticity / Memory:");
-                ui.monospace(format!(
-                    "{:.3} ({}u) | {:.0}%",
-                    snap.brain.plasticity,
-                    snap.brain.lifetime_updates,
-                    snap.mem_food_str * 100.0
-                ));
-                ui.end_row();
-
-                ui.label("Invented speech / Last heard:");
-                let sp_txt = match (snap.speaking, snap.last_sound) {
-                    (true, Some(sound)) => {
-                        format!("{} ({})", sound.text(), snap.spoken_ctx.name())
-                    }
-                    (false, Some(sound)) => format!("silent (last: {})", sound.text()),
-                    _ => "Silent".to_string(),
-                };
-                let hr_txt = match snap.heard_sound {
-                    Some(sound) => format!("{} ({:+.2})", sound.text(), snap.heard_sound_reward),
-                    None => "-".to_string(),
-                };
-                ui.monospace(format!("{} | {}", sp_txt, hr_txt));
-                ui.end_row();
-
-                ui.label("Sound context:");
-                let sp_ctx = snap
-                    .last_sound_context
-                    .map(|c| c.summary())
-                    .unwrap_or_else(|| "-".to_string());
-                let hr_ctx = snap
-                    .heard_sound_context
-                    .map(|c| c.summary())
-                    .unwrap_or_else(|| "-".to_string());
-                ui.monospace(format!("said {} | heard {}", sp_ctx, hr_ctx));
-                ui.end_row();
-
-                ui.label("Social need / Trust:");
-                ui.monospace(format!(
-                    "{:.0}% / {:.0}%",
-                    snap.social_need * 100.0,
-                    snap.heard_trust * 100.0
-                ));
-                ui.end_row();
-            });
+            ),
+            Color32::from_rgb(245, 205, 95),
+        );
+        theme::stat_row_wide(
+            ui,
+            "Bag (F/W/O/G)",
+            &format!(
+                "{:.1} / {:.1} / {:.1} / {:.1}",
+                snap.food_inv, snap.wood_inv, snap.ore_inv, snap.goods_inv
+            ),
+            theme::TEXT_DIM,
+        );
+        theme::stat_row_wide(
+            ui,
+            "Age / Fitness",
+            &format!(
+                "{:.1}d / {:.1} (Era {})",
+                snap.age_days, snap.fitness, snap.era as usize
+            ),
+            theme::TEXT_DIM,
+        );
+        let health = if let Some(sid) = snap.infected_strain {
+            (format!("SICK (Strain #{})", sid), Color32::from_rgb(255, 95, 170))
+        } else {
+            (
+                format!(
+                    "Healthy ({:.0}% / +{:.0}%)",
+                    snap.immunity_gene * 100.0,
+                    snap.recovered_immunity * 100.0
+                ),
+                Color32::from_rgb(110, 225, 140),
+            )
+        };
+        theme::stat_row_wide(ui, "Health / Immunity", &health.0, health.1);
+        let wound_txt = if snap.injuries.is_empty() {
+            "none".to_string()
+        } else {
+            snap.injuries
+                .iter()
+                .map(|w| {
+                    format!(
+                        "{} {} {:.0}%",
+                        w.kind.name(),
+                        w.location.name(),
+                        w.severity * 100.0
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        theme::stat_row_wide(
+            ui,
+            "Wounds / Shock / Morale",
+            &format!(
+                "{} | shock {:.0}% | morale {:.0}%",
+                wound_txt,
+                snap.shock * 100.0,
+                snap.morale * 100.0
+            ),
+            theme::TEXT_DIM,
+        );
+        theme::stat_row_wide(
+            ui,
+            "Food / Hunt / Kids",
+            &format!(
+                "{:.1} / {} / {}",
+                snap.food_eaten, snap.prey_hunted, snap.offspring_count
+            ),
+            theme::TEXT_DIM,
+        );
+        theme::stat_row_wide(
+            ui,
+            "Plasticity / Memory",
+            &format!(
+                "{:.3} ({}u) | {:.0}%",
+                snap.brain.plasticity,
+                snap.brain.lifetime_updates,
+                snap.mem_food_str * 100.0
+            ),
+            theme::TEXT_DIM,
+        );
+        let sp_txt = match (snap.speaking, snap.last_sound) {
+            (true, Some(sound)) => {
+                format!("{} ({})", sound.text(), snap.spoken_ctx.name())
+            }
+            (false, Some(sound)) => format!("silent (last: {})", sound.text()),
+            _ => "Silent".to_string(),
+        };
+        let hr_txt = match snap.heard_sound {
+            Some(sound) => format!("{} ({:+.2})", sound.text(), snap.heard_sound_reward),
+            None => "-".to_string(),
+        };
+        theme::stat_row_wide(
+            ui,
+            "Invented speech / Last heard",
+            &format!("{} | {}", sp_txt, hr_txt),
+            theme::TEXT_DIM,
+        );
+        let sp_ctx = snap
+            .last_sound_context
+            .map(|c| c.summary())
+            .unwrap_or_else(|| "-".to_string());
+        let hr_ctx = snap
+            .heard_sound_context
+            .map(|c| c.summary())
+            .unwrap_or_else(|| "-".to_string());
+        theme::stat_row_wide(
+            ui,
+            "Sound context",
+            &format!("said {} | heard {}", sp_ctx, hr_ctx),
+            theme::TEXT_DIM,
+        );
+        theme::stat_row_wide(
+            ui,
+            "Social need / Trust",
+            &format!(
+                "{:.0}% / {:.0}%",
+                snap.social_need * 100.0,
+                snap.heard_trust * 100.0
+            ),
+            theme::TEXT_DIM,
+        );
 
         if let Some(agent) = self.sim.civ.espionage.agent_for_being(snap.id) {
             ui.separator();
@@ -3734,7 +3779,7 @@ impl GenesisApp {
 
         if let Some(target) = snapshot.target {
             theme::subheading(ui, "Player target", theme::GOLD);
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 ui.label(RichText::new(target.name()).size(13.0).strong().color(theme::GOLD));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if theme::action_button(ui, "Auto", theme::AMBER).clicked() {
@@ -3842,7 +3887,7 @@ impl GenesisApp {
 
         if let Some(target) = snapshot.target {
             ui.add_space(4.0);
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 theme::badge(ui, "PLAYER TARGET", theme::GOLD);
                 ui.label(RichText::new(target.name()).size(12.2).color(theme::GOLD));
             });
@@ -3862,7 +3907,7 @@ impl GenesisApp {
             }
         } else if let Some(active) = snapshot.active {
             ui.add_space(4.0);
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 theme::badge(ui, "AUTO RESEARCH", theme::CYAN);
                 ui.label(RichText::new(active.name()).size(12.2).color(theme::CYAN));
             });
@@ -4314,7 +4359,7 @@ impl GenesisApp {
                 t.era as usize,
                 if t.has_launchpad { " [Pad]" } else { "" }
             );
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 ui.colored_label(col, "■");
                 if ui.selectable_label(selected, label).clicked() {
                     clicked_tid = Some(t.id);
@@ -4335,64 +4380,62 @@ impl GenesisApp {
                     theme::content_heading(ui, format!("{} ({})", t.name, t.culture.name()));
                 });
 
-                egui::Grid::new("tribe_grid")
-                    .num_columns(2)
-                    .spacing([10.0, 3.0])
-                    .show(ui, |ui| {
-                        ui.label("Era:");
-                        ui.monospace(t.era.name());
-                        ui.end_row();
-
-                        ui.label("Founded / Pop:");
-                        ui.monospace(format!(
-                            "Yr {:.1} / {} citizens",
-                            t.founded_year, t.member_count
-                        ));
-                        ui.end_row();
-
-                        ui.label("Government:");
-                        ui.monospace(t.gov_type.name());
-                        ui.end_row();
-
-                        ui.label("Active Policy:");
-                        ui.colored_label(Color32::from_rgb(130, 220, 255), t.policy.name());
-                        ui.end_row();
-
-                        ui.label("Leader / Approval:");
-                        let lid = t
-                            .leader_id
-                            .map(|id| format!("#{}", id))
-                            .unwrap_or("-".into());
-                        ui.monospace(format!("{} ({:.0}%)", lid, t.approval * 100.0));
-                        ui.end_row();
-
-                        ui.label("Tax / Next Vote:");
-                        ui.monospace(format!(
-                            "{:.0}% / {:.0}d",
-                            t.tax_rate * 100.0,
-                            t.election_timer_days
-                        ));
-                        ui.end_row();
-
-                        ui.label("Food / Mats:");
-                        ui.monospace(format!("{:.0} / {:.0}", t.food_stock, t.materials));
-                        ui.end_row();
-
-                        ui.label("Wood / Ore / Goods:");
-                        ui.colored_label(
-                            Color32::from_rgb(245, 200, 95),
-                            format!(
-                                "{:.0} / {:.0} / {:.0}",
-                                t.wood_stock, t.ore_stock, t.goods_stock
-                            ),
-                        );
-                        ui.end_row();
-
-                        ui.label("Homes / Tools:");
-                        let homes = t.buildings.iter().filter(|b| b.kind.is_home()).count();
-                        ui.monospace(format!("{} homes | {} tools", homes, t.tools_crafted));
-                        ui.end_row();
-                    });
+                theme::stat_row(ui, "Era", t.era.name(), theme::TEXT_DIM);
+                theme::stat_row(
+                    ui,
+                    "Founded / Pop",
+                    &format!("Yr {:.1} / {} citizens", t.founded_year, t.member_count),
+                    theme::TEXT,
+                );
+                theme::stat_row(ui, "Government", t.gov_type.name(), theme::GOLD);
+                theme::stat_row(
+                    ui,
+                    "Active Policy",
+                    t.policy.name(),
+                    Color32::from_rgb(130, 220, 255),
+                );
+                let lid = t
+                    .leader_id
+                    .map(|id| format!("#{}", id))
+                    .unwrap_or("-".into());
+                theme::stat_row(
+                    ui,
+                    "Leader / Approval",
+                    &format!("{} ({:.0}%)", lid, t.approval * 100.0),
+                    theme::TEXT_DIM,
+                );
+                theme::stat_row(
+                    ui,
+                    "Tax / Next Vote",
+                    &format!(
+                        "{:.0}% / {:.0}d",
+                        t.tax_rate * 100.0,
+                        t.election_timer_days
+                    ),
+                    theme::TEXT_DIM,
+                );
+                theme::stat_row(
+                    ui,
+                    "Food / Mats",
+                    &format!("{:.0} / {:.0}", t.food_stock, t.materials),
+                    theme::AMBER,
+                );
+                theme::stat_row(
+                    ui,
+                    "Wood / Ore / Goods",
+                    &format!(
+                        "{:.0} / {:.0} / {:.0}",
+                        t.wood_stock, t.ore_stock, t.goods_stock
+                    ),
+                    Color32::from_rgb(245, 200, 95),
+                );
+                let homes = t.buildings.iter().filter(|b| b.kind.is_home()).count();
+                theme::stat_row(
+                    ui,
+                    "Homes / Tools",
+                    &format!("{} homes | {} tools", homes, t.tools_crafted),
+                    theme::TEXT_DIM,
+                );
 
                 let known_names: Vec<&str> = TechId::ALL
                     .iter()
@@ -6667,13 +6710,29 @@ fn menu_panel_header(ui: &mut egui::Ui, title: &str, right: &str, accent: Color3
         theme::TEXT,
     );
     if !right.is_empty() {
-        p.text(
-            Pos2::new(rect.right(), rect.center().y + 0.5),
-            egui::Align2::RIGHT_CENTER,
-            right,
-            theme::pixel_soft_font(6.6),
-            theme::TEXT_FAINT,
-        );
+        // Keep the status label inside the header instead of painting it over
+        // the title when the side panel is narrow.
+        let right_font = theme::pixel_soft_font(6.6);
+        let right_w = p
+            .layout_no_wrap(right.to_owned(), right_font.clone(), theme::TEXT_FAINT)
+            .size()
+            .x;
+        let title_w = p
+            .layout_no_wrap(title.to_owned(), theme::pixel_font(8.5), theme::TEXT)
+            .size()
+            .x;
+        let per_char = (right_w / right.chars().count().max(1) as f32).max(1.0);
+        let budget = theme::header_right_budget(rect.width(), title_w, per_char);
+        if budget >= 4 {
+            let label = theme::truncate_middle(right, budget.min(right.chars().count()));
+            p.text(
+                Pos2::new(rect.right(), rect.center().y + 0.5),
+                egui::Align2::RIGHT_CENTER,
+                label,
+                right_font,
+                theme::TEXT_FAINT,
+            );
+        }
     }
     let y = rect.bottom() - 1.0;
     p.line_segment(
@@ -7571,6 +7630,28 @@ mod tests {
         assert_eq!(status_bar_detail(1440.0), StatusBarDetail::Full);
         assert_eq!(status_bar_detail(1024.0), StatusBarDetail::Compact);
         assert_eq!(status_bar_detail(768.0), StatusBarDetail::Minimal);
+    }
+
+    #[test]
+    fn inspector_tabs_have_distinct_scroll_identities() {
+        let keys: Vec<&str> = [
+            InspectorTab::Entity,
+            InspectorTab::Language,
+            InspectorTab::Civilization,
+            InspectorTab::Tech,
+            InspectorTab::Space,
+            InspectorTab::Events,
+            InspectorTab::Chronicle,
+            InspectorTab::Systems,
+        ]
+        .iter()
+        .map(|tab| tab.scroll_key())
+        .collect();
+        let mut unique = keys.clone();
+        unique.sort_unstable();
+        unique.dedup();
+        assert_eq!(unique.len(), keys.len());
+        assert!(keys.iter().all(|key| key.starts_with("inspector_scroll_")));
     }
 
     #[test]

@@ -417,10 +417,13 @@ pub fn content_heading(ui: &mut Ui, text: impl Into<String>) {
 pub fn content_heading_accent(ui: &mut Ui, text: impl Into<String>, accent: Color32) {
     let text = text.into();
     ui.add_space(5.0);
-    ui.horizontal(|ui| {
+    // `horizontal_top` plus an explicit wrap keeps long tab titles inside the
+    // inspector instead of painting through the panel border. The accent bar
+    // stays anchored to the first line when the title wraps.
+    ui.horizontal_top(|ui| {
         let (bar, _) = ui.allocate_exact_size(Vec2::new(3.0, 15.0), Sense::hover());
         ui.painter().rect_filled(bar, 0.0, accent);
-        ui.label(RichText::new(text).size(14.2).strong().color(TEXT));
+        ui.add(egui::Label::new(RichText::new(text).size(14.2).strong().color(TEXT)).wrap());
     });
 }
 
@@ -712,7 +715,11 @@ pub fn action_button(ui: &mut Ui, label: &str, accent: Color32) -> Response {
             .fill(BG_CARD)
             .stroke(Stroke::new(1.0, accent.gamma_multiply(0.42)))
             .corner_radius(egui::CornerRadius::same(3))
-            .min_size(Vec2::new(0.0, 22.0)),
+            .min_size(Vec2::new(0.0, 22.0))
+            // Buttons in a plain horizontal row default to `Extend`, which
+            // pushes long labels under the panel border. Wrapping keeps every
+            // label readable at the 200-300 px rail widths.
+            .wrap(),
     )
     .on_hover_cursor(egui::CursorIcon::PointingHand)
 }
@@ -769,6 +776,33 @@ pub fn truncate_middle(text: &str, max_chars: usize) -> String {
     out.push('…');
     out.extend(chars.iter().skip(chars.len() - tail));
     out
+}
+
+/// Characters that fit in a panel header's right-hand status label once the
+/// left title and its inset have been reserved. Returns `0` when the label
+/// should be omitted rather than painted across the title.
+///
+/// The header paints both labels with the painter, so this budget is what
+/// keeps "SCIENTIFIC INSPECTOR" and "RESEARCH DIRECTORATE" from colliding
+/// when the inspector is dragged to its 190 px minimum width.
+pub fn header_right_budget(
+    available_width: f32,
+    title_width: f32,
+    avg_right_char_px: f32,
+) -> usize {
+    if !available_width.is_finite()
+        || !title_width.is_finite()
+        || !avg_right_char_px.is_finite()
+        || avg_right_char_px <= 0.0
+    {
+        return 0;
+    }
+    let room = available_width - 12.0 - title_width - SPACE_2;
+    if room < avg_right_char_px {
+        0
+    } else {
+        (room / avg_right_char_px).floor() as usize
+    }
 }
 
 /// A compact top-bar tab that reads as a segmented control rather than a row
@@ -865,6 +899,20 @@ mod tests {
         assert_eq!(truncate_middle("abcdefghij", 7), "abc…hij".to_string());
         assert_eq!(truncate_middle("abcdef", 0), "");
         assert_eq!(truncate_middle("abcdef", 2), "ab");
+    }
+
+    #[test]
+    fn header_status_budget_shrinks_with_the_panel() {
+        // At the 300 px inspector default the 20-character right label fits.
+        assert!(header_right_budget(276.0, 90.0, 3.2) >= 20);
+        // At the 190 px minimum only an elided label can be painted.
+        let narrow = header_right_budget(166.0, 90.0, 3.2);
+        assert!((4..20).contains(&narrow), "budget was {narrow}");
+        // If the title itself consumes the row the label is skipped entirely.
+        assert_eq!(header_right_budget(150.0, 140.0, 3.2), 0);
+        // Non-finite layout values never panic or produce a giant label.
+        assert_eq!(header_right_budget(f32::NAN, 90.0, 3.2), 0);
+        assert_eq!(header_right_budget(276.0, 90.0, 0.0), 0);
     }
 
     #[test]

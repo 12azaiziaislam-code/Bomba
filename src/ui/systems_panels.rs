@@ -445,6 +445,7 @@ fn village_picker(ui: &mut egui::Ui, sim: &Simulation, state: &mut SystemsState)
             .unwrap_or("none");
         let before = state.selected_tribe;
         egui::ComboBox::from_id_salt("systems_village_picker")
+            .width(picker_width(ui.available_width()))
             .selected_text(current)
             .show_ui(ui, |ui| {
                 for t in &sim.civ.tribes {
@@ -456,6 +457,16 @@ fn village_picker(ui: &mut egui::Ui, sim: &Simulation, state: &mut SystemsState)
             state.independence_tribe = None;
         }
     });
+}
+
+/// Width of the village ComboBox after its "Village:" caption. The combo is
+/// capped so a long settlement name cannot stretch the row past the inspector
+/// border, and floored so it stays clickable in the 190 px minimum panel.
+pub(super) fn picker_width(available: f32) -> f32 {
+    if !available.is_finite() {
+        return 96.0;
+    }
+    (available - 6.0).clamp(96.0, 320.0)
 }
 
 fn control_button(
@@ -1865,5 +1876,19 @@ mod tests {
             assert!(!availability.enabled);
             assert!(!availability.reason.unwrap().is_empty());
         }
+    }
+
+    #[test]
+    fn village_picker_respects_panel_width() {
+        // Default 300 px inspector: the combo fills the row without spilling.
+        let width = picker_width(276.0);
+        assert!((240.0..=276.0).contains(&width));
+        // Minimum 190 px inspector: still clickable, still inside the rail.
+        let narrow = picker_width(166.0);
+        assert!((150.0..=166.0).contains(&narrow));
+        // Very wide panels are capped so a long settlement name cannot stretch
+        // the whole inspector.
+        assert_eq!(picker_width(1000.0), 320.0);
+        assert_eq!(picker_width(f32::NAN), 96.0);
     }
 }

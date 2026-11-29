@@ -671,7 +671,7 @@ fn draw_card(ui: &mut Ui, e: &ChronicleEntry) {
         .inner_margin(egui::Margin::symmetric(9, 7))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 theme::badge(ui, &format!("YR {:.1}", e.year), theme::TEXT_DIM);
                 theme::badge(ui, e.kind.label(), accent);
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
