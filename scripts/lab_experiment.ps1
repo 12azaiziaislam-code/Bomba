@@ -8,7 +8,8 @@
 #   powershell -ExecutionPolicy Bypass -File scripts\lab_experiment.ps1 -Config baseline
 #   powershell -ExecutionPolicy Bypass -File scripts\lab_experiment.ps1 -Config tiny -TargetDir D:\cargo-target
 #
-# Presets: tiny (2 seeds x 3 variants, 40 ticks), baseline (8 seeds x 3 variants).
+# Presets: tiny (2 seeds x 3 variants, 200 ticks), baseline (8 seeds x 3 variants),
+#          learning_ab (4 seeds x no_learning/learning/learning_evolution, 120 ticks).
 
 param(
     [string]$Config = "tiny",
@@ -45,3 +46,4 @@ $out = Join-Path $root "lab_out\$Config"
 Write-Host ""
 Write-Host "Output: $out" -ForegroundColor Green
 Write-Host "Summary: $(Join-Path $out 'summary.json')"
+Write-Host "Report:  $(Join-Path $out 'report.md')" -ForegroundColor Green

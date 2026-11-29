@@ -12,6 +12,8 @@
 
 #[path = "../lab_experiments.rs"]
 mod lab_experiments;
+#[path = "../lab_metrics.rs"]
+mod lab_metrics;
 #[path = "../lab_runner.rs"]
 mod lab_runner;
 
@@ -28,7 +30,11 @@ fn main() {
                 report.output
             );
             println!("summary: {}", report.summary_path);
+            println!("report:  {}", report.report_path);
             println!("ranking: {}", report.ranking.join(" > "));
+            if let Some(ab) = &report.ab {
+                println!("A/B: {}", ab.describe());
+            }
         }
         Err(err) => {
             eprintln!("lab_experiment: {err}");
