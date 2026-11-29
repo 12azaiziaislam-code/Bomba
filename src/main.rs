@@ -79,6 +79,10 @@ mod lab_culture;
 // game binary yet; exercised by its tests and the ignored smoke run.
 #[allow(dead_code)]
 mod lab_signaling;
+// Cognitive A/B experiments: composes signaling, culture and tools in one
+// shared village and writes `lab_out/cog/` reports. Headless and deterministic.
+#[allow(dead_code)]
+mod cog_exp;
 mod sim;
 mod snapshot;
 mod ui;
