@@ -1422,6 +1422,45 @@ fn humanoid_hat_index(era: TechEra, role: CitizenRole, wealth: WealthTier) -> Op
     }
 }
 
+/// Atlas-slot lookup used by [`SpriteAtlas::humanoid_tool`]. Exposed so the
+/// appearance grammar can name the exact frame a renderer would draw without
+/// owning an atlas or a GPU context.
+#[inline]
+pub fn humanoid_tool_slot(era: TechEra, role: CitizenRole, has_tool: bool) -> usize {
+    humanoid_tool_index(era_visual_tier(era), role, has_tool, 0)
+}
+
+/// Atlas-slot lookup used by [`SpriteAtlas::humanoid_hat`]. See
+/// [`humanoid_tool_slot`] for why this is public.
+#[inline]
+pub fn humanoid_hat_slot(
+    era: TechEra,
+    role: CitizenRole,
+    wealth: WealthTier,
+) -> Option<usize> {
+    humanoid_hat_index(era, role, wealth)
+}
+
+/// Finished-building frame index (kind x material x culture x wealth) inside
+/// the packed building sheet. This is the same index
+/// [`SpriteAtlas::building_variant_explicit`] resolves.
+#[inline]
+pub fn building_atlas_index(
+    kind: BuildingKind,
+    material: BuildingMaterial,
+    cult: CultureStyle,
+    wealth: WealthTier,
+) -> usize {
+    building_frame_index(kind, material, cult, wealth)
+}
+
+/// Defensive culture lookup for callers that carry a plain index from the
+/// simulation. Out-of-range values wrap, matching `construction_frame`.
+#[inline]
+pub fn culture_from_index(index: usize) -> CultureStyle {
+    ALL_CULTURES[index % ALL_CULTURES.len()]
+}
+
 /// Silhouette family of a garment. Profession and era pick the cut, culture
 /// and wealth pick the fabric, trim and detailing.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -3700,7 +3739,7 @@ const ALL_CONSTRUCTION_KINDS: [BuildingKind; CONSTRUCTION_KINDS] = [
     BuildingKind::Launchpad,
 ];
 
-const ALL_CULTURES: [CultureStyle; 4] = [
+pub const ALL_CULTURES: [CultureStyle; 4] = [
     CultureStyle::Timberland,
     CultureStyle::Sunstone,
     CultureStyle::Verdant,
