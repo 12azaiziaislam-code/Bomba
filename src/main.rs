@@ -40,6 +40,10 @@ mod lab_metrics;
 // run with the main test target.
 #[allow(dead_code)]
 mod lab_experiments;
+// Evolvable genome (weights + traits) for the research core. Built on the
+// `mind` layout and the `gpu_evolution` operators; not wired into the UI yet.
+#[allow(dead_code)]
+mod lab_genome;
 mod sim;
 mod snapshot;
 mod ui;
