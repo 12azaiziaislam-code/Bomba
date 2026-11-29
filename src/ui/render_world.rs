@@ -4707,6 +4707,13 @@ fn draw_courtship_marker(
     draw_heart(painter, anchor, size, heart_colour(238));
 }
 
+/// Shortest horizontal delta on the toroidal map, in tiles. A pair at the
+/// east/west seam must not draw a line across the whole screen.
+fn wrap_tile_dx(dx: f32) -> f32 {
+    let w = GRID_W as f32;
+    (dx + w * 0.5).rem_euclid(w) - w * 0.5
+}
+
 fn draw_courtship_pair(
     painter: &egui::Painter,
     pair: &CourtingPair,
@@ -4749,18 +4756,22 @@ fn draw_courtship_pair(
     // bond line between their real positions, so nobody teleports or flickers
     // between frames.
     let a = Pos2::new(
-        center.x + (pair.ax - pair.x) * zoom,
+        center.x + wrap_tile_dx(pair.ax - pair.x) * zoom,
         center.y + (pair.ay - pair.y) * zoom,
     );
     let b = Pos2::new(
-        center.x + (pair.bx - pair.x) * zoom,
+        center.x + wrap_tile_dx(pair.bx - pair.x) * zoom,
         center.y + (pair.by - pair.y) * zoom,
     );
+    // If the partner is genuinely far away, do not draw a screen-long bond:
+    // keep the marker over the mother and wait for the pair to reunite.
+    let separated_tiles = (a - b).length() / zoom.max(0.001);
+    let near_enough = separated_tiles <= 6.0;
     // Feet bond fades as the couple comes together; the real contact is the
     // hand/arm pose below, not a permanent line on the ground.
-    let embrace = ((progress - 0.38) / 0.30).clamp(0.0, 1.0);
-    let kiss = ((progress - 0.68) / 0.20).clamp(0.0, 1.0);
-    if (a - b).length() > 1.0 {
+    let embrace = ((progress - 0.38) / 0.30).clamp(0.0, 1.0) * if near_enough { 1.0 } else { 0.0 };
+    let kiss = ((progress - 0.68) / 0.20).clamp(0.0, 1.0) * if near_enough { 1.0 } else { 0.0 };
+    if near_enough && (a - b).length() > 1.0 {
         painter.add(egui::Shape::line_segment(
             [a, b],
             Stroke::new(
@@ -5102,6 +5113,28 @@ fn draw_birth_flash_marker(
         center,
         r,
         Stroke::new(1.4, Color32::from_rgba_unmultiplied(255, 250, 230, (200.0 * fade) as u8)),
+    );
+    // A visible nest/baby at marker LOD. The old marker was only a ring and a
+    // heart, so low-zoom births looked like they happened in mid-air.
+    let nest = ground_ellipse_points(
+        center,
+        (zoom * 0.30).max(2.0),
+        (zoom * 0.12).max(1.0),
+    );
+    painter.add(egui::Shape::convex_polygon(
+        nest,
+        Color32::from_rgba_unmultiplied(154, 118, 64, (190.0 * fade) as u8),
+        Stroke::NONE,
+    ));
+    painter.circle_filled(
+        Pos2::new(center.x, center.y - (zoom * 0.04).max(0.6)),
+        (zoom * 0.09).max(1.0),
+        Color32::from_rgba_unmultiplied(
+            tint.r(),
+            tint.g(),
+            tint.b(),
+            (230.0 * fade) as u8,
+        ),
     );
     draw_heart(
         painter,
@@ -7856,6 +7889,13 @@ mod tests {
     use super::*;
     use crate::sim::civilization::TileRect;
     use crate::ui::pixel_sprites::SpriteFrame;
+
+    #[test]
+    fn courtship_never_draws_across_the_toroidal_seam() {
+        let dx = wrap_tile_dx(5.0 - 1270.0);
+        assert!((dx - 15.0).abs() < 1e-4, "shortest dx was {dx}");
+        assert!(wrap_tile_dx(-15.0).abs() <= GRID_W as f32 * 0.5);
+    }
 
     #[test]
     fn selection_ground_ring_is_flat_closed_and_finite() {

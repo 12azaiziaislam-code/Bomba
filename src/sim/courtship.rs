@@ -16,6 +16,14 @@
 //! animation ordering.
 
 use crate::sim::fauna::Species;
+use crate::sim::planet::GRID_W;
+
+/// Shortest signed horizontal delta on the toroidal map, in tiles.
+#[inline]
+fn wrap_dx(dx: f32) -> f32 {
+    let w = GRID_W as f32;
+    (dx + w * 0.5).rem_euclid(w) - w * 0.5
+}
 
 /// Hard cap on concurrent courting pairs. Beyond this new pairs are dropped
 /// rather than evicting animation that is already on screen.
@@ -252,7 +260,8 @@ impl CourtshipSystem {
         pair.ay = ay;
         pair.bx = bx;
         pair.by = by;
-        pair.x = (ax + bx) * 0.5;
+        // Midpoint on the wrapped map, never across the seam.
+        pair.x = (ax + wrap_dx(bx - ax) * 0.5).rem_euclid(GRID_W as f32);
         pair.y = (ay + by) * 0.5;
         true
     }
@@ -270,7 +279,7 @@ impl CourtshipSystem {
         } else {
             (pair.bx, pair.by, pair.ax, pair.ay)
         };
-        let dx = px - sx;
+        let dx = wrap_dx(px - sx);
         let dy = py - sy;
         let dist = (dx * dx + dy * dy).sqrt();
         let (nx, ny) = if dist > 1e-4 {
@@ -334,8 +343,10 @@ impl CourtshipSystem {
                     pair.ay = ys[ia];
                     pair.bx = xs[ib];
                     pair.by = ys[ib];
-                    pair.x = (pair.ax + pair.bx) * 0.5;
-                    pair.y = (pair.ay + pair.by) * 0.5;
+                    // Anchor the celebration to the mother, not to the empty
+                    // midpoint between two animals that may be tiles apart.
+                    pair.x = pair.ax;
+                    pair.y = pair.ay;
                     i += 1;
                 }
                 _ => {
@@ -650,13 +661,27 @@ mod tests {
         assert!(c.record_animal(20, 21, Species::Wolf, 30.0, 30.0));
         c.follow_animals(&[20, 21], &[31.0, 35.0], &[30.0, 34.0]);
         let pair = c.active().last().expect("tracked pair");
-        assert!((pair.x - 33.0).abs() < 1e-4);
-        assert!((pair.y - 32.0).abs() < 1e-4);
+        // Anchor on the mother, not the empty midpoint.
+        assert!((pair.x - 31.0).abs() < 1e-4);
+        assert!((pair.y - 30.0).abs() < 1e-4);
 
         // Either parent disappearing removes the marker instead of leaving a
         // heart over empty ground.
         c.follow_animals(&[20], &[31.0], &[30.0]);
         assert!(!c.active().iter().any(|p| p.a_id == 20));
+    }
+
+    #[test]
+    fn pair_markers_use_the_shortest_wrapped_path() {
+        let mut c = CourtshipSystem::new(77);
+        assert!(c.begin_human_courtship(1, 2, 1270.0, 100.0));
+        assert!(c.track_human(1, 2, 1270.0, 100.0, 5.0, 100.0));
+        let pair = &c.active()[0];
+        // 15 tiles east across the seam, not 1,265 tiles west.
+        assert!((pair.x - 1277.5).abs() < 1e-4, "midpoint {}", pair.x);
+        let pose = c.pose_for(1).expect("pose");
+        assert!(pose.face > 0.5, "partner is east across the seam");
+        assert!(pose.toward_x > 0.0);
     }
 
     #[test]
