@@ -41,6 +41,7 @@
 //! baseline; pristine regions cost a fixed ~150-byte header.
 
 use crate::sim::beings::{BeingGenome, BeingsWorld, DeathCause, Personality};
+use crate::sim::trace::BeingTrace;
 use crate::sim::family::{FamilyRegistry, KinRecord, MAX_CHILDREN, MAX_PARENTS};
 use crate::sim::brain::{ConnectionGene, NeuralBrain, NodeGene, NodeKind as BrainNodeKind};
 use crate::sim::rnn_brain::RnnExport;
@@ -1329,6 +1330,7 @@ fn read_beings<R: Read>(
     b.generation.clear();
     b.genome.clear();
     b.brains.clear();
+    b.traces.clear();
     b.lexicons.clear();
     b.proto_lexicons.clear();
     b.last_sound.clear();
@@ -1414,6 +1416,8 @@ fn read_beings<R: Read>(
         b.generation.push(d.u32()?);
         b.genome.push(read_genome(d, version)?);
         b.brains.push(read_brain(d, version)?);
+        // Decision traces are in-memory only and start empty after a load.
+        b.traces.push(BeingTrace::new());
         let mut assoc =
             [0.0f32; crate::sim::language::VOCAB_SIZE * crate::sim::language::NUM_MEANINGS];
         for v in &mut assoc {

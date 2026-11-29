@@ -25,6 +25,7 @@ use crate::sim::language::{quantize_word, CommContext, LanguageTracker, Lexicon,
 use crate::sim::planet::{Biome, Planet, GRID_H, GRID_W};
 use crate::sim::proto_language::{ContextVec, ProtoLexicon, SoundSeq, SpeakerProfile};
 use crate::sim::social::{act_term, concept_term, SocialPolicy, Utterance, NUM_TERMS};
+use crate::sim::trace::{action_from_outputs, BeingTrace, TraceEntry};
 use crate::ui::pixel_sprites::ReactionEmote;
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
@@ -531,6 +532,9 @@ struct BeingDecision {
     rest_drive: f32,
     freshly_thought: bool,
     outputs: [f32; NUM_OUTPUTS],
+    /// Snapshot of this full-thought decision for the bounded trace ring.
+    /// `None` on cached LOD ticks, which reuse an older forward pass.
+    trace: Option<TraceEntry>,
 }
 
 /// Swap two complete being rows across every parallel array.  Keeping this in
@@ -552,6 +556,7 @@ macro_rules! being_rows_swap {
         $s.generation.swap($a, $b);
         $s.genome.swap($a, $b);
         $s.brains.swap($a, $b);
+        $s.traces.swap($a, $b);
         $s.lexicons.swap($a, $b);
         $s.speaking.swap($a, $b);
         $s.spoken_word.swap($a, $b);
@@ -636,6 +641,7 @@ macro_rules! being_rows_pop {
         let _ = $s.generation.pop();
         let _ = $s.genome.pop();
         let _ = $s.brains.pop();
+        let _ = $s.traces.pop();
         let _ = $s.lexicons.pop();
         let _ = $s.speaking.pop();
         let _ = $s.spoken_word.pop();
@@ -927,6 +933,9 @@ pub struct BeingsWorld {
     pub generation: Vec<u32>,
     pub genome: Vec<BeingGenome>,
     pub brains: Vec<NeuralBrain>,
+    /// Bounded per-being decision traces, one row per brain. In-memory only;
+    /// never serialized with the world.
+    pub traces: Vec<BeingTrace>,
     pub lexicons: Vec<Lexicon>,
     /// Per-individual open-ended proto-language. The old `Lexicon` above is
     /// kept for the fixed Concept/SpeechAct diplomacy layer.
@@ -1144,6 +1153,7 @@ impl BeingsWorld {
             generation: Vec::with_capacity(2048),
             genome: Vec::with_capacity(2048),
             brains: Vec::with_capacity(2048),
+            traces: Vec::with_capacity(2048),
             lexicons: Vec::with_capacity(2048),
             proto_lexicons: Vec::with_capacity(2048),
             last_sound: Vec::with_capacity(2048),
@@ -1815,6 +1825,7 @@ impl BeingsWorld {
         self.generation.push(generation);
         self.genome.push(genome);
         self.brains.push(brain);
+        self.traces.push(BeingTrace::new());
         self.lexicons.push(lexicon);
         self.proto_lexicons.push(proto_lexicon);
         self.last_sound.push(None);
@@ -1984,6 +1995,11 @@ impl BeingsWorld {
         }
         if self.death_cause.len() != n {
             self.death_cause.resize(n, None);
+        }
+        // Traces are runtime-only and are rebuilt empty on load; keep one row
+        // per brain after any restore path that bypassed `push_being`.
+        if self.traces.len() != n {
+            self.traces.resize_with(n, BeingTrace::new);
         }
     }
 
@@ -2839,6 +2855,7 @@ impl BeingsWorld {
                         rest_drive: out[15],
                         freshly_thought: false,
                         outputs: out,
+                        trace: None,
                     };
                 }
 
@@ -3037,6 +3054,16 @@ impl BeingsWorld {
 
                 let out = brain.forward(&inputs);
                 brain.observe_world(&inputs, &out);
+                let trace = TraceEntry {
+                    tick,
+                    day: autonomy_day,
+                    inputs,
+                    outputs: out,
+                    action: action_from_outputs(&out),
+                    reward: 0.0,
+                    energy: energies[i],
+                    recurrent: brain.is_recurrent(),
+                };
                 let mut new_ang = wrap_angle(ang + out[0] * 2.8 * sim_dt);
                 let sprint = out[3] > 0.35 && energies[i] > 20.0;
                 let mut base_speed =
@@ -3197,6 +3224,7 @@ impl BeingsWorld {
                     rest_drive: out[15],
                     freshly_thought: true,
                     outputs: out,
+                    trace: Some(trace),
                 }
             })
             .collect_into_vec(&mut decisions);
@@ -3279,6 +3307,11 @@ impl BeingsWorld {
             self.heard_word[i] = dec.heard_word;
             self.heard_meaning[i] = dec.heard_meaning;
             self.last_outputs[i] = dec.outputs;
+            if let Some(entry) = dec.trace {
+                if let Some(trace) = self.traces.get_mut(i) {
+                    trace.push(entry);
+                }
+            }
             self.build_intent[i] = false;
             if dec.freshly_thought {
                 self.full_think_count += 1;
@@ -4243,7 +4276,13 @@ impl BeingsWorld {
             // Curiosity: reward for genuinely improving the being's own model
             // of the world. Small and capped, so it never outweighs survival.
             let intrinsic = self.brains[i].take_intrinsic();
-            self.brains[i].apply_reward(reward + intrinsic);
+            let applied_reward = reward + intrinsic;
+            self.brains[i].apply_reward(applied_reward);
+            if dec.trace.is_some() {
+                if let Some(trace) = self.traces.get_mut(i) {
+                    trace.set_last_reward(applied_reward);
+                }
+            }
 
             let mut reproduction_reward = 0.0_f32;
             // Reproduction is a learned family decision, not a reflex timer.
@@ -4493,6 +4532,11 @@ impl BeingsWorld {
 
             if reproduction_reward > 0.0 {
                 self.brains[i].apply_reward(reproduction_reward);
+                if dec.trace.is_some() {
+                    if let Some(trace) = self.traces.get_mut(i) {
+                        trace.add_last_reward(reproduction_reward);
+                    }
+                }
             }
 
             let old_age = self.age_days[i] > 280.0 * self.genome[i].longevity_gene;
@@ -5695,6 +5739,70 @@ mod tests {
     fn flat_world(beings: usize) -> BeingsWorld {
         let planet = Planet::flat_test();
         BeingsWorld::new(0x51AD_1234, &planet, beings)
+    }
+
+    fn trace_marker(tick: u64) -> TraceEntry {
+        TraceEntry {
+            tick,
+            day: tick as f64,
+            inputs: [0.0; NUM_INPUTS],
+            outputs: [0.0; NUM_OUTPUTS],
+            action: (tick % NUM_OUTPUTS as u64) as u8,
+            reward: 0.0,
+            energy: 50.0,
+            recurrent: false,
+        }
+    }
+
+    #[test]
+    fn trace_rows_stay_parallel_across_swap_and_remove() {
+        let mut w = flat_world(8);
+        let n = w.ids.len();
+        assert_eq!(w.traces.len(), n);
+        assert_eq!(w.active_count, n);
+
+        for i in 0..n {
+            w.traces[i].push(trace_marker(i as u64));
+        }
+
+        let a = 1usize;
+        let b = n - 2;
+        let marker_a = w.traces[a].last().unwrap().tick;
+        let id_a = w.ids[a];
+        w.swap_rows(a, b);
+        assert_eq!(w.traces.len(), w.ids.len());
+        assert_eq!(w.ids[b], id_a);
+        assert_eq!(w.traces[b].last().unwrap().tick, marker_a);
+        assert_eq!(w.traces[a].last().unwrap().tick, (b as u64));
+
+        // Removing from the middle must move the popped row's trace with the
+        // rest of its state and keep the rows parallel.
+        let last_marker = w.traces[n - 1].last().unwrap().tick;
+        w.remove_active_being(0);
+        assert_eq!(w.traces.len(), w.ids.len());
+        assert_eq!(w.traces.len(), n - 1);
+        assert_eq!(w.traces[0].last().unwrap().tick, last_marker);
+
+        // Dormant removal follows the same pop contract.
+        let dormant = w.ids.len() - 1;
+        w.active_count = dormant;
+        w.remove_dormant_being(dormant);
+        assert_eq!(w.traces.len(), w.ids.len());
+    }
+
+    #[test]
+    fn trace_records_real_reward_on_last_decision() {
+        let mut w = flat_world(3);
+        let initial = w.traces[0].len();
+        let applied_reward = 0.42f32;
+        w.traces[0].push(trace_marker(w.step_count));
+        w.brains[0].apply_reward(applied_reward);
+        w.traces[0].set_last_reward(applied_reward);
+        let entry = w.traces[0].last().unwrap();
+        assert_eq!(w.traces[0].len(), initial + 1);
+        assert_eq!(entry.reward, applied_reward);
+        assert_eq!(entry.tick, w.step_count);
+        assert!(entry.reward.is_finite());
     }
 
     #[test]

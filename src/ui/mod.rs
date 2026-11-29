@@ -217,6 +217,9 @@ pub struct GenesisApp {
     selected_tile: Option<(usize, usize)>,
     selected_surface_tile: Option<(usize, usize)>,
     follow_selected_being: bool,
+    /// Path of the most recent decision-trace CSV export, shown under the
+    /// TRACE inspector card.
+    trace_export_note: Option<String>,
 
     // Visual options & textures
     overlay: MapOverlay,
@@ -392,6 +395,7 @@ impl GenesisApp {
             selected_tile: None,
             selected_surface_tile: None,
             follow_selected_being: false,
+            trace_export_note: None,
             overlay: MapOverlay::Biome,
             show_day_night,
             show_signals_and_vision,
@@ -3535,6 +3539,9 @@ impl GenesisApp {
             &mut follow,
         );
         self.follow_selected_being = follow;
+
+        let trace = self.sim.beings.traces.get(idx);
+        inspector_panels::draw_trace_card(ui, trace, snap.id, &mut self.trace_export_note);
 
         ui.add_space(4.0);
         egui::CollapsingHeader::new("Field Telemetry (simulation detail)")

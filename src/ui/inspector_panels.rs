@@ -17,6 +17,7 @@ use crate::ui::outfit_variants::OutfitEnvironment;
 use crate::sim::brain::Discovery;
 use crate::sim::dossier::{BeingDossier, FaunaDossier, GOAL_WEIGHT_MAX};
 use crate::sim::fauna::{FaunaSnapshot, FaunaState, FaunaWorld, SpatialGrid};
+use crate::sim::trace::{self, BeingTrace, RECENT_TRACE_ENTRIES};
 use crate::sim::Simulation;
 use eframe::egui::{
     self, Align2, Color32, CornerRadius, FontId, Margin, Pos2, Rect, RichText, Sense, Stroke,
@@ -688,6 +689,153 @@ pub fn card<R>(ui: &mut Ui, accent: Color32, title: &str, add: impl FnOnce(&mut 
             add(ui)
         })
         .inner
+}
+
+/// Compact decision-trace card for the selected citizen.
+///
+/// Shows the newest decisions first, each with tick, action label, applied
+/// reward, decision-time energy and the three strongest outputs. The CSV export
+/// is bounded by the ring capacity and writes to the OS temp directory.
+pub fn draw_trace_card(
+    ui: &mut Ui,
+    trace: Option<&BeingTrace>,
+    being_id: u64,
+    export_note: &mut Option<String>,
+) {
+    card(ui, theme::CYAN, "TRACE", |ui| {
+        let Some(trace) = trace else {
+            ui.add(
+                egui::Label::new(
+                    RichText::new("No decision trace for this citizen yet.")
+                        .size(10.5)
+                        .color(theme::TEXT_DIM),
+                )
+                .wrap(),
+            );
+            return;
+        };
+        if trace.is_empty() {
+            ui.add(
+                egui::Label::new(
+                    RichText::new("Waiting for the next full decision tick.")
+                        .size(10.5)
+                        .color(theme::TEXT_DIM),
+                )
+                .wrap(),
+            );
+            return;
+        }
+
+        let summary = trace.summary();
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            ui.label(
+                RichText::new(format!("{} kept", summary.entries))
+                    .monospace()
+                    .size(10.0)
+                    .color(theme::TEXT_DIM),
+            );
+            if let (Some(action), Some(reward)) = (summary.last_action, summary.last_reward) {
+                ui.label(
+                    RichText::new(format!("last {} {reward:+.2}", trace::action_label(action)))
+                        .monospace()
+                        .size(10.0)
+                        .color(if reward >= 0.0 {
+                            theme::GREEN
+                        } else {
+                            theme::RED
+                        }),
+                );
+            }
+        });
+        ui.label(
+            RichText::new("tick · action · reward · energy")
+                .size(9.4)
+                .color(theme::TEXT_FAINT),
+        );
+        ui.add_space(2.0);
+
+        for entry in trace
+            .entries()
+            .rev()
+            .take(RECENT_TRACE_ENTRIES.min(trace.len()))
+        {
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                ui.label(
+                    RichText::new(format!("t{}", entry.tick))
+                        .monospace()
+                        .size(10.0)
+                        .color(theme::TEXT_DIM),
+                );
+                ui.label(
+                    RichText::new(trace::action_label(entry.action))
+                        .size(10.2)
+                        .color(theme::CYAN),
+                );
+                ui.label(
+                    RichText::new(format!("{:+.2}", entry.reward))
+                        .monospace()
+                        .size(10.0)
+                        .color(if entry.reward >= 0.0 {
+                            theme::GREEN
+                        } else {
+                            theme::RED
+                        }),
+                );
+                ui.label(
+                    RichText::new(format!("E{:.0}", entry.energy))
+                        .monospace()
+                        .size(10.0)
+                        .color(theme::TEXT_DIM),
+                );
+                if entry.recurrent {
+                    ui.label(
+                        RichText::new("RNN")
+                            .monospace()
+                            .size(9.0)
+                            .color(theme::VIOLET),
+                    );
+                }
+            });
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 7.0;
+                for (action, value) in trace::top_outputs(&entry.outputs) {
+                    ui.label(
+                        RichText::new(format!("{} {value:+.2}", trace::action_label(action)))
+                            .monospace()
+                            .size(9.4)
+                            .color(theme::TEXT_DIM),
+                    );
+                }
+            });
+            ui.add_space(2.0);
+        }
+
+        ui.add_space(2.0);
+        if ui.button("Export CSV").clicked() {
+            let path = std::env::temp_dir().join(format!("genesis_trace_{being_id}.csv"));
+            match std::fs::write(&path, trace.to_csv()) {
+                Ok(()) => {
+                    *export_note = Some(format!("Saved: {}", path.display()));
+                }
+                Err(error) => {
+                    *export_note = Some(format!("Export failed: {error}"));
+                }
+            }
+        }
+        if let Some(note) = export_note {
+            ui.add(
+                egui::Label::new(
+                    RichText::new(note.as_str())
+                        .monospace()
+                        .size(9.4)
+                        .color(theme::TEXT_DIM),
+                )
+                .wrap(),
+            );
+        }
+    });
 }
 
 /// Compact need meter with its label, value and a saturated fill.
