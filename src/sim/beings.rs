@@ -1048,6 +1048,11 @@ pub struct BeingsWorld {
     /// Civilizations do not normally produce single-parent births. Tests and
     /// explicit scenarios can opt in; even then the conditions are extreme.
     pub allow_single_parent_births: bool,
+    /// Fraction of *newborn founders* that receive the deep recurrent brain.
+    /// Children always inherit their parent's architecture. 0.0 disables the
+    /// recurrent lineage, 1.0 makes it universal. 0.5 runs a real competition
+    /// between the two architectures in the same world.
+    pub rnn_share: f32,
 
     next_id: u64,
     next_lineage: u32,
@@ -1209,6 +1214,7 @@ impl BeingsWorld {
             family: FamilyRegistry::new(),
             pregnancies: PregnancyRegistry::new(),
             allow_single_parent_births: false,
+            rnn_share: 0.5,
             next_id: 1,
             next_lineage: 1,
             rng: StdRng::seed_from_u64(seed ^ 0xA1_B2_C3_D4),
@@ -1252,6 +1258,29 @@ impl BeingsWorld {
 
     pub fn len(&self) -> usize {
         self.ids.len()
+    }
+
+    /// Create a founder brain. Founders are split between the NEAT brain and
+    /// the deep recurrent brain; descendants inherit whichever architecture
+    /// their parent had.
+    pub fn new_brain(&mut self) -> NeuralBrain {
+        if self.rng.gen::<f32>() < self.rnn_share.clamp(0.0, 1.0) {
+            NeuralBrain::new_recurrent(&mut self.rng)
+        } else {
+            NeuralBrain::new_minimal(&mut self.rng)
+        }
+    }
+
+    /// `(neat, recurrent)` counts over the whole population. Used by the UI
+    /// and by experiments that want to know which lineage is winning.
+    pub fn architecture_census(&self) -> (usize, usize) {
+        let recurrent = self
+            .brains
+            .iter()
+            .take(self.len())
+            .filter(|b| b.is_recurrent())
+            .count();
+        (self.len().saturating_sub(recurrent), recurrent)
     }
 
     /// Take the deaths recorded since the last call so the world can leave
@@ -1333,7 +1362,7 @@ impl BeingsWorld {
                 let g = BeingGenome::random_for_biome(&mut self.rng, lin, biome);
                 let pers = Personality::random(&mut self.rng);
                 let cult = CultureStyle::from_biome(biome);
-                let b = NeuralBrain::new_minimal(&mut self.rng);
+                let b = self.new_brain();
                 let lex = Lexicon::new(&mut self.rng);
                 let ang = self.rng.gen_range(0.0..TAU);
                 let name = FIRST_NAMES[self.rng.gen_range(0..FIRST_NAMES.len())].to_string();
@@ -1681,7 +1710,7 @@ impl BeingsWorld {
         let genome = BeingGenome::random_for_biome(&mut self.rng, lin, biome);
         let personality = Personality::random(&mut self.rng);
         let culture = CultureStyle::from_biome(biome);
-        let brain = NeuralBrain::new_minimal(&mut self.rng);
+        let brain = self.new_brain();
         let lex = Lexicon::new(&mut self.rng);
         let name = FIRST_NAMES[self.rng.gen_range(0..FIRST_NAMES.len())].to_string();
         let energy = self.rng.gen_range(70.0..105.0);
@@ -3517,7 +3546,7 @@ impl BeingsWorld {
             }
 
             self.age_days[i] += sim_dt;
-            let brain_tax = self.brains[i].hidden_count() as f32 * 0.04;
+            let brain_tax = self.brains[i].energy_tax();
             let sprint_tax = if dec.sprint { 2.2 } else { 0.0 };
             let home_discount = if self.inside_home[i] { 0.5 } else { 1.0 };
             self.energy[i] -= (2.6 + brain_tax + sprint_tax) * home_discount * sim_dt;

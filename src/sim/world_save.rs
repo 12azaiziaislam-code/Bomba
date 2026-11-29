@@ -43,6 +43,7 @@
 use crate::sim::beings::{BeingGenome, BeingsWorld, DeathCause, Personality};
 use crate::sim::family::{FamilyRegistry, KinRecord, MAX_CHILDREN, MAX_PARENTS};
 use crate::sim::brain::{ConnectionGene, NeuralBrain, NodeGene, NodeKind as BrainNodeKind};
+use crate::sim::rnn_brain::RnnExport;
 use crate::sim::agriculture::{
     AgricultureStats, Barn, CropKind, Field, GrowthStage, Herd, LivestockProducts, SoilNutrients,
 };
@@ -174,7 +175,7 @@ pub const WORLD_MAGIC: &[u8; 8] = b"GENWRLD1";
 /// for its living citizens rather than invented family members. v10 appends the
 /// remnant ledger, the aftermath chronicle and active courtships after the v9
 /// tail; v1-v9 files load those systems empty.
-pub const WORLD_VERSION: u16 = 10;
+pub const WORLD_VERSION: u16 = 11;
 const MIN_WORLD_VERSION: u16 = 1;
 /// First version whose fauna rows carry separate health, hunger, sex, herd,
 /// disease and the carrion tail.
@@ -228,6 +229,9 @@ const SOCIETY_VERSION: u16 = V9_VERSION;
 /// courtships. Appended after the v9 society block, never interleaved, so the
 /// v9 stream order is byte-identical.
 const V10_VERSION: u16 = 10;
+/// v11 adds the optional deep recurrent brain (256 neurons, 512-gene genome)
+/// to every persisted citizen. v10 files load with NEAT brains only.
+const RECURRENT_BRAIN_VERSION: u16 = 11;
 const REMNANTS_VERSION: u16 = V10_VERSION;
 const AFTERMATH_VERSION: u16 = V10_VERSION;
 const COURTSHIP_VERSION: u16 = V10_VERSION;
@@ -1202,7 +1206,7 @@ fn write_beings<W: Write>(e: &mut Enc<W>, b: &BeingsWorld, version: u16) -> std:
         e.f32(b.age_days[i])?;
         e.u32(b.generation[i])?;
         write_genome(e, &b.genome[i])?;
-        write_brain(e, &b.brains[i])?;
+        write_brain(e, &b.brains[i], version)?;
         for v in &b.lexicons[i].assoc {
             e.f32(*v)?;
         }
@@ -1406,7 +1410,7 @@ fn read_beings<R: Read>(
         b.age_days.push(d.f32()?);
         b.generation.push(d.u32()?);
         b.genome.push(read_genome(d)?);
-        b.brains.push(read_brain(d)?);
+        b.brains.push(read_brain(d, version)?);
         let mut assoc =
             [0.0f32; crate::sim::language::VOCAB_SIZE * crate::sim::language::NUM_MEANINGS];
         for v in &mut assoc {
@@ -1730,7 +1734,11 @@ fn read_genome<R: Read>(d: &mut Dec<R>) -> std::io::Result<BeingGenome> {
     })
 }
 
-fn write_brain<W: Write>(e: &mut Enc<W>, b: &NeuralBrain) -> std::io::Result<()> {
+fn write_brain<W: Write>(
+    e: &mut Enc<W>,
+    b: &NeuralBrain,
+    version: u16,
+) -> std::io::Result<()> {
     e.u32(b.nodes.len() as u32)?;
     for n in &b.nodes {
         e.u8(node_kind_to_u8(n.kind))?;
@@ -1750,10 +1758,29 @@ fn write_brain<W: Write>(e: &mut Enc<W>, b: &NeuralBrain) -> std::io::Result<()>
     e.f32(b.plasticity)?;
     e.u32(b.lifetime_updates)?;
     e.f32(b.trace_decay)?;
+    if version >= RECURRENT_BRAIN_VERSION {
+        match b.export_recurrent() {
+            Some(state) => {
+                e.u8(1)?;
+                e.u32(state.genes.len() as u32)?;
+                for gene in &state.genes {
+                    e.u32(*gene)?;
+                }
+                write_f32s(e, &state.weights)?;
+                write_f32s(e, &state.neurons)?;
+                e.f32(state.plasticity)?;
+                e.f32(state.hidden_decay)?;
+                e.f32(state.trace_decay)?;
+                e.u32(state.lifetime_updates)?;
+                e.u64(state.rng_state)?;
+            }
+            None => e.u8(0)?,
+        }
+    }
     Ok(())
 }
 
-fn read_brain<R: Read>(d: &mut Dec<R>) -> std::io::Result<NeuralBrain> {
+fn read_brain<R: Read>(d: &mut Dec<R>, version: u16) -> std::io::Result<NeuralBrain> {
     let node_n = d.count(MAX_BRAIN_NODES)?;
     let mut nodes = Vec::with_capacity(node_n);
     for _ in 0..node_n {
@@ -1785,6 +1812,60 @@ fn read_brain<R: Read>(d: &mut Dec<R>) -> std::io::Result<NeuralBrain> {
     let plasticity = d.f32()?;
     let lifetime_updates = d.u32()?;
     let trace_decay = d.f32()?;
+
+    let recurrent = if version >= RECURRENT_BRAIN_VERSION {
+        match d.u8()? {
+            0 => None,
+            1 => {
+                let gene_n = d.count(crate::sim::rnn_brain::GENOME_LEN)?;
+                if gene_n != crate::sim::rnn_brain::GENOME_LEN {
+                    return Err(invalid("recurrent genome size mismatch"));
+                }
+                let mut genes = Vec::with_capacity(gene_n);
+                for _ in 0..gene_n {
+                    genes.push(d.u32()?);
+                }
+                let weights = d.f32_bounded(
+                    crate::sim::rnn_brain::GENOME_LEN,
+                    "recurrent weight array too large",
+                )?;
+                if weights.len() != crate::sim::rnn_brain::GENOME_LEN {
+                    return Err(invalid("recurrent weight array size mismatch"));
+                }
+                let neurons = d.f32_bounded(
+                    crate::sim::rnn_brain::NEURONS,
+                    "recurrent neuron array too large",
+                )?;
+                if neurons.len() != crate::sim::rnn_brain::NEURONS {
+                    return Err(invalid("recurrent neuron array size mismatch"));
+                }
+                Some(RnnExport {
+                    genes,
+                    weights,
+                    neurons,
+                    plasticity: d.f32()?,
+                    hidden_decay: d.f32()?,
+                    trace_decay: d.f32()?,
+                    lifetime_updates: d.u32()?,
+                    rng_state: d.u64()?,
+                })
+            }
+            _ => return Err(invalid("invalid brain architecture tag")),
+        }
+    } else {
+        None
+    };
+
+    // A recurrent brain ignores the NEAT skeleton, which is persisted only so
+    // the stream stays homogeneous.
+    if let Some(export) = recurrent {
+        let mut brain = NeuralBrain::from_recurrent_export(export)
+            .map_err(|reason| invalid(&reason))?;
+        brain.plasticity = plasticity;
+        brain.lifetime_updates = lifetime_updates;
+        brain.trace_decay = trace_decay;
+        return Ok(brain);
+    }
 
     // NeuralBrain has private derived fields, so start from a valid minimal
     // network and overwrite its public state, using the same API the learning

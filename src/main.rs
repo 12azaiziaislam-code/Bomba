@@ -273,6 +273,78 @@ mod tests {
     use rand::SeedableRng;
 
     #[test]
+    fn world_round_trip_preserves_recurrent_brains() {
+        let mut sim = Simulation::new(11);
+        sim.time_scale = 200.0;
+        for _ in 0..12 {
+            sim.advance(0.05);
+        }
+        let (_, recurrent_before) = sim.beings.architecture_census();
+        assert!(recurrent_before > 0, "seed must found a recurrent lineage");
+        let hash_before = sim
+            .beings
+            .brains
+            .iter()
+            .find(|b| b.is_recurrent())
+            .and_then(|b| b.recurrent_mind())
+            .map(|m| m.genome().hash())
+            .expect("recurrent genome");
+
+        let path = std::env::temp_dir().join(format!(
+            "genesis_rnn_roundtrip_{}.bin",
+            std::process::id()
+        ));
+        sim.save_world(&path).expect("save world");
+        let loaded = Simulation::load_world(&path).expect("load world");
+        let _ = std::fs::remove_file(&path);
+
+        let (_, recurrent_after) = loaded.beings.architecture_census();
+        assert_eq!(
+            recurrent_before, recurrent_after,
+            "recurrent population changed across save/load"
+        );
+        let hash_after = loaded
+            .beings
+            .brains
+            .iter()
+            .find(|b| b.is_recurrent())
+            .and_then(|b| b.recurrent_mind())
+            .map(|m| m.genome().hash())
+            .expect("recurrent genome after load");
+        assert_eq!(hash_before, hash_after, "recurrent genome changed on load");
+    }
+
+    #[test]
+    #[ignore = "long head-to-head architecture run; execute explicitly"]
+    fn recurrent_and_neat_lineages_compete_in_a_live_world() {
+        let mut sim = Simulation::new(42);
+        sim.time_scale = 200.0;
+        let (neat0, rnn0) = sim.beings.architecture_census();
+        println!("start: neat={neat0} recurrent={rnn0}");
+        for tick in 0..600 {
+            sim.advance(0.05);
+            if tick % 150 == 149 {
+                let (neat, rnn) = sim.beings.architecture_census();
+                println!(
+                    "year {:.1}: neat={neat} recurrent={rnn} population={}",
+                    sim.years(),
+                    sim.beings.len()
+                );
+            }
+        }
+        let (neat1, rnn1) = sim.beings.architecture_census();
+        println!(
+            "end year {:.1}: neat={neat1} recurrent={rnn1} population={}",
+            sim.years(),
+            sim.beings.len()
+        );
+        assert!(
+            neat1 + rnn1 > 0,
+            "the mixed-architecture world must not go extinct"
+        );
+    }
+
+    #[test]
     fn solar_system_orbits_and_seasons_advance() {
         let mut sys = SolarSystem::new(42);
         let initial_earth = sys.earth_pos();
@@ -417,7 +489,14 @@ mod tests {
     #[test]
     fn learning_checkpoint_survives_restart() {
         let mut sim = Simulation::new(42);
-        let idx = 0;
+        // The world now mixes NEAT and recurrent founders. This checkpoint
+        // test exercises the NEAT synapse stream specifically.
+        let idx = sim
+            .beings
+            .brains
+            .iter()
+            .position(|brain| !brain.is_recurrent())
+            .expect("a NEAT founder");
         sim.beings.brains[idx].apply_reward(1.0);
         let weights: Vec<f32> = sim.beings.brains[idx]
             .connections

@@ -522,6 +522,17 @@ fn performance(ui: &mut egui::Ui, app: &mut GenesisApp) {
         ),
         theme::TEXT_DIM,
     );
+    let (neat, recurrent) = app.sim.beings.architecture_census();
+    theme::stat_row(
+        ui,
+        "Brains NEAT / RNN",
+        &format!("{neat} / {recurrent}"),
+        if recurrent > 0 {
+            theme::CYAN
+        } else {
+            theme::TEXT_DIM
+        },
+    );
     theme::stat_row(
         ui,
         "Complexity",

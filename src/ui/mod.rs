@@ -6470,6 +6470,10 @@ fn solar_shaded_disc(
 }
 
 fn draw_neural_graph(ui: &mut egui::Ui, brain: &NeuralBrain) {
+    if brain.is_recurrent() {
+        draw_recurrent_graph(ui, brain);
+        return;
+    }
     let size = Vec2::new(ui.available_width(), 300.0);
     let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
     let painter = ui.painter_at(rect);
@@ -6563,6 +6567,72 @@ fn draw_neural_graph(ui: &mut egui::Ui, brain: &NeuralBrain) {
             NodeKind::Hidden => {}
         }
     }
+}
+
+/// The recurrent brain has 256 neurons, too many for the labelled NEAT graph.
+/// A 16x16 activation matrix shows the whole network at a glance: the first
+/// two rows are sensors, the third is actions, the rest is recurrent memory.
+fn draw_recurrent_graph(ui: &mut egui::Ui, brain: &NeuralBrain) {
+    let size = Vec2::new(ui.available_width(), 300.0);
+    let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
+    let painter = ui.painter_at(rect);
+    painter.rect_filled(rect, 5.0, Color32::from_rgb(12, 16, 24));
+    painter.rect_stroke(
+        rect,
+        5.0,
+        Stroke::new(1.0, Color32::from_rgb(50, 62, 85)),
+        egui::StrokeKind::Inside,
+    );
+
+    painter.text(
+        rect.left_top() + Vec2::new(8.0, 6.0),
+        egui::Align2::LEFT_TOP,
+        "DEEP RECURRENT BRAIN · 256 neurons · 208 hidden · 512 genes",
+        egui::FontId::monospace(10.0),
+        Color32::from_rgb(190, 205, 225),
+    );
+
+    let cols = 16usize;
+    let top = rect.top() + 24.0;
+    let cell = ((rect.width() - 16.0) / cols as f32)
+        .min((rect.height() - 42.0) / cols as f32)
+        .max(4.0);
+    for i in 0..256usize {
+        let col = (i % cols) as f32;
+        let row = (i / cols) as f32;
+        let p = Pos2::new(rect.left() + 8.0 + col * cell, top + row * cell);
+        let a = brain.rnn_activation(i).unwrap_or(0.0).clamp(-1.0, 1.0);
+        let fill = if a >= 0.0 {
+            Color32::from_rgb(40, (75.0 + a * 170.0) as u8, 110)
+        } else {
+            Color32::from_rgb((85.0 + (-a) * 165.0) as u8, 52, 62)
+        };
+        let square = egui::Rect::from_min_size(p, Vec2::splat((cell - 1.5).max(2.0)));
+        painter.rect_filled(square, 1.0, fill);
+        let edge = if i < NUM_INPUTS {
+            Some(Color32::from_rgb(80, 205, 255))
+        } else if (NUM_INPUTS..NUM_INPUTS + NUM_OUTPUTS).contains(&i) {
+            Some(Color32::from_rgb(120, 240, 165))
+        } else {
+            None
+        };
+        if let Some(color) = edge {
+            painter.rect_stroke(
+                square,
+                1.0,
+                Stroke::new(1.0, color),
+                egui::StrokeKind::Inside,
+            );
+        }
+    }
+
+    painter.text(
+        rect.left_bottom() + Vec2::new(8.0, -8.0),
+        egui::Align2::LEFT_BOTTOM,
+        "cyan = sensors · green = actions · teal/red = live recurrent state",
+        egui::FontId::proportional(9.0),
+        Color32::from_gray(150),
+    );
 }
 
 fn suggest_world_name(seed: u64) -> &'static str {

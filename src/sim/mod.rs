@@ -34,6 +34,7 @@ pub mod planetary_map;
 pub mod prerequisites;
 pub mod proto_language;
 pub mod remnants;
+pub mod rnn_brain;
 pub mod save_slots;
 pub mod social;
 pub mod society;
@@ -484,7 +485,7 @@ impl Simulation {
         tribe.food_stock = 4000.0;
 
         let mut next_id = 9_000_000 + tribe.id * 100;
-        let mut add = |kind: BuildingKind, ox: f32, oy: f32| {
+        let mut add = |kind: BuildingKind, ox: f32, oy: f32| -> bool {
             let rect = TileRect::from_center_size(
                 tribe.center_x + ox,
                 tribe.center_y + oy,
@@ -497,6 +498,9 @@ impl Simulation {
                     .buildings
                     .push(Building::completed(id, kind, rect, Orientation::South));
                 self.planet.occupy_rect(rect, id);
+                true
+            } else {
+                false
             }
         };
         // Closed roads around the village keep the scripted buildings clear.
@@ -506,7 +510,27 @@ impl Simulation {
         add(BuildingKind::Workshop, -14.0, 8.0);
         add(BuildingKind::Workshop, 0.0, 12.0);
         add(BuildingKind::Workshop, 14.0, 8.0);
-        add(BuildingKind::Launchpad, 0.0, -3.0);
+        // The launchpad is the one building the scenario cannot skip. A
+        // village that grew differently may already occupy the central site,
+        // so try progressively wider clearings before giving up.
+        for (ox, oy) in [
+            (0.0, -3.0),
+            (0.0, 3.0),
+            (6.0, -3.0),
+            (-6.0, -3.0),
+            (0.0, -9.0),
+            (0.0, 9.0),
+            (10.0, 0.0),
+            (-10.0, 0.0),
+            (0.0, -18.0),
+            (0.0, 18.0),
+            (20.0, 0.0),
+            (-20.0, 0.0),
+        ] {
+            if add(BuildingKind::Launchpad, ox, oy) {
+                break;
+            }
+        }
         tribe.has_launchpad = tribe.operational_buildings(BuildingKind::Launchpad) > 0;
     }
 

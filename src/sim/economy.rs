@@ -2776,7 +2776,7 @@ mod tests {
         // goods + ore -> tools. The engine must schedule it after the goods
         // recipe and found a firm for it with no code changes.
         economy.recipes.push(Recipe {
-            id: RecipeId(5),
+            id: RecipeId(999),
             name: "Assemble tools".to_string(),
             output: ITEM_TOOLS,
             output_qty: 2.0,
@@ -2785,7 +2785,7 @@ mod tests {
         });
         let order = economy.production_order();
         let craft_pos = order.iter().position(|r| *r == RecipeId::CraftGoods).unwrap();
-        let assemble_pos = order.iter().position(|r| *r == RecipeId(5)).unwrap();
+        let assemble_pos = order.iter().position(|r| *r == RecipeId(999)).unwrap();
         assert!(
             assemble_pos > craft_pos,
             "downstream recipe must sort after its supplier: {:?}",
@@ -2817,7 +2817,7 @@ mod tests {
         let assemble_firm = economy
             .firms
             .iter()
-            .find(|f| f.tribe_id == 1 && f.recipe == RecipeId(5))
+            .find(|f| f.tribe_id == 1 && f.recipe == RecipeId(999))
             .map(|f| f.id)
             .expect("new data recipe activated a firm");
 

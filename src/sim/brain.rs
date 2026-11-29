@@ -1,4 +1,5 @@
 use crate::sim::curiosity::{ForwardModel, ACT, OBS};
+use crate::sim::rnn_brain::{RnnExport, RnnMind, RNN_GENOME, RNN_HIDDEN};
 use rand::Rng;
 
 // The brain is deliberately larger than the original reflex net, but every
@@ -209,6 +210,10 @@ pub struct ConnectionGene {
 /// network grow without turning the simulation into a CPU furnace.
 #[derive(Clone, Debug)]
 pub struct NeuralBrain {
+    /// When present, this is a deep recurrent brain ported from Vivarium. The
+    /// NEAT nodes/connections are then only a small persistence skeleton and
+    /// are never evaluated.
+    pub recurrent: Option<Box<RnnMind>>,
     pub nodes: Vec<NodeGene>,
     pub connections: Vec<ConnectionGene>,
     eval_order: Vec<u16>,
@@ -257,6 +262,8 @@ pub struct NeuralBrain {
 const MIN_EXPLORATION: f32 = 0.012;
 /// Hard synapse bound shared by learning and mutation.
 const MAX_WEIGHT: f32 = 4.0;
+/// Bit-flip probability per recurrent gene at birth (≈3 genes per child).
+const RECURRENT_MUTATION_RATE: f32 = 0.006;
 /// Homeostatic decay applied to every plastic synapse on each reward update.
 const WEIGHT_DECAY: f32 = 0.9996;
 
@@ -350,6 +357,7 @@ impl NeuralBrain {
 
         let n_len = nodes.len();
         let mut brain = Self {
+            recurrent: None,
             nodes,
             connections,
             eval_order: Vec::new(),
@@ -374,6 +382,102 @@ impl NeuralBrain {
         };
         brain.rebuild_eval_order();
         brain
+    }
+
+    /// A deep recurrent brain with 256 neurons, 208 hidden units and a
+    /// 512-gene genome. This is the architecture ported from Vivarium.
+    pub fn new_recurrent<R: Rng>(rng: &mut R) -> Self {
+        Self::recurrent_skeleton(RnnMind::random_structured(rng))
+    }
+
+    /// Pure Vivarium topology (uniform random genes, no developmental prior).
+    /// Used by experiments that want the exact original distribution.
+    pub fn new_recurrent_pure<R: Rng>(rng: &mut R) -> Self {
+        Self::recurrent_skeleton(RnnMind::random(rng))
+    }
+
+    fn recurrent_skeleton(mind: RnnMind) -> Self {
+        let mut nodes = Vec::with_capacity(NUM_INPUTS + NUM_OUTPUTS);
+        for _ in 0..NUM_INPUTS {
+            nodes.push(NodeGene {
+                kind: NodeKind::Input,
+                layer: 0.0,
+                bias: 0.0,
+            });
+        }
+        for _ in 0..NUM_OUTPUTS {
+            nodes.push(NodeGene {
+                kind: NodeKind::Output,
+                layer: 1.0,
+                bias: 0.0,
+            });
+        }
+        let n_len = nodes.len();
+        let mut brain = Self {
+            recurrent: Some(Box::new(mind)),
+            nodes,
+            connections: Vec::new(),
+            eval_order: Vec::new(),
+            incoming_offsets: Vec::new(),
+            incoming_indices: Vec::new(),
+            act: vec![0.0; n_len],
+            prev_act: vec![0.0; n_len],
+            eligibility: Vec::new(),
+            plasticity: 0.025,
+            lifetime_updates: 0,
+            trace_decay: 0.86,
+            expected_reward: 0.0,
+            prediction_error: 0.0,
+            dopamine: 0.0,
+            habituation: 0.0,
+            exploration: 0.18,
+            novelty: 0.0,
+            competence: 0.0,
+            world_model: ForwardModel::new(),
+            pending_intrinsic: 0.0,
+            rng_state: 0x9E37_79B9_7F4A_7C15,
+        };
+        brain.rebuild_eval_order();
+        brain
+    }
+
+    /// Restore a saved recurrent brain. The NEAT skeleton is rebuilt empty;
+    /// only the recurrent genome and phenotype are used.
+    pub fn from_recurrent_export(export: RnnExport) -> Result<Self, String> {
+        let mind = RnnMind::import(export)?;
+        Ok(Self::recurrent_skeleton(mind))
+    }
+
+    pub fn is_recurrent(&self) -> bool {
+        self.recurrent.is_some()
+    }
+
+    pub fn recurrent_mind(&self) -> Option<&RnnMind> {
+        self.recurrent.as_deref()
+    }
+
+    pub fn export_recurrent(&self) -> Option<RnnExport> {
+        self.recurrent.as_deref().map(RnnMind::export)
+    }
+
+    pub fn rnn_activation(&self, index: usize) -> Option<f32> {
+        self.recurrent.as_deref().map(|m| m.activation(index))
+    }
+
+    pub fn rnn_traits(&self) -> Option<[f32; 7]> {
+        self.recurrent.as_deref().map(|m| m.genome().traits())
+    }
+
+    /// Metabolic cost of running this architecture. A recurrent brain has many
+    /// more neurons, but it is a single fixed pass; the NEAT brain pays per
+    /// evolved hidden node and synapse. Both stay within a narrow band so the
+    /// architectures can compete without one being taxed to death.
+    pub fn energy_tax(&self) -> f32 {
+        if self.is_recurrent() {
+            1.65
+        } else {
+            self.hidden_count() as f32 * 0.04
+        }
     }
 
     pub fn rebuild_eval_order(&mut self) {
@@ -423,6 +527,13 @@ impl NeuralBrain {
         // reused as a curiosity signal, not invented.
         self.novelty = inputs[NUM_INPUTS - 1].clamp(0.0, 1.0);
 
+        if let Some(rnn) = self.recurrent.as_mut() {
+            let mut out = rnn.forward(inputs);
+            self.act[NUM_INPUTS..NUM_INPUTS + NUM_OUTPUTS].copy_from_slice(&out);
+            self.shape_actions(&mut out);
+            return out;
+        }
+
         for order_index in 0..self.eval_order.len() {
             let dst = self.eval_order[order_index] as usize;
             let start = self.incoming_offsets[dst] as usize;
@@ -466,14 +577,18 @@ impl NeuralBrain {
         let mut out = [0.0_f32; NUM_OUTPUTS];
         out.copy_from_slice(&self.act[NUM_INPUTS..(NUM_INPUTS + NUM_OUTPUTS)]);
 
-        // Curiosity-driven exploration: unfamiliar states (high novelty)
-        // probe harder, and competence suppresses noise. The floor keeps a
-        // small, bounded amount of experimentation forever, preventing the
-        // population from locking into one action.
+        self.shape_actions(&mut out);
+        out
+    }
+
+    /// Curiosity-driven exploration shared by both architectures. Unfamiliar
+    /// states probe harder, competence suppresses noise, and a tiny floor
+    /// keeps a mature agent from locking into one action forever.
+    fn shape_actions(&mut self, out: &mut [f32; NUM_OUTPUTS]) {
         let competence_scale = 1.0 - 0.65 * self.competence.clamp(0.0, 1.0);
         let curiosity_scale = 1.0 + 0.8 * self.novelty;
-        let explore = (self.exploration * competence_scale * curiosity_scale)
-            .clamp(0.0, 0.30);
+        let explore =
+            (self.exploration * competence_scale * curiosity_scale).clamp(0.0, 0.30);
         if explore > 1e-4 {
             for value in out.iter_mut() {
                 *value = (*value + self.next_noise() * explore).clamp(-1.0, 1.0);
@@ -482,8 +597,6 @@ impl NeuralBrain {
         // Experience and competence both shrink exploration, but never to 0.
         let decay = 0.00022 + 0.00090 * self.competence.clamp(0.0, 1.0);
         self.exploration = (self.exploration - decay).max(MIN_EXPLORATION);
-
-        out
     }
 
     /// Deterministic xorshift noise in `[-1, 1]`. Keeping the state inside the
@@ -554,20 +667,26 @@ impl NeuralBrain {
             .clamp(0.0, 2.0);
         let learning_rate = self.plasticity * sensitivity * (0.45 + 0.85 * self.dopamine);
 
-        for (i, c) in self.connections.iter_mut().enumerate() {
-            if !c.enabled {
-                continue;
+        if let Some(rnn) = self.recurrent.as_mut() {
+            // The recurrent brain owns its 512 plastic synapses and eligibility
+            // traces. It receives the same prediction error as NEAT.
+            rnn.learn(effective_error, learning_rate);
+        } else {
+            for (i, c) in self.connections.iter_mut().enumerate() {
+                if !c.enabled {
+                    continue;
+                }
+                let delta = effective_error * learning_rate * self.eligibility[i] * 0.32;
+                // Decay is a homeostatic brake against runaway loops and keeps
+                // the weight distribution from pinning at ±MAX_WEIGHT.
+                let next = (c.weight * WEIGHT_DECAY + delta).clamp(-MAX_WEIGHT, MAX_WEIGHT);
+                c.weight = if next.is_finite() { next } else { 0.0 };
             }
-            let delta = effective_error * learning_rate * self.eligibility[i] * 0.32;
-            // Decay is a homeostatic brake against runaway loops and keeps
-            // the weight distribution from pinning at ±MAX_WEIGHT.
-            let next = (c.weight * WEIGHT_DECAY + delta).clamp(-MAX_WEIGHT, MAX_WEIGHT);
-            c.weight = if next.is_finite() { next } else { 0.0 };
-        }
-        // Eligibility fades after being consumed, but a little remains so an
-        // outcome a few ticks later can still claim recent actions.
-        for e in &mut self.eligibility {
-            *e *= 0.5;
+            // Eligibility fades after being consumed, but a little remains so
+            // an outcome a few ticks later can still claim recent actions.
+            for e in &mut self.eligibility {
+                *e *= 0.5;
+            }
         }
 
         // Competence only rises on genuinely positive outcomes and decays on
@@ -630,6 +749,14 @@ impl NeuralBrain {
             ^ rng.gen::<u64>()
             ^ 0xA24B_AED4_963E_E407)
             | 1;
+
+        // Recurrent lineages inherit the genome, reset the phenotype and mutate
+        // the bit-packed genes. Nothing from the NEAT path is touched.
+        if let Some(mind) = self.recurrent.as_deref() {
+            child.recurrent = Some(Box::new(mind.mutated(rng, RECURRENT_MUTATION_RATE)));
+            child.rebuild_eval_order();
+            return child;
+        }
 
         if rng.gen_bool(0.15) {
             child.plasticity = (child.plasticity + rng.gen_range(-0.015..0.015)).clamp(0.005, 0.15);
@@ -717,15 +844,30 @@ impl NeuralBrain {
     }
 
     pub fn hidden_count(&self) -> usize {
-        self.nodes.len().saturating_sub(NUM_INPUTS + NUM_OUTPUTS)
+        if self.is_recurrent() {
+            RNN_HIDDEN
+        } else {
+            self.nodes.len().saturating_sub(NUM_INPUTS + NUM_OUTPUTS)
+        }
     }
 
     pub fn active_connection_count(&self) -> usize {
-        self.connections.iter().filter(|c| c.enabled).count()
+        if self.is_recurrent() {
+            RNN_GENOME
+        } else {
+            self.connections.iter().filter(|c| c.enabled).count()
+        }
     }
 
     pub fn complexity_score(&self) -> f32 {
-        self.hidden_count() as f32 * 2.0 + self.active_connection_count() as f32 * 0.05
+        if self.is_recurrent() {
+            // The recurrent brain has far more units but a fixed, cheap pass.
+            // Report a complexity comparable to a mature NEAT brain so the
+            // two architectures are not ranked by raw neuron count alone.
+            RNN_HIDDEN as f32 * 0.06 + RNN_GENOME as f32 * 0.02
+        } else {
+            self.hidden_count() as f32 * 2.0 + self.active_connection_count() as f32 * 0.05
+        }
     }
 }
 
@@ -942,5 +1084,88 @@ mod tests {
                 | (Discovery::Chemistry as u16)
         );
         assert_eq!(Discovery::Fire.prereq_mask(), 0);
+    }
+
+    #[test]
+    fn recurrent_brain_has_deep_capacity_and_bounded_actions() {
+        let mut rng = StdRng::seed_from_u64(101);
+        let mut brain = NeuralBrain::new_recurrent(&mut rng);
+        assert!(brain.is_recurrent());
+        assert_eq!(brain.hidden_count(), crate::sim::rnn_brain::HIDDEN);
+        assert_eq!(
+            brain.active_connection_count(),
+            crate::sim::rnn_brain::GENOME_LEN
+        );
+        assert!(brain.complexity_score() > 20.0);
+        for _ in 0..16 {
+            let out = brain.forward(&[0.4; NUM_INPUTS]);
+            for value in out {
+                assert!(value.is_finite() && (-1.0..=1.0).contains(&value));
+            }
+        }
+    }
+
+    #[test]
+    fn recurrent_brain_learns_during_lifetime() {
+        let mut rng = StdRng::seed_from_u64(103);
+        let mut brain = NeuralBrain::new_recurrent(&mut rng);
+        let inputs = [0.3; NUM_INPUTS];
+        let _ = brain.forward(&inputs);
+        let before = brain.export_recurrent().expect("recurrent").weights;
+        brain.apply_reward(1.0);
+        let after = brain.export_recurrent().expect("recurrent").weights;
+        let changed = before
+            .iter()
+            .zip(&after)
+            .filter(|(a, b)| (*a - *b).abs() > 1e-7)
+            .count();
+        assert!(changed > 0, "at least one recurrent synapse must learn");
+        assert!(brain.lifetime_updates >= 1);
+    }
+
+    #[test]
+    fn recurrent_child_inherits_architecture_and_mutates_genome() {
+        let mut rng = StdRng::seed_from_u64(107);
+        let mut parent = NeuralBrain::new_recurrent(&mut rng);
+        for _ in 0..8 {
+            let _ = parent.forward(&[0.2; NUM_INPUTS]);
+        }
+        parent.apply_reward(0.7);
+        let parent_hash = parent
+            .recurrent_mind()
+            .expect("recurrent")
+            .genome()
+            .hash();
+        let child = parent.offspring_mutated(&mut rng);
+        assert!(child.is_recurrent());
+        let child_hash = child.recurrent_mind().expect("recurrent").genome().hash();
+        assert_ne!(parent_hash, child_hash, "birth must mutate the genome");
+        // The child starts with a fresh phenotype, not the parent's learned
+        // weights: evolution stays Darwinian.
+        let child_weights = child.export_recurrent().expect("recurrent").weights;
+        let parent_weights = parent.export_recurrent().expect("recurrent").weights;
+        assert!(
+            child_weights
+                .iter()
+                .zip(&parent_weights)
+                .any(|(a, b)| (a - b).abs() > 1e-6),
+            "learned weights must not be inherited verbatim"
+        );
+    }
+
+    #[test]
+    fn recurrent_export_rebuilds_the_same_mind() {
+        let mut rng = StdRng::seed_from_u64(109);
+        let mut brain = NeuralBrain::new_recurrent(&mut rng);
+        for _ in 0..5 {
+            let _ = brain.forward(&[0.1; NUM_INPUTS]);
+        }
+        brain.apply_reward(0.5);
+        let export = brain.export_recurrent().expect("recurrent");
+        let hash = brain.recurrent_mind().unwrap().genome().hash();
+        let restored = NeuralBrain::from_recurrent_export(export).expect("valid export");
+        assert!(restored.is_recurrent());
+        assert_eq!(restored.recurrent_mind().unwrap().genome().hash(), hash);
+        assert_eq!(restored.hidden_count(), brain.hidden_count());
     }
 }

@@ -3,6 +3,7 @@
 
 use crate::sim::beings::BeingsWorld;
 use crate::sim::brain::{ConnectionGene, NeuralBrain, NodeGene, NodeKind};
+use crate::sim::rnn_brain::RnnExport;
 use crate::sim::proto_language::{
     ContextVec, LexEntry, ProtoLexicon, SoundSeq, CONTEXT_DIM, MAX_ENTRIES, MAX_SEQ, PHONEMES,
 };
@@ -16,8 +17,10 @@ use std::path::{Path, PathBuf};
 const MAGIC: &[u8; 8] = b"GENLRN02";
 /// v3 adds invented proto-language lexicons and the last spoken sound.
 /// v2 checkpoints remain readable; their beings start with empty lexicons.
-const VERSION: u16 = 3;
+const VERSION: u16 = 4;
 const MIN_VERSION: u16 = 2;
+/// v4 adds the optional deep recurrent brain state.
+const RECURRENT_VERSION: u16 = 4;
 
 pub fn default_path() -> PathBuf {
     // Stable user-data location: survives cargo clean, rebuilds and moving
@@ -85,6 +88,24 @@ pub fn save(path: &Path, beings: &BeingsWorld) -> std::io::Result<()> {
         }
         w.write_all(&b.plasticity.to_le_bytes())?;
         w.write_all(&b.trace_decay.to_le_bytes())?;
+        w.write_all(&[if b.is_recurrent() { 1 } else { 0 }])?;
+        if let Some(state) = b.export_recurrent() {
+            w.write_all(&(state.genes.len() as u32).to_le_bytes())?;
+            for gene in &state.genes {
+                w.write_all(&gene.to_le_bytes())?;
+            }
+            for weight in &state.weights {
+                w.write_all(&weight.to_le_bytes())?;
+            }
+            for neuron in &state.neurons {
+                w.write_all(&neuron.to_le_bytes())?;
+            }
+            w.write_all(&state.plasticity.to_le_bytes())?;
+            w.write_all(&state.hidden_decay.to_le_bytes())?;
+            w.write_all(&state.trace_decay.to_le_bytes())?;
+            w.write_all(&state.lifetime_updates.to_le_bytes())?;
+            w.write_all(&state.rng_state.to_le_bytes())?;
+        }
         let p = &beings.social_policies[i];
         for row in &p.weights {
             for v in row {
@@ -200,13 +221,81 @@ fn read_rec<R: Read>(r: &mut R, version: u16) -> std::io::Result<Rec> {
     let plasticity = f32::from_le_bytes(buf4);
     r.read_exact(&mut buf4)?;
     let trace_decay = f32::from_le_bytes(buf4);
+
+    let recurrent = if version >= RECURRENT_VERSION {
+        r.read_exact(&mut buf1)?;
+        match buf1[0] {
+            0 => None,
+            1 => {
+                r.read_exact(&mut buf4)?;
+                let gene_n = u32::from_le_bytes(buf4) as usize;
+                if gene_n != crate::sim::rnn_brain::GENOME_LEN {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "recurrent genome size mismatch",
+                    ));
+                }
+                let mut genes = Vec::with_capacity(gene_n);
+                for _ in 0..gene_n {
+                    r.read_exact(&mut buf4)?;
+                    genes.push(u32::from_le_bytes(buf4));
+                }
+                let mut weights = Vec::with_capacity(crate::sim::rnn_brain::GENOME_LEN);
+                for _ in 0..crate::sim::rnn_brain::GENOME_LEN {
+                    r.read_exact(&mut buf4)?;
+                    weights.push(f32::from_le_bytes(buf4));
+                }
+                let mut neurons = Vec::with_capacity(crate::sim::rnn_brain::NEURONS);
+                for _ in 0..crate::sim::rnn_brain::NEURONS {
+                    r.read_exact(&mut buf4)?;
+                    neurons.push(f32::from_le_bytes(buf4));
+                }
+                r.read_exact(&mut buf4)?;
+                let plasticity = f32::from_le_bytes(buf4);
+                r.read_exact(&mut buf4)?;
+                let hidden_decay = f32::from_le_bytes(buf4);
+                r.read_exact(&mut buf4)?;
+                let trace_decay = f32::from_le_bytes(buf4);
+                r.read_exact(&mut buf4)?;
+                let lifetime_updates = u32::from_le_bytes(buf4);
+                r.read_exact(&mut buf8)?;
+                let rng_state = u64::from_le_bytes(buf8);
+                Some(RnnExport {
+                    genes,
+                    weights,
+                    neurons,
+                    plasticity,
+                    hidden_decay,
+                    trace_decay,
+                    lifetime_updates,
+                    rng_state,
+                })
+            }
+            _ => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "invalid brain architecture tag",
+                ))
+            }
+        }
+    } else {
+        None
+    };
+
     let mut rng = StdRng::seed_from_u64(id);
-    let mut brain = NeuralBrain::new_minimal(&mut rng);
-    brain.nodes = nodes;
-    brain.connections = connections;
-    brain.plasticity = plasticity;
-    brain.trace_decay = trace_decay;
-    brain.rebuild_eval_order();
+    let mut brain = if let Some(export) = recurrent {
+        NeuralBrain::from_recurrent_export(export).map_err(|reason| {
+            std::io::Error::new(std::io::ErrorKind::InvalidData, reason)
+        })?
+    } else {
+        let mut brain = NeuralBrain::new_minimal(&mut rng);
+        brain.nodes = nodes;
+        brain.connections = connections;
+        brain.plasticity = plasticity;
+        brain.trace_decay = trace_decay;
+        brain.rebuild_eval_order();
+        brain
+    };
 
     let mut weights =
         [[0.0f32; crate::sim::social::NUM_ACTS]; crate::sim::social::NUM_POLICY_FEATURES];
