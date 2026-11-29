@@ -87,6 +87,10 @@ mod cog_core;
 // shared village and writes `lab_out/cog/` reports. Headless and deterministic.
 #[allow(dead_code)]
 mod cog_exp;
+// Portable mind export/import and cross-world evaluation. Headless and
+// deterministic; exercised by its tests and the `mind_transfer` binary.
+#[allow(dead_code)]
+mod mind_transfer;
 mod sim;
 mod snapshot;
 mod ui;
