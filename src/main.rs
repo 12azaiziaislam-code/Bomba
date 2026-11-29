@@ -14,6 +14,7 @@ mod audio;
 // Not wired into the tick loop yet; the public API is exercised by its tests.
 #[allow(dead_code)]
 mod gpu_perception;
+mod gpu_mind;
 mod mind;
 // Phase 0 headless research harness: not used by the game binary yet.
 #[allow(dead_code)]
