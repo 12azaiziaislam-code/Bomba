@@ -3,6 +3,7 @@ mod arabic;
 pub mod gpu_panel;
 mod inspector_panels;
 pub mod lab_view;
+pub mod lab_world_view;
 mod left_panel;
 mod menu;
 pub mod outfit_variants;

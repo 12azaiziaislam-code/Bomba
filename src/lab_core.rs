@@ -151,6 +151,44 @@ impl CoreRun {
     }
 }
 
+/// Upper bound on the number of agents returned by [`LabCore::write_agent_views`].
+///
+/// The live UI never needs more markers than this, and the cap keeps a single
+/// snapshot bounded even for a 40k population.
+pub const MAX_AGENT_VIEWS: usize = 4_096;
+
+/// Lightweight, renderer-friendly snapshot of one evolved organism.
+///
+/// This is a copy of the simulation state (position, energy and the heritable
+/// traits), so the UI can draw a frame without borrowing the core.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct AgentView {
+    pub id: u64,
+    /// Founder lineage, used for stable tinting.
+    pub lineage: u64,
+    /// World cell coordinates.
+    pub x: f32,
+    pub y: f32,
+    pub energy: f32,
+    pub speed: f32,
+    pub sensor_range: f32,
+    pub metabolism: f32,
+    pub fertility: f32,
+    pub aggression: f32,
+    pub curiosity: f32,
+}
+
+impl AgentView {
+    /// Energy as a `0.0..=1.0` fraction of [`ENERGY_CAP`].
+    pub fn energy_fraction(&self) -> f32 {
+        if self.energy.is_finite() {
+            (self.energy / ENERGY_CAP).clamp(0.0, 1.0)
+        } else {
+            0.0
+        }
+    }
+}
+
 /// One evolved organism.
 #[derive(Clone, Debug)]
 struct Agent {
@@ -308,6 +346,48 @@ impl LabCore {
     /// Read-only access to the environment (food, hazards, capacity).
     pub fn world(&self) -> &LabWorld {
         &self.world
+    }
+
+    /// Writes a bounded, deterministically sampled snapshot of the population
+    /// into `out` and returns how many views were written.
+    ///
+    /// At most `limit.min(MAX_AGENT_VIEWS)` agents are copied. When the
+    /// population is larger than the cap, every `population / cap`-th agent is
+    /// sampled, so the sample spans the whole world instead of only the
+    /// founders. Iteration order is stable, so the same core state always
+    /// produces the same views.
+    pub fn write_agent_views(&self, out: &mut Vec<AgentView>, limit: usize) -> usize {
+        out.clear();
+        let cap = limit.min(MAX_AGENT_VIEWS).min(self.agents.len());
+        if cap == 0 {
+            return 0;
+        }
+        let stride = (self.agents.len() / cap).max(1);
+        out.reserve(cap);
+        for agent in self.agents.iter().step_by(stride).take(cap) {
+            let traits = &agent.genome.traits;
+            out.push(AgentView {
+                id: agent.genome.id,
+                lineage: agent.genome.lineage,
+                x: agent.x as f32,
+                y: agent.y as f32,
+                energy: agent.energy,
+                speed: traits.speed,
+                sensor_range: traits.sensor_range,
+                metabolism: traits.metabolism,
+                fertility: traits.fertility,
+                aggression: traits.aggression,
+                curiosity: traits.curiosity,
+            });
+        }
+        out.len()
+    }
+
+    /// Convenience allocation wrapper around [`Self::write_agent_views`].
+    pub fn agent_views(&self, limit: usize) -> Vec<AgentView> {
+        let mut views = Vec::new();
+        self.write_agent_views(&mut views, limit);
+        views
     }
 
     /// Route used by the most recent batched inference.
