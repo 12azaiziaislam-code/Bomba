@@ -11,12 +11,19 @@
 //!   beings | health (v9+) | civilization | world-extensions (v4+) | space |
 //!   hazards | weather | knowledge | economy | institutions | autonomy |
 //!   infrastructure | agriculture | underground | innovation (v9+) |
-//!   beliefs (v9+) | family (v9+) | culture (v9+) | society (v9+) | "ENDW"
+//!   beliefs (v9+) | family (v9+) | culture (v9+) | society (v9+) |
+//!   remnants (v10+) | aftermath (v10+) | courtship (v10+) | "ENDW"
 //! (v4-v6 omit the weather/knowledge tail; v1-v7 omit the v8 systems tail;
-//! v1-v8 omit every v9 tail block.)
+//! v1-v8 omit every v9 tail block; v1-v9 omit the v10 persistence tail.)
 //!
 //! Every collection is bounded on read. A corrupt, truncated or future-version
 //! file returns `io::Error` instead of panicking.
+//!
+//! v10 appends one gated tail after the v9 society block: the remnant ledger
+//! (ruins, graves, corpses, migrant cohorts, luggage bundles and plague
+//! markers with their ids/counters), the bounded aftermath chronicle, and the
+//! active courtship pairs (phases, timers, positions and the deterministic
+//! animation seed). Older files load with those systems empty.
 //!
 //! v9 adds the per-being health block (immediately after `beings`), the cached
 //! autonomy intent inside each mind row, and the innovation-learning tail.
@@ -65,6 +72,13 @@ use crate::sim::economy::{
     AccountId, CreditMarket, Economy, EconomyStats, Firm, FirmKind, FirmOwner, Inventory, ItemId,
     Ledger, Market, Money, PriceBook, RecipeId, TaxPolicy, TradeRoute, TribeEconomy,
 };
+use crate::sim::aftermath::{
+    AftermathEvent, AftermathLog, Cause as AftermathCause, EventKind as AftermathEventKind,
+    MAX_AFTERMATH_EVENTS,
+};
+use crate::sim::courtship::{
+    BirthFlash, CourtingPair, CourtshipSystem, PairKind, MAX_BURSTS, MAX_PAIRS,
+};
 use crate::sim::fauna::{FaunaState, Species};
 use crate::sim::hazards::{
     ActiveDisaster, DisasterKind, HazardsSystem, PathogenStrain, WorldEventLog,
@@ -88,6 +102,10 @@ use crate::sim::language::{
 };
 use crate::sim::planet::{BridgeSpan, CrossingKind, GRID_H, GRID_W, MAX_BRIDGE_SPANS};
 use crate::sim::prerequisites::GovernmentTier;
+use crate::sim::remnants::{
+    Bundle, CorpseMark, Grave, MigrantCohort, PlagueMarker, RemnantCause, RemnantsSystem, Ruin,
+    MAX_BUNDLES, MAX_COHORTS, MAX_CORPSES, MAX_GRAVES, MAX_PLAGUE_MARKERS, MAX_RUINS,
+};
 use crate::sim::proto_language::{
     ContextVec, LexEntry, ProtoLexicon, SoundSeq, CONTEXT_DIM, MAX_ENTRIES, MAX_SEQ, PHONEMES,
 };
@@ -153,8 +171,10 @@ pub const WORLD_MAGIC: &[u8; 8] = b"GENWRLD1";
 /// technology conservatively from real institutions, and a pre-v9 save starts
 /// with an empty law layer that codifies on the next institutional cycle. A
 /// pre-v9 save also has no kinship links, so it loads with link-free records
-/// for its living citizens rather than invented family members.
-pub const WORLD_VERSION: u16 = 9;
+/// for its living citizens rather than invented family members. v10 appends the
+/// remnant ledger, the aftermath chronicle and active courtships after the v9
+/// tail; v1-v9 files load those systems empty.
+pub const WORLD_VERSION: u16 = 10;
 const MIN_WORLD_VERSION: u16 = 1;
 /// First version whose fauna rows carry separate health, hunger, sex, herd,
 /// disease and the carrion tail.
@@ -204,6 +224,13 @@ const ECONOMY_DEPTH_VERSION: u16 = V9_VERSION;
 const LAW_DIPLOMACY_VERSION: u16 = V9_VERSION;
 /// First version with social classes, land parcels, migration and crime state.
 const SOCIETY_VERSION: u16 = V9_VERSION;
+/// v10 tail: the remnant ledger, the aftermath chronicle and active
+/// courtships. Appended after the v9 society block, never interleaved, so the
+/// v9 stream order is byte-identical.
+const V10_VERSION: u16 = 10;
+const REMNANTS_VERSION: u16 = V10_VERSION;
+const AFTERMATH_VERSION: u16 = V10_VERSION;
+const COURTSHIP_VERSION: u16 = V10_VERSION;
 const END_MAGIC: &[u8; 4] = b"ENDW";
 
 const MAX_BEINGS: usize = 200_000;
@@ -571,6 +598,15 @@ fn write_world(path: impl AsRef<Path>, sim: &Simulation, version: u16) -> std::i
     if version >= SOCIETY_VERSION {
         write_society(&mut e, &sim.civ.society)?;
     }
+    if version >= REMNANTS_VERSION {
+        write_remnants(&mut e, &sim.remnants)?;
+    }
+    if version >= AFTERMATH_VERSION {
+        write_aftermath(&mut e, &sim.aftermath.log)?;
+    }
+    if version >= COURTSHIP_VERSION {
+        write_courtship(&mut e, &sim.courtship)?;
+    }
     e.bytes(END_MAGIC)?;
     e.w.flush()
 }
@@ -651,6 +687,15 @@ pub fn load_world(path: impl AsRef<Path>, sim: &mut Simulation) -> std::io::Resu
     }
     if version >= SOCIETY_VERSION {
         read_society(&mut d, sim)?;
+    }
+    if version >= REMNANTS_VERSION {
+        read_remnants(&mut d, sim)?;
+    }
+    if version >= AFTERMATH_VERSION {
+        read_aftermath(&mut d, sim)?;
+    }
+    if version >= COURTSHIP_VERSION {
+        read_courtship(&mut d, sim)?;
     }
 
     let mut end = [0u8; 4];
@@ -5306,6 +5351,400 @@ fn finite_f64(v: f64) -> f64 {
 }
 
 // ---------------------------------------------------------------------------
+// v10: remnants, aftermath and courtship
+// ---------------------------------------------------------------------------
+
+fn write_rect<W: Write>(e: &mut Enc<W>, r: TileRect) -> std::io::Result<()> {
+    e.u32(r.x as u32)?;
+    e.u32(r.y as u32)?;
+    e.u32(r.w)?;
+    e.u32(r.h)
+}
+
+fn read_rect<R: Read>(d: &mut Dec<R>) -> std::io::Result<TileRect> {
+    Ok(TileRect::new(
+        d.u32()? as i32,
+        d.u32()? as i32,
+        d.u32()?,
+        d.u32()?,
+    ))
+}
+
+fn remnant_cause_to_u8(v: RemnantCause) -> u8 {
+    match v {
+        RemnantCause::Abandoned => 0,
+        RemnantCause::Famine => 1,
+        RemnantCause::Plague => 2,
+        RemnantCause::War => 3,
+        RemnantCause::Disaster => 4,
+        RemnantCause::Extinct => 5,
+    }
+}
+
+fn remnant_cause_from_u8(v: u8) -> std::io::Result<RemnantCause> {
+    Ok(match v {
+        0 => RemnantCause::Abandoned,
+        1 => RemnantCause::Famine,
+        2 => RemnantCause::Plague,
+        3 => RemnantCause::War,
+        4 => RemnantCause::Disaster,
+        5 => RemnantCause::Extinct,
+        _ => return Err(invalid("invalid remnant cause")),
+    })
+}
+
+fn aftermath_kind_to_u8(v: AftermathEventKind) -> u8 {
+    match v {
+        AftermathEventKind::Migration => 0,
+        AftermathEventKind::MassDeath => 1,
+        AftermathEventKind::PlagueOutbreak => 2,
+        AftermathEventKind::Famine => 3,
+        AftermathEventKind::WarRaid => 4,
+        AftermathEventKind::BuildingCollapse => 5,
+        AftermathEventKind::Abandonment => 6,
+        AftermathEventKind::Extinction => 7,
+    }
+}
+
+fn aftermath_kind_from_u8(v: u8) -> std::io::Result<AftermathEventKind> {
+    Ok(match v {
+        0 => AftermathEventKind::Migration,
+        1 => AftermathEventKind::MassDeath,
+        2 => AftermathEventKind::PlagueOutbreak,
+        3 => AftermathEventKind::Famine,
+        4 => AftermathEventKind::WarRaid,
+        5 => AftermathEventKind::BuildingCollapse,
+        6 => AftermathEventKind::Abandonment,
+        7 => AftermathEventKind::Extinction,
+        _ => return Err(invalid("invalid aftermath event kind")),
+    })
+}
+
+fn aftermath_cause_to_u8(v: AftermathCause) -> u8 {
+    match v {
+        AftermathCause::Famine => 0,
+        AftermathCause::Plague => 1,
+        AftermathCause::War => 2,
+        AftermathCause::Disaster => 3,
+        AftermathCause::Starvation => 4,
+        AftermathCause::Disease => 5,
+        AftermathCause::Unknown => 6,
+    }
+}
+
+fn aftermath_cause_from_u8(v: u8) -> std::io::Result<AftermathCause> {
+    Ok(match v {
+        0 => AftermathCause::Famine,
+        1 => AftermathCause::Plague,
+        2 => AftermathCause::War,
+        3 => AftermathCause::Disaster,
+        4 => AftermathCause::Starvation,
+        5 => AftermathCause::Disease,
+        6 => AftermathCause::Unknown,
+        _ => return Err(invalid("invalid aftermath cause")),
+    })
+}
+
+fn write_pair_kind<W: Write>(e: &mut Enc<W>, kind: PairKind) -> std::io::Result<()> {
+    match kind {
+        PairKind::Human => e.u8(0),
+        PairKind::Animal(sp) => {
+            e.u8(1)?;
+            e.u8(species_to_u8(sp))
+        }
+    }
+}
+
+fn read_pair_kind<R: Read>(d: &mut Dec<R>) -> std::io::Result<PairKind> {
+    Ok(match d.u8()? {
+        0 => PairKind::Human,
+        1 => PairKind::Animal(species_from_u8(d.u8()?)?),
+        _ => return Err(invalid("invalid courtship pair kind")),
+    })
+}
+
+fn write_remnants<W: Write>(e: &mut Enc<W>, r: &RemnantsSystem) -> std::io::Result<()> {
+    let ruins = r.ruins().len().min(MAX_RUINS);
+    e.u32(ruins as u32)?;
+    for o in r.ruins().iter().take(ruins) {
+        e.u32(o.id)?;
+        e.u8(building_kind_to_u8(o.kind))?;
+        write_rect(e, o.footprint)?;
+        e.f32(o.x)?;
+        e.f32(o.y)?;
+        e.u8(remnant_cause_to_u8(o.cause))?;
+        e.f64(o.year)?;
+        e.f32(o.decay)?;
+        e.u64(o.seed)?;
+    }
+
+    let graves = r.graves().len().min(MAX_GRAVES);
+    e.u32(graves as u32)?;
+    for o in r.graves().iter().take(graves) {
+        e.f32(o.x)?;
+        e.f32(o.y)?;
+        e.u32(o.count)?;
+        e.u8(remnant_cause_to_u8(o.cause))?;
+        e.f64(o.year)?;
+    }
+
+    let corpses = r.corpses().len().min(MAX_CORPSES);
+    e.u32(corpses as u32)?;
+    for o in r.corpses().iter().take(corpses) {
+        e.f32(o.x)?;
+        e.f32(o.y)?;
+        e.u8(remnant_cause_to_u8(o.cause))?;
+        e.f64(o.year)?;
+        e.f32(o.decay)?;
+    }
+
+    let cohorts = r.cohorts().len().min(MAX_COHORTS);
+    e.u32(cohorts as u32)?;
+    for o in r.cohorts().iter().take(cohorts) {
+        e.f32(o.from.0)?;
+        e.f32(o.from.1)?;
+        e.f32(o.to.0)?;
+        e.f32(o.to.1)?;
+        e.u32(o.count)?;
+        e.f64(o.year)?;
+        e.f32(o.progress)?;
+    }
+
+    let bundles = r.bundles().len().min(MAX_BUNDLES);
+    e.u32(bundles as u32)?;
+    for o in r.bundles().iter().take(bundles) {
+        e.f32(o.x)?;
+        e.f32(o.y)?;
+        e.u64(o.seed)?;
+    }
+
+    let markers = r.plague_markers().len().min(MAX_PLAGUE_MARKERS);
+    e.u32(markers as u32)?;
+    for o in r.plague_markers().iter().take(markers) {
+        e.f32(o.x)?;
+        e.f32(o.y)?;
+        e.u32(o.count)?;
+        e.f64(o.year)?;
+        e.f32(o.decay)?;
+    }
+
+    // The id counter must survive so restored ruins never reuse an id.
+    e.u32(r.next_ruin_id())?;
+    e.u64(r.dropped)
+}
+
+fn read_remnants<R: Read>(d: &mut Dec<R>, sim: &mut Simulation) -> std::io::Result<()> {
+    let n = d.count(MAX_RUINS)?;
+    let mut ruins = Vec::with_capacity(n);
+    for _ in 0..n {
+        ruins.push(Ruin {
+            id: d.u32()?,
+            kind: building_kind_from_u8(d.u8()?)?,
+            footprint: read_rect(d)?,
+            x: sanitize(d.f32()?, -1.0e7, 1.0e7),
+            y: sanitize(d.f32()?, -1.0e7, 1.0e7),
+            cause: remnant_cause_from_u8(d.u8()?)?,
+            year: finite_f64(d.f64()?),
+            decay: sanitize(d.f32()?, 0.0, 1.0),
+            seed: d.u64()?,
+        });
+    }
+
+    let n = d.count(MAX_GRAVES)?;
+    let mut graves = Vec::with_capacity(n);
+    for _ in 0..n {
+        graves.push(Grave {
+            x: sanitize(d.f32()?, -1.0e7, 1.0e7),
+            y: sanitize(d.f32()?, -1.0e7, 1.0e7),
+            count: d.u32()?,
+            cause: remnant_cause_from_u8(d.u8()?)?,
+            year: finite_f64(d.f64()?),
+        });
+    }
+
+    let n = d.count(MAX_CORPSES)?;
+    let mut corpses = Vec::with_capacity(n);
+    for _ in 0..n {
+        corpses.push(CorpseMark {
+            x: sanitize(d.f32()?, -1.0e7, 1.0e7),
+            y: sanitize(d.f32()?, -1.0e7, 1.0e7),
+            cause: remnant_cause_from_u8(d.u8()?)?,
+            year: finite_f64(d.f64()?),
+            decay: sanitize(d.f32()?, 0.0, 1.0),
+        });
+    }
+
+    let n = d.count(MAX_COHORTS)?;
+    let mut cohorts = Vec::with_capacity(n);
+    for _ in 0..n {
+        cohorts.push(MigrantCohort {
+            from: (
+                sanitize(d.f32()?, -1.0e7, 1.0e7),
+                sanitize(d.f32()?, -1.0e7, 1.0e7),
+            ),
+            to: (
+                sanitize(d.f32()?, -1.0e7, 1.0e7),
+                sanitize(d.f32()?, -1.0e7, 1.0e7),
+            ),
+            count: d.u32()?,
+            year: finite_f64(d.f64()?),
+            progress: sanitize(d.f32()?, 0.0, 1.0),
+        });
+    }
+
+    let n = d.count(MAX_BUNDLES)?;
+    let mut bundles = Vec::with_capacity(n);
+    for _ in 0..n {
+        bundles.push(Bundle {
+            x: sanitize(d.f32()?, -1.0e7, 1.0e7),
+            y: sanitize(d.f32()?, -1.0e7, 1.0e7),
+            seed: d.u64()?,
+        });
+    }
+
+    let n = d.count(MAX_PLAGUE_MARKERS)?;
+    let mut markers = Vec::with_capacity(n);
+    for _ in 0..n {
+        markers.push(PlagueMarker {
+            x: sanitize(d.f32()?, -1.0e7, 1.0e7),
+            y: sanitize(d.f32()?, -1.0e7, 1.0e7),
+            count: d.u32()?,
+            year: finite_f64(d.f64()?),
+            decay: sanitize(d.f32()?, 0.0, 1.0),
+        });
+    }
+
+    let next_id = d.u32()?;
+    let dropped = d.u64()?;
+    sim.remnants = RemnantsSystem::restore(
+        ruins, graves, corpses, cohorts, bundles, markers, next_id, dropped,
+    );
+    Ok(())
+}
+
+fn write_aftermath<W: Write>(e: &mut Enc<W>, log: &AftermathLog) -> std::io::Result<()> {
+    let n = log.len().min(MAX_AFTERMATH_EVENTS);
+    e.u32(n as u32)?;
+    let skip = log.len().saturating_sub(n);
+    for ev in log.iter().skip(skip) {
+        e.f64(ev.year)?;
+        e.f32(ev.x)?;
+        e.f32(ev.y)?;
+        e.opt_u32(ev.tribe)?;
+        e.u8(aftermath_kind_to_u8(ev.kind))?;
+        e.u32(ev.count)?;
+        e.u8(aftermath_cause_to_u8(ev.cause))?;
+        e.str(&ev.text)?;
+    }
+    e.u64(log.total_recorded)?;
+    e.u64(log.dropped)
+}
+
+fn read_aftermath<R: Read>(d: &mut Dec<R>, sim: &mut Simulation) -> std::io::Result<()> {
+    let n = d.count(MAX_AFTERMATH_EVENTS)?;
+    let mut events = VecDeque::with_capacity(n);
+    for _ in 0..n {
+        events.push_back(AftermathEvent {
+            year: finite_f64(d.f64()?),
+            x: sanitize(d.f32()?, -1.0e7, 1.0e7),
+            y: sanitize(d.f32()?, -1.0e7, 1.0e7),
+            tribe: d.opt_u32()?,
+            kind: aftermath_kind_from_u8(d.u8()?)?,
+            count: d.u32()?,
+            cause: aftermath_cause_from_u8(d.u8()?)?,
+            text: d.str()?,
+        });
+    }
+    let total_recorded = d.u64()?;
+    let dropped = d.u64()?;
+    sim.aftermath.log = AftermathLog::restore(events, total_recorded, dropped);
+    Ok(())
+}
+
+fn write_courtship<W: Write>(e: &mut Enc<W>, c: &CourtshipSystem) -> std::io::Result<()> {
+    let pairs = c.active().len().min(MAX_PAIRS);
+    e.u32(pairs as u32)?;
+    for p in c.active().iter().take(pairs) {
+        e.u64(p.a_id)?;
+        e.u64(p.b_id)?;
+        write_pair_kind(e, p.kind)?;
+        e.f32(p.x)?;
+        e.f32(p.y)?;
+        e.f32(p.ax)?;
+        e.f32(p.ay)?;
+        e.f32(p.bx)?;
+        e.f32(p.by)?;
+        e.f32(p.phase)?;
+        e.f32(p.days_left)?;
+        e.u32(p.seed)?;
+        e.f32(p.duration)?;
+        e.bool(p.ends_in_birth)?;
+    }
+
+    let bursts = c.active_bursts().len().min(MAX_BURSTS);
+    e.u32(bursts as u32)?;
+    for b in c.active_bursts().iter().take(bursts) {
+        write_pair_kind(e, b.kind)?;
+        e.f32(b.x)?;
+        e.f32(b.y)?;
+        e.f32(b.age)?;
+        e.u32(b.seed)?;
+    }
+
+    // Lifetime counters plus the deterministic seed source.
+    e.u64(c.total_courtships)?;
+    e.u64(c.total_birth_flashes)?;
+    e.u64(c.seed_state())
+}
+
+fn read_courtship<R: Read>(d: &mut Dec<R>, sim: &mut Simulation) -> std::io::Result<()> {
+    let n = d.count(MAX_PAIRS)?;
+    let mut pairs = Vec::with_capacity(n);
+    for _ in 0..n {
+        pairs.push(CourtingPair {
+            a_id: d.u64()?,
+            b_id: d.u64()?,
+            kind: read_pair_kind(d)?,
+            x: sanitize(d.f32()?, -1.0e7, 1.0e7),
+            y: sanitize(d.f32()?, -1.0e7, 1.0e7),
+            ax: sanitize(d.f32()?, -1.0e7, 1.0e7),
+            ay: sanitize(d.f32()?, -1.0e7, 1.0e7),
+            bx: sanitize(d.f32()?, -1.0e7, 1.0e7),
+            by: sanitize(d.f32()?, -1.0e7, 1.0e7),
+            phase: sanitize(d.f32()?, 0.0, 1.0),
+            days_left: sanitize(d.f32()?, 0.0, 1.0e4),
+            seed: d.u32()?,
+            duration: sanitize(d.f32()?, 0.0, 1.0e4),
+            ends_in_birth: d.bool()?,
+        });
+    }
+
+    let n = d.count(MAX_BURSTS)?;
+    let mut bursts = Vec::with_capacity(n);
+    for _ in 0..n {
+        bursts.push(BirthFlash {
+            kind: read_pair_kind(d)?,
+            x: sanitize(d.f32()?, -1.0e7, 1.0e7),
+            y: sanitize(d.f32()?, -1.0e7, 1.0e7),
+            age: sanitize(d.f32()?, 0.0, 1.0e4),
+            seed: d.u32()?,
+        });
+    }
+
+    let total_courtships = d.u64()?;
+    let total_birth_flashes = d.u64()?;
+    let seed_state = d.u64()?;
+    sim.courtship = CourtshipSystem::restore(
+        pairs,
+        bursts,
+        seed_state,
+        total_courtships,
+        total_birth_flashes,
+    );
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
 // v3 tags and small helpers
 // ---------------------------------------------------------------------------
 
@@ -7539,6 +7978,7 @@ mod tests {
     use crate::sim::agriculture::LivestockKind;
     use crate::sim::brain::Discovery;
     use crate::sim::civilization::{Building, PendingOffer, Tribe};
+    use crate::sim::courtship::HUMAN_COURTSHIP_DAYS;
     use crate::sim::social::{TribeLanguage, TribeRelation};
     use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -10113,6 +10553,212 @@ mod tests {
         drop(f);
         let mut loaded = Simulation::new_fresh(sim.seed);
         assert!(load_world(&path, &mut loaded).is_err());
+        let _ = std::fs::remove_file(&path);
+    }
+
+    fn populate_remnants(sim: &mut Simulation) {
+        sim.remnants.record_building_loss(
+            BuildingKind::Hut,
+            TileRect::from_center_size(40.0, 50.0, 3.0),
+            40.0,
+            50.0,
+            RemnantCause::Abandoned,
+            12.0,
+        );
+        sim.remnants
+            .record_deaths(100.0, 100.0, 7, RemnantCause::Plague, 3.0);
+        sim.remnants
+            .record_migration((10.0, 10.0), (60.0, 20.0), 9, 4.0);
+    }
+
+    fn aftermath_event(year: f64, text: &str) -> AftermathEvent {
+        AftermathEvent {
+            year,
+            x: 104.0,
+            y: 82.0,
+            tribe: Some(7),
+            kind: AftermathEventKind::PlagueOutbreak,
+            count: 5,
+            cause: AftermathCause::Disease,
+            text: text.to_string(),
+        }
+    }
+
+    #[test]
+    fn remnants_round_trip_keeps_ruins_graves_and_cohorts() {
+        let path = temp_path("remnants_v10");
+        let mut sim = sample_sim();
+        populate_remnants(&mut sim);
+        let next_id = sim.remnants.next_ruin_id();
+        assert!(next_id > 1);
+
+        save_world(&path, &sim).expect("save v10 world");
+        let mut loaded = Simulation::new_fresh(sim.seed);
+        load_world(&path, &mut loaded).expect("load v10 world");
+
+        assert_eq!(loaded.remnants.ruins().len(), 1);
+        let ruin = &loaded.remnants.ruins()[0];
+        assert_eq!(ruin.kind, BuildingKind::Hut);
+        assert_eq!(ruin.cause, RemnantCause::Abandoned);
+        assert_eq!(ruin.footprint, TileRect::from_center_size(40.0, 50.0, 3.0));
+        assert_eq!(ruin.year, 12.0);
+        assert_eq!(loaded.remnants.next_ruin_id(), next_id);
+        assert_eq!(loaded.remnants.bundles().len(), 1, "home luggage survives");
+        assert_eq!(loaded.remnants.graves().len(), 1);
+        assert_eq!(loaded.remnants.graves()[0].count, 7);
+        assert_eq!(loaded.remnants.graves()[0].cause, RemnantCause::Plague);
+        assert!(!loaded.remnants.corpses().is_empty());
+        assert_eq!(loaded.remnants.plague_markers().len(), 1);
+        assert_eq!(loaded.remnants.cohorts().len(), 1);
+        assert_eq!(loaded.remnants.cohorts()[0].count, 9);
+        assert!((loaded.remnants.cohorts()[0].to.0 - 60.0).abs() < 1e-6);
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn aftermath_log_round_trip_is_bounded_and_preserves_text() {
+        let path = temp_path("aftermath_v10");
+        let mut sim = sample_sim();
+        sim.aftermath
+            .log
+            .record(aftermath_event(3.2, "Year 3.2: 5 fell to fever near (104, 82)"));
+        sim.aftermath
+            .log
+            .record(aftermath_event(3.4, "Year 3.4: Keshia was abandoned"));
+        let recorded = sim.aftermath.log.total_recorded;
+
+        save_world(&path, &sim).expect("save v10 world");
+        let mut loaded = Simulation::new_fresh(sim.seed);
+        load_world(&path, &mut loaded).expect("load v10 world");
+
+        assert_eq!(loaded.aftermath.len(), 2);
+        assert_eq!(loaded.aftermath.log.total_recorded, recorded);
+        let recent = loaded.aftermath.recent(2);
+        assert_eq!(recent[0].kind, AftermathEventKind::PlagueOutbreak);
+        assert_eq!(recent[0].cause, AftermathCause::Disease);
+        assert_eq!(recent[0].count, 5);
+        assert!(recent[1].text.contains("abandoned"));
+        assert_eq!(loaded.aftermath.near(104.0, 82.0, 8.0).len(), 2);
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn courtship_round_trip_keeps_pairs_phases_timers_and_seed() {
+        let path = temp_path("courtship_v10");
+        let mut sim = sample_sim();
+        assert!(sim.courtship.begin_human_courtship(11, 12, 30.0, 40.0));
+        assert!(sim
+            .courtship
+            .record_animal(21, 22, Species::Wolf, 50.0, 60.0));
+        sim.courtship.step(0.5);
+        assert!(sim.courtship.birth_burst(70.0, 80.0, PairKind::Human));
+        let seed_state = sim.courtship.seed_state();
+        let phase = sim.courtship.active()[0].phase;
+
+        save_world(&path, &sim).expect("save v10 world");
+        let mut loaded = Simulation::new_fresh(sim.seed);
+        load_world(&path, &mut loaded).expect("load v10 world");
+
+        assert_eq!(loaded.courtship.len(), 2);
+        assert_eq!(loaded.courtship.seed_state(), seed_state);
+        assert_eq!(loaded.courtship.total_courtships, 2);
+        let human = loaded
+            .courtship
+            .active()
+            .iter()
+            .find(|p| p.kind.is_human())
+            .expect("human pair");
+        assert_eq!((human.a_id, human.b_id), (11, 12));
+        assert!((human.x - 30.0).abs() < 1e-6 && (human.y - 40.0).abs() < 1e-6);
+        assert!((human.phase - phase).abs() < 1e-6);
+        assert!((human.days_left - (HUMAN_COURTSHIP_DAYS - 0.5)).abs() < 1e-6);
+        assert!(!human.ends_in_birth);
+        let animal = loaded
+            .courtship
+            .active()
+            .iter()
+            .find(|p| p.kind.species() == Some(Species::Wolf))
+            .expect("animal pair");
+        assert!(animal.ends_in_birth);
+        assert_eq!(loaded.courtship.active_bursts().len(), 1);
+
+        // The restored seed source continues the exact same sequence.
+        let mut before = sim.courtship.clone();
+        let mut after = loaded.courtship.clone();
+        assert!(before.begin_human_courtship(31, 32, 5.0, 6.0));
+        assert!(after.begin_human_courtship(31, 32, 5.0, 6.0));
+        assert_eq!(
+            before.active().last().unwrap().seed,
+            after.active().last().unwrap().seed
+        );
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn v9_files_load_with_empty_v10_systems() {
+        let path = temp_path("legacy_v9");
+        let mut sim = sample_sim();
+        populate_remnants(&mut sim);
+        sim.aftermath
+            .log
+            .record(aftermath_event(3.2, "Year 3.2: forgotten"));
+        sim.courtship.begin_human_courtship(11, 12, 30.0, 40.0);
+        write_world(&path, &sim, 9).expect("save v9 world");
+
+        let mut loaded = Simulation::new_fresh(sim.seed);
+        let n = load_world(&path, &mut loaded).expect("load v9 world");
+        assert_eq!(n, sim.beings.len());
+        // A v9 file never stored these layers: start empty, not half-built.
+        assert!(loaded.remnants.is_empty());
+        assert!(loaded.aftermath.is_empty());
+        assert!(loaded.courtship.is_empty());
+        assert!(loaded.courtship.active_bursts().is_empty());
+        advance_frames(&mut loaded, 5);
+        assert!(loaded.remnants.is_empty() || loaded.remnants.ruins().len() <= MAX_RUINS);
+        assert!(loaded.aftermath.len() <= MAX_AFTERMATH_EVENTS);
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn v10_combined_systems_survive_load_and_advance() {
+        let path = temp_path("v10_combined");
+        let mut sim = sample_sim();
+        sim.civ.tribes.push(test_tribe());
+        populate_remnants(&mut sim);
+        sim.aftermath
+            .log
+            .record(aftermath_event(3.2, "Year 3.2: 5 fell to fever near (104, 82)"));
+        sim.courtship.begin_human_courtship(11, 12, 30.0, 40.0);
+        sim.courtship
+            .record_animal(21, 22, Species::Deer, 50.0, 60.0);
+
+        save_world(&path, &sim).expect("save v10 world");
+        let size = std::fs::metadata(&path).unwrap().len();
+        assert!(size > 0);
+        let mut loaded = Simulation::load_world(&path).expect("load v10 world");
+        assert_eq!(loaded.remnants.ruins().len(), 1);
+        assert_eq!(loaded.remnants.graves().len(), 1);
+        assert_eq!(loaded.remnants.cohorts().len(), 1);
+        assert_eq!(loaded.aftermath.len(), 1);
+        assert_eq!(loaded.courtship.len(), 2);
+        let loaded_days = loaded.elapsed_days;
+
+        advance_frames(&mut loaded, 8);
+        assert!(loaded.elapsed_days > loaded_days);
+        assert!(loaded.remnants.ruins().len() <= MAX_RUINS);
+        assert!(loaded.remnants.graves().len() <= MAX_GRAVES);
+        assert!(loaded.remnants.corpses().len() <= MAX_CORPSES);
+        assert!(loaded.remnants.cohorts().len() <= MAX_COHORTS);
+        assert!(loaded.remnants.bundles().len() <= MAX_BUNDLES);
+        assert!(loaded.remnants.plague_markers().len() <= MAX_PLAGUE_MARKERS);
+        assert!(loaded.aftermath.len() <= MAX_AFTERMATH_EVENTS);
+        assert!(loaded.courtship.len() <= MAX_PAIRS);
+        assert!(loaded.courtship.active_bursts().len() <= MAX_BURSTS);
+
         let _ = std::fs::remove_file(&path);
     }
 }

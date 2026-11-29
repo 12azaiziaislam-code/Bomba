@@ -6,8 +6,9 @@
 //! and follows the two real beings; the child itself is only created later by
 //! the gestation registry. Animal pairs are recorded at the actual breeding
 //! event. The renderer reads the pairs to draw a ring/hearts around the two
-//! normal citizen sprites and then a birth burst. Nothing here is serialized,
-//! so `WORLD_VERSION` is unchanged.
+//! normal citizen sprites and then a birth burst. Active pairs, their phases
+//! and timers, the pending birth flashes and the deterministic seed source are
+//! persisted from `WORLD_VERSION` 10 on; older saves start empty.
 //!
 //! All advancement is a pure function of the pair's total duration and the
 //! elapsed simulated days; the small `seed` values are produced by a local
@@ -363,6 +364,13 @@ impl CourtshipSystem {
         &self.bursts
     }
 
+    /// Deterministic animation seed source, persisted so a loaded world
+    /// continues the same sequence instead of restarting it.
+    #[inline]
+    pub fn seed_state(&self) -> u64 {
+        self.seed_state
+    }
+
     #[inline]
     pub fn len(&self) -> usize {
         self.pairs.len()
@@ -390,6 +398,33 @@ impl CourtshipSystem {
     pub fn clear(&mut self) {
         self.pairs.clear();
         self.bursts.clear();
+    }
+
+    /// Rebuild the animation state from a checkpoint. Restored vectors keep
+    /// only the newest `MAX_PAIRS`/`MAX_BURSTS` rows, and the saved seed source
+    /// keeps future animation ordering replay-stable.
+    pub fn restore(
+        mut pairs: Vec<CourtingPair>,
+        mut bursts: Vec<BirthFlash>,
+        seed_state: u64,
+        total_courtships: u64,
+        total_birth_flashes: u64,
+    ) -> Self {
+        if pairs.len() > MAX_PAIRS {
+            let excess = pairs.len() - MAX_PAIRS;
+            pairs.drain(..excess);
+        }
+        if bursts.len() > MAX_BURSTS {
+            let excess = bursts.len() - MAX_BURSTS;
+            bursts.drain(..excess);
+        }
+        Self {
+            pairs,
+            bursts,
+            seed_state,
+            total_courtships,
+            total_birth_flashes,
+        }
     }
 }
 
