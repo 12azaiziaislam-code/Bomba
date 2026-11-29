@@ -539,7 +539,96 @@ fn performance(ui: &mut egui::Ui, app: &mut GenesisApp) {
         &format!("{:.1}", app.sim.beings.avg_complexity),
         theme::TEXT_DIM,
     );
+    ui.add_space(8.0);
+    minimap(ui, app);
     gpu_panel::section(ui, app);
+}
+
+/// Strategic thumbnail for the surface view: terrain, tribal centres, the
+/// selected citizen and the current camera rectangle. Click or drag to jump;
+/// the minimap never mutates the simulation, only the camera.
+fn minimap(ui: &mut egui::Ui, app: &mut GenesisApp) {
+    if app.view_mode != ViewMode::EarthSurface {
+        return;
+    }
+    app.ensure_minimap(ui.ctx());
+
+    let width = ui.available_width().max(120.0);
+    let height = (width * GRID_H as f32 / GRID_W as f32).clamp(54.0, 116.0);
+    let (rect, response) =
+        ui.allocate_exact_size(Vec2::new(width, height), Sense::click_and_drag());
+    let painter = ui.painter_at(rect);
+    painter.rect_filled(rect, 4.0, theme::BG_INSET);
+    if let Some(texture) = &app.minimap_texture {
+        painter.image(texture.id(), rect, super::UV_NORMAL, Color32::WHITE);
+    }
+    painter.rect_stroke(
+        rect,
+        4.0,
+        Stroke::new(1.0, theme::STROKE),
+        egui::StrokeKind::Inside,
+    );
+
+    let to_screen = |wx: f32, wy: f32| {
+        Pos2::new(
+            rect.left() + wx / GRID_W as f32 * rect.width(),
+            rect.top() + wy / GRID_H as f32 * rect.height(),
+        )
+    };
+
+    // Tribal centres are the strategic anchors. Their real colour is the same
+    // one used by the territory overlay, so the two views agree.
+    for tribe in &app.sim.civ.tribes {
+        let p = to_screen(tribe.center_x, tribe.center_y);
+        let r = (tribe.member_count as f32 / 60.0).clamp(1.6, 3.6);
+        painter.circle_filled(p, r + 1.0, Color32::from_rgba_unmultiplied(6, 9, 14, 200));
+        painter.circle_filled(
+            p,
+            r,
+            Color32::from_rgb(tribe.color[0], tribe.color[1], tribe.color[2]),
+        );
+    }
+
+    if let Some(id) = app.selected_being_id {
+        if let Some(idx) = app.sim.beings.ids.iter().position(|&being| being == id) {
+            let p = to_screen(app.sim.beings.x[idx], app.sim.beings.y[idx]);
+            painter.circle_filled(p, 3.4, Color32::from_rgb(8, 12, 18));
+            painter.circle_filled(p, 2.2, Color32::WHITE);
+        }
+    }
+
+    // Camera rectangle in world tiles. It is clipped to the thumbnail so a
+    // deep zoom near an edge does not paint outside the frame.
+    let view = app.last_world_view_tiles;
+    let half = view * 0.5;
+    let x0 = (app.earth_center.x - half.x).rem_euclid(GRID_W as f32);
+    let y0 = (app.earth_center.y - half.y).clamp(0.0, GRID_H as f32);
+    let x1 = (x0 + view.x).min(GRID_W as f32);
+    let y1 = (y0 + view.y).min(GRID_H as f32);
+    let camera = Rect::from_min_max(to_screen(x0, y0), to_screen(x1, y1));
+    painter.rect_stroke(
+        camera.intersect(rect),
+        0.0,
+        Stroke::new(1.2, theme::GOLD),
+        egui::StrokeKind::Inside,
+    );
+
+    if let Some(pos) = response.interact_pointer_pos() {
+        if response.clicked() || response.dragged() {
+            let wx = ((pos.x - rect.left()) / rect.width()).clamp(0.0, 1.0) * GRID_W as f32;
+            let wy = ((pos.y - rect.top()) / rect.height()).clamp(0.0, 1.0) * GRID_H as f32;
+            app.earth_center = Vec2::new(wx, wy);
+            app.earth_fit_pending = false;
+            app.follow_selected_being = false;
+        }
+    }
+
+    ui.horizontal(|ui| {
+        theme::caption(ui, "MINIMAP");
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            theme::caption(ui, "CLICK TO JUMP");
+        });
+    });
 }
 
 fn developer(ui: &mut egui::Ui, app: &mut GenesisApp) {

@@ -199,6 +199,12 @@ pub struct GenesisApp {
     earth_center: Vec2,
     earth_zoom: f32,
     earth_fit_pending: bool,
+    /// Size of the visible surface viewport in world tiles. Updated by the
+    /// central map draw and consumed by the minimap's camera rectangle.
+    last_world_view_tiles: Vec2,
+    minimap_texture: Option<TextureHandle>,
+    minimap_built_at: f64,
+    minimap_seed: u64,
     surface_body_idx: usize,
     offworld_center: Vec2,
     offworld_zoom: f32,
@@ -369,6 +375,10 @@ impl GenesisApp {
             map: map_screen::MapScreen::default(),
             earth_center: Vec2::new(GRID_W as f32 * 0.5, GRID_H as f32 * 0.5),
             earth_zoom: 0.95,
+            last_world_view_tiles: Vec2::new(GRID_W as f32, GRID_H as f32),
+            minimap_texture: None,
+            minimap_built_at: f64::NEG_INFINITY,
+            minimap_seed: 0,
             earth_fit_pending: true,
             surface_body_idx: 4,
             offworld_center: Vec2::new(PLANETARY_W as f32 * 0.5, PLANETARY_H as f32 * 0.5),
@@ -662,6 +672,54 @@ impl GenesisApp {
         if let Some(world) = action.open_earth {
             self.focus_earth_at(world);
         }
+    }
+
+    /// Build a low-resolution terrain thumbnail for the minimap. The planet is
+    /// static, but biomass and fire move; a 2.5-second wall-clock refresh is
+    /// enough to keep the thumbnail alive without sampling 12k tiles per frame.
+    fn ensure_minimap(&mut self, ctx: &egui::Context) {
+        const MW: usize = 160;
+        const MH: usize = 80;
+        let now = ctx.input(|i| i.time);
+        if self.minimap_texture.is_some()
+            && self.minimap_seed == self.sim.seed
+            && now - self.minimap_built_at < 2.5
+        {
+            return;
+        }
+        let planet = &self.sim.planet;
+        let mut rgba = vec![0u8; MW * MH * 4];
+        for y in 0..MH {
+            let wy = (y as f32 + 0.5) * GRID_H as f32 / MH as f32;
+            for x in 0..MW {
+                let wx = (x as f32 + 0.5) * GRID_W as f32 / MW as f32;
+                let idx = planet.idx_at(wx, wy);
+                let biome = planet.biome[idx];
+                let mut c = biome.base_color();
+                if !biome.is_water() {
+                    let t = planet.biomass[idx].clamp(0.0, 1.0) * 0.30;
+                    c[0] = (c[0] as f32 * (1.0 - t) + 46.0 * t) as u8;
+                    c[1] = (c[1] as f32 * (1.0 - t) + 108.0 * t) as u8;
+                    c[2] = (c[2] as f32 * (1.0 - t) + 54.0 * t) as u8;
+                }
+                if planet.fire[idx] > 0.08 {
+                    c = [228, 86, 58];
+                }
+                let o = (y * MW + x) * 4;
+                rgba[o] = c[0];
+                rgba[o + 1] = c[1];
+                rgba[o + 2] = c[2];
+                rgba[o + 3] = 255;
+            }
+        }
+        let image = ColorImage::from_rgba_unmultiplied([MW, MH], &rgba);
+        self.minimap_texture = Some(ctx.load_texture(
+            "world_minimap",
+            image,
+            TextureOptions::NEAREST,
+        ));
+        self.minimap_seed = self.sim.seed;
+        self.minimap_built_at = now;
     }
 
     fn enter_body_surface(&mut self, body_idx: usize) {
@@ -5959,6 +6017,8 @@ impl GenesisApp {
             center_screen.y - self.earth_center.y * self.earth_zoom,
         );
         let map_rect = Rect::from_min_size(top_left, Vec2::new(map_w_px, map_h_px));
+        self.last_world_view_tiles =
+            Vec2::new(rect.width(), rect.height()) / self.earth_zoom.max(0.001);
 
         // Mirror the surface camera into the hierarchical map. Streaming only
         // materialises chunks for the active tier and evicts everything else,
