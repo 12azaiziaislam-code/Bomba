@@ -1,4 +1,4 @@
-use crate::sim::beings::BeingsWorld;
+use crate::sim::beings::{walk_frame_from_phase, BeingsWorld};
 use crate::sim::civilization::{
     Building, BuildingKind, CitizenRole, CivilizationSystem, CultureStyle, FurnitureKind,
     IndoorActivity, PublicEventKind, Room, TechEra, Tribe,
@@ -22,7 +22,7 @@ use crate::sim::weather::WeatherSystem;
 use crate::ui::outfit_variants::{OutfitEnvironment, OutfitStabilizer, Season};
 use crate::ui::pixel_sprites::{
     variant_hash, BuildingMaterial, BuildingOverlay, BuildingStage, GroundDetail, ReactionEmote,
-    SpriteAtlas, SpriteFrame, WealthTier,
+    SpriteAtlas, SpriteFrame, WealthTier, HUMAN_HEAD_SHAPES, HUMAN_WALK_FRAMES,
 };
 use eframe::egui::{self, Color32, Pos2, Rect, Stroke, Vec2};
 use std::cell::Cell;
@@ -595,14 +595,18 @@ pub fn humanoid_layers(
     );
 
     let older = age_days > 170.0;
+    // Four beard levels: clean, moustache/stubble, full, long patriarch. The
+    // shape lane is independent so every face can wear every beard.
     let facial = if older {
-        2
-    } else if ((seed >> 3) & 1) == 1 {
-        1
+        3
     } else {
-        0
+        match (seed >> 3) & 3 {
+            1 => 1,
+            2 => 2,
+            _ => 0,
+        }
     };
-    let head_style = (seed as usize & 3) + facial * 4;
+    let head_style = (seed as usize % HUMAN_HEAD_SHAPES) + facial * HUMAN_HEAD_SHAPES;
     push(
         HumanoidLayerKind::Head,
         atlas.humanoid_head(head_style),
@@ -5258,11 +5262,8 @@ pub fn draw_humanoids(
             let r = (zoom * 0.45).max(MIN_MARKER_PX);
             painter.circle_filled(body.center(), r, Color32::from_rgb(255, 210, 85));
         } else {
-            let frame = if beings.walk_phase[i].sin() >= 0.0 {
-                0
-            } else {
-                1
-            };
+            let frame = walk_frame_from_phase(beings.walk_phase[i]) as usize;
+            debug_assert!(frame < HUMAN_WALK_FRAMES);
             let flip_x = beings.angle[i].cos() < 0.0;
             // Legacy composites are single-frame textures, so a full-texture
             // flip is correct for them. Packed layers are sub-rects: each one
@@ -7576,17 +7577,48 @@ mod tests {
             disaster: DisasterOverlay::SootAsh,
         };
         let a = being_layers(&atlas, &beings, i, 0, env);
-        let b = being_layers(&atlas, &beings, i, 1, env);
-        for kind in [
-            HumanoidLayerKind::Garment,
-            HumanoidLayerKind::Head,
-            HumanoidLayerKind::Headwear,
-            HumanoidLayerKind::Disaster,
-        ] {
-            let la = a.iter().find(|l| l.kind == kind).expect("layer a");
-            let lb = b.iter().find(|l| l.kind == kind).expect("layer b");
-            assert_eq!(la.uv, lb.uv, "{kind:?} changed with the walk frame");
-            assert_eq!(la.tint, lb.tint, "{kind:?} tint changed with the walk frame");
+        for frame in 1..HUMAN_WALK_FRAMES {
+            let b = being_layers(&atlas, &beings, i, frame, env);
+            for kind in [
+                HumanoidLayerKind::Garment,
+                HumanoidLayerKind::Head,
+                HumanoidLayerKind::Headwear,
+                HumanoidLayerKind::Disaster,
+            ] {
+                let la = a.iter().find(|l| l.kind == kind).expect("layer a");
+                let lb = b.iter().find(|l| l.kind == kind).expect("layer b");
+                assert_eq!(la.uv, lb.uv, "{kind:?} changed with walk frame {frame}");
+                assert_eq!(
+                    la.tint, lb.tint,
+                    "{kind:?} tint changed with walk frame {frame}"
+                );
+            }
+            // Body and carried tool are the animated layers, so every frame
+            // must select a different packed cell.
+            for kind in [HumanoidLayerKind::Body, HumanoidLayerKind::Tool] {
+                let la = a.iter().find(|l| l.kind == kind).expect("layer a");
+                let lb = b.iter().find(|l| l.kind == kind).expect("layer b");
+                assert_ne!(la.uv, lb.uv, "{kind:?} did not animate on frame {frame}");
+            }
+        }
+    }
+
+    #[test]
+    fn walk_phase_quantization_is_deterministic_and_covers_four_frames() {
+        use std::f32::consts::TAU;
+        assert_eq!(walk_frame_from_phase(0.0), 0);
+        assert_eq!(walk_frame_from_phase(TAU * 0.26), 1);
+        assert_eq!(walk_frame_from_phase(TAU * 0.51), 2);
+        assert_eq!(walk_frame_from_phase(TAU * 0.76), 3);
+        assert_eq!(walk_frame_from_phase(TAU), 0);
+        assert_eq!(walk_frame_from_phase(-TAU * 0.25), 3);
+        assert_eq!(walk_frame_from_phase(f32::NAN), 0);
+        for step in 0..400 {
+            let phase = step as f32 * 0.037;
+            let a = walk_frame_from_phase(phase);
+            let b = walk_frame_from_phase(phase);
+            assert_eq!(a, b, "phase quantization must be deterministic");
+            assert!((a as usize) < HUMAN_WALK_FRAMES);
         }
     }
 
@@ -7618,8 +7650,16 @@ mod tests {
         let ctx = egui::Context::default();
         let atlas = SpriteAtlas::build(&ctx);
         let sheet = &atlas.humanoid_parts;
-        assert_eq!(sheet.cols * sheet.cell_w, 51 * 20);
-        assert_eq!(sheet.rows * sheet.cell_h, 16 * 24);
+        assert_eq!(
+            sheet.cols * sheet.cell_w,
+            crate::ui::pixel_sprites::HUMAN_SHEET_COLS
+                * crate::ui::pixel_sprites::HUMAN_CELL_W
+        );
+        assert_eq!(
+            sheet.rows * sheet.cell_h,
+            crate::ui::pixel_sprites::HUMAN_SHEET_ROWS
+                * crate::ui::pixel_sprites::HUMAN_CELL_H
+        );
 
         let eras = [
             TechEra::StoneAndFire,
@@ -7637,12 +7677,12 @@ mod tests {
         for era in eras {
             for role in roles {
                 for wealth in WealthTier::ALL {
-                    for frame in 0..2 {
+                    for frame in 0..HUMAN_WALK_FRAMES {
                         let body =
                             atlas.humanoid_body(era, CultureStyle::Timberland, role, wealth, frame);
-                        let head = atlas.humanoid_head(frame * 4);
+                        let head = atlas.humanoid_head(frame * HUMAN_HEAD_SHAPES);
                         let hair = atlas.humanoid_hair(frame * 3);
-                        let tool = atlas.humanoid_tool(era, role, frame == 0, frame);
+                        let tool = atlas.humanoid_tool(era, role, frame % 2 == 0, frame);
                         let mut frames: Vec<&SpriteFrame<'_>> = vec![&body, &head, &hair, &tool];
                         if let Some(hat) = atlas.humanoid_hat(era, role, wealth) {
                             // Hat frames are owned by the atlas; keep the value

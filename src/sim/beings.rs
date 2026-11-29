@@ -340,6 +340,17 @@ impl InteriorActivity {
     }
 }
 
+/// Quantize a continuously advancing walk phase into the four-frame cycle used
+/// by the packed humanoid sheet. `TAU` is split into equal quarters, so frame
+/// changes happen at fixed phase boundaries and a citizen cannot jitter between
+/// poses on consecutive ticks while its phase barely moves.
+#[inline]
+pub fn walk_frame_from_phase(phase: f32) -> u8 {
+    let phase = if phase.is_finite() { phase } else { 0.0 };
+    let quarter = std::f32::consts::TAU * 0.25;
+    ((phase.rem_euclid(std::f32::consts::TAU) / quarter).floor() as u32 % 4) as u8
+}
+
 #[derive(Clone, Debug)]
 pub struct BeingSnapshot {
     pub id: u64,
@@ -365,7 +376,7 @@ pub struct BeingSnapshot {
     /// Detailed, bounded injuries for inspection UI. Never rendered as gore.
     pub injuries: Vec<Injury>,
     pub age_days: f32,
-    /// Walk-cycle frame (0/1) at snapshot time. The inspector portrait uses
+    /// Walk-cycle frame (0..3) at snapshot time. The inspector portrait uses
     /// this so its body/tool pose matches the world sprite exactly.
     pub walk_frame: u8,
     pub sensor_range: f32,
@@ -5417,7 +5428,7 @@ impl BeingsWorld {
                 .map(|set| set.iter().copied().collect())
                 .unwrap_or_default(),
             age_days: self.age_days[idx],
-            walk_frame: if self.walk_phase[idx].sin() >= 0.0 { 0 } else { 1 },
+            walk_frame: walk_frame_from_phase(self.walk_phase[idx]),
             sensor_range: self.genome[idx].sensor_range,
             speed_gene: self.genome[idx].speed_gene,
             immunity_gene: self.genome[idx].immunity_gene,
