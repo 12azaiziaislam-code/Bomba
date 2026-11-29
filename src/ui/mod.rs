@@ -4961,8 +4961,11 @@ impl GenesisApp {
         ui.add_space(8.0);
     }
 
-    fn draw_history_chart(&self, ui: &mut egui::Ui) {
-        let size = Vec2::new(ui.available_width(), 96.0);
+    fn draw_history_chart(&self, ui: &mut egui::Ui, height: f32) {
+        // Leave a few pixels for the panel scrollbar so the chart border and
+        // the rightmost sample never sit under it at narrow rail widths.
+        let width = (ui.available_width() - 6.0).max(72.0);
+        let size = Vec2::new(width, height);
         let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
         let painter = ui.painter_at(rect);
         painter.rect_filled(rect, 4.0, Color32::from_rgb(16, 20, 30));
