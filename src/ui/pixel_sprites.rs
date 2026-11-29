@@ -959,6 +959,13 @@ pub(crate) fn packed_frame_uv(
 // Details: 23 ground/vegetation frames. Remnants: 2112 ruin frames + 13 props
 // in a dedicated 32 x 67 sheet (2144 cells, 19 spare). Five new textures in
 // total; the finished-building and humanoid sheets keep their exact layouts.
+//
+// The finished-building budget is unchanged: every extra architectural detail
+// (mullioned windows, ridge caps, quoins, vents, weathervanes, dome ribs,
+// launch cradles, awning fringes and primitive wealth stores) is authored
+// inside the existing 28 x 28 canvas and 1056-frame grid. `add_finish_details`
+// and `add_primitive_wealth_details` only add attached 1-2 px marks, so the
+// atlas cell count, padding ring and zoom alignment stay identical.
 pub const BUILDING_VARIANT_FRAMES: usize = 11 * 8 * 4 * 3;
 pub const BUILDING_OVERLAY_FRAMES: usize = 12;
 pub const BUILDING_OVERLAY_BASE: usize = BUILDING_VARIANT_FRAMES;
@@ -4521,6 +4528,11 @@ fn draw_window(
     let glass = if lit { pal.lit } else { pal.glass };
     c.fill_rect(x, y, w, h, glass);
     if w >= 3 && h >= 3 {
+        // Glazing has a lit pane, a sky reflection and a proper mullion cross.
+        // Without these a 3-5 px window reads as a flat coloured rectangle.
+        c.fill_rect(x, y, w, 1, shade(glass, 1.16));
+        c.fill_rect(x, y + h - 1, w, 1, shade(glass, 0.78));
+        c.fill_rect(x + w / 2, y, 1, h, shade(frame, 1.18));
         c.set(
             x + 1,
             y + 1,
@@ -4530,16 +4542,26 @@ fn draw_window(
                 pal.glass_hi
             },
         );
+        if w >= 4 && h >= 4 {
+            c.set(x + w - 2, y + h - 2, pal.glass_hi);
+        }
     }
     c.fill_rect(x, y + h, w, 1, shade(pal.stone, 0.9));
     if wealth >= WealthTier::Comfortable && w >= 3 {
+        // Window box: dark trough, alternating blooms and a small accent.
         c.fill_rect(x, y + h + 1, w, 1, pal.wood_dark);
         for fx in 0..w {
-            if (fx + x as i32) % 2 == 0 {
+            if (fx + x) % 2 == 0 {
                 c.set(x + fx, y + h + 1, pal.leaf);
             }
         }
         c.set(x + w / 2, y + h, pal.accent);
+    }
+    if wealth == WealthTier::Wealthy && w >= 3 {
+        // Carved lintel/pediment crowns the wealthiest windows.
+        c.fill_rect(x - 1, y - 2, w + 2, 1, pal.trim);
+        c.set(x - 1, y - 3, shade(pal.trim, 0.8));
+        c.set(x + w, y - 3, shade(pal.trim, 0.8));
     }
 }
 
@@ -4612,8 +4634,9 @@ fn draw_silo(c: &mut PixelCanvas, x: i32, y: i32, w: i32, h: i32, pal: &Building
     for ry in (y + 4..y + h - 2).step_by(2) {
         c.set(x + w - 3, ry, pal.wood);
     }
-    c.fill_rect(x + w, y + h - 5, 3, 1, pal.metal);
-    c.set(x + w + 2, y + h - 4, pal.metal);
+    let auger_end = (x + w + 2).min(25);
+    c.fill_rect(x + w, y + h - 5, auger_end - (x + w) + 1, 1, pal.metal);
+    c.set(auger_end, y + h - 4, pal.metal);
 }
 
 fn draw_barn(c: &mut PixelCanvas, x: i32, y: i32, w: i32, h: i32, pal: &BuildingPalette) {
@@ -4626,10 +4649,14 @@ fn draw_barn(c: &mut PixelCanvas, x: i32, y: i32, w: i32, h: i32, pal: &Building
         c.fill_rect(x + 2 + i, y + 2 + i, w - 4 - i * 2, 1, barn_roof);
     }
     c.fill_rect(x - 1, y + 6, w + 2, 1, barn_roof_hi);
-    // Hayloft cupola.
+    // Hayloft cupola with a weathervane that matches the roof material.
     c.fill_rect(x + w / 2 - 2, y, 4, 3, pal.wall);
     c.fill_rect(x + w / 2 - 3, y - 1, 6, 1, barn_roof);
     c.set(x + w / 2, y + 1, pal.lit);
+    c.fill_rect(x + w / 2, y - 4, 1, 3, pal.metal);
+    c.fill_rect(x + w / 2 - 2, y - 3, 5, 1, pal.metal);
+    c.set(x + w / 2 - 2, y - 4, shade(pal.metal, 1.16));
+    c.set(x + w / 2 + 2, y - 2, shade(pal.metal, 0.78));
     // Big braced doors with pale trim.
     c.fill_rect(x + 2, y + 8, w - 4, h - 8, pal.wood_dark);
     c.fill_rect(x + 3, y + 9, w - 6, h - 10, pal.wood);
@@ -4657,8 +4684,8 @@ fn draw_cooling_tower(c: &mut PixelCanvas, x: i32, y: i32, w: i32, h: i32, pal: 
     c.fill_rect(x + 2, y + h - 1, w - 4, 1, shade(pal.stone, 0.74));
     c.fill_rect(x + w / 2 - 1, y + 2, 1, h - 4, shade(pal.wall, 0.84));
     for (sx, sy) in [(2, 0), (-3, 2), (1, 4)] {
-        c.fill_circle(x + w / 2 + sx, y - 2 - sy, 2, rgba(216, 222, 232));
-        c.set(x + w / 2 + sx, y - 4 - sy, rgba(238, 242, 248));
+        c.fill_circle(x + w / 2 + sx, y - sy, 2, rgba(216, 222, 232));
+        c.set(x + w / 2 + sx, y - sy - 2, rgba(238, 242, 248));
     }
 }
 
@@ -4783,9 +4810,12 @@ fn draw_hide_tent(
     let light = pal.wall_light;
     let apex_y = base_y - height;
 
-    // Poles first so their tips read above the canopy.
-    px_line(c, cx, apex_y - 4, cx - half_w - 3, base_y + 1, pal.wood_dark);
-    px_line(c, cx, apex_y - 4, cx + half_w + 3, base_y + 1, pal.wood_dark);
+    // Poles first so their tips read above the canopy. Tips are clamped
+    // inside the 28 px canvas so the outline keeps a transparent safety ring.
+    let left_tip = (cx - half_w - 3).max(2);
+    let right_tip = (cx + half_w + 3).min(25);
+    px_line(c, cx, apex_y - 4, left_tip, base_y + 1, pal.wood_dark);
+    px_line(c, cx, apex_y - 4, right_tip, base_y + 1, pal.wood_dark);
 
     for i in 0..height {
         let y = apex_y + i;
@@ -4809,7 +4839,7 @@ fn draw_hide_tent(
             c.set(x, base_y + 1, shade(hide, 0.82));
         }
     }
-    for x in [cx - half_w - 3, cx + half_w + 3] {
+    for x in [left_tip, right_tip] {
         c.set(x, base_y + 1, pal.wood_dark);
         px_line(c, cx, apex_y + 2, x, base_y, shade(pal.wood, 0.86));
     }
@@ -5095,8 +5125,8 @@ fn draw_wattle_hut(
         c.fill_rect(cx - half, eave_y - roof_h + i, half * 2 + 1, 1, pal.roof);
     }
     clad_roof(c, pal.roof, pal, material);
-    // Ragged thatch hem.
-    for x in (cx - half_w - 2)..=(cx + half_w + 2) {
+    // Ragged thatch hem, clamped inside the canvas padding.
+    for x in ((cx - half_w - 2).max(2))..=((cx + half_w + 2).min(25)) {
         if x % 2 == 0 {
             c.set(x, eave_y + 1, pal.roof_dark);
         }
@@ -5240,36 +5270,65 @@ fn draw_stone_age_building(
 ) {
     let base_y = 24;
     match kind {
-        BuildingKind::Hearth => draw_fire_pit(c, 14, 22, pal, true),
+        BuildingKind::Hearth => {
+            draw_fire_pit(c, 13, 22, pal, true);
+            if wealth >= WealthTier::Comfortable {
+                draw_drying_rack(c, 2, 24, 6, 7, pal, false);
+            }
+            if wealth == WealthTier::Wealthy {
+                draw_hide_bundle(c, 21, 24, pal);
+                c.set(2, 20, pal.trim);
+                c.set(3, 20, pal.trim);
+            }
+        }
         BuildingKind::Hut => {
             match (seed.wrapping_add(wealth.index() as u32)) % 4 {
                 0 => draw_hide_tent(c, 14, base_y, 8, 15, pal, seed, true),
                 1 => draw_lean_to(c, 14, base_y, 17, 14, pal),
                 2 => {
                     draw_brush_hut(c, 13, base_y, 8, 9, pal);
-                    draw_fire_pit(c, 22, 24, pal, false);
+                    draw_fire_pit(c, 21, 23, pal, false);
                 }
                 _ => {
                     draw_dugout(c, 14, base_y, pal);
-                    draw_fire_pit(c, 23, 25, pal, false);
+                    draw_fire_pit(c, 21, 23, pal, false);
                 }
             }
             if wealth >= WealthTier::Comfortable {
                 draw_drying_rack(c, 2, base_y, 7, 9, pal, false);
             }
+            if wealth == WealthTier::Wealthy {
+                // A clan banner and a second drying rack mark the headman's hut.
+                draw_banner(c, 21, 8, pal);
+                draw_drying_rack(c, 22, base_y, 3, 6, pal, true);
+                c.set(3, 14, pal.trim);
+            }
         }
         BuildingKind::House => {
             draw_hide_tent(c, 11, base_y, 9, 17, pal, seed, true);
-            draw_lean_to(c, 22, base_y, 9, 9, pal);
+            draw_lean_to(c, 20, base_y, 9, 9, pal);
             if wealth >= WealthTier::Comfortable {
                 draw_fence(c, 2, 26, 8, pal);
+            }
+            if wealth == WealthTier::Wealthy {
+                draw_drying_rack(c, 2, 24, 4, 6, pal, true);
+                c.set(2, 16, pal.trim);
+                c.set(19, 16, pal.trim);
             }
         }
         BuildingKind::Estate => {
             draw_hide_tent(c, 14, base_y, 10, 18, pal, seed, true);
-            draw_hide_tent(c, 4, base_y, 4, 8, pal, seed + 3, false);
-            draw_hide_tent(c, 24, base_y, 4, 8, pal, seed + 7, false);
-            draw_banner(c, 26, 6, pal);
+            draw_hide_tent(c, 5, base_y, 3, 8, pal, seed + 3, false);
+            draw_hide_tent(c, 22, base_y, 3, 8, pal, seed + 7, false);
+            draw_banner(c, 21, 6, pal);
+            if wealth >= WealthTier::Comfortable {
+                draw_drying_rack(c, 2, 24, 4, 7, pal, false);
+            }
+            if wealth == WealthTier::Wealthy {
+                draw_basket(c, 20, 24, pal);
+                c.set(22, 17, pal.trim);
+                c.set(23, 18, pal.trim);
+            }
         }
         BuildingKind::FarmPlot => draw_primitive_field(c, pal, wealth, seed, true),
         BuildingKind::Barn => {
@@ -5280,7 +5339,14 @@ fn draw_stone_age_building(
         BuildingKind::Clinic => {
             draw_hide_tent(c, 9, base_y, 6, 12, pal, seed, true);
             draw_drying_rack(c, 17, base_y, 8, 10, pal, true);
-            draw_fire_pit(c, 22, 25, pal, false);
+            draw_fire_pit(c, 22, 23, pal, false);
+            if wealth >= WealthTier::Comfortable {
+                draw_basket(c, 2, 24, pal);
+            }
+            if wealth == WealthTier::Wealthy {
+                draw_fire_pit(c, 6, 23, pal, false);
+                c.set(3, 16, pal.trim);
+            }
         }
         BuildingKind::Academy => {
             draw_stone_ring(c, 14, 22, 8, pal);
@@ -5289,16 +5355,16 @@ fn draw_stone_age_building(
             c.fill_rect(20, 22, 4, 2, pal.stone);
         }
         BuildingKind::Workshop => {
-            draw_lean_to(c, 12, base_y, 15, 13, pal);
-            draw_knapping_stone(c, 21, 25, pal);
+            draw_lean_to(c, 12, base_y, 15, 10, pal);
+            draw_knapping_stone(c, 19, 24, pal);
         }
         BuildingKind::Lab => {
             draw_hide_tent(c, 11, base_y, 7, 14, pal, seed, true);
             draw_charm_pole(c, 21, base_y, pal);
-            draw_fire_pit(c, 23, 25, pal, false);
+            draw_fire_pit(c, 21, 23, pal, false);
         }
         BuildingKind::Launchpad => {
-            draw_stone_ring(c, 14, 24, 10, pal);
+            draw_stone_ring(c, 14, 20, 9, pal);
             draw_cairn(c, 14, base_y, pal);
             draw_fire_pit(c, 14, 15, pal, true);
             draw_totem(c, 22, base_y, pal, true);
@@ -5324,17 +5390,25 @@ fn draw_agriculture_building(
         BuildingKind::Hearth => {
             draw_fire_pit(c, 13, 22, pal, true);
             draw_basket(c, 19, 25, pal);
+            if wealth >= WealthTier::Comfortable {
+                draw_drying_rack(c, 3, 24, 6, 7, pal, true);
+            }
+            if wealth == WealthTier::Wealthy {
+                draw_basket(c, 21, 25, pal);
+                c.set(21, 18, pal.trim);
+                c.set(22, 19, pal.trim);
+            }
         }
         BuildingKind::Hut => draw_wattle_hut(c, 14, base_y, 7, 9, 8, pal, seed, true),
         BuildingKind::House => {
-            draw_wattle_hut(c, 10, base_y, 9, 10, 9, pal, seed, true);
-            draw_well(c, 21, base_y, pal);
+            draw_wattle_hut(c, 12, base_y, 7, 10, 9, pal, seed, true);
+            draw_well(c, 18, base_y, pal);
             draw_fence(c, 2, 26, 7, pal);
         }
         BuildingKind::Estate => {
             draw_longhouse(c, pal, seed);
             draw_fence(c, 2, 27, 24, pal);
-            draw_banner(c, 26, 5, pal);
+            draw_banner(c, 21, 5, pal);
         }
         BuildingKind::FarmPlot => {
             draw_primitive_field(c, pal, wealth, seed, true);
@@ -5343,30 +5417,37 @@ fn draw_agriculture_building(
         BuildingKind::Barn => {
             draw_granary(c, 6, base_y, 9, 12, pal);
             draw_basket(c, 18, base_y, pal);
-            draw_basket(c, 23, base_y, pal);
+            draw_basket(c, 20, base_y, pal);
             draw_fence(c, 17, 26, 8, pal);
         }
         BuildingKind::Clinic => {
-            draw_wattle_hut(c, 8, base_y, 6, 8, 7, pal, seed, true);
+            draw_wattle_hut(c, 11, base_y, 5, 8, 7, pal, seed, true);
             draw_drying_rack(c, 16, base_y, 8, 11, pal, true);
-            draw_basket(c, 24, base_y, pal);
+            draw_basket(c, 21, base_y, pal);
+            if wealth >= WealthTier::Comfortable {
+                draw_basket(c, 2, base_y, pal);
+            }
+            if wealth == WealthTier::Wealthy {
+                draw_fire_pit(c, 12, 23, pal, false);
+                c.set(3, 18, pal.trim);
+            }
         }
         BuildingKind::Academy => draw_open_pavilion(c, pal),
         BuildingKind::Workshop => draw_kiln_shed(c, pal),
         BuildingKind::Lab => {
-            draw_wattle_hut(c, 18, base_y, 6, 8, 7, pal, seed, true);
+            draw_wattle_hut(c, 17, base_y, 5, 8, 7, pal, seed, true);
             draw_stone_ring(c, 7, 22, 5, pal);
             draw_totem(c, 3, base_y, pal, false);
-            draw_drying_rack(c, 22, base_y, 5, 9, pal, true);
+            draw_drying_rack(c, 20, base_y, 5, 9, pal, true);
         }
         BuildingKind::Launchpad => {
-            draw_stone_ring(c, 14, 24, 10, pal);
+            draw_stone_ring(c, 14, 20, 9, pal);
             draw_fire_pit(c, 14, 22, pal, true);
             draw_totem(c, 23, base_y, pal, true);
-            draw_cairn(c, 5, base_y, pal);
+            draw_cairn(c, 7, base_y, pal);
         }
         BuildingKind::Market => {
-            draw_market_stall(c, 1, base_y, 10, pal, true);
+            draw_market_stall(c, 2, base_y, 10, pal, true);
             draw_market_stall(c, 15, base_y, 10, pal, false);
             draw_basket(c, 13, base_y, pal);
         }
@@ -5385,6 +5466,36 @@ fn draw_primitive_building(
         draw_stone_age_building(c, kind, pal, wealth, seed);
     } else {
         draw_agriculture_building(c, kind, pal, wealth, seed);
+    }
+    add_primitive_wealth_details(c, kind, pal, material, wealth);
+}
+
+/// Prosperity dressing shared by both primitive eras. Wealth is expressed with
+/// stored food, hanging bundles and ochre/brass accents rather than modern trim
+/// so a rich Stone Age camp still reads as Stone Age. Coordinates stay on the
+/// ground line and inside the canvas so every addition is attached and padded.
+fn add_primitive_wealth_details(
+    c: &mut PixelCanvas,
+    _kind: BuildingKind,
+    pal: &BuildingPalette,
+    material: BuildingMaterial,
+    wealth: WealthTier,
+) {
+    if wealth == WealthTier::Humble {
+        return;
+    }
+    // Every prosperous household keeps a covered grain/berry basket by the
+    // door. The same footprint is used in both eras, tinted by the palette.
+    draw_basket(c, 2, 24, pal);
+    if wealth == WealthTier::Wealthy {
+        if material.is_stone_age() {
+            draw_hide_bundle(c, 21, 24, pal);
+        } else {
+            draw_basket(c, 21, 24, pal);
+        }
+        c.set(2, 17, pal.trim);
+        c.set(3, 18, shade(pal.trim, 0.86));
+        c.set(6, 22, pal.accent);
     }
 }
 
@@ -5425,8 +5536,206 @@ fn make_building_variant(
         BuildingKind::Launchpad => draw_launchpad_building(&mut c, &pal, material, wealth, seed),
         BuildingKind::Market => draw_market_building(&mut c, &pal, material, wealth, seed),
     }
+    add_finish_details(&mut c, kind, &pal, material, wealth, seed);
     c.apply_outline(outline);
     c
+}
+
+/// Final authoring pass for finished (non-primitive) buildings. It adds the
+/// details that separate architecture from icons at map zoom: ridge caps,
+/// chimney/vent stacks, corner quoins, eave brackets, weathervanes, dome ribs,
+/// launch cradles and awning fringes. Every addition is attached to existing
+/// geometry, so no detached or floating shape enters the atlas.
+fn add_finish_details(
+    c: &mut PixelCanvas,
+    kind: BuildingKind,
+    pal: &BuildingPalette,
+    material: BuildingMaterial,
+    wealth: WealthTier,
+    _seed: u32,
+) {
+    match kind {
+        BuildingKind::Hearth => {
+            if wealth >= WealthTier::Comfortable {
+                // Cordwood stacked against the stone ring.
+                c.fill_rect(3, 23, 5, 1, pal.wood_dark);
+                c.fill_rect(3, 22, 5, 1, pal.wood);
+                c.fill_rect(4, 21, 3, 1, shade(pal.wood, 1.18));
+                c.set(3, 24, pal.wood_dark);
+            }
+            if wealth == WealthTier::Wealthy {
+                // Domed clay bread oven and flue: pre-industrial even when the
+                // settlement has moved on to masonry materials.
+                c.fill_rect(20, 19, 5, 5, pal.wall_dark);
+                c.fill_circle(22, 19, 2, pal.wall);
+                c.set(21, 18, pal.wall_light);
+                c.fill_rect(21, 21, 3, 2, rgba(54, 38, 28));
+                c.set(22, 21, pal.lit);
+                c.fill_rect(22, 15, 1, 3, pal.stone);
+                c.set(22, 14, shade(pal.stone, 0.74));
+            }
+        }
+        BuildingKind::Hut => {
+            // Ridge lashings bind the thatch cone to the roof poles.
+            for x in [10, 14, 18] {
+                c.fill_rect(x, 6, 1, 2, pal.wood_dark);
+                c.set(x, 7, shade(pal.wood, 1.22));
+            }
+            if wealth >= WealthTier::Comfortable {
+                c.fill_rect(11, 24, 6, 1, shade(pal.stone, 0.68));
+            }
+            if wealth == WealthTier::Wealthy {
+                c.fill_rect(7, 13, 2, 1, pal.wood_dark);
+                c.fill_rect(19, 13, 2, 1, pal.wood_dark);
+                c.set(8, 12, pal.wood);
+                c.set(19, 12, pal.wood);
+            }
+        }
+        BuildingKind::House => {
+            let modern = material.index() >= BuildingMaterial::Concrete.index();
+            if modern {
+                // Rooftop plant screen and a rail across the parapet.
+                c.fill_rect(7, 7, 5, 1, pal.metal);
+                c.fill_rect(20, 7, 3, 1, shade(pal.metal, 0.82));
+                c.set(9, 6, pal.metal);
+                if wealth >= WealthTier::Comfortable {
+                    c.fill_rect(6, 12, 16, 1, pal.trim);
+                }
+            } else {
+                // Continuous ridge cap plus a finial on the wealthiest homes.
+                c.fill_rect(10, 5, 8, 1, pal.roof_hi);
+                c.set(14, 4, shade(pal.roof_hi, 1.08));
+                if wealth == WealthTier::Wealthy {
+                    c.fill_rect(13, 3, 3, 1, pal.trim);
+                    c.set(14, 2, pal.trim);
+                }
+                // Door threshold and gable bargeboard.
+                c.fill_rect(11, 24, 6, 1, shade(pal.stone, 0.7));
+                c.set(7, 11, pal.wood_dark);
+                c.set(20, 11, pal.wood_dark);
+            }
+        }
+        BuildingKind::Estate => {
+            // Quoins and a cornice give the manor its civic weight.
+            if wealth >= WealthTier::Comfortable {
+                for y in [13, 16, 19, 22] {
+                    c.set(3, y, pal.wall_light);
+                    c.set(24, y, pal.wall_light);
+                    c.set(2, y, shade(pal.stone, 0.8));
+                }
+                c.fill_rect(3, 11, 22, 1, pal.trim);
+            }
+            if wealth == WealthTier::Wealthy && material.index() < BuildingMaterial::Concrete.index() {
+                c.fill_rect(3, 10, 2, 1, pal.trim);
+                c.fill_rect(23, 10, 2, 1, pal.trim);
+            }
+        }
+        BuildingKind::Clinic => {
+            // Rooftop vent stack and a fresh-air intake.
+            c.fill_rect(9, 7, 2, 2, pal.metal);
+            c.fill_rect(8, 6, 4, 1, shade(pal.metal, 0.8));
+            c.set(9, 5, pal.metal);
+            c.fill_rect(18, 8, 2, 1, pal.metal);
+            if wealth >= WealthTier::Comfortable {
+                c.set(6, 12, rgba(255, 255, 255));
+                c.set(18, 12, rgba(255, 255, 255));
+            }
+        }
+        BuildingKind::Academy => {
+            if material.index() < BuildingMaterial::Concrete.index() {
+                // Clock hands and a carved pediment over the entrance.
+                c.set(19, 6, rgba(50, 44, 38));
+                c.set(20, 7, rgba(50, 44, 38));
+                if wealth >= WealthTier::Comfortable {
+                    c.fill_rect(11, 16, 6, 1, pal.trim);
+                }
+            }
+            if wealth == WealthTier::Wealthy {
+                // Gilded bell-tower band; stays inside the top padding.
+                c.fill_rect(18, 2, 3, 1, pal.trim);
+                c.set(19, 3, pal.metal);
+            }
+        }
+        BuildingKind::Workshop => {
+            let arch = IndustrialArchetype::for_variant(material, wealth);
+            match arch {
+                IndustrialArchetype::Workshop => {
+                    if wealth >= WealthTier::Comfortable {
+                        c.fill_rect(15, 8, 2, 2, pal.metal);
+                        c.fill_rect(14, 7, 4, 1, shade(pal.metal, 0.8));
+                        c.set(16, 6, pal.metal);
+                    }
+                }
+                IndustrialArchetype::Factory => {
+                    // Maintenance ladder up the near stack.
+                    c.fill_rect(3, 4, 1, 9, pal.metal);
+                    for y in (5..12).step_by(2) {
+                        c.set(4, y, pal.metal);
+                    }
+                }
+                IndustrialArchetype::Mine => {
+                    // Ore chute over the cart rails.
+                    c.fill_rect(22, 18, 3, 1, pal.metal);
+                    c.set(24, 19, shade(pal.metal, 0.8));
+                    c.set(23, 20, shade(pal.metal, 0.8));
+                }
+                IndustrialArchetype::Warehouse => {
+                    for x in [7, 15, 23] {
+                        c.fill_rect(x, 8, 2, 1, shade(pal.metal, 0.88));
+                    }
+                }
+                IndustrialArchetype::PowerPlant => {
+                    c.fill_rect(15, 10, 1, 1, rgba(226, 226, 232));
+                    c.fill_rect(16, 9, 1, 1, rgba(238, 238, 244));
+                }
+            }
+        }
+        BuildingKind::Lab => {
+            // Ribs turn the glass cap into a proper observatory dome, and the
+            // ring joint ties it to the lab roof.
+            let rib = shade(pal.metal, 0.78);
+            draw_line(c, 14, 5, 10, 12, rib);
+            draw_line(c, 14, 5, 18, 12, rib);
+            c.fill_rect(9, 11, 11, 1, rib);
+            c.set(14, 4, pal.glass_hi);
+            if wealth == WealthTier::Wealthy {
+                c.fill_rect(7, 8, 3, 1, pal.metal);
+                c.set(8, 7, pal.trim);
+            }
+        }
+        BuildingKind::Launchpad => {
+            // Hold-down cradle: clamps grip the fins and bolt into the pad.
+            c.fill_rect(12, 19, 2, 3, shade(pal.metal, 0.82));
+            c.fill_rect(19, 19, 2, 3, shade(pal.metal, 0.82));
+            c.set(12, 18, pal.trim);
+            c.set(20, 18, pal.trim);
+            draw_line(c, 10, 22, 12, 20, shade(pal.metal, 0.86));
+            draw_line(c, 21, 22, 19, 20, shade(pal.metal, 0.86));
+        }
+        BuildingKind::Market => {
+            // Scalloped awning fringe and a chalkboard price board.
+            let cream = if material == BuildingMaterial::SteelGlass {
+                pal.glass_hi
+            } else {
+                rgba(244, 232, 185)
+            };
+            for stripe in 0..5 {
+                let x = 4 + stripe * 4;
+                let col = if stripe % 2 == 0 { pal.accent } else { cream };
+                c.fill_rect(x, 13, 4, 1, shade(col, 0.78));
+                c.set(x + 1, 14, shade(col, 0.9));
+            }
+            c.fill_rect(1, 22, 3, 4, pal.wood_dark);
+            c.fill_rect(2, 22, 2, 3, rgba(46, 48, 42));
+            c.set(2, 23, cream);
+            c.set(3, 24, pal.accent);
+            if wealth == WealthTier::Wealthy {
+                c.set(6, 14, rgba(232, 92, 64));
+                c.set(9, 15, rgba(236, 194, 74));
+            }
+        }
+        BuildingKind::FarmPlot | BuildingKind::Barn => {}
+    }
 }
 
 // ===========================================================================
@@ -7438,7 +7747,7 @@ fn draw_rect_roof(
                 c.fill_rect(t.x - 1, t.y, t.w + 2, 1, pal.roof_hi);
                 c.fill_rect(t.cx() - 1, t.y - 2, 3, 2, pal.roof);
                 c.set(t.cx(), t.y - 3, pal.trim);
-                draw_banner(c, (b.right() + 1).min(23), t.y + 1, pal);
+                draw_banner(c, (b.right() + 1).min(21), t.y + 1, pal);
             }
         }
         StageShape::Academy => {
@@ -7804,7 +8113,7 @@ fn draw_dome_roof(
     c.set(b.right() - 3, 2, rgba(240, 82, 74));
     c.fill_rect(b.right() - 5, 11, 5, 1, pal.metal);
     draw_flask(c, b.x + 3, b.bottom() - 5, pal);
-    draw_scaffold(c, sc, 8, 1, 25, 24);
+    draw_scaffold(c, sc, 8, 3, 25, 24);
 }
 
 // --- Wealth trim -----------------------------------------------------------
@@ -7851,7 +8160,7 @@ fn draw_wealth_trim(
         // Banner, ridge finial and a richer trim band. The launchpad keeps its
         // hazard band instead so the banner cannot cover the gantry/rocket.
         if p.shape != StageShape::Pad {
-            let bx = b.right().min(23);
+            let bx = b.right().min(21);
             draw_banner(c, bx, (b.y.saturating_sub(4)).max(3), pal);
         } else {
             c.fill_rect(3, 20, 22, 1, pal.trim);
@@ -7878,12 +8187,12 @@ fn draw_hearth_building(
         BuildingMaterial::SteelGlass => pal.metal,
         _ => pal.wall,
     };
-    c.fill_circle(14, 20, 9, shade(dirt, 0.82));
-    c.fill_circle(14, 20, 8, dirt);
+    c.fill_circle(14, 19, 7, shade(dirt, 0.82));
+    c.fill_circle(14, 19, 6, dirt);
     for i in 0..12 {
         let a = i as f32 / 12.0 * std::f32::consts::TAU;
-        let x = 14 + (a.cos() * 6.6) as i32;
-        let y = 20 + (a.sin() * 6.6) as i32;
+        let x = 14 + (a.cos() * 5.6) as i32;
+        let y = 19 + (a.sin() * 5.6) as i32;
         c.fill_rect(
             x - 1,
             y - 1,
@@ -7892,8 +8201,8 @@ fn draw_hearth_building(
             if i % 3 == 0 { ring } else { shade(ring, 0.82) },
         );
     }
-    c.fill_circle(14, 20, 4, rgba(52, 42, 36));
-    c.fill_circle(14, 20, 3, rgba(82, 46, 28));
+    c.fill_circle(14, 19, 4, rgba(52, 42, 36));
+    c.fill_circle(14, 19, 3, rgba(82, 46, 28));
     c.fill_rect(10, 20, 9, 1, pal.wood);
     c.fill_rect(12, 17, 1, 5, pal.wood_dark);
     c.fill_circle(14, 19, 3, rgba(238, 104, 34));
@@ -7946,7 +8255,7 @@ fn draw_hut_building(
         c.fill_rect(8, 22, 12, 1, pal.wood_dark);
         c.fill_rect(9, 21, 1, 3, pal.wood);
         c.fill_rect(18, 21, 1, 3, pal.wood);
-        draw_banner(c, 23, 8, pal);
+        draw_banner(c, 21, 8, pal);
     }
     if wealth >= WealthTier::Comfortable {
         c.fill_rect(19, 21, 3, 2, pal.wood);
@@ -8071,7 +8380,7 @@ fn draw_estate_building(
         c.set(23, 22, pal.accent);
     }
     if wealth == WealthTier::Wealthy {
-        draw_banner(c, 25, 5, pal);
+        draw_banner(c, 21, 5, pal);
         c.fill_rect(12, 2, 1, 2, pal.metal);
         c.fill_rect(13, 2, 3, 2, pal.accent);
         c.set(12, 1, pal.trim);
@@ -8335,13 +8644,18 @@ fn draw_academy_building(
     if modern {
         c.fill_rect(18, 5, 3, 3, pal.glass_hi);
         c.fill_rect(19, 6, 1, 1, rgba(240, 252, 255));
-    } else if wealth >= WealthTier::Comfortable {
-        // Civic clock in the bell tower.
+    } else {
+        // Civic clock in the bell tower. Every academy gets one; wealth adds
+        // the gold surround and a chime bracket above it.
         c.fill_circle(19, 7, 2, rgba(246, 242, 226));
         c.set(19, 7, rgba(50, 44, 38));
         c.set(19, 6, rgba(50, 44, 38));
         c.set(20, 7, rgba(50, 44, 38));
         c.set(18, 7, pal.trim);
+        if wealth >= WealthTier::Comfortable {
+            c.set(19, 4, pal.metal);
+            c.set(21, 5, shade(pal.metal, 0.82));
+        }
     }
 
     draw_window(c, 3, 17, 3, 3, pal, wealth, seed);
@@ -8364,7 +8678,7 @@ fn draw_academy_building(
         c.fill_circle(4, 12, 3, pal.metal);
         c.fill_circle(3, 11, 1, pal.glass_hi);
         c.fill_rect(4, 8, 1, 4, pal.metal);
-        draw_banner(c, 24, 5, pal);
+        draw_banner(c, 21, 5, pal);
     }
 }
 
@@ -8438,7 +8752,7 @@ fn draw_industrial_workshop(
         c.set(8, 1, rgba(214, 112, 60));
     }
     if wealth == WealthTier::Wealthy {
-        draw_banner(c, 23, 4, pal);
+        draw_banner(c, 21, 4, pal);
         c.fill_rect(21, 18, 4, 2, pal.metal);
         c.fill_rect(21, 18, 4, 1, shade(pal.metal, 1.24));
     }
@@ -8459,7 +8773,7 @@ fn draw_industrial_factory(
     // Twin stacks with banding and heat caps.
     draw_chimney(c, 5, 2, 3, 10, pal);
     draw_chimney(c, 20, 4, 3, 8, pal);
-    c.set(6, 0, rgba(226, 226, 232));
+    c.set(7, 3, rgba(226, 226, 232));
     c.set(21, 2, rgba(226, 226, 232));
 
     // Pipe run and valve manifold across the facade.
@@ -8482,7 +8796,7 @@ fn draw_industrial_factory(
         c.fill_rect(2, 26, 24, 1, shade(pal.stone, 0.62));
     }
     if wealth == WealthTier::Wealthy {
-        draw_banner(c, 23, 6, pal);
+        draw_banner(c, 21, 6, pal);
         c.fill_rect(17, 12, 2, 4, pal.metal);
         c.set(18, 11, rgba(255, 220, 120));
     }
@@ -8537,7 +8851,7 @@ fn draw_industrial_mine(
         c.fill_rect(21, 20, 2, 1, pal.trim);
     }
     if wealth == WealthTier::Wealthy {
-        draw_silo(c, 23, 10, 4, 8, pal);
+        draw_silo(c, 19, 10, 4, 8, pal);
         draw_banner(c, 2, 8, pal);
     }
 }
@@ -8580,7 +8894,7 @@ fn draw_industrial_warehouse(
         c.fill_rect(12, 3, 3, 2, pal.trim);
     }
     if wealth == WealthTier::Wealthy {
-        draw_banner(c, 23, 6, pal);
+        draw_banner(c, 21, 6, pal);
         c.fill_rect(10, 25, 8, 1, pal.trim);
     }
 }
@@ -8598,7 +8912,7 @@ fn draw_industrial_power(
     c.fill_rect(8, 12, 18, 2, pal.roof);
     clad_roof(c, pal.roof, pal, material);
     c.fill_rect(8, 11, 18, 1, pal.metal);
-    draw_cooling_tower(c, 1, 8, 8, 17, pal);
+    draw_cooling_tower(c, 3, 8, 8, 17, pal);
     draw_chimney(c, 22, 6, 3, 9, pal);
     // Glazed turbine hall.
     for x in (10..24).step_by(4) {
@@ -8608,7 +8922,7 @@ fn draw_industrial_power(
     draw_pipe_run(c, 9, 21, 15, pal);
     c.fill_rect(12, 18, 4, 5, shade(pal.glass, 0.66));
     c.fill_rect(12, 18, 4, 1, pal.metal);
-    draw_power_pylon(c, 20, 3, pal);
+    draw_power_pylon(c, 18, 3, pal);
     // Transformer bank.
     c.fill_rect(10, 20, 2, 2, pal.metal);
     c.fill_rect(14, 20, 2, 2, pal.metal);
@@ -8656,9 +8970,9 @@ fn draw_lab_building(
     c.fill_rect(18, 8, 5, 1, pal.glass_hi);
     c.fill_rect(18, 9, 1, 2, pal.metal);
     c.fill_rect(22, 9, 1, 2, pal.metal);
-    c.fill_circle(3, 8, 3, shade(pal.metal, 0.82));
-    c.fill_circle(3, 8, 2, pal.glass);
-    c.fill_rect(3, 8, 1, 5, pal.metal);
+    c.fill_circle(4, 8, 2, shade(pal.metal, 0.82));
+    c.fill_circle(4, 8, 1, pal.glass);
+    c.fill_rect(4, 8, 1, 5, pal.metal);
     // Flask sign.
     c.fill_rect(8, 19, 2, 2, rgba(226, 244, 250));
     c.fill_rect(8, 21, 2, 2, rgba(84, 196, 224));
@@ -8707,8 +9021,8 @@ fn draw_launchpad_building(
     for x in (3..25).step_by(4) {
         c.fill_rect(x, 24, 2, 1, pal.trim);
     }
-    c.fill_circle(14, 23, 4, shade(pad, 0.8));
-    c.fill_circle(14, 23, 3, shade(pad, 0.62));
+    c.fill_circle(14, 22, 3, shade(pad, 0.8));
+    c.fill_circle(14, 22, 2, shade(pad, 0.62));
 
     // Gantry tower and service arm.
     c.fill_rect(4, 4, 4, 17, gantry);
@@ -8841,7 +9155,7 @@ fn draw_market_building(
     c.set(20, 15, rgba(255, 220, 100));
 
     if wealth >= WealthTier::Comfortable {
-        draw_banner(c, 24, 7, pal);
+        draw_banner(c, 21, 7, pal);
         c.fill_rect(6, 22, 3, 1, pal.trim);
     }
     if wealth == WealthTier::Wealthy {
@@ -12275,6 +12589,237 @@ mod tests {
                     canvases[j].0.label()
                 );
             }
+        }
+    }
+
+    #[test]
+    fn building_frames_are_padded_and_grounded() {
+        // Buildings are authored in a 28x28 canvas blitted into a 32x32 cell.
+        // The warm outline needs at least one transparent pixel on every side
+        // so NEAREST sampling at high zoom can never clip it, and the art must
+        // stay inside its own cell instead of bleeding into a neighbour.
+        let mut min_margin = usize::MAX;
+        let mut worst = String::new();
+        let mut max_px = 0;
+        for &kind in &ALL_BUILDING_KINDS {
+            for &material in &BuildingMaterial::ALL {
+                for &cult in &ALL_CULTURES {
+                    for &wealth in &WealthTier::ALL {
+                        let c = make_building_variant(kind, material, cult, wealth, [0; 4]);
+                        let (x0, y0, x1, y1) = c
+                            .content_bounds()
+                            .unwrap_or_else(|| panic!("{kind:?}/{material:?}/{cult:?}/{wealth:?} is empty"));
+                        let margins = [x0, y0, c.w - 1 - x1, c.h - 1 - y1];
+                        let margin = *margins.iter().min().unwrap();
+                        if margin < min_margin {
+                            min_margin = margin;
+                            worst = format!("{kind:?}/{material:?}/{cult:?}/{wealth:?} margins {margins:?}");
+                        }
+                        assert!(
+                            x1 - x0 + 1 >= 10 && y1 - y0 + 1 >= 10,
+                            "{kind:?}/{material:?}/{cult:?}/{wealth:?} collapsed to {}x{}",
+                            x1 - x0 + 1,
+                            y1 - y0 + 1
+                        );
+                        // Sit on the cell's ground line, not floating in the
+                        // middle: a finished building always reaches the
+                        // bottom third of its canvas.
+                        assert!(
+                            y1 >= 21,
+                            "{kind:?}/{material:?}/{cult:?}/{wealth:?} floats above the ground (bottom {y1})"
+                        );
+                        max_px = max_px.max(c.opaque_count());
+                    }
+                }
+            }
+        }
+        assert!(
+            min_margin >= 1,
+            "tightest transparent margin is {min_margin} at {worst}"
+        );
+        assert!(max_px < 720, "a finished building filled the cell: {max_px} px");
+    }
+
+    #[test]
+    fn era_gating_is_monotonic_and_material_appropriate() {
+        let eras = [
+            TechEra::StoneAndFire,
+            TechEra::Agriculture,
+            TechEra::Medicine,
+            TechEra::Metallurgy,
+            TechEra::WritingAndSchools,
+            TechEra::Engineering,
+            TechEra::Computing,
+            TechEra::Aerospace,
+        ];
+        for &kind in &ALL_BUILDING_KINDS {
+            for &wealth in &WealthTier::ALL {
+                // Era 0 is hide and era 1 is wattle for every single kind,
+                // including labs, academies and launchpads.
+                assert_eq!(
+                    BuildingMaterial::for_building(kind, TechEra::StoneAndFire, wealth),
+                    BuildingMaterial::Hide,
+                    "{kind:?} escaped Stone Age hide"
+                );
+                assert_eq!(
+                    BuildingMaterial::for_building(kind, TechEra::Agriculture, wealth),
+                    BuildingMaterial::Wattle,
+                    "{kind:?} escaped Agriculture wattle"
+                );
+                let mut prev = 0usize;
+                for (i, &era) in eras.iter().enumerate() {
+                    let material = BuildingMaterial::for_building(kind, era, wealth);
+                    assert!(
+                        material.index() >= prev,
+                        "{kind:?}/{wealth:?} regressed at {era:?}: {:?} after index {prev}",
+                        material
+                    );
+                    prev = material.index();
+                    if i >= 2 {
+                        assert_ne!(
+                            material,
+                            BuildingMaterial::Hide,
+                            "{kind:?}/{wealth:?} reached hide after the Stone Age"
+                        );
+                    }
+                }
+                let expected_end = match kind {
+                    // A hearth never stops being a stone ring, and a hut keeps
+                    // its thatch silhouette even in a space age colony.
+                    BuildingKind::Hearth => BuildingMaterial::Stone,
+                    BuildingKind::Hut => BuildingMaterial::Thatch,
+                    // Markets and barns cap at brick; civic buildings at
+                    // concrete.
+                    BuildingKind::Market | BuildingKind::Barn => BuildingMaterial::Brick,
+                    BuildingKind::Clinic | BuildingKind::Academy => BuildingMaterial::Concrete,
+                    _ => BuildingMaterial::SteelGlass,
+                };
+                assert_eq!(
+                    BuildingMaterial::for_building(kind, TechEra::Aerospace, wealth),
+                    expected_end,
+                    "{kind:?}/{wealth:?} has the wrong end-of-tree material"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn wealth_adds_visible_trim_to_every_family() {
+        for &kind in &ALL_BUILDING_KINDS {
+            for &material in &BuildingMaterial::ALL {
+                for &cult in &ALL_CULTURES {
+                    let humble =
+                        make_building_variant(kind, material, cult, WealthTier::Humble, [0; 4]);
+                    let comfortable =
+                        make_building_variant(kind, material, cult, WealthTier::Comfortable, [0; 4]);
+                    let wealthy =
+                        make_building_variant(kind, material, cult, WealthTier::Wealthy, [0; 4]);
+                    let step1 = canvas_diff(&humble, &comfortable);
+                    let step2 = canvas_diff(&comfortable, &wealthy);
+                    assert!(
+                        step1 > 8,
+                        "{kind:?}/{material:?}/{cult:?} barely changes humble->comfortable: {step1} px"
+                    );
+                    assert!(
+                        step2 > 8,
+                        "{kind:?}/{material:?}/{cult:?} barely changes comfortable->wealthy: {step2} px"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn construction_and_ruins_share_the_finished_material_language() {
+        // Stage art is family-keyed, but it must still use the same roof
+        // palette as the finished frame it grows into. Otherwise a finished
+        // house would pop from brick-red to an unrelated roof at Complete.
+        let roofed = [
+            BuildingKind::Hut,
+            BuildingKind::House,
+            BuildingKind::Estate,
+            BuildingKind::Barn,
+            BuildingKind::Clinic,
+            BuildingKind::Academy,
+            BuildingKind::Workshop,
+            BuildingKind::Lab,
+            BuildingKind::Market,
+        ];
+        for &family in &ConstructionFamily::ALL {
+            let material = family.stage_material();
+            let pal = building_palette(material, CultureStyle::Timberland, WealthTier::Comfortable);
+            let roof_cols = [pal.roof, pal.roof_dark, pal.roof_hi];
+            let near = |a: &[u8], b: &[u8]| -> bool {
+                a[..3]
+                    .iter()
+                    .zip(b[..3].iter())
+                    .map(|(x, y)| (*x as i32 - *y as i32).abs())
+                    .sum::<i32>()
+                    <= 72
+            };
+            let roof_px = |c: &PixelCanvas| {
+                c.data
+                    .chunks_exact(4)
+                    .filter(|p| p[3] > 0 && roof_cols.iter().any(|r| near(r, p)))
+                    .count()
+            };
+            for &kind in &roofed {
+                let stage = make_construction_stage(
+                    BuildingStage::Roof,
+                    kind,
+                    family,
+                    CultureStyle::Timberland,
+                    WealthTier::Comfortable,
+                    [0; 4],
+                );
+                let finished = make_building_variant(
+                    kind,
+                    material,
+                    CultureStyle::Timberland,
+                    WealthTier::Comfortable,
+                    [0; 4],
+                );
+                assert!(
+                    roof_px(&stage) >= 8,
+                    "{kind:?}/{material:?} roof stage lost the family roof palette"
+                );
+                assert!(
+                    roof_px(&finished) >= 8,
+                    "{kind:?}/{material:?} finished frame lost the family roof palette"
+                );
+                let (x0, _, _, _) = stage.content_bounds().expect("roof stage is empty");
+                assert!(
+                    x0 >= 1,
+                    "{kind:?}/{material:?} roof stage touches the atlas cell edge"
+                );
+            }
+        }
+        // Ruins keep the same material palette (weathered), so a stone ruin
+        // must still read as stone rather than a generic grey box.
+        for &material in &BuildingMaterial::ALL {
+            let pal = building_palette(material, CultureStyle::Timberland, WealthTier::Humble);
+            let ruin = make_ruin(
+                BuildingKind::House,
+                material,
+                CultureStyle::Timberland,
+                1,
+                RuinCause::Abandoned,
+                [0; 4],
+            );
+            let has_wall = ruin.data.chunks_exact(4).any(|p| {
+                p[3] > 0
+                    && [pal.wall, pal.wall_dark, pal.wall_light]
+                        .iter()
+                        .any(|w| {
+                            w[..3]
+                                .iter()
+                                .zip(p[..3].iter())
+                                .map(|(a, b)| (*a as i32 - *b as i32).abs())
+                                .sum::<i32>()
+                                <= 72
+                        })
+            });
+            assert!(has_wall, "ruin for {material:?} no longer uses its wall palette");
         }
     }
 
