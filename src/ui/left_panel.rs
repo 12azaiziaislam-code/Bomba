@@ -1,23 +1,42 @@
 //! Left control rail: a calm, grouped dashboard for players.
 //!
-//! Everything a player needs day to day lives in five clearly titled,
+//! Everything a player needs day to day lives in six clearly titled,
 //! collapsible sections. Diagnostics and world-editing cheats are folded into
 //! a `PERFORMANCE` and a `DEVELOPER` section that start closed, so the default
 //! view is short, aligned and free of clipped labels.
+//!
+//! A compact status strip (ERA / GPU / LAB / population health) sits directly
+//! under the rail header. All of its text and colour choices come from pure
+//! helpers at the bottom of this module so they can be tested without an egui
+//! context.
 
 use super::*;
+use crate::sim::gpu::GpuInfo;
 use eframe::egui::Sense;
 
 /// One consistent vertical rhythm for every block in the rail.
 const GAP: f32 = 8.0;
 
+/// Sections always shown, in order. Kept here so grouping can be tested.
+pub(super) const SECTION_TITLES: [&str; 6] = [
+    "OVERVIEW",
+    "WORLD",
+    "CAMERA",
+    "LAYERS",
+    "PERFORMANCE",
+    "DEVELOPER",
+];
+
 /// Entry point called from the side panel body.
 pub(super) fn show(ui: &mut egui::Ui, app: &mut GenesisApp) {
+    let density = rail_density(ui.available_width());
     menu_panel_header(ui, "SYSTEM TELEMETRY", "LIVE FEED", theme::TEAL);
+    status_chips(ui, app);
+    ui.add_space(GAP);
 
     // ---- OVERVIEW -----------------------------------------------------
     section(ui, "overview", "OVERVIEW", "●", theme::GOLD, section_default_open("OVERVIEW"), |ui| {
-        overview(ui, app);
+        overview(ui, app, density);
     });
 
     // ---- WORLD --------------------------------------------------------
@@ -60,18 +79,64 @@ pub(super) fn show(ui: &mut egui::Ui, app: &mut GenesisApp) {
     ui.add_space(GAP);
 }
 
+/// Compact status strip: era, accelerator, research lab and population health.
+/// Chips wrap at narrow rail widths instead of overflowing.
+fn status_chips(ui: &mut egui::Ui, app: &GenesisApp) {
+    let era = app.sim.civ.highest_era.name();
+    let gpu = app.sim.gpu_info();
+    let (active, completed) = match app.sim.civ.tribes.iter().max_by_key(|t| t.member_count) {
+        Some(t) => {
+            let ctx = t.tech_context(0.5);
+            (
+                t.tech.active_research(&ctx).is_some(),
+                t.tech.completed_count(),
+            )
+        }
+        None => (false, 0),
+    };
+    let lab = lab_state(active, completed, TechId::COUNT);
+    let population = app.sim.beings.len();
+    let infected_ratio = if population == 0 {
+        0.0
+    } else {
+        app.sim.beings.infected_count as f32 / population as f32
+    };
+    let health = population_health(
+        population,
+        app.sim.beings.avg_immunity,
+        app.sim.weather.global_food_pressure,
+        infected_ratio,
+    );
+
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing.x = theme::SPACE_1;
+        theme::badge(ui, &era_chip_text(era), theme::VIOLET);
+        let (gpu_text, gpu_color) = gpu_chip(&gpu);
+        theme::badge(ui, gpu_text, gpu_color);
+        theme::badge(ui, lab_chip_text(lab), lab_color(lab));
+        theme::badge(ui, pop_health_text(health), pop_health_color(health));
+    });
+}
+
 // ---------------------------------------------------------------------------
 // Sections
 // ---------------------------------------------------------------------------
 
-fn overview(ui: &mut egui::Ui, app: &mut GenesisApp) {
+fn overview(ui: &mut egui::Ui, app: &mut GenesisApp, density: RailDensity) {
     let era = app.sim.civ.highest_era.name();
     let land_pct =
         (app.sim.planet.land_tiles as f32 / (GRID_W * GRID_H) as f32) * 100.0;
+    // Era already lives in the status strip, so the overview badge keeps only
+    // the timeline and the village count.
     ui.horizontal_wrapped(|ui| {
-        theme::badge(ui, era, theme::VIOLET);
         theme::badge(ui, &format!("YR {:.1}", app.sim.years()), theme::TEXT_FAINT);
+        theme::badge(
+            ui,
+            &format!("{} VILLAGES", app.sim.civ.tribes.len()),
+            theme::BLUE,
+        );
     });
+    ui.add_space(theme::SPACE_1);
 
     theme::stat_row(
         ui,
@@ -217,7 +282,8 @@ fn overview(ui: &mut egui::Ui, app: &mut GenesisApp) {
         }
     });
 
-    // History keeps its legend and chart, just with a little breathing room.
+    // History keeps its legend and chart, sized from the current rail density
+    // so it never runs under the scrollbar or off the panel edge.
     ui.add_space(GAP);
     ui.horizontal(|ui| {
         theme::subheading(ui, "History", theme::TEXT_FAINT);
@@ -230,7 +296,7 @@ fn overview(ui: &mut egui::Ui, app: &mut GenesisApp) {
         }
     });
     legend(ui);
-    app.draw_history_chart(ui);
+    app.draw_history_chart(ui, history_chart_height(density));
 }
 
 fn world(ui: &mut egui::Ui, app: &mut GenesisApp) {
@@ -627,7 +693,7 @@ fn section(
         ui.data_mut(|d| d.insert_temp(id, open));
     }
     if open {
-        ui.add_space(6.0);
+        ui.add_space(theme::SPACE_1);
         add(ui);
         ui.add_space(GAP);
     }
@@ -696,9 +762,9 @@ fn sub_section(ui: &mut egui::Ui, key: &str, title: &str, accent: Color32, add: 
         ui.data_mut(|d| d.insert_temp(id, open));
     }
     if open {
-        ui.add_space(4.0);
+        ui.add_space(theme::SPACE_1);
         add(ui);
-        ui.add_space(4.0);
+        ui.add_space(theme::SPACE_1);
     }
 }
 
@@ -767,9 +833,147 @@ fn legend(ui: &mut egui::Ui) {
 // Pure helpers (tested)
 // ---------------------------------------------------------------------------
 
+/// Rail density bands. The side panel is resizable (220-360 px); these bands
+/// keep chips and the history chart comfortable at the 1024/1100 window sizes,
+/// where the rail sits near its 260 px default.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum RailDensity {
+    /// Narrow rail (< 244 px): shorter chart, chips wrap onto two rows.
+    Compact,
+    /// Default rail (244-303 px): the standard layout.
+    Regular,
+    /// Wide rail (>= 304 px): a taller chart and roomier strips.
+    Wide,
+}
+
+pub(super) fn rail_density(available_width: f32) -> RailDensity {
+    if available_width < 244.0 {
+        RailDensity::Compact
+    } else if available_width < 304.0 {
+        RailDensity::Regular
+    } else {
+        RailDensity::Wide
+    }
+}
+
+/// History chart height per density. Multiples of four keep the 8 px rhythm
+/// intact even when the chart grows.
+pub(super) fn history_chart_height(density: RailDensity) -> f32 {
+    match density {
+        RailDensity::Compact => 76.0,
+        RailDensity::Regular => 92.0,
+        RailDensity::Wide => 108.0,
+    }
+}
+
+/// Status strip: era label.
+pub(super) fn era_chip_text(era: &str) -> String {
+    format!("ERA {era}")
+}
+
+/// Status strip: accelerator label and tone, reusing the GPU panel so both
+/// views always agree.
+pub(super) fn gpu_chip(info: &GpuInfo) -> (&'static str, Color32) {
+    (
+        gpu_panel::status_chip_label(info),
+        gpu_panel::tone_color(gpu_panel::status_tone(info)),
+    )
+}
+
+/// State of the research lab inferred from the leading village's tech state.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum LabState {
+    /// A technology is actively being researched.
+    Running,
+    /// The lab is available but idle.
+    Idle,
+    /// Every technology is complete.
+    Complete,
+}
+
+pub(super) fn lab_state(active: bool, completed: usize, total: usize) -> LabState {
+    if active {
+        LabState::Running
+    } else if total > 0 && completed >= total {
+        LabState::Complete
+    } else {
+        LabState::Idle
+    }
+}
+
+pub(super) fn lab_chip_text(state: LabState) -> &'static str {
+    match state {
+        LabState::Running => "LAB RUNNING",
+        LabState::Idle => "LAB IDLE",
+        LabState::Complete => "LAB COMPLETE",
+    }
+}
+
+pub(super) fn lab_color(state: LabState) -> Color32 {
+    match state {
+        LabState::Running => theme::GREEN,
+        LabState::Idle => theme::AMBER,
+        LabState::Complete => theme::TEAL,
+    }
+}
+
+/// Population health band derived from immunity, food stress and infection.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum PopHealth {
+    Absent,
+    Thriving,
+    Stable,
+    Strained,
+    Critical,
+}
+
+pub(super) fn population_health(
+    population: usize,
+    avg_immunity: f32,
+    food_pressure: f32,
+    infected_ratio: f32,
+) -> PopHealth {
+    if population == 0 {
+        return PopHealth::Absent;
+    }
+    let immunity = avg_immunity.clamp(0.0, 1.0);
+    let food = food_pressure.clamp(0.0, 1.0);
+    let infection = infected_ratio.clamp(0.0, 1.0);
+    let score = immunity * 0.5 + (1.0 - food) * 0.3 + (1.0 - infection) * 0.2;
+    if score >= 0.72 {
+        PopHealth::Thriving
+    } else if score >= 0.50 {
+        PopHealth::Stable
+    } else if score >= 0.30 {
+        PopHealth::Strained
+    } else {
+        PopHealth::Critical
+    }
+}
+
+pub(super) fn pop_health_text(health: PopHealth) -> &'static str {
+    match health {
+        PopHealth::Absent => "POP EMPTY",
+        PopHealth::Thriving => "POP THRIVING",
+        PopHealth::Stable => "POP STABLE",
+        PopHealth::Strained => "POP STRAINED",
+        PopHealth::Critical => "POP CRITICAL",
+    }
+}
+
+pub(super) fn pop_health_color(health: PopHealth) -> Color32 {
+    match health {
+        PopHealth::Absent => theme::TEXT_FAINT,
+        PopHealth::Thriving => theme::GREEN,
+        PopHealth::Stable => theme::TEAL,
+        PopHealth::Strained => theme::AMBER,
+        PopHealth::Critical => theme::RED,
+    }
+}
+
 /// Sections that must start collapsed to keep the default view clean.
 pub(super) fn section_default_open(title: &str) -> bool {
-    matches!(title, "OVERVIEW" | "WORLD" | "CAMERA" | "LAYERS")
+    SECTION_TITLES[..4].contains(&title)
 }
 
 /// Compact one-line wildlife summary, narrowed for the left rail's width.
@@ -782,16 +986,100 @@ mod tests {
     use super::*;
 
     #[test]
+    fn all_six_groups_are_present_in_order() {
+        assert_eq!(
+            SECTION_TITLES,
+            ["OVERVIEW", "WORLD", "CAMERA", "LAYERS", "PERFORMANCE", "DEVELOPER"]
+        );
+    }
+
+    #[test]
     fn diagnostics_and_cheats_start_collapsed() {
         assert!(section_default_open("OVERVIEW"));
+        assert!(section_default_open("WORLD"));
+        assert!(section_default_open("CAMERA"));
         assert!(section_default_open("LAYERS"));
         assert!(!section_default_open("PERFORMANCE"));
         assert!(!section_default_open("DEVELOPER"));
+        assert!(!section_default_open("UNKNOWN"));
     }
 
     #[test]
     fn wildlife_summary_is_compact() {
         assert_eq!(wildlife_summary(12, 3, 40), "12 / 3 / 40");
         assert!(wildlife_summary(1234, 567, 890).len() <= 16);
+    }
+
+    #[test]
+    fn density_thresholds_match_panel_bands() {
+        assert_eq!(rail_density(220.0), RailDensity::Compact);
+        assert_eq!(rail_density(243.9), RailDensity::Compact);
+        assert_eq!(rail_density(244.0), RailDensity::Regular);
+        // The 1024/1100 px window layouts land in the regular band.
+        assert_eq!(rail_density(260.0), RailDensity::Regular);
+        assert_eq!(rail_density(300.0), RailDensity::Regular);
+        assert_eq!(rail_density(303.9), RailDensity::Regular);
+        assert_eq!(rail_density(304.0), RailDensity::Wide);
+        assert_eq!(rail_density(360.0), RailDensity::Wide);
+    }
+
+    #[test]
+    fn history_heights_fit_the_rhythm() {
+        for density in [RailDensity::Compact, RailDensity::Regular, RailDensity::Wide] {
+            let h = history_chart_height(density);
+            assert!(h >= 72.0 && h <= 112.0);
+            assert_eq!(h % 4.0, 0.0);
+        }
+        assert!(history_chart_height(RailDensity::Compact) < history_chart_height(RailDensity::Regular));
+        assert!(history_chart_height(RailDensity::Regular) < history_chart_height(RailDensity::Wide));
+    }
+
+    #[test]
+    fn era_chip_is_labeled_and_compact() {
+        assert_eq!(era_chip_text("3: Metallurgy"), "ERA 3: Metallurgy");
+        assert!(era_chip_text("0: Stone & Fire").len() <= 19);
+    }
+
+    #[test]
+    fn gpu_chip_matches_gpu_panel_tones() {
+        let mut info = GpuInfo {
+            feature_compiled: true,
+            available: true,
+            enabled: true,
+            adapter: Some("Test GPU".to_string()),
+            ..GpuInfo::default()
+        };
+        assert_eq!(gpu_chip(&info).0, "GPU ACTIVE");
+        info.enabled = false;
+        assert_eq!(gpu_chip(&info).0, "GPU READY");
+        info.available = false;
+        assert_eq!(gpu_chip(&info).0, "CPU FALLBACK");
+        info.feature_compiled = false;
+        assert_eq!(gpu_chip(&info).0, "CPU ONLY");
+    }
+
+    #[test]
+    fn lab_states_and_chip_text() {
+        assert_eq!(lab_state(true, 3, 22), LabState::Running);
+        assert_eq!(lab_state(false, 3, 22), LabState::Idle);
+        assert_eq!(lab_state(false, 22, 22), LabState::Complete);
+        assert_eq!(lab_state(false, 0, 0), LabState::Idle);
+        assert_eq!(lab_chip_text(LabState::Running), "LAB RUNNING");
+        assert_eq!(lab_chip_text(LabState::Idle), "LAB IDLE");
+        assert_eq!(lab_chip_text(LabState::Complete), "LAB COMPLETE");
+    }
+
+    #[test]
+    fn population_health_bands() {
+        assert_eq!(population_health(0, 0.0, 0.0, 0.0), PopHealth::Absent);
+        assert_eq!(population_health(100, 1.0, 0.0, 0.0), PopHealth::Thriving);
+        assert_eq!(population_health(100, 0.5, 0.5, 0.5), PopHealth::Stable);
+        assert_eq!(population_health(100, 0.4, 0.5, 0.5), PopHealth::Strained);
+        assert_eq!(population_health(100, 0.2, 0.8, 0.8), PopHealth::Critical);
+        // Out-of-range inputs are clamped rather than skewing the band.
+        assert_eq!(population_health(100, 5.0, -1.0, -1.0), PopHealth::Thriving);
+        assert_eq!(population_health(100, -1.0, 2.0, 2.0), PopHealth::Critical);
+        assert_eq!(pop_health_text(PopHealth::Critical), "POP CRITICAL");
+        assert_eq!(pop_health_text(PopHealth::Absent), "POP EMPTY");
     }
 }
