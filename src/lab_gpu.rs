@@ -265,6 +265,36 @@ impl LabGpu {
         }
     }
 
+    /// Build a bridge whose mind kernel is sized for `input x hidden x output`.
+    ///
+    /// The default template is `16 x 8 x 4`; research cores that evolve their
+    /// own populations need a template matching their genome shape so per-agent
+    /// weights can be uploaded. Invalid shapes fall back to the default
+    /// template. No GPU work happens here.
+    pub fn with_arch(input: usize, hidden: usize, output: usize, max_agents: usize) -> Self {
+        let mut lab = Self::new(max_agents);
+        let input = input.clamp(1, crate::mind::MAX_DIM);
+        let hidden = hidden.clamp(1, crate::mind::MAX_DIM);
+        let output = output.clamp(1, crate::mind::MAX_DIM);
+        let shape = (input as u64)
+            .rotate_left(21)
+            ^ (hidden as u64).rotate_left(42)
+            ^ (output as u64).rotate_left(11);
+        let mut rng = StdRng::seed_from_u64(LAB_TEMPLATE_SEED ^ shape);
+        if let Ok(template) = MindArtifact::random(input, hidden, output, false, &mut rng) {
+            if let Ok(runtime) = MindRuntime::new(template.clone()) {
+                lab.template = template;
+                lab.cpu_template = runtime;
+                lab.mind = None;
+                lab.mind_init = false;
+                lab.routes[K_MIND] = LabRoute::Cpu;
+                lab.reasons[K_MIND] = None;
+                lab.last_ms[K_MIND] = None;
+            }
+        }
+        lab
+    }
+
     /// Builder form of [`set_threshold`](Self::set_threshold).
     pub fn with_threshold(mut self, threshold: usize) -> Self {
         self.set_threshold(threshold);
@@ -494,6 +524,49 @@ impl LabGpu {
         let reason = Some(decision.err().unwrap_or_default());
         self.record(K_NEIGHBOURS, LabRoute::Cpu, reason, start);
         counts
+    }
+
+    /// Upload a flat block of per-agent mind weights (`n * params` values) for
+    /// subsequent [`infer_genomes`](Self::infer_genomes) calls.
+    ///
+    /// Returns the number of agent weights accepted (0 when the mind kernel is
+    /// unavailable or the block does not match the template shape). The upload
+    /// is sanitised into `[-WEIGHT_LIMIT, WEIGHT_LIMIT]`, exactly like the
+    /// wrapped [`GpuMindBatch`].
+    pub fn upload_genomes(&mut self, flat: &[f32]) -> usize {
+        self.ensure_mind();
+        let reason = match self.mind.as_mut() {
+            Some(mind) => match mind.upload_weights(flat) {
+                Ok(n) => return n,
+                Err(e) => Some(e.to_string()),
+            },
+            None => self.reasons[K_MIND]
+                .clone()
+                .or_else(|| Some("GPU mind kernel unavailable".to_string())),
+        };
+        self.reasons[K_MIND] = reason;
+        0
+    }
+
+    /// Batched inference over weights previously uploaded with
+    /// [`upload_genomes`](Self::upload_genomes).
+    ///
+    /// Unlike [`infer`](Self::infer) this always creates the mind batch, because
+    /// per-agent weights only exist on the batched path. Routing (threshold,
+    /// caps, unavailable device) and the automatic CPU fallback are identical.
+    pub fn infer_genomes(&mut self, observations: &[f32], n: usize) -> Vec<u16> {
+        self.ensure_mind();
+        self.infer(observations, n)
+    }
+
+    /// Route of the most recent mind call (`Cpu` before the first call).
+    pub fn last_mind_route(&self) -> LabRoute {
+        self.routes[K_MIND]
+    }
+
+    /// True when the mind kernel has a live GPU path for the current caps.
+    pub fn mind_available(&self) -> bool {
+        self.mind.as_ref().map(|m| m.is_gpu()).unwrap_or(false)
     }
 
     /// Mutate `weights` in place as one flat genome. Delegates to the evolution
