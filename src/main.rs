@@ -44,6 +44,10 @@ mod lab_experiments;
 // `mind` layout and the `gpu_evolution` operators; not wired into the UI yet.
 #[allow(dead_code)]
 mod lab_genome;
+// Selection, MAP-Elites niches and diversity metrics for the research core.
+// Standalone and deterministic; exercised by its tests.
+#[allow(dead_code)]
+mod lab_selection;
 mod sim;
 mod snapshot;
 mod ui;
