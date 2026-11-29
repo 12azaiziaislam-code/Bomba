@@ -57,6 +57,11 @@ mod lab_core;
 // Standalone and deterministic; exercised by its tests.
 #[allow(dead_code)]
 mod lab_selection;
+// Emergent referential signaling: iterated learning, mutual information and
+// compositionality in a bounded deterministic population. Not wired into the
+// game binary yet; exercised by its tests and the ignored smoke run.
+#[allow(dead_code)]
+mod lab_signaling;
 mod sim;
 mod snapshot;
 mod ui;
