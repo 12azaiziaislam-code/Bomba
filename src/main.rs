@@ -35,6 +35,10 @@ mod lab_world;
 // Metrics/CSV/JSON reporting for lab runs; exercised only by its tests.
 #[allow(dead_code)]
 mod lab_metrics;
+// Bootstrap confidence intervals and effect sizes on top of `lab_metrics`.
+// Not wired into the game binary; exercised only by its tests.
+#[allow(dead_code)]
+mod lab_stats;
 // Reproducible seed sweeps and reports over `lab_runner`. The `lab_experiment`
 // binary is the headless entry point; the module is declared here so its tests
 // run with the main test target.
