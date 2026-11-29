@@ -724,6 +724,10 @@ pub struct Accelerator {
     pub last_route: BatchRoute,
     /// Distance evaluations requested by the most recent batch.
     pub last_batch_pairs: usize,
+    /// Wall-clock time of the most recent successful GPU dispatch, in
+    /// milliseconds. `None` until a kernel actually runs (or after `disable`).
+    /// Diagnostic only; the panel labels it as an idle placeholder.
+    pub last_kernel_ms: Option<f64>,
 }
 
 impl Accelerator {
@@ -805,6 +809,7 @@ impl Accelerator {
 
     pub fn disable(&mut self) {
         self.enabled = false;
+        self.last_kernel_ms = None;
         #[cfg(feature = "gpu")]
         {
             self.kernel = None;
@@ -900,8 +905,12 @@ impl Accelerator {
         {
             if self.enabled && batch_worth_gpu(n, entries.len(), pairs) {
                 if let Some(k) = &self.kernel {
-                    match k.run_ranged(queries, entries, starts, lens) {
+                    let started = std::time::Instant::now();
+                    let result = k.run_ranged(queries, entries, starts, lens);
+                    let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
+                    match result {
                         Ok(v) => {
+                            self.last_kernel_ms = Some(elapsed_ms);
                             self.last_fallback_reason = None;
                             self.last_route = BatchRoute::Gpu;
                             return v;
