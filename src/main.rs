@@ -14,16 +14,50 @@ mod audio;
 mod sim;
 mod ui;
 
+/// Temporary startup tracer. Writes timestamped lines to the temp directory so
+/// a frozen GUI launch can be diagnosed even with `windows_subsystem = "windows"`.
+pub(crate) fn startup_log(msg: &str) {
+    use std::io::Write;
+    let path = std::env::temp_dir().join("genesis_startup.log");
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+    {
+        let t = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs_f64())
+            .unwrap_or(0.0);
+        let _ = writeln!(f, "{t:.3} {msg}");
+    }
+}
+
 /// With `--features gpu-render` the UI is drawn through wgpu and the driver is
 /// asked for the high-performance adapter (the discrete GPU on hybrid laptops).
 /// Set `GENESIS_RENDERER=glow` to fall back to OpenGL at runtime.
 #[cfg(feature = "gpu-render")]
 fn configure_renderer(mut options: eframe::NativeOptions) -> eframe::NativeOptions {
     use eframe::egui_wgpu::{WgpuConfiguration, WgpuSetup, WgpuSetupCreateNew};
+    // Vulkan device/surface creation hangs on some Windows hybrid-GPU drivers
+    // (observed on the RTX laptop here): the process never reaches the app
+    // creator. DX12 initialises reliably, so prefer it unless the user
+    // explicitly overrides `WGPU_BACKEND`.
+    #[cfg(target_os = "windows")]
+    {
+        if std::env::var_os("WGPU_BACKEND").is_none() {
+            std::env::set_var("WGPU_BACKEND", "dx12");
+        }
+    }
     if std::env::var("GENESIS_RENDERER").as_deref() == Ok("glow") {
+        // Explicit, not implicit: with `gpu-render` compiled in, eframe's
+        // default renderer can be Wgpu, so returning unchanged would still
+        // initialise wgpu.
+        options.renderer = eframe::Renderer::Glow;
+        startup_log("renderer: glow (explicit)");
         return options;
     }
     options.renderer = eframe::Renderer::Wgpu;
+    startup_log("renderer: wgpu (dx12 preferred on Windows)");
     options.wgpu_options = WgpuConfiguration {
         wgpu_setup: WgpuSetup::CreateNew(WgpuSetupCreateNew {
             power_preference: eframe::wgpu::PowerPreference::HighPerformance,
@@ -52,11 +86,13 @@ fn main() -> eframe::Result<()> {
     };
     let options = configure_renderer(options);
 
+    startup_log("main: run_native begin");
     let res = eframe::run_native(
         "Genesis 2D",
         options,
         Box::new(|cc| Ok(Box::new(GenesisApp::new(cc)))),
     );
+    startup_log(&format!("main: run_native returned ok={}", res.is_ok()));
     if res.is_ok() {
         std::process::exit(0);
     }

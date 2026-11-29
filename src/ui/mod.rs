@@ -210,18 +210,27 @@ pub struct GenesisApp {
 
 impl GenesisApp {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        crate::startup_log("app new: start");
         theme::install_fonts(&cc.egui_ctx);
+        crate::startup_log("app new: fonts installed");
         theme::apply_theme(&cc.egui_ctx);
+        crate::startup_log("app new: theme applied");
 
         let menu_cfg = MenuSettings::load();
+        crate::startup_log("app new: menu settings loaded");
         let initial_save_name = save_slots::suggest_name(menu_cfg.seed).to_string();
         let initial_slots = save_slots::list_slots(&save_slots::saves_dir());
+        crate::startup_log("app new: save slots listed");
+        crate::startup_log("app new: Simulation::new begin");
         let mut sim = Simulation::new(menu_cfg.seed);
+        crate::startup_log("app new: Simulation::new done");
         // GPU compute is on by default. If no adapter can be opened the
         // accelerator stays on the CPU and the game continues unchanged.
         #[cfg(feature = "gpu")]
         {
+            crate::startup_log("app new: set_gpu_enabled(true) begin");
             let info = sim.set_gpu_enabled(true);
+            crate::startup_log("app new: set_gpu_enabled(true) done");
             if info.enabled {
                 eprintln!(
                     "Genesis 2D: GPU compute enabled on {} ({})",
@@ -254,13 +263,17 @@ impl GenesisApp {
             .collect();
 
         let menu_preview_seed = menu_cfg.seed;
+        crate::startup_log("app new: AudioEngine::new begin");
         let mut audio = AudioEngine::new(AudioSettings {
             enabled: menu_cfg.audio_enabled,
             volume: menu_cfg.audio_volume,
             ambient: menu_cfg.ambient_audio,
         });
+        crate::startup_log("app new: AudioEngine::new done");
         audio.reset_events(sim_audio_counters(&sim));
-        Self {
+        crate::startup_log("app new: counters reset");
+        crate::startup_log("app new: constructing Self");
+        let app = Self {
             screen: AppScreen::Menu,
             menu_cfg,
             menu_settings_open: false,
@@ -321,7 +334,9 @@ impl GenesisApp {
             tech_notice: None,
             tech_notice_error: false,
             audio,
-        }
+        };
+        crate::startup_log("app new: complete");
+        app
     }
 
     fn launch_world(&mut self, fresh: bool) {
