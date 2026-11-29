@@ -15,7 +15,7 @@ use crate::sim::law::LawArea;
 use crate::sim::media::{Medium, StoryKind, StorySpec, MAX_MEDIA_LEVEL, NUM_MEDIA};
 use crate::sim::planet::MapOverlay;
 use crate::sim::Simulation;
-use crate::ui::{inspector_panels, theme};
+use crate::ui::{icon_atlas::IconAtlas, inspector_panels, theme};
 use eframe::egui;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -307,6 +307,7 @@ pub fn show(
     sim: &mut Simulation,
     state: &mut SystemsState,
     overlay: &mut MapOverlay,
+    icons: Option<&IconAtlas>,
 ) {
     ensure_selection(sim, state);
     if !state.works_loaded {
@@ -355,7 +356,7 @@ pub fn show(
     ui.add_space(2.0);
 
     match state.tab {
-        SystemsTab::Economy => draw_economy(ui, sim, state),
+        SystemsTab::Economy => draw_economy(ui, sim, state, icons),
         SystemsTab::Institutions => draw_institutions(ui, sim, state),
         SystemsTab::Conflict => draw_conflict(ui, sim, state),
         SystemsTab::Health => draw_health(ui, sim, state),
@@ -486,7 +487,12 @@ fn control_button(
     response
 }
 
-fn draw_economy(ui: &mut egui::Ui, sim: &mut Simulation, state: &mut SystemsState) {
+fn draw_economy(
+    ui: &mut egui::Ui,
+    sim: &mut Simulation,
+    state: &mut SystemsState,
+    icons: Option<&IconAtlas>,
+) {
     let Some(tid) = state.selected_tribe else {
         theme::empty_state(
             ui,
@@ -523,7 +529,13 @@ fn draw_economy(ui: &mut egui::Ui, sim: &mut Simulation, state: &mut SystemsStat
     let materials = tribe.materials;
 
     inspector_panels::card(ui, theme::GOLD, "Treasury & Output", |ui| {
-        theme::stat_row(ui, "Treasury", &format_money(treasury), theme::GOLD);
+        theme::stat_row_icon(
+            ui,
+            "Treasury",
+            &format_money(treasury),
+            theme::GOLD,
+            icons.and_then(|a| a.icon_ref("ui/item_class/capital")),
+        );
         theme::stat_row(
             ui,
             "Last income tax",
@@ -540,19 +552,21 @@ fn draw_economy(ui: &mut egui::Ui, sim: &mut Simulation, state: &mut SystemsStat
                 .unwrap_or_else(|| "-".into()),
             theme::GREEN,
         );
-        theme::stat_row(
+        theme::stat_row_icon(
             ui,
             "Public capital",
             &economy
                 .map(|e| format!("{:.1}", e.public_capital))
                 .unwrap_or_else(|| "-".into()),
             theme::CYAN,
+            icons.and_then(|a| a.icon_ref("ui/item_class/capital")),
         );
-        theme::stat_row(
+        theme::stat_row_icon(
             ui,
             "Food / materials",
             &format!("{:.0} / {:.0}", food_stock, materials),
             theme::AMBER,
+            icons.and_then(|a| a.icon_ref("ui/goods/food")),
         );
         theme::stat_row(
             ui,
@@ -560,11 +574,12 @@ fn draw_economy(ui: &mut egui::Ui, sim: &mut Simulation, state: &mut SystemsStat
             &format!("{} / {}", firms, routes),
             theme::VIOLET,
         );
-        theme::stat_row(
+        theme::stat_row_icon(
             ui,
             "Market volume",
             &format!("{:.0}", market_volume),
             theme::TEAL,
+            icons.and_then(|a| a.icon_ref("ui/goods/goods")),
         );
         theme::stat_row(
             ui,

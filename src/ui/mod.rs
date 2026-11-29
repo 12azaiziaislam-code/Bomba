@@ -1,6 +1,7 @@
 pub mod appearance;
 mod arabic;
 pub mod gpu_panel;
+pub mod icon_atlas;
 mod inspector_panels;
 pub mod lab_dashboard;
 pub mod lab_view;
@@ -38,6 +39,7 @@ use eframe::egui::{
     self, Color32, ColorImage, Pos2, Rect, RichText, Stroke, TextureHandle, TextureOptions, Vec2,
 };
 use glam::{DVec2, Vec3};
+use icon_atlas::IconAtlas;
 use menu::MenuSettings;
 use outfit_variants::{OutfitEnvironment, OutfitStabilizer, Season};
 use pixel_sprites::SpriteAtlas;
@@ -59,6 +61,19 @@ pub enum ViewMode {
     BodySurface,
     TechTree,
     Lab,
+}
+
+impl ViewMode {
+    fn icon_id(self) -> &'static str {
+        match self {
+            ViewMode::SolarSystem => "ui/view/solar_system",
+            ViewMode::Map => "ui/hud/map",
+            ViewMode::EarthSurface => "ui/view/earth_surface",
+            ViewMode::BodySurface => "ui/view/body_surface",
+            ViewMode::TechTree => "ui/view/tech_tree",
+            ViewMode::Lab => "ui/inspector/tech",
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -89,6 +104,19 @@ impl InspectorTab {
             InspectorTab::Systems => "inspector_scroll_systems",
         }
     }
+
+    fn icon_id(self) -> &'static str {
+        match self {
+            InspectorTab::Entity => "ui/inspector/entity",
+            InspectorTab::Language => "ui/inspector/language",
+            InspectorTab::Civilization => "ui/inspector/civilization",
+            InspectorTab::Tech => "ui/inspector/tech",
+            InspectorTab::Space => "ui/inspector/space",
+            InspectorTab::Events => "ui/inspector/events",
+            InspectorTab::Chronicle => "ui/inspector/chronicle",
+            InspectorTab::Systems => "ui/item_class/manufactured",
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -104,6 +132,18 @@ enum MenuIcon {
     SaveSlots,
     Settings,
     Exit,
+}
+
+impl MenuIcon {
+    fn icon_id(self) -> &'static str {
+        match self {
+            MenuIcon::NewWorld => "ui/menu/new_world",
+            MenuIcon::Continue => "ui/menu/continue",
+            MenuIcon::SaveSlots => "ui/menu/save_slots",
+            MenuIcon::Settings => "ui/menu/settings",
+            MenuIcon::Exit => "ui/menu/exit",
+        }
+    }
 }
 
 /// Owned snapshot of the selected/leading tribe's research picture. Keeping it
@@ -237,6 +277,9 @@ pub struct GenesisApp {
     show_terrain_25d: bool,
     last_terrain_stats: render_world::Terrain25dStats,
     atlas: Option<SpriteAtlas>,
+    /// Procedural 16x16 UI icon atlas: built once and shared by the menu, HUD
+    /// and inspector so no panel re-uploads textures on repaint.
+    icon_atlas: IconAtlas,
     earth_texture: Option<TextureHandle>,
     /// Unlit terrain bake, reused across day/night refreshes. Regenerating it
     /// is ~20 ms, so it only runs when the terrain itself (or the overlay)
@@ -290,6 +333,8 @@ impl GenesisApp {
         crate::startup_log("app new: fonts installed");
         theme::apply_theme(&cc.egui_ctx);
         crate::startup_log("app new: theme applied");
+        let icon_atlas = IconAtlas::build(&cc.egui_ctx);
+        crate::startup_log("app new: UI icon atlas built");
 
         let menu_cfg = MenuSettings::load();
         crate::startup_log("app new: menu settings loaded");
@@ -407,6 +452,7 @@ impl GenesisApp {
             show_terrain_25d: true,
             last_terrain_stats: render_world::Terrain25dStats::default(),
             atlas: None,
+            icon_atlas,
             earth_texture: None,
             earth_base: Vec::new(),
             earth_lit: Vec::new(),
@@ -649,6 +695,30 @@ impl GenesisApp {
     fn enter_map(&mut self) {
         self.view_mode = ViewMode::Map;
         self.map.camera.fit_pending = true;
+    }
+
+    /// Shared zoom-in/out buttons for the top HUD. Each view keeps its own
+    /// camera; the atlas is view-agnostic and only supplies the glyphs.
+    fn nudge_zoom(&mut self, factor: f32) {
+        let factor = factor.clamp(0.25, 4.0);
+        match self.view_mode {
+            ViewMode::SolarSystem => {
+                self.solar_zoom_target =
+                    (self.solar_zoom_target * factor as f64).clamp(18.0, 1600.0);
+            }
+            ViewMode::EarthSurface => {
+                self.earth_zoom = (self.earth_zoom * factor).clamp(0.55, MAX_DEEP_ZOOM);
+                self.earth_fit_pending = false;
+            }
+            ViewMode::BodySurface => {
+                self.offworld_zoom = (self.offworld_zoom * factor).clamp(0.6, 14.0);
+            }
+            ViewMode::Map => {
+                self.map.camera.zoom = (self.map.camera.zoom * factor).clamp(0.08, 12.0);
+                self.map.camera.fit_pending = false;
+            }
+            ViewMode::TechTree | ViewMode::Lab => {}
+        }
     }
 
     /// Jump from the atlas into the close Earth camera at a world position.
@@ -1053,10 +1123,15 @@ impl eframe::App for GenesisApp {
                                 self.audio.play(SoundId::UiClick);
                             }
                         }
-                        if theme::tab(
+                        if theme::tab_icon(
                             ui,
                             self.sim.paused,
                             if self.sim.paused { "RESUME" } else { "PAUSE" },
+                            self.icon_atlas.icon_ref(if self.sim.paused {
+                                "ui/hud/play"
+                            } else {
+                                "ui/hud/pause"
+                            }),
                         )
                         .on_hover_text("Pause or resume the simulation (Space)")
                         .clicked()
@@ -1064,18 +1139,55 @@ impl eframe::App for GenesisApp {
                             self.sim.paused = !self.sim.paused;
                             self.audio.play(SoundId::UiClick);
                         }
-                        if theme::tab(ui, self.settings_open, "SETTINGS")
-                            .on_hover_text(
-                                "Display, accessibility and keybindings (F1)",
-                            )
-                            .clicked()
+                        if theme::tab_icon(
+                            ui,
+                            self.settings_open,
+                            "SETTINGS",
+                            self.icon_atlas.icon_ref("ui/menu/settings"),
+                        )
+                        .on_hover_text(
+                            "Display, accessibility and keybindings (F1)",
+                        )
+                        .clicked()
                         {
                             self.settings_open = !self.settings_open;
                             self.audio.play(SoundId::UiClick);
                         }
-                        if theme::tab(ui, false, "MENU")
-                            .on_hover_text("Save learning and return to the main menu")
-                            .clicked()
+                        if theme::icon_button_icon(
+                            ui,
+                            self.icon_atlas.icon_ref("ui/hud/save"),
+                            "S",
+                            "Save the running world to a new archive slot",
+                        )
+                        .clicked()
+                        {
+                            self.save_new_slot();
+                            self.audio.play(SoundId::UiClick);
+                        }
+                        if theme::icon_button_icon(
+                            ui,
+                            self.icon_atlas.icon_ref("ui/hud/load"),
+                            "L",
+                            "Open the save archive and load a world",
+                        )
+                        .clicked()
+                        {
+                            let _ = self.sim.save_world(world_checkpoint_path());
+                            let _ = self.sim.save_learning();
+                            self.remember_runtime_settings();
+                            self.sim.paused = true;
+                            self.menu_saves_open = true;
+                            self.screen = AppScreen::Menu;
+                            self.audio.play(SoundId::UiClick);
+                        }
+                        if theme::tab_icon(
+                            ui,
+                            false,
+                            "MENU",
+                            self.icon_atlas.icon_ref("ui/menu/exit"),
+                        )
+                        .on_hover_text("Save learning and return to the main menu")
+                        .clicked()
                         {
                             let _ = self.sim.save_world(world_checkpoint_path());
                             let _ = self.sim.save_learning();
@@ -1130,40 +1242,97 @@ impl eframe::App for GenesisApp {
                     );
                     hud_rule(ui);
                     hud_group_label(ui, "VIEW", theme::CYAN);
-                    if theme::tab(ui, self.view_mode == ViewMode::SolarSystem, "SOLAR").clicked() {
+                    if theme::tab_icon(
+                        ui,
+                        self.view_mode == ViewMode::SolarSystem,
+                        "SOLAR",
+                        self.icon_atlas
+                            .icon_ref(ViewMode::SolarSystem.icon_id()),
+                    )
+                    .clicked()
+                    {
                         self.enter_solar_system();
                     }
-                    if theme::tab(ui, self.view_mode == ViewMode::EarthSurface, "EARTH").clicked() {
+                    if theme::tab_icon(
+                        ui,
+                        self.view_mode == ViewMode::EarthSurface,
+                        "EARTH",
+                        self.icon_atlas
+                            .icon_ref(ViewMode::EarthSurface.icon_id()),
+                    )
+                    .clicked()
+                    {
                         self.enter_earth_surface();
                     }
-                    if theme::tab(ui, self.space_open, "COLONIES")
-                        .on_hover_text(
-                            "Open space and colony management: bodies, travel windows, \
-                             readiness, stockpiles and launch orders",
-                        )
-                        .clicked()
+                    if theme::tab_icon(
+                        ui,
+                        self.space_open,
+                        "COLONIES",
+                        self.icon_atlas.icon_ref("ui/inspector/space"),
+                    )
+                    .on_hover_text(
+                        "Open space and colony management: bodies, travel windows, \
+                         readiness, stockpiles and launch orders",
+                    )
+                    .clicked()
                     {
                         self.space_open = !self.space_open;
                     }
-                    if theme::tab(ui, self.view_mode == ViewMode::Map, "MAP")
-                        .on_hover_text("Full-planet strategic atlas with toggleable layers")
-                        .clicked()
+                    if theme::tab_icon(
+                        ui,
+                        self.view_mode == ViewMode::Map,
+                        "MAP",
+                        self.icon_atlas.icon_ref(ViewMode::Map.icon_id()),
+                    )
+                    .on_hover_text("Full-planet strategic atlas with toggleable layers")
+                    .clicked()
                     {
                         self.enter_map();
                     }
-                    if theme::tab(ui, self.view_mode == ViewMode::TechTree, "TECH")
-                        .on_hover_text("Open the institutional technology DAG")
-                        .clicked()
+                    if theme::tab_icon(
+                        ui,
+                        self.view_mode == ViewMode::TechTree,
+                        "TECH",
+                        self.icon_atlas.icon_ref("ui/view/tech_tree"),
+                    )
+                    .on_hover_text("Open the institutional technology DAG")
+                    .clicked()
                     {
                         self.view_mode = ViewMode::TechTree;
                         self.tech_notice = None;
                         self.tech_tree.reset();
                     }
-                    if theme::tab(ui, self.view_mode == ViewMode::Lab, "RESEARCH")
-                        .on_hover_text("In-game headless lab: GPU route and experiment runs")
-                        .clicked()
+                    if theme::tab_icon(
+                        ui,
+                        self.view_mode == ViewMode::Lab,
+                        "RESEARCH",
+                        self.icon_atlas.icon_ref("ui/inspector/tech"),
+                    )
+                    .on_hover_text("In-game headless lab: GPU route and experiment runs")
+                    .clicked()
                     {
                         self.view_mode = ViewMode::Lab;
+                    }
+                    ui.add_space(4.0);
+                    if theme::icon_button_icon(
+                        ui,
+                        self.icon_atlas.icon_ref("ui/hud/zoom_out"),
+                        "-",
+                        "Zoom out (mouse wheel also works)",
+                    )
+                    .clicked()
+                    {
+                        self.nudge_zoom(0.8);
+                    }
+                    if theme::icon_button_icon(
+                        ui,
+                        self.icon_atlas.icon_ref("ui/hud/zoom_in"),
+                        "+",
+                        "Zoom in (mouse wheel also works)",
+                    )
+                    .clicked()
+                    {
+                        self.nudge_zoom(1.25);
                     }
                     let mut chosen_surface = None;
                     ui.menu_button("SURFACES", |ui| {
@@ -1246,9 +1415,21 @@ impl eframe::App for GenesisApp {
                     ] {
                         let selected =
                             !self.sim.paused && (self.sim.time_scale - speed).abs() < 0.01;
-                        if theme::tab(ui, selected, label)
-                            .on_hover_text(format!("{:.2} days per real second", speed))
-                            .clicked()
+                        let speed_icon = if speed <= 2.0 {
+                            "ui/hud/speed_1"
+                        } else if speed <= 50.0 {
+                            "ui/hud/speed_2"
+                        } else {
+                            "ui/hud/speed_3"
+                        };
+                        if theme::tab_icon(
+                            ui,
+                            selected,
+                            label,
+                            self.icon_atlas.icon_ref(speed_icon),
+                        )
+                        .on_hover_text(format!("{:.2} days per real second", speed))
+                        .clicked()
                         {
                             self.sim.paused = false;
                             self.sim.time_scale = speed;
@@ -1664,13 +1845,25 @@ impl eframe::App for GenesisApp {
                                 }
                                 ui.strong("Resources");
                                 for r in map.resources().iter().take(5) {
-                                    ui.small(format!(
-                                        "• {} — {} tiles | avg {:.0}% | max {:.0}%",
+                                    let label = format!(
+                                        "{} — {} tiles | avg {:.0}% | max {:.0}%",
                                         r.kind.name(),
                                         r.tiles,
                                         r.avg_richness * 100.0,
                                         r.max_richness * 100.0
-                                    ));
+                                    );
+                                    let icon = icon_atlas::resource_id(r.kind.name())
+                                        .and_then(|id| self.icon_atlas.icon_ref(id));
+                                    ui.horizontal(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 4.0;
+                                        if let Some(tex) = icon {
+                                            ui.add(
+                                                egui::Image::new(tex)
+                                                    .fit_to_exact_size(Vec2::splat(12.0)),
+                                            );
+                                        }
+                                        ui.small(label);
+                                    });
                                 }
                                 ui.strong("Hazards");
                                 for h in map.hazards().iter().take(4) {
@@ -1738,7 +1931,14 @@ impl eframe::App for GenesisApp {
                                             (InspectorTab::Chronicle, "CHRONICLE"),
                                             (InspectorTab::Systems, "SYSTEMS"),
                                         ] {
-                                            if theme::tab(ui, self.inspector_tab == tab, label).clicked() {
+                                            if theme::tab_icon(
+                                                ui,
+                                                self.inspector_tab == tab,
+                                                label,
+                                                self.icon_atlas.icon_ref(tab.icon_id()),
+                                            )
+                                            .clicked()
+                                            {
                                                 self.inspector_tab = tab;
                                             }
                                         }
@@ -2675,6 +2875,7 @@ impl GenesisApp {
                                                         &menu_cfg,
                                                         learned_n,
                                                         dense,
+                                                        Some(&self.icon_atlas),
                                                     );
                                                 },
                                             );
@@ -2713,6 +2914,7 @@ impl GenesisApp {
                                                     &menu_cfg,
                                                     learned_n,
                                                     dense,
+                                                    Some(&self.icon_atlas),
                                                 );
                                                 ui.add_space(12.0);
                                                 if saves_open {
@@ -3623,15 +3825,34 @@ impl GenesisApp {
             ),
             Color32::from_rgb(245, 205, 95),
         );
-        theme::stat_row_wide(
-            ui,
-            "Bag (F/W/O/G)",
-            &format!(
-                "{:.1} / {:.1} / {:.1} / {:.1}",
-                snap.food_inv, snap.wood_inv, snap.ore_inv, snap.goods_inv
-            ),
-            theme::TEXT_DIM,
-        );
+        ui.vertical(|ui| {
+            ui.label(
+                RichText::new("Bag (F/W/O/G)")
+                    .size(10.0)
+                    .color(theme::TEXT_FAINT),
+            );
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                for (id, value, tip) in [
+                    ("ui/goods/food", snap.food_inv, "Food carried"),
+                    ("ui/goods/wood", snap.wood_inv, "Wood carried"),
+                    ("ui/goods/ore", snap.ore_inv, "Ore carried"),
+                    ("ui/goods/goods", snap.goods_inv, "Manufactured goods carried"),
+                ] {
+                    if let Some(tex) = self.icon_atlas.icon_ref(id) {
+                        ui.add(
+                            egui::Image::new(tex).fit_to_exact_size(Vec2::splat(12.0)),
+                        )
+                        .on_hover_text(tip);
+                    }
+                    ui.label(
+                        RichText::new(format!("{value:.1}"))
+                            .font(egui::FontId::monospace(10.5))
+                            .color(theme::TEXT_DIM),
+                    );
+                }
+            });
+        });
         theme::stat_row_wide(
             ui,
             "Age / Fitness",
@@ -4702,13 +4923,14 @@ impl GenesisApp {
                     ),
                     theme::TEXT_DIM,
                 );
-                theme::stat_row(
+                theme::stat_row_icon(
                     ui,
                     "Food / Mats",
                     &format!("{:.0} / {:.0}", t.food_stock, t.materials),
                     theme::AMBER,
+                    self.icon_atlas.icon_ref("ui/goods/food"),
                 );
-                theme::stat_row(
+                theme::stat_row_icon(
                     ui,
                     "Wood / Ore / Goods",
                     &format!(
@@ -4716,6 +4938,7 @@ impl GenesisApp {
                         t.wood_stock, t.ore_stock, t.goods_stock
                     ),
                     Color32::from_rgb(245, 200, 95),
+                    self.icon_atlas.icon_ref("ui/goods/wood"),
                 );
                 let homes = t.buildings.iter().filter(|b| b.kind.is_home()).count();
                 theme::stat_row(
@@ -5208,7 +5431,13 @@ impl GenesisApp {
     }
 
     fn draw_systems_tab(&mut self, ui: &mut egui::Ui) {
-        systems_panels::show(ui, &mut self.sim, &mut self.systems, &mut self.overlay);
+        systems_panels::show(
+            ui,
+            &mut self.sim,
+            &mut self.systems,
+            &mut self.overlay,
+            Some(&self.icon_atlas),
+        );
     }
 
     fn draw_chronicle_tab(&mut self, ui: &mut egui::Ui) {
@@ -7072,6 +7301,7 @@ fn menu_nav_card(
     cfg: &MenuSettings,
     learned_n: usize,
     dense: bool,
+    icons: Option<&IconAtlas>,
 ) {
     let pad = if dense { 8.0 } else { 14.0 };
     let inner_w = (width - pad * 2.0).max(280.0);
@@ -7107,6 +7337,7 @@ fn menu_nav_card(
                 "ENTER",
                 theme::GOLD,
                 true,
+                icons,
             )
             .clicked()
             {
@@ -7127,6 +7358,7 @@ fn menu_nav_card(
                 "C",
                 theme::BLUE,
                 has_save,
+                icons,
             )
             .clicked()
             {
@@ -7154,6 +7386,7 @@ fn menu_nav_card(
                 "L",
                 theme::VIOLET,
                 true,
+                icons,
             )
             .clicked()
             {
@@ -7181,6 +7414,7 @@ fn menu_nav_card(
                 "S",
                 theme::CYAN,
                 true,
+                icons,
             )
             .clicked()
             {
@@ -7200,6 +7434,7 @@ fn menu_nav_card(
                 "",
                 theme::RED,
                 true,
+                icons,
             )
             .clicked()
             {
@@ -7254,6 +7489,7 @@ fn menu_action_card(
     shortcut: &str,
     accent: Color32,
     enabled: bool,
+    icons: Option<&IconAtlas>,
 ) -> egui::Response {
     let sense = if enabled {
         egui::Sense::click()
@@ -7345,12 +7581,29 @@ fn menu_action_card(
         ),
         egui::StrokeKind::Inside,
     );
-    paint_menu_icon(
-        &p,
-        icon_rect.shrink(if icon_size < 40.0 { 5.5 } else { 7.0 }),
-        icon,
-        if enabled { accent } else { theme::TEXT_FAINT },
-    );
+    // The atlas glyph is the primary art. The vector painter remains as a
+    // fallback for a missing texture and for tests that build a card without
+    // an atlas.
+    if let Some(tex) = icons.and_then(|atlas| atlas.icon_ref(icon.icon_id())) {
+        let glyph_rect = Rect::from_center_size(icon_rect.center(), Vec2::splat(icon_size - 8.0));
+        p.image(
+            tex.id(),
+            glyph_rect,
+            Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+            if enabled {
+                Color32::WHITE
+            } else {
+                Color32::from_white_alpha(120)
+            },
+        );
+    } else {
+        paint_menu_icon(
+            &p,
+            icon_rect.shrink(if icon_size < 40.0 { 5.5 } else { 7.0 }),
+            icon,
+            if enabled { accent } else { theme::TEXT_FAINT },
+        );
+    }
 
     let text_x = icon_rect.right() + 12.0;
     let badge_label = if !enabled {

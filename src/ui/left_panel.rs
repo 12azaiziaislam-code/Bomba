@@ -242,7 +242,7 @@ fn overview(ui: &mut egui::Ui, app: &mut GenesisApp, density: RailDensity) {
             ),
             theme::GOLD,
         );
-        theme::stat_row(
+        theme::stat_row_icon(
             ui,
             "Crafted goods / Academy",
             &format!(
@@ -250,6 +250,7 @@ fn overview(ui: &mut egui::Ui, app: &mut GenesisApp, density: RailDensity) {
                 app.sim.civ.total_goods_manufactured, app.sim.beings.total_school_graduations
             ),
             theme::TEXT,
+            app.icon_atlas.icon_ref("ui/goods/goods"),
         );
         theme::stat_row(
             ui,

@@ -11,7 +11,7 @@
 
 use eframe::egui::{
     self, Align, Color32, FontData, FontDefinitions, FontFamily, FontId, Margin, Response,
-    RichText, Sense, Stroke, Ui, Vec2,
+    RichText, Sense, Stroke, TextureHandle, Ui, Vec2,
 };
 use std::sync::Arc;
 
@@ -499,6 +499,49 @@ pub fn stat_row_plain(ui: &mut Ui, label: &str, value: &str) {
     stat_row(ui, label, value, TEXT);
 }
 
+/// Same as `stat_row` but prefixes the quiet label with a 12x12 atlas icon.
+/// Keeps the label wrapping behaviour so narrow inspector columns never clip.
+pub fn stat_row_icon(
+    ui: &mut Ui,
+    label: &str,
+    value: &str,
+    color: Color32,
+    icon: Option<&TextureHandle>,
+) {
+    let value_font = egui::FontId::monospace(FONT_BODY);
+    let avail = ui.available_width();
+    let value_w = ui
+        .painter()
+        .layout_no_wrap(value.to_owned(), value_font.clone(), color)
+        .size()
+        .x
+        .min((avail * 0.62).max(48.0));
+    let label_w = (avail - value_w - SPACE_2).max(avail * 0.34);
+    ui.horizontal_top(|ui| {
+        ui.allocate_ui_with_layout(
+            Vec2::new(label_w, 0.0),
+            egui::Layout::top_down(Align::Min),
+            |ui| {
+                ui.horizontal_top(|ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    if let Some(icon) = icon {
+                        ui.add(egui::Image::new(icon).fit_to_exact_size(Vec2::splat(12.0)));
+                    }
+                    ui.add(
+                        egui::Label::new(RichText::new(label).size(FONT_BODY).color(TEXT_DIM))
+                            .wrap(),
+                    );
+                });
+            },
+        );
+        ui.with_layout(egui::Layout::right_to_left(Align::Min), |ui| {
+            ui.add(
+                egui::Label::new(RichText::new(value).font(value_font).color(color)).wrap(),
+            );
+        });
+    });
+}
+
 /// Full-width variant: label above, value below. Use for long values (sentence
 /// fragments, lists of names) where a side-by-side row would clip.
 pub fn stat_row_wide(ui: &mut Ui, label: &str, value: &str, color: Color32) {
@@ -605,6 +648,29 @@ pub fn toolbar_button(ui: &mut Ui, label: &str, active: bool) -> Response {
 pub fn icon_button(ui: &mut Ui, glyph: &str, tooltip: &str) -> Response {
     ui.add(
         egui::Button::new(RichText::new(glyph).size(12.0).color(TEXT_DIM))
+            .fill(BG_INSET)
+            .stroke(Stroke::new(1.0, STROKE_DIM))
+            .corner_radius(egui::CornerRadius::same(RADIUS_SM))
+            .min_size(Vec2::splat(22.0)),
+    )
+    .on_hover_text(tooltip)
+    .on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+/// Square atlas-icon button for close/expand/zoom controls. `glyph` is the
+/// text fallback when the requested texture is unavailable.
+pub fn icon_button_icon(
+    ui: &mut Ui,
+    icon: Option<&TextureHandle>,
+    glyph: &str,
+    tooltip: &str,
+) -> Response {
+    let Some(icon) = icon else {
+        return icon_button(ui, glyph, tooltip);
+    };
+    let image = egui::Image::new(icon).fit_to_exact_size(Vec2::splat(14.0));
+    ui.add(
+        egui::Button::image(image)
             .fill(BG_INSET)
             .stroke(Stroke::new(1.0, STROKE_DIM))
             .corner_radius(egui::CornerRadius::same(RADIUS_SM))
@@ -853,6 +919,45 @@ pub fn tab(ui: &mut Ui, selected: bool, label: &str) -> Response {
     )
 }
 
+/// Segmented-control tab with a 16x16 atlas icon. Falls back to the text-only
+/// tab when the texture is absent, so old call sites and missing ids stay
+/// usable. The icon/label gap is 4 px and the text label is always kept.
+pub fn tab_icon(
+    ui: &mut Ui,
+    selected: bool,
+    label: &str,
+    icon: Option<&TextureHandle>,
+) -> Response {
+    let Some(icon) = icon else {
+        return tab(ui, selected, label);
+    };
+    let text = RichText::new(label)
+        .size(11.5)
+        .color(if selected { TEXT } else { TEXT_DIM });
+    let fill = if selected {
+        Color32::from_rgb(24, 52, 82)
+    } else {
+        Color32::TRANSPARENT
+    };
+    let stroke = if selected {
+        Stroke::new(1.0, CYAN.gamma_multiply(0.8))
+    } else {
+        Stroke::new(1.0, Color32::TRANSPARENT)
+    };
+    let image = egui::Image::new(icon).fit_to_exact_size(Vec2::splat(13.0));
+    ui.scope(|ui| {
+        ui.spacing_mut().icon_spacing = 4.0;
+        ui.add(
+            egui::Button::image_and_text(image, text)
+                .fill(fill)
+                .stroke(stroke)
+                .corner_radius(egui::CornerRadius::same(3))
+                .min_size(Vec2::new(0.0, 22.0)),
+        )
+    })
+    .inner
+}
+
 pub fn hairline(ui: &mut Ui) {
     let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 1.0), Sense::hover());
     ui.painter().line_segment(
@@ -952,6 +1057,16 @@ mod tests {
                 + 0.0722 * color.b() as f32;
             assert!(lum > 90.0, "clade colour too dark for the HUD: {color:?}");
         }
+    }
+
+    #[test]
+    fn icon_helpers_fall_back_to_text_when_texture_is_missing() {
+        egui::__run_test_ui(|ui| {
+            let tab = tab_icon(ui, false, "SOLAR", None);
+            assert!(tab.rect.width() > 0.0 && tab.rect.height() > 0.0);
+            let button = icon_button_icon(ui, None, "+", "Zoom in");
+            assert!(button.rect.width() > 0.0 && button.rect.height() > 0.0);
+        });
     }
 
     #[test]
