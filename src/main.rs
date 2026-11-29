@@ -12,6 +12,7 @@ pub static AmdPowerXpressRequestHighPerformance: u32 = 1;
 
 mod audio;
 mod sim;
+mod snapshot;
 mod ui;
 
 /// Temporary startup tracer. Writes timestamped lines to the temp directory so
