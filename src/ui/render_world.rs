@@ -21,8 +21,8 @@ use crate::ui::outfit_variants::{
     ClimateBand, DisasterOverlay, DisasterSample, OutfitVariant, Season,
 };
 use crate::ui::pixel_sprites::{
-    variant_hash, BuildingMaterial, BuildingOverlay, BuildingStage, GroundDetail, SpriteAtlas,
-    SpriteFrame, WealthTier,
+    variant_hash, BuildingMaterial, BuildingOverlay, BuildingStage, GroundDetail, ReactionEmote,
+    SpriteAtlas, SpriteFrame, WealthTier,
 };
 use eframe::egui::{self, Color32, Pos2, Rect, Stroke, Vec2};
 use std::collections::HashMap;
@@ -202,6 +202,58 @@ pub fn courtship_burst_cap(zoom: f32) -> usize {
     }
 }
 
+// --- Crowd accents ---------------------------------------------------------
+//
+// Emotes and spoken words are accents on top of the crowd, not wallpaper. At
+// 2,000+ citizens any per-citizen overlay turns into a white block of
+// overlapping badges, so both are hard-capped, prioritised and collision
+// checked. Emotes also need enough pixels to read.
+
+/// Absolute per-frame emote budget. The selected citizen always gets a slot.
+pub const MAX_EMOTES: usize = 24;
+/// Absolute per-frame spoken-word label budget.
+pub const MAX_WORD_LABELS: usize = 8;
+/// Below this zoom an emote badge is smaller than a readable glyph.
+pub const EMOTE_MIN_ZOOM: f32 = 12.0;
+/// Spoken words only appear at true close-up, where the label fits a person.
+pub const WORD_LABEL_MIN_ZOOM: f32 = 26.0;
+/// Words are only interesting near the camera focus, not across the map.
+const WORD_LABEL_FOCUS_PX: f32 = 220.0;
+
+/// How many of `count` emote candidates may be drawn this frame.
+pub fn emote_budget(count: usize) -> usize {
+    count.min(MAX_EMOTES)
+}
+
+/// Simple screen-space collision rejection for labels/emotes. A candidate is
+/// accepted only when it does not touch anything already placed.
+pub fn label_rect_is_clear(occupied: &[Rect], candidate: Rect) -> bool {
+    !occupied
+        .iter()
+        .any(|r| r.expand(1.0).intersects(candidate.expand(1.0)))
+}
+
+/// Score used to pick the few emotes that survive the cap: the selected
+/// citizen wins, then important/urgent reactions, then how recently the emote
+/// started (`timer` is remaining seconds, so longer means fresher).
+pub fn emote_priority(emote: ReactionEmote, timer: f32, selected: bool) -> f32 {
+    if selected {
+        return 10_000.0;
+    }
+    let importance = match emote {
+        ReactionEmote::Alert => 5.0,
+        ReactionEmote::Discovery => 4.0,
+        ReactionEmote::Sick => 4.0,
+        ReactionEmote::Love => 3.0,
+        ReactionEmote::Trade => 2.5,
+        ReactionEmote::Build => 2.0,
+        ReactionEmote::Harvest => 1.5,
+        ReactionEmote::Study => 1.0,
+        ReactionEmote::None => 0.0,
+    };
+    importance * 100.0 + timer.clamp(0.0, 10.0) * 5.0
+}
+
 /// Mirror a packed-sheet sub-rect in place. Layered sprites share one texture,
 /// so the full-texture `UV_FLIP_X` rect would sample the whole atlas instead
 /// of the citizen's own cell.
@@ -339,7 +391,8 @@ pub mod sprite_tiles {
     pub const ROCKET: Vec2 = Vec2::new(1.10, 1.65);
     /// Offworld colonist in a suit.
     pub const COLONIST: Vec2 = Vec2::new(0.72, 1.05);
-    /// Emote / speech icon above a sprite's head.
+    /// Emote / speech icon above a sprite's head. Kept for other call-sites;
+    /// citizen emotes use the compact screen-space badge below instead.
     pub const EMOTE: Vec2 = Vec2::new(0.42, 0.42);
     /// Radius of a covert-agent marker, in tiles.
     pub const SPY_MARKER: f32 = 0.42;
@@ -3880,6 +3933,110 @@ pub fn draw_courtship(
         }
     }
 }
+/// Compact, transparent emote badge. Replaces the baked 10x10 sprite whose
+/// solid white speech-bubble plate turned crowds into a wall of white blocks.
+/// Glyphs are vector strokes, so there is no halo and the badge can shrink to a
+/// few pixels without blurring the face underneath.
+fn draw_emote_badge(painter: &egui::Painter, center: Pos2, emote: ReactionEmote, radius: f32) {
+    let fg = match emote {
+        ReactionEmote::Alert => Color32::from_rgb(240, 76, 82),
+        ReactionEmote::Discovery => Color32::from_rgb(255, 208, 72),
+        ReactionEmote::Love => Color32::from_rgb(248, 98, 152),
+        ReactionEmote::Build => Color32::from_rgb(150, 180, 215),
+        ReactionEmote::Sick => Color32::from_rgb(218, 90, 205),
+        ReactionEmote::Harvest => Color32::from_rgb(108, 208, 112),
+        ReactionEmote::Trade => Color32::from_rgb(246, 200, 64),
+        ReactionEmote::Study => Color32::from_rgb(110, 174, 244),
+        ReactionEmote::None => return,
+    };
+    // Near-transparent disc: readable on grass/snow/stone without a white plate.
+    painter.circle_filled(center, radius, Color32::from_rgba_unmultiplied(16, 18, 24, 165));
+    painter.circle_stroke(
+        center,
+        radius,
+        Stroke::new((radius * 0.22).max(0.8), fg),
+    );
+    let r = radius * 0.52;
+    let stroke = Stroke::new((radius * 0.22).max(0.8), fg);
+    match emote {
+        ReactionEmote::Alert => {
+            painter.line_segment(
+                [center + Vec2::new(0.0, -r * 0.85), center + Vec2::new(0.0, r * 0.15)],
+                stroke,
+            );
+            painter.circle_filled(center + Vec2::new(0.0, r * 0.72), (radius * 0.12).max(0.6), fg);
+        }
+        ReactionEmote::Discovery => {
+            painter.circle_stroke(center, r * 0.72, stroke);
+            painter.circle_filled(center, (radius * 0.13).max(0.6), fg);
+        }
+        ReactionEmote::Love => {
+            let lobe = (radius * 0.26).max(0.7);
+            painter.circle_filled(center + Vec2::new(-lobe, -lobe * 0.4), lobe, fg);
+            painter.circle_filled(center + Vec2::new(lobe, -lobe * 0.4), lobe, fg);
+            painter.add(egui::Shape::convex_polygon(
+                vec![
+                    center + Vec2::new(-lobe * 1.85, 0.0),
+                    center + Vec2::new(lobe * 1.85, 0.0),
+                    center + Vec2::new(0.0, r * 1.15),
+                ],
+                fg,
+                Stroke::new(0.0, Color32::TRANSPARENT),
+            ));
+        }
+        ReactionEmote::Build => {
+            painter.line_segment(
+                [center + Vec2::new(-r * 0.85, -r * 0.55), center + Vec2::new(r * 0.75, -r * 0.55)],
+                stroke,
+            );
+            painter.line_segment(
+                [center + Vec2::new(-r * 0.15, -r * 0.55), center + Vec2::new(-r * 0.15, r * 0.9)],
+                stroke,
+            );
+        }
+        ReactionEmote::Sick => {
+            painter.line_segment(
+                [center + Vec2::new(-r * 0.75, 0.0), center + Vec2::new(r * 0.75, 0.0)],
+                stroke,
+            );
+            painter.line_segment(
+                [center + Vec2::new(0.0, -r * 0.75), center + Vec2::new(0.0, r * 0.75)],
+                stroke,
+            );
+        }
+        ReactionEmote::Harvest => {
+            painter.add(egui::Shape::convex_polygon(
+                vec![
+                    center + Vec2::new(0.0, -r),
+                    center + Vec2::new(r * 0.72, 0.0),
+                    center + Vec2::new(0.0, r),
+                    center + Vec2::new(-r * 0.72, 0.0),
+                ],
+                fg,
+                Stroke::new(0.0, Color32::TRANSPARENT),
+            ));
+        }
+        ReactionEmote::Trade => {
+            painter.circle_stroke(center, r * 0.8, stroke);
+            painter.circle_filled(center, (radius * 0.15).max(0.6), fg);
+        }
+        ReactionEmote::Study => {
+            let w = (r * 0.62).max(0.8);
+            let h = (r * 0.9).max(1.0);
+            painter.rect_filled(
+                Rect::from_center_size(center + Vec2::new(-w * 0.58, 0.0), Vec2::new(w, h)),
+                0.0,
+                fg,
+            );
+            painter.rect_filled(
+                Rect::from_center_size(center + Vec2::new(w * 0.58, 0.0), Vec2::new(w, h)),
+                0.0,
+                fg,
+            );
+        }
+        ReactionEmote::None => {}
+    }
+}
 
 #[allow(clippy::too_many_arguments)]
 pub fn draw_humanoids(
@@ -3900,11 +4057,12 @@ pub fn draw_humanoids(
     // Above this zoom the three/four-layer humanoid is legible and worth the
     // extra quads. Below it the legacy single composite keeps draw calls flat.
     let layered_mode = zoom >= LAYERED_HUMANOID_MIN_ZOOM;
-    let show_words = show_signals_and_vision && zoom >= 18.0;
+    let show_words = show_signals_and_vision && zoom >= WORD_LABEL_MIN_ZOOM;
     // Citizen size in world tiles (0.95 x 1.32): scales linearly with zoom and
     // matches main's world-space citizen scale.
     let sz = sprite_px(sprite_tiles::CITIZEN, zoom);
     let mut word_labels_drawn = 0usize;
+    let mut speaking_rings_drawn = 0usize;
 
     if lod == AgentLod::Aggregate {
         // Far zoom: a settlement reads as one soft cluster of dots sized by
@@ -3967,6 +4125,7 @@ pub fn draw_humanoids(
     // depth-order position, which changes every frame and made citizens pop
     // in and out. We now derive the stride from the visible set and select
     // with a stable per-id hash, so the same citizens stay drawn.
+    let mut visible: Vec<usize> = Vec::new();
     let mut visible_count = 0usize;
     for i in 0..beings.len() {
         if beings.inside_building_id(i).is_some() || beings.inside_home[i] {
@@ -3984,13 +4143,14 @@ pub fn draw_humanoids(
         {
             continue;
         }
+        visible.push(i);
         visible_count += 1;
     }
     let stride = ((visible_count + cap - 1) / cap).max(1);
 
     // Deterministic depth order: agents share the building layer, and their
     // elevation shifts them slightly further back so hills occlude correctly.
-    let mut order: Vec<usize> = (0..beings.len()).collect();
+    let mut order = visible;
     order.sort_by_key(|&i| {
         let height = planet.elevation[planet.idx_at(beings.x[i], beings.y[i])];
         crate::sim::terrain_25d::y_sort_key(
@@ -4000,6 +4160,45 @@ pub fn draw_humanoids(
             beings.ids[i],
         )
     });
+
+    // Pick the few emotes that are allowed to draw before walking the depth
+    // order, so the selection is global (recency/importance) rather than "first
+    // 24 citizens in y-order". The selected citizen always wins a slot.
+    let mut emote_indices: Vec<usize> = Vec::new();
+    if zoom >= EMOTE_MIN_ZOOM {
+        let mut candidates: Vec<(f32, u64, usize)> = Vec::with_capacity(visible_count.min(128));
+        for &i in &order {
+            if beings.emote[i] == ReactionEmote::None || beings.emote_timer[i] <= 0.0 {
+                continue;
+            }
+            let is_selected = selected_being_id == Some(beings.ids[i]);
+            if !is_selected && stride > 1 && beings.ids[i] % stride as u64 != 0 {
+                continue;
+            }
+            candidates.push((
+                emote_priority(beings.emote[i], beings.emote_timer[i], is_selected),
+                beings.ids[i],
+                i,
+            ));
+        }
+        candidates.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
+        candidates.truncate(emote_budget(candidates.len()));
+        emote_indices = candidates.into_iter().map(|(_, _, i)| i).collect();
+    }
+
+    // In dense crowds the optional outfit layers are not readable but still
+    // cost a texture draw each. Keep the silhouette/head identity and drop the
+    // decorations; sparse crowds keep the full seven-layer look.
+    let layer_budget = if visible_count > 240 {
+        2
+    } else if visible_count > 120 {
+        4
+    } else {
+        7
+    };
+    let mut label_rects: Vec<Rect> = Vec::with_capacity(MAX_WORD_LABELS + MAX_EMOTES);
+    let mut face_rects: Vec<Rect> = Vec::with_capacity(visible_count.min(cap + 32));
+    let word_focus = view_rect.center();
 
     for i in order {
         // Citizens who have entered a building are drawn inside its cutaway
@@ -4038,7 +4237,8 @@ pub fn draw_humanoids(
         if show_signals_and_vision
             && zoom >= 7.0
             && beings.speaking[i]
-            && (selected_being_id == Some(beings.ids[i]) || zoom >= 18.0)
+            && (selected_being_id == Some(beings.ids[i])
+                || (zoom >= 18.0 && speaking_rings_drawn < MAX_EMOTES))
         {
             let c_col = context_color(beings.spoken_ctx[i]);
             painter.circle_stroke(
@@ -4049,27 +4249,45 @@ pub fn draw_humanoids(
                     Color32::from_rgba_unmultiplied(c_col.r(), c_col.g(), c_col.b(), 52),
                 ),
             );
-            if show_words && word_labels_drawn < 10 {
-                if let Some(sound) = beings.last_sound[i] {
-                    let w_txt = sound.text();
-                    let bubble_w = (w_txt.chars().count() as f32 * 6.2 + 8.0).max(18.0);
-                    let bubble = Rect::from_center_size(
-                        Pos2::new(body.center().x, body.top() - 11.0),
-                        Vec2::new(bubble_w, 13.0),
-                    );
-                    painter.rect_filled(
-                        bubble,
-                        3.0,
-                        Color32::from_rgba_unmultiplied(8, 12, 18, 205),
-                    );
-                    painter.text(
-                        bubble.center(),
-                        egui::Align2::CENTER_CENTER,
-                        w_txt,
-                        egui::FontId::proportional(9.5),
-                        c_col,
-                    );
-                    word_labels_drawn += 1;
+            speaking_rings_drawn += 1;
+
+            // Spoken words: close-up only, near the camera focus, capped, and
+            // rejected when they would collide with another label/face. No
+            // background plate any more; a dark offset shadow keeps the text
+            // legible over grass, snow and roofs without a white block.
+            if show_words && word_labels_drawn < MAX_WORD_LABELS {
+                let near_focus = selected_being_id == Some(beings.ids[i])
+                    || (body.center() - word_focus).length() <= WORD_LABEL_FOCUS_PX;
+                if near_focus {
+                    if let Some(sound) = beings.last_sound[i] {
+                        let w_txt = sound.text();
+                        let bubble_w = (w_txt.chars().count() as f32 * 5.4 + 4.0).max(14.0);
+                        let bubble = Rect::from_center_size(
+                            Pos2::new(body.center().x, body.top() - 6.0),
+                            Vec2::new(bubble_w, 11.0),
+                        );
+                        let clear = label_rect_is_clear(&label_rects, bubble)
+                            && !face_rects.iter().any(|r| r.expand(1.0).intersects(bubble));
+                        if clear && view_rect.expand(2.0).contains(bubble.center()) {
+                            let clipped = painter.with_clip_rect(view_rect);
+                            clipped.text(
+                                bubble.center() + Vec2::new(0.8, 0.8),
+                                egui::Align2::CENTER_CENTER,
+                                &w_txt,
+                                egui::FontId::proportional(9.0),
+                                Color32::from_rgba_unmultiplied(10, 12, 16, 200),
+                            );
+                            clipped.text(
+                                bubble.center(),
+                                egui::Align2::CENTER_CENTER,
+                                &w_txt,
+                                egui::FontId::proportional(9.0),
+                                c_col,
+                            );
+                            label_rects.push(bubble);
+                            word_labels_drawn += 1;
+                        }
+                    }
                 }
             }
         }
@@ -4149,23 +4367,26 @@ pub fn draw_humanoids(
 
                 // Age proportions/styles and climate/season garment, behind
                 // the head so hoods frame the face instead of hiding it.
-                painter.image(
-                    layers.age.texture.id(),
-                    rect,
-                    oriented_sheet_uv(layers.age.uv, flip_x),
-                    Color32::WHITE,
-                );
-                painter.image(
-                    layers.garment.texture.id(),
-                    rect,
-                    oriented_sheet_uv(layers.garment.uv, flip_x),
-                    Color32::from_rgba_unmultiplied(
-                        outfit.garment_tint[0],
-                        outfit.garment_tint[1],
-                        outfit.garment_tint[2],
-                        outfit.garment_tint[3],
-                    ),
-                );
+                // Dropped in dense crowds: unreadable at that sprite size.
+                if layer_budget >= 4 {
+                    painter.image(
+                        layers.age.texture.id(),
+                        rect,
+                        oriented_sheet_uv(layers.age.uv, flip_x),
+                        Color32::WHITE,
+                    );
+                    painter.image(
+                        layers.garment.texture.id(),
+                        rect,
+                        oriented_sheet_uv(layers.garment.uv, flip_x),
+                        Color32::from_rgba_unmultiplied(
+                            outfit.garment_tint[0],
+                            outfit.garment_tint[1],
+                            outfit.garment_tint[2],
+                            outfit.garment_tint[3],
+                        ),
+                    );
+                }
 
                 // Skin-tinted head with baked eyes/brows/mouth. Facial hair
                 // is deterministic per citizen: older citizens always wear a
@@ -4190,47 +4411,53 @@ pub fn draw_humanoids(
 
                 // Hair is hidden under role headwear. Hair colour fades with
                 // age and comes from the citizen's own genome.
-                let hat = atlas.humanoid_hat(era, role, wealth);
-                if hat.is_none() {
-                    let hair_style = ((seed >> 2) as usize) & 7;
-                    let hair = atlas.humanoid_hair(hair_style);
-                    let gray = ((beings.age_days[i] - 170.0) / 110.0).clamp(0.0, 0.78);
-                    let hair_col = mix_rgb(beings.genome[i].hair_color, [204, 204, 210], gray);
-                    painter.image(
-                        hair.texture.id(),
-                        rect,
-                        oriented_sheet_uv(hair.uv, flip_x),
-                        hair_col,
-                    );
-                }
-                if let Some(hat) = hat {
-                    painter.image(
-                        hat.texture.id(),
-                        rect,
-                        oriented_sheet_uv(hat.uv, flip_x),
-                        Color32::WHITE,
-                    );
+                if layer_budget >= 7 {
+                    let hat = atlas.humanoid_hat(era, role, wealth);
+                    if hat.is_none() {
+                        let hair_style = ((seed >> 2) as usize) & 7;
+                        let hair = atlas.humanoid_hair(hair_style);
+                        let gray = ((beings.age_days[i] - 170.0) / 110.0).clamp(0.0, 0.78);
+                        let hair_col = mix_rgb(beings.genome[i].hair_color, [204, 204, 210], gray);
+                        painter.image(
+                            hair.texture.id(),
+                            rect,
+                            oriented_sheet_uv(hair.uv, flip_x),
+                            hair_col,
+                        );
+                    }
+                    if let Some(hat) = hat {
+                        painter.image(
+                            hat.texture.id(),
+                            rect,
+                            oriented_sheet_uv(hat.uv, flip_x),
+                            Color32::WHITE,
+                        );
+                    }
                 }
 
                 // Profession tool: basket, hammer, book or healer's satchel,
                 // upgraded by the tribe's material/era tier and [Tool] status.
-                let tool = atlas.humanoid_tool(era, role, beings.has_tool[i], frame);
-                painter.image(
-                    tool.texture.id(),
-                    rect,
-                    oriented_sheet_uv(tool.uv, flip_x),
-                    Color32::WHITE,
-                );
+                if layer_budget >= 4 {
+                    let tool = atlas.humanoid_tool(era, role, beings.has_tool[i], frame);
+                    painter.image(
+                        tool.texture.id(),
+                        rect,
+                        oriented_sheet_uv(tool.uv, flip_x),
+                        Color32::WHITE,
+                    );
+                }
 
                 // Disaster residue is last so soot, mud, scorch or snow reads
                 // as sitting on top of the whole figure.
-                if let Some(disaster) = layers.disaster {
-                    painter.image(
-                        disaster.texture.id(),
-                        rect,
-                        oriented_sheet_uv(disaster.uv, flip_x),
-                        Color32::WHITE,
-                    );
+                if layer_budget >= 7 {
+                    if let Some(disaster) = layers.disaster {
+                        painter.image(
+                            disaster.texture.id(),
+                            rect,
+                            oriented_sheet_uv(disaster.uv, flip_x),
+                            Color32::WHITE,
+                        );
+                    }
                 }
             } else {
                 let tex = atlas.humanoid_tex(beings.era[i], beings.culture[i], frame);
@@ -4242,20 +4469,35 @@ pub fn draw_humanoids(
                 );
             }
 
-            // Smart Reaction Emotes (!, 💡, ♥, ⚒, 🤒, 🌾) above head!
-            if zoom >= 9.0 {
-                if let Some(em_tex) = atlas.emote_tex(beings.emote[i]) {
-                    let e_sz = sprite_px(sprite_tiles::EMOTE, zoom);
-                    let e_pos = Pos2::new(body.center().x, body.top() - e_sz.y * 0.6);
-                    painter.image(
-                        em_tex.id(),
-                        Rect::from_center_size(e_pos, e_sz),
-                        UV_NORMAL,
-                        Color32::WHITE,
-                    );
+            // Rare reaction emotes. Only the pre-selected 24 (plus the
+            // selected citizen) get a badge, it is a compact transparent disc
+            // rather than the old white speech-bubble sprite, and it refuses
+            // to cover another citizen's face or another label.
+            if zoom >= EMOTE_MIN_ZOOM && emote_indices.contains(&i) {
+                let is_selected = selected_being_id == Some(beings.ids[i]);
+                let radius = (zoom * 0.13).clamp(3.0, 7.0) * if is_selected { 1.25 } else { 1.0 };
+                let e_pos = Pos2::new(body.center().x, body.top() - radius - 1.0);
+                let badge = Rect::from_center_size(e_pos, Vec2::splat(radius * 2.0));
+                let over_face = face_rects.iter().any(|r| r.expand(1.0).intersects(badge));
+                if !over_face
+                    && label_rect_is_clear(&label_rects, badge)
+                    && view_rect.expand(4.0).contains(e_pos)
+                {
+                    draw_emote_badge(painter, e_pos, beings.emote[i], radius);
+                    label_rects.push(badge);
                 }
             }
         }
+
+        // Remember the head area of everybody already drawn (including the
+        // front-most). Later emotes cannot be placed on top of these faces.
+        face_rects.push(Rect::from_min_max(
+            Pos2::new(body.left() + body.width() * 0.18, body.top()),
+            Pos2::new(
+                body.right() - body.width() * 0.18,
+                body.top() + body.height() * 0.42,
+            ),
+        ));
 
         if selected_being_id == Some(beings.ids[i]) {
             painter.circle_stroke(body.center(), sz.x * 0.78, Stroke::new(2.2, Color32::WHITE));
@@ -5247,5 +5489,37 @@ mod tests {
             heart_pulse(1.25, pair.seed).to_bits()
         );
         assert!(c.near(40.0, 60.0, 0.5) == 1);
+    }
+    fn emote_draw_count_is_hard_capped() {
+        assert_eq!(emote_budget(0), 0);
+        assert_eq!(emote_budget(5), 5);
+        assert_eq!(emote_budget(MAX_EMOTES + 100), MAX_EMOTES);
+        assert_eq!(MAX_EMOTES, 24);
+        assert!(EMOTE_MIN_ZOOM >= 10.0, "emotes must not render as tiny specks");
+    }
+
+    #[test]
+    fn emote_priority_prefers_selected_then_urgent_then_fresh() {
+        let selected = emote_priority(ReactionEmote::Study, 0.1, true);
+        let alert = emote_priority(ReactionEmote::Alert, 0.1, false);
+        let study = emote_priority(ReactionEmote::Study, 0.1, false);
+        let fresh_study = emote_priority(ReactionEmote::Study, 4.0, false);
+        assert!(selected > alert);
+        assert!(alert > study);
+        assert!(fresh_study > study, "recency must break importance ties");
+    }
+
+    #[test]
+    fn overlapping_word_labels_are_rejected() {
+        let label = Rect::from_min_size(Pos2::new(100.0, 80.0), Vec2::new(40.0, 11.0));
+        let same = Rect::from_min_size(Pos2::new(108.0, 82.0), Vec2::new(40.0, 11.0));
+        let far = Rect::from_min_size(Pos2::new(220.0, 180.0), Vec2::new(40.0, 11.0));
+        let touching = Rect::from_min_size(Pos2::new(139.5, 80.5), Vec2::new(20.0, 11.0));
+        let occupied = vec![label];
+        assert!(!label_rect_is_clear(&occupied, same));
+        assert!(!label_rect_is_clear(&occupied, touching));
+        assert!(label_rect_is_clear(&occupied, far));
+        assert!(label_rect_is_clear(&[], far));
+        assert!(MAX_WORD_LABELS <= 8);
     }
 }
