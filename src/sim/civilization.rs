@@ -3846,7 +3846,7 @@ impl CivilizationSystem {
         // 2b2. Society: classes, land rent, migration, crime and mobility.
         // Runs after institutions so real court/police capacity is visible.
         let society_report = self.society.step(&class_inputs, dt_days, year);
-        self.apply_society_report(&society_report, beings, year);
+        self.apply_society_report(&society_report, planet, beings, year);
 
         // 2c. Physical knowledge: the books written this tick consume the
         // materials the economy has just produced or procured.
@@ -4803,7 +4803,13 @@ impl CivilizationSystem {
     /// Apply the bounded society report to real beings and treasuries. Rent
     /// moves wealth, crimes move loot/damage, courts collect fines, and
     /// migration physically relocates citizens into the destination village.
-    fn apply_society_report(&mut self, report: &SocietyReport, beings: &mut BeingsWorld, year: f64) {
+    fn apply_society_report(
+        &mut self,
+        report: &SocietyReport,
+        planet: &Planet,
+        beings: &mut BeingsWorld,
+        year: f64,
+    ) {
         // 1. Rent: a real transfer between households.
         let mut rent_received = 0.0_f32;
         for transfer in &report.rent {
@@ -4831,7 +4837,7 @@ impl CivilizationSystem {
 
         // 3. Migration: move the citizen, not an abstract population counter.
         for migration in &report.migrations {
-            self.apply_migration(migration, beings, year);
+            self.apply_migration(migration, planet, beings, year);
         }
 
         let migrations = report.migrations.len() as u64;
@@ -4911,7 +4917,13 @@ impl CivilizationSystem {
         }
     }
 
-    fn apply_migration(&mut self, migration: &MigrationEvent, beings: &mut BeingsWorld, year: f64) {
+    fn apply_migration(
+        &mut self,
+        migration: &MigrationEvent,
+        planet: &Planet,
+        beings: &mut BeingsWorld,
+        year: f64,
+    ) {
         let Some(i) = beings.index_of_id(migration.being_id) else {
             return;
         };
@@ -4951,9 +4963,30 @@ impl CivilizationSystem {
             .wrapping_add(1_442_695_040_888_963_407);
         h ^= h >> 33;
         let angle = (h & 0xffff) as f32 / 65_535.0 * std::f32::consts::TAU;
-        let dist = 4.0 + ((h >> 16) & 0xff) as f32 / 255.0 * 8.0;
-        beings.x[i] = (cx + angle.cos() * dist).rem_euclid(GRID_W as f32);
-        beings.y[i] = (cy + angle.sin() * dist).clamp(12.0, (GRID_H - 13) as f32);
+        // Find the nearest dry tile around the destination centre. A migrant
+        // must never be placed in a river or the sea just because the random
+        // ring happened to land on water.
+        let mut placed = None;
+        'rings: for ring in 0..14 {
+            let dist = 4.0 + ring as f32 * 4.0;
+            for step in 0..16 {
+                let a = angle + step as f32 * std::f32::consts::TAU / 16.0 + ring as f32 * 0.37;
+                let tx = (cx + a.cos() * dist).rem_euclid(GRID_W as f32);
+                let ty = (cy + a.sin() * dist).clamp(12.0, (GRID_H - 13) as f32);
+                if !planet.is_water_at(tx, ty) {
+                    placed = Some((tx, ty));
+                    break 'rings;
+                }
+            }
+        }
+        let (px, py) = placed.unwrap_or_else(|| {
+            (
+                cx.rem_euclid(GRID_W as f32),
+                cy.clamp(12.0, (GRID_H - 13) as f32),
+            )
+        });
+        beings.x[i] = px;
+        beings.y[i] = py;
         beings.energy[i] = (beings.energy[i] * 0.85).max(0.0);
         beings.add_bio(
             i,
