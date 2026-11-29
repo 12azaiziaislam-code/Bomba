@@ -8,6 +8,7 @@ use crate::sim::courtship::{
     PairKind,
 };
 use crate::sim::espionage::SpyState;
+use crate::sim::family::PregnancyRegistry;
 use crate::sim::fauna::{FaunaState, FaunaWorld, Species};
 use crate::sim::hazards::HazardsSystem;
 use crate::sim::language::CommContext;
@@ -19,7 +20,9 @@ use crate::sim::terrain_25d::{
     TerrainLod, TileView, WallDir, WorldKind,
 };
 use crate::sim::weather::WeatherSystem;
-use crate::ui::outfit_variants::{OutfitEnvironment, OutfitStabilizer, Season};
+use crate::ui::outfit_variants::{
+    ClimateBand, DisasterOverlay, OutfitEnvironment, OutfitStabilizer, Season,
+};
 use crate::ui::pixel_sprites::{
     variant_hash, BuildingMaterial, BuildingOverlay, BuildingStage, GroundDetail, ReactionEmote,
     SpriteAtlas, SpriteFrame, WealthTier, HUMAN_HEAD_SHAPES, HUMAN_WALK_FRAMES,
@@ -3801,6 +3804,7 @@ fn furniture_color(kind: FurnitureKind) -> Color32 {
 /// occupant is read from the same simulation API the inspector uses.
 pub fn draw_building_interiors(
     painter: &egui::Painter,
+    atlas: &SpriteAtlas,
     civ: &CivilizationSystem,
     beings: &BeingsWorld,
     selected_building_id: Option<u32>,
@@ -3961,21 +3965,57 @@ pub fn draw_building_interiors(
         let bob_tiles = (anim_time * 2.4 + i as f32 * 0.7).sin() * 0.012;
         let local = Pos2::new(occ.local_x, occ.local_y + bob_tiles);
         let center = indoor_occupant_center(floor, rr, local, size);
-        let skin = beings
-            .index_of_id(occ.being_id)
-            .map(|idx| {
-                let s = beings.genome[idx].skin_tone;
-                Color32::from_rgb(s[0], s[1], s[2])
-            })
-            .unwrap_or(Color32::from_rgb(198, 158, 122));
-        draw_indoor_occupant(
-            painter,
-            center,
-            size,
-            activity_color(occ.activity),
-            skin,
-            occ.covert,
-        );
+        if let Some(idx) = beings.index_of_id(occ.being_id) {
+            let climate = match beings.culture[idx] {
+                CultureStyle::Highland => ClimateBand::Cold,
+                CultureStyle::Sunstone => ClimateBand::Desert,
+                CultureStyle::Verdant => ClimateBand::Tropical,
+                CultureStyle::Timberland => ClimateBand::Temperate,
+            };
+            let env = OutfitEnvironment {
+                climate,
+                season: Season::Summer,
+                disaster: DisasterOverlay::Clean,
+            };
+            let frame = match occ.activity {
+                IndoorActivity::Working
+                | IndoorActivity::Crafting
+                | IndoorActivity::Farming
+                | IndoorActivity::Cooking => {
+                    if (anim_time * 1.4 + i as f32).sin() >= 0.0 {
+                        0
+                    } else {
+                        2
+                    }
+                }
+                _ => 0,
+            };
+            let rect = ground_anchored_rect(center, sprite_tiles::CITIZEN, 0.0, zoom * 0.72);
+            for layer in being_layers(atlas, beings, idx, frame, env) {
+                painter.image(
+                    layer.texture.id(),
+                    rect,
+                    oriented_sheet_uv(layer.uv, false),
+                    layer.tint,
+                );
+            }
+            if occ.covert {
+                painter.circle_stroke(
+                    center,
+                    size.y * 0.55,
+                    Stroke::new(1.4, Color32::from_rgb(210, 120, 255)),
+                );
+            }
+        } else {
+            draw_indoor_occupant(
+                painter,
+                center,
+                size,
+                activity_color(occ.activity),
+                Color32::from_rgb(198, 158, 122),
+                occ.covert,
+            );
+        }
     }
 
     painter.text(
@@ -4243,16 +4283,21 @@ pub fn draw_wildlife(
             painter.circle_stroke(pos, 5.0, Stroke::new(1.5, Color32::WHITE));
             continue;
         }
-        // Juveniles read as visibly smaller without a second sprite set.
+        // Juveniles read as visibly smaller without a second sprite set. A
+        // newborn also scales/fades in over its first ~0.9 days, so it emerges
+        // from the nest instead of popping into the world at full opacity.
         let growth = (fauna.age_days[i] / 24.0).clamp(0.0, 1.0);
-        let age_scale = 0.62 + 0.38 * growth;
+        let birth_t = (fauna.age_days[i] / 0.9).clamp(0.0, 1.0);
+        let spawn_scale = 0.22 + 0.78 * birth_t;
+        let age_scale = (0.62 + 0.38 * growth) * spawn_scale;
+        let birth_alpha = (255.0 * (0.28 + 0.72 * birth_t)) as u8;
         let draw_sz = sz * age_scale;
         let draw_tiles = sprite_tiles::WILDLIFE * age_scale;
 
         if !sprite_mode {
             // LOD marker: still tile-proportional, with a 1 px raster guard.
             let (rgb, radius_tiles) = sp.lod_marker();
-            let col = Color32::from_rgb(rgb[0], rgb[1], rgb[2]);
+            let col = Color32::from_rgba_unmultiplied(rgb[0], rgb[1], rgb[2], birth_alpha);
             let r = (radius_tiles * zoom).max(MIN_MARKER_PX);
             painter.circle_filled(pos, r * age_scale, col);
         } else {
@@ -4292,9 +4337,14 @@ pub fn draw_wildlife(
                 sprite.texture.id(),
                 rect.expand(zoom * 0.04),
                 uv,
-                Color32::from_black_alpha(30),
+                Color32::from_black_alpha((30.0 * birth_t) as u8),
             );
-            painter.image(sprite.texture.id(), rect, uv, Color32::WHITE);
+            painter.image(
+                sprite.texture.id(),
+                rect,
+                uv,
+                Color32::from_rgba_unmultiplied(255, 255, 255, birth_alpha),
+            );
 
             if fauna.state[i] == FaunaState::Fleeing && zoom >= 8.0 {
                 let e_sz = sprite_px(sprite_tiles::EMOTE, zoom);
@@ -4706,37 +4756,92 @@ fn draw_courtship_pair(
         center.x + (pair.bx - pair.x) * zoom,
         center.y + (pair.by - pair.y) * zoom,
     );
+    // Feet bond fades as the couple comes together; the real contact is the
+    // hand/arm pose below, not a permanent line on the ground.
+    let embrace = ((progress - 0.38) / 0.30).clamp(0.0, 1.0);
+    let kiss = ((progress - 0.68) / 0.20).clamp(0.0, 1.0);
     if (a - b).length() > 1.0 {
         painter.add(egui::Shape::line_segment(
             [a, b],
             Stroke::new(
                 (zoom * 0.035).clamp(0.5, 1.6),
-                Color32::from_rgba_unmultiplied(tint.r(), tint.g(), tint.b(), 70),
+                Color32::from_rgba_unmultiplied(
+                    tint.r(),
+                    tint.g(),
+                    tint.b(),
+                    (55.0 * (1.0 - embrace)) as u8,
+                ),
             ),
         ));
     }
 
-    // Rising hearts: a continuous loop of three, offset per pair.
-    for k in 0..3u32 {
-        let cycle = (in_game_time * 0.42
-            + k as f32 / 3.0
+    // Arms meet between the two bodies. This is the missing motion that made
+    // the old overlay read as two strangers under floating hearts.
+    if embrace > 0.02 {
+        let skin = Color32::from_rgba_unmultiplied(
+            232,
+            190,
+            162,
+            (215.0 * embrace) as u8,
+        );
+        let shoulder = |p: Pos2| Pos2::new(p.x, p.y - 0.72 * zoom);
+        let hands = Pos2::new(center.x, center.y - 0.68 * zoom);
+        let arm_w = (zoom * 0.065).clamp(0.8, 2.8);
+        painter.line_segment([shoulder(a), hands], Stroke::new(arm_w, skin));
+        painter.line_segment([shoulder(b), hands], Stroke::new(arm_w, skin));
+        painter.circle_filled(hands, (zoom * 0.055).clamp(0.8, 2.2), skin);
+    }
+
+    // Forehead touch. A warm glow and one heart replace the old stacked icons.
+    if kiss > 0.04 {
+        let brow = Pos2::new(center.x, center.y - 1.02 * zoom);
+        draw_soft_glow(
+            painter,
+            brow,
+            (0.22 + 0.08 * pulse) * zoom,
+            Color32::from_rgba_unmultiplied(255, 150, 180, (90.0 * kiss) as u8),
+        );
+        painter.circle_filled(
+            Pos2::new(brow.x - 0.10 * zoom, brow.y),
+            (zoom * 0.055).clamp(0.8, 2.4),
+            Color32::from_rgba_unmultiplied(255, 204, 190, (220.0 * kiss) as u8),
+        );
+        painter.circle_filled(
+            Pos2::new(brow.x + 0.10 * zoom, brow.y),
+            (zoom * 0.055).clamp(0.8, 2.4),
+            Color32::from_rgba_unmultiplied(255, 204, 190, (220.0 * kiss) as u8),
+        );
+    }
+
+    // Hearts only after the approach, and fewer as the couple settles. The
+    // older loop drew three hearts from tick zero, which is why it looked
+    // pasted on rather than caused by the interaction.
+    let heart_count = if progress < 0.16 {
+        0
+    } else if progress < 0.72 {
+        2
+    } else {
+        1
+    };
+    for k in 0..heart_count {
+        let cycle = (in_game_time * 0.34
+            + k as f32 / heart_count.max(1) as f32
             + seed_unit(pair.seed, 31 + k))
             % 1.0;
         let fade = (1.0 - cycle).clamp(0.0, 1.0);
-        // Avoid a hard pop at loop boundaries.
-        let alpha = (fade * fade * 235.0) as u8;
-        let rise = cycle * 1.45 * zoom;
-        let sway = (in_game_time * 1.6 + k as f32 * 2.1 + seed_unit(pair.seed, 41) * 6.28).sin()
-            * 0.16
+        let alpha = (fade * fade * 220.0) as u8;
+        let rise = cycle * 1.05 * zoom;
+        let sway = (in_game_time * 1.4 + k as f32 * 2.1 + seed_unit(pair.seed, 41) * 6.28).sin()
+            * 0.10
             * zoom;
         let pos = Pos2::new(
-            center.x + sway + lean * 0.06 * zoom,
-            center.y - 0.55 * zoom - rise,
+            center.x + sway + lean * 0.05 * zoom,
+            center.y - 0.88 * zoom - rise,
         );
         draw_heart(
             painter,
             pos,
-            (0.15 + 0.05 * pulse) * zoom,
+            (0.10 + 0.035 * pulse) * zoom,
             heart_colour(alpha),
         );
     }
@@ -4761,6 +4866,130 @@ fn draw_courtship_pair(
             pos,
             (0.07 + 0.10 * twinkle) * zoom,
             Color32::from_rgba_unmultiplied(255, 246, 196, (225.0 * twinkle) as u8),
+        );
+    }
+}
+
+/// A newborn that actually looks born: a rocking cradle for humans, a straw
+/// nest for animals, with a swaddled body and closed eyes. The old birth flash
+/// drew a tiny standing adult, which read as a second person appearing out of
+/// nowhere.
+fn draw_newborn_rest(
+    painter: &egui::Painter,
+    center: Pos2,
+    kind: PairKind,
+    seed: u32,
+    progress: f32,
+    zoom: f32,
+    fade: f32,
+) {
+    let rock = ((progress * std::f32::consts::TAU * 1.8)
+        + seed_unit(seed, 111) * std::f32::consts::TAU)
+        .sin()
+        * 0.025
+        * zoom;
+    let base = Pos2::new(center.x, center.y - 0.10 * zoom + rock);
+    let skin = Color32::from_rgba_unmultiplied(242, 204, 176, (235.0 * fade) as u8);
+    let wood = Color32::from_rgba_unmultiplied(126, 82, 50, (230.0 * fade) as u8);
+    let wood_dark = Color32::from_rgba_unmultiplied(82, 51, 31, (220.0 * fade) as u8);
+    let cloth = Color32::from_rgba_unmultiplied(230, 218, 190, (225.0 * fade) as u8);
+    let hair = Color32::from_rgba_unmultiplied(92, 64, 42, (220.0 * fade) as u8);
+
+    if kind.is_human() {
+        // Rockers (two shallow arcs) and a warm wooden basket.
+        let rx = 0.34 * zoom;
+        let ry = 0.07 * zoom;
+        for side in [-1.0f32, 1.0] {
+            let pts = ground_ellipse_points(
+                Pos2::new(base.x + side * 0.18 * zoom, base.y + 0.10 * zoom),
+                rx * 0.58,
+                ry,
+            );
+            painter.add(egui::Shape::closed_line(
+                pts,
+                Stroke::new((zoom * 0.035).clamp(0.7, 2.0), wood_dark),
+            ));
+        }
+        let basket = Rect::from_center_size(base, Vec2::new(0.56 * zoom, 0.20 * zoom));
+        painter.rect_filled(basket, 0.07 * zoom, wood);
+        painter.rect_filled(
+            basket.shrink2(Vec2::new(0.05 * zoom, 0.045 * zoom)),
+            0.05 * zoom,
+            cloth,
+        );
+        painter.rect_stroke(
+            basket,
+            0.07 * zoom,
+            Stroke::new((zoom * 0.025).clamp(0.6, 1.6), wood_dark),
+            egui::StrokeKind::Inside,
+        );
+        // Swaddled baby: body, head, a tuft of hair and two closed eyes.
+        let head = Pos2::new(base.x - 0.06 * zoom, base.y - 0.05 * zoom);
+        let body = Rect::from_center_size(
+            Pos2::new(base.x + 0.10 * zoom, base.y + 0.01 * zoom),
+            Vec2::new(0.24 * zoom, 0.10 * zoom),
+        );
+        painter.rect_filled(body, 0.05 * zoom, cloth);
+        painter.circle_filled(head, (0.072 * zoom).max(1.2), skin);
+        painter.circle_filled(
+            Pos2::new(head.x - 0.01 * zoom, head.y - 0.045 * zoom),
+            (0.036 * zoom).max(0.8),
+            hair,
+        );
+        for eye in [-1.0f32, 1.0] {
+            painter.line_segment(
+                [
+                    Pos2::new(head.x + eye * 0.026 * zoom, head.y + 0.006 * zoom),
+                    Pos2::new(head.x + eye * 0.026 * zoom + 0.018 * zoom, head.y + 0.006 * zoom),
+                ],
+                Stroke::new((zoom * 0.012).clamp(0.5, 1.1), wood_dark),
+            );
+        }
+    } else {
+        // Straw nest with a dark centre, then a small curled newborn.
+        let nest = ground_ellipse_points(base, 0.34 * zoom, 0.15 * zoom);
+        painter.add(egui::Shape::convex_polygon(
+            nest.clone(),
+            Color32::from_rgba_unmultiplied(170, 135, 74, (225.0 * fade) as u8),
+            Stroke::NONE,
+        ));
+        painter.add(egui::Shape::closed_line(
+            nest,
+            Stroke::new((zoom * 0.025).clamp(0.5, 1.4), wood_dark),
+        ));
+        let inner = ground_ellipse_points(
+            Pos2::new(base.x, base.y - 0.01 * zoom),
+            0.24 * zoom,
+            0.09 * zoom,
+        );
+        painter.add(egui::Shape::convex_polygon(
+            inner,
+            Color32::from_rgba_unmultiplied(112, 82, 46, (210.0 * fade) as u8),
+            Stroke::NONE,
+        ));
+        let body = ground_ellipse_points(
+            Pos2::new(base.x + 0.04 * zoom, base.y - 0.035 * zoom),
+            0.18 * zoom,
+            0.075 * zoom,
+        );
+        painter.add(egui::Shape::convex_polygon(
+            body,
+            Color32::from_rgba_unmultiplied(198, 152, 104, (235.0 * fade) as u8),
+            Stroke::NONE,
+        ));
+        let head = Pos2::new(base.x - 0.13 * zoom, base.y - 0.055 * zoom);
+        painter.circle_filled(head, (0.065 * zoom).max(1.1), skin);
+        painter.line_segment(
+            [
+                Pos2::new(head.x - 0.035 * zoom, head.y + 0.008 * zoom),
+                Pos2::new(head.x + 0.010 * zoom, head.y + 0.008 * zoom),
+            ],
+            Stroke::new((zoom * 0.012).clamp(0.5, 1.1), wood_dark),
+        );
+        painter.circle_filled(
+            Pos2::new(head.x + 0.01 * zoom, head.y - 0.05 * zoom),
+            (0.024 * zoom).max(0.7),
+            hair,
         );
     }
 }
@@ -4840,26 +5069,17 @@ fn draw_birth_flash_full(
         );
     }
 
-    // Newborn/juvenile bundle resting at the birth point.
-    let bundle_size = (0.34 + 0.10 * fade) * zoom;
-    draw_courtship_figure(
+    // A real newborn resting in a cradle/nest. It rocks and fades with the
+    // flash; the animal's own sprite then scales/fades in beside it.
+    draw_newborn_rest(
         painter,
-        Pos2::new(center.x, center.y + 0.05 * zoom),
+        Pos2::new(center.x, center.y + 0.02 * zoom),
         burst.kind,
         burst.seed,
-        0,
-        -1.0,
-        1.0,
-        0.0,
-        zoom * 0.62,
+        p,
+        zoom,
+        fade,
     );
-    if burst.kind.is_human() {
-        painter.circle_filled(
-            Pos2::new(center.x, center.y - bundle_size * 0.55),
-            bundle_size * 0.30,
-            Color32::from_rgba_unmultiplied(252, 224, 208, (200.0 * fade) as u8),
-        );
-    }
 }
 
 fn draw_birth_flash_marker(
@@ -5142,6 +5362,7 @@ pub fn draw_humanoids(
     outfits: &mut OutfitStabilizer,
     day: f64,
     courtship: &CourtshipSystem,
+    pregnancies: &PregnancyRegistry,
 ) {
     let lod = AgentLod::from_zoom(zoom);
     let sprite_mode = lod == AgentLod::Sprites;
@@ -5317,10 +5538,24 @@ pub fn draw_humanoids(
         // A citizen in a recorded courtship is never subsampled or hidden by a
         // building: the couple is a focal point of the world and `draw_courtship`
         // draws its ring/hearts around these same live sprites.
-        let courting = !is_selected && courtship.is_courting(beings.ids[i]);
+        let in_courtship = courtship.is_courting(beings.ids[i]);
+        let courting = !is_selected && in_courtship;
         if !is_selected && !courting && stride > 1 && beings.ids[i] % stride as u64 != 0 {
             continue;
         }
+        // The couple steps toward each other and faces the partner. The offset
+        // is visual only; the simulation position, pathfinding and save file
+        // are untouched.
+        let pose = if in_courtship {
+            courtship.pose_for(beings.ids[i])
+        } else {
+            None
+        };
+        let (sx, sy) = if let Some(p) = pose {
+            (sx + p.toward_x * zoom, sy + p.toward_y * zoom)
+        } else {
+            (sx, sy)
+        };
         let pos = Pos2::new(sx, sy);
         let key = actor_depth_key(planet, beings.x[i], beings.y[i], beings.ids[i]);
         // Hidden behind a nearer building: the selected citizen always stays
@@ -5433,7 +5668,11 @@ pub fn draw_humanoids(
         } else {
             let frame = walk_frame_from_phase(beings.walk_phase[i]) as usize;
             debug_assert!(frame < HUMAN_WALK_FRAMES);
-            let flip_x = beings.angle[i].cos() < 0.0;
+            // Courting citizens face their partner even if they are walking
+            // the other way; everybody else uses the real heading.
+            let flip_x = pose
+                .map(|p| p.face < 0.0)
+                .unwrap_or_else(|| beings.angle[i].cos() < 0.0);
             // Legacy composites are single-frame textures, so a full-texture
             // flip is correct for them. Packed layers are sub-rects: each one
             // must flip *inside its own cell* instead of sampling the atlas.
@@ -5499,6 +5738,49 @@ pub fn draw_humanoids(
                 {
                     draw_emote_badge(painter, e_pos, beings.emote[i], radius);
                     label_rects.push(badge);
+                }
+            }
+        }
+
+        // Visible gestation. The bump grows with the real registry progress,
+        // and the hands rest on it in the last third. This is the missing
+        // middle of the reproduction sequence: conception -> pregnancy ->
+        // birth, instead of a heart burst and a stranger appearing later.
+        if let Some(pregnancy) = pregnancies.pregnancy_of(beings.ids[i]) {
+            let t = pregnancy.progress(day);
+            if t > 0.10 {
+                let face = if beings.angle[i].cos() < 0.0 {
+                    -1.0
+                } else {
+                    1.0
+                };
+                let bump = Pos2::new(
+                    body.center().x + face * body.width() * 0.16,
+                    body.top() + body.height() * 0.62,
+                );
+                let rx = body.width() * (0.13 + 0.10 * t);
+                let ry = body.height() * (0.10 + 0.05 * t);
+                let pts = ground_ellipse_points(bump, rx, ry);
+                painter.add(egui::Shape::convex_polygon(
+                    pts,
+                    Color32::from_rgba_unmultiplied(232, 188, 158, 190),
+                    Stroke::NONE,
+                ));
+                draw_soft_glow(
+                    painter,
+                    bump,
+                    rx * 1.7,
+                    Color32::from_rgba_unmultiplied(255, 196, 150, (28.0 + 28.0 * t) as u8),
+                );
+                if t > 0.58 {
+                    let hand = Color32::from_rgba_unmultiplied(242, 204, 176, 230);
+                    for side in [-1.0f32, 1.0] {
+                        painter.circle_filled(
+                            Pos2::new(bump.x + side * rx * 0.72, bump.y + ry * 0.30),
+                            (zoom * 0.035).clamp(0.6, 1.8),
+                            hand,
+                        );
+                    }
                 }
             }
         }
@@ -5613,7 +5895,12 @@ pub fn draw_offworld_surface(
         if !view_rect.expand(25.0).contains(pos) {
             continue;
         }
-        let frame = if c.walk_phase.sin() >= 0.0 { 0 } else { 1 };
+        let moving = c.vx.abs() > 0.04;
+        let frame = if moving {
+            if c.walk_phase.sin() >= 0.0 { 0 } else { 1 }
+        } else {
+            0
+        };
         let tex = atlas.astronaut_tex(frame);
         let uv = if c.vx < 0.0 { UV_FLIP_X } else { UV_NORMAL };
         let badge_col = Color32::from_rgb(c.color[0], c.color[1], c.color[2]);
@@ -5651,7 +5938,12 @@ pub fn draw_caravans(
             continue;
         }
         let pos = Pos2::new(sx, sy);
-        let frame = if c.walk_phase.sin() >= 0.0 { 0 } else { 1 };
+        let moving = c.vx.abs() > 0.04;
+        let frame = if moving {
+            if c.walk_phase.sin() >= 0.0 { 0 } else { 1 }
+        } else {
+            0
+        };
         let uv = if c.vx < 0.0 { UV_FLIP_X } else { UV_NORMAL };
         // Wheels/hooves sit on the road point; the label floats above the
         // hauler. The sprite depends on the transport stage the tribe has

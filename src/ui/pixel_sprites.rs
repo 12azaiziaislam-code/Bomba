@@ -3206,7 +3206,23 @@ fn make_humanoid_sprite(
         ), // Offworld Exo-suit!
     };
 
-    let step = if frame == 0 { 0 } else { 1 };
+    // Front-view hips. A wider pelvis reads as a heavy gait; a narrow one as
+    // a measured step. Legs are two pixels wide, so the stride stays at one
+    // pixel or the feet cross.
+    let (hip_l, hip_r) = match cult {
+        CultureStyle::Timberland | CultureStyle::Highland => (4, 10),
+        CultureStyle::Sunstone | CultureStyle::Verdant => (5, 9),
+    };
+    let (leg_l, leg_r, arm) = if frame == 0 {
+        (hip_l - 1, hip_r + 1, 0)
+    } else {
+        (hip_l + 1, hip_r - 1, 1)
+    };
+    let lift = if cult == CultureStyle::Verdant && frame == 1 {
+        1
+    } else {
+        0
+    };
     // Trousers stay clearly lighter than the outline at tiny sizes; the old
     // near-black legs merged with the shadow under the sprite.
     let pants = match tier {
@@ -3224,18 +3240,18 @@ fn make_humanoid_sprite(
 
     // Legs (animated walk). A lit leading thigh, a shaded knee and a
     // highlighted boot keep the stride legible when the portrait is upscaled.
-    c.fill_rect(5 + step, 15, 2, 5, pants);
-    c.fill_rect(9 - step, 15, 2, 5, pants);
-    c.set(5 + step, 15, shade(pants, 1.18));
-    c.set(9 - step, 15, shade(pants, 0.9));
-    c.set(5 + step, 17, shade(pants, 0.78));
-    c.set(9 - step, 17, shade(pants, 0.78));
-    c.set(5 + step, 19, boots);
-    c.set(6 + step, 19, boots);
-    c.set(9 - step, 19, boots);
-    c.set(10 - step, 19, boots);
-    c.set(5 + step, 18, shade(boots, 1.25));
-    c.set(9 - step, 18, shade(boots, 1.25));
+    c.fill_rect(leg_l, 15, 2, 5 - lift, pants);
+    c.fill_rect(leg_r, 15, 2, 5, pants);
+    c.set(leg_l, 15, shade(pants, 1.18));
+    c.set(leg_r, 15, shade(pants, 0.9));
+    c.set(leg_l, 17, shade(pants, 0.78));
+    c.set(leg_r, 17, shade(pants, 0.78));
+    c.set(leg_l, 19 - lift, boots);
+    c.set(leg_l + 1, 19 - lift, boots);
+    c.set(leg_r, 19, boots);
+    c.set(leg_r + 1, 19, boots);
+    c.set(leg_l, 18 - lift, shade(boots, 1.25));
+    c.set(leg_r, 18, shade(boots, 1.25));
 
     // Torso with a clear shoulder line, belt buckle and hem shadow.
     c.fill_rect(4, 9, 8, 6, tunic);
@@ -3260,14 +3276,14 @@ fn make_humanoid_sprite(
 
     // Arms (animated swing). The far arm is shaded so the near arm reads in
     // front at large sizes; hands and cuffs get their own pixels.
-    c.fill_rect(2, 10 + step, 2, 4, skin);
-    c.fill_rect(12, 10 + (1 - step), 2, 4, skin);
-    c.set(2, 10 + step, shade(skin, 1.12));
-    c.set(12, 10 + (1 - step), shade(skin, 0.82));
-    c.set(3, 13 + step, shade(skin, 0.9));
-    c.set(12, 13 + (1 - step), shade(skin, 0.9));
-    c.set(3, 14 + step, shade(skin, 1.05));
-    c.set(12, 14 + (1 - step), shade(skin, 1.05));
+    c.fill_rect(2, 10 + arm, 2, 4, skin);
+    c.fill_rect(12, 10 + (1 - arm), 2, 4, skin);
+    c.set(2, 10 + arm, shade(skin, 1.12));
+    c.set(12, 10 + (1 - arm), shade(skin, 0.82));
+    c.set(3, 13 + arm, shade(skin, 0.9));
+    c.set(12, 13 + (1 - arm), shade(skin, 0.9));
+    c.set(3, 14 + arm, shade(skin, 1.05));
+    c.set(12, 14 + (1 - arm), shade(skin, 1.05));
 
     // Head with a tapered jaw, lit forehead, cheek shading, brows, eyes,
     // nose and a single-pixel mouth. Details stay 1 px so they enlarge
@@ -9780,41 +9796,55 @@ struct WalkPose {
 }
 
 impl WalkPose {
+    /// Arms stay the same for every culture. Tool cells are shared across
+    /// cultures, so a culture-specific arm swing would pull the prop off the hand.
     #[inline]
-    fn for_frame(frame: usize) -> Self {
+    fn arm_swing(frame: usize) -> (i32, i32) {
         match frame % HUMAN_WALK_FRAMES {
-            0 => Self {
-                left_leg_dx: -1,
-                right_leg_dx: 1,
-                left_lift: 0,
-                right_lift: 0,
-                left_arm_dy: 1,
-                right_arm_dy: -1,
-            },
-            1 => Self {
-                left_leg_dx: 0,
-                right_leg_dx: 0,
-                left_lift: 1,
-                right_lift: 0,
-                left_arm_dy: 0,
-                right_arm_dy: 0,
-            },
-            2 => Self {
-                left_leg_dx: 1,
-                right_leg_dx: -1,
-                left_lift: 0,
-                right_lift: 0,
-                left_arm_dy: -1,
-                right_arm_dy: 1,
-            },
-            _ => Self {
-                left_leg_dx: 0,
-                right_leg_dx: 0,
-                left_lift: 0,
-                right_lift: 1,
-                left_arm_dy: 0,
-                right_arm_dy: 0,
-            },
+            0 => (1, -1),
+            2 => (-1, 1),
+            _ => (0, 0),
+        }
+    }
+
+    /// Stride and knee lift are the culture's gait. Timberland plants a heavy
+    /// wide step, Sunstone takes a short measured one, Verdant lifts the knee,
+    /// Highland reaches. One foot always stays on the ground so the silhouette
+    /// still reads as a person rather than a hop.
+    #[inline]
+    fn for_frame(frame: usize, cult: CultureStyle) -> Self {
+        let (left_arm_dy, right_arm_dy) = Self::arm_swing(frame);
+        let (stride, lift) = match cult {
+            CultureStyle::Timberland => (2, 0),
+            CultureStyle::Sunstone => (1, 1),
+            CultureStyle::Verdant => (1, 2),
+            CultureStyle::Highland => (2, 1),
+        };
+        let (left_leg_dx, right_leg_dx, left_lift, right_lift) = match frame % HUMAN_WALK_FRAMES {
+            0 => (-stride, stride, 0, 0),
+            1 => {
+                if lift == 0 {
+                    (-1, 0, 0, 0)
+                } else {
+                    (0, 0, lift, 0)
+                }
+            }
+            2 => (stride, -stride, 0, 0),
+            _ => {
+                if lift == 0 {
+                    (0, 1, 0, 0)
+                } else {
+                    (0, 0, 0, lift)
+                }
+            }
+        };
+        Self {
+            left_leg_dx,
+            right_leg_dx,
+            left_lift,
+            right_lift,
+            left_arm_dy,
+            right_arm_dy,
         }
     }
 
@@ -9822,7 +9852,15 @@ impl WalkPose {
     /// A forager without a tool carries the basket on the right hip.
     #[inline]
     fn tool_dy(role: CitizenRole, has_tool: bool, frame: usize) -> i32 {
-        let pose = Self::for_frame(frame);
+        let (left_arm_dy, right_arm_dy) = Self::arm_swing(frame);
+        let pose = Self {
+            left_leg_dx: 0,
+            right_leg_dx: 0,
+            left_lift: 0,
+            right_lift: 0,
+            left_arm_dy,
+            right_arm_dy,
+        };
         match role {
             CitizenRole::Forager if has_tool => pose.left_arm_dy,
             CitizenRole::Forager => pose.right_arm_dy,
@@ -9864,7 +9902,7 @@ fn make_humanoid_body_layer(
 ) -> PixelCanvas {
     let mut c = PixelCanvas::new(16, 22);
     let spec = outfit_spec(tier, cult, role, wealth);
-    let pose = WalkPose::for_frame(frame);
+    let pose = WalkPose::for_frame(frame, cult);
     let skin = spec.skin;
     let base = spec.base;
     let accent = spec.accent;

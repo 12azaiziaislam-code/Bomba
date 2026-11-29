@@ -93,6 +93,34 @@ impl CourtingPair {
     }
 }
 
+/// Body-level pose for one member of a human courtship. The renderer applies
+/// this to the *real* citizen sprite, so the couple steps toward each other,
+/// faces the partner and leans into an embrace instead of standing still under
+/// static hearts.
+#[derive(Clone, Copy, Debug)]
+pub struct CourtshipPose {
+    /// -1 facing west, +1 facing east.
+    pub face: f32,
+    /// Visual offset toward the partner, in world tiles.
+    pub toward_x: f32,
+    pub toward_y: f32,
+    /// Small vertical bob, in world tiles.
+    pub bob: f32,
+    /// 0..1 weight of the hand-holding/embrace phase.
+    pub embrace: f32,
+    /// 0..1 weight of the forehead-touch phase.
+    pub kiss: f32,
+    pub phase: f32,
+    pub partner_x: f32,
+    pub partner_y: f32,
+}
+
+#[inline]
+fn smoothstep(edge0: f32, edge1: f32, x: f32) -> f32 {
+    let t = ((x - edge0) / (edge1 - edge0).max(1e-6)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
 /// A short birth flash at the place a pair was recorded.
 #[derive(Clone, Copy, Debug)]
 pub struct BirthFlash {
@@ -229,6 +257,94 @@ impl CourtshipSystem {
         true
     }
 
+    /// Body pose for a human participant. Returns `None` for anybody who is
+    /// not in a recorded human pair. Pure function of the pair state.
+    pub fn pose_for(&self, id: u64) -> Option<CourtshipPose> {
+        let pair = self
+            .pairs
+            .iter()
+            .find(|p| p.kind.is_human() && (p.a_id == id || p.b_id == id))?;
+        let is_a = pair.a_id == id;
+        let (sx, sy, px, py) = if is_a {
+            (pair.ax, pair.ay, pair.bx, pair.by)
+        } else {
+            (pair.bx, pair.by, pair.ax, pair.ay)
+        };
+        let dx = px - sx;
+        let dy = py - sy;
+        let dist = (dx * dx + dy * dy).sqrt();
+        let (nx, ny) = if dist > 1e-4 {
+            (dx / dist, dy / dist)
+        } else {
+            (0.0, 0.0)
+        };
+        let phase = pair.progress();
+        let approach = smoothstep(0.0, 0.22, phase);
+        let embrace = smoothstep(0.38, 0.68, phase);
+        let kiss = smoothstep(0.68, 0.88, phase);
+        let leave = smoothstep(0.92, 1.0, phase);
+        // Two people cannot occupy one tile; cap the visual step so the
+        // sprites approach each other without merging into one silhouette.
+        let amount = (0.04 + 0.20 * approach + 0.10 * embrace - 0.09 * leave)
+            .clamp(0.0, 0.30)
+            .min(dist * 0.32);
+        let sway = ((phase * std::f32::consts::TAU * 3.0)
+            + seed_unit(pair.seed, if is_a { 11 } else { 29 }) * std::f32::consts::TAU)
+            .sin()
+            * 0.012
+            * (1.0 - embrace);
+        Some(CourtshipPose {
+            face: if dx >= 0.0 { 1.0 } else { -1.0 },
+            toward_x: nx * amount,
+            toward_y: ny * amount + sway,
+            bob: ((phase * std::f32::consts::TAU * 2.0)
+                + seed_unit(pair.seed, 7) * std::f32::consts::TAU)
+                .sin()
+                * 0.018
+                * (1.0 - 0.7 * embrace),
+            embrace,
+            kiss,
+            phase,
+            partner_x: px,
+            partner_y: py,
+        })
+    }
+
+    /// Keep recorded animal celebrations attached to the real herd. A pair
+    /// whose members died, despawned or moved out of the active cohort is
+    /// removed, so a heart can never linger over empty ground.
+    pub fn follow_animals(&mut self, ids: &[u64], xs: &[f32], ys: &[f32]) {
+        let mut i = 0;
+        while i < self.pairs.len() {
+            if self.pairs[i].kind.is_human() {
+                i += 1;
+                continue;
+            }
+            let a = self.pairs[i].a_id;
+            let b = self.pairs[i].b_id;
+            let ia = ids.iter().position(|&id| id == a);
+            let ib = ids
+                .iter()
+                .position(|&id| id == b)
+                .or_else(|| if a == b { ia } else { None });
+            match (ia, ib) {
+                (Some(ia), Some(ib)) => {
+                    let pair = &mut self.pairs[i];
+                    pair.ax = xs[ia];
+                    pair.ay = ys[ia];
+                    pair.bx = xs[ib];
+                    pair.by = ys[ib];
+                    pair.x = (pair.ax + pair.bx) * 0.5;
+                    pair.y = (pair.ay + pair.by) * 0.5;
+                    i += 1;
+                }
+                _ => {
+                    self.pairs.remove(i);
+                }
+            }
+        }
+    }
+
     /// End a courtship without a birth (partner died, pair separated for good).
     pub fn end_human(&mut self, a_id: u64, b_id: u64) {
         self.pairs
@@ -274,7 +390,10 @@ impl CourtshipSystem {
             days_left: ANIMAL_COURTSHIP_DAYS,
             seed,
             duration: ANIMAL_COURTSHIP_DAYS,
-            ends_in_birth: true,
+            // Animals give birth immediately at the recorded event. The pair
+            // is a short family celebration that follows the live herd; it
+            // must not emit a second, delayed "birth" on empty ground.
+            ends_in_birth: false,
         })
     }
 
@@ -497,6 +616,50 @@ mod tests {
     }
 
     #[test]
+    fn courtship_pose_faces_partner_and_closes_distance() {
+        let mut c = CourtshipSystem::new(5);
+        assert!(c.record_human(1, 2, 10.0, 10.0));
+        assert!(c.track_human(1, 2, 10.0, 10.0, 14.0, 10.0));
+        let early = c.pose_for(1).expect("pair pose");
+        assert!(early.face > 0.5, "left partner must face east");
+        assert!(early.toward_x > 0.0, "partner must step toward the middle");
+        assert!(early.embrace < 0.1, "no embrace at the start");
+        let other = c.pose_for(2).expect("pair pose");
+        assert!(other.face < -0.5, "right partner must face west");
+        assert!(other.toward_x < 0.0);
+
+        c.step(HUMAN_COURTSHIP_DAYS * 0.6);
+        assert!(c.track_human(1, 2, 10.0, 10.0, 14.0, 10.0));
+        let mid = c.pose_for(1).expect("pair pose");
+        assert!(mid.embrace > 0.5, "mid courtship must embrace");
+        assert!(mid.phase > 0.5);
+    }
+
+    #[test]
+    fn animal_pair_follows_the_herd_and_never_emits_a_delayed_birth() {
+        let mut c = CourtshipSystem::new(9);
+        assert!(c.record_animal(10, 11, Species::Deer, 20.0, 20.0));
+        c.step(ANIMAL_COURTSHIP_DAYS + 0.1);
+        assert_eq!(
+            c.active_bursts().len(),
+            0,
+            "an animal birth is immediate; the pair must not fake a second one"
+        );
+        assert!(c.active().is_empty());
+
+        assert!(c.record_animal(20, 21, Species::Wolf, 30.0, 30.0));
+        c.follow_animals(&[20, 21], &[31.0, 35.0], &[30.0, 34.0]);
+        let pair = c.active().last().expect("tracked pair");
+        assert!((pair.x - 33.0).abs() < 1e-4);
+        assert!((pair.y - 32.0).abs() < 1e-4);
+
+        // Either parent disappearing removes the marker instead of leaving a
+        // heart over empty ground.
+        c.follow_animals(&[20], &[31.0], &[30.0]);
+        assert!(!c.active().iter().any(|p| p.a_id == 20));
+    }
+
+    #[test]
     fn animal_and_human_courtship_durations_differ_but_stay_short() {
         let mut c = CourtshipSystem::new(7);
         c.record_animal(10, 11, Species::Deer, 20.0, 30.0);
@@ -575,10 +738,16 @@ mod tests {
         assert!(sim.courtship.len() <= MAX_PAIRS);
         assert!(sim.courtship.active().iter().all(|p| p.kind.species().is_some()));
 
-        // The recorded pairs expire into the birth flash, never leaking.
+        // The birth flash is immediate; the pair is only a celebration that
+        // follows the herd and must not emit a second, delayed "birth".
+        assert!(
+            !sim.courtship.active_bursts().is_empty(),
+            "a real breeding event emits its birth flash immediately"
+        );
         sim.courtship.step(ANIMAL_COURTSHIP_DAYS + 0.01);
         assert!(sim.courtship.is_empty());
-        assert!(!sim.courtship.active_bursts().is_empty());
+        // The immediate flash is shorter than the pair and has aged out by now.
+        assert!(sim.courtship.active_bursts().is_empty());
         sim.courtship.step(BIRTH_FLASH_DAYS + 0.01);
         assert!(sim.courtship.active_bursts().is_empty());
     }

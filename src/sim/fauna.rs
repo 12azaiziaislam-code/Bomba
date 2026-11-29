@@ -1,7 +1,7 @@
 ﻿use crate::sim::cohorts::{
     cohort_region_at, cohort_region_center, CohortSystem, FaunaTier, ACTIVE_REGION, COHORT_REGIONS,
 };
-use crate::sim::courtship::CourtshipSystem;
+use crate::sim::courtship::{CourtshipSystem, PairKind};
 use crate::sim::planet::{Biome, Planet, GRID_H, GRID_W};
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
@@ -1745,7 +1745,14 @@ impl FaunaWorld {
         self.ensure_lod_layout();
         let t0 = Instant::now();
         let n = self.active_len();
-        if n == 0 || dt_days <= 0.0 {
+        if n == 0 {
+            // No visible animals: clear their celebrations so no heart can
+            // float over empty ground.
+            courtship.follow_animals(&[], &[], &[]);
+            self.last_step_ms = 0.0;
+            return;
+        }
+        if dt_days <= 0.0 {
             self.last_step_ms = 0.0;
             return;
         }
@@ -2416,6 +2423,16 @@ impl FaunaWorld {
             self.total_births += 1;
         }
 
+        // Family celebrations follow the real herd. If a parent died or left
+        // the active cohort, the marker is removed instead of floating over
+        // empty ground.
+        let tracked = self.active_len();
+        courtship.follow_animals(
+            &self.ids[..tracked],
+            &self.x[..tracked],
+            &self.y[..tracked],
+        );
+
         // Deterministic one-pass overlap resolution over the existing grid:
         // two animals may never occupy the same point.
         let active_now = self.active_len();
@@ -2590,6 +2607,10 @@ impl FaunaWorld {
             return;
         }
         let partner = self.nearest_same_species_adult(i, 12.0);
+        // The newborn already exists at (bx, by): show the real birth now,
+        // anchored to that point. The pair below is only a short celebration
+        // that follows the live animals.
+        courtship.birth_burst(bx, by, PairKind::Animal(self.species[i]));
         courtship.record_animal(self.ids[i], partner, self.species[i], bx, by);
     }
 

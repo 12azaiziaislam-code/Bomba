@@ -10778,7 +10778,7 @@ mod tests {
             .iter()
             .find(|p| p.kind.species() == Some(Species::Wolf))
             .expect("animal pair");
-        assert!(animal.ends_in_birth);
+        assert!(!animal.ends_in_birth);
         assert_eq!(loaded.courtship.active_bursts().len(), 1);
 
         // The restored seed source continues the exact same sequence.

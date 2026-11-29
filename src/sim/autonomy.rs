@@ -1046,10 +1046,13 @@ impl BeingMind {
             target,
             urgency: if emergency {
                 1.0
-            } else if self.current_goal == Goal::Survive {
-                0.75
             } else {
-                0.35
+                // Commitment is the learned goal weight. A goal that has paid
+                // off is followed closely; a barely reinforced one leaves most
+                // of the turn to the reflex brain.
+                let learned = self.goals[self.current_goal.index()].clamp(GOAL_MIN, GOAL_MAX);
+                let affinity = (learned - GOAL_MIN) / (GOAL_MAX - GOAL_MIN);
+                (0.55 + affinity * 0.40).clamp(0.55, 0.95)
             },
             aspiration: self.aspiration,
         };

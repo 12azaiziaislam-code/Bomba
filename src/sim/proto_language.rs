@@ -356,10 +356,17 @@ impl ProtoLexicon {
                 }
             }
         }
-        if let Some((i, _)) = best {
-            self.entries[i].uses += 1;
-            self.entries[i].strength = (self.entries[i].strength + 0.01).min(1.0);
-            return self.entries[i].sound;
+        if let Some((i, d)) = best {
+            let fit = (1.0 - d / 0.55).clamp(0.0, 1.0);
+            let e = &mut self.entries[i];
+            e.uses = e.uses.saturating_add(1);
+            e.strength = (e.strength + 0.012 * fit).min(1.0);
+            // Speaking a word in the situation that evoked it is practice:
+            // the meaning drifts toward what the speaker is actually living,
+            // and confidence grows only while the fit is real.
+            e.confidence = (e.confidence + 0.02 * fit * (1.0 - e.confidence)).min(1.0);
+            e.context = e.context.blend(context, 0.04 * fit);
+            return e.sound;
         }
         let sound = SoundSeq::random(rng);
         // A creature that cannot express itself is also not practising its
@@ -512,9 +519,17 @@ impl ProtoLexicon {
         // A prestigious model can replace a learner's variant; a marginal
         // speaker cannot, so rare forms really are lost.
         if let Some((i, _)) = same_meaning {
-            let prestige_bias =
-                0.04 + 0.38 * profile.prestige.clamp(0.0, 1.0) + 0.12 * profile.skill_gap.max(0.0);
-            if rng.gen_bool((prestige_bias * attention).clamp(0.0, 0.65) as f64) {
+            let incumbent = self.entries[i].confidence;
+            // A well-grounded word is not replaced by a passing remark. The
+            // challenger has to be attended to, and a child still yields more
+            // readily than an adult who has used the old form for a long time.
+            let pull = (0.12
+                + 0.55 * profile.prestige.clamp(0.0, 1.0)
+                + 0.28 * reward.max(0.0))
+                * attention
+                + if profile.child { 0.18 } else { 0.0 };
+            let gate = incumbent * if profile.child { 0.45 } else { 0.70 };
+            if pull > gate && rng.gen_bool(pull.clamp(0.05, 0.90) as f64) {
                 let adopt = if rng.gen_bool(((1.0 - fidelity) * 0.45) as f64) {
                     sound.mutated(rng)
                 } else {
@@ -527,7 +542,10 @@ impl ProtoLexicon {
                 e.confidence = (e.confidence + 0.07 * attention).min(1.0);
                 e.uses = e.uses.saturating_add(1);
             } else {
-                self.entries[i].uses = self.entries[i].uses.saturating_add(1);
+                let e = &mut self.entries[i];
+                e.uses = e.uses.saturating_add(1);
+                e.context = e.context.blend(context, 0.03 * attention);
+                e.confidence = (e.confidence + 0.01 * attention * (1.0 - e.confidence)).min(1.0);
             }
             return attention;
         }

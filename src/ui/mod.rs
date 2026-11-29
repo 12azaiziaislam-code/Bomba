@@ -6160,6 +6160,7 @@ impl GenesisApp {
         if let Some(at) = &self.atlas {
             draw_building_interiors(
                 &painter,
+                at,
                 &self.sim.civ,
                 &self.sim.beings,
                 self.selected_building_id,
@@ -6214,6 +6215,7 @@ impl GenesisApp {
                 &mut self.outfits,
                 self.sim.elapsed_days,
                 &self.sim.courtship,
+                &self.sim.beings.pregnancies,
             );
             draw_courtship(
                 &painter,

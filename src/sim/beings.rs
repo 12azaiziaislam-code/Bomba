@@ -2801,7 +2801,8 @@ impl BeingsWorld {
                         let dx = SpatialGrid::wrapped_dx(qx, tx);
                         let dy = ty - qy;
                         if dx * dx + dy * dy > 1.8 * 1.8 {
-                            cached_angle = dy.atan2(dx);
+                            let trust = plan_trust(autonomous.urgency, out[13]);
+                            cached_angle = follow_heading(cached_angle, dy.atan2(dx), trust);
                         }
                     }
                     let condition = (0.55 + healths[i] * 0.45 - pains[i] * 0.25).clamp(0.35, 1.0);
@@ -3055,9 +3056,18 @@ impl BeingsWorld {
                 }
 
                 // The long-horizon plan decides home, school and work goals.
-                // The brain still chooses foraging, hunting, speech and all
-                // moment-to-moment steering when autonomy has no target.
+                // How tightly the body follows that plan is the learned weight
+                // of the goal, not a hard override. A predator or a hazard
+                // hands the turn back to the reflex brain.
                 let autonomous = autonomy_ints[i];
+                let steer_trust = plan_trust(
+                    autonomous.urgency,
+                    out[13].max(if pred_spotted || perceived_hazard > 0.25 {
+                        0.5
+                    } else {
+                        0.0
+                    }),
+                );
                 let mut going_home = false;
                 let mut going_to_school = false;
                 let mut going_to_work = false;
@@ -3069,7 +3079,7 @@ impl BeingsWorld {
                     let hdy = hy - qy;
                     let hd2 = hdx * hdx + hdy * hdy;
                     if hd2 > 1.8 * 1.8 {
-                        new_ang = hdy.atan2(hdx);
+                        new_ang = follow_heading(new_ang, hdy.atan2(hdx), steer_trust);
                     } else {
                         speed *= 0.15;
                     }
@@ -3082,7 +3092,7 @@ impl BeingsWorld {
                     let sdy = sy_target - qy;
                     let sd2 = sdx * sdx + sdy * sdy;
                     if sd2 > 1.8 * 1.8 {
-                        new_ang = sdy.atan2(sdx);
+                        new_ang = follow_heading(new_ang, sdy.atan2(sdx), steer_trust);
                     } else {
                         speed *= 0.20;
                     }
@@ -3105,7 +3115,7 @@ impl BeingsWorld {
                     let wdy = wy_target - qy;
                     let wd2 = wdx * wdx + wdy * wdy;
                     if wd2 > 2.4 * 2.4 {
-                        new_ang = wdy.atan2(wdx);
+                        new_ang = follow_heading(new_ang, wdy.atan2(wdx), steer_trust);
                     } else {
                         speed *= 0.18;
                     }
@@ -3121,17 +3131,18 @@ impl BeingsWorld {
                         let tdy = ty - qy;
                         let td2 = tdx * tdx + tdy * tdy;
                         if td2 > 1.8 * 1.8 {
-                            new_ang = tdy.atan2(tdx);
+                            new_ang = follow_heading(new_ang, tdy.atan2(tdx), steer_trust);
                         } else {
                             speed *= 0.25;
                         }
                     }
                 } else if let Some((k_idx, kd)) = nearest_kin_idx {
-                    // Natural personal spacing prevents citizen blobbing on roads & plazas!
+                    // Personal spacing is a soft bias. The brain still owns most
+                    // of the turn, so a crowd does not all snap onto one vector.
                     if kd < 2.2 {
                         let away_x = SpatialGrid::wrapped_dx(xs[k_idx], qx);
                         let away_y = qy - ys[k_idx];
-                        new_ang = away_y.atan2(away_x);
+                        new_ang = follow_heading(new_ang, away_y.atan2(away_x), 0.45);
                     }
                 }
 
@@ -3450,7 +3461,7 @@ impl BeingsWorld {
                 if self.inside_home[i] {
                     self.energy[i] = (self.energy[i] + 2.4 * sim_dt).min(self.max_energy[i]);
                 }
-                self.walk_phase[i] = (self.walk_phase[i] + sim_dt * 1.1).rem_euclid(TAU);
+                self.walk_phase[i] = settle_gait(self.walk_phase[i], sim_dt);
             } else {
                 let (sin_a, cos_a) = dec.angle.sin_cos();
                 let nx = (self.x[i] + cos_a * dec.speed * sim_dt).rem_euclid(GRID_W as f32);
@@ -3459,8 +3470,7 @@ impl BeingsWorld {
                 if !planet.is_water_at(nx, ny) {
                     self.x[i] = nx;
                     self.y[i] = ny;
-                    self.walk_phase[i] =
-                        (self.walk_phase[i] + dec.speed * sim_dt * 1.1).rem_euclid(TAU);
+                    self.walk_phase[i] = advance_gait(self.walk_phase[i], dec.speed, sim_dt);
                     // Citizens near a village gradually wear dirt/cobblestone
                     // roads. This is labour plus material, not a free visual:
                     // a road needs an agricultural settlement, a tool and a
@@ -3564,6 +3574,17 @@ impl BeingsWorld {
                         .practice_role(i, role, sim_dt.max(0.02));
                     reward += 0.005;
                 }
+            }
+
+            if self.studying_at_school[i] || self.inside_building[i].is_some() {
+                self.walk_phase[i] = settle_gait(self.walk_phase[i], sim_dt);
+            } else if self.working[i] {
+                // Planted weight shift between the two contact poses. A worker
+                // does not replay the travel cycle while standing at the bench.
+                let swing = (self.ids[i] as f32 * 0.07 + self.age_days[i] * 0.35).sin();
+                self.walk_phase[i] = if swing >= 0.0 { 0.05 } else { TAU * 0.51 };
+            } else if dec.speed < 1.15 {
+                self.walk_phase[i] = settle_gait(self.walk_phase[i], sim_dt);
             }
 
             self.age_days[i] += sim_dt;
@@ -5622,6 +5643,51 @@ fn wrap_angle(a: f32) -> f32 {
     (a + std::f32::consts::PI).rem_euclid(TAU) - std::f32::consts::PI
 }
 
+/// Blend the reflex heading toward a plan heading. `trust` is the learned
+/// commitment to the current goal: 0 keeps the brain, 1 follows the plan.
+fn follow_heading(brain: f32, goal: f32, trust: f32) -> f32 {
+    let trust = if trust.is_finite() {
+        trust.clamp(0.0, 1.0)
+    } else {
+        0.5
+    };
+    wrap_angle(brain + wrap_angle(goal - brain) * trust)
+}
+
+fn plan_trust(urgency: f32, flee: f32) -> f32 {
+    let mut trust = if urgency.is_finite() {
+        urgency.clamp(0.0, 1.0)
+    } else {
+        0.55
+    };
+    if flee > 0.25 {
+        trust *= 0.2;
+    }
+    trust
+}
+
+/// Travel cycle. Below a slow walk the pose eases back to the planted contact
+/// instead of freezing on a lifted knee.
+fn advance_gait(phase: f32, speed: f32, dt: f32) -> f32 {
+    if speed >= 1.15 {
+        let phase = if phase.is_finite() { phase } else { 0.0 };
+        (phase + speed * dt * 1.1).rem_euclid(TAU)
+    } else {
+        settle_gait(phase, dt)
+    }
+}
+
+fn settle_gait(phase: f32, dt: f32) -> f32 {
+    let p = if phase.is_finite() {
+        phase.rem_euclid(TAU)
+    } else {
+        0.0
+    };
+    let signed = if p > TAU * 0.5 { p - TAU } else { p };
+    let pull = (dt * 8.0).clamp(0.0, 1.0);
+    (p - signed * pull).rem_euclid(TAU)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -5629,6 +5695,22 @@ mod tests {
     fn flat_world(beings: usize) -> BeingsWorld {
         let planet = Planet::flat_test();
         BeingsWorld::new(0x51AD_1234, &planet, beings)
+    }
+
+    #[test]
+    fn a_stopped_citizen_eases_out_of_a_mid_stride() {
+        let mid = TAU * 0.3;
+        let settled = settle_gait(mid, 0.45);
+        assert!(settled < mid);
+        assert!(settle_gait(0.02, 0.45) < 0.02);
+        let walked = advance_gait(0.0, 4.0, 0.2);
+        assert!(walked > 0.5);
+        let brain = 0.0;
+        let goal = std::f32::consts::FRAC_PI_2;
+        let mixed = follow_heading(brain, goal, 0.5);
+        assert!(mixed > 0.6 && mixed < 1.0);
+        assert!((follow_heading(brain, goal, 1.0) - goal).abs() < 1e-4);
+        assert!(plan_trust(0.8, 0.9) < plan_trust(0.8, 0.0));
     }
 
     #[test]
