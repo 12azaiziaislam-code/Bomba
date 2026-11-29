@@ -53,6 +53,10 @@ mod lab_genome;
 // run.
 #[allow(dead_code)]
 mod lab_core;
+// Scale-out cohorts, chunked inference and memory budgets for 10k-100k lab
+// agents. Standalone by design; no dependency on the integrated core.
+#[allow(dead_code)]
+mod lab_scale;
 // Selection, MAP-Elites niches and diversity metrics for the research core.
 // Standalone and deterministic; exercised by its tests.
 #[allow(dead_code)]
