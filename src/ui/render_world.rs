@@ -4121,6 +4121,38 @@ pub fn draw_earth_liftoffs(
     }
 }
 
+/// Fraction of a gait quarter that must elapse before the rendered frame is
+/// allowed to advance. Together with the per-animal cached previous frame this
+/// gives the 4-frame cycle hysteresis: an animal hovering on a phase boundary
+/// holds its pose instead of strobing between two sprites.
+pub const ANIMAL_GAIT_HYSTERESIS: f32 = 0.12;
+
+/// Deterministic render-side frame picker for a quadruped/bird/swimmer.
+///
+/// `prev` is the frame drawn last time for this animal, `moving` comes from the
+/// simulation's real displacement flag and `phase` only advances while the
+/// animal actually moves. Idle animals hold frame 0 and breathe via the render
+/// bob, so a standing herd never marches in place.
+#[inline]
+pub fn animal_walk_frame(prev: u8, moving: bool, phase: f32) -> u8 {
+    if !moving || !phase.is_finite() {
+        return 0;
+    }
+    let turn = std::f32::consts::TAU;
+    let quarter = turn * 0.25;
+    let p = phase.rem_euclid(turn);
+    let raw = ((p / quarter).floor() as u32 % 4) as u8;
+    if raw == prev {
+        return prev;
+    }
+    let within = p.rem_euclid(quarter) / quarter;
+    if within < ANIMAL_GAIT_HYSTERESIS {
+        prev
+    } else {
+        raw
+    }
+}
+
 pub fn draw_wildlife(
     painter: &egui::Painter,
     atlas: &SpriteAtlas,
@@ -4193,21 +4225,22 @@ pub fn draw_wildlife(
         } else {
             // Gait phase is simulation-owned and only advances with actual
             // displacement, so a standing animal holds a neutral pose instead
-            // of marching in place.
+            // of marching in place. The previous frame is cached in egui memory
+            // to give the four-frame cycle hysteresis at phase boundaries.
             let moving = fauna.moving[i];
-            let frame = if moving && fauna.walk_phase[i].sin() < 0.0 {
-                1
-            } else {
-                0
-            };
-            let tex = atlas.wildlife_tex(sp, frame);
+            let gait_id = egui::Id::new(("fauna_gait", fauna.ids[i]));
+            let prev = painter
+                .ctx()
+                .data(|d| d.get_temp::<u8>(gait_id))
+                .unwrap_or(0);
+            let frame = animal_walk_frame(prev, moving, fauna.walk_phase[i]);
+            if frame != prev {
+                painter.ctx().data_mut(|d| d.insert_temp(gait_id, frame));
+            }
+            let sprite = atlas.wildlife_frame(sp, frame as usize);
             // Facing comes from the simulation's smoothed heading with
             // hysteresis, never from a per-frame velocity sign test.
-            let uv = if fauna.facing[i] < 0 {
-                UV_FLIP_X
-            } else {
-                UV_NORMAL
-            };
+            let uv = oriented_sheet_uv(sprite.uv, fauna.facing[i] < 0);
             // Resting animals bob very slightly instead of rotating.
             let bob = if moving {
                 0.0
@@ -4215,11 +4248,20 @@ pub fn draw_wildlife(
                 let phase = anim_time * 1.7 + fauna.ids[i] as f32 * 0.61;
                 (phase.sin() * 0.03).clamp(-0.03, 0.03)
             };
-            // Feet sit on the animal's ground point; the shadow marks contact
-            // so a light-furred animal never looks like it hovers.
+            // Feet sit on the animal's ground point; a two-layer contact shadow
+            // plus a dark backing silhouette keep light-furred animals from
+            // hovering and separate them from bright ground/foliage.
             let rect = ground_anchored_rect(pos, draw_tiles, bob, zoom);
-            contact_shadow(painter, pos, draw_tiles, zoom, 42);
-            painter.image(tex.id(), rect, uv, Color32::WHITE);
+            let shadow_r = (draw_tiles.x * zoom * 0.36).max(MIN_MARKER_PX);
+            painter.circle_filled(pos, shadow_r, Color32::from_black_alpha(22));
+            contact_shadow(painter, pos, draw_tiles, zoom, 52);
+            painter.image(
+                sprite.texture.id(),
+                rect.expand(zoom * 0.04),
+                uv,
+                Color32::from_black_alpha(30),
+            );
+            painter.image(sprite.texture.id(), rect, uv, Color32::WHITE);
 
             if fauna.state[i] == FaunaState::Fleeing && zoom >= 8.0 {
                 let e_sz = sprite_px(sprite_tiles::EMOTE, zoom);
@@ -7620,6 +7662,49 @@ mod tests {
             assert_eq!(a, b, "phase quantization must be deterministic");
             assert!((a as usize) < HUMAN_WALK_FRAMES);
         }
+    }
+
+    #[test]
+    fn animal_walk_frames_are_deterministic_and_hysteretic() {
+        use std::f32::consts::TAU;
+        let quarter = TAU * 0.25;
+
+        // Idle animals hold the rest pose and breathe via the render bob.
+        for prev in 0..4 {
+            assert_eq!(animal_walk_frame(prev, false, 1.3), 0);
+            assert_eq!(animal_walk_frame(prev, false, f32::NAN), 0);
+        }
+
+        // A moving animal visits all four poses, deterministically.
+        for i in 0..4u32 {
+            let phase = i as f32 * quarter + quarter * 0.2;
+            assert_eq!(animal_walk_frame(0, true, phase), i as u8);
+            assert_eq!(
+                animal_walk_frame(0, true, phase),
+                animal_walk_frame(0, true, phase)
+            );
+        }
+        for step in 0..400 {
+            let phase = step as f32 * 0.037;
+            assert_eq!(
+                animal_walk_frame(2, true, phase),
+                animal_walk_frame(2, true, phase)
+            );
+        }
+
+        // Hysteresis: a frame that just crossed a quarter boundary holds the
+        // previous pose until the cycle is clearly committed.
+        assert_eq!(animal_walk_frame(0, true, quarter + quarter * 0.01), 0);
+        assert_eq!(animal_walk_frame(0, true, quarter + quarter * 0.20), 1);
+        assert_eq!(animal_walk_frame(2, true, quarter * 2.0 + quarter * 0.01), 2);
+        assert_eq!(animal_walk_frame(2, true, quarter * 2.0 + quarter * 0.20), 2);
+
+        // Negative / wrapped phases cannot panic or leave the four-frame range.
+        for step in -400..400 {
+            let phase = step as f32 * 0.083;
+            assert!((animal_walk_frame(3, true, phase) as usize) < 4);
+        }
+        assert_eq!(animal_walk_frame(3, true, f32::NAN), 0);
     }
 
     #[test]
