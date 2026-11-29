@@ -2,6 +2,7 @@ pub mod appearance;
 mod arabic;
 pub mod gpu_panel;
 mod inspector_panels;
+pub mod lab_dashboard;
 pub mod lab_view;
 pub mod lab_world_view;
 mod left_panel;
