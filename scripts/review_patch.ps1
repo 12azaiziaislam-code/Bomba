@@ -35,13 +35,28 @@ git worktree add -b $Branch $wt main
 if ($LASTEXITCODE -ne 0) { throw "could not create worktree" }
 
 Write-Host "Checking patch..." -ForegroundColor Cyan
-git -C $wt apply --check --whitespace=nowarn $patchPath
+# The source files are CRLF on Windows while a patch pasted from a chat is LF;
+# --ignore-whitespace lets git accept the CR difference without changing code.
+git -C $wt apply --check --ignore-whitespace --whitespace=nowarn $patchPath
+if ($LASTEXITCODE -ne 0) {
+    git -C $wt apply --check --whitespace=nowarn $patchPath
+}
 if ($LASTEXITCODE -ne 0) { throw "git apply --check failed (context mismatch?)" }
-git -C $wt apply --whitespace=nowarn $patchPath
+git -C $wt apply --ignore-whitespace --whitespace=nowarn $patchPath
 if ($LASTEXITCODE -ne 0) { throw "git apply failed" }
 
-$env:CARGO_TARGET_DIR = Join-Path $env:TEMP 'genesis_review_target'
+$sharedTarget = Join-Path $env:LOCALAPPDATA '..\AppData\Local\Temp\opencode\target_gpu'
+$sharedTarget = [IO.Path]::GetFullPath((Join-Path $env:LOCALAPPDATA '..\AppData\Local\Temp\opencode\target_gpu'))
+if (Test-Path $sharedTarget) {
+    $env:CARGO_TARGET_DIR = $sharedTarget
+} else {
+    $env:CARGO_TARGET_DIR = Join-Path $env:TEMP 'genesis_review_target'
+}
 $env:CARGO_BUILD_JOBS = "$Jobs"
+# Large release test binaries can exhaust LLVM; thin LTO + 16 units is safe and
+# reuses the already-compiled dependency graph in the shared target dir.
+$env:CARGO_PROFILE_RELEASE_LTO = 'thin'
+$env:CARGO_PROFILE_RELEASE_CODEGEN_UNITS = '16'
 if (Get-Command sccache -ErrorAction SilentlyContinue) { $env:RUSTC_WRAPPER = 'sccache' }
 
 Push-Location $wt

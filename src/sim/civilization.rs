@@ -2881,12 +2881,23 @@ impl CivilizationSystem {
                 // unlocking technology is the gate here; the technology DAG
                 // still refuses the next node until the operational building
                 // exists, so this cannot skip a step.
+                //
+                // The launch pad is the one exception that needs *two*
+                // completed technologies: Launch Infrastructure alone proves
+                // the range and assembly capability, but only a completed
+                // Rocketry programme may actually build rockets. Researching
+                // Rocketry does not require a pad (see `TechId::Rocketry`), so
+                // the building<->tech graph stays acyclic:
+                //   LaunchInfrastructure -> Rocketry -> Launchpad -> Aerospace.
                 match kind {
                     BuildingKind::Academy => t.tech.is_complete(TechId::Schooling),
                     BuildingKind::Workshop => t.tech.is_complete(TechId::Masonry),
                     BuildingKind::Lab => t.tech.is_complete(TechId::Universities),
                     BuildingKind::Launchpad => {
                         t.tech.is_complete(TechId::LaunchInfrastructure)
+                            && t.tech.is_complete(TechId::Rocketry)
+                            && requirements
+                                .structure_allowed_with_proven_tech(Structure::Launchpad)
                     }
                     _ => kind
                         .structure()
@@ -2999,6 +3010,7 @@ impl CivilizationSystem {
                 let has_workshop = t.tech.is_complete(TechId::Masonry);
                 let has_university = t.tech.is_complete(TechId::Universities);
                 let has_launch_infra = t.tech.is_complete(TechId::LaunchInfrastructure);
+                let has_rocketry = t.tech.is_complete(TechId::Rocketry);
 
                 let home_count = t.buildings.iter().filter(|b| b.kind.is_home()).count();
                 let barn_count = t
@@ -3177,6 +3189,7 @@ impl CivilizationSystem {
                     );
                 }
                 if has_launch_infra
+                    && has_rocketry
                     && !t.has_launchpad
                     && !t
                         .buildings
@@ -3220,7 +3233,11 @@ impl CivilizationSystem {
                     } else {
                         built_kind = Some(cand.kind);
                         match cand.kind {
-                            BuildingKind::Launchpad => t.has_launchpad = true,
+                            // `has_launchpad` means an *operational* pad, not a
+                            // construction site. It is recomputed from
+                            // completed buildings at the start of each step, so
+                            // starting a pad never satisfies a launch gate.
+                            BuildingKind::Launchpad => {}
                             kind if kind.is_home() => {
                                 self.total_homes_built += 1;
                                 homeless_count = homeless_count.saturating_sub(3);
@@ -3272,6 +3289,18 @@ impl CivilizationSystem {
             // completes when its full prerequisite/institution/industry chain
             // is present. Caravans and teachers can add capped progress but
             // never take this path.
+            //
+            // Pace is deliberately a function of real capacity, not a fixed
+            // era ladder:
+            //   * the number of scholars and teaching/research buildings,
+            //   * the average education (literacy) of the living members,
+            //   * the population that can support non-food work,
+            //   * the stored materials relative to the programme's material
+            //     cost, and the intrinsic cost of the node itself.
+            // A village with a single school therefore needs decades for the
+            // institutional chain, while a mature research economy still needs
+            // roughly a century to reach a launch vehicle. No click, caravan or
+            // diffusion can shortcut the DAG.
             let research_ctx = t.tech_context(literacy);
             let scholars = members
                 .iter()
@@ -3282,16 +3311,29 @@ impl CivilizationSystem {
                 .map(|&m| beings.education_level[m])
                 .sum::<f32>()
                 / members.len() as f32;
-            let research_rate = (0.04
-                + scholars * 0.018
-                + research_ctx.schools as f32 * 0.05
-                + research_ctx.universities as f32 * 0.11
-                + research_ctx.workshops as f32 * 0.008)
-                * (0.35 + education.clamp(0.0, 1.0))
-                * (1.0 + (members.len() as f32 / 80.0).min(0.6));
-            if research_rate > 0.0 && dt_days > 0.0 {
-                let points = (research_rate * dt_days).min(500.0);
+            let base_research_rate = (0.012
+                + scholars * 0.003
+                + research_ctx.schools as f32 * 0.010
+                + research_ctx.universities as f32 * 0.015
+                + research_ctx.workshops as f32 * 0.002)
+                * (0.45 + education.clamp(0.0, 1.0) * 0.55)
+                * (1.0 + (members.len() as f32 / 120.0).min(0.5));
+            if base_research_rate > 0.0 && dt_days > 0.0 {
                 if let Some(target) = t.tech.next_research(&research_ctx) {
+                    let node = target.node();
+                    // Expensive programmes are harder per point: a launch
+                    // vehicle is not learned as quickly as fire-making.
+                    let cost_factor = 1.0 / (1.0 + node.cost.max(0.0) / 300.0);
+                    // Stored materials fund prototypes, instruments and test
+                    // articles. A treasury that cannot cover the programme's
+                    // material cost researches it slowly, not for free.
+                    let funding_factor = if node.materials > 0.0 {
+                        (t.materials / (node.materials * 4.0 + 1.0)).clamp(0.15, 1.0)
+                    } else {
+                        1.0
+                    };
+                    let points =
+                        (base_research_rate * cost_factor * funding_factor * dt_days).min(500.0);
                     if let Some(done) = t.tech.add_research(target, points, &research_ctx) {
                         t.materials =
                             (t.materials - done.node().materials).clamp(0.0, 4000.0);
@@ -4345,7 +4387,17 @@ impl CivilizationSystem {
             .map(|p| p.legitimacy)
             .unwrap_or(tribe.approval * 0.8)
             .clamp(0.0, 1.0);
-        let has = |d: Discovery| (tribe.known_discoveries & d as u16) != 0;
+        // Completed technology is institutional knowledge, not just living
+        // memory. Fold the authoritative TechState into the discovery snapshot
+        // so a workshop, laboratory or launch site keeps working after the
+        // original knowers die. The legacy mask alone is only a cache.
+        let mut proven_discoveries = tribe.known_discoveries;
+        for id in TechId::ALL {
+            if tribe.tech.is_complete(id) {
+                proven_discoveries |= id.legacy_bit();
+            }
+        }
+        let has = |d: Discovery| (proven_discoveries & d as u16) != 0;
         let industry = workshops >= 1 && has(Discovery::Smelting);
         let science =
             has(Discovery::Writing) && (has(Discovery::Engineering) || labs >= 1) && teachers >= 1;
@@ -4355,7 +4407,7 @@ impl CivilizationSystem {
         CivProfile {
             population,
             food_surplus,
-            discoveries: tribe.known_discoveries,
+            discoveries: proven_discoveries,
             buildings,
             homes,
             farms,

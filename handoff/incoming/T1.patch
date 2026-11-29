@@ -1,0 +1,56 @@
+diff --git a/src/ui/pixel_sprites.rs b/src/ui/pixel_sprites.rs
+index 4c8d543..8dfb70d 100644
+--- a/src/ui/pixel_sprites.rs
++++ b/src/ui/pixel_sprites.rs
+@@ -8873,23 +8873,20 @@ fn make_humanoid_body_layer(
+     // Neck.
+     c.fill_rect(7, 8, 2, 1, skin);
+ 
+-    // Sleeves and hands. Long sleeves reach the wrist; short sleeves leave a
+-    // visible skin forearm so the profession read stays clear.
+-    let sleeve_len = if spec.long_sleeve { 5 } else { 3 };
+-    c.fill_rect(2, 10 + step, 2, sleeve_len, base);
+-    c.fill_rect(12, 10 + (1 - step), 2, sleeve_len, base);
+-    c.set(2, 10 + step, light);
+-    c.set(13, 10 + (1 - step), light);
+-    let hand_y = 10 + sleeve_len;
+-    let lh = hand_y - 1 + step;
+-    let rh = hand_y - 1 + (1 - step);
+-    c.set(2, lh, skin);
+-    c.set(3, lh, skin);
+-    c.set(12, rh, skin);
+-    c.set(13, rh, skin);
+-    // Cuffs.
+-    c.set(2, hand_y - 1 + step, trim);
+-    c.set(13, hand_y - 1 + (1 - step), trim);
++    // Sleeves. Long sleeves end in a 2 px cuff; the hands are drawn last (see
++    // below) so later torso details can never swallow them.
++    let (sleeve_fabric, cuff_rows, hand_rows) =
++        if spec.long_sleeve { (3, 1, 2) } else { (2, 0, 3) };
++    let left_y = 10 + step;
++    let right_y = 10 + (1 - step);
++    c.fill_rect(2, left_y, 2, sleeve_fabric, base);
++    c.fill_rect(12, right_y, 2, sleeve_fabric, base);
++    c.set(2, left_y, light);
++    c.set(13, right_y, light);
++    if cuff_rows > 0 {
++        c.fill_rect(2, left_y + sleeve_fabric, 2, cuff_rows, trim);
++        c.fill_rect(12, right_y + sleeve_fabric, 2, cuff_rows, trim);
++    }
+ 
+     // Culture details layered on the torso.
+     match cult {
+@@ -9002,6 +8999,13 @@ fn make_humanoid_body_layer(
+         c.set(9, 13, shade(accent, 0.8));
+     }
+ 
++    // Hands: a 2 px wide skin block below the sleeve/cuff, drawn after every
++    // torso detail so it stays visible at 1x (rows 14..16, x 2..3 / 12..13).
++    let left_hand_y = left_y + sleeve_fabric + cuff_rows;
++    let right_hand_y = right_y + sleeve_fabric + cuff_rows;
++    c.fill_rect(2, left_hand_y, 2, hand_rows, skin);
++    c.fill_rect(12, right_hand_y, 2, hand_rows, skin);
++
+     c.apply_outline(outline);
+     c
+ }
