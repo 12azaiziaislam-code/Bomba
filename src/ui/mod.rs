@@ -227,6 +227,19 @@ pub struct GenesisApp {
     last_terrain_stats: render_world::Terrain25dStats,
     atlas: Option<SpriteAtlas>,
     earth_texture: Option<TextureHandle>,
+    /// Unlit terrain bake, reused across day/night refreshes. Regenerating it
+    /// is ~20 ms, so it only runs when the terrain itself (or the overlay)
+    /// changed; the sun term is re-applied separately every refresh.
+    earth_base: Vec<u8>,
+    earth_lit: Vec<u8>,
+    earth_base_overlay: MapOverlay,
+    earth_base_day: f64,
+    earth_base_valid: bool,
+    earth_base_timer: f32,
+    /// Smoothed CPU frame budget in milliseconds (simulation vs everything
+    /// else, including UI layout and the surface texture refresh).
+    frame_sim_ms: f32,
+    frame_draw_ms: f32,
     body_texture: Option<TextureHandle>,
     body_texture_idx: Option<usize>,
     tex_dirty_timer: f32,
@@ -379,6 +392,14 @@ impl GenesisApp {
             last_terrain_stats: render_world::Terrain25dStats::default(),
             atlas: None,
             earth_texture: None,
+            earth_base: Vec::new(),
+            earth_lit: Vec::new(),
+            earth_base_overlay: MapOverlay::Biome,
+            earth_base_day: f64::NEG_INFINITY,
+            earth_base_valid: false,
+            earth_base_timer: 0.0,
+            frame_sim_ms: 0.0,
+            frame_draw_ms: 0.0,
             body_texture: None,
             body_texture_idx: None,
             tex_dirty_timer: 1.0,
@@ -443,6 +464,7 @@ impl GenesisApp {
         self.space_panel = space_panel::SpacePanelState::default();
         self.space_open = false;
         self.tex_dirty_timer = 1.0;
+        self.mark_earth_surface_changed();
         self.offworld_dirty_timer = 1.0;
         self.save_timer = 0.0;
         self.enter_earth_surface();
@@ -582,6 +604,7 @@ impl GenesisApp {
                 self.space_panel = space_panel::SpacePanelState::default();
                 self.space_open = false;
                 self.tex_dirty_timer = 1.0;
+                self.mark_earth_surface_changed();
                 self.offworld_dirty_timer = 1.0;
                 self.save_timer = 0.0;
                 self.world_in_progress = true;
@@ -719,11 +742,29 @@ impl GenesisApp {
         }
     }
 
+    /// The planet itself was replaced (new seed / loaded save), so the cached
+    /// unlit bake must be rebuilt before the next surface frame.
+    fn mark_earth_surface_changed(&mut self) {
+        self.tex_dirty_timer = 1.0;
+        self.earth_base_valid = false;
+    }
+
     fn update_earth_texture(&mut self, ctx: &egui::Context, dt: f32) {
         self.tex_dirty_timer += dt;
+        self.earth_base_timer += dt;
         let settings_changed =
             self.overlay != self.last_overlay || self.show_day_night != self.last_dn_state;
-        if self.earth_texture.is_some() && !settings_changed && self.tex_dirty_timer < 0.065 {
+        // A frozen world with an unchanged overlay cannot change a single texel;
+        // skipping the refresh keeps a paused game at idle CPU cost. A pending
+        // planet swap still has to bake through.
+        if self.earth_texture.is_some()
+            && !settings_changed
+            && self.sim.paused
+            && self.earth_base_valid
+        {
+            return;
+        }
+        if self.earth_texture.is_some() && !settings_changed && self.tex_dirty_timer < 0.1 {
             return;
         }
         self.tex_dirty_timer = 0.0;
@@ -740,11 +781,45 @@ impl GenesisApp {
         // Soften the baked night darkening when the camera is close, so
         // ground detail, citizens and buildings stay readable.
         let dn_strength = dn_base * night_zoom_softening(self.earth_zoom);
-        let rgba =
+        let days = self.sim.elapsed_days;
+        // The terrain art only shifts when biomass, temperature, roads, rivers
+        // or the overlay change. Re-baking is the ~17 ms step, so keep it on a
+        // slow cadence (and rate-limit it at high warp); the sun term below is
+        // cheap and still refreshes at 10 Hz.
+        let base_stale = !self.earth_base_valid
+            || self.overlay != self.earth_base_overlay
+            || days - self.earth_base_day >= 2.0;
+        let force_base = !self.earth_base_valid || self.overlay != self.earth_base_overlay;
+        let mut rebaked = false;
+        if base_stale && (force_base || self.earth_base_timer >= 0.5) {
+            if self.earth_base.len() != TEX_W * TEX_H * 4 {
+                self.earth_base.resize(TEX_W * TEX_H * 4, 255);
+            }
             self.sim
                 .planet
-                .render_rgba(self.sim.solar.earth_day_angle, dn_strength, self.overlay);
-        let img = ColorImage::from_rgba_unmultiplied([TEX_W, TEX_H], &rgba);
+                .render_rgba_into(0.0, 0.0, self.overlay, &mut self.earth_base);
+            self.earth_base_overlay = self.overlay;
+            self.earth_base_day = days;
+            self.earth_base_valid = true;
+            self.earth_base_timer = 0.0;
+            rebaked = true;
+        }
+        // With day/night off the lit image is just the base; nothing new to
+        // upload unless the bake itself changed.
+        if !rebaked && !settings_changed && dn_strength <= 0.01 && self.earth_texture.is_some() {
+            return;
+        }
+        if self.earth_lit.len() != TEX_W * TEX_H * 4 {
+            self.earth_lit.resize(TEX_W * TEX_H * 4, 255);
+        }
+        crate::sim::planet::Planet::apply_day_night_light(
+            &self.earth_base,
+            &mut self.earth_lit,
+            self.sim.solar.earth_day_angle,
+            dn_strength,
+        );
+        let img =
+            ColorImage::from_rgba_unmultiplied([TEX_W, TEX_H], &self.earth_lit);
         match &mut self.earth_texture {
             Some(tex) => tex.set(img, TextureOptions::NEAREST),
             None => {
@@ -784,6 +859,7 @@ impl GenesisApp {
 
 impl eframe::App for GenesisApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        let frame_start = std::time::Instant::now();
         if self.atlas.is_none() {
             self.atlas = Some(SpriteAtlas::build(ctx));
         }
@@ -821,7 +897,9 @@ impl eframe::App for GenesisApp {
             self.sim.paused = !self.sim.paused;
         }
 
+        let sim_started = std::time::Instant::now();
         self.last_substeps = self.sim.advance(dt);
+        let sim_ms = sim_started.elapsed().as_secs_f32() * 1000.0;
         // Research experiments run off-thread; this only drains the result
         // channel and never blocks the render loop.
         self.lab_view.poll();
@@ -1802,6 +1880,12 @@ impl eframe::App for GenesisApp {
                 }
             });
 
+        // Frame budget for the PERFORMANCE section: simulation vs the rest of
+        // the CPU frame (layout, world passes, surface texture refresh).
+        let total_ms = frame_start.elapsed().as_secs_f32() * 1000.0;
+        let draw_ms = (total_ms - sim_ms).max(0.0);
+        self.frame_sim_ms = self.frame_sim_ms * 0.88 + sim_ms * 0.12;
+        self.frame_draw_ms = self.frame_draw_ms * 0.88 + draw_ms * 0.12;
         ctx.request_repaint();
     }
 

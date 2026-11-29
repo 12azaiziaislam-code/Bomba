@@ -25,7 +25,7 @@ use crate::ui::pixel_sprites::{
     SpriteAtlas, SpriteFrame, WealthTier, HUMAN_HEAD_SHAPES, HUMAN_WALK_FRAMES,
 };
 use eframe::egui::{self, Color32, Pos2, Rect, Stroke, Vec2};
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU32, Ordering};
 
@@ -64,8 +64,9 @@ const VOLUME_BUILDING_KINDS: [BuildingKind; 8] = [
 ];
 
 /// Zoom at which the packed layer atlas becomes legible. Below this the
-/// legacy single-texture composite keeps the draw-call count flat.
-const LAYERED_HUMANOID_MIN_ZOOM: f32 = 6.0;
+/// legacy single-texture composite keeps the draw-call count flat: one quad
+/// instead of four at mid zoom, where the extra layers are sub-pixel anyway.
+const LAYERED_HUMANOID_MIN_ZOOM: f32 = 8.0;
 
 // --- Unified depth compositing ---------------------------------------------
 //
@@ -83,6 +84,12 @@ thread_local! {
     /// structure/agent passes; the repair pass needs the same lighting so a
     /// re-painted wall matches the wall it replaces pixel for pixel.
     static FRAME_SUN: Cell<SunLight> = const { Cell::new(SunLight::DEFAULT) };
+    /// Reused per-frame depth-sort buffers. At deep zoom a forest can hold
+    /// hundreds of trees; reallocating the vector every frame is pure churn.
+    static TREE_SCRATCH: RefCell<Vec<(DepthKey, Pos2, usize)>> =
+        const { RefCell::new(Vec::new()) };
+    /// Reused visible-agent index list for the citizen pass.
+    static AGENT_SCRATCH: RefCell<Vec<usize>> = const { RefCell::new(Vec::new()) };
 }
 
 fn set_frame_sun(sun: SunLight) {
@@ -157,6 +164,16 @@ pub fn agent_draw_cap(zoom: f32, fauna: bool) -> usize {
             }
         }
     }
+}
+
+/// Screen-space cull test with a margin. Every agent/wildlife pass uses the
+/// same rule, so "off screen" is defined in exactly one place.
+#[inline]
+pub fn point_in_view(pos: Pos2, view: Rect, margin: f32) -> bool {
+    pos.x >= view.left() - margin
+        && pos.x <= view.right() + margin
+        && pos.y >= view.top() - margin
+        && pos.y <= view.bottom() + margin
 }
 
 /// Deterministic stride that selects at most `cap` of `total` entries while
@@ -766,32 +783,36 @@ pub fn draw_trees(
 
     // Trees share the unified depth key with walls, buildings and agents, so
     // they sort back-to-front by trunk contact instead of tile row order.
-    let mut trees: Vec<(DepthKey, Pos2, usize)> = Vec::new();
-    for ty in min_ty..=max_ty {
-        for tx in min_tx..=max_tx {
-            if let Some((trunk, kind)) = tree_on_tile(planet, tx, ty) {
-                trees.push((tree_depth_key(planet, tx, ty, trunk), trunk, kind));
+    TREE_SCRATCH.with(|scratch| {
+        let mut trees = scratch.borrow_mut();
+        trees.clear();
+        trees.reserve((max_tx + 1 - min_tx).saturating_mul(max_ty + 1 - min_ty) / 4);
+        for ty in min_ty..=max_ty {
+            for tx in min_tx..=max_tx {
+                if let Some((trunk, kind)) = tree_on_tile(planet, tx, ty) {
+                    trees.push((tree_depth_key(planet, tx, ty, trunk), trunk, kind));
+                }
             }
         }
-    }
-    trees.sort_by(|a, b| a.0.cmp(&b.0));
+        trees.sort_by(|a, b| a.0.cmp(&b.0));
 
-    for (key, trunk, kind) in trees {
-        paint_tree(painter, atlas, map_rect, zoom, trunk, kind);
-        // A terrain wall between this tree and the camera must cover its trunk.
-        // The repair pass is bounded to the tree's own screen rect.
-        let rect = tile_sprite_rect(map_rect, trunk, sprite_tiles::TREE, zoom);
-        repaint_world_in_front(
-            painter,
-            atlas,
-            planet,
-            map_rect,
-            zoom,
-            key,
-            rect,
-            false,
-        );
-    }
+        for &(key, trunk, kind) in trees.iter() {
+            paint_tree(painter, atlas, map_rect, zoom, trunk, kind);
+            // A terrain wall between this tree and the camera must cover its
+            // trunk. The repair pass is bounded to the tree's own screen rect.
+            let rect = tile_sprite_rect(map_rect, trunk, sprite_tiles::TREE, zoom);
+            repaint_world_in_front(
+                painter,
+                atlas,
+                planet,
+                map_rect,
+                zoom,
+                key,
+                rect,
+                false,
+            );
+        }
+    });
 }
 
 /// Tile window sampled by one depth-repair pass. Returns `None` when the area
@@ -5113,7 +5134,10 @@ pub fn draw_humanoids(
     // depth-order position, which changes every frame and made citizens pop
     // in and out. We now derive the stride from the visible set and select
     // with a stable per-id hash, so the same citizens stay drawn.
-    let mut visible: Vec<usize> = Vec::new();
+    // Reused across frames: a 2,200-citizen world would otherwise allocate and
+    // grow this list 60 times a second.
+    let mut order = AGENT_SCRATCH.with(|s| std::mem::take(&mut *s.borrow_mut()));
+    order.clear();
     let mut visible_count = 0usize;
     for i in 0..beings.len() {
         if beings.inside_building_id(i).is_some() || beings.inside_home[i] {
@@ -5122,16 +5146,14 @@ pub fn draw_humanoids(
         if civ.espionage.agent_for_being(beings.ids[i]).is_some() {
             continue;
         }
-        let sx = map_rect.left() + beings.x[i] * zoom;
-        let sy = map_rect.top() + beings.y[i] * zoom;
-        if sx < view_rect.left() - 25.0
-            || sx > view_rect.right() + 25.0
-            || sy < view_rect.top() - 25.0
-            || sy > view_rect.bottom() + 25.0
-        {
+        let pos = Pos2::new(
+            map_rect.left() + beings.x[i] * zoom,
+            map_rect.top() + beings.y[i] * zoom,
+        );
+        if !point_in_view(pos, view_rect, 25.0) {
             continue;
         }
-        visible.push(i);
+        order.push(i);
         visible_count += 1;
     }
     let stride = ((visible_count + cap - 1) / cap).max(1);
@@ -5139,7 +5161,6 @@ pub fn draw_humanoids(
     // Deterministic depth order: agents use the shared world key on their feet,
     // the same one that orders walls, trees and buildings. Only the visible
     // citizens are sorted, so the pass stays bounded by the viewport.
-    let mut order = visible;
     order.sort_by_key(|&i| actor_depth_key(planet, beings.x[i], beings.y[i], beings.ids[i]));
 
     // Structures in front of an agent must cover it, but buildings were drawn
@@ -5176,7 +5197,9 @@ pub fn draw_humanoids(
 
     // In dense crowds the optional outfit layers are not readable but still
     // cost a texture draw each. Keep the silhouette/head identity and drop the
-    // decorations; sparse crowds keep the full seven-layer look.
+    // decorations; sparse crowds keep the full seven-layer look. Mid zoom also
+    // drops the decorations: at 8-12 px per citizen a tool or headwear is one
+    // ambiguous texel.
     let layer_budget = if visible_count > 240 {
         2
     } else if visible_count > 120 {
@@ -5184,11 +5207,12 @@ pub fn draw_humanoids(
     } else {
         7
     };
+    let layer_budget = layer_budget.min(if zoom < 12.0 { 4 } else { 7 });
     let mut label_rects: Vec<Rect> = Vec::with_capacity(MAX_WORD_LABELS + MAX_EMOTES);
     let mut face_rects: Vec<Rect> = Vec::with_capacity(visible_count.min(cap + 32));
     let word_focus = view_rect.center();
 
-    for i in order {
+    for &i in order.iter() {
         // Citizens who have entered a building are drawn inside its cutaway
         // interior by `draw_villages_and_buildings`.
         if beings.inside_building_id(i).is_some() || beings.inside_home[i] {
@@ -5201,11 +5225,7 @@ pub fn draw_humanoids(
         }
         let sx = map_rect.left() + beings.x[i] * zoom;
         let sy = map_rect.top() + beings.y[i] * zoom;
-        if sx < view_rect.left() - 25.0
-            || sx > view_rect.right() + 25.0
-            || sy < view_rect.top() - 25.0
-            || sy > view_rect.bottom() + 25.0
-        {
+        if !point_in_view(Pos2::new(sx, sy), view_rect, 25.0) {
             continue;
         }
         // Stable subsampling: selection depends only on the citizen's id, not
@@ -5403,6 +5423,7 @@ pub fn draw_humanoids(
             }
         }
     }
+    AGENT_SCRATCH.with(|s| *s.borrow_mut() = order);
 }
 
 pub fn draw_offworld_surface(
@@ -7817,6 +7838,25 @@ mod tests {
             LAYERED_HUMANOID_MIN_ZOOM >= 2.8,
             "layering should only take over once sprites are on screen"
         );
+    }
+
+    #[test]
+    fn layered_mode_starts_after_the_mid_zoom_band() {
+        // 6-8 px/tile citizens are 6-11 px tall: the composite is identical at
+        // that size and costs one quad instead of four.
+        assert!(LAYERED_HUMANOID_MIN_ZOOM >= 8.0);
+        assert!(AGENT_LOD_SPRITE_ZOOM < LAYERED_HUMANOID_MIN_ZOOM);
+    }
+
+    #[test]
+    fn point_in_view_culls_with_a_margin() {
+        let view = Rect::from_min_size(Pos2::new(100.0, 100.0), Vec2::new(200.0, 100.0));
+        assert!(point_in_view(Pos2::new(200.0, 150.0), view, 0.0));
+        assert!(!point_in_view(Pos2::new(99.0, 150.0), view, 0.0));
+        assert!(point_in_view(Pos2::new(99.0, 150.0), view, 2.0));
+        assert!(!point_in_view(Pos2::new(80.0, 150.0), view, 10.0));
+        assert!(point_in_view(Pos2::new(100.0, 100.0), view, 0.0));
+        assert!(!point_in_view(Pos2::new(301.0, 150.0), view, 0.0));
     }
 
     #[test]
