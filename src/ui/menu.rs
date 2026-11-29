@@ -13,6 +13,57 @@ pub const MAX_CITIZENS: usize = 5000;
 pub const MIN_SPEED: f64 = 0.2;
 pub const MAX_SPEED: f64 = 5000.0;
 
+/// Accessible, user-facing display scale. The renderer multiplies the native
+/// pixels-per-point by this factor, so 1.0 keeps the current look.
+pub const MIN_UI_SCALE: f32 = 0.8;
+pub const MAX_UI_SCALE: f32 = 1.4;
+/// Body text size in points. This is the size of the default `Body` text
+/// style; other named styles scale proportionally.
+pub const MIN_FONT_SIZE: f32 = 10.0;
+pub const MAX_FONT_SIZE: f32 = 18.0;
+pub const DEFAULT_FONT_SIZE: f32 = 12.8;
+
+/// Colour-vision friendly accent palettes. The default palette is the
+/// blue/gold theme; the other two avoid red-green pairings.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ColorBlindPalette {
+    #[default]
+    Default,
+    Deuteranopia,
+    Protanopia,
+}
+
+impl ColorBlindPalette {
+    pub const ALL: [Self; 3] = [Self::Default, Self::Deuteranopia, Self::Protanopia];
+
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::Default => "default",
+            Self::Deuteranopia => "deuteranopia",
+            Self::Protanopia => "protanopia",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Default => "Default",
+            Self::Deuteranopia => "Deuteranopia",
+            Self::Protanopia => "Protanopia",
+        }
+    }
+
+    /// Parse the persisted id, accepting a few obvious aliases and the legacy
+    /// numeric ids so hand-edited files keep working.
+    pub fn from_id(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "default" | "none" | "0" => Some(Self::Default),
+            "deuteranopia" | "deuteranomaly" | "1" => Some(Self::Deuteranopia),
+            "protanopia" | "protanomaly" | "2" => Some(Self::Protanopia),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct MenuSettings {
     pub day_night: bool,
@@ -27,6 +78,18 @@ pub struct MenuSettings {
     pub audio_volume: f32,
     /// Low-volume synthesized wind and birds.
     pub ambient_audio: bool,
+    /// Accessible UI scale in `MIN_UI_SCALE..=MAX_UI_SCALE`.
+    pub ui_scale: f32,
+    /// Body font size in points.
+    pub font_size: f32,
+    /// Brighter text, strokes and selection colours when true.
+    pub high_contrast: bool,
+    /// Colour-vision friendly accent palette.
+    pub color_blind: ColorBlindPalette,
+    /// Disable UI transitions and pulsing decorations.
+    pub reduce_motion: bool,
+    /// Show the live FPS badge in the top bar.
+    pub show_fps: bool,
 }
 
 impl Default for MenuSettings {
@@ -41,16 +104,28 @@ impl Default for MenuSettings {
             audio_enabled: true,
             audio_volume: 0.6,
             ambient_audio: true,
+            ui_scale: 1.0,
+            font_size: DEFAULT_FONT_SIZE,
+            high_contrast: false,
+            color_blind: ColorBlindPalette::Default,
+            reduce_motion: false,
+            show_fps: true,
         }
     }
 }
 
 impl MenuSettings {
     pub fn load() -> Self {
+        match std::fs::read_to_string(Self::path()) {
+            Ok(text) => Self::from_ini(&text),
+            Err(_) => Self::default(),
+        }
+    }
+
+    /// Parse an INI document. Kept public and filesystem-free so the exact
+    /// serialisation round-trip can be unit tested.
+    pub fn from_ini(text: &str) -> Self {
         let mut out = Self::default();
-        let Ok(text) = std::fs::read_to_string(Self::path()) else {
-            return out;
-        };
         for line in text.lines() {
             out.apply_line(line);
         }
@@ -63,9 +138,14 @@ impl MenuSettings {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
+        std::fs::write(path, self.to_ini_string())
+    }
+
+    /// Canonical INI representation written by [`Self::save`].
+    pub fn to_ini_string(&self) -> String {
         let mut s = self.clone();
         s.normalize();
-        let text = format!(
+        format!(
             "; Genesis 2D start-menu settings\n\
              ; Generated automatically. Safe to edit.\n\
              [menu]\n\
@@ -77,7 +157,14 @@ impl MenuSettings {
              seed = {}\n\
              audio_enabled = {}\n\
              audio_volume = {:.3}\n\
-             ambient_audio = {}\n",
+             ambient_audio = {}\n\
+             [ui]\n\
+             ui_scale = {:.2}\n\
+             font_size = {:.1}\n\
+             high_contrast = {}\n\
+             color_blind = {}\n\
+             reduce_motion = {}\n\
+             show_fps = {}\n",
             s.day_night,
             s.signals,
             s.tribes,
@@ -86,9 +173,14 @@ impl MenuSettings {
             s.seed,
             s.audio_enabled,
             s.audio_volume,
-            s.ambient_audio
-        );
-        std::fs::write(path, text)
+            s.ambient_audio,
+            s.ui_scale,
+            s.font_size,
+            s.high_contrast,
+            s.color_blind.id(),
+            s.reduce_motion,
+            s.show_fps
+        )
     }
 
     pub fn normalize(&mut self) {
@@ -101,6 +193,14 @@ impl MenuSettings {
             self.audio_volume = 0.6;
         }
         self.audio_volume = self.audio_volume.clamp(0.0, 1.0);
+        if !self.ui_scale.is_finite() {
+            self.ui_scale = 1.0;
+        }
+        self.ui_scale = self.ui_scale.clamp(MIN_UI_SCALE, MAX_UI_SCALE);
+        if !self.font_size.is_finite() {
+            self.font_size = DEFAULT_FONT_SIZE;
+        }
+        self.font_size = self.font_size.clamp(MIN_FONT_SIZE, MAX_FONT_SIZE);
     }
 
     pub fn path() -> PathBuf {
@@ -177,6 +277,40 @@ impl MenuSettings {
                     self.ambient_audio = v;
                 }
             }
+            "ui_scale" | "scale" => {
+                if let Ok(v) = raw.parse::<f32>() {
+                    self.ui_scale = v;
+                }
+            }
+            "font_size" | "text_size" => {
+                if let Ok(v) = raw.parse::<f32>() {
+                    self.font_size = v;
+                }
+            }
+            "high_contrast" | "contrast" => {
+                if let Some(v) = parse_bool(raw) {
+                    self.high_contrast = v;
+                } else if raw.eq_ignore_ascii_case("high") {
+                    self.high_contrast = true;
+                } else if raw.eq_ignore_ascii_case("normal") {
+                    self.high_contrast = false;
+                }
+            }
+            "color_blind" | "colour_blind" | "palette" => {
+                if let Some(v) = ColorBlindPalette::from_id(raw) {
+                    self.color_blind = v;
+                }
+            }
+            "reduce_motion" | "motion" => {
+                if let Some(v) = parse_bool(raw) {
+                    self.reduce_motion = v;
+                }
+            }
+            "show_fps" | "fps" => {
+                if let Some(v) = parse_bool(raw) {
+                    self.show_fps = v;
+                }
+            }
             _ => {}
         }
     }
@@ -221,5 +355,62 @@ mod tests {
         assert!(!s.audio_enabled);
         assert_eq!(s.audio_volume, 1.0);
         assert!(!s.ambient_audio);
+    }
+
+    #[test]
+    fn accessibility_settings_clamp_to_safe_ranges() {
+        let mut s = MenuSettings::default();
+        for line in [
+            "ui_scale = 9.0",
+            "font_size = -4",
+            "high_contrast = high",
+            "color_blind = deuteranopia",
+            "reduce_motion = yes",
+            "show_fps = off",
+        ] {
+            s.apply_line(line);
+        }
+        s.normalize();
+        assert_eq!(s.ui_scale, MAX_UI_SCALE);
+        assert_eq!(s.font_size, MIN_FONT_SIZE);
+        assert!(s.high_contrast);
+        assert_eq!(s.color_blind, ColorBlindPalette::Deuteranopia);
+        assert!(s.reduce_motion);
+        assert!(!s.show_fps);
+
+        s.ui_scale = f32::NAN;
+        s.font_size = f32::INFINITY;
+        s.normalize();
+        assert_eq!(s.ui_scale, 1.0);
+        assert_eq!(s.font_size, DEFAULT_FONT_SIZE);
+    }
+
+    #[test]
+    fn ini_round_trip_preserves_accessibility_settings() {
+        let mut s = MenuSettings::default();
+        s.ui_scale = 1.25;
+        s.font_size = 15.0;
+        s.high_contrast = true;
+        s.color_blind = ColorBlindPalette::Protanopia;
+        s.reduce_motion = true;
+        s.show_fps = false;
+        let text = s.to_ini_string();
+        assert!(text.contains("color_blind = protanopia"));
+        let back = MenuSettings::from_ini(&text);
+        assert_eq!(back, s);
+    }
+
+    #[test]
+    fn palette_ids_are_stable_and_parse_back() {
+        for palette in ColorBlindPalette::ALL {
+            assert_eq!(
+                ColorBlindPalette::from_id(palette.id()),
+                Some(palette),
+                "id {} must round-trip",
+                palette.id()
+            );
+            assert!(!palette.label().is_empty());
+        }
+        assert_eq!(ColorBlindPalette::from_id("bogus"), None);
     }
 }

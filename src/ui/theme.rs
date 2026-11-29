@@ -68,6 +68,84 @@ pub const FONT_BODY: f32 = 11.4;
 pub const FONT_LABEL: f32 = 12.8;
 pub const FONT_TITLE: f32 = 14.2;
 
+/// Base size of the `Body` text style. Accessibility font scaling is expressed
+/// relative to this value so the default settings reproduce the stock theme.
+pub const BASE_BODY_PX: f32 = 12.8;
+
+// ---------------------------------------------------------------------------
+// Accessibility tokens
+// ---------------------------------------------------------------------------
+
+/// High-contrast text ramp. Pure white plus two deliberately bright greys so
+/// the three hierarchy steps survive on dark panels and in bright rooms.
+pub const HC_TEXT: Color32 = Color32::from_rgb(255, 255, 255);
+pub const HC_TEXT_DIM: Color32 = Color32::from_rgb(222, 232, 244);
+pub const HC_TEXT_FAINT: Color32 = Color32::from_rgb(186, 201, 220);
+pub const HC_STROKE: Color32 = Color32::from_rgb(132, 168, 210);
+
+/// Semantic accent colours for one colour-vision mode. Call sites that need a
+/// success/warning/error hint should prefer these over the raw palette so the
+/// accessibility choice actually reaches the screen.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PaletteTokens {
+    pub success: Color32,
+    pub warning: Color32,
+    pub danger: Color32,
+    pub info: Color32,
+    pub accent: Color32,
+}
+
+/// Okabe–Ito derived palettes. The default mode is the game's existing
+/// blue/gold scheme; the two CVD modes avoid red-green pairs and keep the
+/// semantic colours distinguishable by luminance as well as hue.
+pub fn palette_tokens(palette: super::menu::ColorBlindPalette) -> PaletteTokens {
+    use super::menu::ColorBlindPalette;
+    match palette {
+        ColorBlindPalette::Default => PaletteTokens {
+            success: GREEN,
+            warning: AMBER,
+            danger: RED,
+            info: CYAN,
+            accent: GOLD,
+        },
+        ColorBlindPalette::Deuteranopia => PaletteTokens {
+            success: Color32::from_rgb(0, 158, 115),
+            warning: Color32::from_rgb(230, 159, 0),
+            danger: Color32::from_rgb(213, 94, 0),
+            info: Color32::from_rgb(0, 114, 178),
+            accent: Color32::from_rgb(240, 228, 66),
+        },
+        ColorBlindPalette::Protanopia => PaletteTokens {
+            success: Color32::from_rgb(86, 180, 233),
+            warning: Color32::from_rgb(240, 228, 66),
+            danger: Color32::from_rgb(213, 94, 0),
+            info: Color32::from_rgb(204, 121, 167),
+            accent: Color32::from_rgb(230, 159, 0),
+        },
+    }
+}
+
+/// Text ramp selection shared by the settings panel and the live style pass.
+pub fn contrast_text(high_contrast: bool) -> (Color32, Color32, Color32) {
+    if high_contrast {
+        (HC_TEXT, HC_TEXT_DIM, HC_TEXT_FAINT)
+    } else {
+        (TEXT, TEXT_DIM, TEXT_FAINT)
+    }
+}
+
+/// Scale one stock font size to a user-selected body size. Results are gently
+/// bounded so a deliberate large setting can never produce unreadably huge or
+/// hairline text in compact panels.
+pub fn scale_font(stock_px: f32, body_px: f32) -> f32 {
+    let ratio = if body_px.is_finite() {
+        (body_px / BASE_BODY_PX).clamp(0.72, 1.55)
+    } else {
+        1.0
+    };
+    (stock_px * ratio).clamp(6.0, 34.0)
+}
+
 // ---------------------------------------------------------------------------
 // Fonts
 // ---------------------------------------------------------------------------
