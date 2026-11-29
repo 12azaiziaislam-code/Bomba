@@ -1047,6 +1047,23 @@ pub const HUMAN_CELL_H: usize = 24;
 pub const HUMAN_SHEET_COLS: usize = 64;
 pub const HUMAN_SHEET_ROWS: usize = 16;
 
+// --- Wildlife gait sheet ----------------------------------------------------
+// Every species gets a four-frame walk/idle cycle instead of the old two-frame
+// flip. All fourteen species share one packed 14 x 4 sheet of 18 x 16 cells:
+//   cell = species_index * WILDLIFE_WALK_FRAMES + frame
+// The sheet is 252 x 64 px (64 KB RGBA), one GPU texture, and does not touch
+// the building/humanoid/fire/remnant budgets. The legacy per-species
+// `wildlife: Vec<[TextureHandle; 2]>` portraits are kept unchanged for the
+// inspector and menu dioramas (28 tiny textures, same as before); only the
+// world pass reads the packed sheet, so adding two poses per species costs one
+// texture rather than 28 more.
+pub const WILDLIFE_WALK_FRAMES: usize = 4;
+pub const WILDLIFE_CELL_W: usize = 18;
+pub const WILDLIFE_CELL_H: usize = 16;
+pub const WILDLIFE_SHEET_COLS: usize = Species::ALL.len();
+pub const WILDLIFE_SHEET_ROWS: usize = WILDLIFE_WALK_FRAMES;
+pub const WILDLIFE_SHEET_FRAMES: usize = WILDLIFE_SHEET_COLS * WILDLIFE_SHEET_ROWS;
+
 pub const DETAIL_CELL_W: usize = 16;
 pub const DETAIL_CELL_H: usize = 20;
 pub const DETAIL_SHEET_COLS: usize = 16;
@@ -1724,8 +1741,12 @@ pub fn variant_hash(seed: u64) -> u32 {
 }
 
 pub struct SpriteAtlas {
-    // Wildlife 2-frame sprites [species_idx][frame]
+    // Wildlife 2-frame portrait sprites [species_idx][frame]. Kept for the
+    // inspector and legacy callers; the world pass reads `wildlife_sheet`.
     pub wildlife: Vec<[TextureHandle; 2]>,
+    /// Packed 14 x 4 wildlife gait sheet (18 x 16 cells). One texture carries
+    /// every species' four-frame walk/idle cycle; see the budget comment above.
+    pub wildlife_sheet: SpriteSheet,
     // Humanoid base sprites [era_tier 0..5][culture 0..4][frame 0..2]
     pub humanoids: Vec<Vec<[TextureHandle; 2]>>,
     // Buildings [building_kind 0..11][culture 0..4]
@@ -1801,19 +1822,21 @@ impl SpriteAtlas {
         // and turns small fauna/citizens into dark blobs.
         let creature_outline = [54, 42, 42, 255];
 
-        // 1. Wildlife 18x16 sprites (2 animation frames each).
+        // 1. Wildlife 18x16 sprites: one packed 14 x 4 gait sheet plus the two
+        // legacy portrait textures per species (frames 0/2, the contact and
+        // passing poses, so the inspector still animates).
         // Bounded atlas cells, indexed by `Species::index()`:
         //   0 Deer, 1 Bison, 2 Boar, 3 Wolf, 4 Bear, 5 Eagle, 6 Fish,
         //   7 Hare, 8 Elk, 9 Fox, 10 Cougar, 11 Vulture, 12 Seal, 13 Crab.
-        // Every cell is one 18x16 canvas with frame 0 and frame 1.
+        let wildlife_sheet = build_wildlife_sheet(ctx, creature_outline);
         let species_list = Species::ALL;
         let mut wildlife = Vec::with_capacity(species_list.len());
         for (si, &sp) in species_list.iter().enumerate() {
             let f0 =
                 make_animal_sprite(sp, 0, creature_outline).to_texture(ctx, &format!("w_{}_0", si));
-            let f1 =
-                make_animal_sprite(sp, 1, creature_outline).to_texture(ctx, &format!("w_{}_1", si));
-            wildlife.push([f0, f1]);
+            let f2 =
+                make_animal_sprite(sp, 2, creature_outline).to_texture(ctx, &format!("w_{}_2", si));
+            wildlife.push([f0, f2]);
         }
 
         // 2. Humanoid 16x22 sprites across 5 visual outfit tiers x 4 cultures x 2 walk frames
@@ -1930,6 +1953,7 @@ impl SpriteAtlas {
 
         Self {
             wildlife,
+            wildlife_sheet,
             humanoids,
             buildings,
             trees,
@@ -1955,6 +1979,13 @@ impl SpriteAtlas {
             "wildlife atlas cell out of range"
         );
         &self.wildlife[idx.min(self.wildlife.len() - 1)][frame % 2]
+    }
+
+    /// Packed four-frame gait frame for a species. `frame` is wrapped, so a
+    /// caller can pass a monotonically increasing phase counter.
+    pub fn wildlife_frame(&self, sp: Species, frame: usize) -> SpriteFrame<'_> {
+        self.wildlife_sheet
+            .frame(wildlife_frame_index(sp, frame))
     }
 
     pub fn humanoid_tex(&self, era: TechEra, cult: CultureStyle, frame: usize) -> &TextureHandle {
@@ -2396,6 +2427,51 @@ fn building_label(kind: BuildingKind) -> &'static str {
     }
 }
 
+/// Four-beat gait offsets in pixels, one entry per animation frame.
+///
+/// `fore` moves the leading (head-side) pair, `hind` the trailing pair and
+/// `stroke` drives wings, tails and crab claws. Species use rotated copies of
+/// the same diagonal walk, so deer prance, bison plod, boar scurry, wolves
+/// trot and bears lumber without each needing a bespoke animation system.
+#[derive(Clone, Copy)]
+struct AnimalGait {
+    fore: [i32; 4],
+    hind: [i32; 4],
+    stroke: [i32; 4],
+}
+
+const GAIT_FORE: [i32; 4] = [0, 1, 1, 0];
+const GAIT_HIND: [i32; 4] = [0, 0, -1, -1];
+
+fn animal_gait(sp: Species) -> AnimalGait {
+    // Rotating the canonical diagonal walk changes the beat each species
+    // leads with. Phase 0 = prance/trot, 1 = quick scurry, 2 = heavy plod,
+    // 3 = lumbering roll.
+    let phase = match sp {
+        Species::Deer | Species::Wolf | Species::Fox => 0,
+        Species::Boar | Species::Hare => 1,
+        Species::Bison | Species::Elk => 2,
+        Species::Bear | Species::Cougar => 3,
+        _ => 0,
+    };
+    let mut fore = [0; 4];
+    let mut hind = [0; 4];
+    for i in 0..4 {
+        fore[i] = GAIT_FORE[(i + phase) % 4];
+        hind[i] = GAIT_HIND[(i + phase) % 4];
+    }
+    let stroke = match sp {
+        // Full four-position wing beat: up, mid-up, down, mid-down.
+        Species::Eagle | Species::Vulture => [0, 1, 2, 3],
+        // Tail/flipper sweeps through four distinct lateral positions.
+        Species::Fish | Species::Seal => [0, 1, 2, -1],
+        // Claws rise and fall through four heights.
+        Species::Crab => [0, 1, 2, 3],
+        _ => [0, 0, 0, 0],
+    };
+    AnimalGait { fore, hind, stroke }
+}
+
 /// Wildlife sprites are authored at 18x16 and keep a transparent ring so the
 /// NEAREST-sampled texture never clips the silhouette. Every species gets a
 /// bright dorsal rim, a shaded underside and species-specific reads (antlers,
@@ -2405,7 +2481,11 @@ fn building_label(kind: BuildingKind) -> &'static str {
 /// outline pass, so the transparent margin is even on every side.
 fn make_animal_sprite(sp: Species, frame: usize, outline: [u8; 4]) -> PixelCanvas {
     let mut c = PixelCanvas::new(18, 16);
-    let step = (frame & 1) as i32;
+    let gait = animal_gait(sp);
+    let f = frame & (WILDLIFE_WALK_FRAMES - 1);
+    let step = gait.fore[f];
+    let hind = gait.hind[f];
+    let stroke = gait.stroke[f];
     match sp {
         Species::Deer => {
             let fur = rgba(196, 138, 78);
@@ -2416,12 +2496,14 @@ fn make_animal_sprite(sp: Species, frame: usize, outline: [u8; 4]) -> PixelCanva
             let hoof = rgba(74, 50, 36);
             let eye = rgba(38, 28, 22);
             // Slender legs: a lit leading shank and a dark trailing one.
-            c.fill_rect(4, 10, 1, 3, dk);
-            c.set(4, 13, hoof);
-            c.fill_rect(5, 10, 1, 2, shade(dk, 0.86));
-            c.fill_rect(9 - step, 10, 1, 3, dk);
-            c.set(9 - step, 13, hoof);
-            c.fill_rect(10 - step, 10, 1, 2, shade(dk, 0.86));
+            let hx = 4 + hind;
+            c.fill_rect(hx, 10, 1, 3, dk);
+            c.set(hx, 13, hoof);
+            c.fill_rect(hx + 1, 10, 1, 2, shade(dk, 0.86));
+            let fx = 9 + step;
+            c.fill_rect(fx, 10, 1, 3, dk);
+            c.set(fx, 13, hoof);
+            c.fill_rect(fx + 1, 10, 1, 2, shade(dk, 0.86));
             // Rounded rump/body.
             c.hline(3, 8, 7, fur);
             c.hline(2, 9, 8, fur);
@@ -2464,10 +2546,12 @@ fn make_animal_sprite(sp: Species, frame: usize, outline: [u8; 4]) -> PixelCanva
             let horn = rgba(246, 238, 214);
             let eye = rgba(32, 24, 20);
             // Short, heavy legs.
-            c.fill_rect(3, 10, 2, 3, dk);
-            c.fill_rect(9 - step, 10, 2, 3, dk);
-            c.hline(3, 4, 13, shade(dk, 0.7));
-            c.hline(9 - step, 10 - step, 13, shade(dk, 0.7));
+            let hx = 3 + hind;
+            let fx = 9 + step;
+            c.fill_rect(hx, 10, 2, 3, dk);
+            c.fill_rect(fx, 10, 2, 3, dk);
+            c.hline(hx, hx + 1, 13, shade(dk, 0.7));
+            c.hline(fx, fx + 1, 13, shade(dk, 0.7));
             // Massive barrel body.
             c.hline(2, 11, 7, fur);
             c.hline(2, 12, 8, fur);
@@ -2505,10 +2589,12 @@ fn make_animal_sprite(sp: Species, frame: usize, outline: [u8; 4]) -> PixelCanva
             let eye = rgba(34, 24, 20);
             let hoof = rgba(64, 44, 34);
             // Stubby legs.
-            c.fill_rect(3 + step, 11, 2, 2, dk);
-            c.fill_rect(8 - step, 11, 2, 2, dk);
-            c.hline(3 + step, 4 + step, 12, hoof);
-            c.hline(8 - step, 9 - step, 12, hoof);
+            let hx = 3 + hind;
+            let fx = 8 + step;
+            c.fill_rect(hx, 11, 2, 2, dk);
+            c.fill_rect(fx, 11, 2, 2, dk);
+            c.hline(hx, hx + 1, 12, hoof);
+            c.hline(fx, fx + 1, 12, hoof);
             // Low barrel body, deliberately short so the head reads.
             c.hline(2, 8, 8, fur);
             c.hline(2, 9, 9, fur);
@@ -2547,12 +2633,14 @@ fn make_animal_sprite(sp: Species, frame: usize, outline: [u8; 4]) -> PixelCanva
             let eye = rgba(252, 208, 72);
             let nose = rgba(32, 30, 34);
             // Long legs with dark paws.
-            c.fill_rect(3 + step, 10, 1, 3, dk);
-            c.set(3 + step, 13, paw);
-            c.fill_rect(4 + step, 10, 1, 2, shade(dk, 0.86));
-            c.fill_rect(9 - step, 10, 1, 3, dk);
-            c.set(9 - step, 13, paw);
-            c.fill_rect(8 - step, 10, 1, 2, shade(dk, 0.86));
+            let hx = 3 + hind;
+            let fx = 9 + step;
+            c.fill_rect(hx, 10, 1, 3, dk);
+            c.set(hx, 13, paw);
+            c.fill_rect(hx + 1, 10, 1, 2, shade(dk, 0.86));
+            c.fill_rect(fx, 10, 1, 3, dk);
+            c.set(fx, 13, paw);
+            c.fill_rect(fx - 1, 10, 1, 2, shade(dk, 0.86));
             // Lean body, bright dorsal rim and white chest.
             c.hline(3, 9, 8, fur);
             c.hline(2, 9, 9, fur);
@@ -2584,10 +2672,12 @@ fn make_animal_sprite(sp: Species, frame: usize, outline: [u8; 4]) -> PixelCanva
             let muzzle = rgba(202, 152, 106);
             let eye = rgba(30, 22, 18);
             // Thick legs and broad paws.
-            c.fill_rect(3, 10, 2, 3, dk);
-            c.fill_rect(9 - step, 10, 2, 3, dk);
-            c.hline(3, 4, 13, shade(dk, 0.7));
-            c.hline(9 - step, 10 - step, 13, shade(dk, 0.7));
+            let hx = 3 + hind;
+            let fx = 9 + step;
+            c.fill_rect(hx, 10, 2, 3, dk);
+            c.fill_rect(fx, 10, 2, 3, dk);
+            c.hline(hx, hx + 1, 13, shade(dk, 0.7));
+            c.hline(fx, fx + 1, 13, shade(dk, 0.7));
             // Bulky body and shoulder hump.
             c.hline(2, 10, 7, fur);
             c.hline(2, 11, 8, fur);
@@ -2635,8 +2725,8 @@ fn make_animal_sprite(sp: Species, frame: usize, outline: [u8; 4]) -> PixelCanva
             c.set(15, 7, gold);
             c.set(15, 8, shade(gold, 0.8));
             c.set(14, 8, gold);
-            // Two-frame wing beat: raised above the back vs. downstroke.
-            if frame == 0 {
+            // Four-position wing beat: raised, mid-up, downstroke, mid-down.
+            if stroke == 0 {
                 c.hline(4, 5, 2, wing);
                 c.hline(3, 6, 3, wing);
                 c.hline(3, 7, 4, wing);
@@ -2648,7 +2738,7 @@ fn make_animal_sprite(sp: Species, frame: usize, outline: [u8; 4]) -> PixelCanva
                 c.set(6, 3, dk);
                 c.set(8, 5, dk);
                 c.set(4, 5, dk);
-            } else {
+            } else if stroke == 2 {
                 c.hline(4, 8, 9, wing);
                 c.hline(3, 7, 10, wing);
                 c.hline(3, 6, 11, wing);
@@ -2659,6 +2749,28 @@ fn make_animal_sprite(sp: Species, frame: usize, outline: [u8; 4]) -> PixelCanva
                 c.set(7, 11, dk);
                 c.set(3, 10, dk);
                 c.set(8, 9, dk);
+            } else if stroke == 1 {
+                c.hline(5, 6, 2, wing);
+                c.hline(4, 6, 3, wing);
+                c.hline(3, 6, 4, wing);
+                c.hline(3, 7, 5, wing);
+                c.hline(4, 8, 6, wing);
+                c.hline(5, 9, 7, wing);
+                c.hline(4, 6, 3, hi);
+                c.hline(4, 7, 5, hi);
+                c.set(3, 4, dk);
+                c.set(9, 7, dk);
+            } else {
+                c.hline(4, 8, 8, wing);
+                c.hline(3, 7, 9, wing);
+                c.hline(3, 6, 10, wing);
+                c.hline(4, 5, 11, wing);
+                c.hline(4, 6, 11, wing);
+                c.hline(4, 4, 12, wing);
+                c.hline(3, 7, 9, hi);
+                c.hline(4, 6, 10, hi);
+                c.set(3, 8, dk);
+                c.set(8, 10, dk);
             }
             // Gold talons tucked under the body.
             c.set(9, 10, gold);
@@ -2673,14 +2785,14 @@ fn make_animal_sprite(sp: Species, frame: usize, outline: [u8; 4]) -> PixelCanva
             let belly = rgba(238, 252, 255);
             let eye = rgba(22, 26, 40);
             // Forked tail shifts with the swim cycle.
-            c.set(3, 5 + step, fin);
-            c.set(2, 4 + step, dk);
-            c.set(2, 6 + step, fin);
-            c.set(3, 7 + step, fin);
-            c.set(2, 8 + step, fin);
-            c.set(2, 9 + step, dk);
-            c.set(4, 6 + step, fin);
-            c.set(4, 8 + step, fin);
+            c.set(3, 5 + stroke, fin);
+            c.set(2, 4 + stroke, dk);
+            c.set(2, 6 + stroke, fin);
+            c.set(3, 7 + stroke, fin);
+            c.set(2, 8 + stroke, fin);
+            c.set(2, 9 + stroke, dk);
+            c.set(4, 6 + stroke, fin);
+            c.set(4, 8 + stroke, fin);
             // Round body, bright back and pale belly.
             c.hline(5, 11, 6, body);
             c.hline(4, 12, 7, body);
@@ -2717,10 +2829,12 @@ fn make_animal_sprite(sp: Species, frame: usize, outline: [u8; 4]) -> PixelCanva
             let eye = rgba(38, 30, 24);
             let nose = rgba(214, 144, 132);
             // Powerful hind legs and small front paws.
-            c.fill_rect(3 + step, 10, 2, 3, dk);
-            c.set(3 + step, 13, shade(dk, 0.72));
-            c.fill_rect(9 - step, 10, 1, 3, shade(dk, 0.9));
-            c.set(9 - step, 13, shade(dk, 0.72));
+            let hx = 3 + hind;
+            let fx = 9 + step;
+            c.fill_rect(hx, 10, 2, 3, dk);
+            c.set(hx, 13, shade(dk, 0.72));
+            c.fill_rect(fx, 10, 1, 3, shade(dk, 0.9));
+            c.set(fx, 13, shade(dk, 0.72));
             // Low crouched body with a sunlit back and pale flank.
             c.hline(3, 9, 8, fur);
             c.hline(2, 10, 9, fur);
@@ -2753,10 +2867,12 @@ fn make_animal_sprite(sp: Species, frame: usize, outline: [u8; 4]) -> PixelCanva
             let horn = rgba(240, 228, 194);
             let eye = rgba(34, 26, 20);
             // Heavy legs.
-            c.fill_rect(3, 10, 2, 3, dk);
-            c.fill_rect(9 - step, 10, 2, 3, dk);
-            c.hline(3, 4, 13, shade(dk, 0.68));
-            c.hline(9 - step, 10 - step, 13, shade(dk, 0.68));
+            let hx = 3 + hind;
+            let fx = 9 + step;
+            c.fill_rect(hx, 10, 2, 3, dk);
+            c.fill_rect(fx, 10, 2, 3, dk);
+            c.hline(hx, hx + 1, 13, shade(dk, 0.68));
+            c.hline(fx, fx + 1, 13, shade(dk, 0.68));
             // Tall barrel body and shoulder hump.
             c.hline(2, 11, 7, fur);
             c.hline(2, 12, 8, fur);
@@ -2797,9 +2913,11 @@ fn make_animal_sprite(sp: Species, frame: usize, outline: [u8; 4]) -> PixelCanva
             let eye = rgba(36, 28, 22);
             let nose = rgba(30, 26, 24);
             // Slim black-stockinged legs.
-            c.fill_rect(3 + step, 10, 1, 3, paw);
-            c.fill_rect(9 - step, 10, 1, 3, paw);
-            c.set(4 + step, 12, dk);
+            let hx = 3 + hind;
+            let fx = 9 + step;
+            c.fill_rect(hx, 10, 1, 3, paw);
+            c.fill_rect(fx, 10, 1, 3, paw);
+            c.set(hx + 1, 12, dk);
             // Lean body with white chest.
             c.hline(3, 9, 8, fur);
             c.hline(2, 10, 9, fur);
@@ -2834,9 +2952,11 @@ fn make_animal_sprite(sp: Species, frame: usize, outline: [u8; 4]) -> PixelCanva
             let eye = rgba(72, 150, 96);
             let nose = rgba(72, 48, 40);
             // Muscular legs.
-            c.fill_rect(4 + step, 10, 2, 3, dk);
-            c.fill_rect(9 - step, 10, 2, 3, dk);
-            c.hline(4 + step, 5 + step, 13, shade(dk, 0.7));
+            let hx = 4 + hind;
+            let fx = 9 + step;
+            c.fill_rect(hx, 10, 2, 3, dk);
+            c.fill_rect(fx, 10, 2, 3, dk);
+            c.hline(hx, hx + 1, 13, shade(dk, 0.7));
             // Long low body.
             c.hline(3, 10, 8, fur);
             c.hline(2, 11, 9, fur);
@@ -2882,8 +3002,8 @@ fn make_animal_sprite(sp: Species, frame: usize, outline: [u8; 4]) -> PixelCanva
             c.set(13, 7, eye);
             c.set(15, 7, beak);
             c.set(15, 8, shade(beak, 0.8));
-            // Broad two-frame wing beat.
-            if frame == 0 {
+            // Broad four-position wing beat: raised, mid-up, down, mid-down.
+            if stroke == 0 {
                 c.hline(3, 6, 2, wing);
                 c.hline(2, 7, 3, wing);
                 c.hline(2, 8, 4, wing);
@@ -2894,7 +3014,7 @@ fn make_animal_sprite(sp: Species, frame: usize, outline: [u8; 4]) -> PixelCanva
                 c.set(2, 2, dk);
                 c.set(5, 3, dk);
                 c.set(8, 5, dk);
-            } else {
+            } else if stroke == 2 {
                 c.hline(3, 8, 9, wing);
                 c.hline(2, 7, 10, wing);
                 c.hline(3, 6, 11, wing);
@@ -2904,6 +3024,27 @@ fn make_animal_sprite(sp: Species, frame: usize, outline: [u8; 4]) -> PixelCanva
                 c.set(3, 12, dk);
                 c.set(6, 11, dk);
                 c.set(8, 9, dk);
+            } else if stroke == 1 {
+                c.hline(4, 6, 2, wing);
+                c.hline(3, 6, 3, wing);
+                c.hline(2, 6, 4, wing);
+                c.hline(2, 7, 5, wing);
+                c.hline(3, 8, 6, wing);
+                c.hline(4, 9, 7, wing);
+                c.hline(3, 6, 3, hi);
+                c.hline(3, 7, 5, hi);
+                c.set(2, 4, dk);
+                c.set(9, 7, dk);
+            } else {
+                c.hline(3, 8, 8, wing);
+                c.hline(2, 7, 9, wing);
+                c.hline(2, 6, 10, wing);
+                c.hline(3, 5, 11, wing);
+                c.hline(3, 4, 12, wing);
+                c.hline(3, 7, 9, hi);
+                c.hline(4, 6, 10, hi);
+                c.set(2, 8, dk);
+                c.set(7, 10, dk);
             }
             // Pale talons.
             c.set(9, 10, beak);
@@ -2918,10 +3059,10 @@ fn make_animal_sprite(sp: Species, frame: usize, outline: [u8; 4]) -> PixelCanva
             let eye = rgba(22, 28, 38);
             let whisker = rgba(250, 250, 250);
             // Rear flippers shift with the stroke.
-            c.set(4, 5 + step, dk);
-            c.set(3, 4 + step, dk);
-            c.set(3, 7 + step, dk);
-            c.set(2, 8 + step, dk);
+            c.set(4, 5 + stroke, dk);
+            c.set(3, 4 + stroke, dk);
+            c.set(3, 7 + stroke, dk);
+            c.set(2, 8 + stroke, dk);
             c.set(4, 9, body);
             // Sleek torpedo body with a bright dorsal line.
             c.hline(4, 11, 6, body);
@@ -2953,10 +3094,11 @@ fn make_animal_sprite(sp: Species, frame: usize, outline: [u8; 4]) -> PixelCanva
             let belly = rgba(248, 194, 136);
             let eye = rgba(30, 24, 20);
             let claw = rgba(242, 124, 72);
-            // Eight jointed legs.
-            for x in [4, 6, 9, 11] {
-                c.set(x, 10, dk);
-                c.set(x, 11, shade(dk, 0.85));
+            // Eight jointed legs, shuffling with the gait.
+            for (i, x) in [4, 6, 9, 11].into_iter().enumerate() {
+                let lift = if (i + f) % 2 == 0 { 0 } else { 1 };
+                c.set(x, 10 - lift, dk);
+                c.set(x, 11 - lift, shade(dk, 0.85));
             }
             // Wide domed shell.
             c.hline(4, 11, 6, shell);
@@ -2973,13 +3115,13 @@ fn make_animal_sprite(sp: Species, frame: usize, outline: [u8; 4]) -> PixelCanva
             c.set(5, 3, eye);
             c.set(10, 4, dk);
             c.set(10, 3, eye);
-            // Big claws, one raised on the second frame.
+            // Big claws, rising through four positions.
             c.set(3, 6, claw);
             c.set(2, 6, claw);
-            c.set(2, 5 - step, claw);
+            c.set(2, 5 - stroke, claw);
             c.set(13, 6, claw);
             c.set(14, 6, claw);
-            c.set(15, 6 - step, claw);
+            c.set(15, 6 - stroke, claw);
             c.set(3, 7, dk);
             c.set(14, 7, dk);
             // Mouth parts.
@@ -4141,6 +4283,43 @@ fn build_humanoid_part_sheet(ctx: &egui::Context, outline: [u8; 4]) -> SpriteShe
         HUMAN_CELL_H,
         HUMAN_SHEET_COLS,
         HUMAN_SHEET_ROWS,
+    )
+}
+
+#[inline]
+pub fn wildlife_frame_index(sp: Species, frame: usize) -> usize {
+    sp.index() * WILDLIFE_WALK_FRAMES + frame % WILDLIFE_WALK_FRAMES
+}
+
+fn build_wildlife_sheet(ctx: &egui::Context, outline: [u8; 4]) -> SpriteSheet {
+    let width = WILDLIFE_SHEET_COLS * WILDLIFE_CELL_W;
+    let height = WILDLIFE_SHEET_ROWS * WILDLIFE_CELL_H;
+    let mut data = vec![0_u8; width * height * 4];
+    for &sp in &Species::ALL {
+        for frame in 0..WILDLIFE_WALK_FRAMES {
+            let canvas = make_animal_sprite(sp, frame, outline);
+            blit_cell(
+                &mut data,
+                width,
+                height,
+                wildlife_frame_index(sp, frame),
+                WILDLIFE_CELL_W,
+                WILDLIFE_CELL_H,
+                &canvas,
+            );
+        }
+    }
+    let texture = ctx.load_texture(
+        "packed_wildlife_gait",
+        ColorImage::from_rgba_unmultiplied([width, height], &data),
+        TextureOptions::NEAREST,
+    );
+    SpriteSheet::new(
+        texture,
+        WILDLIFE_CELL_W,
+        WILDLIFE_CELL_H,
+        WILDLIFE_SHEET_COLS,
+        WILDLIFE_SHEET_ROWS,
     )
 }
 
@@ -12283,6 +12462,13 @@ mod tests {
         assert!(HUMAN_SHEET_FRAMES <= HUMAN_SHEET_COLS * HUMAN_SHEET_ROWS);
         assert!(GroundDetail::ALL.len() <= DETAIL_SHEET_FRAMES);
         assert!(REMNANT_BASE + REMNANT_FRAMES <= REMNANT_SHEET_FRAMES);
+        // Wildlife: 14 species x 4 frames in exactly one packed texture.
+        assert_eq!(WILDLIFE_WALK_FRAMES, 4);
+        assert_eq!(WILDLIFE_SHEET_COLS, 14);
+        assert_eq!(WILDLIFE_SHEET_ROWS, 4);
+        assert_eq!(WILDLIFE_SHEET_FRAMES, 56);
+        assert_eq!(WILDLIFE_SHEET_FRAMES, Species::ALL.len() * WILDLIFE_WALK_FRAMES);
+        assert_eq!(WILDLIFE_SHEET_FRAMES, WILDLIFE_SHEET_COLS * WILDLIFE_SHEET_ROWS);
         assert_eq!(RUIN_FRAMES, 2112);
         assert_eq!(REMNANT_BASE + REMNANT_FRAMES, 2125);
         assert_eq!(BUILDING_VARIANT_FRAMES, 1056);
@@ -12311,6 +12497,30 @@ mod tests {
             "humanoid sheet lost its documented spare cells"
         );
         assert_eq!(HUMAN_DISASTER_FRAMES, DisasterOverlay::ACTIVE.len());
+    }
+
+    #[test]
+    fn wildlife_gait_cells_are_unique_and_deterministic() {
+        let mut seen = std::collections::HashSet::new();
+        for &sp in &Species::ALL {
+            let mut species_cells = Vec::new();
+            for f in 0..WILDLIFE_WALK_FRAMES {
+                let cell = wildlife_frame_index(sp, f);
+                assert_eq!(cell, wildlife_frame_index(sp, f), "frame pick is not deterministic");
+                assert!(
+                    seen.insert(cell),
+                    "{sp:?}/{f} shares a packed wildlife cell"
+                );
+                species_cells.push(cell);
+            }
+            // Wrapping keeps a monotonically increasing phase counter safe.
+            assert_eq!(wildlife_frame_index(sp, WILDLIFE_WALK_FRAMES), species_cells[0]);
+            assert_eq!(
+                wildlife_frame_index(sp, WILDLIFE_WALK_FRAMES * 7 + 3),
+                species_cells[3]
+            );
+        }
+        assert_eq!(seen.len(), WILDLIFE_SHEET_FRAMES);
     }
 
     #[test]
@@ -12522,13 +12732,18 @@ mod tests {
         let kinds = Species::ALL;
         let outline = [54, 42, 42, 255];
         for &sp in &kinds {
-            let f0 = make_animal_sprite(sp, 0, outline);
-            let f1 = make_animal_sprite(sp, 1, outline);
-            assert!(
-                canvas_diff(&f0, &f1) > 0,
-                "{sp:?} has no visible two-frame animation"
-            );
-            for (frame, canvas) in [f0, f1].into_iter().enumerate() {
+            let frames: Vec<PixelCanvas> = (0..WILDLIFE_WALK_FRAMES)
+                .map(|f| make_animal_sprite(sp, f, outline))
+                .collect();
+            for a in 0..WILDLIFE_WALK_FRAMES {
+                for b in (a + 1)..WILDLIFE_WALK_FRAMES {
+                    assert!(
+                        canvas_diff(&frames[a], &frames[b]) > 0,
+                        "{sp:?} frames {a}/{b} are identical"
+                    );
+                }
+            }
+            for (frame, canvas) in frames.into_iter().enumerate() {
                 assert_eq!((canvas.w, canvas.h), (18, 16));
                 let (opaque, bbox, colors, near_black, bright) = sprite_stats(&canvas);
                 assert!(opaque >= 50, "{sp:?}/{frame} is nearly empty ({opaque} px)");
@@ -12649,13 +12864,18 @@ mod tests {
         let outline = [54, 42, 42, 255];
         let species_list = Species::ALL;
         for &sp in &species_list {
-            let f0 = make_animal_sprite(sp, 0, outline);
-            let f1 = make_animal_sprite(sp, 1, outline);
-            assert!(
-                canvas_diff(&f0, &f1) > 0,
-                "{sp:?} portrait lost its two-frame animation"
-            );
-            for (frame, c) in [f0, f1].into_iter().enumerate() {
+            let frames: Vec<PixelCanvas> = (0..WILDLIFE_WALK_FRAMES)
+                .map(|f| make_animal_sprite(sp, f, outline))
+                .collect();
+            for a in 0..WILDLIFE_WALK_FRAMES {
+                for b in (a + 1)..WILDLIFE_WALK_FRAMES {
+                    assert!(
+                        canvas_diff(&frames[a], &frames[b]) > 0,
+                        "{sp:?} portrait lost its four-frame animation ({a}/{b})"
+                    );
+                }
+            }
+            for (frame, c) in frames.into_iter().enumerate() {
                 assert_eq!((c.w, c.h), (18, 16), "{sp:?}/{frame} cell size changed");
                 assert_centred_and_padded(&c, &format!("{sp:?}/{frame}"));
                 let (x0, y0, x1, y1) = c.content_bounds().unwrap();
