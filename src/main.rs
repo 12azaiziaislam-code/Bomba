@@ -24,6 +24,10 @@ mod mind;
 // Phase 0 headless research harness: not used by the game binary yet.
 #[allow(dead_code)]
 mod lab_runner;
+// Evolvable genome (weights + traits) for the research core. Built on the
+// `mind` layout and the `gpu_evolution` operators; not wired into the UI yet.
+#[allow(dead_code)]
+mod lab_genome;
 mod sim;
 mod snapshot;
 mod ui;
