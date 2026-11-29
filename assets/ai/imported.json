@@ -1,0 +1,80 @@
+{
+  "assets": {
+    "animal/deer": {
+      "category": "animal",
+      "colours": 5,
+      "frames": 2,
+      "output_size": [
+        36,
+        16
+      ],
+      "path": "animal/deer.png",
+      "sha256": "68912b79f05642ce313fa678d925aedfd189fe4eb794ddaa24931107df675b29",
+      "size": [
+        36,
+        16
+      ],
+      "source": "animal__deer.png",
+      "status": "ok",
+      "warnings": []
+    },
+    "building/hearth/hide/timberland/humble": {
+      "category": "building",
+      "colours": 10,
+      "frames": 1,
+      "output_size": [
+        32,
+        32
+      ],
+      "path": "building/hearth/hide/timberland/humble.png",
+      "sha256": "ee1c8608b630f0208cd2ddff4813f4f137c07e1bd39020db24993a1176b232f7",
+      "size": [
+        32,
+        32
+      ],
+      "source": "building__hearth__hide__timberland__humble.png",
+      "status": "ok",
+      "warnings": []
+    },
+    "ui/view/solar_system": {
+      "category": "ui",
+      "colours": 5,
+      "frames": 1,
+      "output_size": [
+        16,
+        16
+      ],
+      "path": "ui/view/solar_system.png",
+      "sha256": "9fb54f28191c088782a1355897dbb7d1fb02f3596b3d2d97f02e1192dddd8257",
+      "size": [
+        16,
+        16
+      ],
+      "source": "ui__view__solar_system.png",
+      "status": "ok",
+      "warnings": []
+    }
+  },
+  "counts": {
+    "error": 0,
+    "ok": 3,
+    "total": 3,
+    "warn": 0
+  },
+  "failures": [],
+  "generated_by": "tools/import_assets.py",
+  "manifest": {
+    "entry_count": 5938,
+    "path": "design/atlas_manifest.json",
+    "sha256": "19da3cbbff959171099c8f79f207b9af249c906c6dcc8d233d7d0ec4acf6b6f2"
+  },
+  "schema_version": 1,
+  "settings": {
+    "downscale": false,
+    "dry_run": false,
+    "max_colours": 16,
+    "pad_to_cell": false,
+    "quantize": false,
+    "strict": false
+  }
+}
