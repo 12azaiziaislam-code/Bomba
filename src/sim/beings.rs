@@ -271,6 +271,11 @@ pub struct BeingGenome {
     /// Heritable multiplier on maximum lifespan. Selection shapes it over
     /// generations instead of a single hard-coded death age.
     pub longevity_gene: f32,
+    /// Heritable mutation probability. 0.20 is the neutral baseline; the
+    /// value scales both body-gene and brain-gene mutation in the child.
+    /// Selection can tune it like any other trait, so lineages can become
+    /// more exploratory or more conservative without a global constant.
+    pub mutation_rate: f32,
     pub hue: f32,
     pub skin_tone: [u8; 3],
     pub hair_color: [u8; 3],
@@ -290,6 +295,7 @@ impl BeingGenome {
             sensor_range: rng.gen_range(24.0..36.0),
             immunity_gene: rng.gen_range(0.05..0.95),
             longevity_gene: rng.gen_range(0.80..1.20),
+            mutation_rate: rng.gen_range(0.10..0.30),
             hue: rng.gen_range(0.0..1.0),
             skin_tone,
             hair_color,
@@ -297,23 +303,36 @@ impl BeingGenome {
         }
     }
 
+    /// Relative mutation pressure of this lineage. 1.0 is the neutral value;
+    /// the same multiplier is passed to the brain so body and mind evolve
+    /// together instead of using two unrelated constants.
+    pub fn mutation_scale(&self) -> f32 {
+        (self.mutation_rate / 0.20).clamp(0.25, 3.0)
+    }
+
     pub fn mutate<R: Rng>(&self, rng: &mut R) -> Self {
         let mut child = self.clone();
-        if rng.gen_bool(0.25) {
+        let scale = self.mutation_scale();
+        let p = |base: f32| ((base * scale).clamp(0.01, 0.90)) as f64;
+        if rng.gen_bool(p(0.25)) {
             child.speed_gene = (child.speed_gene + rng.gen_range(-0.06..0.06)).clamp(0.7, 1.6);
         }
-        if rng.gen_bool(0.25) {
+        if rng.gen_bool(p(0.25)) {
             child.sensor_range = (child.sensor_range + rng.gen_range(-2.0..2.0)).clamp(16.0, 52.0);
         }
-        if rng.gen_bool(0.30) {
+        if rng.gen_bool(p(0.30)) {
             child.immunity_gene =
                 (child.immunity_gene + rng.gen_range(-0.08..0.08)).clamp(0.0, 1.0);
         }
-        if rng.gen_bool(0.25) {
+        if rng.gen_bool(p(0.25)) {
             child.longevity_gene =
                 (child.longevity_gene + rng.gen_range(-0.05..0.05)).clamp(0.60, 1.60);
         }
-        if rng.gen_bool(0.35) {
+        if rng.gen_bool(p(0.25)) {
+            child.mutation_rate =
+                (child.mutation_rate + rng.gen_range(-0.035..0.035)).clamp(0.04, 0.60);
+        }
+        if rng.gen_bool(p(0.35)) {
             child.hue = (child.hue + rng.gen_range(-0.025..0.025)).rem_euclid(1.0);
         }
         child
@@ -382,6 +401,8 @@ pub struct BeingSnapshot {
     pub sensor_range: f32,
     pub speed_gene: f32,
     pub immunity_gene: f32,
+    /// Heritable mutation gene, shown in the inspector as a percentage.
+    pub mutation_rate: f32,
     pub recovered_immunity: f32,
     pub infected_strain: Option<u32>,
     pub speaking: bool,
@@ -4362,7 +4383,10 @@ impl BeingsWorld {
                     Personality::random(&mut self.rng)
                 };
                 let child_genome = self.genome[i].mutate(&mut self.rng);
-                let child_brain = self.brains[i].offspring_mutated(&mut self.rng);
+                // The child's own mutation gene sets how far its brain drifts,
+                // so body evolvability and neural evolvability are one trait.
+                let child_brain = self.brains[i]
+                    .offspring_mutated_scaled(&mut self.rng, child_genome.mutation_scale());
                 let child_lex = self.lexicons[i].inherit(&mut self.rng);
                 let child_proto_lex = self.proto_lexicons[i].inherit(&mut self.rng);
                 let child_rec_imm = (self.recovered_immunity[i] * 0.45).clamp(0.0, 0.5);
@@ -5471,6 +5495,7 @@ impl BeingsWorld {
             sensor_range: self.genome[idx].sensor_range,
             speed_gene: self.genome[idx].speed_gene,
             immunity_gene: self.genome[idx].immunity_gene,
+            mutation_rate: self.genome[idx].mutation_rate,
             recovered_immunity: self.recovered_immunity[idx],
             infected_strain: self.infection_strain[idx],
             speaking: self.speaking[idx],

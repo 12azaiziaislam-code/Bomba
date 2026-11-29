@@ -727,6 +727,15 @@ impl NeuralBrain {
     }
 
     pub fn offspring_mutated<R: Rng>(&self, rng: &mut R) -> Self {
+        self.offspring_mutated_scaled(rng, 1.0)
+    }
+
+    /// Birth mutation with the lineage's heritable mutation pressure. The
+    /// scale comes from `BeingGenome::mutation_scale`, so body and brain
+    /// evolvability stay coupled.
+    pub fn offspring_mutated_scaled<R: Rng>(&self, rng: &mut R, scale: f32) -> Self {
+        let scale = scale.clamp(0.25, 3.0);
+        let p = |base: f32| ((base * scale).clamp(0.0, 0.90)) as f64;
         let mut child = self.clone();
         child.act.fill(0.0);
         child.prev_act.fill(0.0);
@@ -753,36 +762,38 @@ impl NeuralBrain {
         // Recurrent lineages inherit the genome, reset the phenotype and mutate
         // the bit-packed genes. Nothing from the NEAT path is touched.
         if let Some(mind) = self.recurrent.as_deref() {
-            child.recurrent = Some(Box::new(mind.mutated(rng, RECURRENT_MUTATION_RATE)));
+            child.recurrent = Some(Box::new(
+                mind.mutated(rng, RECURRENT_MUTATION_RATE * scale),
+            ));
             child.rebuild_eval_order();
             return child;
         }
 
-        if rng.gen_bool(0.15) {
+        if rng.gen_bool(p(0.15)) {
             child.plasticity = (child.plasticity + rng.gen_range(-0.015..0.015)).clamp(0.005, 0.15);
         }
-        if rng.gen_bool(0.10) {
+        if rng.gen_bool(p(0.10)) {
             child.trace_decay = (child.trace_decay + rng.gen_range(-0.05..0.05)).clamp(0.55, 0.97);
         }
         for node in child.nodes.iter_mut().skip(NUM_INPUTS) {
-            if rng.gen_bool(0.18) {
+            if rng.gen_bool(p(0.18)) {
                 node.bias = (node.bias + rng.gen_range(-0.22..0.22)).clamp(-2.5, 2.5);
             }
         }
         for c in &mut child.connections {
-            if rng.gen_bool(0.25) {
-                if rng.gen_bool(0.06) {
+            if rng.gen_bool(p(0.25)) {
+                if rng.gen_bool(p(0.06)) {
                     c.weight = rng.gen_range(-2.0..2.0);
                 } else {
                     c.weight = (c.weight + rng.gen_range(-0.32..0.32)).clamp(-4.0, 4.0);
                 }
             }
-            if rng.gen_bool(0.02) {
+            if rng.gen_bool(p(0.02)) {
                 c.enabled = !c.enabled;
             }
         }
 
-        if rng.gen_bool(0.12) && child.connections.len() < MAX_CONNECTIONS {
+        if rng.gen_bool(p(0.12)) && child.connections.len() < MAX_CONNECTIONS {
             let n_nodes = child.nodes.len();
             let from = rng.gen_range(0..n_nodes) as u16;
             let to = rng.gen_range(NUM_INPUTS..n_nodes) as u16;
@@ -804,7 +815,7 @@ impl NeuralBrain {
         let hidden_count = child.hidden_count();
         if hidden_count < MAX_HIDDEN
             && child.connections.len() + 2 <= MAX_CONNECTIONS
-            && rng.gen_bool(0.045)
+            && rng.gen_bool(p(0.045))
             && !child.connections.is_empty()
         {
             let c_idx = rng.gen_range(0..child.connections.len());
@@ -1150,6 +1161,71 @@ mod tests {
                 .zip(&parent_weights)
                 .any(|(a, b)| (a - b).abs() > 1e-6),
             "learned weights must not be inherited verbatim"
+        );
+    }
+
+    #[test]
+    fn heritable_mutation_pressure_scales_neural_drift() {
+        let mut rng = StdRng::seed_from_u64(211);
+        let neat = NeuralBrain::new_minimal(&mut rng);
+        let counted = |children: Vec<NeuralBrain>| -> f32 {
+            let mut changed = 0usize;
+            let mut total = 0usize;
+            for child in &children {
+                for (a, b) in child.connections.iter().zip(&neat.connections) {
+                    total += 1;
+                    if (a.weight - b.weight).abs() > 1e-6 {
+                        changed += 1;
+                    }
+                }
+            }
+            changed as f32 / total.max(1) as f32
+        };
+        let low: Vec<_> = (0..60)
+            .map(|seed| {
+                neat.offspring_mutated_scaled(&mut StdRng::seed_from_u64(seed), 0.25)
+            })
+            .collect();
+        let high: Vec<_> = (0..60)
+            .map(|seed| {
+                neat.offspring_mutated_scaled(&mut StdRng::seed_from_u64(seed), 3.0)
+            })
+            .collect();
+        assert!(
+            counted(high) > counted(low) * 2.0,
+            "higher mutation pressure must drift more synapses"
+        );
+
+        // A recurrent lineage uses the same pressure on its 512 genes.
+        let rnn = NeuralBrain::new_recurrent(&mut StdRng::seed_from_u64(223));
+        let parent_genes = rnn.recurrent_mind().unwrap().genome().genes().to_vec();
+        let gene_drift = |children: Vec<NeuralBrain>| -> f32 {
+            let mut changed = 0usize;
+            let mut total = 0usize;
+            for child in &children {
+                let genes = child.recurrent_mind().unwrap().genome().genes();
+                for (a, b) in genes.iter().zip(&parent_genes) {
+                    total += 1;
+                    if a != b {
+                        changed += 1;
+                    }
+                }
+            }
+            changed as f32 / total.max(1) as f32
+        };
+        let low: Vec<_> = (0..60)
+            .map(|seed| {
+                rnn.offspring_mutated_scaled(&mut StdRng::seed_from_u64(seed), 0.25)
+            })
+            .collect();
+        let high: Vec<_> = (0..60)
+            .map(|seed| {
+                rnn.offspring_mutated_scaled(&mut StdRng::seed_from_u64(seed), 3.0)
+            })
+            .collect();
+        assert!(
+            gene_drift(high) > gene_drift(low) * 2.0,
+            "higher mutation pressure must mutate more recurrent genes"
         );
     }
 

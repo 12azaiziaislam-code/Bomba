@@ -257,12 +257,13 @@ fn main() -> eframe::Result<()> {
 
 #[cfg(test)]
 mod tests {
+    use crate::sim::beings::BeingGenome;
     use crate::sim::brain::{NeuralBrain, MAX_CONNECTIONS, MAX_HIDDEN, NUM_INPUTS, NUM_OUTPUTS};
     use crate::sim::fauna::Species;
     use crate::sim::hazards::DisasterKind;
     use crate::sim::language::{quantize_word, CommContext, Lexicon, VOCAB_SIZE};
     use crate::sim::persistence;
-    use crate::sim::planet::{Planet, GRID_H, GRID_W};
+    use crate::sim::planet::{Biome, Planet, GRID_H, GRID_W};
     use crate::sim::social::{
         act_term, concept_term, Concept, SocialPolicy, SpeechAct, TribeLanguage, Utterance,
         NUM_POLICY_FEATURES,
@@ -281,6 +282,7 @@ mod tests {
         }
         let (_, recurrent_before) = sim.beings.architecture_census();
         assert!(recurrent_before > 0, "seed must found a recurrent lineage");
+        let mutation_before = sim.beings.genome[0].mutation_rate;
         let hash_before = sim
             .beings
             .brains
@@ -312,6 +314,59 @@ mod tests {
             .map(|m| m.genome().hash())
             .expect("recurrent genome after load");
         assert_eq!(hash_before, hash_after, "recurrent genome changed on load");
+        assert_eq!(
+            mutation_before, loaded.beings.genome[0].mutation_rate,
+            "mutation gene changed on load"
+        );
+    }
+
+    #[test]
+    fn heritable_mutation_gene_scales_body_drift_and_stays_bounded() {
+        let mut rng = StdRng::seed_from_u64(404);
+        let parent = BeingGenome::random_for_biome(&mut rng, 7, Biome::Forest);
+        assert!(
+            (0.10..=0.30).contains(&parent.mutation_rate),
+            "founder mutation rate must start near the neutral band"
+        );
+        let mut conservative = parent.clone();
+        conservative.mutation_rate = 0.04;
+        let mut exploratory = parent.clone();
+        exploratory.mutation_rate = 0.60;
+        assert!(conservative.mutation_scale() < exploratory.mutation_scale());
+
+        let drift = |genome: &BeingGenome| -> usize {
+            let mut rng = StdRng::seed_from_u64(505);
+            let mut changed = 0usize;
+            for _ in 0..240 {
+                let child = genome.mutate(&mut rng);
+                if (child.speed_gene - genome.speed_gene).abs() > 1e-6
+                    || (child.sensor_range - genome.sensor_range).abs() > 1e-6
+                    || (child.immunity_gene - genome.immunity_gene).abs() > 1e-6
+                    || (child.longevity_gene - genome.longevity_gene).abs() > 1e-6
+                    || (child.mutation_rate - genome.mutation_rate).abs() > 1e-6
+                    || (child.hue - genome.hue).abs() > 1e-6
+                {
+                    changed += 1;
+                }
+            }
+            changed
+        };
+        let low = drift(&conservative);
+        let high = drift(&exploratory);
+        assert!(
+            high > low,
+            "exploratory lineage must mutate more often: {high} vs {low}"
+        );
+
+        let mut rng = StdRng::seed_from_u64(606);
+        for _ in 0..300 {
+            let child = exploratory.mutate(&mut rng);
+            assert!((0.04..=0.60).contains(&child.mutation_rate));
+            assert!((0.7..=1.6).contains(&child.speed_gene));
+            assert!((16.0..=52.0).contains(&child.sensor_range));
+            assert!((0.0..=1.0).contains(&child.immunity_gene));
+            assert!((0.60..=1.60).contains(&child.longevity_gene));
+        }
     }
 
     #[test]

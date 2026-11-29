@@ -175,7 +175,7 @@ pub const WORLD_MAGIC: &[u8; 8] = b"GENWRLD1";
 /// for its living citizens rather than invented family members. v10 appends the
 /// remnant ledger, the aftermath chronicle and active courtships after the v9
 /// tail; v1-v9 files load those systems empty.
-pub const WORLD_VERSION: u16 = 11;
+pub const WORLD_VERSION: u16 = 12;
 const MIN_WORLD_VERSION: u16 = 1;
 /// First version whose fauna rows carry separate health, hunger, sex, herd,
 /// disease and the carrion tail.
@@ -232,6 +232,9 @@ const V10_VERSION: u16 = 10;
 /// v11 adds the optional deep recurrent brain (256 neurons, 512-gene genome)
 /// to every persisted citizen. v10 files load with NEAT brains only.
 const RECURRENT_BRAIN_VERSION: u16 = 11;
+/// v12 adds the heritable mutation-rate gene. Older saves use the neutral
+/// 0.20 baseline.
+const MUTATION_GENE_VERSION: u16 = 12;
 const REMNANTS_VERSION: u16 = V10_VERSION;
 const AFTERMATH_VERSION: u16 = V10_VERSION;
 const COURTSHIP_VERSION: u16 = V10_VERSION;
@@ -1205,7 +1208,7 @@ fn write_beings<W: Write>(e: &mut Enc<W>, b: &BeingsWorld, version: u16) -> std:
         e.f32(b.max_energy[i])?;
         e.f32(b.age_days[i])?;
         e.u32(b.generation[i])?;
-        write_genome(e, &b.genome[i])?;
+        write_genome(e, &b.genome[i], version)?;
         write_brain(e, &b.brains[i], version)?;
         for v in &b.lexicons[i].assoc {
             e.f32(*v)?;
@@ -1409,7 +1412,7 @@ fn read_beings<R: Read>(
         b.max_energy.push(d.f32()?);
         b.age_days.push(d.f32()?);
         b.generation.push(d.u32()?);
-        b.genome.push(read_genome(d)?);
+        b.genome.push(read_genome(d, version)?);
         b.brains.push(read_brain(d, version)?);
         let mut assoc =
             [0.0f32; crate::sim::language::VOCAB_SIZE * crate::sim::language::NUM_MEANINGS];
@@ -1699,7 +1702,11 @@ fn read_being_health<R: Read>(d: &mut Dec<R>, sim: &mut Simulation) -> std::io::
     Ok(())
 }
 
-fn write_genome<W: Write>(e: &mut Enc<W>, g: &BeingGenome) -> std::io::Result<()> {
+fn write_genome<W: Write>(
+    e: &mut Enc<W>,
+    g: &BeingGenome,
+    version: u16,
+) -> std::io::Result<()> {
     e.f32(g.speed_gene)?;
     e.f32(g.sensor_range)?;
     e.f32(g.immunity_gene)?;
@@ -1708,10 +1715,13 @@ fn write_genome<W: Write>(e: &mut Enc<W>, g: &BeingGenome) -> std::io::Result<()
     e.bytes(&g.skin_tone)?;
     e.bytes(&g.hair_color)?;
     e.u32(g.lineage_id)?;
+    if version >= MUTATION_GENE_VERSION {
+        e.f32(g.mutation_rate)?;
+    }
     Ok(())
 }
 
-fn read_genome<R: Read>(d: &mut Dec<R>) -> std::io::Result<BeingGenome> {
+fn read_genome<R: Read>(d: &mut Dec<R>, version: u16) -> std::io::Result<BeingGenome> {
     let speed_gene = d.f32()?;
     let sensor_range = d.f32()?;
     let immunity_gene = d.f32()?;
@@ -1722,11 +1732,17 @@ fn read_genome<R: Read>(d: &mut Dec<R>) -> std::io::Result<BeingGenome> {
     let mut hair_color = [0u8; 3];
     d.r.read_exact(&mut hair_color)?;
     let lineage_id = d.u32()?;
+    let mutation_rate = if version >= MUTATION_GENE_VERSION {
+        d.f32()?.clamp(0.04, 0.60)
+    } else {
+        0.20
+    };
     Ok(BeingGenome {
         speed_gene,
         sensor_range,
         immunity_gene,
         longevity_gene,
+        mutation_rate,
         hue,
         skin_tone,
         hair_color,

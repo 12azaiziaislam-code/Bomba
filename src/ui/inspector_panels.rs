@@ -1238,6 +1238,12 @@ pub fn draw_being_dossier(
                 theme::GREEN,
             );
         }
+        theme::stat_row(
+            ui,
+            "Mutation rate",
+            &format!("{:.1}%", snap.mutation_rate * 100.0),
+            theme::VIOLET,
+        );
     });
 
     // Biography ------------------------------------------------------------
