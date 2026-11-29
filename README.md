@@ -256,7 +256,15 @@ cargo test --release defs
 
 # Compile-only check of the binary
 cargo check --release
+
+# Golden-hash visual regression for procedural art (no GPU/window needed)
+cargo test --release visual_regression -- --test-threads=1
 ```
+
+Visual changes to pixel art are caught by stored SHA-256 digests in
+`tests/golden_art.txt`. See [docs/ART_REGRESSION.md](docs/ART_REGRESSION.md) and
+`scripts/art_regression.ps1` (`-Update` refreshes the goldens after an
+intentional change).
 
 The suite exercises procedural generation, ecosystem balance, neural learning, language
 compositionality, civilisation formation, the technology/prerequisite chain, spaceflight,
