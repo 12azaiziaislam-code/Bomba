@@ -1271,16 +1271,52 @@ impl BeingsWorld {
 
     pub fn spawn_proto_beings(&mut self, planet: &Planet, count: usize) {
         self.ensure_lod_layout();
-        let mut spawned = 0;
-        let mut attempts = 0;
-        let max_attempts = count * 40 + 600;
-        while spawned < count && attempts < max_attempts {
-            attempts += 1;
+        if count == 0 {
+            self.recompute_stats();
+            return;
+        }
+        // Early humans live in bands, not uniformly scattered across a
+        // continent. Cluster the initial population around a few land centres
+        // so proto-villages can actually form and sustain themselves.
+        let bands = ((count + 39) / 40).clamp(1, 12);
+        let mut centers: Vec<(f32, f32)> = Vec::with_capacity(bands);
+        let mut center_attempts = 0;
+        while centers.len() < bands && center_attempts < bands * 300 {
+            center_attempts += 1;
             let px = self.rng.gen_range(0.0..GRID_W as f32);
             let py = self.rng.gen_range(50.0..(GRID_H as f32 - 50.0));
             let idx = planet.idx_at(px, py);
-            let biome = planet.biome[idx];
-            if !biome.is_water() && planet.biomass[idx] > 0.14 {
+            if planet.biome[idx].is_water() || planet.biomass[idx] <= 0.14 {
+                continue;
+            }
+            if centers.iter().all(|&(x, y)| {
+                SpatialGrid::wrapped_dx(px, x).powi(2) + (py - y).powi(2) > 70.0 * 70.0
+            }) {
+                centers.push((px, py));
+            }
+        }
+        if centers.is_empty() {
+            centers.push((GRID_W as f32 * 0.5, GRID_H as f32 * 0.5));
+        }
+        let per = count / centers.len();
+        let extra = count % centers.len();
+        for (bi, &(cx, cy)) in centers.iter().enumerate() {
+            let members = per + if bi < extra { 1 } else { 0 };
+            for _ in 0..members {
+                let mut px = cx;
+                let mut py = cy;
+                let mut biome = planet.biome[planet.idx_at(px, py)];
+                for _ in 0..24 {
+                    let angle = self.rng.gen_range(0.0..TAU);
+                    let radius = self.rng.gen_range(3.0..16.0);
+                    px = (cx + angle.cos() * radius).rem_euclid(GRID_W as f32);
+                    py = (cy + angle.sin() * radius).clamp(10.0, GRID_H as f32 - 10.0);
+                    let idx = planet.idx_at(px, py);
+                    biome = planet.biome[idx];
+                    if !biome.is_water() && planet.biomass[idx] > 0.10 {
+                        break;
+                    }
+                }
                 let lin = self.next_lineage;
                 self.next_lineage += 1;
                 let g = BeingGenome::random_for_biome(&mut self.rng, lin, biome);
@@ -1312,7 +1348,6 @@ impl BeingsWorld {
                     "Awakened with zero technology".to_string(),
                     None,
                 );
-                spawned += 1;
             }
         }
         self.recompute_stats();
@@ -4161,7 +4196,7 @@ impl BeingsWorld {
                 // date can complete. The roll is a deterministic hash of the
                 // stable ids and tick, so replaying a world is exact and the
                 // shared being RNG stream is not perturbed every tick.
-                let chance = (family_desire * 0.55 * dt_days).clamp(0.0, 0.60);
+                let chance = (family_desire * 1.20 * dt_days).clamp(0.0, 0.50);
                 let birth_parent_id = self.ids[i];
                 if self.roll_conception(birth_parent_id, partner, chance) {
                     if self.family.live_partner(birth_parent_id).is_none() {
@@ -4792,7 +4827,7 @@ impl BeingsWorld {
         let mind = self.autonomy.mind(idx)?;
         let mut best: Option<(u64, f32)> = None;
         for person in &mind.memory.people {
-            if person.id == 0 || person.id == id || person.affinity < 0.60 {
+            if person.id == 0 || person.id == id || person.affinity < 0.45 {
                 continue;
             }
             if self.family.live_partner(person.id).is_some() {
@@ -4810,7 +4845,7 @@ impl BeingsWorld {
                 continue;
             }
             // A bond must be mutual to become a real partnership.
-            if self.autonomy.bond_with(j, id) < 0.40 {
+            if self.autonomy.bond_with(j, id) < 0.25 {
                 continue;
             }
             if best.map_or(true, |(_, a)| person.affinity > a) {
@@ -4860,17 +4895,17 @@ impl BeingsWorld {
         // between people who are otherwise identical. The gateway is low: the
         // culture mostly changes how often conception is attempted, not
         // whether family life is conceivable at all.
-        if family_desire < 0.05 {
+        if family_desire < 0.0 {
             return None;
         }
         // Body condition: a hungry, sick, exhausted or traumatised person does
         // not conceive. These are hard gateways, not probabilities. A well-fed
         // adult can be at ~70% reserve after a day's work, so 65% is the floor.
-        if self.energy[idx] < self.max_energy[idx] * 0.65
-            || self.health[idx] < 0.55
-            || self.food_inv[idx] < 2.0
-            || self.morale[idx] < 0.35
-            || self.shock[idx] > 0.25
+        if self.energy[idx] < self.max_energy[idx] * 0.55
+            || self.health[idx] < 0.50
+            || self.food_inv[idx] < 1.0
+            || self.morale[idx] < 0.25
+            || self.shock[idx] > 0.30
         {
             return None;
         }
@@ -4907,9 +4942,9 @@ impl BeingsWorld {
         }
         // Both partners must be in reasonable condition and close enough to
         // actually be a couple, not two people on opposite sides of the map.
-        if self.energy[j] < self.max_energy[j] * 0.50
-            || self.health[j] < 0.50
-            || self.food_inv[j] < 1.0
+        if self.energy[j] < self.max_energy[j] * 0.40
+            || self.health[j] < 0.45
+            || self.food_inv[j] < 0.5
         {
             return None;
         }
@@ -4927,10 +4962,10 @@ impl BeingsWorld {
         let bond = self.autonomy.bond_with(idx, partner).clamp(0.0, 1.0);
         let mutual = self.autonomy.bond_with(j, id).clamp(0.0, 1.0);
         if self.family.live_partner(id).is_some() {
-            if bond < 0.20 || mutual < 0.15 {
+            if bond < 0.10 || mutual < 0.05 {
                 return None;
             }
-        } else if bond < 0.60 || mutual < 0.40 {
+        } else if bond < 0.35 || mutual < 0.20 {
             return None;
         }
         if !self.pregnancies.can_conceive(id, Some(partner), day) {
@@ -5054,7 +5089,7 @@ impl BeingsWorld {
                     m.memory
                         .people
                         .iter()
-                        .filter(|p| p.affinity >= 0.55)
+                        .filter(|p| p.affinity >= 0.40)
                         .map(|p| (p.id, p.affinity))
                         .collect()
                 })
@@ -5073,7 +5108,7 @@ impl BeingsWorld {
                 if dx * dx + dy * dy > 24.0 * 24.0 {
                     continue;
                 }
-                if self.autonomy.bond_with(j, id) < 0.40 {
+                if self.autonomy.bond_with(j, id) < 0.25 {
                     continue;
                 }
                 if !self.family.set_partner(id, partner_id, day) {

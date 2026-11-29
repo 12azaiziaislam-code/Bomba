@@ -2196,6 +2196,23 @@ impl CivilizationSystem {
             }
         }
 
+        // Recount members from the authoritative being rows. Births, deaths and
+        // migrations mutate `tribe_id` outside the join/leave increments, so a
+        // stale `member_count` could retire a settlement that is still alive
+        // (this happened once realistic births stopped adding bodies directly).
+        {
+            let mut counts: std::collections::BTreeMap<u32, usize> =
+                std::collections::BTreeMap::new();
+            for i in 0..beings.len() {
+                if let Some(tid) = beings.tribe_id[i] {
+                    *counts.entry(tid).or_insert(0) += 1;
+                }
+            }
+            for t in &mut self.tribes {
+                t.member_count = *counts.get(&t.id).unwrap_or(&0);
+            }
+        }
+
         // A vanished tribe must not leave phantom building reservations, but
         // it must leave evidence: every structure becomes a ruin and the
         // settlement is reported to the aftermath chronicle.
@@ -3311,8 +3328,8 @@ impl CivilizationSystem {
                 .map(|&m| beings.education_level[m])
                 .sum::<f32>()
                 / members.len() as f32;
-            let base_research_rate = (0.012
-                + scholars * 0.003
+            let base_research_rate = (0.026
+                + scholars * 0.004
                 + research_ctx.schools as f32 * 0.010
                 + research_ctx.universities as f32 * 0.015
                 + research_ctx.workshops as f32 * 0.002)
