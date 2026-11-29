@@ -41,6 +41,7 @@ pub mod society;
 pub mod solar_system;
 pub mod space;
 pub mod tech;
+pub mod trace;
 pub mod transport_tech;
 pub mod terrain_25d;
 pub mod underground;
