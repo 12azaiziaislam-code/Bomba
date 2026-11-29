@@ -2489,7 +2489,10 @@ mod tests {
     #[test]
     fn item_registry_is_loaded_from_validated_content() {
         let registry = ItemRegistry::new();
-        assert_eq!(registry.len(), 5);
+        assert!(
+            registry.len() >= 5,
+            "base goods must remain; mods may append more"
+        );
         assert_eq!(registry.get(ITEM_FOOD).name, "Food");
         assert_eq!(registry.get(ITEM_WOOD).class, ItemClass::RawMaterial);
         assert_eq!(registry.get(ITEM_TOOLS).class, ItemClass::Capital);

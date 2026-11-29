@@ -1,0 +1,18 @@
+[
+  {
+    "key": "clay",
+    "name": "Clay",
+    "class": "raw_material",
+    "base_price": 0.9,
+    "perishable": false,
+    "rarity": "common"
+  },
+  {
+    "key": "bricks",
+    "name": "Bricks",
+    "class": "manufactured",
+    "base_price": 2.2,
+    "perishable": false,
+    "rarity": "common"
+  }
+]

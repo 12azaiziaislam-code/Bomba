@@ -1,0 +1,15 @@
+[
+  {
+    "key": "kiln",
+    "name": "Kiln",
+    "category": "industry",
+    "cost": 22.0,
+    "build_days": 2.5,
+    "footprint": 2.0,
+    "home_capacity": 0,
+    "workplace_capacity": 2,
+    "upgrade_to": null,
+    "upgrade_cost": 0.0,
+    "tech": "masonry"
+  }
+]

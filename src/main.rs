@@ -145,7 +145,73 @@ fn configure_renderer(options: eframe::NativeOptions) -> eframe::NativeOptions {
 use eframe::egui;
 use ui::GenesisApp;
 
+/// Parse the small content CLI surface before any content is loaded:
+///
+/// * `--mods <dir>` (or `--mods=<dir>`) overrides the content-pack directory,
+///   equivalent to `GENESIS_MODS_DIR`.
+/// * `--content-report` prints the report and writes
+///   `genesis_content_report.txt`, then exits without starting the UI.
+fn configure_content_from_args() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let mut mods_dir: Option<String> = None;
+    let mut report_requested = false;
+    let mut index = 0;
+    while index < args.len() {
+        match args[index].as_str() {
+            "--mods" => match args.get(index + 1) {
+                Some(dir) => {
+                    mods_dir = Some(dir.clone());
+                    index += 1;
+                }
+                None => {
+                    eprintln!("--mods requires a directory path");
+                    std::process::exit(2);
+                }
+            },
+            "--content-report" => report_requested = true,
+            arg if arg.starts_with("--mods=") => {
+                mods_dir = Some(arg["--mods=".len()..].to_string());
+            }
+            _ => {}
+        }
+        index += 1;
+    }
+
+    if let Some(dir) = mods_dir {
+        match sim::defs::set_mods_dir(&dir) {
+            Ok(()) => startup_log(&format!("content: mods directory = {dir}")),
+            Err(path) => eprintln!(
+                "content: mods directory already set; ignoring --mods {} (active: {})",
+                dir,
+                path.display()
+            ),
+        }
+    }
+
+    if report_requested {
+        let report = sim::defs::content_report().to_string();
+        eprintln!("{report}");
+        let mut candidates = vec![std::path::PathBuf::from("genesis_content_report.txt")];
+        candidates.push(std::env::temp_dir().join("genesis_content_report.txt"));
+        let mut written = false;
+        for path in candidates {
+            if std::fs::write(&path, &report).is_ok() {
+                eprintln!("content report written to {}", path.display());
+                written = true;
+                break;
+            }
+        }
+        if !written {
+            eprintln!("content report could not be written to disk");
+        }
+        std::process::exit(0);
+    }
+}
+
 fn main() -> eframe::Result<()> {
+    // Content must be configured before the first `defs::content()` call.
+    configure_content_from_args();
+
     // GUI binaries have no visible stderr; persist any panic so a crash can be
     // diagnosed instead of the window simply vanishing.
     std::panic::set_hook(Box::new(|info| {

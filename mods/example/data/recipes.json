@@ -1,0 +1,12 @@
+[
+  {
+    "key": "fire_bricks",
+    "name": "Fire bricks",
+    "output": "bricks",
+    "output_qty": 2.0,
+    "inputs": [
+      { "good": "clay", "qty": 3.0 }
+    ],
+    "labor_days": 1.2
+  }
+]
