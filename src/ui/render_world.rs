@@ -3,11 +3,15 @@ use crate::sim::civilization::{
     Building, BuildingKind, CitizenRole, CivilizationSystem, CultureStyle, FurnitureKind,
     IndoorActivity, PublicEventKind, Room, TechEra, Tribe,
 };
+use crate::sim::courtship::{
+    dance_lean, dance_orbit, heart_pulse, seed_unit, BirthFlash, CourtingPair, CourtshipSystem,
+    PairKind,
+};
 use crate::sim::espionage::SpyState;
 use crate::sim::fauna::{FaunaState, FaunaWorld, Species};
 use crate::sim::hazards::HazardsSystem;
 use crate::sim::language::CommContext;
-use crate::sim::planet::{Biome, Planet, GRID_H, GRID_W};
+use crate::sim::planet::{Biome, BridgeSpan, CrossingKind, Planet, GRID_H, GRID_W};
 use crate::sim::Simulation;
 use crate::sim::space::{OffworldBldKind, SpaceProgram};
 use crate::sim::terrain_25d::{
@@ -19,8 +23,8 @@ use crate::ui::outfit_variants::{
     ClimateBand, DisasterOverlay, DisasterSample, OutfitVariant, Season,
 };
 use crate::ui::pixel_sprites::{
-    variant_hash, BuildingMaterial, BuildingOverlay, BuildingStage, GroundDetail, SpriteAtlas,
-    SpriteFrame, WealthTier,
+    variant_hash, BuildingMaterial, BuildingOverlay, BuildingStage, GroundDetail, ReactionEmote,
+    SpriteAtlas, SpriteFrame, WealthTier,
 };
 use eframe::egui::{self, Color32, Pos2, Rect, Stroke, Vec2};
 use std::cell::Cell;
@@ -183,6 +187,117 @@ pub fn agent_visible_count(total: usize, zoom: f32, fauna: bool) -> usize {
     }
 }
 
+// --- Courtship / birth animation level of detail --------------------------
+//
+// Courtship is rare (a handful of pairs at a time) but must stay legible when
+// the camera is close and never turn into noise when zoomed out:
+//
+// * Full   (>= 4.2 px/tile): dance figures, ring, rising hearts and sparkles.
+// * Marker (>= 0.9 px/tile): a pulsing heart/glow over the couple.
+// * Hidden (< 0.9):  nothing; the pair still exists in the simulation.
+pub const COURTSHIP_FULL_ZOOM: f32 = 4.2;
+pub const COURTSHIP_MARKER_ZOOM: f32 = 0.9;
+/// Concurrent pairs painted with the full dance.
+pub const COURTSHIP_FULL_PAIR_CAP: usize = 20;
+/// Concurrent pairs painted as heart markers.
+pub const COURTSHIP_MARKER_PAIR_CAP: usize = 48;
+pub const COURTSHIP_FULL_BURST_CAP: usize = 24;
+pub const COURTSHIP_MARKER_BURST_CAP: usize = 16;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CourtshipLod {
+    Hidden,
+    Marker,
+    Full,
+}
+
+impl CourtshipLod {
+    pub fn from_zoom(zoom: f32) -> Self {
+        if zoom >= COURTSHIP_FULL_ZOOM {
+            Self::Full
+        } else if zoom >= COURTSHIP_MARKER_ZOOM {
+            Self::Marker
+        } else {
+            Self::Hidden
+        }
+    }
+}
+
+/// Number of courting pairs painted for `total` candidates at `zoom`. Pure and
+/// deterministic so the per-frame budget is testable without a painter.
+pub fn courtship_visible_count(total: usize, zoom: f32) -> usize {
+    let cap = match CourtshipLod::from_zoom(zoom) {
+        CourtshipLod::Hidden => return 0,
+        CourtshipLod::Marker => COURTSHIP_MARKER_PAIR_CAP,
+        CourtshipLod::Full => COURTSHIP_FULL_PAIR_CAP,
+    };
+    if total <= cap {
+        total
+    } else {
+        total.div_ceil(subsample_stride(total, cap))
+    }
+}
+
+pub fn courtship_burst_cap(zoom: f32) -> usize {
+    match CourtshipLod::from_zoom(zoom) {
+        CourtshipLod::Hidden => 0,
+        CourtshipLod::Marker => COURTSHIP_MARKER_BURST_CAP,
+        CourtshipLod::Full => COURTSHIP_FULL_BURST_CAP,
+    }
+}
+
+// --- Crowd accents ---------------------------------------------------------
+//
+// Emotes and spoken words are accents on top of the crowd, not wallpaper. At
+// 2,000+ citizens any per-citizen overlay turns into a white block of
+// overlapping badges, so both are hard-capped, prioritised and collision
+// checked. Emotes also need enough pixels to read.
+
+/// Absolute per-frame emote budget. The selected citizen always gets a slot.
+pub const MAX_EMOTES: usize = 24;
+/// Absolute per-frame spoken-word label budget.
+pub const MAX_WORD_LABELS: usize = 8;
+/// Below this zoom an emote badge is smaller than a readable glyph.
+pub const EMOTE_MIN_ZOOM: f32 = 12.0;
+/// Spoken words only appear at true close-up, where the label fits a person.
+pub const WORD_LABEL_MIN_ZOOM: f32 = 26.0;
+/// Words are only interesting near the camera focus, not across the map.
+const WORD_LABEL_FOCUS_PX: f32 = 220.0;
+
+/// How many of `count` emote candidates may be drawn this frame.
+pub fn emote_budget(count: usize) -> usize {
+    count.min(MAX_EMOTES)
+}
+
+/// Simple screen-space collision rejection for labels/emotes. A candidate is
+/// accepted only when it does not touch anything already placed.
+pub fn label_rect_is_clear(occupied: &[Rect], candidate: Rect) -> bool {
+    !occupied
+        .iter()
+        .any(|r| r.expand(1.0).intersects(candidate.expand(1.0)))
+}
+
+/// Score used to pick the few emotes that survive the cap: the selected
+/// citizen wins, then important/urgent reactions, then how recently the emote
+/// started (`timer` is remaining seconds, so longer means fresher).
+pub fn emote_priority(emote: ReactionEmote, timer: f32, selected: bool) -> f32 {
+    if selected {
+        return 10_000.0;
+    }
+    let importance = match emote {
+        ReactionEmote::Alert => 5.0,
+        ReactionEmote::Discovery => 4.0,
+        ReactionEmote::Sick => 4.0,
+        ReactionEmote::Love => 3.0,
+        ReactionEmote::Trade => 2.5,
+        ReactionEmote::Build => 2.0,
+        ReactionEmote::Harvest => 1.5,
+        ReactionEmote::Study => 1.0,
+        ReactionEmote::None => 0.0,
+    };
+    importance * 100.0 + timer.clamp(0.0, 10.0) * 5.0
+}
+
 /// Mirror a packed-sheet sub-rect in place. Layered sprites share one texture,
 /// so the full-texture `UV_FLIP_X` rect would sample the whole atlas instead
 /// of the citizen's own cell.
@@ -310,6 +425,9 @@ pub mod sprite_tiles {
     pub const TREE: Vec2 = Vec2::new(1.45, 1.80);
     /// Ground cover (flowers, tufts, rocks) - a fraction of a tile.
     pub const GROUND_DETAIL: Vec2 = Vec2::new(0.55, 0.69);
+    /// Deep-zoom ground cover. Smaller than [`GROUND_DETAIL`] so 1-3 sprites
+    /// per tile mask the 2x2-texel ground grid without carpeting the scene.
+    pub const GROUND_DETAIL_DENSE: Vec2 = Vec2::new(0.30, 0.36);
     /// Standing citizen, ~1.32 tiles tall so doors and paths line up.
     pub const CITIZEN: Vec2 = Vec2::new(0.95, 1.32);
     /// Quadruped/bird silhouette, wider than tall.
@@ -320,7 +438,8 @@ pub mod sprite_tiles {
     pub const ROCKET: Vec2 = Vec2::new(1.10, 1.65);
     /// Offworld colonist in a suit.
     pub const COLONIST: Vec2 = Vec2::new(0.72, 1.05);
-    /// Emote / speech icon above a sprite's head.
+    /// Emote / speech icon above a sprite's head. Kept for other call-sites;
+    /// citizen emotes use the compact screen-space badge below instead.
     pub const EMOTE: Vec2 = Vec2::new(0.42, 0.42);
     /// Radius of a covert-agent marker, in tiles.
     pub const SPY_MARKER: f32 = 0.42;
@@ -558,6 +677,10 @@ pub fn draw_trees(
     view_rect: Rect,
     zoom: f32,
 ) {
+    // Bridges/fords are map infrastructure, not village decoration: they are
+    // visible at every zoom and are drawn before the tree pass so trees never
+    // cover a deck.
+    draw_bridges(painter, planet, map_rect, view_rect, zoom);
     if zoom < 4.5 {
         return;
     }
@@ -688,8 +811,146 @@ fn repaint_world_in_front(
     }
 }
 
+/// Zoom at which the 2x2-texel ground texture is magnified enough that a tile
+/// reads as a flat block. From here on ground cover switches from sparse
+/// decoration to a bounded per-tile carpet that masks the texel grid.
+pub const DENSE_GROUND_DETAIL_ZOOM: f32 = 12.0;
+/// Hard cap on ground-detail sprites per visible land tile.
+pub const DENSE_GROUND_DETAIL_MAX: usize = 3;
+
+/// Muted tint for dense cover: the ground must not out-shout citizens and
+/// buildings, so these sprites blend ~22% into the terrain.
+fn dense_detail_tint() -> Color32 {
+    Color32::from_rgba_unmultiplied(210, 218, 202, 198)
+}
+
+#[inline]
+fn detail_hash(tx: usize, ty: usize) -> u64 {
+    (tx as u64).wrapping_mul(83492791) ^ (ty as u64).wrapping_mul(2971215073)
+}
+
+/// Deterministic number of ground-detail sprites for one tile. Sparse mode
+/// keeps the old occasional decoration; dense mode emits 1..=3 per tile.
+#[inline]
+pub fn ground_detail_count(tx: usize, ty: usize, dense: bool) -> usize {
+    let h = detail_hash(tx, ty);
+    if dense {
+        1 + (h % DENSE_GROUND_DETAIL_MAX as u64) as usize
+    } else if h % 100 < 6 {
+        1
+    } else {
+        0
+    }
+}
+
+/// Low, ground-hugging detail kinds for the dense close-zoom layer. Landmarks
+/// (cacti, big shrubs, flowers) stay in the sparse layer so a tile does not
+/// turn into a field of them when zoomed in.
+fn dense_detail_kind(b: Biome, h: u64) -> GroundDetail {
+    match b {
+        Biome::Grassland | Biome::Forest => match h % 6 {
+            0 | 3 => GroundDetail::GrassTuftA,
+            1 | 4 => GroundDetail::GrassTuftB,
+            2 => GroundDetail::GrassLush,
+            _ => GroundDetail::GrassDry,
+        },
+        Biome::Taiga => match h % 3 {
+            0 => GroundDetail::GrassTuftB,
+            1 => GroundDetail::GrassLush,
+            _ => GroundDetail::RockMossy,
+        },
+        Biome::Savanna => match h % 4 {
+            0 | 2 => GroundDetail::GrassDry,
+            1 => GroundDetail::GrassTuftA,
+            _ => GroundDetail::RockSmall,
+        },
+        Biome::Desert => match h % 5 {
+            0 => GroundDetail::DesertShrub,
+            _ => GroundDetail::RockSmall,
+        },
+        Biome::Beach => GroundDetail::RockSmall,
+        Biome::Mountain | Biome::SnowPeak => match h % 3 {
+            0 => GroundDetail::RockMossy,
+            _ => GroundDetail::RockSmall,
+        },
+        Biome::Tundra => match h % 3 {
+            0 => GroundDetail::GrassDry,
+            _ => GroundDetail::RockSmall,
+        },
+        _ => GroundDetail::GrassTuftA,
+    }
+}
+
+/// Kind of detail a sparse (far/mid zoom) tile would show, or `None` where
+/// ground cover should be suppressed (open water).
+fn sparse_detail_kind(planet: &Planet, idx: usize, b: Biome, h: u64) -> Option<GroundDetail> {
+    if b == Biome::DeepOcean || b == Biome::ShallowWater {
+        return None;
+    }
+    if planet.river[idx] || planet.standing_water[idx] > 0.20 {
+        return Some(if planet.soil_moisture[idx] > 0.55 {
+            GroundDetail::LilyPad
+        } else {
+            GroundDetail::Reeds
+        });
+    }
+    Some(match b {
+        Biome::Forest | Biome::Grassland => {
+            if planet.temp[idx] > 5.0 && planet.rainfall[idx] > 0.22 {
+                match h % 4 {
+                    0 => GroundDetail::FlowersRed,
+                    1 => GroundDetail::FlowersBlue,
+                    2 => GroundDetail::FlowersYellow,
+                    _ => GroundDetail::FlowersWhite,
+                }
+            } else if planet.soil_moisture[idx] > 0.35 {
+                if h % 2 == 0 {
+                    GroundDetail::GrassTuftA
+                } else {
+                    GroundDetail::GrassLush
+                }
+            } else {
+                GroundDetail::GrassDry
+            }
+        }
+        Biome::Savanna => {
+            if planet.rainfall[idx] > 0.42 {
+                GroundDetail::FlowersYellow
+            } else {
+                GroundDetail::GrassDry
+            }
+        }
+        Biome::Taiga => {
+            if h % 3 == 0 {
+                GroundDetail::MushroomRed
+            } else if planet.temp[idx] < 2.0 {
+                GroundDetail::GrassDry
+            } else {
+                GroundDetail::GrassTuftB
+            }
+        }
+        Biome::Desert => {
+            if h % 3 == 0 {
+                GroundDetail::Cactus
+            } else {
+                GroundDetail::DesertShrub
+            }
+        }
+        Biome::Mountain | Biome::Tundra | Biome::SnowPeak => {
+            if h % 2 == 0 {
+                GroundDetail::RockSmall
+            } else {
+                GroundDetail::RockMossy
+            }
+        }
+        _ => GroundDetail::GrassTuftA,
+    })
+}
+
 /// Sparse, cheap ground cover. It samples the real biome/moisture/temperature
 /// fields and only emits one tiny quad for a small fraction of visible tiles.
+/// At close zoom it switches to a bounded 1-3 sprites per tile so the 2x2
+/// texel ground reads as ground instead of a checkerboard.
 fn draw_ground_details(
     painter: &egui::Painter,
     atlas: &SpriteAtlas,
@@ -704,8 +965,18 @@ fn draw_ground_details(
     if zoom < 6.0 {
         return;
     }
+    let dense = zoom >= DENSE_GROUND_DETAIL_ZOOM;
     // Ground cover is part of the map, so it scales exactly with the tile.
-    let detail_tiles = sprite_tiles::GROUND_DETAIL;
+    let detail_tiles = if dense {
+        sprite_tiles::GROUND_DETAIL_DENSE
+    } else {
+        sprite_tiles::GROUND_DETAIL
+    };
+    let tint = if dense {
+        dense_detail_tint()
+    } else {
+        Color32::WHITE
+    };
     for ty in min_ty..=max_ty {
         let row = ty * GRID_W;
         for tx in min_tx..=max_tx {
@@ -714,87 +985,351 @@ fn draw_ground_details(
                 continue;
             }
             let b = planet.biome[idx];
-            let h =
-                ((tx as u64).wrapping_mul(83492791) ^ (ty as u64).wrapping_mul(2971215073)) & 127;
-            let threshold = match b {
-                Biome::Grassland | Biome::Forest => 6,
-                Biome::Savanna | Biome::Taiga => 3,
-                Biome::Desert => 2,
-                Biome::Mountain | Biome::Tundra => 3,
-                _ => 0,
-            };
-            if h as u32 % 100 >= threshold {
+            let h = detail_hash(tx, ty);
+            let count = ground_detail_count(tx, ty, dense);
+            if count == 0 {
                 continue;
             }
-            let detail = if planet.river[idx] || planet.standing_water[idx] > 0.20 {
-                if b == Biome::DeepOcean || b == Biome::ShallowWater {
-                    continue;
-                }
-                if planet.soil_moisture[idx] > 0.55 {
-                    GroundDetail::LilyPad
+            // Dense cover stays on dry, open ground: wetlands and rivers keep
+            // their reeds/lilies from the sparse layer only.
+            let wet = planet.river[idx] || planet.standing_water[idx] > 0.20;
+            if dense && (b.is_water() || wet) {
+                continue;
+            }
+            for k in 0..count {
+                let hk = h.wrapping_add((k as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15));
+                let detail = if dense {
+                    dense_detail_kind(b, hk)
                 } else {
-                    GroundDetail::Reeds
-                }
-            } else {
-                match b {
-                    Biome::Forest | Biome::Grassland => {
-                        if planet.temp[idx] > 5.0 && planet.rainfall[idx] > 0.22 {
-                            match h % 4 {
-                                0 => GroundDetail::FlowersRed,
-                                1 => GroundDetail::FlowersBlue,
-                                2 => GroundDetail::FlowersYellow,
-                                _ => GroundDetail::FlowersWhite,
-                            }
-                        } else if planet.soil_moisture[idx] > 0.35 {
-                            if h % 2 == 0 {
-                                GroundDetail::GrassTuftA
-                            } else {
-                                GroundDetail::GrassLush
-                            }
-                        } else {
-                            GroundDetail::GrassDry
-                        }
+                    match sparse_detail_kind(planet, idx, b, hk) {
+                        Some(d) => d,
+                        None => continue,
                     }
-                    Biome::Savanna => {
-                        if planet.rainfall[idx] > 0.42 {
-                            GroundDetail::FlowersYellow
-                        } else {
-                            GroundDetail::GrassDry
-                        }
-                    }
-                    Biome::Taiga => {
-                        if h % 3 == 0 {
-                            GroundDetail::MushroomRed
-                        } else if planet.temp[idx] < 2.0 {
-                            GroundDetail::GrassDry
-                        } else {
-                            GroundDetail::GrassTuftB
-                        }
-                    }
-                    Biome::Desert => {
-                        if h % 3 == 0 {
-                            GroundDetail::Cactus
-                        } else {
-                            GroundDetail::DesertShrub
-                        }
-                    }
-                    Biome::Mountain | Biome::Tundra | Biome::SnowPeak => {
-                        if h % 2 == 0 {
-                            GroundDetail::RockSmall
-                        } else {
-                            GroundDetail::RockMossy
-                        }
-                    }
-                    _ => GroundDetail::GrassTuftA,
-                }
-            };
-            let ox = (((h >> 3) % 3) as f32 - 1.0) * 0.22;
-            let oy = (((h >> 5) % 3) as f32 - 1.0) * 0.18;
-            let ground = Pos2::new(tx as f32 + 0.5 + ox, ty as f32 + 0.72 + oy);
-            let frame = atlas.ground_detail(detail);
-            let rect = tile_sprite_rect(map_rect, ground, detail_tiles, zoom);
-            painter.image(frame.texture.id(), rect, frame.uv, Color32::WHITE);
+                };
+                let spread = if dense { 0.17 } else { 0.11 };
+                let ox = (((hk >> 3) % 5) as f32 - 2.0) * spread;
+                let oy = (((hk >> 6) % 5) as f32 - 2.0) * spread;
+                let base_y = if dense { 0.58 } else { 0.72 };
+                let ground = Pos2::new(tx as f32 + 0.5 + ox, ty as f32 + base_y + oy);
+                let frame = atlas.ground_detail(detail);
+                let rect = tile_sprite_rect(map_rect, ground, detail_tiles, zoom);
+                painter.image(frame.texture.id(), rect, frame.uv, tint);
+            }
         }
+    }
+}
+
+/// Screen geometry of one bridge/ford span. Everything is expressed in
+/// `tiles * zoom`, so the structure grows and shrinks exactly with the camera.
+#[derive(Clone, Debug, PartialEq)]
+pub struct BridgeGeometry {
+    pub a: Pos2,
+    pub b: Pos2,
+    pub dir: Vec2,
+    pub perp: Vec2,
+    pub half_width: f32,
+    pub deck: [Pos2; 4],
+    pub rail_left: [Pos2; 2],
+    pub rail_right: [Pos2; 2],
+    pub piers: Vec<Pos2>,
+    pub length_tiles: f32,
+}
+
+/// Pure, deterministic bridge geometry for a given span, map rectangle and
+/// zoom. No frame time or RNG enters this function, which is what makes the
+/// world-space bridge layer reproducible between frames and reloads.
+pub fn bridge_screen_geometry(
+    span: &BridgeSpan,
+    map_rect: Rect,
+    zoom: f32,
+) -> BridgeGeometry {
+    bridge_screen_geometry_shifted(span, map_rect, zoom, 0.0)
+}
+
+fn bridge_screen_geometry_shifted(
+    span: &BridgeSpan,
+    map_rect: Rect,
+    zoom: f32,
+    x_shift_px: f32,
+) -> BridgeGeometry {
+    let world_w = GRID_W as f32;
+    let ax = span.ax.rem_euclid(world_w);
+    let mut bx = span.bx.rem_euclid(world_w);
+    let half_world = world_w * 0.5;
+    if bx - ax > half_world {
+        bx -= world_w;
+    } else if ax - bx > half_world {
+        bx += world_w;
+    }
+    let a = Pos2::new(
+        map_rect.left() + ax * zoom + x_shift_px,
+        map_rect.top() + span.ay * zoom,
+    );
+    let b = Pos2::new(
+        map_rect.left() + bx * zoom + x_shift_px,
+        map_rect.top() + span.by * zoom,
+    );
+    let delta = b - a;
+    let len_px = delta.length().max(0.0001);
+    let dir = delta / len_px;
+    let perp = Vec2::new(-dir.y, dir.x);
+
+    let width_tiles = match span.kind {
+        CrossingKind::Ford => span.surface_kind().width_tiles().max(1.4),
+        _ => span.surface_kind().width_tiles().max(1.8),
+    };
+    let half_width = (width_tiles * 0.5 * zoom).max(0.65);
+    let deck = [
+        a + perp * half_width,
+        a - perp * half_width,
+        b - perp * half_width,
+        b + perp * half_width,
+    ];
+    let rail = half_width + (zoom * 0.10).clamp(0.4, 1.6);
+    let rail_left = [a + perp * rail, b + perp * rail];
+    let rail_right = [a - perp * rail, b - perp * rail];
+
+    let spacing = match span.kind {
+        CrossingKind::Ford => 1.1,
+        CrossingKind::LogBridge => 1.6,
+        CrossingKind::StoneBridge => 2.2,
+        CrossingKind::SteelBridge => 3.4,
+        CrossingKind::None => 2.4,
+    };
+    let interior = span.length_tiles().max(0.0);
+    let count = ((interior / spacing).floor() as usize).clamp(0, 24);
+    let mut piers = Vec::with_capacity(count);
+    for i in 1..=count {
+        let t = i as f32 / (count + 1) as f32;
+        piers.push(a + delta * t);
+    }
+
+    BridgeGeometry {
+        a,
+        b,
+        dir,
+        perp,
+        half_width,
+        deck,
+        rail_left,
+        rail_right,
+        piers,
+        length_tiles: interior,
+    }
+}
+
+/// Draw every bridge/ford spanning the visible map. Spans are bounded, so the
+/// pass cost is independent of the number of road tiles, and a span is only
+/// detailed when it intersects the view.
+pub fn draw_bridges(
+    painter: &egui::Painter,
+    planet: &Planet,
+    map_rect: Rect,
+    view_rect: Rect,
+    zoom: f32,
+) {
+    if planet.bridges.is_empty() || zoom <= 0.0 {
+        return;
+    }
+    let map_w_px = GRID_W as f32 * zoom;
+    let view = view_rect.expand(8.0);
+    for span in &planet.bridges {
+        if !span.kind.is_crossing() {
+            continue;
+        }
+        // A corrupt/absurd span must not produce a map-crossing diagonal.
+        if !span.ax.is_finite()
+            || !span.ay.is_finite()
+            || !span.bx.is_finite()
+            || !span.by.is_finite()
+            || span.length_tiles() > 64.0
+        {
+            continue;
+        }
+        // Draw the primary copy and the wrap copies. Only the copy that
+        // intersects the view emits geometry, so seam bridges stay seamless.
+        for &shift in &[0.0f32, -map_w_px, map_w_px] {
+            let g = bridge_screen_geometry_shifted(span, map_rect, zoom, shift);
+            let bounds = Rect::from_two_pos(g.a, g.b).expand(g.half_width + 4.0);
+            if !view.intersects(bounds) {
+                continue;
+            }
+            draw_bridge_geometry(painter, span, &g, zoom);
+        }
+    }
+}
+
+fn draw_bridge_geometry(
+    painter: &egui::Painter,
+    span: &BridgeSpan,
+    g: &BridgeGeometry,
+    zoom: f32,
+) {
+    let edge_w = (zoom * 0.09).clamp(0.7, 2.0);
+    let rail_w = (zoom * 0.075).clamp(0.7, 2.0);
+
+    if span.kind == CrossingKind::Ford {
+        // A translucent wet band plus exposed stepping stones. The terrain
+        // texture already tints the tiles pale; this makes the passage legible
+        // at close zoom without pretending it is a deck.
+        painter.add(egui::Shape::convex_polygon(
+            g.deck.to_vec(),
+            Color32::from_rgba_unmultiplied(126, 186, 208, 86),
+            Stroke::new(edge_w * 0.5, Color32::from_rgba_unmultiplied(96, 150, 176, 120)),
+        ));
+        let stone = (zoom * 0.20).clamp(0.8, 3.6);
+        for p in &g.piers {
+            painter.circle_filled(*p, stone, Color32::from_rgb(112, 116, 106));
+            painter.circle_filled(
+                *p + Vec2::new(-stone * 0.28, -stone * 0.22),
+                stone * 0.48,
+                Color32::from_rgb(174, 180, 164),
+            );
+        }
+        return;
+    }
+
+    let (deck, edge, rail_col, support) = match span.kind {
+        CrossingKind::LogBridge => (
+            Color32::from_rgb(116, 82, 50),
+            Color32::from_rgb(62, 42, 26),
+            Color32::from_rgb(86, 58, 34),
+            Color32::from_rgb(58, 40, 24),
+        ),
+        CrossingKind::StoneBridge => (
+            Color32::from_rgb(150, 146, 136),
+            Color32::from_rgb(78, 76, 70),
+            Color32::from_rgb(122, 118, 108),
+            Color32::from_rgb(96, 94, 88),
+        ),
+        CrossingKind::SteelBridge => (
+            Color32::from_rgb(88, 94, 100),
+            Color32::from_rgb(42, 46, 52),
+            Color32::from_rgb(58, 64, 70),
+            Color32::from_rgb(52, 56, 62),
+        ),
+        CrossingKind::Ford | CrossingKind::None => (
+            Color32::from_rgb(116, 82, 50),
+            Color32::from_rgb(62, 42, 26),
+            Color32::from_rgb(86, 58, 34),
+            Color32::from_rgb(58, 40, 24),
+        ),
+    };
+
+    // Water shadow under the deck gives the structure a little volume.
+    let shadow = g.deck.map(|p| p + Vec2::new(zoom * 0.10, zoom * 0.18));
+    painter.add(egui::Shape::convex_polygon(
+        shadow.to_vec(),
+        Color32::from_black_alpha(48),
+        Stroke::NONE,
+    ));
+
+    // Supports/piers: transverse bars under the deck. Painted before the deck
+    // so their tips read as abutments on both sides.
+    let support_w = match span.kind {
+        CrossingKind::SteelBridge => (zoom * 0.16).clamp(1.0, 3.4),
+        CrossingKind::StoneBridge => (zoom * 0.22).clamp(1.0, 4.0),
+        _ => (zoom * 0.18).clamp(1.0, 3.2),
+    };
+    for p in &g.piers {
+        let reach = g.half_width * 1.08;
+        painter.line_segment(
+            [*p + g.perp * reach, *p - g.perp * reach],
+            Stroke::new(support_w, support),
+        );
+    }
+    // Bank abutments.
+    for &end in &[g.a, g.b] {
+        painter.line_segment(
+            [
+                end + g.perp * (g.half_width * 1.16),
+                end - g.perp * (g.half_width * 1.16),
+            ],
+            Stroke::new(support_w * 1.15, support),
+        );
+    }
+
+    painter.add(egui::Shape::convex_polygon(
+        g.deck.to_vec(),
+        deck,
+        Stroke::new(edge_w, edge),
+    ));
+
+    // Railings run outside the deck on both sides.
+    painter.line_segment(
+        [g.rail_left[0], g.rail_left[1]],
+        Stroke::new(rail_w, rail_col),
+    );
+    painter.line_segment(
+        [g.rail_right[0], g.rail_right[1]],
+        Stroke::new(rail_w, rail_col),
+    );
+
+    if zoom < 2.6 {
+        return;
+    }
+    match span.kind {
+        CrossingKind::LogBridge => {
+            // Cross planks.
+            let planks = ((g.length_tiles / 0.55).floor() as usize).clamp(1, 48);
+            let plank_w = (zoom * 0.045).clamp(0.5, 1.2);
+            for i in 1..planks {
+                let t = i as f32 / planks as f32;
+                let c = g.a + (g.b - g.a) * t;
+                painter.line_segment(
+                    [
+                        c + g.perp * (g.half_width * 0.92),
+                        c - g.perp * (g.half_width * 0.92),
+                    ],
+                    Stroke::new(plank_w, edge),
+                );
+            }
+        }
+        CrossingKind::StoneBridge => {
+            // Masonry seams and a lighter parapet highlight.
+            let seams = ((g.length_tiles / 1.8).floor() as usize).clamp(1, 16);
+            for i in 1..seams {
+                let t = i as f32 / seams as f32;
+                let c = g.a + (g.b - g.a) * t;
+                painter.line_segment(
+                    [
+                        c + g.perp * (g.half_width * 0.88),
+                        c - g.perp * (g.half_width * 0.88),
+                    ],
+                    Stroke::new((zoom * 0.04).clamp(0.5, 1.0), edge),
+                );
+            }
+        }
+        CrossingKind::SteelBridge => {
+            // Truss diagonals between the railings.
+            let bays = ((g.length_tiles / 1.5).floor() as usize).clamp(1, 24);
+            let truss_w = (zoom * 0.045).clamp(0.5, 1.2);
+            for i in 0..bays {
+                let t0 = i as f32 / bays as f32;
+                let t1 = (i + 1) as f32 / bays as f32;
+                let p0 = g.a + (g.b - g.a) * t0;
+                let p1 = g.a + (g.b - g.a) * t1;
+                painter.line_segment(
+                    [
+                        p0 + g.perp * (g.half_width * 0.96),
+                        p1 - g.perp * (g.half_width * 0.96),
+                    ],
+                    Stroke::new(truss_w, rail_col),
+                );
+            }
+        }
+        CrossingKind::Ford | CrossingKind::None => {}
+    }
+
+    // A subtle deck highlight follows the upstream rail at close zoom.
+    if zoom >= 4.0 {
+        painter.line_segment(
+            [
+                g.rail_left[0] + Vec2::new(0.0, rail_w * 0.6),
+                g.rail_left[1] + Vec2::new(0.0, rail_w * 0.6),
+            ],
+            Stroke::new((rail_w * 0.5).max(0.4), Color32::from_rgba_unmultiplied(255, 255, 255, 38)),
+        );
     }
 }
 
@@ -961,10 +1496,11 @@ pub fn draw_terrain_25d(
         let cell = Rect::from_min_size(Pos2::new(x0, y0), Vec2::splat(tile_px));
 
         // Top surface: translucent black/white relief tint. The texture keeps
-        // its pixel-art detail; the tint only communicates slope lighting.
+        // its pixel-art detail; the tint only communicates slope lighting and
+        // is capped so ground relief never out-contrasts buildings/citizens.
         let delta = (col.top_light - 1.0).clamp(-0.6, 0.6);
         if delta.abs() > 0.012 {
-            let alpha = (delta.abs() * 78.0).clamp(2.0, 46.0) as u8;
+            let alpha = (delta.abs() * 62.0).clamp(2.0, 32.0) as u8;
             let tint = if delta >= 0.0 {
                 Color32::from_rgba_unmultiplied(255, 250, 232, alpha)
             } else {
@@ -3088,9 +3624,9 @@ pub fn draw_villages_and_buildings(
         }
 
         let badge = if t.has_launchpad {
-            format!("🚀 {} (E{}•{})", t.name, t.era as usize, t.member_count)
+            format!("ðŸš€ {} (E{}â€¢{})", t.name, t.era as usize, t.member_count)
         } else {
-            format!("{} (E{}•{})", t.name, t.era as usize, t.member_count)
+            format!("{} (E{}â€¢{})", t.name, t.era as usize, t.member_count)
         };
         painter.text(
             pos - Vec2::new(0.0, (zoom * 2.4).clamp(12.0, 26.0)),
@@ -3345,7 +3881,7 @@ pub fn draw_building_interiors(
     painter.text(
         ground.left_top() + Vec2::new(3.0, -11.0),
         egui::Align2::LEFT_BOTTOM,
-        format!("{:?} · {} inside", b.kind, occupants.len()),
+        format!("{:?} Â· {} inside", b.kind, occupants.len()),
         egui::FontId::proportional(11.0),
         Color32::from_rgb(238, 224, 198),
     );
@@ -3406,7 +3942,7 @@ pub fn draw_public_life(
                 pos - Vec2::new(0.0, radius + 3.0),
                 egui::Align2::CENTER_BOTTOM,
                 format!(
-                    "{} {} ({}·{:.0}%)",
+                    "{} {} ({}Â·{:.0}%)",
                     event.kind.icon(),
                     event.kind.name(),
                     event.attendees,
@@ -3459,7 +3995,7 @@ pub fn draw_infiltration_agents(
             painter.text(
                 pos - Vec2::new(0.0, r + 3.0),
                 egui::Align2::CENTER_BOTTOM,
-                format!("🕵 {}", agent.name),
+                format!("ðŸ•µ {}", agent.name),
                 egui::FontId::proportional(9.0),
                 col,
             );
@@ -3511,7 +4047,7 @@ pub fn draw_earth_liftoffs(
         painter.text(
             pos + Vec2::new(sz.x * 0.7, 0.0),
             egui::Align2::LEFT_CENTER,
-            format!("🚀 -> {}", lo.target_name),
+            format!("ðŸš€ -> {}", lo.target_name),
             egui::FontId::proportional(10.0),
             Color32::from_rgb(255, 225, 120),
         );
@@ -3583,28 +4119,38 @@ pub fn draw_wildlife(
 
         if !sprite_mode {
             // LOD marker: still tile-proportional, with a 1 px raster guard.
-            let (col, radius_tiles) = match sp {
-                Species::Deer => (Color32::from_rgb(205, 155, 92), 0.30),
-                Species::Bison => (Color32::from_rgb(138, 92, 56), 0.38),
-                Species::Boar => (Color32::from_rgb(156, 102, 82), 0.28),
-                Species::Wolf => (Color32::from_rgb(190, 200, 215), 0.32),
-                Species::Bear => (Color32::from_rgb(112, 68, 42), 0.40),
-                Species::Eagle => (Color32::from_rgb(240, 225, 180), 0.28),
-                Species::Fish => (Color32::from_rgb(90, 220, 235), 0.24),
-            };
+            let (rgb, radius_tiles) = sp.lod_marker();
+            let col = Color32::from_rgb(rgb[0], rgb[1], rgb[2]);
             let r = (radius_tiles * zoom).max(MIN_MARKER_PX);
             painter.circle_filled(pos, r * age_scale, col);
         } else {
-            let frame = ((anim_time * 7.0 + fauna.ids[i] as f32 * 0.37) as usize) % 2;
+            // Gait phase is simulation-owned and only advances with actual
+            // displacement, so a standing animal holds a neutral pose instead
+            // of marching in place.
+            let moving = fauna.moving[i];
+            let frame = if moving && fauna.walk_phase[i].sin() < 0.0 {
+                1
+            } else {
+                0
+            };
             let tex = atlas.wildlife_tex(sp, frame);
-            let uv = if fauna.vx[i] < 0.0 {
+            // Facing comes from the simulation's smoothed heading with
+            // hysteresis, never from a per-frame velocity sign test.
+            let uv = if fauna.facing[i] < 0 {
                 UV_FLIP_X
             } else {
                 UV_NORMAL
             };
+            // Resting animals bob very slightly instead of rotating.
+            let bob = if moving {
+                0.0
+            } else {
+                let phase = anim_time * 1.7 + fauna.ids[i] as f32 * 0.61;
+                (phase.sin() * 0.03).clamp(-0.03, 0.03)
+            };
             // Feet sit on the animal's ground point; the shadow marks contact
             // so a light-furred animal never looks like it hovers.
-            let rect = ground_anchored_rect(pos, draw_tiles, 0.0, zoom);
+            let rect = ground_anchored_rect(pos, draw_tiles, bob, zoom);
             contact_shadow(painter, pos, draw_tiles, zoom, 42);
             painter.image(tex.id(), rect, uv, Color32::WHITE);
 
@@ -3724,6 +4270,637 @@ impl BuildingOccluders {
     }
 }
 
+// --- Courtship / birth painting -------------------------------------------
+//
+// Everything here is built from painter primitives (circles, rounded rects,
+// polygons) so the sequence needs no atlas entries. Sizes are expressed in
+// tiles or in `zoom` multiples, matching the rest of the world renderer, and
+// all motion is a pure function of `anim_time` and the pair's seed.
+
+fn courtship_tint(kind: PairKind) -> Color32 {
+    match kind {
+        PairKind::Human => Color32::from_rgb(234, 178, 138),
+        PairKind::Animal(sp) => match sp {
+            Species::Deer => Color32::from_rgb(205, 155, 92),
+            Species::Bison => Color32::from_rgb(138, 92, 56),
+            Species::Boar => Color32::from_rgb(156, 102, 82),
+            Species::Wolf => Color32::from_rgb(190, 200, 215),
+            Species::Bear => Color32::from_rgb(112, 68, 42),
+            Species::Eagle => Color32::from_rgb(240, 225, 180),
+            Species::Fish => Color32::from_rgb(90, 220, 235),
+            Species::Hare => Color32::from_rgb(214, 198, 168),
+            Species::Elk => Color32::from_rgb(158, 118, 74),
+            Species::Fox => Color32::from_rgb(232, 138, 66),
+            Species::Cougar => Color32::from_rgb(206, 168, 112),
+            Species::Vulture => Color32::from_rgb(132, 106, 88),
+            Species::Seal => Color32::from_rgb(150, 164, 176),
+            Species::Crab => Color32::from_rgb(226, 104, 72),
+        },
+    }
+}
+
+fn hair_tint(kind: PairKind, seed: u32) -> Color32 {
+    let d = seed_unit(seed, 61);
+    match kind {
+        PairKind::Human => {
+            let v = (62.0 + d * 90.0) as u8;
+            Color32::from_rgb(v.saturating_add(24), v, v.saturating_sub(14))
+        }
+        PairKind::Animal(_) => {
+            let base = courtship_tint(kind);
+            Color32::from_rgb(
+                base.r().saturating_sub(30),
+                base.g().saturating_sub(30),
+                base.b().saturating_sub(30),
+            )
+        }
+    }
+}
+
+fn heart_colour(alpha: u8) -> Color32 {
+    Color32::from_rgba_unmultiplied(246, 102, 142, alpha)
+}
+
+/// Classic heart from two overlapping circles plus a downward triangle.
+fn draw_heart(painter: &egui::Painter, center: Pos2, half: f32, colour: Color32) {
+    if half <= 0.05 {
+        return;
+    }
+    let r = half * 0.52;
+    let cx = half * 0.48;
+    painter.circle_filled(
+        Pos2::new(center.x - cx, center.y - half * 0.30),
+        r,
+        colour,
+    );
+    painter.circle_filled(
+        Pos2::new(center.x + cx, center.y - half * 0.30),
+        r,
+        colour,
+    );
+    painter.add(egui::Shape::convex_polygon(
+        vec![
+            Pos2::new(center.x - half * 0.98, center.y - half * 0.02),
+            Pos2::new(center.x + half * 0.98, center.y - half * 0.02),
+            Pos2::new(center.x, center.y + half * 1.05),
+        ],
+        colour,
+        Stroke::NONE,
+    ));
+}
+
+/// Four-point sparkle, drawn as two thin diamonds.
+fn draw_sparkle(painter: &egui::Painter, center: Pos2, size: f32, colour: Color32) {
+    if size <= 0.05 {
+        return;
+    }
+    painter.add(egui::Shape::convex_polygon(
+        vec![
+            Pos2::new(center.x, center.y - size),
+            Pos2::new(center.x + size * 0.26, center.y),
+            Pos2::new(center.x, center.y + size),
+            Pos2::new(center.x - size * 0.26, center.y),
+        ],
+        colour,
+        Stroke::NONE,
+    ));
+    painter.add(egui::Shape::convex_polygon(
+        vec![
+            Pos2::new(center.x - size * 0.74, center.y),
+            Pos2::new(center.x, center.y - size * 0.22),
+            Pos2::new(center.x + size * 0.74, center.y),
+            Pos2::new(center.x, center.y + size * 0.22),
+        ],
+        colour,
+        Stroke::NONE,
+    ));
+}
+
+fn draw_soft_glow(painter: &egui::Painter, center: Pos2, radius: f32, colour: Color32) {
+    let base = colour.a() as f32;
+    for k in 0..3 {
+        let rr = radius * (1.0 + k as f32 * 0.42);
+        let a = (base * (0.50 - k as f32 * 0.14)).max(0.0) as u8;
+        painter.circle_filled(
+            center,
+            rr,
+            Color32::from_rgba_unmultiplied(colour.r(), colour.g(), colour.b(), a),
+        );
+    }
+}
+
+/// Flattened ground ellipse (a ring on the ground plane). `Shape::line` has no
+/// ellipse primitive, so a short closed polyline is used.
+fn draw_ground_ring(
+    painter: &egui::Painter,
+    center: Pos2,
+    rx: f32,
+    ry: f32,
+    stroke: Stroke,
+) {
+    let n = 28usize;
+    let mut pts = Vec::with_capacity(n + 1);
+    for k in 0..=n {
+        let a = k as f32 / n as f32 * std::f32::consts::TAU;
+        pts.push(Pos2::new(center.x + a.cos() * rx, center.y + a.sin() * ry));
+    }
+    painter.add(egui::Shape::line(pts, stroke));
+}
+
+/// One tiny courting figure. Humans are a head plus a tapered body; animals are
+/// a low body plus a head, so a mixed pair still reads at a glance.
+fn draw_courtship_figure(
+    painter: &egui::Painter,
+    ground: Pos2,
+    kind: PairKind,
+    seed: u32,
+    side: usize,
+    face: f32,
+    pulse: f32,
+    lean: f32,
+    zoom: f32,
+) {
+    let height = 0.62 * zoom;
+    let body = courtship_tint(kind);
+    let dark = hair_tint(kind, seed.wrapping_add(side as u32 * 17));
+    match kind {
+        PairKind::Human => {
+            let head_r = height * 0.17;
+            let sway = lean * height * 0.10 * if side == 0 { 1.0 } else { -1.0 };
+            let head = Pos2::new(ground.x + sway, ground.y - height + head_r);
+            let half_w = height * 0.13;
+            let shoulder_y = head.y + head_r * 0.85;
+            painter.add(egui::Shape::convex_polygon(
+                vec![
+                    Pos2::new(head.x - half_w, shoulder_y),
+                    Pos2::new(head.x + half_w, shoulder_y),
+                    Pos2::new(head.x + half_w * 1.35, ground.y),
+                    Pos2::new(head.x - half_w * 1.35, ground.y),
+                ],
+                body,
+                Stroke::NONE,
+            ));
+            // Arms reaching toward the partner.
+            painter.add(egui::Shape::line(
+                vec![
+                    Pos2::new(head.x, shoulder_y + height * 0.05),
+                    Pos2::new(head.x + sway * 1.6, shoulder_y + height * 0.20),
+                ],
+                Stroke::new((height * 0.05).max(0.7), body),
+            ));
+            painter.circle_filled(head, head_r, body);
+            painter.circle_filled(
+                Pos2::new(head.x - sway * 0.15, head.y - head_r * 0.35),
+                head_r * 0.62,
+                dark,
+            );
+        }
+        PairKind::Animal(_) => {
+            let h = height * 0.62;
+            let body_r = Pos2::new(
+                ground.x - side as f32 * zoom * 0.02,
+                ground.y - h * 0.55,
+            );
+            let len = h * 0.75 * (1.0 + pulse * 0.04);
+            painter.rect_filled(
+                Rect::from_center_size(body_r, Vec2::new(len * 2.0, h * 0.62)),
+                h * 0.30,
+                body,
+            );
+            // Head at the end facing the partner.
+            let face = if face.abs() < 0.1 { -1.0 } else { face.signum() };
+            let head = Pos2::new(body_r.x + face * len * 0.92, body_r.y - h * 0.34);
+            painter.circle_filled(head, h * 0.26, body);
+            // Ears/antlers keep the silhouette species-ish without an atlas.
+            painter.add(egui::Shape::line(
+                vec![
+                    Pos2::new(head.x, head.y - h * 0.20),
+                    Pos2::new(head.x + face * h * 0.12, head.y - h * 0.62),
+                ],
+                Stroke::new((h * 0.09).max(0.6), dark),
+            ));
+            // Legs.
+            for leg in 0..2 {
+                let lx = body_r.x + (leg as f32 * 2.0 - 1.0) * len * 0.55;
+                painter.add(egui::Shape::line(
+                    vec![
+                        Pos2::new(lx, body_r.y + h * 0.24),
+                        Pos2::new(lx, ground.y),
+                    ],
+                    Stroke::new((h * 0.10).max(0.6), dark),
+                ));
+            }
+        }
+    }
+}
+
+fn draw_courtship_marker(
+    painter: &egui::Painter,
+    center: Pos2,
+    kind: PairKind,
+    seed: u32,
+    anim_time: f32,
+    zoom: f32,
+) {
+    let pulse = heart_pulse(anim_time, seed);
+    let size = (zoom * 0.55).max(2.6) * pulse;
+    let anchor = Pos2::new(center.x, center.y - (zoom * 0.8).max(3.0));
+    let tint = courtship_tint(kind);
+    draw_soft_glow(
+        painter,
+        anchor,
+        size * 1.5,
+        Color32::from_rgba_unmultiplied(tint.r(), tint.g(), tint.b(), 54),
+    );
+    draw_heart(painter, anchor, size, heart_colour(238));
+}
+
+fn draw_courtship_pair(
+    painter: &egui::Painter,
+    pair: &CourtingPair,
+    center: Pos2,
+    zoom: f32,
+    anim_time: f32,
+) {
+    let progress = pair.progress();
+    let pulse = heart_pulse(anim_time, pair.seed);
+    let lean = dance_lean(anim_time, pair.seed);
+    let tint = courtship_tint(pair.kind);
+    let ring_r = 0.62 * zoom;
+    let ry = ring_r * 0.42;
+
+    // Soft presence ring so the couple reads as a focal point.
+    let glow_alpha = 20.0 + progress * 26.0;
+    draw_soft_glow(
+        painter,
+        center,
+        ring_r * 0.95,
+        Color32::from_rgba_unmultiplied(255, 214, 224, glow_alpha as u8),
+    );
+    draw_ground_ring(
+        painter,
+        center,
+        ring_r,
+        ry,
+        Stroke::new(
+            (zoom * 0.055).clamp(0.7, 2.4),
+            Color32::from_rgba_unmultiplied(tint.r(), tint.g(), tint.b(), 120),
+        ),
+    );
+
+    let orbit = dance_orbit(progress, anim_time, pair.seed);
+    for side in 0..2 {
+        let a = orbit + side as f32 * std::f32::consts::PI;
+        let ground = Pos2::new(center.x + a.cos() * ring_r, center.y + a.sin() * ry);
+        draw_courtship_figure(
+            painter,
+            ground,
+            pair.kind,
+            pair.seed,
+            side,
+            -a.cos(),
+            pulse,
+            lean,
+            zoom,
+        );
+    }
+
+    // Rising hearts: a continuous loop of three, offset per pair.
+    for k in 0..3u32 {
+        let cycle = (anim_time * 0.42
+            + k as f32 / 3.0
+            + seed_unit(pair.seed, 31 + k))
+            % 1.0;
+        let fade = (1.0 - cycle).clamp(0.0, 1.0);
+        // Avoid a hard pop at loop boundaries.
+        let alpha = (fade * fade * 235.0) as u8;
+        let rise = cycle * 1.45 * zoom;
+        let sway = (anim_time * 1.6 + k as f32 * 2.1 + seed_unit(pair.seed, 41) * 6.28).sin()
+            * 0.16
+            * zoom;
+        let pos = Pos2::new(center.x + sway, center.y - 0.55 * zoom - rise);
+        draw_heart(
+            painter,
+            pos,
+            (0.15 + 0.05 * pulse) * zoom,
+            heart_colour(alpha),
+        );
+    }
+
+    // Sparkles around the dance.
+    for k in 0..4u32 {
+        let a = orbit * 0.6 + k as f32 * std::f32::consts::TAU / 4.0 + 0.7;
+        let twinkle = ((anim_time * 3.1 + k as f32 * 1.9 + seed_unit(pair.seed, 51) * 6.28).sin()
+            * 0.5
+            + 0.5)
+            .powi(2);
+        if twinkle < 0.12 {
+            continue;
+        }
+        let pos = Pos2::new(
+            center.x + a.cos() * ring_r * 1.25,
+            center.y + a.sin() * ry * 1.9 - 0.35 * zoom,
+        );
+        draw_sparkle(
+            painter,
+            pos,
+            (0.07 + 0.10 * twinkle) * zoom,
+            Color32::from_rgba_unmultiplied(255, 246, 196, (225.0 * twinkle) as u8),
+        );
+    }
+}
+
+fn draw_birth_flash_full(
+    painter: &egui::Painter,
+    burst: &BirthFlash,
+    center: Pos2,
+    zoom: f32,
+    anim_time: f32,
+) {
+    let p = burst.progress();
+    let fade = (1.0 - p).clamp(0.0, 1.0);
+    let tint = courtship_tint(burst.kind);
+    let r = (0.28 + p * 1.95) * zoom;
+
+    draw_soft_glow(
+        painter,
+        center,
+        (0.55 + p * 0.8) * zoom,
+        Color32::from_rgba_unmultiplied(255, 236, 200, (90.0 * fade) as u8),
+    );
+    // Expanding bright rings.
+    draw_ground_ring(
+        painter,
+        center,
+        r,
+        r * 0.45,
+        Stroke::new(
+            (zoom * 0.08).clamp(0.8, 3.2),
+            Color32::from_rgba_unmultiplied(255, 250, 224, (215.0 * fade) as u8),
+        ),
+    );
+    draw_ground_ring(
+        painter,
+        center,
+        r * 0.66,
+        r * 0.30,
+        Stroke::new(
+            (zoom * 0.05).clamp(0.6, 2.0),
+            Color32::from_rgba_unmultiplied(tint.r(), tint.g(), tint.b(), (150.0 * fade) as u8),
+        ),
+    );
+
+    // Hearts thrown outward from the birth.
+    for k in 0..6u32 {
+        let a = k as f32 * std::f32::consts::TAU / 6.0 + seed_unit(burst.seed, 71) * 6.28;
+        let d = (0.18 + p * 1.35) * zoom;
+        let pos = Pos2::new(
+            center.x + a.cos() * d,
+            center.y + a.sin() * d * 0.55 - p * 0.45 * zoom,
+        );
+        draw_heart(
+            painter,
+            pos,
+            (0.10 + 0.10 * fade) * zoom,
+            heart_colour((225.0 * fade) as u8),
+        );
+    }
+    // A few sparkles, deterministic twinkle from anim_time + seed.
+    for k in 0..5u32 {
+        let a = k as f32 * std::f32::consts::TAU / 5.0 + 0.9 + seed_unit(burst.seed, 81) * 6.28;
+        let twinkle = ((anim_time * 6.0 + k as f32 * 1.7 + seed_unit(burst.seed, 91) * 6.28).sin()
+            * 0.5
+            + 0.5)
+            .powi(2);
+        let d = (0.35 + p * 1.05) * zoom;
+        let pos = Pos2::new(
+            center.x + a.cos() * d,
+            center.y + a.sin() * d * 0.55 - 0.55 * zoom,
+        );
+        draw_sparkle(
+            painter,
+            pos,
+            (0.07 + 0.08 * twinkle) * zoom,
+            Color32::from_rgba_unmultiplied(255, 246, 202, (220.0 * fade * twinkle) as u8),
+        );
+    }
+
+    // Newborn/juvenile bundle resting at the birth point.
+    let bundle_size = (0.34 + 0.10 * fade) * zoom;
+    draw_courtship_figure(
+        painter,
+        Pos2::new(center.x, center.y + 0.05 * zoom),
+        burst.kind,
+        burst.seed,
+        0,
+        -1.0,
+        1.0,
+        0.0,
+        zoom * 0.62,
+    );
+    if burst.kind.is_human() {
+        painter.circle_filled(
+            Pos2::new(center.x, center.y - bundle_size * 0.55),
+            bundle_size * 0.30,
+            Color32::from_rgba_unmultiplied(252, 224, 208, (200.0 * fade) as u8),
+        );
+    }
+}
+
+fn draw_birth_flash_marker(
+    painter: &egui::Painter,
+    burst: &BirthFlash,
+    center: Pos2,
+    zoom: f32,
+) {
+    let p = burst.progress();
+    let fade = 1.0 - p;
+    let tint = courtship_tint(burst.kind);
+    let r = ((0.35 + p * 1.1) * zoom).max(2.2);
+    draw_soft_glow(
+        painter,
+        center,
+        r,
+        Color32::from_rgba_unmultiplied(tint.r(), tint.g(), tint.b(), (110.0 * fade) as u8),
+    );
+    painter.circle_stroke(
+        center,
+        r,
+        Stroke::new(1.4, Color32::from_rgba_unmultiplied(255, 250, 230, (200.0 * fade) as u8)),
+    );
+    draw_heart(
+        painter,
+        Pos2::new(center.x, center.y - (zoom * 0.7).max(3.0)),
+        (zoom * 0.45).max(2.4),
+        heart_colour((230.0 * fade) as u8),
+    );
+}
+
+/// Paint the courtship and birth sequence on the Earth surface. Called once per
+/// frame near the humanoid/wildlife passes; reads simulation state only.
+pub fn draw_courtship(
+    painter: &egui::Painter,
+    courtship: &CourtshipSystem,
+    map_rect: Rect,
+    view_rect: Rect,
+    zoom: f32,
+    anim_time: f32,
+) {
+    let lod = CourtshipLod::from_zoom(zoom);
+    if lod == CourtshipLod::Hidden {
+        return;
+    }
+
+    let pair_cap = match lod {
+        CourtshipLod::Full => COURTSHIP_FULL_PAIR_CAP,
+        CourtshipLod::Marker => COURTSHIP_MARKER_PAIR_CAP,
+        CourtshipLod::Hidden => return,
+    };
+    let stride = subsample_stride(courtship.len(), pair_cap);
+    if stride != usize::MAX {
+        for (idx, pair) in courtship.active().iter().enumerate() {
+            if idx % stride != 0 {
+                continue;
+            }
+            let center = ground_point(map_rect, Pos2::new(pair.x, pair.y), zoom);
+            if !view_rect.expand(64.0).contains(center) {
+                continue;
+            }
+            if lod == CourtshipLod::Full {
+                draw_courtship_pair(painter, pair, center, zoom, anim_time);
+            } else {
+                draw_courtship_marker(painter, center, pair.kind, pair.seed, anim_time, zoom);
+            }
+        }
+    }
+
+    let burst_cap = courtship_burst_cap(zoom);
+    let bursts = courtship.active_bursts();
+    let burst_stride = subsample_stride(bursts.len(), burst_cap);
+    if burst_stride == usize::MAX {
+        return;
+    }
+    for (idx, burst) in bursts.iter().enumerate() {
+        if idx % burst_stride != 0 {
+            continue;
+        }
+        let center = ground_point(map_rect, Pos2::new(burst.x, burst.y), zoom);
+        if !view_rect.expand(64.0).contains(center) {
+            continue;
+        }
+        if lod == CourtshipLod::Full {
+            draw_birth_flash_full(painter, burst, center, zoom, anim_time);
+        } else {
+            draw_birth_flash_marker(painter, burst, center, zoom);
+        }
+    }
+}
+/// Compact, transparent emote badge. Replaces the baked 10x10 sprite whose
+/// solid white speech-bubble plate turned crowds into a wall of white blocks.
+/// Glyphs are vector strokes, so there is no halo and the badge can shrink to a
+/// few pixels without blurring the face underneath.
+fn draw_emote_badge(painter: &egui::Painter, center: Pos2, emote: ReactionEmote, radius: f32) {
+    let fg = match emote {
+        ReactionEmote::Alert => Color32::from_rgb(240, 76, 82),
+        ReactionEmote::Discovery => Color32::from_rgb(255, 208, 72),
+        ReactionEmote::Love => Color32::from_rgb(248, 98, 152),
+        ReactionEmote::Build => Color32::from_rgb(150, 180, 215),
+        ReactionEmote::Sick => Color32::from_rgb(218, 90, 205),
+        ReactionEmote::Harvest => Color32::from_rgb(108, 208, 112),
+        ReactionEmote::Trade => Color32::from_rgb(246, 200, 64),
+        ReactionEmote::Study => Color32::from_rgb(110, 174, 244),
+        ReactionEmote::None => return,
+    };
+    // Near-transparent disc: readable on grass/snow/stone without a white plate.
+    painter.circle_filled(center, radius, Color32::from_rgba_unmultiplied(16, 18, 24, 165));
+    painter.circle_stroke(
+        center,
+        radius,
+        Stroke::new((radius * 0.22).max(0.8), fg),
+    );
+    let r = radius * 0.52;
+    let stroke = Stroke::new((radius * 0.22).max(0.8), fg);
+    match emote {
+        ReactionEmote::Alert => {
+            painter.line_segment(
+                [center + Vec2::new(0.0, -r * 0.85), center + Vec2::new(0.0, r * 0.15)],
+                stroke,
+            );
+            painter.circle_filled(center + Vec2::new(0.0, r * 0.72), (radius * 0.12).max(0.6), fg);
+        }
+        ReactionEmote::Discovery => {
+            painter.circle_stroke(center, r * 0.72, stroke);
+            painter.circle_filled(center, (radius * 0.13).max(0.6), fg);
+        }
+        ReactionEmote::Love => {
+            let lobe = (radius * 0.26).max(0.7);
+            painter.circle_filled(center + Vec2::new(-lobe, -lobe * 0.4), lobe, fg);
+            painter.circle_filled(center + Vec2::new(lobe, -lobe * 0.4), lobe, fg);
+            painter.add(egui::Shape::convex_polygon(
+                vec![
+                    center + Vec2::new(-lobe * 1.85, 0.0),
+                    center + Vec2::new(lobe * 1.85, 0.0),
+                    center + Vec2::new(0.0, r * 1.15),
+                ],
+                fg,
+                Stroke::new(0.0, Color32::TRANSPARENT),
+            ));
+        }
+        ReactionEmote::Build => {
+            painter.line_segment(
+                [center + Vec2::new(-r * 0.85, -r * 0.55), center + Vec2::new(r * 0.75, -r * 0.55)],
+                stroke,
+            );
+            painter.line_segment(
+                [center + Vec2::new(-r * 0.15, -r * 0.55), center + Vec2::new(-r * 0.15, r * 0.9)],
+                stroke,
+            );
+        }
+        ReactionEmote::Sick => {
+            painter.line_segment(
+                [center + Vec2::new(-r * 0.75, 0.0), center + Vec2::new(r * 0.75, 0.0)],
+                stroke,
+            );
+            painter.line_segment(
+                [center + Vec2::new(0.0, -r * 0.75), center + Vec2::new(0.0, r * 0.75)],
+                stroke,
+            );
+        }
+        ReactionEmote::Harvest => {
+            painter.add(egui::Shape::convex_polygon(
+                vec![
+                    center + Vec2::new(0.0, -r),
+                    center + Vec2::new(r * 0.72, 0.0),
+                    center + Vec2::new(0.0, r),
+                    center + Vec2::new(-r * 0.72, 0.0),
+                ],
+                fg,
+                Stroke::new(0.0, Color32::TRANSPARENT),
+            ));
+        }
+        ReactionEmote::Trade => {
+            painter.circle_stroke(center, r * 0.8, stroke);
+            painter.circle_filled(center, (radius * 0.15).max(0.6), fg);
+        }
+        ReactionEmote::Study => {
+            let w = (r * 0.62).max(0.8);
+            let h = (r * 0.9).max(1.0);
+            painter.rect_filled(
+                Rect::from_center_size(center + Vec2::new(-w * 0.58, 0.0), Vec2::new(w, h)),
+                0.0,
+                fg,
+            );
+            painter.rect_filled(
+                Rect::from_center_size(center + Vec2::new(w * 0.58, 0.0), Vec2::new(w, h)),
+                0.0,
+                fg,
+            );
+        }
+        ReactionEmote::None => {}
+    }
+}
+
+
 #[allow(clippy::too_many_arguments)]
 pub fn draw_humanoids(
     painter: &egui::Painter,
@@ -3743,11 +4920,12 @@ pub fn draw_humanoids(
     // Above this zoom the three/four-layer humanoid is legible and worth the
     // extra quads. Below it the legacy single composite keeps draw calls flat.
     let layered_mode = zoom >= LAYERED_HUMANOID_MIN_ZOOM;
-    let show_words = show_signals_and_vision && zoom >= 18.0;
+    let show_words = show_signals_and_vision && zoom >= WORD_LABEL_MIN_ZOOM;
     // Citizen size in world tiles (0.95 x 1.32): scales linearly with zoom and
     // matches main's world-space citizen scale.
     let sz = sprite_px(sprite_tiles::CITIZEN, zoom);
     let mut word_labels_drawn = 0usize;
+    let mut speaking_rings_drawn = 0usize;
 
     if lod == AgentLod::Aggregate {
         // Far zoom: a settlement reads as one soft cluster of dots sized by
@@ -3810,6 +4988,7 @@ pub fn draw_humanoids(
     // depth-order position, which changes every frame and made citizens pop
     // in and out. We now derive the stride from the visible set and select
     // with a stable per-id hash, so the same citizens stay drawn.
+    let mut visible: Vec<usize> = Vec::new();
     let mut visible_count = 0usize;
     for i in 0..beings.len() {
         if beings.inside_building_id(i).is_some() || beings.inside_home[i] {
@@ -3827,13 +5006,15 @@ pub fn draw_humanoids(
         {
             continue;
         }
+        visible.push(i);
         visible_count += 1;
     }
     let stride = ((visible_count + cap - 1) / cap).max(1);
 
     // Deterministic depth order: agents use the shared world key on their feet,
-    // the same one that orders walls, trees and buildings.
-    let mut order: Vec<usize> = (0..beings.len()).collect();
+    // the same one that orders walls, trees and buildings. Only the visible
+    // citizens are sorted, so the pass stays bounded by the viewport.
+    let mut order = visible;
     order.sort_by_key(|&i| actor_depth_key(planet, beings.x[i], beings.y[i], beings.ids[i]));
 
     // Structures in front of an agent must cover it, but buildings were drawn
@@ -3842,6 +5023,45 @@ pub fn draw_humanoids(
     // building is fully hidden by it (buildings are taller than citizens), so
     // the index lets us skip exactly those citizens.
     let occluders = BuildingOccluders::collect(civ, planet, map_rect, view_rect, zoom);
+
+    // Pick the few emotes that are allowed to draw before walking the depth
+    // order, so the selection is global (recency/importance) rather than "first
+    // 24 citizens in y-order". The selected citizen always wins a slot.
+    let mut emote_indices: Vec<usize> = Vec::new();
+    if zoom >= EMOTE_MIN_ZOOM {
+        let mut candidates: Vec<(f32, u64, usize)> = Vec::with_capacity(visible_count.min(128));
+        for &i in &order {
+            if beings.emote[i] == ReactionEmote::None || beings.emote_timer[i] <= 0.0 {
+                continue;
+            }
+            let is_selected = selected_being_id == Some(beings.ids[i]);
+            if !is_selected && stride > 1 && beings.ids[i] % stride as u64 != 0 {
+                continue;
+            }
+            candidates.push((
+                emote_priority(beings.emote[i], beings.emote_timer[i], is_selected),
+                beings.ids[i],
+                i,
+            ));
+        }
+        candidates.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
+        candidates.truncate(emote_budget(candidates.len()));
+        emote_indices = candidates.into_iter().map(|(_, _, i)| i).collect();
+    }
+
+    // In dense crowds the optional outfit layers are not readable but still
+    // cost a texture draw each. Keep the silhouette/head identity and drop the
+    // decorations; sparse crowds keep the full seven-layer look.
+    let layer_budget = if visible_count > 240 {
+        2
+    } else if visible_count > 120 {
+        4
+    } else {
+        7
+    };
+    let mut label_rects: Vec<Rect> = Vec::with_capacity(MAX_WORD_LABELS + MAX_EMOTES);
+    let mut face_rects: Vec<Rect> = Vec::with_capacity(visible_count.min(cap + 32));
+    let word_focus = view_rect.center();
 
     for i in order {
         // Citizens who have entered a building are drawn inside its cutaway
@@ -3886,7 +5106,8 @@ pub fn draw_humanoids(
         if show_signals_and_vision
             && zoom >= 7.0
             && beings.speaking[i]
-            && (selected_being_id == Some(beings.ids[i]) || zoom >= 18.0)
+            && (selected_being_id == Some(beings.ids[i])
+                || (zoom >= 18.0 && speaking_rings_drawn < MAX_EMOTES))
         {
             let c_col = context_color(beings.spoken_ctx[i]);
             painter.circle_stroke(
@@ -3897,27 +5118,45 @@ pub fn draw_humanoids(
                     Color32::from_rgba_unmultiplied(c_col.r(), c_col.g(), c_col.b(), 52),
                 ),
             );
-            if show_words && word_labels_drawn < 10 {
-                if let Some(sound) = beings.last_sound[i] {
-                    let w_txt = sound.text();
-                    let bubble_w = (w_txt.chars().count() as f32 * 6.2 + 8.0).max(18.0);
-                    let bubble = Rect::from_center_size(
-                        Pos2::new(body.center().x, body.top() - 11.0),
-                        Vec2::new(bubble_w, 13.0),
-                    );
-                    painter.rect_filled(
-                        bubble,
-                        3.0,
-                        Color32::from_rgba_unmultiplied(8, 12, 18, 205),
-                    );
-                    painter.text(
-                        bubble.center(),
-                        egui::Align2::CENTER_CENTER,
-                        w_txt,
-                        egui::FontId::proportional(9.5),
-                        c_col,
-                    );
-                    word_labels_drawn += 1;
+            speaking_rings_drawn += 1;
+
+            // Spoken words: close-up only, near the camera focus, capped, and
+            // rejected when they would collide with another label/face. No
+            // background plate any more; a dark offset shadow keeps the text
+            // legible over grass, snow and roofs without a white block.
+            if show_words && word_labels_drawn < MAX_WORD_LABELS {
+                let near_focus = selected_being_id == Some(beings.ids[i])
+                    || (body.center() - word_focus).length() <= WORD_LABEL_FOCUS_PX;
+                if near_focus {
+                    if let Some(sound) = beings.last_sound[i] {
+                        let w_txt = sound.text();
+                        let bubble_w = (w_txt.chars().count() as f32 * 5.4 + 4.0).max(14.0);
+                        let bubble = Rect::from_center_size(
+                            Pos2::new(body.center().x, body.top() - 6.0),
+                            Vec2::new(bubble_w, 11.0),
+                        );
+                        let clear = label_rect_is_clear(&label_rects, bubble)
+                            && !face_rects.iter().any(|r| r.expand(1.0).intersects(bubble));
+                        if clear && view_rect.expand(2.0).contains(bubble.center()) {
+                            let clipped = painter.with_clip_rect(view_rect);
+                            clipped.text(
+                                bubble.center() + Vec2::new(0.8, 0.8),
+                                egui::Align2::CENTER_CENTER,
+                                &w_txt,
+                                egui::FontId::proportional(9.0),
+                                Color32::from_rgba_unmultiplied(10, 12, 16, 200),
+                            );
+                            clipped.text(
+                                bubble.center(),
+                                egui::Align2::CENTER_CENTER,
+                                &w_txt,
+                                egui::FontId::proportional(9.0),
+                                c_col,
+                            );
+                            label_rects.push(bubble);
+                            word_labels_drawn += 1;
+                        }
+                    }
                 }
             }
         }
@@ -3997,23 +5236,26 @@ pub fn draw_humanoids(
 
                 // Age proportions/styles and climate/season garment, behind
                 // the head so hoods frame the face instead of hiding it.
-                painter.image(
-                    layers.age.texture.id(),
-                    rect,
-                    oriented_sheet_uv(layers.age.uv, flip_x),
-                    Color32::WHITE,
-                );
-                painter.image(
-                    layers.garment.texture.id(),
-                    rect,
-                    oriented_sheet_uv(layers.garment.uv, flip_x),
-                    Color32::from_rgba_unmultiplied(
-                        outfit.garment_tint[0],
-                        outfit.garment_tint[1],
-                        outfit.garment_tint[2],
-                        outfit.garment_tint[3],
-                    ),
-                );
+                // Dropped in dense crowds: unreadable at that sprite size.
+                if layer_budget >= 4 {
+                    painter.image(
+                        layers.age.texture.id(),
+                        rect,
+                        oriented_sheet_uv(layers.age.uv, flip_x),
+                        Color32::WHITE,
+                    );
+                    painter.image(
+                        layers.garment.texture.id(),
+                        rect,
+                        oriented_sheet_uv(layers.garment.uv, flip_x),
+                        Color32::from_rgba_unmultiplied(
+                            outfit.garment_tint[0],
+                            outfit.garment_tint[1],
+                            outfit.garment_tint[2],
+                            outfit.garment_tint[3],
+                        ),
+                    );
+                }
 
                 // Skin-tinted head with baked eyes/brows/mouth. Facial hair
                 // is deterministic per citizen: older citizens always wear a
@@ -4038,47 +5280,53 @@ pub fn draw_humanoids(
 
                 // Hair is hidden under role headwear. Hair colour fades with
                 // age and comes from the citizen's own genome.
-                let hat = atlas.humanoid_hat(era, role, wealth);
-                if hat.is_none() {
-                    let hair_style = ((seed >> 2) as usize) & 7;
-                    let hair = atlas.humanoid_hair(hair_style);
-                    let gray = ((beings.age_days[i] - 170.0) / 110.0).clamp(0.0, 0.78);
-                    let hair_col = mix_rgb(beings.genome[i].hair_color, [204, 204, 210], gray);
-                    painter.image(
-                        hair.texture.id(),
-                        rect,
-                        oriented_sheet_uv(hair.uv, flip_x),
-                        hair_col,
-                    );
-                }
-                if let Some(hat) = hat {
-                    painter.image(
-                        hat.texture.id(),
-                        rect,
-                        oriented_sheet_uv(hat.uv, flip_x),
-                        Color32::WHITE,
-                    );
+                if layer_budget >= 7 {
+                    let hat = atlas.humanoid_hat(era, role, wealth);
+                    if hat.is_none() {
+                        let hair_style = ((seed >> 2) as usize) & 7;
+                        let hair = atlas.humanoid_hair(hair_style);
+                        let gray = ((beings.age_days[i] - 170.0) / 110.0).clamp(0.0, 0.78);
+                        let hair_col = mix_rgb(beings.genome[i].hair_color, [204, 204, 210], gray);
+                        painter.image(
+                            hair.texture.id(),
+                            rect,
+                            oriented_sheet_uv(hair.uv, flip_x),
+                            hair_col,
+                        );
+                    }
+                    if let Some(hat) = hat {
+                        painter.image(
+                            hat.texture.id(),
+                            rect,
+                            oriented_sheet_uv(hat.uv, flip_x),
+                            Color32::WHITE,
+                        );
+                    }
                 }
 
                 // Profession tool: basket, hammer, book or healer's satchel,
                 // upgraded by the tribe's material/era tier and [Tool] status.
-                let tool = atlas.humanoid_tool(era, role, beings.has_tool[i], frame);
-                painter.image(
-                    tool.texture.id(),
-                    rect,
-                    oriented_sheet_uv(tool.uv, flip_x),
-                    Color32::WHITE,
-                );
+                if layer_budget >= 4 {
+                    let tool = atlas.humanoid_tool(era, role, beings.has_tool[i], frame);
+                    painter.image(
+                        tool.texture.id(),
+                        rect,
+                        oriented_sheet_uv(tool.uv, flip_x),
+                        Color32::WHITE,
+                    );
+                }
 
                 // Disaster residue is last so soot, mud, scorch or snow reads
                 // as sitting on top of the whole figure.
-                if let Some(disaster) = layers.disaster {
-                    painter.image(
-                        disaster.texture.id(),
-                        rect,
-                        oriented_sheet_uv(disaster.uv, flip_x),
-                        Color32::WHITE,
-                    );
+                if layer_budget >= 7 {
+                    if let Some(disaster) = layers.disaster {
+                        painter.image(
+                            disaster.texture.id(),
+                            rect,
+                            oriented_sheet_uv(disaster.uv, flip_x),
+                            Color32::WHITE,
+                        );
+                    }
                 }
             } else {
                 let tex = atlas.humanoid_tex(beings.era[i], beings.culture[i], frame);
@@ -4090,17 +5338,22 @@ pub fn draw_humanoids(
                 );
             }
 
-            // Smart Reaction Emotes (!, 💡, ♥, ⚒, 🤒, 🌾) above head!
-            if zoom >= 9.0 {
-                if let Some(em_tex) = atlas.emote_tex(beings.emote[i]) {
-                    let e_sz = sprite_px(sprite_tiles::EMOTE, zoom);
-                    let e_pos = Pos2::new(body.center().x, body.top() - e_sz.y * 0.6);
-                    painter.image(
-                        em_tex.id(),
-                        Rect::from_center_size(e_pos, e_sz),
-                        UV_NORMAL,
-                        Color32::WHITE,
-                    );
+            // Rare reaction emotes. Only the pre-selected 24 (plus the
+            // selected citizen) get a badge, it is a compact transparent disc
+            // rather than the old white speech-bubble sprite, and it refuses
+            // to cover another citizen's face or another label.
+            if zoom >= EMOTE_MIN_ZOOM && emote_indices.contains(&i) {
+                let is_selected = selected_being_id == Some(beings.ids[i]);
+                let radius = (zoom * 0.13).clamp(3.0, 7.0) * if is_selected { 1.25 } else { 1.0 };
+                let e_pos = Pos2::new(body.center().x, body.top() - radius - 1.0);
+                let badge = Rect::from_center_size(e_pos, Vec2::splat(radius * 2.0));
+                let over_face = face_rects.iter().any(|r| r.expand(1.0).intersects(badge));
+                if !over_face
+                    && label_rect_is_clear(&label_rects, badge)
+                    && view_rect.expand(4.0).contains(e_pos)
+                {
+                    draw_emote_badge(painter, e_pos, beings.emote[i], radius);
+                    label_rects.push(badge);
                 }
             }
         }
@@ -4109,6 +5362,16 @@ pub fn draw_humanoids(
         // drawn by an earlier pass; re-paint it over the sprite. Overlays
         // (emote, selection, speech) stay above and are unaffected.
         repaint_world_in_front(painter, atlas, planet, map_rect, zoom, key, body, true);
+
+        // Remember the head area of everybody already drawn (including the
+        // front-most). Later emotes cannot be placed on top of these faces.
+        face_rects.push(Rect::from_min_max(
+            Pos2::new(body.left() + body.width() * 0.18, body.top()),
+            Pos2::new(
+                body.right() - body.width() * 0.18,
+                body.top() + body.height() * 0.42,
+            ),
+        ));
 
         if selected_being_id == Some(beings.ids[i]) {
             painter.circle_stroke(body.center(), sz.x * 0.78, Stroke::new(2.2, Color32::WHITE));
@@ -5683,7 +6946,7 @@ fn draw_burial(
     if lod.draws_labels() {
         let what = if corpse { "remains" } else { "buried" };
         let text = if r.count > 0 {
-            format!("{} {what} · {}", r.count, r.text())
+            format!("{} {what} Â· {}", r.count, r.text())
         } else {
             r.text().to_string()
         };
@@ -5885,7 +7148,7 @@ fn draw_migrant_cohort(
 
     if lod.draws_labels() {
         let text = if r.count > 0 {
-            format!("{} · {}", r.text(), r.count)
+            format!("{} Â· {}", r.text(), r.count)
         } else {
             r.text().to_string()
         };
@@ -5986,7 +7249,7 @@ fn draw_plague_marker(
         painter.text(
             Pos2::new(ground.x, pole_top.y - 3.0),
             egui::Align2::CENTER_BOTTOM,
-            format!("plague · {}", r.text()),
+            format!("plague Â· {}", r.text()),
             egui::FontId::proportional(10.0),
             Color32::from_rgb(224, 196, 96),
         );
@@ -6021,7 +7284,7 @@ pub fn derive_remnants_from_existing(sim: &Simulation) -> Vec<Remnant> {
         r.count = 0; // crew size is not tracked; renderer uses 4 walkers
         r.heading = c.vy.atan2(c.vx);
         r.footprint = (2.0, 0.9);
-        r.label = format!("{} → {}", c.from_name, c.to_name);
+        r.label = format!("{} â†’ {}", c.from_name, c.to_name);
         out.push(r);
     }
 
@@ -6232,6 +7495,44 @@ mod tests {
         assert!(field.len() <= SCORCH_TILE_CAP);
         field.prune(100.0 + SCORCH_FADE_SECONDS * 2.0);
         assert!(field.len() <= SCORCH_TILE_CAP);
+    }
+
+    #[test]
+    fn bridge_geometry_is_deterministic_and_scales_with_zoom() {
+        use crate::sim::planet::{BridgeSpan, CrossingKind, RoadSurface, GRID_H, GRID_W};
+        let span = BridgeSpan {
+            ax: 100.0,
+            ay: 80.0,
+            bx: 108.0,
+            by: 80.0,
+            kind: CrossingKind::SteelBridge,
+            surface: RoadSurface::Paved as u8,
+        };
+        let map = Rect::from_min_size(
+            Pos2::ZERO,
+            Vec2::new(GRID_W as f32 * 2.0, GRID_H as f32 * 2.0),
+        );
+        let a = bridge_screen_geometry(&span, map, 2.0);
+        let b = bridge_screen_geometry(&span, map, 2.0);
+        assert_eq!(a, b, "bridge geometry must be frame-deterministic");
+        assert!(a.piers.len() <= 24, "pier count must stay bounded");
+        assert!((a.a.x - 200.0).abs() < 1e-4);
+        assert!((a.a.y - 160.0).abs() < 1e-4);
+
+        let zoomed = bridge_screen_geometry(&span, map, 4.0);
+        assert!((zoomed.half_width - a.half_width * 2.0).abs() < 1e-3);
+        assert!((zoomed.deck[0].y - a.deck[0].y * 2.0).abs() < 1e-2);
+        assert!((zoomed.length_tiles - 8.0).abs() < 1e-3);
+
+        // A span drawn across the wrap seam still produces a short deck, not a
+        // diagonal across the whole map.
+        let seam = BridgeSpan {
+            ax: 1279.0,
+            bx: 2.0,
+            ..span
+        };
+        let g = bridge_screen_geometry(&seam, map, 2.0);
+        assert!(g.length_tiles < 6.0, "seam span length {}", g.length_tiles);
     }
 
     #[test]
@@ -7251,6 +8552,141 @@ mod tests {
                 assert!(
                     floor.expand(1e-3).contains_rect(r),
                     "{kind:?} furniture escaped the plan floor"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn courtship_lod_caps_visible_pairs_and_hides_at_far_zoom() {
+        // Far zoom: hidden, nothing painted.
+        assert_eq!(courtship_visible_count(500, 0.3), 0);
+        assert_eq!(courtship_burst_cap(0.3), 0);
+
+        // Mid/far: heart markers, capped well below the sim's 128 pairs.
+        assert_eq!(CourtshipLod::from_zoom(2.0), CourtshipLod::Marker);
+        let markers = courtship_visible_count(usize::MAX / 2, 2.0);
+        assert!(markers <= COURTSHIP_MARKER_PAIR_CAP, "markers {markers}");
+        assert_eq!(courtship_visible_count(3, 2.0), 3);
+
+        // Close zoom: full dance, still capped.
+        assert_eq!(CourtshipLod::from_zoom(9.0), CourtshipLod::Full);
+        let full = courtship_visible_count(1_000, 9.0);
+        assert!(full <= COURTSHIP_FULL_PAIR_CAP, "full {full}");
+        assert!(full >= 1);
+        assert!(courtship_burst_cap(9.0) <= COURTSHIP_FULL_BURST_CAP);
+
+        // Deterministic for the same input.
+        assert_eq!(full, courtship_visible_count(1_000, 9.0));
+    }
+
+    #[test]
+    fn courtship_pair_phase_and_hearts_are_renderer_stable() {
+        let mut c = CourtshipSystem::new(5);
+        c.record_human(1, 2, 40.0, 60.0);
+        c.step(0.5);
+        let pair = &c.active()[0];
+        // Rendering never mutates the pair, and phase is a pure function of the
+        // remaining lifetime.
+        let before = pair.progress();
+        let _ = heart_pulse(1.25, pair.seed);
+        let _ = dance_lean(1.25, pair.seed);
+        assert_eq!(before, pair.progress());
+        assert_eq!(
+            heart_pulse(1.25, pair.seed).to_bits(),
+            heart_pulse(1.25, pair.seed).to_bits()
+        );
+        assert!(c.near(40.0, 60.0, 0.5) == 1);
+    }
+
+    #[test]
+    fn emote_draw_count_is_hard_capped() {
+        assert_eq!(emote_budget(0), 0);
+        assert_eq!(emote_budget(5), 5);
+        assert_eq!(emote_budget(MAX_EMOTES + 100), MAX_EMOTES);
+        assert_eq!(MAX_EMOTES, 24);
+        assert!(EMOTE_MIN_ZOOM >= 10.0, "emotes must not render as tiny specks");
+    }
+
+    #[test]
+    fn emote_priority_prefers_selected_then_urgent_then_fresh() {
+        let selected = emote_priority(ReactionEmote::Study, 0.1, true);
+        let alert = emote_priority(ReactionEmote::Alert, 0.1, false);
+        let study = emote_priority(ReactionEmote::Study, 0.1, false);
+        let fresh_study = emote_priority(ReactionEmote::Study, 4.0, false);
+        assert!(selected > alert);
+        assert!(alert > study);
+        assert!(fresh_study > study, "recency must break importance ties");
+    }
+
+    #[test]
+    fn overlapping_word_labels_are_rejected() {
+        let label = Rect::from_min_size(Pos2::new(100.0, 80.0), Vec2::new(40.0, 11.0));
+        let same = Rect::from_min_size(Pos2::new(108.0, 82.0), Vec2::new(40.0, 11.0));
+        let far = Rect::from_min_size(Pos2::new(220.0, 180.0), Vec2::new(40.0, 11.0));
+        let touching = Rect::from_min_size(Pos2::new(139.5, 80.5), Vec2::new(20.0, 11.0));
+        let occupied = vec![label];
+        assert!(!label_rect_is_clear(&occupied, same));
+        assert!(!label_rect_is_clear(&occupied, touching));
+        assert!(label_rect_is_clear(&occupied, far));
+        assert!(label_rect_is_clear(&[], far));
+        assert!(MAX_WORD_LABELS <= 8);
+    }
+    fn dense_ground_detail_density_is_bounded_and_deterministic() {
+        for &(tx, ty) in &[(0usize, 0usize), (17, 321), (639, 999), (1234, 555)] {
+            let n = ground_detail_count(tx, ty, true);
+            assert!(
+                (1..=DENSE_GROUND_DETAIL_MAX).contains(&n),
+                "dense ground detail count {n} outside 1..={DENSE_GROUND_DETAIL_MAX}"
+            );
+            assert_eq!(n, ground_detail_count(tx, ty, true));
+        }
+
+        let dense_total: usize = (0..128)
+            .map(|i| ground_detail_count(i * 37, i * 53, true))
+            .sum();
+        let sparse_total: usize = (0..128)
+            .map(|i| ground_detail_count(i * 37, i * 53, false))
+            .sum();
+        assert!(dense_total >= 128, "dense layer misses whole tiles");
+        assert!(
+            dense_total <= 128 * DENSE_GROUND_DETAIL_MAX,
+            "dense layer exceeds its per-tile budget"
+        );
+        assert!(
+            sparse_total < dense_total / 2,
+            "sparse and dense ground-cover budgets must stay distinct"
+        );
+    }
+
+    #[test]
+    fn dense_ground_details_stay_ground_hugging() {
+        let landmarks = [
+            GroundDetail::Cactus,
+            GroundDetail::FlowersRed,
+            GroundDetail::FlowersBlue,
+            GroundDetail::FlowersYellow,
+            GroundDetail::FlowersWhite,
+            GroundDetail::TreeSnowOak,
+            GroundDetail::TreeSnowPine,
+            GroundDetail::TreeSnowPalm,
+        ];
+        for b in [
+            Biome::Grassland,
+            Biome::Forest,
+            Biome::Savanna,
+            Biome::Desert,
+            Biome::Mountain,
+            Biome::Taiga,
+            Biome::Tundra,
+            Biome::Beach,
+        ] {
+            for h in 0..64u64 {
+                let kind = dense_detail_kind(b, h);
+                assert!(
+                    !landmarks.contains(&kind),
+                    "{:?} dense cover must not emit landmark {kind:?}",
+                    b
                 );
             }
         }

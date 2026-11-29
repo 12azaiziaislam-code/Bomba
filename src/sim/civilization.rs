@@ -1,5 +1,7 @@
+use crate::sim::aftermath::{TribeFall, MAX_TRIBE_FALLS};
 use crate::sim::autonomy::{Aspiration, Goal, Outcome};
 use crate::sim::beings::{BeingsWorld, Personality};
+use crate::sim::beliefs::{CLINIC_EFFICACY, CROP_EFFICACY, TOOL_EFFICACY};
 use crate::sim::brain::Discovery;
 use crate::sim::agriculture::{
     AgriOutput, Agriculture, FarmSite, TribeAgriInput,
@@ -8,6 +10,7 @@ use crate::sim::defs;
 use crate::sim::economy::{
     money_from_units, money_to_units, Economy, TribeEconomyInput, ITEM_FOOD,
 };
+use crate::sim::culture::{CultureEventKind, CultureSystem};
 use crate::sim::espionage::EspionageSystem;
 use crate::sim::fauna::SpatialGrid;
 use crate::sim::infrastructure::{InfraEffects, InfrastructureSystem};
@@ -15,14 +18,20 @@ use crate::sim::institutions::{
     InstitutionEvent, Institutions, Polity, Regime, SocietyInputs, WealthSnapshot,
 };
 use crate::sim::knowledge::{KnowledgeWorld, LIBRARY_WORK_RADIUS, ORAL_TRADITION_MASK};
+use crate::sim::law::{CourtOutcome, CrimeKind, LegalReadout, Punishment};
 use crate::sim::media::MediaSystem;
 use crate::sim::planet::{Biome, Planet, GRID_H, GRID_W};
 use crate::sim::prerequisites::{
     CivProfile, CivRequirements, CivRequirementsState, GovernmentChange, GovernmentTier, Structure,
 };
+use crate::sim::remnants::{RemnantCause, RemnantsSystem};
 use crate::sim::social::{
-    act_term, concept_term, Concept, SocialStats, SpeechAct, TribeLanguage, TribeRelation,
-    Utterance, NUM_POLICY_FEATURES,
+    act_term, concept_term, social_standing_weight, Concept, SocialStats, SpeechAct, TribeLanguage,
+    TribeRelation, Utterance, NUM_POLICY_FEATURES,
+};
+use crate::sim::society::{
+    CrimeEvent, CrimeKind as SocietyCrimeKind, MigrationEvent, SocietyMemberInput, SocietyReport, SocietySystem,
+    TribeSocietyInput,
 };
 use crate::sim::tech::{ResearchTargetError, TechContext, TechId, TechState};
 use crate::sim::transport_tech::{HaulStage, TransportSystem, TribeSurroundings};
@@ -1837,6 +1846,11 @@ pub struct CivilizationSystem {
     pub public_events: Vec<PublicEvent>,
     pub event_log: VecDeque<String>,
     pub media: MediaSystem,
+    /// Beliefs, rites, festivals, art and sacred sites. Real environment and
+    /// event pressures drive every belief; nothing is scripted.
+    pub culture: CultureSystem,
+    /// Classes, land and rent, migration, crime and social mobility.
+    pub society: SocietySystem,
     /// Derived government ladder and last profile snapshot per tribe. Profiles
     /// are rebuilt from real buildings/citizens every step; this is not a
     /// second source of truth.
@@ -1844,6 +1858,13 @@ pub struct CivilizationSystem {
     next_event_id: u32,
     event_cooldown_days: f32,
     public_rng: StdRng,
+    /// Year of the last completed step, used by out-of-band actions such as
+    /// demolition so their remnants get a sensible timestamp.
+    last_year: f64,
+    /// Settlements removed because their last member died or left. Consumed by
+    /// `Simulation` for the afterlife chronicle. In-memory only, bounded, and
+    /// deliberately outside the save stream.
+    pub recent_extinctions: VecDeque<TribeFall>,
 }
 
 impl CivilizationSystem {
@@ -1882,10 +1903,14 @@ impl CivilizationSystem {
             public_events: Vec::new(),
             event_log: VecDeque::with_capacity(48),
             media: MediaSystem::new(seed),
+            culture: CultureSystem::new(seed ^ 0xC0DE_C01E),
+            society: SocietySystem::new(seed ^ 0x5C1E_7A9B),
             civ_requirements: CivRequirementsState::default(),
             next_event_id: 1,
             event_cooldown_days: 3.0,
             public_rng: StdRng::seed_from_u64(seed ^ 0xF3E5_71A2),
+            last_year: 0.0,
+            recent_extinctions: VecDeque::with_capacity(2),
         }
     }
 
@@ -1967,6 +1992,22 @@ impl CivilizationSystem {
             .push_back(format!("[Yr {:.1}] {}", year, msg));
     }
 
+    /// Numbers-only legal snapshot for UI/telemetry. Returns `None` for a tribe
+    /// that no longer exists.
+    pub fn legal_readout(&self, tribe_id: u32) -> Option<LegalReadout> {
+        self.tribes
+            .iter()
+            .any(|t| t.id == tribe_id)
+            .then(|| self.institutions.law.readout(tribe_id))
+    }
+
+    pub fn legal_readouts(&self) -> Vec<LegalReadout> {
+        self.tribes
+            .iter()
+            .map(|t| self.institutions.law.readout(t.id))
+            .collect()
+    }
+
     /// Build the per-village agriculture view. Only finished farm plots are
     /// fields; a plot under construction cannot produce.
     fn build_agri_inputs(&self) -> Vec<TribeAgriInput> {
@@ -2012,10 +2053,12 @@ impl CivilizationSystem {
         underground: &mut UndergroundWorld,
         dt_days: f32,
         year: f64,
+        remnants: &mut RemnantsSystem,
     ) {
         if dt_days <= 0.0 || beings.len() == 0 {
             return;
         }
+        self.last_year = year;
 
         // 1. Scan for clusters to found organic Villages
         self.check_cooldown_days -= dt_days;
@@ -2045,6 +2088,15 @@ impl CivilizationSystem {
 
         let n = beings.len();
         for i in 0..n {
+            // Remember where this person came from so joining a new tribe can
+            // leave a visible migration trail instead of a silent teleport.
+            let previous_tribe = beings.tribe_id[i];
+            let previous_center = previous_tribe.and_then(|id| {
+                self.tribes
+                    .iter()
+                    .find(|t| t.id == id)
+                    .map(|t| (t.center_x, t.center_y))
+            });
             if let Some(tid) = beings.tribe_id[i] {
                 if let Some(t_idx) = self.tribes.iter().position(|t| t.id == tid) {
                     let dx = SpatialGrid::wrapped_dx(beings.x[i], self.tribes[t_idx].center_x);
@@ -2076,6 +2128,16 @@ impl CivilizationSystem {
                         beings.culture[i] = t.culture;
                         beings.adopt_tribe_language(i, &t.language);
                         t.member_count += 1;
+                        if let Some(from) = previous_center {
+                            if previous_tribe != Some(t.id) {
+                                remnants.record_migration(
+                                    from,
+                                    (t.center_x, t.center_y),
+                                    1,
+                                    year,
+                                );
+                            }
+                        }
                         beings.add_bio(i, year, format!("Settled in {}", t.name));
                         break;
                     }
@@ -2100,11 +2162,28 @@ impl CivilizationSystem {
                     }
                     if !valid_home {
                         beings.home_id[i] = None;
-                        if let Some(b) = t.buildings.iter_mut().find(|bld| {
-                            bld.kind.is_home()
-                                && bld.is_operational()
-                                && bld.residents < bld.kind.home_capacity()
-                        }) {
+                        // Family co-residence: a partner's or parent's occupied
+                        // home is preferred before any empty house, so real
+                        // families actually live together.
+                        let preferred = beings.preferred_family_home(i);
+                        let candidate = preferred
+                            .and_then(|hid| {
+                                t.buildings.iter().position(|bld| {
+                                    bld.id == hid
+                                        && bld.kind.is_home()
+                                        && bld.is_operational()
+                                        && bld.residents < bld.kind.home_capacity()
+                                })
+                            })
+                            .or_else(|| {
+                                t.buildings.iter().position(|bld| {
+                                    bld.kind.is_home()
+                                        && bld.is_operational()
+                                        && bld.residents < bld.kind.home_capacity()
+                                })
+                            });
+                        if let Some(pos) = candidate {
+                            let b = &mut t.buildings[pos];
                             b.residents += 1;
                             beings.home_id[i] = Some(b.id);
                             // Citizens path to the door, then transition inside.
@@ -2117,16 +2196,10 @@ impl CivilizationSystem {
             }
         }
 
-        self.tribes.retain(|t| {
-            if t.member_count > 0 {
-                return true;
-            }
-            // A vanished tribe must not leave phantom building reservations.
-            for b in &t.buildings {
-                planet.clear_footprint_for(b.footprint, b.id);
-            }
-            false
-        });
+        // A vanished tribe must not leave phantom building reservations, but
+        // it must leave evidence: every structure becomes a ruin and the
+        // settlement is reported to the aftermath chronicle.
+        self.retire_extinct_tribes(planet, year, remnants);
         let live_tribe_ids: Vec<u32> = self.tribes.iter().map(|t| t.id).collect();
         self.knowledge.retain_tribes(&live_tribe_ids);
         self.civ_requirements.retain(&live_tribe_ids);
@@ -2135,6 +2208,7 @@ impl CivilizationSystem {
         let mut new_highest = self.highest_era;
         let mut econ_inputs: Vec<TribeEconomyInput> = Vec::with_capacity(self.tribes.len());
         let mut society_inputs: Vec<SocietyInputs> = Vec::with_capacity(self.tribes.len());
+        let mut class_inputs: Vec<TribeSocietyInput> = Vec::with_capacity(self.tribes.len());
         // Elections must not silently overwrite a dictatorship installed by
         // the institutions layer.
         let authoritarian: Vec<u32> = self
@@ -2166,6 +2240,8 @@ impl CivilizationSystem {
             let mut sum_complexity = 0.0_f32;
             let mut sum_education = 0.0_f32;
             let mut living_disc_union = 0_u16;
+            let mut society_members: Vec<SocietyMemberInput> = Vec::new();
+            let mut employed_in_tribe = 0_u32;
 
             for i in 0..n {
                 if beings.tribe_id[i] == Some(t.id) {
@@ -2182,6 +2258,21 @@ impl CivilizationSystem {
                     }
                     sum_complexity += beings.brains[i].complexity_score();
                     sum_education += beings.education_level[i];
+                    society_members.push(SocietyMemberInput {
+                        id: beings.ids[i],
+                        wealth: beings.wealth[i],
+                        education: beings.education_level[i],
+                        role: beings.role[i],
+                        energy_ratio: if beings.max_energy[i] > 0.0 {
+                            beings.energy[i] / beings.max_energy[i]
+                        } else {
+                            0.0
+                        },
+                        homeless: beings.home_id[i].is_none(),
+                    });
+                    if beings.work_id[i].is_some() {
+                        employed_in_tribe += 1;
+                    }
                 }
             }
             if members.is_empty() {
@@ -2781,9 +2872,27 @@ impl CivilizationSystem {
                 Self::make_civ_profile(planet, t, &members, beings, self.institutions.polity(t.id));
             let requirements = CivRequirements::new(profile.clone());
             let structure_allowed = |kind: BuildingKind| {
-                kind.structure()
-                    .map(|structure| requirements.structure_allowed(structure))
-                    .unwrap_or(true)
+                // A school, workshop, laboratory and launch pad are the
+                // physical institutions that *produce* the usage discovery the
+                // prerequisite registry asks for (writing, smelting,
+                // computing, proven rocketry). Requiring that discovery to
+                // raise the building is circular and would stall every village
+                // forever at the first institutional technology. Their
+                // unlocking technology is the gate here; the technology DAG
+                // still refuses the next node until the operational building
+                // exists, so this cannot skip a step.
+                match kind {
+                    BuildingKind::Academy => t.tech.is_complete(TechId::Schooling),
+                    BuildingKind::Workshop => t.tech.is_complete(TechId::Masonry),
+                    BuildingKind::Lab => t.tech.is_complete(TechId::Universities),
+                    BuildingKind::Launchpad => {
+                        t.tech.is_complete(TechId::LaunchInfrastructure)
+                    }
+                    _ => kind
+                        .structure()
+                        .map(|structure| requirements.structure_allowed(structure))
+                        .unwrap_or(true),
+                }
             };
             let government_change =
                 self.civ_requirements
@@ -2828,13 +2937,44 @@ impl CivilizationSystem {
                         (beings.energy[m_idx] + ration * 1.15).min(beings.max_energy[m_idx]);
                 }
                 if beings.infection_strain[m_idx].is_some() && healer_power > 0.5 && t.clinics > 0 {
-                    beings.infection_days[m_idx] -= healer_power * 0.45 * dt_days;
+                    // Care is offered, not applied. A citizen who believes
+                    // the ward made them worse refuses it, and their illness
+                    // then runs its natural course.
+                    if beings.accepts_treatment(m_idx) {
+                        beings.infection_days[m_idx] -= healer_power * 0.45 * dt_days;
+                        let day = year * 365.25;
+                        if beings.infection_days[m_idx] <= 0.0 {
+                            beings.beliefs.observe_efficacy(
+                                m_idx,
+                                CLINIC_EFFICACY,
+                                true,
+                                0.85,
+                                day,
+                                &mut self.rng,
+                            );
+                        } else if self.rng.gen_bool(0.004) {
+                            // A slow recovery is sometimes blamed on the ward
+                            // rather than on the illness.
+                            beings.beliefs.observe_efficacy(
+                                m_idx,
+                                CLINIC_EFFICACY,
+                                false,
+                                0.35,
+                                day,
+                                &mut self.rng,
+                            );
+                        }
+                    }
                 }
                 if can_craft_tools && !beings.has_tool[m_idx] && t.materials >= 4.0 {
-                    t.materials -= 4.0;
-                    beings.has_tool[m_idx] = true;
-                    t.tools_crafted += 1;
-                    self.total_tools_crafted += 1;
+                    // A citizen convinced that tools fail leaves the materials
+                    // in the common store instead of taking a tool.
+                    if beings.adopts_tools(m_idx) {
+                        t.materials -= 4.0;
+                        beings.has_tool[m_idx] = true;
+                        t.tools_crafted += 1;
+                        self.total_tools_crafted += 1;
+                    }
                 }
             }
 
@@ -3037,7 +3177,6 @@ impl CivilizationSystem {
                     );
                 }
                 if has_launch_infra
-                    && t.tech.is_complete(TechId::Rocketry)
                     && !t.has_launchpad
                     && !t
                         .buildings
@@ -3244,7 +3383,14 @@ impl CivilizationSystem {
             // Elections (driven by citizen Personality + crisis + neural traits!)
             let hunger_ratio = hungry_in_tribe as f32 / members.len() as f32;
             let sick_ratio = sick_in_tribe as f32 / members.len() as f32;
-            let target_approval = (0.92 - hunger_ratio * 0.6 - sick_ratio * 0.5).clamp(0.15, 0.98);
+            // Shared culture is a real input to political legitimacy: ritual
+            // participation and sacred places raise approval, while a
+            // fragmented community lowers it. The value comes from the culture
+            // layer, not from a fixed government bonus.
+            let culture_cohesion = self.culture.cohesion(t.id);
+            let target_approval = (0.92 - hunger_ratio * 0.6 - sick_ratio * 0.5
+                + (culture_cohesion - 0.45) * 0.18)
+                .clamp(0.15, 0.98);
             t.approval = t.approval * 0.96 + target_approval * 0.04;
             for &m_idx in &members {
                 beings.autonomy.observe_society(
@@ -3326,12 +3472,19 @@ impl CivilizationSystem {
                         hidden: beings.brains[m_idx].hidden_count() as f32,
                     };
                     let w = election_vote_weights(&inputs);
+                    // Social class changes the weight of a vote; office and
+                    // learning are not the only sources of political power.
+                    let vote_power = self
+                        .society
+                        .class_of(beings.ids[m_idx])
+                        .map(|c| c.vote_power())
+                        .unwrap_or(1);
                     if w[0] >= w[1] && w[0] >= w[2] {
-                        v_prov += 1;
+                        v_prov += vote_power;
                     } else if w[1] >= w[0] && w[1] >= w[2] {
-                        v_prot += 1;
+                        v_prot += vote_power;
                     } else {
-                        v_schol += 1;
+                        v_schol += vote_power;
                     }
                 }
 
@@ -3431,9 +3584,13 @@ impl CivilizationSystem {
             // tick but compounds over simulated years.
             let mut member_wealth: Vec<WealthSnapshot> = Vec::with_capacity(members.len());
             let mut taxable = 0.0_f32;
+            // Corruption and court failures reduce real output; a clean,
+            // well-codified polity loses less of each citizen's production.
+            let productivity = self.institutions.law.productivity_multiplier(t.id);
             for &m_idx in &members {
                 let wealth = beings.wealth[m_idx].max(0.0);
-                let due = (wealth * t.tax_rate * 0.00035 * dt_days).min(wealth * 0.25);
+                let due = (wealth * t.tax_rate * 0.00035 * dt_days * productivity)
+                    .min(wealth * 0.25);
                 if due > 0.0 {
                     beings.wealth[m_idx] -= due;
                     taxable += due;
@@ -3459,6 +3616,50 @@ impl CivilizationSystem {
                 .relations
                 .iter()
                 .any(|r| r.at_war && (r.a == t.id || r.b == t.id));
+
+            let agri_food = agri_outputs
+                .iter()
+                .find(|o| o.tribe_id == t.id)
+                .map(|o| o.food)
+                .unwrap_or(0.0);
+            let food_security = ((t.food_stock + agri_food * 6.0)
+                / (members.len().max(1) as f32 * 3.0))
+                .clamp(0.0, 1.0);
+            let workplace_jobs: u32 = t
+                .buildings
+                .iter()
+                .filter(|b| b.is_operational())
+                .map(|b| b.kind.workplace_capacity() as u32)
+                .sum();
+            let (courts, police, prisons, legitimacy, corruption) = self
+                .institutions
+                .polity(t.id)
+                .map(|p| (p.courts, p.police, p.prisons, p.legitimacy, p.corruption))
+                .unwrap_or((0, 0, 0, 0.5, 0.1));
+
+            class_inputs.push(TribeSocietyInput {
+                tribe_id: t.id,
+                center_x: t.center_x,
+                center_y: t.center_y,
+                era: t.era as usize as u8,
+                population: members.len() as u32,
+                food_security,
+                hunger_ratio: hungry_in_tribe as f32 / members.len().max(1) as f32,
+                safety: if at_war { 0.35 } else { 0.85 },
+                farms: t.farms,
+                markets: t.markets,
+                jobs: workplace_jobs,
+                employed: employed_in_tribe.min(members.len() as u32),
+                courts,
+                police,
+                prisons,
+                legitimacy,
+                corruption,
+                tax_rate: t.tax_rate,
+                at_war,
+                leader_id: t.leader_id,
+                members: society_members,
+            });
 
             society_inputs.push(SocietyInputs {
                 tribe_id: t.id,
@@ -3576,6 +3777,17 @@ impl CivilizationSystem {
                 input.transport_cost = fx.transport_cost;
             }
         }
+        // Real trade pacts lower transaction costs for both partners.
+        for input in &mut econ_inputs {
+            let pact = self.relations.iter().any(|r| {
+                r.trade_pact
+                    && !r.at_war
+                    && (r.a == input.tribe_id || r.b == input.tribe_id)
+            });
+            if pact {
+                input.trade_multiplier *= 1.06;
+            }
+        }
         for (tid, fx) in &infra_effects {
             if let Some(t) = self.tribes.iter_mut().find(|t| t.id == *tid) {
                 // Sanitation and communication make public life a little
@@ -3617,6 +3829,24 @@ impl CivilizationSystem {
         for event in institution_events {
             self.apply_institution_event(event, year, beings);
         }
+        // Law and corruption feed back into public consent. The effect is a
+        // level; convert it to a very small daily drift so a scandal does not
+        // instantly rewrite approval.
+        let law_consent: Vec<(u32, f32)> = self
+            .tribes
+            .iter()
+            .map(|t| (t.id, self.institutions.law.approval_effect(t.id)))
+            .collect();
+        for (tribe_id, effect) in law_consent {
+            if let Some(t) = self.tribes.iter_mut().find(|t| t.id == tribe_id) {
+                t.approval = (t.approval + effect * dt_days * 0.02).clamp(0.03, 0.99);
+            }
+        }
+
+        // 2b2. Society: classes, land rent, migration, crime and mobility.
+        // Runs after institutions so real court/police capacity is visible.
+        let society_report = self.society.step(&class_inputs, dt_days, year);
+        self.apply_society_report(&society_report, beings, year);
 
         // 2c. Physical knowledge: the books written this tick consume the
         // materials the economy has just produced or procured.
@@ -3643,6 +3873,33 @@ impl CivilizationSystem {
         );
         for msg in media_events {
             self.push_log(year, msg);
+        }
+
+        // 6. Culture: beliefs emerge from the real environment and from this
+        // tick's harvests/losses/war state; priests, rites, festivals and art
+        // then feed approval, cohesion and citizen morale. Sacred sites are
+        // real reserved footprints funded from the tribe's materials.
+        let harvests: Vec<(u32, f32)> = agri_outputs
+            .iter()
+            .map(|o| (o.tribe_id, o.harvest))
+            .collect();
+        let culture_events = self.culture.step(
+            planet,
+            &mut self.tribes,
+            beings,
+            &self.relations,
+            &harvests,
+            dt_days,
+            year,
+        );
+        for event in culture_events {
+            if event.kind == CultureEventKind::Festival
+                || event.kind == CultureEventKind::SiteCompleted
+                || event.kind == CultureEventKind::PriestOrdained
+            {
+                self.push_event_log(year, event.message.clone());
+            }
+            self.push_log(year, event.message);
         }
     }
 
@@ -3777,6 +4034,31 @@ impl CivilizationSystem {
                 continue;
             }
             beings.discoveries[si] |= bit;
+            // A volume carries more than its discovery bit: a corrupt edition
+            // also leaves the reader with a subtly wrong claim about the
+            // technique it describes. That claim can later steer a refusal to
+            // take a tool or accept care.
+            let efficacy_subject = if bit == Discovery::Herbalism as u16 {
+                Some(CLINIC_EFFICACY)
+            } else if bit == Discovery::Agriculture as u16 {
+                Some(CROP_EFFICACY)
+            } else if bit == Discovery::FlintTools as u16 || bit == Discovery::Smelting as u16 {
+                Some(TOOL_EFFICACY)
+            } else {
+                None
+            };
+            if let Some(subject) = efficacy_subject {
+                let corrupt = self.knowledge.libraries[li].books[bi]
+                    .propagates_error(&mut self.rng);
+                beings.beliefs.observe_efficacy(
+                    si,
+                    subject,
+                    !corrupt,
+                    0.75,
+                    year * 365.25,
+                    &mut self.rng,
+                );
+            }
             beings.education_level[si] = (beings.education_level[si] + 0.10).min(1.0);
             let dname = Discovery::ALL
                 .iter()
@@ -4343,7 +4625,341 @@ impl CivilizationSystem {
                     ),
                 );
             }
+            InstitutionEvent::LawEnacted {
+                tribe_id,
+                tier,
+                development,
+            } => {
+                self.push_log(
+                    year,
+                    format!(
+                        "📜 {} revised its law code under a {} (development {:.2})",
+                        self.tribe_name(tribe_id),
+                        tier,
+                        development
+                    ),
+                );
+            }
+            InstitutionEvent::CourtRuling(outcome) => {
+                self.apply_court_outcome(outcome, year, beings);
+            }
+            InstitutionEvent::OfficialCorruption {
+                tribe_id,
+                official,
+                kind,
+                amount,
+            } => {
+                let _ = self.economy.spend_treasury(tribe_id, amount);
+                if let Some(official) = official {
+                    if let Some(idx) = beings.index_of_id(official) {
+                        beings.wealth[idx] += money_to_units(amount);
+                    }
+                }
+                if let Some(t) = self.tribes.iter_mut().find(|t| t.id == tribe_id) {
+                    t.approval = (t.approval - (amount as f32 * 0.00004)).max(0.02);
+                }
+                if amount >= 200 {
+                    self.push_log(
+                        year,
+                        format!(
+                            "💰 An official {} in {} took {:.2} wealth",
+                            kind,
+                            self.tribe_name(tribe_id),
+                            money_to_units(amount)
+                        ),
+                    );
+                }
+            }
         }
+    }
+
+    /// Apply the material sentence of a court case. Fines move existing wealth
+    /// to the treasury and victim; labour and prison cost real working time;
+    /// exile removes a real citizen from the settlement.
+    fn apply_court_outcome(
+        &mut self,
+        outcome: CourtOutcome,
+        year: f64,
+        beings: &mut BeingsWorld,
+    ) {
+        let serious = matches!(
+            outcome.kind,
+            CrimeKind::Sabotage | CrimeKind::Treason | CrimeKind::Assault
+        );
+        let Some(idx) = outcome.accused.and_then(|id| beings.index_of_id(id)) else {
+            if serious {
+                self.push_log(
+                    year,
+                    format!(
+                        "⚖ {} case in {} ended without a defendant",
+                        outcome.kind.name(),
+                        self.tribe_name(outcome.tribe_id)
+                    ),
+                );
+            }
+            return;
+        };
+        match outcome.punishment {
+            Punishment::Fine { amount } => {
+                let due = money_to_units(amount);
+                let paid = due.min(beings.wealth[idx].max(0.0));
+                if paid > 0.0 {
+                    beings.wealth[idx] -= paid;
+                    let mut to_victim = 0.0;
+                    if let Some(victim_id) = outcome.victim {
+                        if let Some(v) = beings.index_of_id(victim_id) {
+                            to_victim = paid * 0.5;
+                            beings.wealth[v] += to_victim;
+                        }
+                    }
+                    let to_treasury = money_from_units(paid - to_victim);
+                    if to_treasury > 0 {
+                        self.economy.credit_treasury(outcome.tribe_id, to_treasury);
+                    }
+                    if serious || amount >= 200 {
+                        self.push_log(
+                            year,
+                            format!(
+                                "⚖ {} fined {:.2} in {}",
+                                outcome
+                                    .accused
+                                    .map(|id| format!("#{id}"))
+                                    .unwrap_or_default(),
+                                paid,
+                                self.tribe_name(outcome.tribe_id)
+                            ),
+                        );
+                    }
+                }
+            }
+            Punishment::Labor { days } => {
+                beings.energy[idx] = (beings.energy[idx] - days * 0.12).max(0.0);
+                beings.add_bio(
+                    idx,
+                    year,
+                    format!("Sentenced to {:.0} days of labour", days),
+                );
+            }
+            Punishment::Prison { days } => {
+                // Incarceration consumes the prisoner's working time and a
+                // small upkeep from the treasury.
+                beings.energy[idx] = (beings.energy[idx] - days * 0.10).max(0.0);
+                let upkeep = money_from_units(days * 0.02);
+                if upkeep > 0 {
+                    let _ = self.economy.spend_treasury(outcome.tribe_id, upkeep);
+                }
+                beings.add_bio(idx, year, format!("Imprisoned for {:.0} days", days));
+                if serious {
+                    self.push_log(
+                        year,
+                        format!(
+                            "⛓ {} imprisoned for {} in {}",
+                            outcome
+                                .accused
+                                .map(|id| format!("#{id}"))
+                                .unwrap_or_default(),
+                            outcome.kind.name(),
+                            self.tribe_name(outcome.tribe_id)
+                        ),
+                    );
+                }
+            }
+            Punishment::Exile => {
+                let name = self.tribe_name(outcome.tribe_id);
+                beings.tribe_id[idx] = None;
+                beings.home_id[idx] = None;
+                beings.add_bio(idx, year, format!("Exiled from {}", name));
+                self.push_log(
+                    year,
+                    format!(
+                        "🚪 {} was exiled from {}",
+                        outcome
+                            .accused
+                            .map(|id| format!("#{id}"))
+                            .unwrap_or_default(),
+                        name
+                    ),
+                );
+            }
+            Punishment::None => {
+                if matches!(outcome.verdict, crate::sim::law::Verdict::Bribed) && serious {
+                    self.push_log(
+                        year,
+                        format!(
+                            "💸 A {} case in {} ended in a bribe",
+                            outcome.kind.name(),
+                            self.tribe_name(outcome.tribe_id)
+                        ),
+                    );
+                }
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Society consequences
+    // ------------------------------------------------------------------
+
+    /// Apply the bounded society report to real beings and treasuries. Rent
+    /// moves wealth, crimes move loot/damage, courts collect fines, and
+    /// migration physically relocates citizens into the destination village.
+    fn apply_society_report(&mut self, report: &SocietyReport, beings: &mut BeingsWorld, year: f64) {
+        // 1. Rent: a real transfer between households.
+        let mut rent_received = 0.0_f32;
+        for transfer in &report.rent {
+            let Some(i) = beings.index_of_id(transfer.member_id) else {
+                continue;
+            };
+            if transfer.delta > 0.0 {
+                beings.wealth[i] = (beings.wealth[i] + transfer.delta).max(0.0);
+                rent_received += transfer.delta;
+            } else {
+                let due = (-transfer.delta).min(beings.wealth[i].max(0.0));
+                beings.wealth[i] -= due;
+            }
+        }
+        self.social_stats.rent_moved += rent_received;
+
+        // 2. Crimes: theft, assault and smuggling have physical consequences.
+        let mut convictions = 0u64;
+        for crime in &report.crimes {
+            self.apply_crime(crime, beings, year);
+            if crime.convicted {
+                convictions += 1;
+            }
+        }
+
+        // 3. Migration: move the citizen, not an abstract population counter.
+        for migration in &report.migrations {
+            self.apply_migration(migration, beings, year);
+        }
+
+        let migrations = report.migrations.len() as u64;
+        let crimes = report.crimes.len() as u64;
+        self.social_stats.migrations = self.social_stats.migrations.saturating_add(migrations);
+        self.social_stats.crimes = self.social_stats.crimes.saturating_add(crimes);
+        self.social_stats.convictions = self.social_stats.convictions.saturating_add(convictions);
+        self.social_stats.promotions = self
+            .social_stats
+            .promotions
+            .saturating_add(report.mobility.iter().filter(|m| m.to > m.from).count() as u64);
+        self.social_stats.demotions = self
+            .social_stats
+            .demotions
+            .saturating_add(report.mobility.iter().filter(|m| m.to < m.from).count() as u64);
+
+        for msg in &report.log {
+            self.push_log(year, msg.clone());
+        }
+        if convictions > 0 {
+            self.push_log(
+                year,
+                format!("⚖ Courts resolved {} crime case(s)", convictions),
+            );
+        }
+    }
+
+    fn apply_crime(&mut self, crime: &CrimeEvent, beings: &mut BeingsWorld, year: f64) {
+        match crime.kind {
+            SocietyCrimeKind::Theft => {
+                let Some(vi) = crime.victim_id.and_then(|id| beings.index_of_id(id)) else {
+                    return;
+                };
+                let stolen = crime.amount.min(beings.wealth[vi].max(0.0));
+                if stolen <= 0.0 {
+                    return;
+                }
+                beings.wealth[vi] -= stolen;
+                if let Some(oi) = beings.index_of_id(crime.offender_id) {
+                    beings.wealth[oi] += stolen;
+                }
+            }
+            SocietyCrimeKind::Assault => {
+                if let Some(vi) = crime.victim_id.and_then(|id| beings.index_of_id(id)) {
+                    beings.energy[vi] = (beings.energy[vi] - crime.amount).max(0.0);
+                    beings.add_bio(vi, year, "Was assaulted".to_string());
+                }
+            }
+            SocietyCrimeKind::Smuggling => {
+                if let Some(t) = self.tribes.iter_mut().find(|t| t.id == crime.tribe_id) {
+                    t.goods_stock = (t.goods_stock - crime.amount).max(0.0);
+                }
+                if let Some(oi) = beings.index_of_id(crime.offender_id) {
+                    beings.wealth[oi] += crime.amount * 0.6;
+                }
+            }
+        }
+        if crime.convicted {
+            if let Some(oi) = beings.index_of_id(crime.offender_id) {
+                let due = crime.fine.min(beings.wealth[oi].max(0.0));
+                beings.wealth[oi] -= due;
+                if due > 0.0 {
+                    let cents = money_from_units(due);
+                    if cents > 0 {
+                        self.economy.credit_treasury(crime.tribe_id, cents);
+                    }
+                }
+                beings.add_bio(
+                    oi,
+                    year,
+                    format!("Convicted of {} in court", crime.kind.name()),
+                );
+            }
+            if let Some(p) = self.institutions.polities.get_mut(&crime.tribe_id) {
+                p.thefts = p.thefts.saturating_add(1);
+            }
+        }
+    }
+
+    fn apply_migration(&mut self, migration: &MigrationEvent, beings: &mut BeingsWorld, year: f64) {
+        let Some(i) = beings.index_of_id(migration.being_id) else {
+            return;
+        };
+        // The person may already have died or been moved by another system.
+        if beings.tribe_id[i] != Some(migration.from_tribe) {
+            return;
+        }
+        let Some(dest) = self
+            .tribes
+            .iter()
+            .find(|t| t.id == migration.to_tribe)
+            .map(|t| {
+                (
+                    t.id,
+                    t.center_x,
+                    t.center_y,
+                    t.culture,
+                    t.language.clone(),
+                    t.name.clone(),
+                )
+            })
+        else {
+            return;
+        };
+        let (dest_id, cx, cy, culture, language, name) = dest;
+        beings.tribe_id[i] = Some(dest_id);
+        beings.culture[i] = culture;
+        beings.adopt_tribe_language(i, &language);
+        beings.home_id[i] = None;
+        beings.work_id[i] = None;
+        beings.mine_entrance[i] = None;
+        beings.leave_building(i);
+        // Deterministic placement in the destination territory.
+        let mut h = migration
+            .being_id
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        h ^= h >> 33;
+        let angle = (h & 0xffff) as f32 / 65_535.0 * std::f32::consts::TAU;
+        let dist = 4.0 + ((h >> 16) & 0xff) as f32 / 255.0 * 8.0;
+        beings.x[i] = (cx + angle.cos() * dist).rem_euclid(GRID_W as f32);
+        beings.y[i] = (cy + angle.sin() * dist).clamp(12.0, (GRID_H - 13) as f32);
+        beings.energy[i] = (beings.energy[i] * 0.85).max(0.0);
+        beings.add_bio(
+            i,
+            year,
+            format!("Migrated from tribe #{} to {}", migration.from_tribe, name),
+        );
     }
 
     // ------------------------------------------------------------------
@@ -4788,6 +5404,10 @@ impl CivilizationSystem {
                 continue;
             };
             let name = self.tribes[t_index].name.clone();
+            let parent_label = match &birth.second_parent_name {
+                Some(other) => format!("{} and {}", birth.parent_name, other),
+                None => birth.parent_name.clone(),
+            };
             let mut event = PublicEvent {
                 id: self.next_event_id,
                 tribe_id: tid,
@@ -4797,17 +5417,24 @@ impl CivilizationSystem {
                 year,
                 remaining_days: 1.0,
                 total_days: 1.0,
-                attendees: 1,
+                attendees: if birth.second_parent_id.is_some() { 2 } else { 1 },
                 speaker_id: Some(birth.parent_id),
                 speaker_name: Some(birth.parent_name.clone()),
                 topic: Concept::Kin,
                 joy: 0.8,
-                description: format!("{} born to {}", birth.child_name, birth.parent_name),
+                description: format!("{} born to {}", birth.child_name, parent_label),
             };
             self.next_event_id += 1;
             if let Some(pi) = beings.index_of_id(birth.parent_id) {
                 beings.affection[pi] = (beings.affection[pi] + 0.18).min(1.0);
                 beings.civic_trust[pi] = (beings.civic_trust[pi] + 0.05).min(1.0);
+            }
+            if let Some(sp) = birth
+                .second_parent_id
+                .and_then(|pid| beings.index_of_id(pid))
+            {
+                beings.affection[sp] = (beings.affection[sp] + 0.18).min(1.0);
+                beings.civic_trust[sp] = (beings.civic_trust[sp] + 0.05).min(1.0);
             }
             event.joy = beings
                 .index_of_id(birth.parent_id)
@@ -5170,7 +5797,15 @@ impl CivilizationSystem {
                         0.2
                     } else {
                         0.0
-                    };
+                    }
+                    // Higher strata are listened to first. This is the social
+                    // layer's class standing, not a personality shortcut.
+                    + self
+                        .society
+                        .class_of(beings.ids[i])
+                        .map(social_standing_weight)
+                        .unwrap_or(0.1)
+                        * 0.4;
                 if best.map(|(_, d)| drive > d).unwrap_or(true) {
                     best = Some((i, drive));
                 }
@@ -5345,6 +5980,14 @@ impl CivilizationSystem {
             }
             let accepted =
                 comprehension > 0.35 && self.rng.gen_bool((0.35 + comprehension * 0.5) as f64);
+
+            // An understood utterance also carries one belief across the gap.
+            // Fidelity is the comprehension of the invented language; the
+            // listener's trust in this speaker is applied inside the beings
+            // layer.
+            if comprehension > 0.35 {
+                beings.transmit_belief(speaker_idx, listener_idx, comprehension, year * 365.25);
+            }
 
             // Trial-and-error social learning: the act is reinforced by the
             // actual outcome, not by the being's personality label.
@@ -5956,6 +6599,65 @@ impl CivilizationSystem {
         }
     }
 
+    /// Drop tribes whose last member is gone while leaving physical evidence
+    /// (ruins, belongings, a grave) at the settlement site.
+    fn retire_extinct_tribes(
+        &mut self,
+        planet: &mut Planet,
+        year: f64,
+        remnants: &mut RemnantsSystem,
+    ) {
+        let mut fallen: Vec<TribeFall> = Vec::new();
+        self.tribes.retain(|t| {
+            if t.member_count > 0 {
+                return true;
+            }
+            let remembered = t
+                .buildings
+                .iter()
+                .filter(|b| b.kind.is_home())
+                .count()
+                .max(1) as u32;
+            for b in &t.buildings {
+                planet.clear_footprint_for(b.footprint, b.id);
+                remnants.record_building_loss(
+                    b.kind,
+                    b.footprint,
+                    b.x,
+                    b.y,
+                    RemnantCause::Extinct,
+                    year,
+                );
+            }
+            remnants.record_deaths(
+                t.center_x,
+                t.center_y,
+                remembered,
+                RemnantCause::Extinct,
+                year,
+            );
+            fallen.push(TribeFall {
+                year,
+                id: t.id,
+                name: t.name.clone(),
+                x: t.center_x,
+                y: t.center_y,
+                members: t.member_count as u32,
+                buildings: t.buildings.len() as u32,
+                food: t.food_stock,
+            });
+            false
+        });
+        // Hand the vanished settlements to the aftermath layer. This is the
+        // only place where "the last member is gone" is authoritative.
+        for fall in fallen {
+            if self.recent_extinctions.len() >= MAX_TRIBE_FALLS {
+                self.recent_extinctions.pop_front();
+            }
+            self.recent_extinctions.push_back(fall);
+        }
+    }
+
     pub fn find_tribe_at(&self, wx: f32, wy: f32) -> Option<u32> {
         for t in &self.tribes {
             let dx = SpatialGrid::wrapped_dx(wx, t.center_x);
@@ -5975,6 +6677,7 @@ impl CivilizationSystem {
         planet: &mut Planet,
         tribe_id: u32,
         building_id: u32,
+        remnants: &mut RemnantsSystem,
     ) -> bool {
         let Some(t) = self.tribes.iter_mut().find(|t| t.id == tribe_id) else {
             return false;
@@ -5984,6 +6687,14 @@ impl CivilizationSystem {
         };
         let b = t.buildings.remove(pos);
         planet.clear_footprint_for(b.footprint, b.id);
+        remnants.record_building_loss(
+            b.kind,
+            b.footprint,
+            b.x,
+            b.y,
+            RemnantCause::Abandoned,
+            self.last_year,
+        );
         match b.kind {
             BuildingKind::FarmPlot => t.farms = t.farms.saturating_sub(1),
             BuildingKind::Clinic => t.clinics = t.clinics.saturating_sub(1),
@@ -6549,6 +7260,36 @@ mod tests {
     }
 
     #[test]
+    fn extinct_tribe_leaves_ruins_and_graves() {
+        let mut civ = CivilizationSystem::new(7);
+        let mut tribe = test_tribe();
+        tribe.member_count = 0; // last citizen just died
+        civ.tribes.push(tribe);
+        let mut planet = Planet::flat_test();
+        let mut remnants = RemnantsSystem::new();
+
+        civ.retire_extinct_tribes(&mut planet, 3.5, &mut remnants);
+
+        assert!(civ.tribes.is_empty(), "extinct tribe is retired");
+        assert_eq!(
+            remnants.ruins().len(),
+            4,
+            "every building leaves a ruin, not a silent deletion"
+        );
+        assert!(remnants
+            .ruins()
+            .iter()
+            .all(|r| r.cause == RemnantCause::Extinct));
+        assert_eq!(remnants.graves().len(), 1);
+        assert!(remnants.graves()[0].count >= 1);
+        assert_eq!(remnants.graves()[0].cause, RemnantCause::Extinct);
+        assert!(
+            !remnants.bundles().is_empty(),
+            "lost homes leave belongings"
+        );
+    }
+
+    #[test]
     fn interiors_have_rooms_furniture_and_real_occupants() {
         let tribe = test_tribe();
         let mut civ = CivilizationSystem::new(3);
@@ -6663,6 +7404,8 @@ mod tests {
             child_name: "Nora".to_string(),
             parent_id,
             parent_name: beings.names[0].clone(),
+            second_parent_id: None,
+            second_parent_name: None,
             tribe_id: Some(tribe.id),
             home_id: Some(10),
             x: 112.0,

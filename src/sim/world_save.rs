@@ -1,4 +1,4 @@
-﻿//! Versioned full-world checkpoint.
+//! Versioned full-world checkpoint.
 //!
 //! Unlike `persistence` (which stores only learned being state), this module
 //! stores the dynamic world: time, planet layers, beings, fauna, civilization,
@@ -8,41 +8,62 @@
 //!
 //! Format (little endian):
 //!   "GENWRLD1" | u16 version | header | history | solar | planet | fauna |
-//!   beings | civilization | world-extensions (v4+) | space | hazards |
-//!   weather | knowledge | autonomy | infrastructure | agriculture |
-//!   underground | "ENDW"
-//! (v4-v6 omit the weather/knowledge tail; v1-v7 omit the v8 systems tail.)
+//!   beings | health (v9+) | civilization | world-extensions (v4+) | space |
+//!   hazards | weather | knowledge | economy | institutions | autonomy |
+//!   infrastructure | agriculture | underground | innovation (v9+) |
+//!   beliefs (v9+) | family (v9+) | culture (v9+) | society (v9+) | "ENDW"
+//! (v4-v6 omit the weather/knowledge tail; v1-v7 omit the v8 systems tail;
+//! v1-v8 omit every v9 tail block.)
 //!
 //! Every collection is bounded on read. A corrupt, truncated or future-version
 //! file returns `io::Error` instead of panicking.
+//!
+//! v9 adds the per-being health block (immediately after `beings`), the cached
+//! autonomy intent inside each mind row, and the innovation-learning tail.
+//! Health/injury rows are aligned one-to-one with the being list: a length
+//! mismatch is treated as corruption instead of being silently padded.
 //!
 //! v8 size bounds (hard caps, real saves are far smaller):
 //!   autonomy  20_000 minds x ~0.75 KB  ~= 15 MB
 //!   infra      8_192 nodes + 32_768 links ~= 2.5 MB
 //!   agri      50_000 fields + 50_000 herds ~= 8.5 MB
 //!   caves     48 regions x 6_912 sparse cell diffs ~= 5.3 MB
+//!   health   200_000 beings x (37 B + up to 6 x 11 B) ~= 7.4 MB typical
+//!   innov     20_000 minds x ~115 B ~= 2.3 MB
 //! Underground stores only cells that differ from the deterministic generated
 //! baseline; pristine regions cost a fixed ~150-byte header.
 
-use crate::sim::beings::{BeingGenome, BeingsWorld, Personality};
+use crate::sim::beings::{BeingGenome, BeingsWorld, DeathCause, Personality};
+use crate::sim::family::{FamilyRegistry, KinRecord, MAX_CHILDREN, MAX_PARENTS};
 use crate::sim::brain::{ConnectionGene, NeuralBrain, NodeGene, NodeKind as BrainNodeKind};
 use crate::sim::agriculture::{
     AgricultureStats, Barn, CropKind, Field, GrowthStage, Herd, LivestockProducts, SoilNutrients,
 };
 use crate::sim::autonomy::{
-    Action as AutonomyAction, Aspiration, AutonomySystem, BeingMind, EventMemory, Goal, Memory,
-    MindRestore, NeedState, Outcome as AutonomyOutcome, PersonMemory, PlaceKind, PlaceMemory,
-    PlanStep, GOAL_COUNT, MAX_EVENTS, MAX_PLACES, MAX_PEOPLE, MAX_PLAN_STEPS, ROLE_COUNT,
+    Action as AutonomyAction, Aspiration, AutonomySystem, BeingMind, EventMemory, Goal,
+    Intent as AutonomyIntent, Memory, MindRestore, NeedState, Outcome as AutonomyOutcome,
+    PersonMemory, PlaceKind, PlaceMemory, PlanStep, GOAL_COUNT, MAX_EVENTS, MAX_PLACES,
+    MAX_PEOPLE, MAX_PLAN_STEPS, ROLE_COUNT,
+};
+use crate::sim::beliefs::{
+    Belief as CitizenBelief, BeliefBook, BeliefSource, BeliefSystem, BeliefTopic, MAX_BELIEFS,
+    MAX_EVIDENCE,
 };
 use crate::sim::civilization::{
     Building, BuildingKind, BuildingRoom, BuildingRoomKind, CitizenRole, ConstructionStage,
     CultureStyle, GovType, MaterialStockpile, Orientation, TechEra, TileRect, TradeCaravan,
     TradeCargo, Tribe, TribePolicy,
 };
-use crate::sim::conflict::{CasusBelli, ConflictSystem, Treaty, TreatyKind, TribeWarState, War};
+use crate::sim::conflict::{
+    CasusBelli, ConflictSystem, Envoy, EnvoyPurpose, Treaty, TreatyKind, TribeWarState, War,
+};
+use crate::sim::culture::{
+    ArtForm, ArtSubject, Artwork, Belief, BeliefKind, BeliefOrigin, CultureSystem, FestivalKind,
+    FestivalRecord, Priest, Rite, SacredSite, SacredSiteKind, TribeCulture,
+};
 use crate::sim::economy::{
-    AccountId, Economy, EconomyStats, Firm, FirmKind, Inventory, ItemId, Ledger, Market, Money,
-    PriceBook, TaxPolicy, TradeRoute, TribeEconomy,
+    AccountId, CreditMarket, Economy, EconomyStats, Firm, FirmKind, FirmOwner, Inventory, ItemId,
+    Ledger, Market, Money, PriceBook, RecipeId, TaxPolicy, TradeRoute, TribeEconomy,
 };
 use crate::sim::fauna::{FaunaState, Species};
 use crate::sim::hazards::{
@@ -52,9 +73,21 @@ use crate::sim::infrastructure::{
     InfraLink, InfraNode, LinkKind, NetworkKind, NodeKind as InfraNodeKind, VehicleFleet, NET_COUNT,
 };
 use crate::sim::institutions::{Institutions, Laws, Polity, Regime};
-use crate::sim::knowledge::{Book, KnowledgeWorld, Library, ACADEMY_SHELVES};
-use crate::sim::language::{CommContext, LanguageTracker, Lexicon, WordEntryStats, SYLLABLES};
-use crate::sim::planet::{GRID_H, GRID_W};
+use crate::sim::injury::{
+    BodyLocation, Injury, InjurySet, InjuryType, MAX_ACTIVE_INJURIES,
+};
+use crate::sim::innovation::{InnovationRestore, InnovationSystem, N_ACTIVITIES};
+use crate::sim::knowledge::{Book, GrammarStamp, KnowledgeWorld, Library, ACADEMY_SHELVES};
+use crate::sim::law::{
+    Court, CrimeKind, CrimeReport, LawArea, LawBook, LawCode, LawStats, LawSystem,
+};
+use crate::sim::language::{
+    ClassEvidence, CommContext, GrammarBook, LanguageTracker, Lexicon, Morphology, Phonology,
+    TribeGrammar, WordClass, WordEntryStats, WordOrder, MAX_TRIBE_GRAMMARS, NUM_CLASSES, NUM_CUES,
+    SYLLABLES, VOCAB_SIZE,
+};
+use crate::sim::planet::{BridgeSpan, CrossingKind, GRID_H, GRID_W, MAX_BRIDGE_SPANS};
+use crate::sim::prerequisites::GovernmentTier;
 use crate::sim::proto_language::{
     ContextVec, LexEntry, ProtoLexicon, SoundSeq, CONTEXT_DIM, MAX_ENTRIES, MAX_SEQ, PHONEMES,
 };
@@ -62,9 +95,13 @@ use crate::sim::social::{
     Concept, SocialPolicy, SocialStats, SpeechAct, TribeLanguage, TribeRelation, Utterance,
     NUM_ACTS, NUM_POLICY_FEATURES, NUM_TERMS,
 };
+use crate::sim::society::{
+    CrimeProfile, LandParcel, MemberStatus, SocialClass, SocietySystem, TribeSociety,
+    MAX_PARCELS_PER_TRIBE, MAX_SOCIETIES, MAX_TRACKED_MEMBERS,
+};
 use crate::sim::space::{
-    ColonyStatus, EarthLiftoff, MissionKind, OffworldBldKind, OffworldBuilding, OffworldColonist,
-    SpaceColony, SpaceShip, MIN_COLONY_EQUIPMENT, MIN_COLONY_SUPPLIES,
+    ColonyKind, ColonyStatus, EarthLiftoff, MissionKind, OffworldBldKind, OffworldBuilding,
+    OffworldColonist, SpaceColony, SpaceShip, MIN_COLONY_EQUIPMENT, MIN_COLONY_SUPPLIES,
 };
 use crate::sim::tech::{TechId, TechState};
 use crate::sim::underground::{
@@ -93,11 +130,35 @@ pub const WORLD_MAGIC: &[u8; 8] = b"GENWRLD1";
 /// and colony equipment/knowledge. v7 adds full climate episodes and the
 /// physical library/book knowledge layer. v8 adds the per-tile road surface
 /// class plus autonomy minds, the infrastructure graph, agriculture and
-/// underground mining state. v1-v7 files remain readable; old roads are
-/// re-derivable from their wear strength, missing extensions start empty and
-/// old saves re-derive technology conservatively from real institutions.
-pub const WORLD_VERSION: u16 = 8;
+/// underground mining state. v9 is a single shared stream that adds explicit
+/// bridge/ford crossing tiles plus bounded world-space bridge spans (inside the
+/// planet block), per-being health/wounds/injuries/shock/morale/death cause,
+/// the cached autonomy intent on each mind row, and the innovation-learning
+/// tail. It also adds persisted lexicon evidence/confidence, learned per-tribe
+/// grammar (word classes, word order, morphology), the grammatical phrase
+/// stamped into each book, per-citizen belief books (food, danger, trust,
+/// efficacy and disease attribution), the real kinship registry (partners,
+/// parents, children, lineage), the culture tail (beliefs, rites, festivals,
+/// artworks, priests and sacred sites), firm capital/ownership/credit/tax
+/// depth, formal law codes, courts, sentences, corruption records and
+/// diplomatic envoys, social classes, land parcels, migration, crime and
+/// mobility state, colony anchor kinds (surface, aerostat, belt mining) with
+/// their yields and lifetime extraction totals, and deeper wildlife ecology
+/// (separate health/injury, hunger, sex, stored herd ids, disease burden,
+/// carrion and predation/scavenging statistics), so language, misinformation,
+/// families, culture, the deep economy, the law, the class structure, offworld
+/// operations and wildlife survive a checkpoint. v1-v8 files remain readable;
+/// old roads are re-derivable from their wear strength, missing extensions
+/// start empty, old saves have no crossings or health rows, old saves re-derive
+/// technology conservatively from real institutions, and a pre-v9 save starts
+/// with an empty law layer that codifies on the next institutional cycle. A
+/// pre-v9 save also has no kinship links, so it loads with link-free records
+/// for its living citizens rather than invented family members.
+pub const WORLD_VERSION: u16 = 9;
 const MIN_WORLD_VERSION: u16 = 1;
+/// First version whose fauna rows carry separate health, hunger, sex, herd,
+/// disease and the carrion tail.
+const FAUNA_ECOLOGY_VERSION: u16 = 9;
 /// First version whose buildings carry the extended multi-tile block.
 const BUILDING_STATE_VERSION: u16 = 3;
 /// First version with economy, institutions and conflict state.
@@ -113,11 +174,36 @@ const POLITY_PRISON_VERSION: u16 = 5;
 const CLIMATE_KNOWLEDGE_VERSION: u16 = 7;
 /// First version with an explicit per-tile road surface class.
 const ROAD_SURFACE_VERSION: u16 = 8;
+/// First version with colony anchor kind, mining yield and extraction totals.
+const SPACE_COLONY_KIND_VERSION: u16 = 9;
 /// First version with autonomy minds, infrastructure, agriculture and the
 /// underground mining tail. Shares the v8 tail with the road surface layer;
 /// the fixed v8 stream order is: road surface, then autonomy, infrastructure,
 /// agriculture and finally the underground mining state.
 const AUTONOMY_INFRA_AGRI_UNDERGROUND_VERSION: u16 = 8;
+/// v9 gate shared by every v9 addition: bridge/ford crossing tiles and spans
+/// in the planet block, the per-being health block, the cached autonomy intent,
+/// the innovation-learning tail, persisted lexicon evidence and learned
+/// per-tribe grammar, per-citizen belief books, the kinship registry, the
+/// culture tail, deeper firms, formal law and diplomacy, social classes and
+/// land, and the deep wildlife ecology. Keeping one constant guarantees writer
+/// and reader agree on the byte order for the whole version.
+const V9_VERSION: u16 = 9;
+/// First version with persisted lexicon evidence, per-tribe learned grammar
+/// and the grammatical phrase/metadata stored with each book.
+const GRAMMAR_LEXICON_VERSION: u16 = V9_VERSION;
+/// First version with per-citizen belief books.
+const BELIEFS_VERSION: u16 = V9_VERSION;
+/// First version with the real kinship registry tail.
+const FAMILY_VERSION: u16 = V9_VERSION;
+/// First version with the emergent culture tail.
+const CULTURE_VERSION: u16 = V9_VERSION;
+/// First version with firm capital/credit/tax depth.
+const ECONOMY_DEPTH_VERSION: u16 = V9_VERSION;
+/// First version with formal law codes, courts and envoys.
+const LAW_DIPLOMACY_VERSION: u16 = V9_VERSION;
+/// First version with social classes, land parcels, migration and crime state.
+const SOCIETY_VERSION: u16 = V9_VERSION;
 const END_MAGIC: &[u8; 4] = b"ENDW";
 
 const MAX_BEINGS: usize = 200_000;
@@ -143,12 +229,22 @@ const MAX_WARS: usize = 100_000;
 const MAX_TREATIES: usize = 100_000;
 const MAX_POLITIES: usize = 4_096;
 const MAX_ACCOUNTS: usize = 1_000_000;
+const MAX_LAW_BOOKS: usize = 4_096;
+const MAX_LAW_COURTS: usize = 4_096;
+const MAX_LAW_STATS: usize = 4_096;
+const MAX_LAW_PENDING: usize = 256;
+const MAX_ENVOYS: usize = 20_000;
 const MAX_SHIPS: usize = 100_000;
 const MAX_COLONISTS: usize = 10_000;
 
 // v8 sections. These mirror each system's own hard capacity; they only guard
 // against a corrupt length prefix.
 const MAX_AUTONOMY_MINDS: usize = 20_000;
+/// v9 innovation learning. Bounded like the autonomy table so the checkpoint
+/// stays compact even for very large populations.
+const MAX_INNOVATION_MINDS: usize = 20_000;
+/// Belief books are one per living being; the cap mirrors `MAX_BEINGS`.
+const MAX_BELIEF_BOOKS: usize = MAX_BEINGS;
 const MAX_INFRA_NODES: usize = 8_192;
 const MAX_INFRA_LINKS: usize = 32_768;
 const MAX_INFRA_FLEETS: usize = 4_096;
@@ -158,6 +254,15 @@ const MAX_AGRI_BARNS: usize = 4_096;
 const MAX_UG_REGIONS: usize = MAX_REGIONS;
 const MAX_UG_CELL_DIFFS: usize = REGION_W * REGION_H * LEVELS;
 const MAX_UG_ENTRANCES: usize = MAX_ENTRANCES;
+
+// v9 culture tail. These mirror the module's own hard caps.
+const MAX_CULTURE_TRIBES: usize = 64;
+const MAX_CULTURE_BELIEFS: usize = 8;
+const MAX_CULTURE_RITES: usize = 8;
+const MAX_CULTURE_ARTWORKS: usize = 16;
+const MAX_CULTURE_SITES: usize = 8;
+const MAX_CULTURE_PRIESTS: usize = 4;
+const MAX_CULTURE_FESTIVALS: usize = 16;
 
 // v3 sections. Caps are deliberately small relative to any real world; they
 // exist so a corrupt length prefix cannot trigger a giant allocation.
@@ -169,6 +274,7 @@ const MAX_TOTAL_BOOKS: usize = 200_000;
 const MAX_BOOKS_PER_LIBRARY: usize = 2_048;
 const MAX_BOOK_WORDS: usize = 64;
 const MAX_BOOK_SCRIPT: usize = 64;
+const MAX_BOOK_PHRASE: usize = 8;
 const MAX_ECON_TRIBES: usize = 4_096;
 const MAX_MARKET_BOOKS: usize = 256;
 const MAX_INVENTORY_ITEMS: usize = 1_024;
@@ -245,6 +351,15 @@ impl<W: Write> Enc<W> {
             None => self.u8(0),
         }
     }
+    fn opt_u64(&mut self, v: Option<u64>) -> std::io::Result<()> {
+        match v {
+            Some(x) => {
+                self.u8(1)?;
+                self.u64(x)
+            }
+            None => self.u8(0),
+        }
+    }
     fn str(&mut self, s: &str) -> std::io::Result<()> {
         let b = s.as_bytes();
         if b.len() > MAX_STR {
@@ -314,6 +429,13 @@ impl<R: Read> Dec<R> {
         match self.u8()? {
             0 => Ok(None),
             1 => Ok(Some(self.u32()?)),
+            _ => Err(invalid("invalid option tag in world file")),
+        }
+    }
+    fn opt_u64(&mut self) -> std::io::Result<Option<u64>> {
+        match self.u8()? {
+            0 => Ok(None),
+            1 => Ok(Some(self.u64()?)),
             _ => Err(invalid("invalid option tag in world file")),
         }
     }
@@ -411,25 +533,43 @@ fn write_world(path: impl AsRef<Path>, sim: &Simulation, version: u16) -> std::i
     write_history(&mut e, sim)?;
     write_solar(&mut e, sim)?;
     write_planet(&mut e, sim, version)?;
-    write_fauna(&mut e, &sim.fauna)?;
-    write_beings(&mut e, &sim.beings)?;
+    write_fauna(&mut e, &sim.fauna, version)?;
+    write_beings(&mut e, &sim.beings, version)?;
+    if version >= V9_VERSION {
+        write_being_health(&mut e, &sim.beings)?;
+    }
     write_civ(&mut e, sim, version)?;
     if version >= WORLD_EXTENSION_VERSION {
-        write_world_extensions(&mut e, sim)?;
+        write_world_extensions(&mut e, sim, version)?;
     }
     write_space(&mut e, sim, version)?;
     write_hazards(&mut e, &sim.hazards)?;
     if version >= CLIMATE_KNOWLEDGE_VERSION {
         write_weather(&mut e, &sim.weather)?;
-        write_knowledge(&mut e, &sim.civ.knowledge)?;
-        write_economy(&mut e, &sim.civ.economy)?;
+        write_knowledge(&mut e, &sim.civ.knowledge, version)?;
+        write_economy(&mut e, &sim.civ.economy, version)?;
         write_institutions(&mut e, &sim.civ.institutions)?;
     }
     if version >= AUTONOMY_INFRA_AGRI_UNDERGROUND_VERSION {
-        write_autonomy(&mut e, &sim.beings.autonomy)?;
+        write_autonomy(&mut e, &sim.beings.autonomy, version)?;
         write_infrastructure(&mut e, &sim.civ.infrastructure)?;
         write_agriculture(&mut e, &sim.civ.agri)?;
         write_underground(&mut e, sim)?;
+    }
+    if version >= V9_VERSION {
+        write_innovation(&mut e, &sim.beings.innovation)?;
+    }
+    if version >= BELIEFS_VERSION {
+        write_beliefs(&mut e, &sim.beings.beliefs)?;
+    }
+    if version >= FAMILY_VERSION {
+        write_family(&mut e, &sim.beings.family)?;
+    }
+    if version >= CULTURE_VERSION {
+        write_culture(&mut e, &sim.civ.culture)?;
+    }
+    if version >= SOCIETY_VERSION {
+        write_society(&mut e, &sim.civ.society)?;
     }
     e.bytes(END_MAGIC)?;
     e.w.flush()
@@ -469,8 +609,11 @@ pub fn load_world(path: impl AsRef<Path>, sim: &mut Simulation) -> std::io::Resu
     read_history(&mut d, sim)?;
     read_solar(&mut d, sim)?;
     read_planet(&mut d, sim, version)?;
-    read_fauna(&mut d, sim)?;
+    read_fauna(&mut d, sim, version)?;
     let beings = read_beings(&mut d, sim, version)?;
+    if version >= V9_VERSION {
+        read_being_health(&mut d, sim)?;
+    }
     read_civ(&mut d, sim, version)?;
     if version >= WORLD_EXTENSION_VERSION {
         read_world_extensions(&mut d, sim, version)?;
@@ -479,15 +622,35 @@ pub fn load_world(path: impl AsRef<Path>, sim: &mut Simulation) -> std::io::Resu
     read_hazards(&mut d, sim)?;
     if version >= CLIMATE_KNOWLEDGE_VERSION {
         read_weather(&mut d, sim)?;
-        read_knowledge(&mut d, sim)?;
-        read_economy(&mut d, sim)?;
+        read_knowledge(&mut d, sim, version)?;
+        read_economy(&mut d, sim, version)?;
         read_institutions(&mut d, sim)?;
     }
     if version >= AUTONOMY_INFRA_AGRI_UNDERGROUND_VERSION {
-        read_autonomy(&mut d, sim)?;
+        read_autonomy(&mut d, sim, version)?;
         read_infrastructure(&mut d, sim)?;
         read_agriculture(&mut d, sim)?;
         read_underground(&mut d, sim)?;
+    }
+    if version >= V9_VERSION {
+        read_innovation(&mut d, sim)?;
+    }
+    if version >= BELIEFS_VERSION {
+        read_beliefs(&mut d, sim)?;
+    } else {
+        // A save from before v9 has no belief books. Drop the empty books of
+        // the freshly built world so no accidental convictions are attributed
+        // to restored citizens.
+        sim.beings.beliefs.clear();
+    }
+    if version >= FAMILY_VERSION {
+        read_family(&mut d, sim)?;
+    }
+    if version >= CULTURE_VERSION {
+        read_culture(&mut d, sim)?;
+    }
+    if version >= SOCIETY_VERSION {
+        read_society(&mut d, sim)?;
     }
 
     let mut end = [0u8; 4];
@@ -507,9 +670,12 @@ pub fn load_world(path: impl AsRef<Path>, sim: &mut Simulation) -> std::io::Resu
         &sim.beings.culture,
         sim.seed,
     );
-    // Innovation skill/experiment state is not persisted; rebuild it by
-    // stable citizen id so per-being rows line up again after a load.
+    // v9 restores learned innovation rows above; older files have none. In
+    // both cases reconcile by stable citizen id so per-being rows line up.
     sim.beings.ensure_innovation_sync();
+    // Kinship rows are id-keyed. A pre-v9 file has none: create blank rows for
+    // living citizens instead of inventing relatives.
+    sim.beings.ensure_family_sync();
 
     sim.beings.spatial.rebuild(&sim.beings.x, &sim.beings.y);
     sim.fauna.spatial.rebuild(&sim.fauna.x, &sim.fauna.y);
@@ -671,9 +837,13 @@ fn write_planet<W: Write>(e: &mut Enc<W>, sim: &Simulation, version: u16) -> std
         || sim.planet.moisture.len() != expected
         || sim.planet.road.len() != expected
         || sim.planet.road_surface.len() != expected
+        || sim.planet.crossing.len() != expected
         || sim.planet.ore.len() != expected
     {
         return Err(invalid("planet layers are not grid sized"));
+    }
+    if sim.planet.bridges.len() > MAX_BRIDGE_SPANS {
+        return Err(invalid("planet bridge span list exceeds its bound"));
     }
     e.f64(sim.planet.total_biomass)?;
     e.f32(sim.planet.mean_surface_temp_c)?;
@@ -692,6 +862,19 @@ fn write_planet<W: Write>(e: &mut Enc<W>, sim: &Simulation, version: u16) -> std
     if version >= ROAD_SURFACE_VERSION {
         e.u32(sim.planet.road_surface.len() as u32)?;
         e.bytes(&sim.planet.road_surface)?;
+    }
+    if version >= V9_VERSION {
+        e.u32(sim.planet.crossing.len() as u32)?;
+        e.bytes(&sim.planet.crossing)?;
+        e.u32(sim.planet.bridges.len() as u32)?;
+        for span in &sim.planet.bridges {
+            e.f32(span.ax)?;
+            e.f32(span.ay)?;
+            e.f32(span.bx)?;
+            e.f32(span.by)?;
+            e.u8(span.kind as u8)?;
+            e.u8(span.surface)?;
+        }
     }
     Ok(())
 }
@@ -744,6 +927,39 @@ fn read_planet<R: Read>(d: &mut Dec<R>, sim: &mut Simulation, version: u16) -> s
             })
             .collect();
     }
+    if version >= V9_VERSION {
+        sim.planet.crossing =
+            d.u8_exact(expected, "planet crossing layer size mismatch")?;
+        let count = d.u32()? as usize;
+        if count > MAX_BRIDGE_SPANS {
+            return Err(invalid("bridge span count exceeds its bound"));
+        }
+        let mut spans = Vec::with_capacity(count);
+        for _ in 0..count {
+            let ax = sanitize(d.f32()?, -(GRID_W as f32) * 2.0, GRID_W as f32 * 3.0);
+            let ay = sanitize(d.f32()?, 0.0, (GRID_H - 1) as f32);
+            let bx = sanitize(d.f32()?, -(GRID_W as f32) * 2.0, GRID_W as f32 * 3.0);
+            let by = sanitize(d.f32()?, 0.0, (GRID_H - 1) as f32);
+            let kind = CrossingKind::from_u8(d.u8()?);
+            let surface = d.u8()?.min(5);
+            if kind.is_crossing() {
+                spans.push(BridgeSpan {
+                    ax,
+                    ay,
+                    bx,
+                    by,
+                    kind,
+                    surface,
+                });
+            }
+        }
+        sim.planet.bridges = spans;
+    } else {
+        // Pre-v9 saves never contained crossings; roads simply stop at the
+        // bank until a new link is built.
+        sim.planet.crossing = vec![0; expected];
+        sim.planet.bridges.clear();
+    }
     Ok(())
 }
 
@@ -751,7 +967,11 @@ fn read_planet<R: Read>(d: &mut Dec<R>, sim: &mut Simulation, version: u16) -> s
 // Fauna
 // ---------------------------------------------------------------------------
 
-fn write_fauna<W: Write>(e: &mut Enc<W>, f: &crate::sim::fauna::FaunaWorld) -> std::io::Result<()> {
+fn write_fauna<W: Write>(
+    e: &mut Enc<W>,
+    f: &crate::sim::fauna::FaunaWorld,
+    version: u16,
+) -> std::io::Result<()> {
     let n = f.ids.len();
     e.u32(n as u32)?;
     for i in 0..n {
@@ -766,6 +986,14 @@ fn write_fauna<W: Write>(e: &mut Enc<W>, f: &crate::sim::fauna::FaunaWorld) -> s
         e.f32(f.age_days[i])?;
         e.u32(f.generation[i])?;
         e.u8(fauna_state_to_u8(f.state[i]))?;
+        if version >= FAUNA_ECOLOGY_VERSION {
+            e.f32(f.health[i])?;
+            e.f32(f.max_health[i])?;
+            e.f32(f.hunger[i])?;
+            e.u8(f.sex[i])?;
+            e.u32(f.herd_id[i])?;
+            e.f32(f.disease[i])?;
+        }
     }
     e.usize64(f.herbivore_count)?;
     e.usize64(f.predator_count)?;
@@ -773,10 +1001,29 @@ fn write_fauna<W: Write>(e: &mut Enc<W>, f: &crate::sim::fauna::FaunaWorld) -> s
     e.u64(f.total_births)?;
     e.u64(f.total_deaths)?;
     e.f32(f.last_step_ms)?;
+    if version >= FAUNA_ECOLOGY_VERSION {
+        e.usize64(f.scavenger_count)?;
+        e.u64(f.total_predation_kills)?;
+        e.u64(f.total_scavenge_events)?;
+        e.u64(f.total_disease_deaths)?;
+        e.u32(f.carcasses.len() as u32)?;
+        for c in &f.carcasses {
+            e.f32(c.x)?;
+            e.f32(c.y)?;
+            e.f32(c.biomass)?;
+            e.f32(c.decay_days)?;
+        }
+        e.u32(f.next_herd_id)?;
+        e.u64(f.next_id)?;
+    }
     Ok(())
 }
 
-fn read_fauna<R: Read>(d: &mut Dec<R>, sim: &mut Simulation) -> std::io::Result<()> {
+fn read_fauna<R: Read>(
+    d: &mut Dec<R>,
+    sim: &mut Simulation,
+    version: u16,
+) -> std::io::Result<()> {
     let n = d.count(MAX_FAUNA)?;
     let f = &mut sim.fauna;
     f.ids.clear();
@@ -787,21 +1034,68 @@ fn read_fauna<R: Read>(d: &mut Dec<R>, sim: &mut Simulation) -> std::io::Result<
     f.vy.clear();
     f.energy.clear();
     f.max_energy.clear();
+    f.health.clear();
+    f.max_health.clear();
+    f.hunger.clear();
+    f.sex.clear();
+    f.herd_id.clear();
+    f.disease.clear();
     f.age_days.clear();
     f.generation.clear();
     f.state.clear();
+    f.carcasses.clear();
+    f.heading.clear();
+    f.facing.clear();
+    f.walk_phase.clear();
+    f.moving.clear();
+    let mut max_id = 0u64;
+    let ecology = version >= FAUNA_ECOLOGY_VERSION;
     for _ in 0..n {
-        f.ids.push(d.u64()?);
-        f.species.push(species_from_u8(d.u8()?)?);
-        f.x.push(d.f32()?);
-        f.y.push(d.f32()?);
-        f.vx.push(d.f32()?);
-        f.vy.push(d.f32()?);
-        f.energy.push(d.f32()?);
-        f.max_energy.push(d.f32()?);
-        f.age_days.push(d.f32()?);
+        let id = d.u64()?;
+        max_id = max_id.max(id);
+        f.ids.push(id);
+        let sp = species_from_u8(d.u8()?)?;
+        f.species.push(sp);
+        f.x.push(sanitize(d.f32()?, 0.0, MAX_COORD));
+        f.y.push(sanitize(d.f32()?, 0.0, MAX_COORD));
+        let vx = sanitize(d.f32()?, -MAX_COORD, MAX_COORD);
+        let vy = sanitize(d.f32()?, -MAX_COORD, MAX_COORD);
+        f.vx.push(vx);
+        f.vy.push(vy);
+        f.heading.push(vy.atan2(vx));
+        f.facing.push(if vx < 0.0 { -1 } else { 1 });
+        f.walk_phase.push(0.0);
+        f.moving.push(false);
+        // Stream order matches write_fauna: energy, then max_energy.
+        let energy = sanitize(d.f32()?, 0.0, MAX_COORD);
+        let max_e = sanitize(d.f32()?, 0.001, MAX_COORD);
+        f.energy.push(energy.min(max_e));
+        f.max_energy.push(max_e);
+        f.age_days.push(sanitize(d.f32()?, 0.0, MAX_DAYS));
         f.generation.push(d.u32()?);
         f.state.push(fauna_state_from_u8(d.u8()?)?);
+        if ecology {
+            let health = sanitize(d.f32()?, 0.0, MAX_COORD);
+            let max_h = sanitize(d.f32()?, 0.001, MAX_COORD);
+            f.health.push(health.min(max_h));
+            f.max_health.push(max_h);
+            f.hunger.push(sanitize(d.f32()?, 0.0, 1.0));
+            f.sex.push(d.u8()? & 1);
+            f.herd_id.push(d.u32()?);
+            f.disease.push(sanitize(d.f32()?, 0.0, 1.0));
+        } else {
+            // Legacy v1-v8 animals have no health pool: derive a sensible
+            // starting condition from their energy so loaded worlds feel
+            // continuous.
+            let hp = sp.max_health();
+            let frac = (f.energy[f.energy.len() - 1] / max_e).clamp(0.0, 1.0);
+            f.max_health.push(hp);
+            f.health.push(hp * (0.55 + 0.45 * frac));
+            f.hunger.push((1.0 - frac).clamp(0.0, 1.0));
+            f.sex.push((f.ids.len() as u8) & 1);
+            f.herd_id.push(0);
+            f.disease.push(0.0);
+        }
     }
     f.herbivore_count = d.u64()? as usize;
     f.predator_count = d.u64()? as usize;
@@ -809,6 +1103,35 @@ fn read_fauna<R: Read>(d: &mut Dec<R>, sim: &mut Simulation) -> std::io::Result<
     f.total_births = d.u64()?;
     f.total_deaths = d.u64()?;
     f.last_step_ms = d.f32()?;
+    if ecology {
+        f.scavenger_count = d.u64()? as usize;
+        f.total_predation_kills = d.u64()?;
+        f.total_scavenge_events = d.u64()?;
+        f.total_disease_deaths = d.u64()?;
+        let carcasses = d.count(crate::sim::fauna::MAX_CARCASSES)?;
+        for _ in 0..carcasses {
+            let x = sanitize(d.f32()?, 0.0, MAX_COORD);
+            let y = sanitize(d.f32()?, 0.0, MAX_COORD);
+            let biomass = sanitize(d.f32()?, 0.0, MAX_COORD);
+            let decay_days = sanitize(d.f32()?, 0.0, MAX_DAYS);
+            f.carcasses.push(crate::sim::fauna::Carcass {
+                x,
+                y,
+                biomass,
+                decay_days,
+            });
+        }
+        f.next_herd_id = d.u32()?.max(1);
+        f.next_id = d.u64()?;
+    } else {
+        f.scavenger_count = 0;
+        f.total_predation_kills = 0;
+        f.total_scavenge_events = 0;
+        f.total_disease_deaths = 0;
+    }
+    // Never reuse a live id after a load, even if an older file omitted the
+    // counter or a future file contains sparse ids.
+    f.next_id = f.next_id.max(max_id.saturating_add(1));
     Ok(())
 }
 
@@ -816,7 +1139,7 @@ fn read_fauna<R: Read>(d: &mut Dec<R>, sim: &mut Simulation) -> std::io::Result<
 // Beings
 // ---------------------------------------------------------------------------
 
-fn write_beings<W: Write>(e: &mut Enc<W>, b: &BeingsWorld) -> std::io::Result<()> {
+fn write_beings<W: Write>(e: &mut Enc<W>, b: &BeingsWorld, version: u16) -> std::io::Result<()> {
     let n = b.ids.len();
     e.u32(n as u32)?;
     for i in 0..n {
@@ -838,6 +1161,13 @@ fn write_beings<W: Write>(e: &mut Enc<W>, b: &BeingsWorld) -> std::io::Result<()
         for v in &b.lexicons[i].assoc {
             e.f32(*v)?;
         }
+        if version >= GRAMMAR_LEXICON_VERSION {
+            // Grounded evidence behind each word->meaning link. Quantised to
+            // 16 bits (0..=400) so 200k beings cannot bloat the checkpoint.
+            for ev in &b.lexicons[i].evidence {
+                e.u16(quantize_evidence(*ev))?;
+            }
+        }
         e.bool(b.speaking[i])?;
         e.u8(b.spoken_word[i])?;
         e.u8(comm_ctx_to_u8(b.spoken_ctx[i]))?;
@@ -858,7 +1188,7 @@ fn write_beings<W: Write>(e: &mut Enc<W>, b: &BeingsWorld) -> std::io::Result<()
         write_opt_utterance(e, b.last_spoken[i])?;
         write_opt_utterance(e, b.heard_utterance[i])?;
         write_policy(e, &b.social_policies[i])?;
-        write_proto_lexicon(e, &b.proto_lexicons[i])?;
+        write_proto_lexicon(e, &b.proto_lexicons[i], version)?;
         write_opt_sound(e, b.last_sound[i])?;
         write_opt_context(e, b.last_sound_context[i])?;
         write_opt_sound(e, b.heard_sound[i])?;
@@ -906,7 +1236,7 @@ fn write_beings<W: Write>(e: &mut Enc<W>, b: &BeingsWorld) -> std::io::Result<()
             e.f32(*v)?;
         }
     }
-    write_language_tracker(e, &b.language_tracker)?;
+    write_language_tracker(e, &b.language_tracker, version)?;
     e.u32(b.dictionary.len() as u32)?;
     for w in &b.dictionary {
         let idx = SYLLABLES.iter().position(|s| *s == w.syllable).unwrap_or(0);
@@ -914,6 +1244,10 @@ fn write_beings<W: Write>(e: &mut Enc<W>, b: &BeingsWorld) -> std::io::Result<()
         e.u64(w.total_uses)?;
         e.u8(comm_ctx_to_u8(w.dominant))?;
         e.f32(w.purity)?;
+        if version >= GRAMMAR_LEXICON_VERSION {
+            e.u8(w.class as u8)?;
+            e.f32(w.class_confidence)?;
+        }
     }
     write_being_stats(e, b)?;
     Ok(())
@@ -927,6 +1261,7 @@ fn read_beings<R: Read>(
     let n = d.count(MAX_BEINGS)?;
     let b = &mut sim.beings;
     b.recent_births.clear();
+    b.family.clear();
     b.ids.clear();
     b.names.clear();
     b.personality.clear();
@@ -1032,13 +1367,19 @@ fn read_beings<R: Read>(
         for v in &mut assoc {
             *v = d.f32()?;
         }
-        b.lexicons.push(Lexicon {
-            // Evidence is not serialized (v7 format unchanged); rebuild a
-            // conservative estimate from the stored associations so a loaded
-            // citizen keeps roughly the confidence it had.
-            evidence: assoc.map(|a| a * 30.0),
-            assoc,
-        });
+        let mut evidence =
+            [0.0f32; crate::sim::language::VOCAB_SIZE * crate::sim::language::NUM_MEANINGS];
+        if version >= GRAMMAR_LEXICON_VERSION {
+            for ev in &mut evidence {
+                *ev = dequantize_evidence(d.u16()?);
+            }
+        } else {
+            // Not serialized before v9: rebuild a conservative estimate from
+            // the stored associations so a loaded citizen keeps roughly the
+            // confidence it had.
+            evidence = assoc.map(|a| a * 30.0);
+        }
+        b.lexicons.push(Lexicon { assoc, evidence });
         b.speaking.push(d.bool()?);
         b.spoken_word.push(d.u8()?);
         b.spoken_ctx.push(comm_ctx_from_u8(d.u8()?)?);
@@ -1062,7 +1403,7 @@ fn read_beings<R: Read>(
         b.heard_utterance.push(read_opt_utterance(d)?);
         b.social_policies.push(read_policy(d)?);
         if version >= 2 {
-            b.proto_lexicons.push(read_proto_lexicon(d)?);
+            b.proto_lexicons.push(read_proto_lexicon(d, version)?);
             b.last_sound.push(read_opt_sound(d)?);
             b.last_sound_context.push(read_opt_context(d)?);
             b.heard_sound.push(read_opt_sound(d)?);
@@ -1166,17 +1507,31 @@ fn read_beings<R: Read>(
     b.mine_x.resize(len, 0.0);
     b.mine_y.clear();
     b.mine_y.resize(len, 0.0);
-    b.language_tracker = read_language_tracker(d)?;
+    b.language_tracker = read_language_tracker(d, version)?;
     let dict_n = d.count(MAX_DICTIONARY)?;
     b.dictionary.clear();
     for _ in 0..dict_n {
         let idx = d.u8()? as usize;
         let syllable = SYLLABLES.get(idx).copied().unwrap_or(SYLLABLES[0]);
+        let total_uses = d.u64()?;
+        let dominant = comm_ctx_from_u8(d.u8()?)?;
+        let purity = d.f32()?;
+        let (class, class_confidence) = if version >= GRAMMAR_LEXICON_VERSION {
+            let raw = d.u8()? as usize;
+            if raw >= NUM_CLASSES {
+                return Err(invalid("invalid word class in world file"));
+            }
+            (WordClass::from_index(raw), sanitize(d.f32()?, 0.0, 1.0))
+        } else {
+            (WordClass::Noun, 0.0)
+        };
         b.dictionary.push(WordEntryStats {
             syllable,
-            total_uses: d.u64()?,
-            dominant: comm_ctx_from_u8(d.u8()?)?,
-            purity: d.f32()?,
+            total_uses,
+            dominant,
+            purity,
+            class,
+            class_confidence,
         });
     }
     read_being_stats(d, b)?;
@@ -1186,6 +1541,113 @@ fn read_beings<R: Read>(
     // the integration owner may add setters in beings.rs if id reuse matters.
     let _ = last_id;
     Ok(n)
+}
+
+fn death_cause_to_u8(cause: Option<DeathCause>) -> u8 {
+    match cause {
+        None => 0,
+        Some(c) => 1 + DeathCause::ALL.iter().position(|x| *x == c).unwrap_or(11) as u8,
+    }
+}
+
+fn death_cause_from_u8(v: u8) -> std::io::Result<Option<DeathCause>> {
+    match v {
+        0 => Ok(None),
+        1..=12 => Ok(Some(DeathCause::ALL[(v - 1) as usize])),
+        _ => Err(invalid("invalid death cause")),
+    }
+}
+
+fn injury_type_to_u8(v: InjuryType) -> u8 {
+    InjuryType::ALL.iter().position(|x| *x == v).unwrap_or(0) as u8
+}
+
+fn injury_type_from_u8(v: u8) -> std::io::Result<InjuryType> {
+    InjuryType::ALL
+        .get(v as usize)
+        .copied()
+        .ok_or_else(|| invalid("invalid injury type"))
+}
+
+fn body_location_to_u8(v: BodyLocation) -> u8 {
+    BodyLocation::ALL.iter().position(|x| *x == v).unwrap_or(0) as u8
+}
+
+fn body_location_from_u8(v: u8) -> std::io::Result<BodyLocation> {
+    BodyLocation::ALL
+        .get(v as usize)
+        .copied()
+        .ok_or_else(|| invalid("invalid injury location"))
+}
+
+/// v9 per-being health block. Rows are strictly aligned with the being list;
+/// `read_being_health` rejects a mismatched count instead of padding.
+fn write_being_health<W: Write>(e: &mut Enc<W>, b: &BeingsWorld) -> std::io::Result<()> {
+    let n = b.ids.len();
+    e.u32(n as u32)?;
+    for i in 0..n {
+        e.f32(b.health[i])?;
+        e.f32(b.wounds[i])?;
+        e.f32(b.bleeding[i])?;
+        e.f32(b.pain[i])?;
+        e.f32(b.shock[i])?;
+        e.f32(b.morale[i])?;
+        e.u8(death_cause_to_u8(b.death_cause[i]))?;
+        let injuries = &b.injuries[i];
+        let count = injuries.len().min(MAX_ACTIVE_INJURIES);
+        e.u8(count as u8)?;
+        for inj in injuries.iter().take(MAX_ACTIVE_INJURIES) {
+            e.u8(injury_type_to_u8(inj.kind))?;
+            e.u8(body_location_to_u8(inj.location))?;
+            e.f32(inj.severity)?;
+            e.f32(inj.age_days)?;
+            e.bool(inj.treated)?;
+        }
+    }
+    Ok(())
+}
+
+fn read_being_health<R: Read>(d: &mut Dec<R>, sim: &mut Simulation) -> std::io::Result<()> {
+    let n = d.count(MAX_BEINGS)?;
+    let b = &mut sim.beings;
+    if n != b.ids.len() {
+        return Err(invalid("health rows do not match being rows"));
+    }
+    b.health.clear();
+    b.wounds.clear();
+    b.bleeding.clear();
+    b.pain.clear();
+    b.shock.clear();
+    b.morale.clear();
+    b.injuries.clear();
+    b.death_cause.clear();
+    for _ in 0..n {
+        b.health.push(sanitize(d.f32()?, 0.0, 1.0));
+        b.wounds.push(sanitize(d.f32()?, 0.0, 1.0));
+        b.bleeding.push(sanitize(d.f32()?, 0.0, 1.0));
+        b.pain.push(sanitize(d.f32()?, 0.0, 1.0));
+        b.shock.push(sanitize(d.f32()?, 0.0, 1.0));
+        b.morale.push(sanitize(d.f32()?, 0.0, 1.0));
+        b.death_cause.push(death_cause_from_u8(d.u8()?)?);
+        let count = d.u8()? as usize;
+        if count > MAX_ACTIVE_INJURIES {
+            return Err(invalid("too many injuries for one being"));
+        }
+        let mut set = InjurySet::default();
+        for _ in 0..count {
+            let kind = injury_type_from_u8(d.u8()?)?;
+            let location = body_location_from_u8(d.u8()?)?;
+            let severity = sanitize(d.f32()?, 0.01, 1.0);
+            let age_days = sanitize(d.f32()?, 0.0, MAX_DAYS);
+            let treated = d.bool()?;
+            let mut injury = Injury::new(kind, location, severity);
+            injury.age_days = age_days;
+            injury.treated = treated;
+            set.add(injury);
+        }
+        b.injuries.push(set);
+    }
+    Ok(())
 }
 
 fn write_genome<W: Write>(e: &mut Enc<W>, g: &BeingGenome) -> std::io::Result<()> {
@@ -1397,7 +1859,11 @@ fn read_opt_context<R: Read>(d: &mut Dec<R>) -> std::io::Result<Option<ContextVe
     }
 }
 
-fn write_proto_lexicon<W: Write>(e: &mut Enc<W>, lex: &ProtoLexicon) -> std::io::Result<()> {
+fn write_proto_lexicon<W: Write>(
+    e: &mut Enc<W>,
+    lex: &ProtoLexicon,
+    version: u16,
+) -> std::io::Result<()> {
     let n = lex.entries.len().min(MAX_ENTRIES);
     e.u32(n as u32)?;
     for entry in lex.entries.iter().take(n) {
@@ -1405,13 +1871,19 @@ fn write_proto_lexicon<W: Write>(e: &mut Enc<W>, lex: &ProtoLexicon) -> std::io:
         write_context(e, entry.context)?;
         e.f32(entry.strength.clamp(0.0, 1.0))?;
         e.u32(entry.uses)?;
+        if version >= GRAMMAR_LEXICON_VERSION {
+            e.f32(entry.confidence.clamp(0.0, 1.0))?;
+        }
     }
     e.u64(lex.invented)?;
     e.u64(lex.learned)?;
     Ok(())
 }
 
-fn read_proto_lexicon<R: Read>(d: &mut Dec<R>) -> std::io::Result<ProtoLexicon> {
+fn read_proto_lexicon<R: Read>(
+    d: &mut Dec<R>,
+    version: u16,
+) -> std::io::Result<ProtoLexicon> {
     let n = d.count(MAX_ENTRIES)?;
     let mut entries = Vec::with_capacity(n);
     for _ in 0..n {
@@ -1419,12 +1891,19 @@ fn read_proto_lexicon<R: Read>(d: &mut Dec<R>) -> std::io::Result<ProtoLexicon> 
         let context = read_context(d)?;
         let strength = d.f32()?.clamp(0.0, 1.0);
         let uses = d.u32()?;
+        let confidence = if version >= GRAMMAR_LEXICON_VERSION {
+            sanitize(d.f32()?, 0.0, 1.0)
+        } else {
+            // Pre-v9 files only stored strength; derive a conservative
+            // confidence instead of trusting an unrecorded value.
+            strength * 0.5
+        };
         entries.push(LexEntry {
             sound,
             context,
             strength,
             uses,
-            confidence: strength * 0.5,
+            confidence,
         });
     }
     let invented = d.u64()?;
@@ -1498,7 +1977,162 @@ fn read_opt_utterance<R: Read>(d: &mut Dec<R>) -> std::io::Result<Option<Utteran
     }
 }
 
-fn write_language_tracker<W: Write>(e: &mut Enc<W>, t: &LanguageTracker) -> std::io::Result<()> {
+fn write_class_evidence<W: Write>(e: &mut Enc<W>, c: &ClassEvidence) -> std::io::Result<()> {
+    for v in &c.cues {
+        e.f32(*v)?;
+    }
+    e.f32(c.exposures)
+}
+
+fn read_class_evidence<R: Read>(d: &mut Dec<R>) -> std::io::Result<ClassEvidence> {
+    let mut cues = [0.0f32; NUM_CUES];
+    for v in &mut cues {
+        *v = sanitize(d.f32()?, 0.0, crate::sim::language::MAX_CLASS_EVIDENCE);
+    }
+    let exposures = sanitize(d.f32()?, 0.0, crate::sim::language::MAX_CLASS_EVIDENCE * 2.0);
+    Ok(ClassEvidence { cues, exposures })
+}
+
+fn write_word_order<W: Write>(e: &mut Enc<W>, order: WordOrder) -> std::io::Result<()> {
+    for slot in order.slots {
+        e.u8(slot as u8)?;
+    }
+    Ok(())
+}
+
+fn read_word_order<R: Read>(d: &mut Dec<R>) -> std::io::Result<WordOrder> {
+    let mut order = WordOrder::default();
+    for slot in &mut order.slots {
+        let raw = d.u8()? as usize;
+        if raw >= NUM_CLASSES {
+            return Err(invalid("invalid word-order class in world file"));
+        }
+        *slot = WordClass::from_index(raw);
+    }
+    Ok(order)
+}
+
+fn write_morphology<W: Write>(e: &mut Enc<W>, m: &Morphology) -> std::io::Result<()> {
+    write_sound(e, m.plural)?;
+    write_sound(e, m.past)?;
+    e.bool(m.prefix)?;
+    e.f32(m.confidence.clamp(0.0, 1.0))
+}
+
+fn read_morphology<R: Read>(d: &mut Dec<R>) -> std::io::Result<Morphology> {
+    Ok(Morphology {
+        plural: read_sound(d)?,
+        past: read_sound(d)?,
+        prefix: d.bool()?,
+        confidence: sanitize(d.f32()?, 0.0, 1.0),
+    })
+}
+
+fn write_phonology<W: Write>(e: &mut Enc<W>, p: &Phonology) -> std::io::Result<()> {
+    for v in &p.onset {
+        e.u16(*v)?;
+    }
+    for v in &p.vowel {
+        e.u16(*v)?;
+    }
+    for v in &p.consonant {
+        e.u16(*v)?;
+    }
+    for v in &p.coda {
+        e.u16(*v)?;
+    }
+    e.u16(p.forms)
+}
+
+fn read_phonology<R: Read>(d: &mut Dec<R>) -> std::io::Result<Phonology> {
+    let mut p = Phonology::EMPTY;
+    for v in &mut p.onset {
+        *v = d.u16()?;
+    }
+    for v in &mut p.vowel {
+        *v = d.u16()?;
+    }
+    for v in &mut p.consonant {
+        *v = d.u16()?;
+    }
+    for v in &mut p.coda {
+        *v = d.u16()?;
+    }
+    p.forms = d.u16()?;
+    Ok(p)
+}
+
+fn write_tribe_grammar<W: Write>(e: &mut Enc<W>, g: &TribeGrammar) -> std::io::Result<()> {
+    e.u32(g.tribe_id)?;
+    for c in &g.classes {
+        write_class_evidence(e, c)?;
+    }
+    for row in &g.order {
+        for v in row {
+            e.f32(sanitize(*v, 0.0, crate::sim::language::MAX_ORDER_EVIDENCE))?;
+        }
+    }
+    write_morphology(e, &g.morphology)?;
+    write_phonology(e, &g.phonology)?;
+    e.u32(g.observations)?;
+    e.u32(g.changes)
+}
+
+fn read_tribe_grammar<R: Read>(d: &mut Dec<R>) -> std::io::Result<TribeGrammar> {
+    let tribe_id = d.u32()?;
+    let mut classes = [ClassEvidence::default(); VOCAB_SIZE];
+    for c in &mut classes {
+        *c = read_class_evidence(d)?;
+    }
+    let mut order = [[0.0f32; NUM_CLASSES]; NUM_CLASSES];
+    for row in &mut order {
+        for v in row {
+            *v = sanitize(d.f32()?, 0.0, crate::sim::language::MAX_ORDER_EVIDENCE);
+        }
+    }
+    let morphology = read_morphology(d)?;
+    let phonology = read_phonology(d)?;
+    let observations = d.u32()?;
+    let changes = d.u32()?;
+    Ok(TribeGrammar {
+        tribe_id,
+        classes,
+        order,
+        morphology,
+        phonology,
+        observations,
+        changes,
+    })
+}
+
+fn write_grammar_book<W: Write>(e: &mut Enc<W>, book: &GrammarBook) -> std::io::Result<()> {
+    let n = book.tribes.len().min(MAX_TRIBE_GRAMMARS);
+    e.u32(n as u32)?;
+    for g in book.tribes.iter().take(n) {
+        write_tribe_grammar(e, g)?;
+    }
+    e.u64(book.dropped)?;
+    e.u64(book.inheritances)
+}
+
+fn read_grammar_book<R: Read>(d: &mut Dec<R>) -> std::io::Result<GrammarBook> {
+    let n = d.count(MAX_TRIBE_GRAMMARS)?;
+    let mut tribes = Vec::with_capacity(n);
+    for _ in 0..n {
+        tribes.push(read_tribe_grammar(d)?);
+    }
+    Ok(GrammarBook {
+        tribes,
+        dropped: d.u64()?,
+        inheritances: d.u64()?,
+    })
+}
+
+fn write_language_tracker<W: Write>(
+    e: &mut Enc<W>,
+    t: &LanguageTracker,
+    version: u16,
+) -> std::io::Result<()> {
     for row in &t.counts {
         for c in row {
             e.f64(*c)?;
@@ -1506,10 +2140,17 @@ fn write_language_tracker<W: Write>(e: &mut Enc<W>, t: &LanguageTracker) -> std:
     }
     e.u64(t.total_utterances)?;
     e.f32(t.consensus_score)?;
-    e.usize64(t.established_words)
+    e.usize64(t.established_words)?;
+    if version >= GRAMMAR_LEXICON_VERSION {
+        for c in &t.classes {
+            write_class_evidence(e, c)?;
+        }
+        write_grammar_book(e, &t.grammars)?;
+    }
+    Ok(())
 }
 
-fn read_language_tracker<R: Read>(d: &mut Dec<R>) -> std::io::Result<LanguageTracker> {
+fn read_language_tracker<R: Read>(d: &mut Dec<R>, version: u16) -> std::io::Result<LanguageTracker> {
     let mut counts =
         [[0.0f64; crate::sim::language::NUM_MEANINGS]; crate::sim::language::VOCAB_SIZE];
     for row in &mut counts {
@@ -1517,12 +2158,35 @@ fn read_language_tracker<R: Read>(d: &mut Dec<R>) -> std::io::Result<LanguageTra
             *c = d.f64()?;
         }
     }
+    let total_utterances = d.u64()?;
+    let consensus_score = d.f32()?;
+    let established_words = d.u64()? as usize;
+    let mut classes = [ClassEvidence::default(); VOCAB_SIZE];
+    let mut grammars = GrammarBook::new();
+    if version >= GRAMMAR_LEXICON_VERSION {
+        for c in &mut classes {
+            *c = read_class_evidence(d)?;
+        }
+        grammars = read_grammar_book(d)?;
+    }
     Ok(LanguageTracker {
         counts,
-        total_utterances: d.u64()?,
-        consensus_score: d.f32()?,
-        established_words: d.u64()? as usize,
+        total_utterances,
+        consensus_score,
+        established_words,
+        classes,
+        grammars,
     })
+}
+
+/// `Lexicon::evidence` is bounded at 400 by `Lexicon::reinforce`, so 16 bits
+/// are plenty and a full save stays small.
+fn quantize_evidence(ev: f32) -> u16 {
+    (ev.clamp(0.0, 400.0) * (65535.0 / 400.0)).round() as u16
+}
+
+fn dequantize_evidence(q: u16) -> f32 {
+    q as f32 * (400.0 / 65535.0)
 }
 
 fn write_being_stats<W: Write>(e: &mut Enc<W>, b: &BeingsWorld) -> std::io::Result<()> {
@@ -1607,7 +2271,7 @@ fn write_civ<W: Write>(e: &mut Enc<W>, sim: &Simulation, version: u16) -> std::i
     for r in &c.relations {
         write_relation(e, r)?;
     }
-    write_social_stats(e, &c.social_stats)?;
+    write_social_stats(e, &c.social_stats, version)?;
     e.u32(c.pending_offers.len() as u32)?;
     for o in &c.pending_offers {
         e.u32(o.from_tribe)?;
@@ -1644,7 +2308,7 @@ fn read_civ<R: Read>(d: &mut Dec<R>, sim: &mut Simulation, version: u16) -> std:
     for _ in 0..n {
         relations.push(read_relation(d)?);
     }
-    let social_stats = read_social_stats(d)?;
+    let social_stats = read_social_stats(d, version)?;
     let n = d.count(MAX_LOG)?;
     let mut pending_offers = Vec::with_capacity(n);
     for _ in 0..n {
@@ -1691,6 +2355,7 @@ fn account_tag(account: AccountId) -> (u8, u64) {
         AccountId::Firm(id) => (1, id as u64),
         AccountId::Being(id) => (2, id),
         AccountId::Household(id) => (3, id as u64),
+        AccountId::Bank(id) => (4, id as u64),
     }
 }
 
@@ -1700,6 +2365,7 @@ fn account_from_tag(tag: u8, id: u64) -> std::io::Result<AccountId> {
         1 => AccountId::Firm(id as u32),
         2 => AccountId::Being(id),
         3 => AccountId::Household(id as u32),
+        4 => AccountId::Bank(id as u32),
         _ => return Err(invalid("invalid ledger account tag")),
     })
 }
@@ -1711,6 +2377,7 @@ fn casus_to_u8(v: CasusBelli) -> u8 {
         CasusBelli::PoliticalAmbition => 2,
         CasusBelli::Retaliation => 3,
         CasusBelli::AllianceObligation => 4,
+        CasusBelli::TradeDispute => 6,
         CasusBelli::Unknown => 5,
     }
 }
@@ -1723,6 +2390,7 @@ fn casus_from_u8(v: u8) -> std::io::Result<CasusBelli> {
         3 => CasusBelli::Retaliation,
         4 => CasusBelli::AllianceObligation,
         5 => CasusBelli::Unknown,
+        6 => CasusBelli::TradeDispute,
         _ => return Err(invalid("invalid casus belli")),
     })
 }
@@ -1732,6 +2400,7 @@ fn treaty_kind_to_u8(v: TreatyKind) -> u8 {
         TreatyKind::Ceasefire => 0,
         TreatyKind::NonAggression => 1,
         TreatyKind::Alliance => 2,
+        TreatyKind::TradePact => 3,
     }
 }
 
@@ -1740,6 +2409,7 @@ fn treaty_kind_from_u8(v: u8) -> std::io::Result<TreatyKind> {
         0 => TreatyKind::Ceasefire,
         1 => TreatyKind::NonAggression,
         2 => TreatyKind::Alliance,
+        3 => TreatyKind::TradePact,
         _ => return Err(invalid("invalid treaty kind")),
     })
 }
@@ -1827,7 +2497,11 @@ fn read_opt_string<R: Read>(d: &mut Dec<R>) -> std::io::Result<Option<String>> {
     }
 }
 
-fn write_world_extensions<W: Write>(e: &mut Enc<W>, sim: &Simulation) -> std::io::Result<()> {
+fn write_world_extensions<W: Write>(
+    e: &mut Enc<W>,
+    sim: &Simulation,
+    version: u16,
+) -> std::io::Result<()> {
     // Economy: exact balances, aggregate statistics and tax policy. Market
     // prices and firm inventories are derived and restart from their defaults.
     let eco = &sim.civ.economy;
@@ -1955,6 +2629,10 @@ fn write_world_extensions<W: Write>(e: &mut Enc<W>, sim: &Simulation) -> std::io
     e.f32(conflict.decision_cooldown_days)?;
     e.f32(conflict.treaty_cooldown_days)?;
     e.f64(conflict.last_nuclear_year)?;
+    if version >= LAW_DIPLOMACY_VERSION {
+        write_law(e, &sim.civ.institutions.law)?;
+        write_diplomacy_extras(e, conflict)?;
+    }
     Ok(())
 }
 
@@ -1982,11 +2660,13 @@ fn read_world_extensions<R: Read>(
         taxes_collected: d.u64()? as Money,
         route_trades: d.u64()?,
         market_volume: d.f32()?,
+        ..EconomyStats::default()
     };
     let tax_policy = TaxPolicy {
         income_rate: d.f32()?,
         sales_rate: d.f32()?,
         tariff_rate: d.f32()?,
+        ..TaxPolicy::default()
     };
     let eco_log = read_log(d)?;
     let eco = &mut sim.civ.economy;
@@ -2163,7 +2843,300 @@ fn read_world_extensions<R: Read>(
     conflict.decision_cooldown_days = decision_cooldown_days;
     conflict.treaty_cooldown_days = treaty_cooldown_days;
     conflict.last_nuclear_year = last_nuclear_year;
+    if version >= LAW_DIPLOMACY_VERSION {
+        read_law(d, &mut sim.civ.institutions.law)?;
+        read_diplomacy_extras(d, conflict)?;
+    }
     Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Law, courts and diplomacy (v9)
+// ---------------------------------------------------------------------------
+
+fn write_law<W: Write>(e: &mut Enc<W>, law: &LawSystem) -> std::io::Result<()> {
+    let n = law.books.len().min(MAX_LAW_BOOKS);
+    e.u32(n as u32)?;
+    for book in law.books.values().take(n) {
+        e.u32(book.tribe_id)?;
+        e.f64(book.last_revision_year)?;
+        for area in LawArea::ALL {
+            match book.code(area) {
+                Some(code) => {
+                    e.u8(1)?;
+                    e.f32(code.severity)?;
+                    e.f32(code.coverage)?;
+                    e.f64(code.enacted_year)?;
+                    e.u8(code.tier.index())?;
+                }
+                None => e.u8(0)?,
+            }
+        }
+    }
+
+    let n = law.courts.len().min(MAX_LAW_COURTS);
+    e.u32(n as u32)?;
+    for court in law.courts.values().take(n) {
+        e.u32(court.tribe_id)?;
+        e.u16(court.benches)?;
+        e.u16(court.prisons)?;
+        e.f32(court.independence)?;
+        e.f32(court.bias)?;
+        e.u32(court.backlog)?;
+        e.u64(court.cases)?;
+        e.u64(court.convictions)?;
+        e.u64(court.acquittals)?;
+        e.u64(court.bribes.max(0) as u64)?;
+    }
+
+    let n = law.stats.len().min(MAX_LAW_STATS);
+    e.u32(n as u32)?;
+    for stats in law.stats.values().take(n) {
+        e.u32(stats.tribe_id)?;
+        e.u64(stats.cases)?;
+        e.u64(stats.convictions)?;
+        e.u64(stats.acquittals)?;
+        e.u64(stats.dismissed)?;
+        e.u64(stats.bribed)?;
+        e.u64(stats.fines.max(0) as u64)?;
+        e.f32(stats.labor_days)?;
+        e.u32(stats.exiles)?;
+        e.f32(stats.prison_days)?;
+        e.u64(stats.bribes.max(0) as u64)?;
+        e.u64(stats.skimmed.max(0) as u64)?;
+        write_opt_string(e, stats.last_verdict.as_deref())?;
+    }
+
+    let n = law.levels.len().min(MAX_LAW_STATS);
+    e.u32(n as u32)?;
+    for (tribe_id, level) in law.levels.iter().take(n) {
+        e.u32(*tribe_id)?;
+        e.f32(*level)?;
+    }
+
+    let n = law.pending.len().min(MAX_LAW_PENDING);
+    e.u32(n as u32)?;
+    for report in law.pending.iter().take(n) {
+        e.u32(report.tribe_id)?;
+        e.u8(report.kind.to_u8())?;
+        write_opt_u64(e, report.accused)?;
+        write_opt_u64(e, report.victim)?;
+        e.f32(report.evidence)?;
+        e.f32(report.damage)?;
+        e.f32(report.accused_status)?;
+        e.f64(report.year)?;
+    }
+
+    e.u64(law.total_crimes)?;
+    e.u64(law.total_convictions)?;
+    e.u64(law.total_acquittals)?;
+    e.u64(law.total_dismissed)?;
+    e.u64(law.total_bribes)?;
+    e.u64(law.total_fines.max(0) as u64)?;
+    e.f32(law.total_labor_days)?;
+    e.u64(law.next_case_id.max(1))?;
+    e.u64(law.next_corruption_id.max(1))?;
+    Ok(())
+}
+
+fn read_law<R: Read>(d: &mut Dec<R>, law: &mut LawSystem) -> std::io::Result<()> {
+    let n = d.count(MAX_LAW_BOOKS)?;
+    let mut books = BTreeMap::new();
+    for _ in 0..n {
+        let tribe_id = d.u32()?;
+        let last_revision_year = d.f64()?;
+        let mut codes = [None; 5];
+        for area in LawArea::ALL {
+            match d.u8()? {
+                0 => {}
+                1 => {
+                    let severity = d.f32()?.clamp(0.0, 1.0);
+                    let coverage = d.f32()?.clamp(0.0, 1.0);
+                    let enacted_year = d.f64()?;
+                    let tier = GovernmentTier::from_index(d.u8()?);
+                    codes[area.index()] = Some(LawCode {
+                        area,
+                        severity,
+                        coverage,
+                        enacted_year,
+                        tier,
+                    });
+                }
+                _ => return Err(invalid("invalid law code tag")),
+            }
+        }
+        books.insert(
+            tribe_id,
+            LawBook {
+                tribe_id,
+                codes,
+                last_revision_year,
+            },
+        );
+    }
+    law.books = books;
+
+    let n = d.count(MAX_LAW_COURTS)?;
+    let mut courts = BTreeMap::new();
+    for _ in 0..n {
+        let tribe_id = d.u32()?;
+        let benches = d.u16()?;
+        let prisons = d.u16()?;
+        let independence = d.f32()?.clamp(0.0, 1.0);
+        let bias = d.f32()?.clamp(0.0, 1.0);
+        let backlog = d.u32()?;
+        let cases = d.u64()?;
+        let convictions = d.u64()?;
+        let acquittals = d.u64()?;
+        let bribes = d.u64()? as Money;
+        courts.insert(
+            tribe_id,
+            Court {
+                tribe_id,
+                benches,
+                prisons,
+                independence,
+                bias,
+                backlog,
+                cases,
+                convictions,
+                acquittals,
+                bribes,
+            },
+        );
+    }
+    law.courts = courts;
+
+    let n = d.count(MAX_LAW_STATS)?;
+    let mut stats = BTreeMap::new();
+    for _ in 0..n {
+        let tribe_id = d.u32()?;
+        let entry = LawStats {
+            tribe_id,
+            cases: d.u64()?,
+            convictions: d.u64()?,
+            acquittals: d.u64()?,
+            dismissed: d.u64()?,
+            bribed: d.u64()?,
+            fines: d.u64()? as Money,
+            labor_days: d.f32()?,
+            exiles: d.u32()?,
+            prison_days: d.f32()?,
+            bribes: d.u64()? as Money,
+            skimmed: d.u64()? as Money,
+            last_verdict: read_opt_string(d)?,
+        };
+        stats.insert(tribe_id, entry);
+    }
+    law.stats = stats;
+
+    let n = d.count(MAX_LAW_STATS)?;
+    let mut levels = BTreeMap::new();
+    for _ in 0..n {
+        levels.insert(d.u32()?, d.f32()?.clamp(0.0, 1.0));
+    }
+    law.levels = levels;
+
+    let n = d.count(MAX_LAW_PENDING)?;
+    let mut pending = VecDeque::with_capacity(n);
+    for _ in 0..n {
+        let tribe_id = d.u32()?;
+        let kind = CrimeKind::from_u8(d.u8()?)
+            .ok_or_else(|| invalid("invalid crime kind in world file"))?;
+        let accused = read_opt_u64(d)?;
+        let victim = read_opt_u64(d)?;
+        let evidence = d.f32()?.clamp(0.0, 1.0);
+        let damage = d.f32()?.max(0.0);
+        let accused_status = d.f32()?.clamp(0.0, 1.0);
+        let year = d.f64()?;
+        pending.push_back(CrimeReport {
+            tribe_id,
+            kind,
+            accused,
+            victim,
+            evidence,
+            damage,
+            accused_status,
+            year,
+        });
+    }
+    law.pending = pending;
+
+    law.total_crimes = d.u64()?;
+    law.total_convictions = d.u64()?;
+    law.total_acquittals = d.u64()?;
+    law.total_dismissed = d.u64()?;
+    law.total_bribes = d.u64()?;
+    law.total_fines = d.u64()? as Money;
+    law.total_labor_days = d.f32()?;
+    law.next_case_id = d.u64()?.max(1);
+    law.next_corruption_id = d.u64()?.max(1);
+    Ok(())
+}
+
+fn write_diplomacy_extras<W: Write>(e: &mut Enc<W>, conflict: &ConflictSystem) -> std::io::Result<()> {
+    let n = conflict.envoys.len().min(MAX_ENVOYS);
+    e.u32(n as u32)?;
+    for envoy in conflict.envoys.iter().take(n) {
+        e.u32(envoy.id)?;
+        e.u32(envoy.from)?;
+        e.u32(envoy.to)?;
+        e.u8(envoy_purpose_to_u8(envoy.purpose))?;
+        e.f64(envoy.sent_year)?;
+        e.bool(envoy.success)?;
+        e.bool(envoy.resolved)?;
+    }
+    e.u64(conflict.total_trade_pacts)?;
+    e.u64(conflict.total_envoys)?;
+    e.u64(conflict.total_envoys_succeeded)?;
+    e.u64(conflict.total_alliances)?;
+    e.u32(conflict.next_envoy_id.max(1))?;
+    e.f32(conflict.envoy_cooldown_days)?;
+    Ok(())
+}
+
+fn read_diplomacy_extras<R: Read>(
+    d: &mut Dec<R>,
+    conflict: &mut ConflictSystem,
+) -> std::io::Result<()> {
+    let n = d.count(MAX_ENVOYS)?;
+    let mut envoys = Vec::with_capacity(n);
+    for _ in 0..n {
+        envoys.push(Envoy {
+            id: d.u32()?,
+            from: d.u32()?,
+            to: d.u32()?,
+            purpose: envoy_purpose_from_u8(d.u8()?)?,
+            sent_year: d.f64()?,
+            success: d.bool()?,
+            resolved: d.bool()?,
+        });
+    }
+    conflict.envoys = envoys;
+    conflict.total_trade_pacts = d.u64()?;
+    conflict.total_envoys = d.u64()?;
+    conflict.total_envoys_succeeded = d.u64()?;
+    conflict.total_alliances = d.u64()?;
+    conflict.next_envoy_id = d.u32()?.max(1);
+    conflict.envoy_cooldown_days = d.f32()?;
+    Ok(())
+}
+
+fn envoy_purpose_to_u8(v: EnvoyPurpose) -> u8 {
+    match v {
+        EnvoyPurpose::ProposeTradePact => 0,
+        EnvoyPurpose::ProposeAlliance => 1,
+        EnvoyPurpose::SueForPeace => 2,
+    }
+}
+
+fn envoy_purpose_from_u8(v: u8) -> std::io::Result<EnvoyPurpose> {
+    Ok(match v {
+        0 => EnvoyPurpose::ProposeTradePact,
+        1 => EnvoyPurpose::ProposeAlliance,
+        2 => EnvoyPurpose::SueForPeace,
+        _ => return Err(invalid("invalid envoy purpose")),
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -2558,7 +3531,11 @@ fn read_relation<R: Read>(d: &mut Dec<R>) -> std::io::Result<TribeRelation> {
     })
 }
 
-fn write_social_stats<W: Write>(e: &mut Enc<W>, s: &SocialStats) -> std::io::Result<()> {
+fn write_social_stats<W: Write>(
+    e: &mut Enc<W>,
+    s: &SocialStats,
+    version: u16,
+) -> std::io::Result<()> {
     e.u64(s.utterances)?;
     e.u64(s.understood)?;
     e.u64(s.wars)?;
@@ -2568,11 +3545,20 @@ fn write_social_stats<W: Write>(e: &mut Enc<W>, s: &SocialStats) -> std::io::Res
     e.u64(s.teachings)?;
     e.u64(s.raids)?;
     e.u64(s.negotiations)?;
-    e.f32(s.shared_terms)
+    e.f32(s.shared_terms)?;
+    if version >= SOCIETY_VERSION {
+        e.u64(s.migrations)?;
+        e.u64(s.crimes)?;
+        e.u64(s.convictions)?;
+        e.u64(s.promotions)?;
+        e.u64(s.demotions)?;
+        e.f32(s.rent_moved)?;
+    }
+    Ok(())
 }
 
-fn read_social_stats<R: Read>(d: &mut Dec<R>) -> std::io::Result<SocialStats> {
-    Ok(SocialStats {
+fn read_social_stats<R: Read>(d: &mut Dec<R>, version: u16) -> std::io::Result<SocialStats> {
+    let mut s = SocialStats {
         utterances: d.u64()?,
         understood: d.u64()?,
         wars: d.u64()?,
@@ -2583,7 +3569,17 @@ fn read_social_stats<R: Read>(d: &mut Dec<R>) -> std::io::Result<SocialStats> {
         raids: d.u64()?,
         negotiations: d.u64()?,
         shared_terms: d.f32()?,
-    })
+        ..SocialStats::default()
+    };
+    if version >= SOCIETY_VERSION {
+        s.migrations = d.u64()?;
+        s.crimes = d.u64()?;
+        s.convictions = d.u64()?;
+        s.promotions = d.u64()?;
+        s.demotions = d.u64()?;
+        s.rent_moved = d.f32()?;
+    }
+    Ok(s)
 }
 
 fn write_log<W: Write>(e: &mut Enc<W>, log: &VecDeque<String>) -> std::io::Result<()> {
@@ -2670,6 +3666,11 @@ fn write_space<W: Write>(e: &mut Enc<W>, sim: &Simulation, version: u16) -> std:
             e.f64(c.last_resupply_year)?;
             e.f32(c.resource_access)?;
             e.f32(c.hazard_risk)?;
+            if version >= SPACE_COLONY_KIND_VERSION {
+                e.u8(colony_kind_to_u8(c.kind))?;
+                e.f32(c.mining_yield)?;
+                e.f64(c.mined_units)?;
+            }
         }
     }
     write_log(e, &s.space_log)?;
@@ -2810,6 +3811,25 @@ fn read_space<R: Read>(
                     0.30,
                 )
             };
+        let (kind, mining_yield, mined_units) = if version >= SPACE_COLONY_KIND_VERSION {
+            (colony_kind_from_u8(d.u8()?)?, d.f32()?, d.f64()?)
+        } else {
+            let kind = sim
+                .solar
+                .bodies
+                .get(body_idx)
+                .map(ColonyKind::for_body)
+                .unwrap_or(ColonyKind::Surface);
+            (
+                kind,
+                if kind.is_mining() {
+                    0.55 + resource_access * 1.15
+                } else {
+                    0.0
+                },
+                0.0,
+            )
+        };
         colonies.push(SpaceColony {
             id,
             name,
@@ -2832,6 +3852,9 @@ fn read_space<R: Read>(
             last_resupply_year,
             resource_access,
             hazard_risk,
+            kind,
+            mining_yield,
+            mined_units,
         });
     }
     let space_log = read_log(d)?;
@@ -3270,7 +4293,11 @@ fn read_weather<R: Read>(d: &mut Dec<R>, sim: &mut Simulation) -> std::io::Resul
 // Physical knowledge: libraries and books (v3)
 // ---------------------------------------------------------------------------
 
-fn write_knowledge<W: Write>(e: &mut Enc<W>, k: &KnowledgeWorld) -> std::io::Result<()> {
+fn write_knowledge<W: Write>(
+    e: &mut Enc<W>,
+    k: &KnowledgeWorld,
+    version: u16,
+) -> std::io::Result<()> {
     let n = k.libraries.len().min(MAX_LIBRARIES);
     e.u32(n as u32)?;
     let mut books_written = 0usize;
@@ -3285,7 +4312,7 @@ fn write_knowledge<W: Write>(e: &mut Enc<W>, k: &KnowledgeWorld) -> std::io::Res
         let bn = lib.books.len().min(MAX_BOOKS_PER_LIBRARY).min(room);
         e.u32(bn as u32)?;
         for book in lib.books.iter().take(bn) {
-            write_book(e, book)?;
+            write_book(e, book, version)?;
         }
         books_written += bn;
         e.usize64(lib.readers)?;
@@ -3303,7 +4330,11 @@ fn write_knowledge<W: Write>(e: &mut Enc<W>, k: &KnowledgeWorld) -> std::io::Res
     e.u64(k.total_reads)
 }
 
-fn read_knowledge<R: Read>(d: &mut Dec<R>, sim: &mut Simulation) -> std::io::Result<()> {
+fn read_knowledge<R: Read>(
+    d: &mut Dec<R>,
+    sim: &mut Simulation,
+    version: u16,
+) -> std::io::Result<()> {
     let n = d.count(MAX_LIBRARIES)?;
     let mut libraries = Vec::with_capacity(n.min(256));
     let mut books_total = 0usize;
@@ -3327,7 +4358,7 @@ fn read_knowledge<R: Read>(d: &mut Dec<R>, sim: &mut Simulation) -> std::io::Res
         }
         let mut books = Vec::with_capacity(bn.min(128));
         for _ in 0..bn {
-            let book = read_book(d)?;
+            let book = read_book(d, version)?;
             max_book_id = max_book_id.max(book.id);
             books.push(book);
         }
@@ -3365,7 +4396,7 @@ fn read_knowledge<R: Read>(d: &mut Dec<R>, sim: &mut Simulation) -> std::io::Res
     Ok(())
 }
 
-fn write_book<W: Write>(e: &mut Enc<W>, b: &Book) -> std::io::Result<()> {
+fn write_book<W: Write>(e: &mut Enc<W>, b: &Book, version: u16) -> std::io::Result<()> {
     e.u32(b.id)?;
     e.u32(b.tribe_id)?;
     e.u64(b.author_id)?;
@@ -3393,10 +4424,20 @@ fn write_book<W: Write>(e: &mut Enc<W>, b: &Book) -> std::io::Result<()> {
             e.u32(t)
         }
         None => e.u8(0),
+    }?;
+    if version >= GRAMMAR_LEXICON_VERSION {
+        e.u32(b.phrase.len().min(MAX_BOOK_PHRASE) as u32)?;
+        for w in b.phrase.iter().take(MAX_BOOK_PHRASE) {
+            e.u16(*w)?;
+        }
+        write_word_order(e, b.grammar.order)?;
+        write_morphology(e, &b.grammar.morphology)?;
+        e.f32(b.grammar.confidence.clamp(0.0, 1.0))?;
     }
+    Ok(())
 }
 
-fn read_book<R: Read>(d: &mut Dec<R>) -> std::io::Result<Book> {
+fn read_book<R: Read>(d: &mut Dec<R>, version: u16) -> std::io::Result<Book> {
     let id = d.u32()?;
     if id > MAX_NEXT_ID {
         return Err(invalid("book id outside world limit"));
@@ -3433,6 +4474,35 @@ fn read_book<R: Read>(d: &mut Dec<R>) -> std::io::Result<Book> {
         1 => Some(d.u32()?),
         _ => return Err(invalid("invalid stolen book tag")),
     };
+    let (phrase, grammar) = if version >= GRAMMAR_LEXICON_VERSION {
+        let pn = d.count(MAX_BOOK_PHRASE)?;
+        let mut phrase = Vec::with_capacity(pn);
+        for _ in 0..pn {
+            phrase.push(d.u16()?);
+        }
+        let order = read_word_order(d)?;
+        let morphology = read_morphology(d)?;
+        let confidence = sanitize(d.f32()?, 0.0, 1.0);
+        (
+            phrase,
+            GrammarStamp {
+                order,
+                morphology,
+                confidence,
+            },
+        )
+    } else {
+        // Pre-v9 editions predate grammatical composition: fall back to the
+        // stored word list and the default order, honestly low-confidence.
+        (
+            words.clone(),
+            GrammarStamp {
+                order: WordOrder::default(),
+                morphology: Morphology::neutral(),
+                confidence: 0.0,
+            },
+        )
+    };
     Ok(Book {
         id,
         tribe_id,
@@ -3450,10 +4520,12 @@ fn read_book<R: Read>(d: &mut Dec<R>) -> std::io::Result<Book> {
         decipher,
         translated,
         stolen_from,
-        // Not stored in the v7 format: re-derive a conservative error level
-        // from edition quality so old saves remain readable.
+        // Not stored before v7: re-derive a conservative error level from
+        // edition quality so old saves remain readable.
         errors: ((1.0 - quality) * 0.08).clamp(0.0, 0.20),
         verified: 0.0,
+        phrase,
+        grammar,
     })
 }
 
@@ -3483,7 +4555,7 @@ fn read_tribe_language<R: Read>(d: &mut Dec<R>) -> std::io::Result<TribeLanguage
 // Economy: ledger, markets, firms and routes (v3)
 // ---------------------------------------------------------------------------
 
-fn write_economy<W: Write>(e: &mut Enc<W>, eco: &Economy) -> std::io::Result<()> {
+fn write_economy<W: Write>(e: &mut Enc<W>, eco: &Economy, version: u16) -> std::io::Result<()> {
     let an = eco.ledger.accounts.len().min(MAX_ACCOUNTS);
     e.u32(an as u32)?;
     for (account, balance) in eco.ledger.accounts.iter().take(an) {
@@ -3551,10 +4623,65 @@ fn write_economy<W: Write>(e: &mut Enc<W>, eco: &Economy) -> std::io::Result<()>
     e.f32(eco.tax_policy.sales_rate)?;
     e.f32(eco.tax_policy.tariff_rate)?;
     e.u32(eco.next_firm_id)?;
-    e.u32(eco.next_route_id)
+    e.u32(eco.next_route_id)?;
+    if version >= ECONOMY_DEPTH_VERSION {
+        // Firm capital, ownership and credit.
+        e.u32(eco.firms.len() as u32)?;
+        for f in &eco.firms {
+            e.u16(f.recipe.0)?;
+            let (owner_tag, owner_id) = match f.owner {
+                FirmOwner::Household(id) => (0u8, id as u64),
+                FirmOwner::Being(id) => (1, id),
+                FirmOwner::State(id) => (2, id as u64),
+            };
+            e.u8(owner_tag)?;
+            e.u64(owner_id)?;
+            e.i64(f.capital)?;
+            e.i64(f.debt)?;
+            e.f32(f.loan_rate)?;
+            e.f32(f.loan_days_left)?;
+            e.i64(f.arrears)?;
+            e.i64(f.profit_last)?;
+            e.i64(f.equity)?;
+            e.bool(f.last_default)?;
+        }
+        // Per-tribe credit market, fiscal receipts and public capital.
+        e.u32(eco.tribes.len() as u32)?;
+        for (tribe_id, t) in &eco.tribes {
+            e.u32(*tribe_id)?;
+            e.f32(t.credit.base_rate)?;
+            e.f32(t.credit.lending_rate)?;
+            e.i64(t.credit.credit_issued)?;
+            e.i64(t.credit.interest_earned)?;
+            e.i64(t.credit.written_off)?;
+            e.u64(t.credit.defaults)?;
+            e.f32(t.public_capital)?;
+            e.i64(t.public_spending)?;
+            e.i64(t.tax_income)?;
+            e.i64(t.tax_profit)?;
+            e.i64(t.tax_sales)?;
+            e.i64(t.tax_tariff)?;
+            e.i64(t.wages_paid)?;
+        }
+        // Sector aggregates.
+        e.i64(eco.stats.wages_paid)?;
+        e.i64(eco.stats.profits)?;
+        e.i64(eco.stats.interest_paid)?;
+        e.i64(eco.stats.credit_issued)?;
+        e.u64(eco.stats.loan_defaults)?;
+        e.f32(eco.stats.chain_output)?;
+        e.i64(eco.stats.public_investment)?;
+        e.i64(eco.stats.income_tax)?;
+        e.i64(eco.stats.profit_tax)?;
+        e.f32(eco.tax_policy.profit_rate)?;
+        e.f32(eco.tax_policy.payroll_rate)?;
+        e.f32(eco.tax_policy.dividend_share)?;
+        e.f32(eco.tax_policy.public_works_rate)?;
+    }
+    Ok(())
 }
 
-fn read_economy<R: Read>(d: &mut Dec<R>, sim: &mut Simulation) -> std::io::Result<()> {
+fn read_economy<R: Read>(d: &mut Dec<R>, sim: &mut Simulation, version: u16) -> std::io::Result<()> {
     let an = d.count(MAX_ACCOUNTS)?;
     let mut accounts = BTreeMap::new();
     let mut account_total: i128 = 0;
@@ -3606,6 +4733,14 @@ fn read_economy<R: Read>(d: &mut Dec<R>, sim: &mut Simulation) -> std::io::Resul
                 last_tax,
                 route_cooldown,
                 transport_mult: 1.0,
+                credit: CreditMarket::new(tribe_id),
+                public_capital: 0.0,
+                public_spending: 0,
+                tax_income: 0,
+                tax_profit: 0,
+                tax_sales: 0,
+                tax_tariff: 0,
+                wages_paid: 0,
                 last_price_move,
             },
         );
@@ -3623,16 +4758,15 @@ fn read_economy<R: Read>(d: &mut Dec<R>, sim: &mut Simulation) -> std::io::Resul
         let tribe_id = d.u32()?;
         let kind = firm_kind_from_u8(d.u8()?)?;
         let inventory = read_inventory(d)?;
-        firms.push(Firm {
-            id,
-            tribe_id,
-            kind,
-            inventory,
-            workers: d.u16()?,
-            wage: clamp_money(d.i64()?),
-            productivity: sanitize(d.f32()?, 0.0, 100.0),
-            output_sold: sanitize(d.f32()?, 0.0, 1.0e12),
-        });
+        let workers = d.u16()?;
+        let wage = clamp_money(d.i64()?);
+        let productivity = sanitize(d.f32()?, 0.0, 100.0);
+        let output_sold = sanitize(d.f32()?, 0.0, 1.0e12);
+        let mut firm = Firm::new(id, tribe_id, kind, workers, wage);
+        firm.inventory = inventory;
+        firm.productivity = productivity;
+        firm.output_sold = output_sold;
+        firms.push(firm);
     }
 
     let rn = d.count(MAX_ROUTES)?;
@@ -3658,20 +4792,80 @@ fn read_economy<R: Read>(d: &mut Dec<R>, sim: &mut Simulation) -> std::io::Resul
     }
 
     let log = read_log(d)?;
-    let stats = EconomyStats {
+    let mut stats = EconomyStats {
         goods_crafted: sanitize(d.f32()?, 0.0, 1.0e12),
         food_grown: sanitize(d.f32()?, 0.0, 1.0e12),
         taxes_collected: clamp_money(d.i64()?),
         route_trades: d.u64()?,
         market_volume: sanitize(d.f32()?, 0.0, 1.0e12),
+        ..EconomyStats::default()
     };
-    let tax_policy = TaxPolicy {
+    let mut tax_policy = TaxPolicy {
         income_rate: sanitize(d.f32()?, 0.0, 1.0),
         sales_rate: sanitize(d.f32()?, 0.0, 1.0),
         tariff_rate: sanitize(d.f32()?, 0.0, 1.0),
+        ..TaxPolicy::default()
     };
     let next_firm_id = next_id_from_file(d.u32()?, max_firm_id);
     let next_route_id = next_id_from_file(d.u32()?, max_route_id);
+
+    if version >= ECONOMY_DEPTH_VERSION {
+        // Firm depth, index-aligned with the base records above.
+        let n = d.count(MAX_FIRMS)?;
+        if n != firms.len() {
+            return Err(invalid("economy firm depth count mismatch"));
+        }
+        for firm in firms.iter_mut() {
+            firm.recipe = RecipeId(d.u16()?);
+            firm.owner = match d.u8()? {
+                0 => FirmOwner::Household(d.u64()? as u32),
+                1 => FirmOwner::Being(d.u64()?),
+                2 => FirmOwner::State(d.u64()? as u32),
+                _ => return Err(invalid("invalid firm owner tag")),
+            };
+            firm.capital = clamp_money(d.i64()?);
+            firm.debt = clamp_money(d.i64()?);
+            firm.loan_rate = sanitize(d.f32()?, 0.0, 1.0);
+            firm.loan_days_left = sanitize(d.f32()?, -MAX_DAYS, MAX_DAYS);
+            firm.arrears = clamp_money(d.i64()?);
+            firm.profit_last = clamp_money(d.i64()?);
+            firm.equity = clamp_money(d.i64()?);
+            firm.last_default = d.bool()?;
+        }
+        let n = d.count(MAX_ECON_TRIBES)?;
+        for _ in 0..n {
+            let tribe_id = d.u32()?;
+            let Some(t) = tribes.get_mut(&tribe_id) else {
+                return Err(invalid("economy tribe depth references missing tribe"));
+            };
+            t.credit.base_rate = sanitize(d.f32()?, 0.0, 1.0);
+            t.credit.lending_rate = sanitize(d.f32()?, 0.0, 1.0);
+            t.credit.credit_issued = clamp_money(d.i64()?);
+            t.credit.interest_earned = clamp_money(d.i64()?);
+            t.credit.written_off = clamp_money(d.i64()?);
+            t.credit.defaults = d.u64()?;
+            t.public_capital = sanitize(d.f32()?, 0.0, 1.0e6);
+            t.public_spending = clamp_money(d.i64()?);
+            t.tax_income = clamp_money(d.i64()?);
+            t.tax_profit = clamp_money(d.i64()?);
+            t.tax_sales = clamp_money(d.i64()?);
+            t.tax_tariff = clamp_money(d.i64()?);
+            t.wages_paid = clamp_money(d.i64()?);
+        }
+        stats.wages_paid = clamp_money(d.i64()?);
+        stats.profits = clamp_money(d.i64()?);
+        stats.interest_paid = clamp_money(d.i64()?);
+        stats.credit_issued = clamp_money(d.i64()?);
+        stats.loan_defaults = d.u64()?;
+        stats.chain_output = sanitize(d.f32()?, 0.0, 1.0e12);
+        stats.public_investment = clamp_money(d.i64()?);
+        stats.income_tax = clamp_money(d.i64()?);
+        stats.profit_tax = clamp_money(d.i64()?);
+        tax_policy.profit_rate = sanitize(d.f32()?, 0.0, 1.0);
+        tax_policy.payroll_rate = sanitize(d.f32()?, 0.0, 1.0);
+        tax_policy.dividend_share = sanitize(d.f32()?, 0.0, 1.0);
+        tax_policy.public_works_rate = sanitize(d.f32()?, 0.0, 1.0);
+    }
 
     let eco = &mut sim.civ.economy;
     eco.ledger = Ledger {
@@ -3901,6 +5095,217 @@ fn read_institutions<R: Read>(d: &mut Dec<R>, sim: &mut Simulation) -> std::io::
 }
 
 // ---------------------------------------------------------------------------
+// v9 society: classes, land, migration, crime and mobility
+// ---------------------------------------------------------------------------
+
+fn social_class_to_u8(c: SocialClass) -> u8 {
+    c.index() as u8
+}
+
+fn social_class_from_u8(v: u8) -> std::io::Result<SocialClass> {
+    if (v as usize) < crate::sim::society::NUM_CLASSES {
+        Ok(SocialClass::from_index(v as usize))
+    } else {
+        Err(invalid("invalid social class tag"))
+    }
+}
+
+fn write_society<W: Write>(e: &mut Enc<W>, soc: &SocietySystem) -> std::io::Result<()> {
+    let n = soc.tribes.len().min(MAX_SOCIETIES);
+    e.u32(n as u32)?;
+    for (tribe_id, t) in soc.tribes.iter().take(n) {
+        e.u32(*tribe_id)?;
+        for c in t.class_counts {
+            e.u32(c)?;
+        }
+        e.f32(t.gini)?;
+        e.f32(t.mean_wealth)?;
+        e.f32(t.land_value)?;
+        e.f32(t.rent_rate)?;
+        e.f32(t.land_tiles)?;
+        e.u32(t.crime.theft)?;
+        e.u32(t.crime.assault)?;
+        e.u32(t.crime.smuggling)?;
+        e.u32(t.crime.convicted)?;
+        e.u32(t.crime.unpunished)?;
+        e.u32(t.crime.courts_used)?;
+        e.f32(t.crime.pressure)?;
+        e.f32(t.unrest)?;
+        e.u32(t.migrants_in)?;
+        e.u32(t.migrants_out)?;
+        e.u32(t.promotions)?;
+        e.u32(t.demotions)?;
+        e.f32(t.food_security)?;
+        e.f32(t.safety)?;
+        e.f32(t.opportunity)?;
+        e.f32(t.attractiveness)?;
+        let parcels = t.parcels.len().min(MAX_PARCELS_PER_TRIBE);
+        e.u32(parcels as u32)?;
+        for p in t.parcels.iter().take(parcels) {
+            e.u32(p.id)?;
+            write_opt_u64(e, p.owner_id)?;
+            write_opt_u64(e, p.tenant_id)?;
+            e.f32(p.tiles)?;
+            e.f32(p.fertility)?;
+        }
+    }
+
+    let members = soc.members.len().min(MAX_TRACKED_MEMBERS);
+    e.u32(members as u32)?;
+    for m in soc.members.values().take(members) {
+        e.u64(m.id)?;
+        e.u32(m.tribe_id)?;
+        e.u8(social_class_to_u8(m.class))?;
+        e.f32(m.status)?;
+        e.f32(m.grievance)?;
+        e.f32(m.land_tiles)?;
+        e.f32(m.rent_paid)?;
+        e.f32(m.rent_received)?;
+        e.f32(m.mobility)?;
+        e.u32(m.crimes_committed)?;
+        e.u32(m.convictions)?;
+        e.f64(m.last_class_change_day)?;
+        e.f64(m.migrated_day)?;
+    }
+    e.u64(soc.total_migrations)?;
+    e.u64(soc.total_crimes)?;
+    e.u64(soc.total_convictions)?;
+    e.u64(soc.total_promotions)?;
+    e.u64(soc.total_demotions)?;
+    e.f64(soc.total_rent_moved)?;
+    e.f32(soc.accum_days)?;
+    write_log(e, &soc.log)
+}
+
+fn read_society<R: Read>(d: &mut Dec<R>, sim: &mut Simulation) -> std::io::Result<()> {
+    let n = d.count(MAX_SOCIETIES)?;
+    let mut tribes: BTreeMap<u32, TribeSociety> = BTreeMap::new();
+    for _ in 0..n {
+        let tribe_id = d.u32()?;
+        let mut class_counts = [0u32; crate::sim::society::NUM_CLASSES];
+        for c in &mut class_counts {
+            *c = d.u32()?;
+        }
+        let gini = sanitize(d.f32()?, 0.0, 1.0);
+        let mean_wealth = sanitize(d.f32()?, 0.0, 1.0e12);
+        let land_value = sanitize(d.f32()?, 0.0, 1.0e6);
+        let rent_rate = sanitize(d.f32()?, 0.0, 1.0);
+        let land_tiles = sanitize(d.f32()?, 0.0, 1.0e6);
+        let crime = CrimeProfile {
+            theft: d.u32()?,
+            assault: d.u32()?,
+            smuggling: d.u32()?,
+            convicted: d.u32()?,
+            unpunished: d.u32()?,
+            courts_used: d.u32()?,
+            pressure: sanitize(d.f32()?, 0.0, 1.0),
+        };
+        let unrest = sanitize(d.f32()?, 0.0, 1.0);
+        let migrants_in = d.u32()?;
+        let migrants_out = d.u32()?;
+        let promotions = d.u32()?;
+        let demotions = d.u32()?;
+        let food_security = sanitize(d.f32()?, 0.0, 1.0);
+        let safety = sanitize(d.f32()?, 0.0, 1.0);
+        let opportunity = sanitize(d.f32()?, 0.0, 1.0);
+        let attractiveness = sanitize(d.f32()?, 0.0, 1.0);
+        let parcel_count = d.count(MAX_PARCELS_PER_TRIBE)?;
+        let mut parcels = Vec::with_capacity(parcel_count);
+        let mut next_parcel_id = 1u32;
+        for _ in 0..parcel_count {
+            let id = d.u32()?;
+            next_parcel_id = next_parcel_id.max(id.saturating_add(1));
+            parcels.push(LandParcel {
+                id,
+                owner_id: read_opt_u64(d)?,
+                tenant_id: read_opt_u64(d)?,
+                tiles: sanitize(d.f32()?, 0.0, 1.0e4),
+                fertility: sanitize(d.f32()?, 0.0, 1.0),
+            });
+        }
+        tribes.insert(
+            tribe_id,
+            TribeSociety {
+                tribe_id,
+                class_counts,
+                gini,
+                mean_wealth,
+                land_value,
+                rent_rate,
+                land_tiles,
+                parcels,
+                crime,
+                unrest,
+                migrants_in,
+                migrants_out,
+                promotions,
+                demotions,
+                food_security,
+                safety,
+                opportunity,
+                attractiveness,
+                next_parcel_id,
+            },
+        );
+    }
+
+    let member_count = d.count(MAX_TRACKED_MEMBERS)?;
+    let mut members: BTreeMap<u64, MemberStatus> = BTreeMap::new();
+    for _ in 0..member_count {
+        let id = d.u64()?;
+        let tribe_id = d.u32()?;
+        let class = social_class_from_u8(d.u8()?)?;
+        members.insert(
+            id,
+            MemberStatus {
+                id,
+                tribe_id,
+                class,
+                status: sanitize(d.f32()?, 0.0, 1.0),
+                grievance: sanitize(d.f32()?, 0.0, 1.0),
+                land_tiles: sanitize(d.f32()?, 0.0, 1.0e6),
+                rent_paid: sanitize(d.f32()?, 0.0, 1.0e12),
+                rent_received: sanitize(d.f32()?, 0.0, 1.0e12),
+                mobility: sanitize(d.f32()?, -1.0, 1.0),
+                crimes_committed: d.u32()?,
+                convictions: d.u32()?,
+                last_class_change_day: finite_f64(d.f64()?),
+                migrated_day: finite_f64(d.f64()?),
+            },
+        );
+    }
+    let total_migrations = d.u64()?;
+    let total_crimes = d.u64()?;
+    let total_convictions = d.u64()?;
+    let total_promotions = d.u64()?;
+    let total_demotions = d.u64()?;
+    let total_rent_moved = finite_f64(d.f64()?);
+    let accum_days = sanitize(d.f32()?, 0.0, MAX_DAYS);
+    let log = read_log(d)?;
+
+    let soc = &mut sim.civ.society;
+    soc.tribes = tribes;
+    soc.members = members;
+    soc.log = log;
+    soc.total_migrations = total_migrations;
+    soc.total_crimes = total_crimes;
+    soc.total_convictions = total_convictions;
+    soc.total_promotions = total_promotions;
+    soc.total_demotions = total_demotions;
+    soc.total_rent_moved = total_rent_moved;
+    soc.accum_days = accum_days;
+    Ok(())
+}
+
+fn finite_f64(v: f64) -> f64 {
+    if v.is_finite() {
+        v
+    } else {
+        0.0
+    }
+}
+
+// ---------------------------------------------------------------------------
 // v3 tags and small helpers
 // ---------------------------------------------------------------------------
 
@@ -3928,6 +5333,10 @@ fn write_account<W: Write>(e: &mut Enc<W>, a: AccountId) -> std::io::Result<()> 
             e.u8(3)?;
             e.u64(id as u64)
         }
+        AccountId::Bank(id) => {
+            e.u8(4)?;
+            e.u64(id as u64)
+        }
     }
 }
 
@@ -3942,6 +5351,7 @@ fn read_account<R: Read>(d: &mut Dec<R>) -> std::io::Result<AccountId> {
         1 => AccountId::Firm(raw as u32),
         2 => AccountId::Being(raw),
         3 => AccountId::Household(raw as u32),
+        4 => AccountId::Bank(raw as u32),
         _ => return Err(invalid("invalid ledger account kind")),
     })
 }
@@ -4226,6 +5636,13 @@ fn species_to_u8(v: Species) -> u8 {
         Species::Bear => 4,
         Species::Eagle => 5,
         Species::Fish => 6,
+        Species::Hare => 7,
+        Species::Elk => 8,
+        Species::Fox => 9,
+        Species::Cougar => 10,
+        Species::Vulture => 11,
+        Species::Seal => 12,
+        Species::Crab => 13,
     }
 }
 fn species_from_u8(v: u8) -> std::io::Result<Species> {
@@ -4237,6 +5654,13 @@ fn species_from_u8(v: u8) -> std::io::Result<Species> {
         4 => Species::Bear,
         5 => Species::Eagle,
         6 => Species::Fish,
+        7 => Species::Hare,
+        8 => Species::Elk,
+        9 => Species::Fox,
+        10 => Species::Cougar,
+        11 => Species::Vulture,
+        12 => Species::Seal,
+        13 => Species::Crab,
         _ => return Err(invalid("invalid fauna species")),
     })
 }
@@ -4248,6 +5672,7 @@ fn fauna_state_to_u8(v: FaunaState) -> u8 {
         FaunaState::Fleeing => 3,
         FaunaState::Soaring => 4,
         FaunaState::Swimming => 5,
+        FaunaState::Herding => 6,
     }
 }
 fn fauna_state_from_u8(v: u8) -> std::io::Result<FaunaState> {
@@ -4258,6 +5683,7 @@ fn fauna_state_from_u8(v: u8) -> std::io::Result<FaunaState> {
         3 => FaunaState::Fleeing,
         4 => FaunaState::Soaring,
         5 => FaunaState::Swimming,
+        6 => FaunaState::Herding,
         _ => return Err(invalid("invalid fauna state")),
     })
 }
@@ -4348,6 +5774,21 @@ fn mission_from_u8(v: u8) -> std::io::Result<MissionKind> {
         4 => MissionKind::BodyOutpost,
         5 => MissionKind::SupplyRun,
         _ => return Err(invalid("invalid mission kind")),
+    })
+}
+fn colony_kind_to_u8(v: ColonyKind) -> u8 {
+    match v {
+        ColonyKind::Surface => 0,
+        ColonyKind::Aerostat => 1,
+        ColonyKind::MiningOutpost => 2,
+    }
+}
+fn colony_kind_from_u8(v: u8) -> std::io::Result<ColonyKind> {
+    Ok(match v {
+        0 => ColonyKind::Surface,
+        1 => ColonyKind::Aerostat,
+        2 => ColonyKind::MiningOutpost,
+        _ => return Err(invalid("invalid colony kind")),
     })
 }
 fn colony_status_to_u8(v: ColonyStatus) -> u8 {
@@ -4550,7 +5991,11 @@ fn read_opt_outcome<R: Read>(d: &mut Dec<R>) -> std::io::Result<Option<AutonomyO
     }
 }
 
-fn write_autonomy<W: Write>(e: &mut Enc<W>, a: &AutonomySystem) -> std::io::Result<()> {
+fn write_autonomy<W: Write>(
+    e: &mut Enc<W>,
+    a: &AutonomySystem,
+    version: u16,
+) -> std::io::Result<()> {
     let n = a.len().min(MAX_AUTONOMY_MINDS);
     e.u32(n as u32)?;
     for i in 0..n {
@@ -4582,6 +6027,14 @@ fn write_autonomy<W: Write>(e: &mut Enc<W>, a: &AutonomySystem) -> std::io::Resu
         e.u32(m.replans)?;
         write_opt_pos(e, m.explore_target)?;
         write_opt_outcome(e, m.last_outcome)?;
+        if version >= V9_VERSION {
+            let intent = m.cached_intent();
+            e.u8(goal_to_u8(intent.goal))?;
+            e.u8(autonomy_action_to_u8(intent.action))?;
+            write_opt_pos(e, intent.target)?;
+            e.f32(intent.urgency)?;
+            e.u8(aspiration_to_u8(intent.aspiration))?;
+        }
 
         let place_count = m.memory.places.len().min(MAX_PLACES);
         e.u32(place_count as u32)?;
@@ -4629,7 +6082,11 @@ fn write_autonomy<W: Write>(e: &mut Enc<W>, a: &AutonomySystem) -> std::io::Resu
     Ok(())
 }
 
-fn read_autonomy<R: Read>(d: &mut Dec<R>, sim: &mut Simulation) -> std::io::Result<()> {
+fn read_autonomy<R: Read>(
+    d: &mut Dec<R>,
+    sim: &mut Simulation,
+    version: u16,
+) -> std::io::Result<()> {
     let n = d.count(MAX_AUTONOMY_MINDS)?;
     sim.beings.autonomy.clear();
     for i in 0..n {
@@ -4659,6 +6116,17 @@ fn read_autonomy<R: Read>(d: &mut Dec<R>, sim: &mut Simulation) -> std::io::Resu
         let replans = d.u32()?;
         let explore_target = read_opt_pos(d)?;
         let last_outcome = read_opt_outcome(d)?;
+        let intent = if version >= V9_VERSION {
+            Some(AutonomyIntent {
+                goal: goal_from_u8(d.u8()?)?,
+                action: autonomy_action_from_u8(d.u8()?)?,
+                target: read_opt_pos(d)?,
+                urgency: d.f32()?,
+                aspiration: aspiration_from_u8(d.u8()?)?,
+            })
+        } else {
+            None
+        };
 
         let place_count = d.count(MAX_PLACES)?;
         let mut places = Vec::with_capacity(place_count);
@@ -4755,10 +6223,135 @@ fn read_autonomy<R: Read>(d: &mut Dec<R>, sim: &mut Simulation) -> std::io::Resu
                 replans,
                 explore_target,
                 last_outcome,
+                intent,
             },
         );
         sim.beings.autonomy.push_restored(mind);
     }
+    Ok(())
+}
+
+fn write_beliefs<W: Write>(e: &mut Enc<W>, b: &BeliefSystem) -> std::io::Result<()> {
+    let n = b.len().min(MAX_BELIEF_BOOKS);
+    e.u32(n as u32)?;
+    for i in 0..n {
+        let id = b.ids()[i];
+        let book = b
+            .book(i)
+            .ok_or_else(|| invalid("belief rows out of sync"))?;
+        e.u64(id)?;
+        let count = book.len().min(MAX_BELIEFS);
+        e.u32(count as u32)?;
+        for bel in book.beliefs().iter().take(MAX_BELIEFS) {
+            e.u8(bel.topic.code())?;
+            e.i64(bel.proposition)?;
+            e.f32(bel.confidence)?;
+            e.u8(bel.source.code())?;
+            e.u64(bel.source_id)?;
+            e.f32(bel.evidence)?;
+            e.f64(bel.last_update)?;
+        }
+    }
+    Ok(())
+}
+
+fn write_family<W: Write>(e: &mut Enc<W>, fam: &FamilyRegistry) -> std::io::Result<()> {
+    e.u32(fam.len() as u32)?;
+    for (id, rec) in fam.iter() {
+        e.u64(id)?;
+        e.opt_u64(rec.partner)?;
+        e.bool(rec.partner_alive)?;
+        e.f64(rec.partner_since_day)?;
+        let child_n = rec.children.len().min(MAX_CHILDREN);
+        e.u32(child_n as u32)?;
+        for child in rec.children.iter().take(child_n) {
+            e.u64(*child)?;
+        }
+        let parent_n = rec.parents.len().min(MAX_PARENTS);
+        e.u32(parent_n as u32)?;
+        for parent in rec.parents.iter().take(parent_n) {
+            e.u64(*parent)?;
+        }
+        e.u32(rec.lineage_id)?;
+        e.u32(rec.generation)?;
+    }
+    Ok(())
+}
+
+fn read_beliefs<R: Read>(d: &mut Dec<R>, sim: &mut Simulation) -> std::io::Result<()> {
+    let n = d.count(MAX_BELIEF_BOOKS)?;
+    sim.beings.beliefs.clear();
+    for _ in 0..n {
+        let id = d.u64()?;
+        let count = d.count(MAX_BELIEFS)?;
+        let mut beliefs = Vec::with_capacity(count);
+        for _ in 0..count {
+            let topic = BeliefTopic::from_code(d.u8()?)
+                .ok_or_else(|| invalid("invalid belief topic"))?;
+            let proposition = d.i64()?;
+            let confidence = d.f32()?;
+            let source =
+                BeliefSource::from_code(d.u8()?).ok_or_else(|| invalid("invalid belief source"))?;
+            let source_id = d.u64()?;
+            let evidence = d.f32()?;
+            let last_update = d.f64()?;
+            beliefs.push(CitizenBelief::new(
+                topic,
+                proposition,
+                sanitize(confidence, 0.0, 1.0),
+                source,
+                source_id,
+                sanitize(evidence, 0.0, MAX_EVIDENCE),
+                if last_update.is_finite() && last_update >= 0.0 {
+                    last_update
+                } else {
+                    0.0
+                },
+            ));
+        }
+        sim.beings
+            .beliefs
+            .push_restored(id, BeliefBook::from_restored(beliefs));
+    }
+    Ok(())
+}
+
+fn read_family<R: Read>(d: &mut Dec<R>, sim: &mut Simulation) -> std::io::Result<()> {
+    let n = d.count(MAX_BEINGS)?;
+    let mut fam = FamilyRegistry::new();
+    for _ in 0..n {
+        let id = d.u64()?;
+        let partner = d.opt_u64()?;
+        let partner_alive = d.bool()?;
+        let since = d.f64()?;
+        let child_n = d.count(MAX_CHILDREN)?;
+        let mut children = Vec::with_capacity(child_n);
+        for _ in 0..child_n {
+            children.push(d.u64()?);
+        }
+        let parent_n = d.count(MAX_PARENTS)?;
+        let mut parents = Vec::with_capacity(parent_n);
+        for _ in 0..parent_n {
+            parents.push(d.u64()?);
+        }
+        let lineage_id = d.u32()?;
+        let generation = d.u32()?;
+        fam.insert_record(
+            id,
+            KinRecord {
+                partner,
+                partner_alive,
+                partner_since_day: if since.is_finite() { since } else { 0.0 },
+                children,
+                parents,
+                lineage_id,
+                generation,
+            },
+        );
+    }
+    sim.beings.family = fam;
+    // Drop rows not backed by a living citizen and refresh widowhood flags.
+    sim.beings.ensure_family_sync();
     Ok(())
 }
 
@@ -5351,6 +6944,85 @@ fn read_cell<R: Read>(d: &mut Dec<R>) -> std::io::Result<Cell> {
     })
 }
 
+fn write_innovation<W: Write>(
+    e: &mut Enc<W>,
+    s: &InnovationSystem,
+) -> std::io::Result<()> {
+    let n = s.len().min(MAX_INNOVATION_MINDS);
+    e.u32(n as u32)?;
+    for i in 0..n {
+        let Some(m) = s.mind(i) else {
+            return Err(invalid("innovation rows out of sync"));
+        };
+        e.u64(s.ids()[i])?;
+        for v in &m.propensity {
+            e.f32(*v)?;
+        }
+        for v in &m.competence {
+            e.f32(*v)?;
+        }
+        for v in &m.futility {
+            e.f32(*v)?;
+        }
+        e.bytes(&m.variant)?;
+        e.f32(m.cooldown_days)?;
+        e.u32(m.attempts)?;
+        e.u32(m.failures)?;
+        e.u32(m.discoveries)?;
+    }
+    e.u64(s.total_attempts)?;
+    e.u64(s.total_failures)?;
+    e.u64(s.total_discoveries)?;
+    e.u64(s.total_demonstrations)?;
+    e.u64(s.total_reachable_successes)
+}
+
+fn read_innovation<R: Read>(d: &mut Dec<R>, sim: &mut Simulation) -> std::io::Result<()> {
+    let n = d.count(MAX_INNOVATION_MINDS)?;
+    let innovation = &mut sim.beings.innovation;
+    innovation.clear();
+    for _ in 0..n {
+        let id = d.u64()?;
+        let mut propensity = [0.0f32; N_ACTIVITIES];
+        for v in &mut propensity {
+            *v = d.f32()?;
+        }
+        let mut competence = [0.0f32; N_ACTIVITIES];
+        for v in &mut competence {
+            *v = d.f32()?;
+        }
+        let mut futility = [0.0f32; N_ACTIVITIES];
+        for v in &mut futility {
+            *v = d.f32()?;
+        }
+        let mut variant = [0u8; N_ACTIVITIES];
+        d.r.read_exact(&mut variant)?;
+        let cooldown_days = d.f32()?;
+        let attempts = d.u32()?;
+        let failures = d.u32()?;
+        let discoveries = d.u32()?;
+        innovation.push_restored(
+            id,
+            InnovationRestore {
+                propensity,
+                competence,
+                futility,
+                variant,
+                cooldown_days,
+                attempts,
+                failures,
+                discoveries,
+            },
+        );
+    }
+    innovation.total_attempts = d.u64()?;
+    innovation.total_failures = d.u64()?;
+    innovation.total_discoveries = d.u64()?;
+    innovation.total_demonstrations = d.u64()?;
+    innovation.total_reachable_successes = d.u64()?;
+    Ok(())
+}
+
 fn write_underground<W: Write>(e: &mut Enc<W>, sim: &Simulation) -> std::io::Result<()> {
     let ug = &sim.underground;
     let region_n = ug.regions().count().min(MAX_UG_REGIONS);
@@ -5587,6 +7259,277 @@ fn read_underground<R: Read>(d: &mut Dec<R>, sim: &mut Simulation) -> std::io::R
 }
 
 // ---------------------------------------------------------------------------
+// v9: emergent culture
+// ---------------------------------------------------------------------------
+
+fn write_culture<W: Write>(e: &mut Enc<W>, c: &CultureSystem) -> std::io::Result<()> {
+    let tribe_n = c.tribes.len().min(MAX_CULTURE_TRIBES);
+    e.u32(tribe_n as u32)?;
+    for tc in c.tribes.iter().take(MAX_CULTURE_TRIBES) {
+        e.u32(tc.tribe_id)?;
+        e.f32(tc.cohesion)?;
+        e.f32(tc.morale_bonus)?;
+        e.u32(tc.festivals_held)?;
+        e.u32(tc.rites_performed)?;
+        e.u32(tc.conversions)?;
+        e.f64(tc.last_calendar_day)?;
+        e.f64(tc.last_festival_day)?;
+        e.f64(tc.last_harvest_day)?;
+        e.f64(tc.last_rite_day)?;
+        e.u32(tc.last_member_count.min(u32::MAX as usize) as u32)?;
+        match tc.last_leader_id {
+            Some(id) => {
+                e.u8(1)?;
+                e.u64(id)?;
+            }
+            None => e.u8(0)?,
+        }
+        e.bool(tc.war_active)?;
+        e.f64(tc.war_start_day)?;
+        e.f64(tc.ordination_day)?;
+        e.u32(tc.next_art_id)?;
+
+        let belief_n = tc.beliefs.len().min(MAX_CULTURE_BELIEFS);
+        e.u32(belief_n as u32)?;
+        for b in tc.beliefs.iter().take(MAX_CULTURE_BELIEFS) {
+            e.u8(b.kind.code())?;
+            e.f32(b.strength)?;
+            e.f64(b.founded_year)?;
+            e.u8(b.origin.code())?;
+            e.u32(b.observances)?;
+        }
+
+        let rite_n = tc.rites.len().min(MAX_CULTURE_RITES);
+        e.u32(rite_n as u32)?;
+        for r in tc.rites.iter().take(MAX_CULTURE_RITES) {
+            e.u8(r.belief.code())?;
+            e.f32(r.period_days)?;
+            e.f64(r.next_day)?;
+            e.f64(r.last_day)?;
+            e.u32(r.performances)?;
+        }
+
+        let art_n = tc.artworks.len().min(MAX_CULTURE_ARTWORKS);
+        e.u32(art_n as u32)?;
+        for a in tc.artworks.iter().take(MAX_CULTURE_ARTWORKS) {
+            e.u32(a.id)?;
+            e.u8(a.form.code())?;
+            e.u8(a.subject.code())?;
+            e.str(&a.title)?;
+            e.str(&a.description)?;
+            e.f64(a.year)?;
+            e.f32(a.quality)?;
+            match a.belief {
+                Some(kind) => {
+                    e.u8(1)?;
+                    e.u8(kind.code())?;
+                }
+                None => e.u8(0)?,
+            }
+        }
+
+        let site_n = tc.sites.len().min(MAX_CULTURE_SITES);
+        e.u32(site_n as u32)?;
+        for s in tc.sites.iter().take(MAX_CULTURE_SITES) {
+            e.u32(s.id)?;
+            e.u8(s.kind.code())?;
+            e.u8(s.belief.code())?;
+            e.u32(s.rect.x as u32)?;
+            e.u32(s.rect.y as u32)?;
+            e.u32(s.rect.w)?;
+            e.u32(s.rect.h)?;
+            e.f32(s.progress)?;
+            e.bool(s.complete)?;
+            e.bool(s.celebrated)?;
+            e.f64(s.built_year)?;
+        }
+
+        let priest_n = tc.priests.len().min(MAX_CULTURE_PRIESTS);
+        e.u32(priest_n as u32)?;
+        for p in tc.priests.iter().take(MAX_CULTURE_PRIESTS) {
+            e.u64(p.being_id)?;
+            e.str(&p.name)?;
+            e.u8(p.belief.code())?;
+            e.f32(p.devotion)?;
+            e.f64(p.ordained_year)?;
+        }
+
+        let festival_n = tc.festivals.len().min(MAX_CULTURE_FESTIVALS);
+        e.u32(festival_n as u32)?;
+        for f in tc.festivals.iter().take(MAX_CULTURE_FESTIVALS) {
+            e.u8(f.kind.code())?;
+            e.f64(f.year)?;
+            e.f64(f.day)?;
+            e.u8(f.belief.code())?;
+            e.u32(f.attendance)?;
+            e.str(&f.description)?;
+        }
+    }
+    e.u32(c.next_site_id)?;
+    write_log(e, &c.chronicle)?;
+    e.u64(c.total_beliefs_founded)?;
+    e.u64(c.total_conversions)?;
+    e.u64(c.total_festivals)?;
+    Ok(())
+}
+
+fn read_culture<R: Read>(d: &mut Dec<R>, sim: &mut Simulation) -> std::io::Result<()> {
+    let tribe_n = d.count(MAX_CULTURE_TRIBES)?;
+    let mut cultures = Vec::with_capacity(tribe_n);
+    for _ in 0..tribe_n {
+        let tribe_id = d.u32()?;
+        let mut tc = TribeCulture::new(tribe_id);
+        tc.cohesion = sanitize(d.f32()?, 0.0, 1.0);
+        tc.morale_bonus = sanitize(d.f32()?, -1.0, 1.0);
+        tc.festivals_held = d.u32()?;
+        tc.rites_performed = d.u32()?;
+        tc.conversions = d.u32()?;
+        tc.last_calendar_day = sanitize(d.f64()? as f32, -MAX_DAYS, MAX_DAYS) as f64;
+        tc.last_festival_day = sanitize(d.f64()? as f32, -MAX_DAYS, MAX_DAYS) as f64;
+        tc.last_harvest_day = sanitize(d.f64()? as f32, -MAX_DAYS, MAX_DAYS) as f64;
+        tc.last_rite_day = sanitize(d.f64()? as f32, -MAX_DAYS, MAX_DAYS) as f64;
+        tc.last_member_count = d.u32()? as usize;
+        match d.u8()? {
+            0 => tc.last_leader_id = None,
+            1 => tc.last_leader_id = Some(d.u64()?),
+            _ => return Err(invalid("invalid culture leader tag")),
+        }
+        tc.war_active = d.bool()?;
+        tc.war_start_day = sanitize(d.f64()? as f32, -MAX_DAYS, MAX_DAYS) as f64;
+        tc.ordination_day = sanitize(d.f64()? as f32, -MAX_DAYS, MAX_DAYS) as f64;
+        tc.next_art_id = d.u32()?;
+
+        let belief_n = d.count(MAX_CULTURE_BELIEFS)?;
+        for _ in 0..belief_n {
+            let kind = BeliefKind::from_code(d.u8()?)
+                .ok_or_else(|| invalid("invalid culture belief kind"))?;
+            let strength = sanitize(d.f32()?, 0.0, 1.0);
+            let founded_year = sanitize(d.f64()? as f32, -MAX_DAYS, MAX_DAYS) as f64;
+            let origin = BeliefOrigin::from_code(d.u8()?)
+                .ok_or_else(|| invalid("invalid culture belief origin"))?;
+            let observances = d.u32()?;
+            tc.beliefs.push(Belief {
+                kind,
+                strength,
+                founded_year,
+                origin,
+                observances,
+            });
+        }
+
+        let rite_n = d.count(MAX_CULTURE_RITES)?;
+        for _ in 0..rite_n {
+            let belief = BeliefKind::from_code(d.u8()?)
+                .ok_or_else(|| invalid("invalid culture rite belief"))?;
+            tc.rites.push(Rite {
+                belief,
+                period_days: sanitize(d.f32()?, 1.0, MAX_DAYS),
+                next_day: sanitize(d.f64()? as f32, -MAX_DAYS, MAX_DAYS) as f64,
+                last_day: sanitize(d.f64()? as f32, -MAX_DAYS, MAX_DAYS) as f64,
+                performances: d.u32()?,
+            });
+        }
+
+        let art_n = d.count(MAX_CULTURE_ARTWORKS)?;
+        for _ in 0..art_n {
+            let id = d.u32()?;
+            let form = ArtForm::from_code(d.u8()?)
+                .ok_or_else(|| invalid("invalid culture art form"))?;
+            let subject = ArtSubject::from_code(d.u8()?)
+                .ok_or_else(|| invalid("invalid culture art subject"))?;
+            let title = d.str()?;
+            let description = d.str()?;
+            let year = sanitize(d.f64()? as f32, -MAX_DAYS, MAX_DAYS) as f64;
+            let quality = sanitize(d.f32()?, 0.0, 1.0);
+            let belief = match d.u8()? {
+                0 => None,
+                1 => Some(
+                    BeliefKind::from_code(d.u8()?)
+                        .ok_or_else(|| invalid("invalid culture art belief"))?,
+                ),
+                _ => return Err(invalid("invalid culture art belief tag")),
+            };
+            tc.artworks.push(Artwork {
+                id,
+                form,
+                subject,
+                title,
+                description,
+                year,
+                quality,
+                belief,
+            });
+        }
+
+        let site_n = d.count(MAX_CULTURE_SITES)?;
+        for _ in 0..site_n {
+            let id = d.u32()?;
+            let kind = SacredSiteKind::from_code(d.u8()?)
+                .ok_or_else(|| invalid("invalid sacred site kind"))?;
+            let belief = BeliefKind::from_code(d.u8()?)
+                .ok_or_else(|| invalid("invalid sacred site belief"))?;
+            let rect = TileRect::new(
+                d.u32()? as i32,
+                d.u32()? as i32,
+                d.u32()?,
+                d.u32()?,
+            );
+            tc.sites.push(SacredSite {
+                id,
+                tribe_id,
+                kind,
+                belief,
+                rect,
+                progress: sanitize(d.f32()?, 0.0, 1.0),
+                complete: d.bool()?,
+                celebrated: d.bool()?,
+                built_year: sanitize(d.f64()? as f32, -MAX_DAYS, MAX_DAYS) as f64,
+            });
+        }
+
+        let priest_n = d.count(MAX_CULTURE_PRIESTS)?;
+        for _ in 0..priest_n {
+            tc.priests.push(Priest {
+                being_id: d.u64()?,
+                name: d.str()?,
+                belief: BeliefKind::from_code(d.u8()?)
+                    .ok_or_else(|| invalid("invalid priest belief"))?,
+                devotion: sanitize(d.f32()?, 0.0, 1.0),
+                ordained_year: sanitize(d.f64()? as f32, -MAX_DAYS, MAX_DAYS) as f64,
+            });
+        }
+
+        let festival_n = d.count(MAX_CULTURE_FESTIVALS)?;
+        for _ in 0..festival_n {
+            tc.festivals.push(FestivalRecord {
+                kind: FestivalKind::from_code(d.u8()?)
+                    .ok_or_else(|| invalid("invalid festival kind"))?,
+                year: sanitize(d.f64()? as f32, -MAX_DAYS, MAX_DAYS) as f64,
+                day: sanitize(d.f64()? as f32, -MAX_DAYS, MAX_DAYS) as f64,
+                belief: BeliefKind::from_code(d.u8()?)
+                    .ok_or_else(|| invalid("invalid festival belief"))?,
+                attendance: d.u32()?,
+                description: d.str()?,
+            });
+        }
+        cultures.push(tc);
+    }
+    let next_site_id = d.u32()?;
+    let chronicle = read_log(d)?;
+    let total_beliefs_founded = d.u64()?;
+    let total_conversions = d.u64()?;
+    let total_festivals = d.u64()?;
+    let c = &mut sim.civ.culture;
+    c.tribes = cultures;
+    c.next_site_id = next_site_id.max(1);
+    c.chronicle = chronicle;
+    c.total_beliefs_founded = total_beliefs_founded;
+    c.total_conversions = total_conversions;
+    c.total_festivals = total_festivals;
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
 
@@ -5728,6 +7671,30 @@ mod tests {
         });
         sim.conflict.event_log.push_back("test war".to_string());
 
+        // Per-citizen beliefs are part of the checkpoint and are matched by
+        // stable citizen id, including a wrong claim that should survive a
+        // save/load unchanged.
+        let first_id = sim.beings.ids[0];
+        let second_id = sim.beings.ids[1];
+        sim.beings.beliefs.set_belief(
+            0,
+            BeliefTopic::Food,
+            4242,
+            -1.0,
+            0.80,
+            BeliefSource::Gossip,
+            9.0,
+        );
+        sim.beings.beliefs.set_belief(
+            1,
+            BeliefTopic::Trust,
+            first_id as i64,
+            -1.0,
+            0.70,
+            BeliefSource::Teaching,
+            9.0,
+        );
+
         save_world(&path, &sim).expect("save world");
         assert_eq!(read_world_seed(&path).unwrap(), sim.seed);
 
@@ -5789,8 +7756,242 @@ mod tests {
             3
         );
         assert_eq!(loaded.conflict.event_log.back().unwrap(), "test war");
+        assert_eq!(loaded.beings.beliefs.len(), loaded.beings.len());
+        let b0 = loaded
+            .beings
+            .ids
+            .iter()
+            .position(|id| *id == first_id)
+            .map(|i| loaded.beings.beliefs.book(i).expect("book for citizen"))
+            .expect("first citizen survived");
+        assert!(b0.confidence_in(BeliefTopic::Food, 4242, false) > 0.7);
+        let b1 = loaded
+            .beings
+            .ids
+            .iter()
+            .position(|id| *id == second_id)
+            .map(|i| loaded.beings.beliefs.book(i).expect("book for citizen"))
+            .expect("second citizen survived");
+        assert!(b1.confidence_in(BeliefTopic::Trust, first_id as i64, false) > 0.6);
+        assert_eq!(loaded.beings.beliefs.total_beliefs(), 2);
 
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn language_evidence_grammar_and_book_syntax_survive_save_load() {
+        use crate::sim::language::{word_slot, UsageCue};
+        let path = temp_path("grammar");
+        let mut sim = sample_sim();
+
+        let mut rng = StdRng::seed_from_u64(7);
+        let lang = TribeLanguage::new(&mut rng);
+        let verb = lang.term_word(0);
+        let noun = (1..NUM_TERMS)
+            .map(|t| lang.term_word(t))
+            .find(|w| word_slot(*w) != word_slot(verb))
+            .expect("two distinct word slots");
+        sim.civ.tribes.push(Tribe {
+            language: lang.clone(),
+            ..test_tribe()
+        });
+
+        // Grounded lexical evidence: this word has been heard with food present
+        // many times.
+        for _ in 0..24 {
+            sim.beings.lexicons[0].reinforce(3, CommContext::Food, 0.08);
+        }
+        // The tribe speaks predicate-first, so that convention must be learned.
+        for _ in 0..16 {
+            sim.beings.language_tracker.observe_tribe_utterance(
+                7,
+                &lang,
+                &[verb, noun],
+                &[UsageCue::Event, UsageCue::Referent],
+                2.0,
+            );
+        }
+        let grammar = sim
+            .beings
+            .language_tracker
+            .grammar(7)
+            .expect("tribe grammar")
+            .clone();
+        assert!(grammar.word_order().position(crate::sim::language::WordClass::Verb) < grammar.word_order().position(crate::sim::language::WordClass::Noun));
+
+        // A book written with the learned grammar.
+        sim.civ.knowledge.sync_libraries(
+            7,
+            &[Building::completed(
+                80,
+                BuildingKind::Academy,
+                TileRect::new(104, 204, 3, 3),
+                Orientation::South,
+            )],
+        );
+        let book_id = sim
+            .civ
+            .knowledge
+            .write_book_with_grammar(
+                7,
+                501,
+                "Arin".to_string(),
+                Concept::Knowledge,
+                Discovery::Writing as u16,
+                &lang,
+                &grammar,
+                0.9,
+                12.0,
+            )
+            .expect("book");
+        let expected_phrase = sim
+            .civ
+            .knowledge
+            .book(7, book_id)
+            .expect("book")
+            .phrase
+            .clone();
+        let expected_conf = sim.beings.proto_lexicons[0].entries[0].confidence;
+        save_world(&path, &sim).expect("save world");
+        let mut loaded = Simulation::new_fresh(sim.seed);
+        load_world(&path, &mut loaded).expect("load world");
+
+        // Evidence is persisted instead of being re-derived from weights.
+        let before = sim.beings.lexicons[0].evidence[3 * 5];
+        let after = loaded.beings.lexicons[0].evidence[3 * 5];
+        assert!(before > 1.0);
+        assert!(
+            (before - after).abs() < 1.5,
+            "lexicon evidence must survive reload: {before} vs {after}"
+        );
+        assert_eq!(
+            loaded.beings.proto_lexicons[0].entries[0].confidence,
+            expected_conf,
+            "proto-lexicon confidence must not be recomputed from strength"
+        );
+        assert_eq!(
+            loaded.beings.proto_lexicons[0].len(),
+            sim.beings.proto_lexicons[0].len()
+        );
+
+        // Per-tribe grammar survives reload.
+        let restored = loaded
+            .beings
+            .language_tracker
+            .grammar(7)
+            .expect("restored grammar");
+        assert_eq!(restored.word_order(), grammar.word_order());
+        assert_eq!(restored.morphology, grammar.morphology);
+        assert_eq!(restored.observations, grammar.observations);
+        assert_eq!(restored.changes, grammar.changes);
+
+        // The book keeps its grammatical phrase and stamp.
+        let book = loaded
+            .civ
+            .knowledge
+            .book(7, book_id)
+            .expect("restored book");
+        assert_eq!(book.phrase, expected_phrase);
+        assert_eq!(book.grammar.order, grammar.word_order());
+        assert!(book.grammar.confidence > 0.0);
+        assert!(book.readability_with_grammar(&lang, 1.0, restored) > 0.4);
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn fauna_ecology_round_trip_keeps_health_herds_and_carrion() {
+        let path = temp_path("fauna_ecology");
+        let mut sim = sample_sim();
+        assert!(!sim.fauna.ids.is_empty(), "fixture needs fauna");
+        let i = 0;
+        sim.fauna.health[i] = 12.5;
+        sim.fauna.max_health[i] = 77.0;
+        sim.fauna.hunger[i] = 0.77;
+        sim.fauna.sex[i] = 1;
+        sim.fauna.herd_id[i] = 4242;
+        sim.fauna.disease[i] = 0.33;
+        sim.fauna.state[i] = FaunaState::Herding;
+        sim.fauna.carcasses.push(crate::sim::fauna::Carcass {
+            x: 11.5,
+            y: 22.5,
+            biomass: 9.5,
+            decay_days: 44.0,
+        });
+        sim.fauna.total_predation_kills = 7;
+        sim.fauna.total_scavenge_events = 3;
+        sim.fauna.total_disease_deaths = 1;
+        sim.fauna.scavenger_count = 5;
+        sim.fauna.next_herd_id = 999;
+        sim.fauna.next_id = 123_456;
+
+        save_world(&path, &sim).expect("save world");
+        let mut loaded = Simulation::new_fresh(sim.seed);
+        load_world(&path, &mut loaded).expect("load world");
+
+        assert_eq!(loaded.fauna.health[i], 12.5);
+        assert_eq!(loaded.fauna.max_health[i], 77.0);
+        assert_eq!(loaded.fauna.hunger[i], 0.77);
+        assert_eq!(loaded.fauna.sex[i], 1);
+        assert_eq!(loaded.fauna.herd_id[i], 4242);
+        assert!((loaded.fauna.disease[i] - 0.33).abs() < 1e-6);
+        assert_eq!(loaded.fauna.state[i], FaunaState::Herding);
+        assert_eq!(loaded.fauna.carcasses.len(), 1);
+        let c = &loaded.fauna.carcasses[0];
+        assert_eq!((c.x, c.y, c.biomass, c.decay_days), (11.5, 22.5, 9.5, 44.0));
+        assert_eq!(loaded.fauna.total_predation_kills, 7);
+        assert_eq!(loaded.fauna.total_scavenge_events, 3);
+        assert_eq!(loaded.fauna.total_disease_deaths, 1);
+        assert_eq!(loaded.fauna.scavenger_count, 5);
+        assert_eq!(loaded.fauna.next_herd_id, 999);
+        assert_eq!(loaded.fauna.next_id, 123_456);
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn family_links_round_trip_and_old_saves_do_not_invent_kin() {
+        let path = temp_path("family");
+        let mut sim = sample_sim();
+        let ids: Vec<u64> = sim.beings.ids.iter().take(3).copied().collect();
+        assert!(sim.beings.family.set_partner(ids[0], ids[1], 3.0));
+        let lineage = sim.beings.genome[2].lineage_id;
+        sim.beings
+            .family
+            .record_birth(ids[2], ids[0], Some(ids[1]), lineage, 2);
+        save_world(&path, &sim).expect("save family world");
+
+        let mut loaded = Simulation::new_fresh(sim.seed);
+        let n = load_world(&path, &mut loaded).expect("load family world");
+        assert_eq!(n, sim.beings.len());
+        assert_eq!(loaded.beings.family.len(), n);
+        assert_eq!(loaded.beings.family.partner_of(ids[0]), Some(ids[1]));
+        assert!(loaded.beings.family.partner_alive(ids[0]));
+        assert_eq!(
+            loaded.beings.family.parents_of(ids[2]),
+            &[ids[0], ids[1]]
+        );
+        assert_eq!(loaded.beings.family.lineage_of(ids[2]), Some(lineage));
+
+        // Row reordering after a load cannot retarget links.
+        loaded.beings.cohort_region[0] = 4;
+        loaded.beings.ensure_lod_layout();
+        assert_eq!(loaded.beings.family.partner_of(ids[0]), Some(ids[1]));
+        let _ = std::fs::remove_file(&path);
+
+        // A pre-v9 save has no kinship tail. Loading it must create blank
+        // records for the living citizens, never invented relatives.
+        let legacy = temp_path("family_v8");
+        write_world(&legacy, &sim, 8).expect("save v8 world");
+        let mut old = Simulation::new_fresh(sim.seed);
+        let n = load_world(&legacy, &mut old).expect("load v8 world");
+        assert_eq!(old.beings.family.len(), n);
+        for (_, rec) in old.beings.family.iter() {
+            assert!(rec.partner.is_none());
+            assert!(rec.children.is_empty());
+            assert!(rec.parents.is_empty());
+        }
+        let _ = std::fs::remove_file(&legacy);
     }
 
     #[test]
@@ -5858,6 +8059,17 @@ mod tests {
             te.last_tax = 777;
             te.route_cooldown = 4.5;
             te.last_price_move = Some((ItemId(3), 2.5, 2.75));
+            te.credit.base_rate = 0.07;
+            te.credit.lending_rate = 0.11;
+            te.credit.credit_issued = 1_200;
+            te.credit.interest_earned = 90;
+            te.credit.written_off = 30;
+            te.credit.defaults = 2;
+            te.public_capital = 3.5;
+            te.public_spending = 240;
+            te.tax_income = 60;
+            te.tax_profit = 45;
+            te.wages_paid = 180;
             te.market.sales_tax = 0.07;
             let b = te.market.book_mut(ItemId(0)).unwrap();
             b.price = 1.75;
@@ -5873,6 +8085,7 @@ mod tests {
             let led = &mut sim.civ.economy.ledger;
             led.mint(AccountId::Treasury(7), 12_345);
             led.mint(AccountId::Household(7), 900);
+            led.mint(AccountId::Bank(7), 500);
             led.transfer(AccountId::Household(7), AccountId::Being(42), 250);
             led.burn(AccountId::Household(7), 50);
         }
@@ -5890,6 +8103,16 @@ mod tests {
                 .unwrap();
             f.productivity = 1.4;
             f.output_sold = 12.5;
+            f.recipe = RecipeId(3);
+            f.owner = FirmOwner::Being(42);
+            f.capital = 4_000;
+            f.debt = 700;
+            f.loan_rate = 0.09;
+            f.loan_days_left = 120.0;
+            f.arrears = 25;
+            f.profit_last = 190;
+            f.equity = 3_400;
+            f.last_default = false;
             f.inventory.add(ItemId(1), 8.0);
         }
         sim.civ.economy.routes.push(TradeRoute {
@@ -5912,11 +8135,24 @@ mod tests {
             taxes_collected: 321,
             route_trades: 9,
             market_volume: 77.5,
+            wages_paid: 410,
+            profits: 150,
+            interest_paid: 32,
+            credit_issued: 900,
+            loan_defaults: 2,
+            chain_output: 6.5,
+            public_investment: 120,
+            income_tax: 40,
+            profit_tax: 25,
         };
         sim.civ.economy.tax_policy = TaxPolicy {
             income_rate: 0.12,
             sales_rate: 0.05,
             tariff_rate: 0.08,
+            profit_rate: 0.18,
+            payroll_rate: 0.09,
+            dividend_share: 0.4,
+            public_works_rate: 0.3,
         };
 
         {
@@ -5994,6 +8230,20 @@ mod tests {
         assert_eq!(f.productivity, 1.4);
         assert_eq!(f.output_sold, 12.5);
         assert_eq!(f.inventory.amount(ItemId(1)), 8.0);
+        assert_eq!(f.recipe, RecipeId(3));
+        assert_eq!(f.owner, FirmOwner::Being(42));
+        assert_eq!(f.capital, 4_000);
+        assert_eq!(f.debt, 700);
+        assert_eq!(f.loan_rate, 0.09);
+        assert_eq!(f.loan_days_left, 120.0);
+        assert_eq!(f.arrears, 25);
+        assert_eq!(f.profit_last, 190);
+        assert_eq!(f.equity, 3_400);
+        assert!(!f.last_default);
+        assert_eq!(te.credit.defaults, 2);
+        assert_eq!(te.credit.credit_issued, 1_200);
+        assert_eq!(te.public_capital, 3.5);
+        assert_eq!(te.tax_profit, 45);
 
         assert_eq!(eco.routes.len(), 1);
         let r = &eco.routes[0];
@@ -6015,10 +8265,17 @@ mod tests {
         assert_eq!(eco.stats.taxes_collected, 321);
         assert_eq!(eco.stats.route_trades, 9);
         assert_eq!(eco.stats.market_volume, 77.5);
+        assert_eq!(eco.stats.wages_paid, 410);
+        assert_eq!(eco.stats.loan_defaults, 2);
+        assert_eq!(eco.stats.chain_output, 6.5);
         assert_eq!(eco.tax_policy, TaxPolicy {
             income_rate: 0.12,
             sales_rate: 0.05,
             tariff_rate: 0.08,
+            profit_rate: 0.18,
+            payroll_rate: 0.09,
+            dividend_share: 0.4,
+            public_works_rate: 0.3,
         });
 
         let ins = &loaded.civ.institutions;
@@ -6052,6 +8309,101 @@ mod tests {
         assert_eq!(p.treasury, 4_200);
         assert_eq!(p.last_event.as_deref(), Some("Coup installed #5 as dictator"));
         assert_eq!(p.reported_laws, [0.3, 0.4, 0.1, 0.2, 0.5]);
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn law_and_diplomacy_round_trip() {
+        let path = temp_path("law_diplomacy");
+        let mut sim = sample_sim();
+        sim.civ.tribes.push(test_tribe());
+        let (expected_cases, expected_convictions) = {
+            let law = &mut sim.civ.institutions.law;
+            assert!(law.ensure_book(
+                7,
+                crate::sim::prerequisites::GovernmentTier::Republic,
+                0.2,
+                3.0
+            ));
+            law.sync_court(7, 2, 1, 0.8);
+            law.set_corruption(7, 0.33);
+            law.report(CrimeReport {
+                tribe_id: 7,
+                kind: CrimeKind::Theft,
+                accused: Some(1),
+                victim: Some(2),
+                evidence: 0.9,
+                damage: 3.0,
+                accused_status: 0.2,
+                year: 3.0,
+            });
+            law.report(CrimeReport {
+                tribe_id: 7,
+                kind: CrimeKind::Sabotage,
+                accused: Some(3),
+                victim: None,
+                evidence: 0.8,
+                damage: 5.0,
+                accused_status: 0.1,
+                year: 3.0,
+            });
+            let outcomes = law.try_cases(7, 3.0);
+            assert!(!outcomes.is_empty());
+            let readout = law.readout(7);
+            (readout.cases, readout.convictions)
+        };
+        let expected_property = sim
+            .civ
+            .institutions
+            .law
+            .book(7)
+            .unwrap()
+            .severity(LawArea::Property);
+        sim.conflict.treaties.push(Treaty {
+            id: 9,
+            a: 7,
+            b: 9,
+            kind: TreatyKind::TradePact,
+            signed_year: 2.0,
+            expires_year: 500.0,
+            active: true,
+        });
+        sim.conflict.envoys.push(Envoy {
+            id: 1,
+            from: 7,
+            to: 9,
+            purpose: EnvoyPurpose::ProposeTradePact,
+            sent_year: 2.0,
+            success: true,
+            resolved: true,
+        });
+        sim.conflict.total_trade_pacts = 1;
+        sim.conflict.total_envoys = 1;
+        sim.conflict.total_envoys_succeeded = 1;
+        sim.conflict.next_envoy_id = 2;
+
+        save_world(&path, &sim).expect("save world");
+        let mut loaded = Simulation::new_fresh(sim.seed);
+        load_world(&path, &mut loaded).expect("load world");
+
+        let law = &loaded.civ.institutions.law;
+        let book = law.book(7).expect("law book restored");
+        assert!((book.severity(LawArea::Property) - expected_property).abs() < 1e-6);
+        let court = law.court(7).expect("court restored");
+        assert_eq!(court.benches, 2);
+        assert_eq!(court.prisons, 1);
+        let readout = law.readout(7);
+        assert_eq!(readout.cases, expected_cases);
+        assert_eq!(readout.convictions, expected_convictions);
+        assert!(loaded.conflict.has_trade_pact(7, 9, 10.0));
+        assert_eq!(loaded.conflict.envoys.len(), 1);
+        assert_eq!(
+            loaded.conflict.envoys[0].purpose,
+            EnvoyPurpose::ProposeTradePact
+        );
+        assert_eq!(loaded.conflict.total_envoys, 1);
+        assert_eq!(loaded.conflict.total_envoys_succeeded, 1);
 
         let _ = std::fs::remove_file(&path);
     }
@@ -6301,6 +8653,162 @@ mod tests {
         assert_eq!(d.radius, 40.0);
         assert_eq!(d.remaining_days, 6.5);
         assert_eq!(d.intensity, 0.8);
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn health_and_injuries_round_trip() {
+        let path = temp_path("health_v9");
+        let mut sim = sample_sim();
+
+        sim.beings.health[0] = 0.37;
+        sim.beings.wounds[0] = 0.42;
+        sim.beings.bleeding[0] = 0.18;
+        sim.beings.pain[0] = 0.63;
+        sim.beings.shock[0] = 0.21;
+        sim.beings.morale[0] = 0.29;
+        sim.beings.death_cause[0] = Some(DeathCause::Bleeding);
+        let mut burn = Injury::new(InjuryType::Burn, BodyLocation::Arm, 0.42);
+        burn.age_days = 0.8;
+        burn.treated = true;
+        sim.beings.injuries[0].add(burn);
+        let mut stab = Injury::new(InjuryType::Stab, BodyLocation::Torso, 0.31);
+        stab.age_days = 1.25;
+        sim.beings.injuries[0].add(stab);
+
+        sim.beings.health[1] = 0.91;
+        sim.beings.morale[1] = 0.77;
+        let mut cut = Injury::new(InjuryType::Cut, BodyLocation::Leg, 0.12);
+        cut.age_days = 0.2;
+        sim.beings.injuries[1].add(cut);
+
+        save_world(&path, &sim).expect("save world");
+        let mut loaded = Simulation::new_fresh(sim.seed);
+        let n = load_world(&path, &mut loaded).expect("load world");
+        assert_eq!(n, sim.beings.len());
+
+        assert_eq!(loaded.beings.health[0], 0.37);
+        assert_eq!(loaded.beings.wounds[0], 0.42);
+        assert_eq!(loaded.beings.bleeding[0], 0.18);
+        assert_eq!(loaded.beings.pain[0], 0.63);
+        assert_eq!(loaded.beings.shock[0], 0.21);
+        assert_eq!(loaded.beings.morale[0], 0.29);
+        assert_eq!(loaded.beings.death_cause[0], Some(DeathCause::Bleeding));
+        assert_eq!(loaded.beings.health[1], 0.91);
+        assert_eq!(loaded.beings.morale[1], 0.77);
+
+        assert_eq!(loaded.beings.injuries[0].len(), 2);
+        let burned = loaded.beings.injuries[0]
+            .iter()
+            .find(|i| i.kind == InjuryType::Burn)
+            .expect("burn survived");
+        assert_eq!(burned.location, BodyLocation::Arm);
+        assert!((burned.severity - 0.42).abs() < 1e-6);
+        assert!((burned.age_days - 0.8).abs() < 1e-6);
+        assert!(burned.treated);
+        let stabbed = loaded.beings.injuries[0]
+            .iter()
+            .find(|i| i.kind == InjuryType::Stab)
+            .expect("stab survived");
+        assert_eq!(stabbed.location, BodyLocation::Torso);
+        assert!(!stabbed.treated);
+        assert_eq!(loaded.beings.injuries[1].len(), 1);
+
+        // Strict row alignment: every health row matches the being count.
+        assert_eq!(loaded.beings.health.len(), n);
+        assert_eq!(loaded.beings.injuries.len(), n);
+        assert_eq!(loaded.beings.death_cause.len(), n);
+
+        advance_frames(&mut loaded, 25);
+        assert_eq!(loaded.beings.health.len(), loaded.beings.ids.len());
+        assert_eq!(loaded.beings.injuries.len(), loaded.beings.ids.len());
+        for v in &loaded.beings.health {
+            assert!(v.is_finite() && (0.0..=1.0).contains(v));
+        }
+        for v in &loaded.beings.morale {
+            assert!(v.is_finite() && (0.0..=1.0).contains(v));
+        }
+        for set in &loaded.beings.injuries {
+            assert!(set.len() <= crate::sim::injury::MAX_ACTIVE_INJURIES);
+        }
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn innovation_learning_round_trip() {
+        let path = temp_path("innovation_v9");
+        let mut sim = sample_sim();
+        let id0 = sim.beings.ids[0];
+        {
+            let m = sim.beings.innovation.mind_mut(0).expect("innovation mind");
+            m.competence[0] = 0.73;
+            m.competence[3] = 0.21;
+            m.propensity[1] = 1.42;
+            m.futility[2] = 2.5;
+            m.variant[0] = 2;
+            m.variant[3] = 1;
+            m.cooldown_days = 0.75;
+            m.attempts = 9;
+            m.failures = 3;
+            m.discoveries = 2;
+        }
+        sim.beings.innovation.total_attempts = 9;
+        sim.beings.innovation.total_failures = 3;
+        sim.beings.innovation.total_discoveries = 2;
+        sim.beings.innovation.total_demonstrations = 4;
+        sim.beings.innovation.total_reachable_successes = 5;
+
+        // The cached autonomy decision is part of the same v9 tail.
+        let intent = sim
+            .beings
+            .autonomy
+            .tick(0, &crate::sim::autonomy::Situation::default(), 0.5, 5.0);
+
+        save_world(&path, &sim).expect("save world");
+        let mut loaded = Simulation::new_fresh(sim.seed);
+        let n = load_world(&path, &mut loaded).expect("load world");
+        assert_eq!(n, sim.beings.len());
+
+        assert_eq!(loaded.beings.innovation.ids()[0], id0);
+        let m = loaded.beings.innovation.mind(0).expect("restored mind");
+        assert!((m.competence[0] - 0.73).abs() < 1e-6);
+        assert!((m.competence[3] - 0.21).abs() < 1e-6);
+        assert!((m.propensity[1] - 1.42).abs() < 1e-6);
+        assert!((m.futility[2] - 2.5).abs() < 1e-6);
+        assert_eq!(m.variant[0], 2);
+        assert_eq!(m.variant[3], 1);
+        assert!((m.cooldown_days - 0.75).abs() < 1e-6);
+        assert_eq!((m.attempts, m.failures, m.discoveries), (9, 3, 2));
+        assert_eq!(loaded.beings.innovation.total_attempts, 9);
+        assert_eq!(loaded.beings.innovation.total_failures, 3);
+        assert_eq!(loaded.beings.innovation.total_discoveries, 2);
+        assert_eq!(loaded.beings.innovation.total_demonstrations, 4);
+        assert_eq!(loaded.beings.innovation.total_reachable_successes, 5);
+
+        let cached = loaded
+            .beings
+            .autonomy
+            .cached_intent(0)
+            .expect("cached intent");
+        assert_eq!(cached.goal, intent.goal);
+        assert_eq!(cached.action, intent.action);
+        assert_eq!(cached.aspiration, intent.aspiration);
+
+        assert_eq!(loaded.beings.innovation.len(), n);
+        advance_frames(&mut loaded, 25);
+        assert_eq!(
+            loaded.beings.innovation.len(),
+            loaded.beings.ids.len(),
+            "innovation rows drifted after advance"
+        );
+        for m in 0..loaded.beings.innovation.len() {
+            let mind = loaded.beings.innovation.mind(m).unwrap();
+            assert!(mind.competence.iter().all(|c| c.is_finite()));
+            assert!(mind.propensity.iter().all(|p| p.is_finite()));
+            assert!(mind.futility.iter().all(|f| f.is_finite()));
+        }
 
         let _ = std::fs::remove_file(&path);
     }
@@ -6598,6 +9106,485 @@ mod tests {
         let _ = std::fs::remove_file(&path);
     }
 
+    /// v9 crossing tiles and bounded bridge spans survive a save/load cycle.
+    #[test]
+    fn v9_bridge_and_ford_state_round_trips() {
+        use crate::sim::planet::{BridgeSpan, CrossingKind, RoadSurface};
+
+        let path = temp_path("v9_bridges");
+        let mut sim = sample_sim();
+        let idx = sim.planet.idx_at(144.0, 233.0);
+        sim.planet.crossing[idx] = CrossingKind::SteelBridge as u8;
+        let ford = sim.planet.idx_at(150.0, 233.0);
+        sim.planet.crossing[ford] = CrossingKind::Ford as u8;
+        sim.planet.bridges.push(BridgeSpan {
+            ax: 140.0,
+            ay: 233.0,
+            bx: 149.0,
+            by: 233.0,
+            kind: CrossingKind::SteelBridge,
+            surface: RoadSurface::Asphalt as u8,
+        });
+
+        save_world(&path, &sim).expect("save world");
+        let mut loaded = Simulation::new_fresh(sim.seed);
+        load_world(&path, &mut loaded).expect("load world");
+
+        assert_eq!(
+            loaded.planet.crossing[idx],
+            CrossingKind::SteelBridge as u8
+        );
+        assert_eq!(loaded.planet.crossing[ford], CrossingKind::Ford as u8);
+        assert_eq!(loaded.planet.bridges.len(), 1);
+        let span = loaded.planet.bridges[0];
+        assert_eq!(span.kind, CrossingKind::SteelBridge);
+        assert_eq!(span.surface, RoadSurface::Asphalt as u8);
+        assert!((span.ax - 140.0).abs() < 1e-5);
+        assert!((span.bx - 149.0).abs() < 1e-5);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// Bridges and save_health both introduced v9 fragments. A single v9
+    /// stream must carry the crossing tiles and spans from the planet block,
+    /// the per-being health rows, the cached autonomy intent and the
+    /// innovation tail in one save/load cycle.
+    #[test]
+    fn v9_combined_bridge_health_and_innovation_round_trip() {
+        use crate::sim::planet::{BridgeSpan, CrossingKind, RoadSurface};
+
+        let path = temp_path("v9_combined");
+        let mut sim = sample_sim();
+
+        let idx = sim.planet.idx_at(144.0, 233.0);
+        sim.planet.crossing[idx] = CrossingKind::SteelBridge as u8;
+        let ford = sim.planet.idx_at(150.0, 233.0);
+        sim.planet.crossing[ford] = CrossingKind::Ford as u8;
+        sim.planet.bridges.push(BridgeSpan {
+            ax: 140.0,
+            ay: 233.0,
+            bx: 149.0,
+            by: 233.0,
+            kind: CrossingKind::SteelBridge,
+            surface: RoadSurface::Asphalt as u8,
+        });
+
+        sim.beings.health[0] = 0.37;
+        sim.beings.shock[0] = 0.21;
+        sim.beings.morale[0] = 0.29;
+        sim.beings.death_cause[0] = Some(DeathCause::Bleeding);
+        let mut burn = Injury::new(InjuryType::Burn, BodyLocation::Arm, 0.42);
+        burn.age_days = 0.8;
+        burn.treated = true;
+        sim.beings.injuries[0].add(burn);
+
+        let id0 = sim.beings.ids[0];
+        if let Some(m) = sim.beings.innovation.mind_mut(0) {
+            m.competence[0] = 0.73;
+            m.variant[2] = 1;
+            m.attempts = 9;
+        }
+        sim.beings.innovation.total_discoveries = 2;
+        let intent = sim
+            .beings
+            .autonomy
+            .tick(0, &crate::sim::autonomy::Situation::default(), 0.5, 5.0);
+
+        save_world(&path, &sim).expect("save world");
+        let mut loaded = Simulation::new_fresh(sim.seed);
+        let n = load_world(&path, &mut loaded).expect("load world");
+        assert_eq!(n, sim.beings.len());
+
+        // Bridge/ford state from the planet block.
+        assert_eq!(
+            loaded.planet.crossing[idx],
+            CrossingKind::SteelBridge as u8
+        );
+        assert_eq!(loaded.planet.crossing[ford], CrossingKind::Ford as u8);
+        assert_eq!(loaded.planet.bridges.len(), 1);
+        assert_eq!(loaded.planet.bridges[0].kind, CrossingKind::SteelBridge);
+        assert_eq!(loaded.planet.bridges[0].surface, RoadSurface::Asphalt as u8);
+
+        // Health / injury state.
+        assert_eq!(loaded.beings.health[0], 0.37);
+        assert_eq!(loaded.beings.shock[0], 0.21);
+        assert_eq!(loaded.beings.morale[0], 0.29);
+        assert_eq!(loaded.beings.death_cause[0], Some(DeathCause::Bleeding));
+        assert_eq!(loaded.beings.injuries[0].len(), 1);
+        let injury = loaded.beings.injuries[0]
+            .iter()
+            .next()
+            .expect("injury survived");
+        assert_eq!(injury.kind, InjuryType::Burn);
+        assert_eq!(injury.location, BodyLocation::Arm);
+
+        // Innovation + cached autonomy intent.
+        assert_eq!(loaded.beings.innovation.ids()[0], id0);
+        let m = loaded.beings.innovation.mind(0).expect("restored mind");
+        assert!((m.competence[0] - 0.73).abs() < 1e-6);
+        assert_eq!(m.variant[2], 1);
+        assert_eq!(m.attempts, 9);
+        assert_eq!(loaded.beings.innovation.total_discoveries, 2);
+        let cached = loaded
+            .beings
+            .autonomy
+            .cached_intent(0)
+            .expect("cached intent");
+        assert_eq!(cached.goal, intent.goal);
+        assert_eq!(cached.action, intent.action);
+        assert_eq!(cached.aspiration, intent.aspiration);
+
+        assert_eq!(loaded.beings.health.len(), n);
+        assert_eq!(loaded.beings.injuries.len(), n);
+        assert_eq!(loaded.beings.innovation.len(), n);
+        advance_frames(&mut loaded, 10);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// The merged feature waves all contributed to the same v9 stream. Touch
+    /// every v9 block at once so a writer/reader order mismatch between the
+    /// bridges, health/innovation, language, beliefs, family, culture, society,
+    /// space, fauna, economy and law sections cannot hide behind an empty
+    /// section.
+    #[test]
+    fn v9_unified_stream_round_trips_every_feature_wave() {
+        use crate::sim::language::{word_slot, UsageCue};
+        use crate::sim::planet::{BridgeSpan, CrossingKind, RoadSurface};
+        use crate::sim::space::{ColonyKind, ColonyStatus, SpaceColony};
+
+        let path = temp_path("v9_unified");
+        let mut sim = sample_sim();
+        sim.civ.tribes.push(test_tribe());
+
+        // Bridges / fords (planet block).
+        let bridge_idx = sim.planet.idx_at(144.0, 233.0);
+        sim.planet.crossing[bridge_idx] = CrossingKind::SteelBridge as u8;
+        let ford_idx = sim.planet.idx_at(150.0, 233.0);
+        sim.planet.crossing[ford_idx] = CrossingKind::Ford as u8;
+        sim.planet.bridges.push(BridgeSpan {
+            ax: 140.0,
+            ay: 233.0,
+            bx: 149.0,
+            by: 233.0,
+            kind: CrossingKind::SteelBridge,
+            surface: RoadSurface::Asphalt as u8,
+        });
+
+        // Health / injuries.
+        sim.beings.health[0] = 0.41;
+        sim.beings.shock[0] = 0.17;
+        sim.beings.morale[0] = 0.62;
+        sim.beings.death_cause[0] = Some(DeathCause::Bleeding);
+        let mut injury = Injury::new(InjuryType::Burn, BodyLocation::Arm, 0.3);
+        injury.age_days = 1.5;
+        injury.treated = true;
+        sim.beings.injuries[0].add(injury);
+
+        // Innovation + cached autonomy intent.
+        let citizen0 = sim.beings.ids[0];
+        if let Some(m) = sim.beings.innovation.mind_mut(0) {
+            m.competence[1] = 0.64;
+            m.variant[3] = 1;
+            m.attempts = 12;
+        }
+        sim.beings.innovation.total_discoveries = 3;
+        let intent = sim
+            .beings
+            .autonomy
+            .tick(0, &crate::sim::autonomy::Situation::default(), 0.5, 5.0);
+
+        // Language: lexical evidence plus learned grammar.
+        let mut lang_rng = StdRng::seed_from_u64(99);
+        let lang = TribeLanguage::new(&mut lang_rng);
+        let verb = lang.term_word(0);
+        let noun = (1..NUM_TERMS)
+            .map(|t| lang.term_word(t))
+            .find(|w| word_slot(*w) != word_slot(verb))
+            .expect("two distinct word slots");
+        for _ in 0..12 {
+            sim.beings.lexicons[0].reinforce(3, CommContext::Food, 0.08);
+        }
+        for _ in 0..12 {
+            sim.beings.language_tracker.observe_tribe_utterance(
+                7,
+                &lang,
+                &[verb, noun],
+                &[UsageCue::Event, UsageCue::Referent],
+                2.0,
+            );
+        }
+        let expected_order = sim
+            .beings
+            .language_tracker
+            .grammar(7)
+            .expect("tribe grammar")
+            .word_order();
+
+        // Beliefs (per-citizen, wrong claims included).
+        sim.beings.beliefs.set_belief(
+            0,
+            BeliefTopic::Food,
+            4242,
+            -1.0,
+            0.80,
+            BeliefSource::Gossip,
+            9.0,
+        );
+        sim.beings.beliefs.set_belief(
+            1,
+            BeliefTopic::Trust,
+            citizen0 as i64,
+            -1.0,
+            0.70,
+            BeliefSource::Teaching,
+            9.0,
+        );
+
+        // Family / kinship.
+        let ids: Vec<u64> = sim.beings.ids.iter().take(3).copied().collect();
+        assert!(sim.beings.family.set_partner(ids[0], ids[1], 3.0));
+        let lineage = sim.beings.genome[2].lineage_id;
+        sim.beings
+            .family
+            .record_birth(ids[2], ids[0], Some(ids[1]), lineage, 2);
+
+        // Culture tail.
+        let mut culture = TribeCulture::new(7);
+        culture.cohesion = 0.73;
+        culture.artworks.push(Artwork {
+            id: 3,
+            form: ArtForm::Epic,
+            subject: ArtSubject::Victory,
+            title: "Epic of the merged world".to_string(),
+            description: "one stream".to_string(),
+            year: 4.25,
+            quality: 0.88,
+            belief: None,
+        });
+        sim.civ.culture.tribes.push(culture);
+        sim.civ.culture.total_festivals = 2;
+
+        // Society / class and land state.
+        sim.civ.society.total_migrations = 7;
+        sim.civ.society.tribes.insert(
+            7,
+            TribeSociety {
+                tribe_id: 7,
+                class_counts: [4, 2, 1, 1, 1],
+                gini: 0.42,
+                mean_wealth: 8.5,
+                land_value: 1.2,
+                rent_rate: 0.002,
+                land_tiles: 40.0,
+                parcels: vec![LandParcel {
+                    id: 9,
+                    owner_id: Some(42),
+                    tenant_id: Some(43),
+                    tiles: 4.0,
+                    fertility: 0.6,
+                }],
+                crime: CrimeProfile::default(),
+                unrest: 0.2,
+                migrants_in: 2,
+                migrants_out: 1,
+                promotions: 1,
+                demotions: 1,
+                food_security: 0.7,
+                safety: 0.8,
+                opportunity: 0.5,
+                attractiveness: 0.65,
+                next_parcel_id: 10,
+            },
+        );
+
+        // Space: a belt mining outpost with its extraction totals.
+        sim.space.colonies.push(SpaceColony {
+            id: 4,
+            name: "Ceres Hold".to_string(),
+            founder_tribe: "Auria".to_string(),
+            culture: CultureStyle::Timberland,
+            color: [10, 20, 30],
+            body_idx: 1,
+            founded_year: 12.0,
+            surface_x: 0.5,
+            surface_y: 0.5,
+            population: 12.0,
+            domes: 2,
+            terraforming: 0.1,
+            science_output: 1.5,
+            supplies: 40.0,
+            equipment: 20.0,
+            industry: 0.4,
+            knowledge: 0.6,
+            status: ColonyStatus::Growing,
+            last_resupply_year: 14.0,
+            resource_access: 0.8,
+            hazard_risk: 0.2,
+            kind: ColonyKind::MiningOutpost,
+            mining_yield: 1.25,
+            mined_units: 300.0,
+        });
+        sim.space.total_launches = 4;
+
+        // Fauna ecology.
+        sim.fauna.health[0] = 12.5;
+        sim.fauna.max_health[0] = 77.0;
+        sim.fauna.hunger[0] = 0.77;
+        sim.fauna.sex[0] = 1;
+        sim.fauna.herd_id[0] = 4242;
+        sim.fauna.disease[0] = 0.33;
+        sim.fauna.total_predation_kills = 7;
+
+        // Deep economy.
+        sim.civ.economy
+            .ledger
+            .mint(AccountId::Treasury(7), 12_345);
+        let firm = sim
+            .civ
+            .economy
+            .found_firm(7, FirmKind::Workshop, 5, 275, 4_000);
+        if let Some(f) = sim.civ.economy.firms.iter_mut().find(|f| f.id == firm) {
+            f.capital = 4_000;
+            f.debt = 700;
+            f.owner = FirmOwner::Being(42);
+            f.inventory.add(ItemId(1), 8.0);
+        }
+
+        // Law / courts / diplomacy.
+        {
+            let law = &mut sim.civ.institutions.law;
+            assert!(law.ensure_book(
+                7,
+                crate::sim::prerequisites::GovernmentTier::Republic,
+                0.2,
+                3.0
+            ));
+            law.sync_court(7, 2, 1, 0.8);
+            law.set_corruption(7, 0.33);
+        }
+        sim.conflict.envoys.push(Envoy {
+            id: 1,
+            from: 7,
+            to: 9,
+            purpose: EnvoyPurpose::ProposeTradePact,
+            sent_year: 2.0,
+            success: true,
+            resolved: true,
+        });
+
+        save_world(&path, &sim).expect("save unified v9 world");
+        let mut loaded = Simulation::new_fresh(sim.seed);
+        let n = load_world(&path, &mut loaded).expect("load unified v9 world");
+        assert_eq!(n, sim.beings.len());
+
+        // Bridges.
+        assert_eq!(
+            loaded.planet.crossing[bridge_idx],
+            CrossingKind::SteelBridge as u8
+        );
+        assert_eq!(loaded.planet.crossing[ford_idx], CrossingKind::Ford as u8);
+        assert_eq!(loaded.planet.bridges.len(), 1);
+
+        // Health / innovation / autonomy.
+        assert_eq!(loaded.beings.health[0], 0.41);
+        assert_eq!(loaded.beings.injuries[0].len(), 1);
+        let m = loaded.beings.innovation.mind(0).expect("innovation mind");
+        assert!((m.competence[1] - 0.64).abs() < 1e-6);
+        assert_eq!(m.attempts, 12);
+        let cached = loaded
+            .beings
+            .autonomy
+            .cached_intent(0)
+            .expect("cached intent");
+        assert_eq!(cached.goal, intent.goal);
+        assert_eq!(cached.action, intent.action);
+
+        // Language / grammar.
+        let evidence_before = sim.beings.lexicons[0].evidence[3 * 5];
+        let evidence_after = loaded.beings.lexicons[0].evidence[3 * 5];
+        assert!(evidence_before > 1.0);
+        assert!(
+            (evidence_before - evidence_after).abs() < 1.5,
+            "lexicon evidence must survive the unified v9 stream"
+        );
+        assert_eq!(
+            loaded
+                .beings
+                .language_tracker
+                .grammar(7)
+                .expect("restored grammar")
+                .word_order(),
+            expected_order
+        );
+
+        // Beliefs.
+        assert_eq!(loaded.beings.beliefs.total_beliefs(), 2);
+        let food = loaded
+            .beings
+            .beliefs
+            .book(0)
+            .expect("belief book")
+            .about(BeliefTopic::Food, 4242)
+            .expect("food belief");
+        assert_eq!(food.proposition, -4242);
+        assert!((food.confidence - 0.80).abs() < 1e-6);
+
+        // Family.
+        assert_eq!(loaded.beings.family.partner_of(ids[0]), Some(ids[1]));
+        assert_eq!(loaded.beings.family.parents_of(ids[2]), &[ids[0], ids[1]]);
+
+        // Culture.
+        let culture = loaded.civ.culture.culture(7).expect("culture");
+        assert!((culture.cohesion - 0.73).abs() < 1e-5);
+        assert_eq!(culture.artworks[0].title, "Epic of the merged world");
+
+        // Society.
+        let society = loaded.civ.society.tribe(7).expect("society");
+        assert_eq!(society.class_counts, [4, 2, 1, 1, 1]);
+        assert_eq!(society.parcels[0].tenant_id, Some(43));
+        assert_eq!(loaded.civ.society.total_migrations, 7);
+
+        // Space.
+        let colony = loaded
+            .space
+            .colonies
+            .iter()
+            .find(|c| c.id == 4)
+            .expect("colony");
+        assert_eq!(colony.kind, ColonyKind::MiningOutpost);
+        assert_eq!(colony.mining_yield, 1.25);
+        assert_eq!(colony.mined_units, 300.0);
+
+        // Fauna.
+        assert_eq!(loaded.fauna.health[0], 12.5);
+        assert_eq!(loaded.fauna.herd_id[0], 4242);
+        assert_eq!(loaded.fauna.total_predation_kills, 7);
+
+        // Economy.
+        assert_eq!(
+            loaded.civ.economy.ledger.balance(AccountId::Treasury(7)),
+            12_345
+        );
+        let firm = loaded
+            .civ
+            .economy
+            .firms
+            .iter()
+            .find(|f| f.id == firm)
+            .expect("firm");
+        assert_eq!(firm.capital, 4_000);
+        assert_eq!(firm.inventory.amount(ItemId(1)), 8.0);
+
+        // Law / diplomacy.
+        let law = &loaded.civ.institutions.law;
+        assert!(law.book(7).is_some());
+        assert_eq!(law.court(7).expect("court").benches, 2);
+        assert_eq!(loaded.conflict.envoys.len(), 1);
+        assert_eq!(loaded.conflict.envoys[0].purpose, EnvoyPurpose::ProposeTradePact);
+
+        advance_frames(&mut loaded, 5);
+        let _ = std::fs::remove_file(&path);
+    }
+
     /// v8 carries two independently developed tails (art3's road surface
     /// layer and sim3's autonomy/infrastructure/agriculture/underground
     /// state). Both must survive the same save/load cycle.
@@ -6747,6 +9734,98 @@ mod tests {
     }
 
     #[test]
+    fn v9_culture_round_trip_keeps_beliefs_art_and_sites() {
+        let path = temp_path("v9_culture");
+        let mut sim = sample_sim();
+        sim.civ.tribes.push(test_tribe());
+        let mut tc = TribeCulture::new(7);
+        tc.cohesion = 0.73;
+        tc.beliefs.push(Belief {
+            kind: BeliefKind::Sea,
+            strength: 0.81,
+            founded_year: 2.5,
+            origin: BeliefOrigin::Land,
+            observances: 9,
+        });
+        tc.rites.push(Rite {
+            belief: BeliefKind::Sea,
+            period_days: 60.0,
+            next_day: 510.0,
+            last_day: 450.0,
+            performances: 4,
+        });
+        tc.artworks.push(Artwork {
+            id: 3,
+            form: ArtForm::Epic,
+            subject: ArtSubject::Victory,
+            title: "Epic of the Victory festival".to_string(),
+            description: "Auria celebrates the end of war".to_string(),
+            year: 4.25,
+            quality: 0.88,
+            belief: Some(BeliefKind::Sea),
+        });
+        tc.sites.push(SacredSite {
+            id: 5,
+            tribe_id: 7,
+            kind: SacredSiteKind::Temple,
+            belief: BeliefKind::Sea,
+            rect: TileRect::new(104, 204, 3, 3),
+            progress: 0.6,
+            complete: false,
+            celebrated: false,
+            built_year: 0.0,
+        });
+        tc.priests.push(Priest {
+            being_id: 42,
+            name: "Mira".to_string(),
+            belief: BeliefKind::Sea,
+            devotion: 0.67,
+            ordained_year: 3.0,
+        });
+        tc.festivals.push(FestivalRecord {
+            kind: FestivalKind::Victory,
+            year: 4.25,
+            day: 1552.0,
+            belief: BeliefKind::Sea,
+            attendance: 12,
+            description: "Auria celebrates the end of war".to_string(),
+        });
+        tc.festivals_held = 2;
+        tc.conversions = 1;
+        tc.next_art_id = 4;
+        sim.civ.culture.tribes.push(tc);
+        sim.civ.culture.next_site_id = 6;
+        sim.civ.culture.total_beliefs_founded = 2;
+        sim.civ.culture.total_conversions = 1;
+        sim.civ.culture.total_festivals = 2;
+        sim.civ
+            .culture
+            .chronicle
+            .push_back("[Day 1552] Auria celebrates the end of war".to_string());
+
+        save_world(&path, &sim).expect("save world");
+        let mut loaded = Simulation::new_fresh(sim.seed);
+        load_world(&path, &mut loaded).expect("load world");
+
+        let restored = loaded.civ.culture.culture(7).expect("culture");
+        assert!((restored.cohesion - 0.73).abs() < 1e-5);
+        assert_eq!(restored.beliefs.len(), 1);
+        assert_eq!(restored.beliefs[0].kind, BeliefKind::Sea);
+        assert!((restored.beliefs[0].strength - 0.81).abs() < 1e-5);
+        assert_eq!(restored.artworks.len(), 1);
+        assert_eq!(restored.artworks[0].subject, ArtSubject::Victory);
+        assert_eq!(restored.sites.len(), 1);
+        assert_eq!(restored.sites[0].kind, SacredSiteKind::Temple);
+        assert!(!restored.sites[0].complete);
+        assert_eq!(restored.priests[0].name, "Mira");
+        assert_eq!(restored.festivals[0].kind, FestivalKind::Victory);
+        assert_eq!(loaded.civ.culture.next_site_id, 6);
+        assert_eq!(loaded.civ.culture.total_conversions, 1);
+        assert_eq!(loaded.civ.culture.chronicle.len(), 1);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
     fn large_being_set_load_keeps_parallel_rows_aligned() {
         let path = temp_path("large_beings");
         let mut sim = sample_sim();
@@ -6785,8 +9864,44 @@ mod tests {
             assert_eq!(len, n, "{name} row length drifted after load");
         }
         assert_eq!(loaded.beings.autonomy.len(), n);
+        assert_eq!(loaded.beings.innovation.len(), n);
+        assert_eq!(loaded.beings.innovation.ids(), loaded.beings.ids.as_slice());
 
         advance_frames(&mut loaded, 5);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn v8_files_load_without_v9_tail() {
+        let path = temp_path("legacy_v8");
+        let mut sim = sample_sim();
+        sim.beings.health[0] = 0.2;
+        sim.beings.morale[0] = 0.3;
+        sim.beings.death_cause[0] = Some(DeathCause::Wound);
+        sim.beings.injuries[0].add(Injury::new(
+            InjuryType::Crush,
+            BodyLocation::Torso,
+            0.6,
+        ));
+        if let Some(m) = sim.beings.innovation.mind_mut(0) {
+            m.competence[0] = 0.8;
+        }
+        write_world(&path, &sim, 8).expect("save v8 world");
+
+        let mut loaded = Simulation::new_fresh(sim.seed);
+        let n = load_world(&path, &mut loaded).expect("load v8 world");
+        assert_eq!(n, sim.beings.len());
+        // v8 never stored health: the conservative reset stays in place.
+        assert_eq!(loaded.beings.health[0], 1.0);
+        assert_eq!(loaded.beings.morale[0], 0.55);
+        assert_eq!(loaded.beings.death_cause[0], None);
+        assert!(loaded.beings.injuries[0].is_empty());
+        // v8 never stored innovation: rows are rebuilt by stable citizen id.
+        assert_eq!(loaded.beings.innovation.len(), n);
+        let fresh = loaded.beings.innovation.mind(0).expect("fresh mind");
+        assert_eq!(fresh.competence[0], 0.0);
+
+        advance_frames(&mut loaded, 10);
         let _ = std::fs::remove_file(&path);
     }
 
@@ -6894,6 +10009,93 @@ mod tests {
         let mut sim2 = Simulation::new_fresh(1);
         assert!(load_world(&missing, &mut sim2).is_err());
 
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn society_state_survives_round_trip() {
+        let path = temp_path("society");
+        let mut sim = sample_sim();
+        sim.civ.society.total_migrations = 7;
+        sim.civ.society.total_crimes = 9;
+        sim.civ.society.total_convictions = 3;
+        sim.civ.society.total_promotions = 4;
+        sim.civ.society.total_demotions = 2;
+        sim.civ.society.total_rent_moved = 12.5;
+        sim.civ.society.tribes.insert(
+            3,
+            TribeSociety {
+                tribe_id: 3,
+                class_counts: [4, 2, 1, 1, 1],
+                gini: 0.42,
+                mean_wealth: 8.5,
+                land_value: 1.2,
+                rent_rate: 0.002,
+                land_tiles: 40.0,
+                parcels: vec![LandParcel {
+                    id: 9,
+                    owner_id: Some(42),
+                    tenant_id: Some(43),
+                    tiles: 4.0,
+                    fertility: 0.6,
+                }],
+                crime: CrimeProfile {
+                    theft: 2,
+                    assault: 1,
+                    smuggling: 1,
+                    convicted: 2,
+                    unpunished: 2,
+                    courts_used: 4,
+                    pressure: 0.3,
+                },
+                unrest: 0.2,
+                migrants_in: 2,
+                migrants_out: 1,
+                promotions: 1,
+                demotions: 1,
+                food_security: 0.7,
+                safety: 0.8,
+                opportunity: 0.5,
+                attractiveness: 0.65,
+                next_parcel_id: 10,
+            },
+        );
+        sim.civ.society.members.insert(
+            42,
+            MemberStatus {
+                id: 42,
+                tribe_id: 3,
+                class: SocialClass::Noble,
+                status: 0.9,
+                grievance: 0.1,
+                land_tiles: 4.0,
+                rent_paid: 0.0,
+                rent_received: 1.5,
+                mobility: 0.25,
+                crimes_committed: 1,
+                convictions: 0,
+                last_class_change_day: 5.0,
+                migrated_day: -1.0,
+            },
+        );
+        sim.civ.social_stats.migrations = 7;
+        sim.civ.social_stats.rent_moved = 12.5;
+
+        save_world(&path, &sim).expect("save world");
+        let mut loaded = Simulation::new_fresh(sim.seed);
+        load_world(&path, &mut loaded).expect("load world");
+        assert_eq!(loaded.civ.society.total_migrations, 7);
+        assert_eq!(loaded.civ.society.total_crimes, 9);
+        assert_eq!(loaded.civ.society.total_convictions, 3);
+        let t = loaded.civ.society.tribe(3).expect("tribe society");
+        assert_eq!(t.class_counts, [4, 2, 1, 1, 1]);
+        assert_eq!(t.parcels.len(), 1);
+        assert_eq!(t.parcels[0].owner_id, Some(42));
+        assert_eq!(t.parcels[0].tenant_id, Some(43));
+        let m = loaded.civ.society.members.get(&42).expect("member");
+        assert_eq!(m.class, SocialClass::Noble);
+        assert!((m.status - 0.9).abs() < 1e-6);
+        assert_eq!(loaded.civ.social_stats.migrations, 7);
         let _ = std::fs::remove_file(&path);
     }
 

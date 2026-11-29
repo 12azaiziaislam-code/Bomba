@@ -34,6 +34,8 @@ pub const COHORT_REGIONS: usize = COHORT_COLS * COHORT_ROWS;
 pub const REGION_TILE_W: usize = GRID_W / COHORT_COLS;
 /// Height of a cohort region in tiles.
 pub const REGION_TILE_H: usize = GRID_H / COHORT_ROWS;
+/// Cap on migration events buffered between world drains.
+pub const MAX_PENDING_MIGRATIONS: usize = 64;
 /// Sentienie value stored in a being/fauna LOD map for fully simulated agents.
 pub const ACTIVE_REGION: u16 = u16::MAX;
 
@@ -166,6 +168,9 @@ pub struct CohortLayer {
     pub total_migration_in: u64,
     pub total_migration_out: u64,
     pub last_updated_regions: usize,
+    /// Migration routes observed since the last world drain. Only the beings
+    /// layer records these; other layers leave it empty.
+    pub pending_migrations: Vec<((f32, f32), (f32, f32), u32, f64)>,
 }
 
 impl CohortLayer {
@@ -192,6 +197,7 @@ impl CohortLayer {
             total_migration_in: 0,
             total_migration_out: 0,
             last_updated_regions: 0,
+            pending_migrations: Vec::new(),
         }
     }
 
@@ -220,6 +226,7 @@ impl CohortLayer {
         self.total_migration_in = 0;
         self.total_migration_out = 0;
         self.last_updated_regions = 0;
+        self.pending_migrations.clear();
         self.demography_revision = self.demography_revision.wrapping_add(1);
     }
 
@@ -436,6 +443,19 @@ impl CohortLayer {
             .saturating_add(target_room as u64);
         self.total_migration_out = self.total_migration_out.saturating_add(target_room as u64);
         self.total_migration_in = self.total_migration_in.saturating_add(target_room as u64);
+        // Preserve the observable trace of this movement. Regions are coarse,
+        // so a route is enough to draw a travelling cohort.
+        if self.kind == CohortKind::Beings {
+            if self.pending_migrations.len() >= MAX_PENDING_MIGRATIONS {
+                self.pending_migrations.remove(0);
+            }
+            self.pending_migrations.push((
+                cohort_region_center(region),
+                cohort_region_center(target),
+                target_room,
+                _day / 365.25,
+            ));
+        }
         self.mark_dirty(target);
         self.demography_revision = self.demography_revision.wrapping_add(1);
     }
@@ -523,6 +543,11 @@ impl CohortSystem {
             region_budget: 12,
             buildings_last_day: -1e9,
         }
+    }
+
+    /// Take the migrations accumulated since the last call.
+    pub fn drain_migrations(&mut self) -> Vec<((f32, f32), (f32, f32), u32, f64)> {
+        std::mem::take(&mut self.beings.pending_migrations)
     }
 
     /// Set the per-layer region budget used by the next update.  Simulation
@@ -865,6 +890,7 @@ mod tests {
                 0.5,
                 a.max_beings,
                 &mut a.cohorts,
+                &mut a.courtship,
             );
             b.beings.step(
                 &mut b.planet,
@@ -875,6 +901,7 @@ mod tests {
                 0.5,
                 b.max_beings,
                 &mut b.cohorts,
+                &mut b.courtship,
             );
         }
 
@@ -1035,6 +1062,7 @@ mod tests {
                 0.5,
                 20_000,
                 &mut sim.cohorts,
+                &mut sim.courtship,
             );
             full_ms.push(t.elapsed().as_secs_f64() * 1000.0);
         }
@@ -1059,6 +1087,7 @@ mod tests {
                 0.5,
                 20_000,
                 &mut sim.cohorts,
+                &mut sim.courtship,
             );
             step_ms.push(t.elapsed().as_secs_f64() * 1000.0);
         }

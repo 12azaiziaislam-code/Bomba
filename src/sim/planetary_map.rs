@@ -348,6 +348,102 @@ const MOON_HAZ: [HazardKind; 4] = [
     HazardKind::MeteorImpacts,
 ];
 
+const IO_RES: [ResourceKind; 5] = [
+    ResourceKind::Sulfur,
+    ResourceKind::Silicates,
+    ResourceKind::Iron,
+    ResourceKind::RareMetals,
+    ResourceKind::Helium3,
+];
+const IO_HAZ: [HazardKind; 4] = [
+    HazardKind::ToxicAtmosphere,
+    HazardKind::Radiation,
+    HazardKind::ExtremeCold,
+    HazardKind::MeteorImpacts,
+];
+
+const EUROPA_RES: [ResourceKind; 5] = [
+    ResourceKind::WaterIce,
+    ResourceKind::Silicates,
+    ResourceKind::Organics,
+    ResourceKind::Sulfur,
+    ResourceKind::Helium3,
+];
+const EUROPA_HAZ: [HazardKind; 4] = [
+    HazardKind::Vacuum,
+    HazardKind::Radiation,
+    HazardKind::ExtremeCold,
+    HazardKind::MeteorImpacts,
+];
+
+const GANYMEDE_RES: [ResourceKind; 5] = [
+    ResourceKind::WaterIce,
+    ResourceKind::Iron,
+    ResourceKind::Silicates,
+    ResourceKind::RareMetals,
+    ResourceKind::Helium3,
+];
+const GANYMEDE_HAZ: [HazardKind; 4] = [
+    HazardKind::Vacuum,
+    HazardKind::Radiation,
+    HazardKind::ExtremeCold,
+    HazardKind::MeteorImpacts,
+];
+
+const CALLISTO_RES: [ResourceKind; 5] = [
+    ResourceKind::WaterIce,
+    ResourceKind::Iron,
+    ResourceKind::Silicates,
+    ResourceKind::RareMetals,
+    ResourceKind::Helium3,
+];
+const CALLISTO_HAZ: [HazardKind; 4] = [
+    HazardKind::Vacuum,
+    HazardKind::ExtremeCold,
+    HazardKind::Radiation,
+    HazardKind::MeteorImpacts,
+];
+
+const TITAN_RES: [ResourceKind; 5] = [
+    ResourceKind::Organics,
+    ResourceKind::Carbon,
+    ResourceKind::WaterIce,
+    ResourceKind::Helium3,
+    ResourceKind::Silicates,
+];
+const TITAN_HAZ: [HazardKind; 4] = [
+    HazardKind::ToxicAtmosphere,
+    HazardKind::ExtremeCold,
+    HazardKind::Hurricane,
+    HazardKind::HighPressure,
+];
+
+const RHEA_RES: [ResourceKind; 4] = [
+    ResourceKind::WaterIce,
+    ResourceKind::Silicates,
+    ResourceKind::Helium3,
+    ResourceKind::Iron,
+];
+const RHEA_HAZ: [HazardKind; 4] = [
+    HazardKind::Vacuum,
+    HazardKind::ExtremeCold,
+    HazardKind::Radiation,
+    HazardKind::MeteorImpacts,
+];
+
+const BELT_RES: [ResourceKind; 5] = [
+    ResourceKind::Iron,
+    ResourceKind::RareMetals,
+    ResourceKind::Silicates,
+    ResourceKind::Uranium,
+    ResourceKind::WaterIce,
+];
+const BELT_HAZ: [HazardKind; 3] = [
+    HazardKind::Vacuum,
+    HazardKind::Radiation,
+    HazardKind::MeteorImpacts,
+];
+
 const MARS_RES: [ResourceKind; 6] = [
     ResourceKind::Iron,
     ResourceKind::Silicates,
@@ -438,6 +534,72 @@ fn profile_for(body: &CelestialBody) -> SurfaceProfile {
             water_ice: true,
             band_frequency: 0.0,
         },
+        "Io" => SurfaceProfile {
+            class: SurfaceClass::Rocky,
+            resources: &IO_RES,
+            hazards: &IO_HAZ,
+            palette: [[128, 98, 44], [206, 178, 78], [244, 224, 132]],
+            lat_swing: 34.0,
+            lapse_rate: 24.0,
+            crater_count: 4,
+            water_ice: false,
+            band_frequency: 0.0,
+        },
+        "Europa" => SurfaceProfile {
+            class: SurfaceClass::Rocky,
+            resources: &EUROPA_RES,
+            hazards: &EUROPA_HAZ,
+            palette: [[116, 148, 178], [184, 210, 234], [238, 246, 252]],
+            lat_swing: 20.0,
+            lapse_rate: 10.0,
+            crater_count: 7,
+            water_ice: true,
+            band_frequency: 0.0,
+        },
+        "Ganymede" => SurfaceProfile {
+            class: SurfaceClass::Rocky,
+            resources: &GANYMEDE_RES,
+            hazards: &GANYMEDE_HAZ,
+            palette: [[86, 78, 70], [142, 132, 118], [198, 190, 176]],
+            lat_swing: 24.0,
+            lapse_rate: 14.0,
+            crater_count: 46,
+            water_ice: true,
+            band_frequency: 0.0,
+        },
+        "Callisto" => SurfaceProfile {
+            class: SurfaceClass::Rocky,
+            resources: &CALLISTO_RES,
+            hazards: &CALLISTO_HAZ,
+            palette: [[52, 48, 46], [98, 90, 84], [158, 148, 136]],
+            lat_swing: 18.0,
+            lapse_rate: 12.0,
+            crater_count: 84,
+            water_ice: true,
+            band_frequency: 0.0,
+        },
+        "Titan" => SurfaceProfile {
+            class: SurfaceClass::Rocky,
+            resources: &TITAN_RES,
+            hazards: &TITAN_HAZ,
+            palette: [[128, 76, 30], [198, 138, 58], [240, 196, 116]],
+            lat_swing: 9.0,
+            lapse_rate: 7.0,
+            crater_count: 5,
+            water_ice: true,
+            band_frequency: 0.0,
+        },
+        "Rhea" => SurfaceProfile {
+            class: SurfaceClass::Rocky,
+            resources: &RHEA_RES,
+            hazards: &RHEA_HAZ,
+            palette: [[108, 112, 120], [178, 184, 194], [232, 238, 244]],
+            lat_swing: 16.0,
+            lapse_rate: 9.0,
+            crater_count: 96,
+            water_ice: true,
+            band_frequency: 0.0,
+        },
         "Mars" => SurfaceProfile {
             class: SurfaceClass::Rocky,
             resources: &MARS_RES,
@@ -480,6 +642,17 @@ fn profile_for(body: &CelestialBody) -> SurfaceProfile {
             lapse_rate: 28.0,
             crater_count: 0,
             water_ice: true,
+            band_frequency: 0.0,
+        },
+        _ if body.kind == BodyKind::AsteroidBelt => SurfaceProfile {
+            class: SurfaceClass::Rocky,
+            resources: &BELT_RES,
+            hazards: &BELT_HAZ,
+            palette: [[70, 68, 64], [118, 112, 104], [168, 160, 148]],
+            lat_swing: 18.0,
+            lapse_rate: 8.0,
+            crater_count: 36,
+            water_ice: false,
             band_frequency: 0.0,
         },
         _ => SurfaceProfile {
@@ -1095,6 +1268,13 @@ fn hazard_for_tile(
                     v if v < 0.92 => (HazardKind::ExtremeHeat, 0.72),
                     _ => (HazardKind::AcidRain, 0.66),
                 }
+            } else if matches!(
+                body.name,
+                "Io" | "Europa" | "Ganymede" | "Callisto" | "Titan" | "Rhea"
+            ) {
+                let kind = profile.hazards[(r * profile.hazards.len() as f32) as usize
+                    % profile.hazards.len()];
+                (kind, hazard_base(kind))
             } else if temp > 110.0 {
                 (HazardKind::ExtremeHeat, 0.82)
             } else if temp < -95.0 {
@@ -1116,21 +1296,24 @@ fn hazard_for_tile(
             } else {
                 let kind = profile.hazards[(r * profile.hazards.len() as f32) as usize
                     % profile.hazards.len()];
-                let base = match kind {
-                    HazardKind::Hurricane => 0.44,
-                    HazardKind::DustStorms => 0.34,
-                    HazardKind::ExtremeCold => 0.48,
-                    HazardKind::Vacuum => 0.62,
-                    HazardKind::Radiation => 0.46,
-                    HazardKind::ExtremeHeat => 0.62,
-                    HazardKind::ToxicAtmosphere => 0.72,
-                    HazardKind::AcidRain => 0.54,
-                    HazardKind::HighPressure => 0.68,
-                    HazardKind::MeteorImpacts => 0.30,
-                };
-                (kind, base)
+                (kind, hazard_base(kind))
             }
         }
+    }
+}
+
+fn hazard_base(kind: HazardKind) -> f32 {
+    match kind {
+        HazardKind::Hurricane => 0.44,
+        HazardKind::DustStorms => 0.34,
+        HazardKind::ExtremeCold => 0.48,
+        HazardKind::Vacuum => 0.62,
+        HazardKind::Radiation => 0.46,
+        HazardKind::ExtremeHeat => 0.62,
+        HazardKind::ToxicAtmosphere => 0.72,
+        HazardKind::AcidRain => 0.54,
+        HazardKind::HighPressure => 0.68,
+        HazardKind::MeteorImpacts => 0.30,
     }
 }
 

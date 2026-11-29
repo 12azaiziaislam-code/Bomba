@@ -14,6 +14,9 @@ pub enum BodyKind {
     Terrestrial,
     GasGiant,
     Moon,
+    /// A diffuse belt of minor bodies. It has no solid ground but can host
+    /// mining outposts anchored to the largest members.
+    AsteroidBelt,
 }
 
 #[derive(Clone, Debug)]
@@ -27,6 +30,10 @@ pub struct CelestialBody {
     pub orbital_period_days: f64,
     /// Current orbital angle in radians (true anomaly for the ellipse)
     pub angle: f64,
+    /// Mean anomaly in radians. This advances uniformly; the true anomaly above
+    /// is derived from it through Kepler's equation, so bodies genuinely speed
+    /// up near perihelion instead of sweeping equal angles.
+    pub mean_anomaly: f64,
     /// Display radius in solar-system units
     pub visual_radius: f64,
     /// Surface gravity relative to Earth (g)
@@ -73,7 +80,84 @@ impl CelestialBody {
         let a = self.axial_tilt_deg.to_radians();
         (-a.sin(), -a.cos())
     }
+
+    /// Mean angular rate (radians per day). Uniform; the instantaneous rate
+    /// varies with true anomaly through Kepler's second law.
+    pub fn mean_motion(&self) -> f64 {
+        if self.orbital_period_days > 0.0 {
+            TAU / self.orbital_period_days
+        } else {
+            0.0
+        }
+    }
+
+    /// Instantaneous angular speed at a true anomaly (rad/day). Bodies sweep
+    /// area at a constant rate, so perihelion passages are genuinely faster.
+    pub fn angular_speed_at_true_anomaly(&self, true_anomaly: f64) -> f64 {
+        let e = self.eccentricity.clamp(0.0, 0.95);
+        let denom = (1.0 - e * e).powf(1.5).max(1e-9);
+        let factor = (1.0 + e * true_anomaly.cos()).powi(2) / denom;
+        self.mean_motion() * factor
+    }
+
+    /// Orbital period (days) implied by the mean motion, if any.
+    pub fn period_days(&self) -> f64 {
+        if self.mean_motion() > 0.0 {
+            TAU / self.mean_motion()
+        } else {
+            0.0
+        }
+    }
 }
+
+/// Solve Kepler's equation `M = E - e sin E` for the eccentric anomaly.
+/// Newton converges quickly for the small eccentricities in the solar system.
+pub fn eccentric_anomaly_from_mean(mean_anomaly: f64, eccentricity: f64) -> f64 {
+    let m = mean_anomaly.rem_euclid(TAU);
+    let e = eccentricity.clamp(0.0, 0.95);
+    if e <= 1e-9 {
+        return m;
+    }
+    let mut ecc = if e < 0.8 { m } else { PI_F64 };
+    for _ in 0..12 {
+        let f = ecc - e * ecc.sin() - m;
+        let d = 1.0 - e * ecc.cos();
+        if d.abs() < 1e-12 {
+            break;
+        }
+        let step = f / d;
+        ecc -= step;
+        if step.abs() < 1e-13 {
+            break;
+        }
+    }
+    ecc.rem_euclid(TAU)
+}
+
+/// True anomaly for a mean anomaly, via the eccentric anomaly.
+pub fn true_anomaly_from_mean(mean_anomaly: f64, eccentricity: f64) -> f64 {
+    let e = eccentricity.clamp(0.0, 0.95);
+    let ecc = eccentric_anomaly_from_mean(mean_anomaly, e);
+    let nu = 2.0
+        * (((1.0 + e).sqrt() * (ecc * 0.5).sin())
+            .atan2((1.0 - e).max(0.0).sqrt() * (ecc * 0.5).cos()));
+    nu.rem_euclid(TAU)
+}
+
+/// Mean anomaly that corresponds to a given true anomaly.
+pub fn mean_anomaly_from_true(true_anomaly: f64, eccentricity: f64) -> f64 {
+    let e = eccentricity.clamp(0.0, 0.95);
+    if e <= 1e-9 {
+        return true_anomaly.rem_euclid(TAU);
+    }
+    let half = true_anomaly * 0.5;
+    let ecc = 2.0
+        * (((1.0 - e).max(0.0).sqrt() * half.sin())
+            .atan2((1.0 + e).sqrt() * half.cos()));
+    (ecc - e * ecc.sin()).rem_euclid(TAU)
+}
+
+const PI_F64: f64 = std::f64::consts::PI;
 
 #[derive(Clone, Debug)]
 pub struct Asteroid {
@@ -116,11 +200,25 @@ impl CelestialBody {
         (11.186 * (self.mass_earth / radius_ratio).max(0.0).sqrt()).clamp(0.0, 90.0)
     }
 
+    /// Solid ground under a lander. Gas giants have no surface to land on and
+    /// the asteroid belt is a swarm rather than a single world.
     pub fn is_landable(&self) -> bool {
-        matches!(
-            self.kind,
-            BodyKind::Terrestrial | BodyKind::Moon | BodyKind::GasGiant
-        )
+        matches!(self.kind, BodyKind::Terrestrial | BodyKind::Moon)
+    }
+
+    /// Gas giants support floating aerostat / cloud-city colonies.
+    pub fn supports_aerostat(&self) -> bool {
+        self.kind == BodyKind::GasGiant
+    }
+
+    /// The asteroid belt supports anchored mining outposts.
+    pub fn supports_mining_outpost(&self) -> bool {
+        self.kind == BodyKind::AsteroidBelt
+    }
+
+    /// Any destination that can host a permanent settlement, however exotic.
+    pub fn can_host_colony(&self) -> bool {
+        self.is_landable() || self.supports_aerostat() || self.supports_mining_outpost()
     }
 }
 
@@ -157,6 +255,7 @@ impl SolarSystem {
                 eccentricity: 0.0,
                 has_rings: false,
                 atmosphere: "Plasma (H/He)",
+                mean_anomaly: 0.0,
                 pos: DVec2::ZERO,
             },
             CelestialBody {
@@ -180,6 +279,7 @@ impl SolarSystem {
                 eccentricity: 0.2056,
                 has_rings: false,
                 atmosphere: "Exosphere (Trace)",
+                mean_anomaly: 0.0,
                 pos: DVec2::ZERO,
             },
             CelestialBody {
@@ -203,6 +303,7 @@ impl SolarSystem {
                 eccentricity: 0.0068,
                 has_rings: false,
                 atmosphere: "Dense CO2 (92 bar)",
+                mean_anomaly: 0.0,
                 pos: DVec2::ZERO,
             },
             CelestialBody {
@@ -226,6 +327,7 @@ impl SolarSystem {
                 eccentricity: 0.0167,
                 has_rings: false,
                 atmosphere: "N2 78% / O2 21%",
+                mean_anomaly: 0.0,
                 pos: DVec2::ZERO,
             },
             CelestialBody {
@@ -251,6 +353,7 @@ impl SolarSystem {
                 eccentricity: 0.0549,
                 has_rings: false,
                 atmosphere: "None (Vacuum)",
+                mean_anomaly: 0.0,
                 pos: DVec2::ZERO,
             },
             CelestialBody {
@@ -274,6 +377,7 @@ impl SolarSystem {
                 eccentricity: 0.0934,
                 has_rings: false,
                 atmosphere: "Thin CO2 (0.006 bar)",
+                mean_anomaly: 0.0,
                 pos: DVec2::ZERO,
             },
             CelestialBody {
@@ -297,6 +401,7 @@ impl SolarSystem {
                 eccentricity: 0.0489,
                 has_rings: false,
                 atmosphere: "H2 / He Gas Giant",
+                mean_anomaly: 0.0,
                 pos: DVec2::ZERO,
             },
             CelestialBody {
@@ -320,9 +425,189 @@ impl SolarSystem {
                 eccentricity: 0.0565,
                 has_rings: true,
                 atmosphere: "H2 / He + Ice Rings",
+                mean_anomaly: 0.0,
+                pos: DVec2::ZERO,
+            },
+            // The major icy/rocky moons are first-class bodies: they have real
+            // solid surfaces and can host surface colonies. Their display orbit
+            // is exaggerated so they clear the gas-giant disc.
+            CelestialBody {
+                name: "Io",
+                kind: BodyKind::Moon,
+                parent_id: Some(6),
+                orbit_radius: 0.30,
+                orbital_period_days: 1.769,
+                angle: 0.7,
+                visual_radius: 0.016,
+                gravity_g: 0.183,
+                mean_temp_c: -143.0,
+                habitability: 0.03,
+                semi_major_au: 0.00282,
+                radius_km: 1_821.6,
+                mass_earth: 0.0150,
+                surface_pressure_bar: 0.0,
+                has_surface: true,
+                color: [226, 208, 116],
+                axial_tilt_deg: 0.0,
+                eccentricity: 0.0041,
+                has_rings: false,
+                atmosphere: "Thin SO2 (Trace)",
+                mean_anomaly: 0.0,
+                pos: DVec2::ZERO,
+            },
+            CelestialBody {
+                name: "Europa",
+                kind: BodyKind::Moon,
+                parent_id: Some(6),
+                orbit_radius: 0.365,
+                orbital_period_days: 3.551,
+                angle: 2.1,
+                visual_radius: 0.014,
+                gravity_g: 0.134,
+                mean_temp_c: -160.0,
+                habitability: 0.05,
+                semi_major_au: 0.00449,
+                radius_km: 1_560.8,
+                mass_earth: 0.0080,
+                surface_pressure_bar: 0.0,
+                has_surface: true,
+                color: [222, 232, 244],
+                axial_tilt_deg: 0.1,
+                eccentricity: 0.0090,
+                has_rings: false,
+                atmosphere: "Trace O2 (Vacuum)",
+                mean_anomaly: 0.0,
+                pos: DVec2::ZERO,
+            },
+            CelestialBody {
+                name: "Ganymede",
+                kind: BodyKind::Moon,
+                parent_id: Some(6),
+                orbit_radius: 0.44,
+                orbital_period_days: 7.155,
+                angle: 3.9,
+                visual_radius: 0.018,
+                gravity_g: 0.146,
+                mean_temp_c: -163.0,
+                habitability: 0.05,
+                semi_major_au: 0.00716,
+                radius_km: 2_634.1,
+                mass_earth: 0.0248,
+                surface_pressure_bar: 0.0,
+                has_surface: true,
+                color: [158, 146, 130],
+                axial_tilt_deg: 0.33,
+                eccentricity: 0.0013,
+                has_rings: false,
+                atmosphere: "Trace O2 (Vacuum)",
+                mean_anomaly: 0.0,
+                pos: DVec2::ZERO,
+            },
+            CelestialBody {
+                name: "Callisto",
+                kind: BodyKind::Moon,
+                parent_id: Some(6),
+                orbit_radius: 0.52,
+                orbital_period_days: 16.689,
+                angle: 5.1,
+                visual_radius: 0.017,
+                gravity_g: 0.126,
+                mean_temp_c: -139.0,
+                habitability: 0.03,
+                semi_major_au: 0.01259,
+                radius_km: 2_410.3,
+                mass_earth: 0.0180,
+                surface_pressure_bar: 0.0,
+                has_surface: true,
+                color: [112, 104, 96],
+                axial_tilt_deg: 0.0,
+                eccentricity: 0.0074,
+                has_rings: false,
+                atmosphere: "None (Vacuum)",
+                mean_anomaly: 0.0,
+                pos: DVec2::ZERO,
+            },
+            CelestialBody {
+                name: "Titan",
+                kind: BodyKind::Moon,
+                parent_id: Some(7),
+                orbit_radius: 0.40,
+                orbital_period_days: 15.945,
+                angle: 1.3,
+                visual_radius: 0.019,
+                gravity_g: 0.138,
+                mean_temp_c: -179.0,
+                habitability: 0.08,
+                semi_major_au: 0.00817,
+                radius_km: 2_574.7,
+                mass_earth: 0.0225,
+                surface_pressure_bar: 1.45,
+                has_surface: true,
+                color: [214, 168, 92],
+                axial_tilt_deg: 0.3,
+                eccentricity: 0.0288,
+                has_rings: false,
+                atmosphere: "Dense N2 / CH4 (1.45 bar)",
+                mean_anomaly: 0.0,
+                pos: DVec2::ZERO,
+            },
+            CelestialBody {
+                name: "Rhea",
+                kind: BodyKind::Moon,
+                parent_id: Some(7),
+                orbit_radius: 0.30,
+                orbital_period_days: 4.518,
+                angle: 4.6,
+                visual_radius: 0.009,
+                gravity_g: 0.026,
+                mean_temp_c: -174.0,
+                habitability: 0.02,
+                semi_major_au: 0.00352,
+                radius_km: 763.8,
+                mass_earth: 0.0004,
+                surface_pressure_bar: 0.0,
+                has_surface: true,
+                color: [196, 200, 206],
+                axial_tilt_deg: 0.0,
+                eccentricity: 0.0010,
+                has_rings: false,
+                atmosphere: "None (Vacuum)",
+                mean_anomaly: 0.0,
+                pos: DVec2::ZERO,
+            },
+            // A single representative "body" for the main belt. It has no
+            // solid ground; expeditions anchor mining outposts to large members.
+            CelestialBody {
+                name: "Asteroid Belt",
+                kind: BodyKind::AsteroidBelt,
+                parent_id: Some(0),
+                orbit_radius: orbit_radius_for(2.70),
+                orbital_period_days: 365.25 * 2.70_f64.powf(1.5),
+                angle: 2.8,
+                visual_radius: 0.018,
+                gravity_g: 0.0,
+                mean_temp_c: -100.0,
+                habitability: 0.0,
+                semi_major_au: 2.70,
+                radius_km: 470.0,
+                mass_earth: 0.00016,
+                surface_pressure_bar: 0.0,
+                has_surface: false,
+                color: [120, 116, 108],
+                axial_tilt_deg: 0.0,
+                eccentricity: 0.0,
+                has_rings: false,
+                atmosphere: "Vacuum (Belt)",
+                mean_anomaly: 0.0,
                 pos: DVec2::ZERO,
             },
         ];
+
+        // Seed the uniform mean anomaly from the authored true anomaly once.
+        let mut bodies = bodies;
+        for body in &mut bodies {
+            body.mean_anomaly = mean_anomaly_from_true(body.angle, body.eccentricity);
+        }
 
         let mut rng = StdRng::seed_from_u64(seed ^ 0xA57E_201D);
         let mut asteroids = Vec::with_capacity(260);
@@ -353,14 +638,14 @@ impl SolarSystem {
                 pos: DVec2::ZERO,
             });
         };
-        // Galilean moons of Jupiter (index 6).
-        add_sat("Io", 6, 0.052, 1.77, 0.013, [230, 212, 120]);
-        add_sat("Europa", 6, 0.078, 3.55, 0.011, [224, 230, 240]);
-        add_sat("Ganymede", 6, 0.110, 7.15, 0.015, [172, 160, 142]);
-        add_sat("Callisto", 6, 0.150, 16.69, 0.014, [124, 114, 104]);
-        // Principal moons of Saturn (index 7).
-        add_sat("Titan", 7, 0.205, 15.95, 0.016, [212, 176, 104]);
-        add_sat("Rhea", 7, 0.135, 4.52, 0.009, [200, 204, 210]);
+        // Minor satellites stay visual-only; the major moons above are full
+        // bodies with landable surfaces.
+        add_sat("Amalthea", 6, 0.055, 0.498, 0.007, [156, 132, 112]);
+        add_sat("Himalia", 6, 0.160, 250.6, 0.005, [138, 130, 120]);
+        add_sat("Mimas", 7, 0.100, 0.942, 0.005, [206, 208, 212]);
+        add_sat("Enceladus", 7, 0.130, 1.370, 0.006, [226, 234, 240]);
+        add_sat("Tethys", 7, 0.175, 1.888, 0.006, [198, 202, 208]);
+        add_sat("Dione", 7, 0.230, 2.737, 0.006, [188, 190, 198]);
 
         let mut sys = Self {
             bodies,
@@ -380,8 +665,10 @@ impl SolarSystem {
         }
         for body in &mut self.bodies {
             if body.orbital_period_days > 0.0 {
-                body.angle =
-                    (body.angle + (TAU / body.orbital_period_days) * dt_days).rem_euclid(TAU);
+                body.mean_anomaly = (body.mean_anomaly
+                    + (TAU / body.orbital_period_days) * dt_days)
+                    .rem_euclid(TAU);
+                body.angle = true_anomaly_from_mean(body.mean_anomaly, body.eccentricity);
             }
         }
         for sat in &mut self.satellites {
@@ -394,6 +681,16 @@ impl SolarSystem {
             ast.angle = (ast.angle + ast.angular_speed * dt_days).rem_euclid(TAU);
         }
         self.earth_day_angle = (self.earth_day_angle + TAU * dt_days).rem_euclid(TAU);
+        self.update_positions();
+    }
+
+    /// Directly set a body's orbital phase (useful for deterministic scenarios
+    /// and tests that need a particular departure geometry).
+    pub fn set_true_anomaly(&mut self, body_idx: usize, true_anomaly: f64) {
+        if let Some(body) = self.bodies.get_mut(body_idx) {
+            body.mean_anomaly = mean_anomaly_from_true(true_anomaly, body.eccentricity);
+            body.angle = true_anomaly_from_mean(body.mean_anomaly, body.eccentricity);
+        }
         self.update_positions();
     }
 
@@ -437,7 +734,11 @@ mod tests {
         sys.bodies
             .iter()
             .enumerate()
-            .filter(|(_, b)| b.parent_id == Some(0) && b.kind != BodyKind::Star)
+            .filter(|(_, b)| {
+                b.parent_id == Some(0)
+                    && b.kind != BodyKind::Star
+                    && b.kind != BodyKind::AsteroidBelt
+            })
             .map(|(i, _)| i)
             .collect()
     }
@@ -551,6 +852,83 @@ mod tests {
         let start = sys.earth_pos();
         sys.step(365.25);
         assert!((sys.earth_pos() - start).length() < 1e-6);
+    }
+
+    #[test]
+    fn kepler_motion_speeds_up_at_perihelion() {
+        let mut sys = SolarSystem::new(3);
+        let mercury_idx = sys.body_index("Mercury").expect("Mercury");
+        let body = sys.bodies[mercury_idx].clone();
+        let e = body.eccentricity;
+        assert!(e > 0.1);
+
+        // Kepler's second law: dnu/dt is proportional to (1 + e cos nu)^2.
+        let peri = body.angular_speed_at_true_anomaly(0.0);
+        let aph = body.angular_speed_at_true_anomaly(PI_F64);
+        let expected = ((1.0 + e) / (1.0 - e)).powi(2);
+        assert!(
+            (peri / aph - expected).abs() < 1e-6,
+            "speed ratio {:.6} vs {:.6}",
+            peri / aph,
+            expected
+        );
+        assert!(peri / aph > 2.0, "Mercury must move >2x faster at perihelion");
+
+        // Integrated motion near perihelion sweeps more angle than near aphelion.
+        sys.set_true_anomaly(mercury_idx, -0.05);
+        let before = sys.bodies[mercury_idx].angle;
+        sys.step(0.1);
+        let peri_sweep = (sys.bodies[mercury_idx].angle - before).rem_euclid(TAU);
+
+        sys.set_true_anomaly(mercury_idx, PI_F64 - 0.05);
+        let before = sys.bodies[mercury_idx].angle;
+        sys.step(0.1);
+        let aph_sweep = (sys.bodies[mercury_idx].angle - before).rem_euclid(TAU);
+
+        assert!(
+            peri_sweep > aph_sweep * 1.5,
+            "perihelion sweep {:.6} vs aphelion {:.6}",
+            peri_sweep,
+            aph_sweep
+        );
+
+        // A full mean period returns the body to its starting true anomaly.
+        sys.set_true_anomaly(mercury_idx, 0.8);
+        let start = sys.bodies[mercury_idx].angle;
+        let period = sys.bodies[mercury_idx].orbital_period_days;
+        for _ in 0..40 {
+            sys.step(period / 40.0);
+        }
+        let end = sys.bodies[mercury_idx].angle;
+        let diff = (end - start).rem_euclid(TAU);
+        assert!(
+            diff.min(TAU - diff) < 1e-6,
+            "full orbit should close: start {start:.6} end {end:.6}"
+        );
+    }
+
+    #[test]
+    fn moons_are_landable_and_gas_giants_are_aerostat_only() {
+        let sys = SolarSystem::new(11);
+        for name in ["Io", "Europa", "Ganymede", "Callisto", "Titan", "Rhea"] {
+            let body = &sys.bodies[sys.body_index(name).unwrap_or_else(|| panic!("{name}"))];
+            assert_eq!(body.kind, BodyKind::Moon);
+            assert!(body.is_landable(), "{name} should have solid ground");
+            assert!(body.can_host_colony());
+            assert!(body.has_surface);
+            assert!(body.orbital_period_days > 0.0);
+        }
+        for name in ["Jupiter", "Saturn"] {
+            let body = &sys.bodies[sys.body_index(name).unwrap()];
+            assert!(body.supports_aerostat());
+            assert!(!body.is_landable(), "{name} has no solid surface");
+            assert!(body.can_host_colony(), "{name} can host an aerostat");
+        }
+        let belt = &sys.bodies[sys.body_index("Asteroid Belt").expect("belt")];
+        assert_eq!(belt.kind, BodyKind::AsteroidBelt);
+        assert!(!belt.is_landable());
+        assert!(belt.supports_mining_outpost());
+        assert!(belt.can_host_colony());
     }
 
     #[test]
