@@ -1,3 +1,4 @@
+pub mod appearance;
 mod arabic;
 mod inspector_panels;
 mod left_panel;
