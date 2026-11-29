@@ -2,6 +2,7 @@ pub mod appearance;
 mod arabic;
 pub mod gpu_panel;
 mod inspector_panels;
+pub mod lab_view;
 mod left_panel;
 mod menu;
 pub mod outfit_variants;
@@ -49,6 +50,7 @@ pub enum ViewMode {
     EarthSurface,
     BodySurface,
     TechTree,
+    Lab,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -209,6 +211,8 @@ pub struct GenesisApp {
     tech_tree: tech_tree::TechTreeState,
     tech_notice: Option<String>,
     tech_notice_error: bool,
+    /// In-game RESEARCH view: background lab runs + latest `lab_out` summary.
+    lab_view: lab_view::LabView,
 
     /// Procedural, runtime-synthesized audio. Stays silent and harmless when
     /// no output device exists.
@@ -341,6 +345,7 @@ impl GenesisApp {
             tech_tree: tech_tree::TechTreeState::default(),
             tech_notice: None,
             tech_notice_error: false,
+            lab_view: lab_view::LabView::new(),
             audio,
         };
         crate::startup_log("app new: complete");
@@ -713,6 +718,9 @@ impl eframe::App for GenesisApp {
         }
 
         self.last_substeps = self.sim.advance(dt);
+        // Research experiments run off-thread; this only drains the result
+        // channel and never blocks the render loop.
+        self.lab_view.poll();
         // Event-driven cues: at most one sound per category per frame, with
         // per-sound cooldowns so high warp speeds stay listenable.
         self.audio.observe(sim_audio_counters(&self.sim));
@@ -730,7 +738,7 @@ impl eframe::App for GenesisApp {
             ViewMode::BodySurface => {
                 self.update_offworld_textures(ctx, dt);
             }
-            ViewMode::SolarSystem | ViewMode::TechTree => {}
+            ViewMode::SolarSystem | ViewMode::TechTree | ViewMode::Lab => {}
         }
 
         // Top Bar
@@ -854,6 +862,12 @@ impl eframe::App for GenesisApp {
                         self.tech_notice = None;
                         self.tech_tree.reset();
                     }
+                    if theme::tab(ui, self.view_mode == ViewMode::Lab, "RESEARCH")
+                        .on_hover_text("In-game headless lab: GPU route and experiment runs")
+                        .clicked()
+                    {
+                        self.view_mode = ViewMode::Lab;
+                    }
                     let mut chosen_surface = None;
                     ui.menu_button("SURFACES", |ui| {
                         ui.set_min_width(170.0);
@@ -975,6 +989,7 @@ impl eframe::App for GenesisApp {
                         ViewMode::EarthSurface => "EARTH SURFACE",
                         ViewMode::BodySurface => "PLANETARY SURFACE",
                         ViewMode::TechTree => "TECHNOLOGY DAG",
+                        ViewMode::Lab => "RESEARCH LAB",
                     };
                     theme::badge(ui, mode, theme::CYAN);
                     if detail != StatusBarDetail::Minimal {
@@ -1033,6 +1048,7 @@ impl eframe::App for GenesisApp {
                         ViewMode::EarthSurface => "PLANETARY LAB",
                         ViewMode::BodySurface => "PLANETARY LAB",
                         ViewMode::TechTree => "RESEARCH DIRECTORATE",
+                        ViewMode::Lab => "HEADLESS RESEARCH LAB",
                     };
                     menu_panel_header(ui, "SCIENTIFIC INSPECTOR", mode_label, theme::CYAN);
 
@@ -1196,6 +1212,10 @@ impl eframe::App for GenesisApp {
                             self.draw_space_summary(ui);
                         }
                         ViewMode::TechTree => self.draw_tech_side_panel(ui),
+                        ViewMode::Lab => {
+                            let gpu = self.sim.gpu_info();
+                            self.lab_view.inspector(ui, &gpu);
+                        }
                         ViewMode::BodySurface => {
                             let b_idx = self.surface_body_idx;
                             let body_name = self
@@ -1514,13 +1534,16 @@ impl eframe::App for GenesisApp {
                 let rect = ui.available_rect_before_wrap();
                 if self.view_mode == ViewMode::TechTree {
                     self.render_tech_tree(ui, rect);
+                } else if self.view_mode == ViewMode::Lab {
+                    let gpu = self.sim.gpu_info();
+                    self.lab_view.central(ui, &gpu);
                 } else {
                     let response = ui.allocate_rect(rect, egui::Sense::click_and_drag());
                     match self.view_mode {
                         ViewMode::SolarSystem => self.render_solar_system(ui, rect, &response),
                         ViewMode::EarthSurface => self.render_earth_surface(ui, rect, &response),
                         ViewMode::BodySurface => self.render_body_surface(ui, rect, &response),
-                        ViewMode::TechTree => unreachable!(),
+                        ViewMode::TechTree | ViewMode::Lab => unreachable!(),
                     }
                 }
             });
