@@ -61,6 +61,11 @@ mod lab_scale;
 // Standalone and deterministic; exercised by its tests.
 #[allow(dead_code)]
 mod lab_selection;
+// Open-ended search: novelty archive, MAP-Elites coverage and a curriculum
+// that steers reproduction toward empty behaviour niches. Deterministic and
+// standalone; exercised by its tests and ignored smoke run.
+#[allow(dead_code)]
+mod lab_openended;
 mod sim;
 mod snapshot;
 mod ui;
