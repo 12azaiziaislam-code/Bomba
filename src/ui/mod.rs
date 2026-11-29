@@ -12,6 +12,7 @@ mod remnants_panel;
 pub mod render_world;
 pub mod systems_panels;
 pub mod settings_panel;
+pub mod space_panel;
 mod tech_tree;
 mod theme;
 
@@ -243,6 +244,10 @@ pub struct GenesisApp {
     /// In-game RESEARCH view: background lab runs + latest `lab_out` summary.
     lab_view: lab_view::LabView,
     systems: systems_panels::SystemsState,
+    /// Space and colony management screen state. Shared by the SPACE tab and
+    /// the detached management window so selection survives both views.
+    space_panel: space_panel::SpacePanelState,
+    space_open: bool,
 
     /// Procedural, runtime-synthesized audio. Stays silent and harmless when
     /// no output device exists.
@@ -385,6 +390,8 @@ impl GenesisApp {
             tech_notice_error: false,
             lab_view: lab_view::LabView::new(),
             systems: systems_panels::SystemsState::default(),
+            space_panel: space_panel::SpacePanelState::default(),
+            space_open: false,
             audio,
         };
         crate::startup_log("app new: complete");
@@ -427,6 +434,8 @@ impl GenesisApp {
         self.menu_preview_seed = seed;
         self.inspector_tab = InspectorTab::Entity;
         self.systems = systems_panels::SystemsState::default();
+        self.space_panel = space_panel::SpacePanelState::default();
+        self.space_open = false;
         self.tex_dirty_timer = 1.0;
         self.offworld_dirty_timer = 1.0;
         self.save_timer = 0.0;
@@ -564,6 +573,8 @@ impl GenesisApp {
                 self.menu_preview_seed = self.sim.seed;
                 self.inspector_tab = InspectorTab::Entity;
                 self.systems = systems_panels::SystemsState::default();
+                self.space_panel = space_panel::SpacePanelState::default();
+                self.space_open = false;
                 self.tex_dirty_timer = 1.0;
                 self.offworld_dirty_timer = 1.0;
                 self.save_timer = 0.0;
@@ -941,6 +952,15 @@ impl eframe::App for GenesisApp {
                     if theme::tab(ui, self.view_mode == ViewMode::EarthSurface, "EARTH").clicked() {
                         self.enter_earth_surface();
                     }
+                    if theme::tab(ui, self.space_open, "COLONIES")
+                        .on_hover_text(
+                            "Open space and colony management: bodies, travel windows, \
+                             readiness, stockpiles and launch orders",
+                        )
+                        .clicked()
+                    {
+                        self.space_open = !self.space_open;
+                    }
                     if theme::tab(ui, self.view_mode == ViewMode::TechTree, "TECH")
                         .on_hover_text("Open the institutional technology DAG")
                         .clicked()
@@ -1119,6 +1139,33 @@ impl eframe::App for GenesisApp {
             settings_panel::apply(ctx, &self.menu_cfg);
             self.applied_ui = Some(settings_panel::fingerprint(&self.menu_cfg));
             self.persist_menu_settings();
+        }
+
+        // Space and colony management window, opened from the top bar. The
+        // SPACE inspector tab renders the same panel inline.
+        if self.space_open {
+            let mut open = self.space_open;
+            egui::Window::new("Space & Colony Management")
+                .id(egui::Id::new("space_management_window"))
+                .open(&mut open)
+                .default_width(620.0)
+                .min_width(380.0)
+                .max_height(ctx.screen_rect().height() * 0.82)
+                .resizable(true)
+                .show(ctx, |ui| {
+                    egui::ScrollArea::vertical()
+                        .id_salt("space_management_scroll")
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            space_panel::show(
+                                ui,
+                                &mut self.sim,
+                                &mut self.space_panel,
+                                self.selected_tribe_id,
+                            );
+                        });
+                });
+            self.space_open = open;
         }
 
         let narrow_panels = ctx.screen_rect().width() < 900.0;
@@ -1325,7 +1372,7 @@ impl eframe::App for GenesisApp {
                             }
 
                             ui.add_space(8.0);
-                            self.draw_space_summary(ui);
+                            self.draw_space_panel(ui);
                         }
                         ViewMode::TechTree => self.draw_tech_side_panel(ui),
                         ViewMode::Lab => {
@@ -1428,7 +1475,7 @@ impl eframe::App for GenesisApp {
                                 }
                             }
                             ui.add_space(8.0);
-                            self.draw_space_summary(ui);
+                            self.draw_space_panel(ui);
                         }
                         ViewMode::EarthSurface => {
                             ui.horizontal_wrapped(|ui| {
@@ -1623,7 +1670,7 @@ impl eframe::App for GenesisApp {
                                 InspectorTab::Language => self.draw_language_tab(ui),
                                 InspectorTab::Civilization => self.draw_civilization_tab(ui),
                                 InspectorTab::Tech => self.draw_tech_tab(ui),
-                                InspectorTab::Space => self.draw_space_summary(ui),
+                                InspectorTab::Space => self.draw_space_panel(ui),
                                 InspectorTab::Events => self.draw_events_tab(ui),
                                 InspectorTab::Chronicle => self.draw_chronicle_tab(ui),
                                 InspectorTab::Systems => self.draw_systems_tab(ui),
@@ -5007,102 +5054,13 @@ impl GenesisApp {
         ui.add_space(8.0);
     }
 
-    fn draw_space_summary(&self, ui: &mut egui::Ui) {
-        theme::content_heading_accent(ui, "Interplanetary Space Program", theme::BLUE);
-        theme::stat_row(
+    fn draw_space_panel(&mut self, ui: &mut egui::Ui) {
+        space_panel::show(
             ui,
-            "Launches",
-            &format!("{}", self.sim.space.total_launches),
-            theme::GOLD,
+            &mut self.sim,
+            &mut self.space_panel,
+            self.selected_tribe_id,
         );
-        theme::stat_row(
-            ui,
-            "Colonies",
-            &format!("{}", self.sim.space.colonies.len()),
-            theme::CYAN,
-        );
-        theme::stat_row(
-            ui,
-            "Off-world population",
-            &format!("{}", self.sim.space.total_space_population()),
-            theme::GREEN,
-        );
-
-        ui.add_space(8.0);
-        theme::content_heading(ui, "Active Spaceflights");
-        if self.sim.space.ships_in_transit.is_empty() {
-            theme::empty_state(
-                ui,
-                "🚀",
-                "NO SHIPS IN TRANSIT",
-                "Complete the Rocketry / Aerospace chain and build an operational Launchpad to send crews beyond Earth.",
-            );
-        } else {
-            for ship in &self.sim.space.ships_in_transit {
-                let target_name = self.sim.solar.bodies[ship.target_body_idx].name;
-                ui.colored_label(
-                    Color32::from_rgb(ship.color[0], ship.color[1], ship.color[2]),
-                    format!("🚀 {} (#{}, {})", ship.name, ship.id, ship.kind.name(),),
-                );
-                theme::stat_row(ui, "Destination", target_name, theme::TEXT);
-                theme::stat_row(
-                    ui,
-                    "Progress / crew",
-                    &format!("{:.0}% / {}", ship.progress * 100.0, ship.colonists),
-                    theme::CYAN,
-                );
-            }
-        }
-
-        ui.add_space(8.0);
-        theme::content_heading(ui, "All Solar Colonies");
-        if self.sim.space.colonies.is_empty() {
-            theme::empty_state(
-                ui,
-                "🪐",
-                "NO COLONIES YET",
-                "Biodomes, landing sites and terraforming appear here once a launch succeeds.",
-            );
-        } else {
-            for c in &self.sim.space.colonies {
-                let bname = self.sim.solar.bodies[c.body_idx].name;
-                ui.label(
-                    RichText::new(format!("🪐 {}", c.name))
-                        .size(12.2)
-                        .color(theme::TEXT),
-                );
-                theme::stat_row(
-                    ui,
-                    "Body / status",
-                    &format!("{} · {}", bname, c.status.name()),
-                    theme::TEXT_DIM,
-                );
-                theme::stat_row(
-                    ui,
-                    "Population",
-                    &format!("{:.0}", c.population),
-                    theme::GREEN,
-                );
-                theme::stat_row(
-                    ui,
-                    "Supplies",
-                    &format!("{:.0} ({:.0} d)", c.supplies, c.supply_days_left()),
-                    theme::AMBER,
-                );
-                ui.add_space(2.0);
-            }
-        }
-
-        if !self.sim.space.space_log.is_empty() {
-            ui.add_space(8.0);
-            theme::content_heading(ui, "Space Chronicle");
-            for line in self.sim.space.space_log.iter().rev().take(10) {
-                ui.add(
-                    egui::Label::new(RichText::new(line).size(10.4).color(theme::TEXT_DIM)).wrap(),
-                );
-            }
-        }
-        ui.add_space(8.0);
     }
 
     fn draw_history_chart(&self, ui: &mut egui::Ui, height: f32) {

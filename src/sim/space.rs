@@ -878,6 +878,38 @@ impl SpaceProgram {
             .map(|c| c.supply_days_left())
     }
 
+    /// Player order: close an active colony and leave the site abandoned.
+    /// The remaining stock stays on site, so a later supply run can reopen it
+    /// under the same rules as a colony lost to supply failure.
+    pub fn abandon_colony(&mut self, colony_id: u32, year: f64) -> bool {
+        let (name, body_name) = {
+            let Some(colony) = self.colonies.iter_mut().find(|c| c.id == colony_id) else {
+                return false;
+            };
+            if !colony.status.is_active() {
+                return false;
+            }
+            let name = colony.name.clone();
+            let body_name = self
+                .body_templates
+                .get(colony.body_idx)
+                .map(|b| b.name)
+                .unwrap_or("Unknown");
+            colony.status = ColonyStatus::Abandoned;
+            colony.population = 0.0;
+            colony.industry = 0.0;
+            (name, body_name)
+        };
+        self.push_log(
+            year,
+            format!(
+                "Colony '{}' on {} was abandoned by order",
+                name, body_name
+            ),
+        );
+        true
+    }
+
     // ---------------------------------------------------------------------
     // Simulation
     // ---------------------------------------------------------------------
@@ -1863,6 +1895,34 @@ mod tests {
         assert!(space.buildings_on_body(4).next().is_some());
         assert!(space.colonists_on_body(4).next().is_some());
         assert!(space.surface_map(4).is_some());
+    }
+
+    #[test]
+    fn player_can_abandon_a_colony_and_the_site_keeps_its_stock() {
+        let (mut solar, mut space) = setup();
+        let mut tribe = test_tribe();
+        space
+            .launch_to(&solar, &mut tribe, 4, 12, MissionKind::MoonOutpost)
+            .expect("launch");
+        for s in &mut space.ships_in_transit {
+            s.cargo_supplies = 180.0;
+            s.cargo_equipment = 90.0;
+            s.risk = 0.0;
+        }
+        space.step(&mut solar, &mut civ_with(&tribe), &ConflictSystem::new(1), 20.0, 0.05);
+        assert_eq!(space.colonies.len(), 1);
+        let id = space.colonies[0].id;
+        let stock_before = space.colonies[0].supplies;
+        assert!(space.abandon_colony(id, 12.5));
+        let colony = &space.colonies[0];
+        assert_eq!(colony.status, ColonyStatus::Abandoned);
+        assert_eq!(colony.population, 0.0);
+        assert_eq!(colony.supplies, stock_before);
+        assert!(space
+            .space_log
+            .iter()
+            .any(|line| line.contains("abandoned by order")));
+        assert!(!space.abandon_colony(id, 13.0));
     }
 
     #[test]
