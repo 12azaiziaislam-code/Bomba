@@ -26,6 +26,7 @@
 
 use crate::sim::civilization::{CitizenRole, CultureStyle};
 use crate::sim::tech::TechEra;
+use crate::ui::livestock_sprites::{LIVESTOCK_COLS, LIVESTOCK_FRAMES, LIVESTOCK_ROWS};
 use crate::ui::pixel_sprites::{
     humanoid_tool_slot, outfit_index, GroundDetail, WealthTier, BUILDING_OVERLAY_FRAMES,
     BUILDING_SHEET_COLS, BUILDING_SHEET_ROWS, BUILDING_VARIANT_FRAMES, CONSTRUCTION_SHEET_COLS,
@@ -48,7 +49,7 @@ pub const REPORT_MD_REL: &str = "docs/DESIGN_COVERAGE.md";
 pub const GENERATED_BY: &str = "src/design_coverage.rs";
 
 /// Minimum share of manifest design slots that must have a packed or
-/// procedural implementation. The current manifest sits at 98.57%; 98.00%
+/// procedural implementation. The current manifest sits at 98.72%; 98.00%
 /// leaves room for one small planned category to land while still failing on a
 /// regression that removes real art.
 pub const COVERAGE_MINIMUM_PERCENT: f64 = 98.0;
@@ -76,7 +77,7 @@ pub const ENTRY_CATEGORY_ORDER: [&str; 14] = [
 /// Sheets the current renderer actually packs, for the manifest rows that
 /// describe a packed sheet. Source: the `SpriteAtlas::build` calls and the
 /// budget constants in `src/ui/pixel_sprites.rs`.
-const RUNTIME_SHEET_NAMES: [&str; 7] = [
+const RUNTIME_SHEET_NAMES: [&str; 8] = [
     "building_variants",
     "construction_stages",
     "remnants",
@@ -84,6 +85,7 @@ const RUNTIME_SHEET_NAMES: [&str; 7] = [
     "ground_details",
     "humanoid_parts",
     "wildlife",
+    "livestock",
 ];
 
 const RUNTIME_PACKED_FRAMES: usize = BUILDING_VARIANT_FRAMES
@@ -94,7 +96,8 @@ const RUNTIME_PACKED_FRAMES: usize = BUILDING_VARIANT_FRAMES
     + FIRE_SHEET_FRAMES
     + GroundDetail::ALL.len()
     + HUMAN_SHEET_FRAMES
-    + WILDLIFE_SHEET_FRAMES;
+    + WILDLIFE_SHEET_FRAMES
+    + LIVESTOCK_FRAMES;
 
 // ---------------------------------------------------------------------------
 // Manifest model
@@ -258,10 +261,10 @@ const SOURCES: &[SourceSpec] = &[
         generator: "pixel_sprites::wildlife_tex + packed_wildlife_gait",
     },
     SourceSpec {
-        source: "src/sim/agriculture.rs::LivestockKind",
+        source: "src/ui/livestock_sprites.rs::make_livestock_sprite",
         category: "animal",
-        kind: SourceKind::None,
-        generator: "",
+        kind: SourceKind::Packed,
+        generator: "livestock_sprites::make_livestock_sprite -> packed_livestock",
     },
     SourceSpec {
         source: "src/ui/pixel_sprites.rs::building_variant_explicit",
@@ -540,6 +543,8 @@ const CATEGORY_SPECS: [CategorySpec; 14] = [
         generators: &[
             "wildlife_tex / packed wildlife gait",
             "Species::ALL (14 x 4 frames)",
+            "livestock_sprites::make_livestock_sprite -> packed_livestock",
+            "LivestockKind::ALL (5 x 2 ages x 4 frames)",
         ],
     },
     CategorySpec {
@@ -1224,6 +1229,13 @@ fn runtime_sheets() -> Vec<RuntimeSheet> {
             rows: WILDLIFE_SHEET_ROWS,
             capacity: WILDLIFE_SHEET_COLS * WILDLIFE_SHEET_ROWS,
             used: WILDLIFE_SHEET_FRAMES,
+        },
+        RuntimeSheet {
+            name: "livestock",
+            cols: LIVESTOCK_COLS,
+            rows: LIVESTOCK_ROWS,
+            capacity: LIVESTOCK_COLS * LIVESTOCK_ROWS,
+            used: LIVESTOCK_FRAMES,
         },
     ]
 }
@@ -2459,7 +2471,7 @@ pub fn render_markdown(report: &CoverageReport) -> String {
     writeln!(out).unwrap();
     writeln!(out, "- The audit proves a generator and slot budget exist; it does not judge whether a sprite reads well at 8-14 px.").unwrap();
     writeln!(out, "- `exists` is a packed-sheet claim. Non-alias `atlas_index` values are verified against the packed runtime grids; the 91 `missing` entries remain reserved design slots.").unwrap();
-    writeln!(out, "- The 91 missing entries are honest reservations. The report does not invent art, alias livestock to wildlife, or count the 3 sample importer PNGs as completion.").unwrap();
+    writeln!(out, "- The 86 missing entries are honest reservations. The report does not invent art or count the 3 sample importer PNGs as completion.").unwrap();
     writeln!(out, "- No production external PNG import has happened; the procedural atlases remain the only shipped sprite source.").unwrap();
     writeln!(out).unwrap();
 
@@ -2839,7 +2851,7 @@ mod tests {
         assert_eq!(report.totals.entries, manifest.entries.len());
         assert_eq!(report.totals.slots, manifest.summary.slot_count);
         assert_eq!(report.totals.entries, 5938);
-        assert_eq!(report.totals.slots, 6691);
+        assert_eq!(report.totals.slots, 6721);
         assert_eq!(report.totals.alias_entries, 13);
         assert_eq!(report.totals.categories, 14);
         assert_eq!(report.totals.sheets, 20);
@@ -2854,15 +2866,15 @@ mod tests {
         assert_eq!(
             counts(manifest, "procedural"),
             Counts {
-                entries: 151,
-                slots: 288
+                entries: 156,
+                slots: 328
             }
         );
         assert_eq!(
             counts(manifest, "missing"),
             Counts {
-                entries: 91,
-                slots: 96
+                entries: 86,
+                slots: 86
             }
         );
 
@@ -2874,6 +2886,8 @@ mod tests {
         assert_eq!(GroundDetail::ALL.len(), 23);
         assert_eq!(Species::ALL.len(), 14);
         assert_eq!(WILDLIFE_SHEET_FRAMES, 56);
+        assert_eq!(LIVESTOCK_FRAMES, 40);
+        assert_eq!(LIVESTOCK_COLS * LIVESTOCK_ROWS, LIVESTOCK_FRAMES);
         assert_eq!(RoadSurface::ALL.len(), 6);
         assert_eq!(BuildingMaterial::ALL.len(), 8);
         assert_eq!(ALL_CULTURES.len(), 4);
@@ -2891,8 +2905,8 @@ mod tests {
         assert_eq!(HUMAN_SHEET_FRAMES, 963);
         assert_eq!(HUMAN_SHEET_COLS * HUMAN_SHEET_ROWS, 1024);
 
-        assert_eq!(report.totals.manifest_packed_cells, 6443);
-        assert_eq!(report.totals.runtime_packed_frames, 6443);
+        assert_eq!(report.totals.manifest_packed_cells, 6483);
+        assert_eq!(report.totals.runtime_packed_frames, 6483);
         assert_eq!(report.totals.packed_delta, 0);
         assert_eq!(report.totals.stale_humanoid_entries, 0);
         assert_eq!(report.totals.stale_humanoid_start_indices, 0);
@@ -3094,19 +3108,19 @@ mod tests {
         let audit = audit();
         let report = &audit.report;
         assert_eq!(report.threshold.minimum_percent, 98.0);
-        assert_eq!(report.totals.implemented_slots, 6595);
-        assert_eq!(report.totals.implemented_entries, 5847);
-        assert_eq!(report.threshold.implemented_percent, 98.57);
+        assert_eq!(report.totals.implemented_slots, 6635);
+        assert_eq!(report.totals.implemented_entries, 5852);
+        assert_eq!(report.threshold.implemented_percent, 98.72);
         assert!(
             report.threshold.passed,
             "coverage fell below the 98.00% floor"
         );
-        assert_eq!(report.gaps.len(), 91);
+        assert_eq!(report.gaps.len(), 86);
         assert_eq!(report.totals.missing_with_stand_in, 15);
-        assert_eq!(report.totals.missing_without_stand_in, 76);
+        assert_eq!(report.totals.missing_without_stand_in, 71);
 
         let gap_ids: BTreeSet<&str> = report.gaps.iter().map(|gap| gap.id.as_str()).collect();
-        assert_eq!(gap_ids.len(), 91);
+        assert_eq!(gap_ids.len(), 86);
         for entry in audit
             .manifest
             .entries

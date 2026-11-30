@@ -8,6 +8,7 @@ pub mod lab_view;
 pub mod lab_world_view;
 mod left_panel;
 mod lineage;
+pub mod livestock_sprites;
 pub mod map_screen;
 mod menu;
 pub mod outfit_variants;

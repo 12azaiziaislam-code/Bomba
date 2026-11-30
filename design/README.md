@@ -81,7 +81,7 @@ atlas cell. Content is centred inside the cell with transparent margins so
 | `celestial` | 48×48 | 4×3 | 9 / 12 | unpacked |
 | `rockets` | 16×24 | 2×1 | 2 / 2 | unpacked |
 | `character_expansion` | 20×24 | 32×16 | 3 / 512 | planned |
-| `livestock_planned` | 18×16 | 4×4 | 10 / 16 | planned |
+| `livestock` | 20×16 | 8×5 | 40 / 40 | exists |
 | `terrain_tiles` | 32×32 | 16×16 | 29 / 256 | planned |
 | `roads_planned` | 32×32 | 8×16 | 96 / 128 | planned |
 | `bridges_planned` | 32×48 | 8×8 | 24 / 64 | planned |

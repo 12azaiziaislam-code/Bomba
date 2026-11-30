@@ -4,7 +4,7 @@
   "description": "Mechanical design inventory for the 5000+ asset upgrade. One entry per art slot; alias_of entries reuse a shared slot.",
   "summary": {
     "entry_count": 5938,
-    "slot_count": 6691,
+    "slot_count": 6721,
     "alias_entry_count": 13,
     "category_count": 14,
     "sheet_count": 20,
@@ -13,9 +13,17 @@
         "entries": 235,
         "slots": 811
       },
+      "tool": {
+        "entries": 21,
+        "slots": 74
+      },
+      "hat": {
+        "entries": 24,
+        "slots": 11
+      },
       "animal": {
         "entries": 19,
-        "slots": 66
+        "slots": 96
       },
       "building": {
         "entries": 1068,
@@ -45,14 +53,6 @@
         "entries": 24,
         "slots": 24
       },
-      "tool": {
-        "entries": 21,
-        "slots": 74
-      },
-      "hat": {
-        "entries": 24,
-        "slots": 11
-      },
       "ui": {
         "entries": 65,
         "slots": 65
@@ -67,17 +67,17 @@
       }
     },
     "statuses": {
-      "procedural": {
-        "entries": 151,
-        "slots": 288
-      },
       "exists": {
         "entries": 5696,
         "slots": 6307
       },
+      "procedural": {
+        "entries": 156,
+        "slots": 328
+      },
       "missing": {
-        "entries": 91,
-        "slots": 96
+        "entries": 86,
+        "slots": 86
       }
     },
     "sheets": {
@@ -116,10 +116,6 @@
       "humanoid_parts": {
         "used": 963,
         "capacity": 1024
-      },
-      "livestock_planned": {
-        "used": 10,
-        "capacity": 16
       },
       "offworld_buildings": {
         "used": 18,
@@ -160,6 +156,10 @@
       "wildlife": {
         "used": 56,
         "capacity": 56
+      },
+      "livestock": {
+        "used": 40,
+        "capacity": 40
       }
     }
   },
@@ -300,19 +300,19 @@
       "note": "Body/outfit 0..768 (192 outfits x 4 walk frames), heads 768..788, hair 788..800, tools 800..928, hats 928..940, age/garment/disaster 940..963."
     },
     {
-      "name": "livestock_planned",
+      "name": "livestock",
       "cell": [
-        18,
+        20,
         16
       ],
-      "cols": 4,
-      "rows": 4,
-      "capacity": 16,
-      "used": 10,
-      "free": 6,
-      "status": "planned",
-      "texture": "livestock_planned",
-      "note": "Five LivestockKind species x two walk frames; no pixel art yet."
+      "cols": 8,
+      "rows": 5,
+      "capacity": 40,
+      "used": 40,
+      "free": 0,
+      "status": "exists",
+      "texture": "packed_livestock",
+      "note": "Packed 5 livestock kinds x 2 ages x 4 walk frames; cell = kind_index * 8 + age * 4 + frame."
     },
     {
       "name": "offworld_buildings",
@@ -4599,71 +4599,71 @@
       "id": "animal/livestock/cattle",
       "category": "animal",
       "size": [
-        18,
+        20,
         16
       ],
-      "frames": 2,
-      "sheet": "livestock_planned",
+      "frames": 8,
+      "sheet": "livestock",
       "atlas_index": 0,
-      "status": "missing",
-      "source": "src/sim/agriculture.rs::LivestockKind",
-      "notes": "LivestockKind::cattle; two frames; herd animals are not drawn as sprites yet"
+      "status": "procedural",
+      "source": "src/ui/livestock_sprites.rs::make_livestock_sprite",
+      "notes": "LivestockKind::Cattle; adult + young x four walk frames; packed_livestock"
     },
     {
       "id": "animal/livestock/sheep",
       "category": "animal",
       "size": [
-        18,
+        20,
         16
       ],
-      "frames": 2,
-      "sheet": "livestock_planned",
-      "atlas_index": 2,
-      "status": "missing",
-      "source": "src/sim/agriculture.rs::LivestockKind",
-      "notes": "LivestockKind::sheep; two frames; herd animals are not drawn as sprites yet"
+      "frames": 8,
+      "sheet": "livestock",
+      "atlas_index": 8,
+      "status": "procedural",
+      "source": "src/ui/livestock_sprites.rs::make_livestock_sprite",
+      "notes": "LivestockKind::Sheep; adult + young x four walk frames; packed_livestock"
     },
     {
       "id": "animal/livestock/goat",
       "category": "animal",
       "size": [
-        18,
+        20,
         16
       ],
-      "frames": 2,
-      "sheet": "livestock_planned",
-      "atlas_index": 4,
-      "status": "missing",
-      "source": "src/sim/agriculture.rs::LivestockKind",
-      "notes": "LivestockKind::goat; two frames; herd animals are not drawn as sprites yet"
+      "frames": 8,
+      "sheet": "livestock",
+      "atlas_index": 16,
+      "status": "procedural",
+      "source": "src/ui/livestock_sprites.rs::make_livestock_sprite",
+      "notes": "LivestockKind::Goat; adult + young x four walk frames; packed_livestock"
     },
     {
       "id": "animal/livestock/pig",
       "category": "animal",
       "size": [
-        18,
+        20,
         16
       ],
-      "frames": 2,
-      "sheet": "livestock_planned",
-      "atlas_index": 6,
-      "status": "missing",
-      "source": "src/sim/agriculture.rs::LivestockKind",
-      "notes": "LivestockKind::pig; two frames; herd animals are not drawn as sprites yet"
+      "frames": 8,
+      "sheet": "livestock",
+      "atlas_index": 24,
+      "status": "procedural",
+      "source": "src/ui/livestock_sprites.rs::make_livestock_sprite",
+      "notes": "LivestockKind::Pig; adult + young x four walk frames; packed_livestock"
     },
     {
       "id": "animal/livestock/chicken",
       "category": "animal",
       "size": [
-        18,
+        20,
         16
       ],
-      "frames": 2,
-      "sheet": "livestock_planned",
-      "atlas_index": 8,
-      "status": "missing",
-      "source": "src/sim/agriculture.rs::LivestockKind",
-      "notes": "LivestockKind::chicken; two frames; herd animals are not drawn as sprites yet"
+      "frames": 8,
+      "sheet": "livestock",
+      "atlas_index": 32,
+      "status": "procedural",
+      "source": "src/ui/livestock_sprites.rs::make_livestock_sprite",
+      "notes": "LivestockKind::Chicken; adult + young x four walk frames; packed_livestock"
     },
     {
       "id": "building/hearth/hide/timberland/humble",

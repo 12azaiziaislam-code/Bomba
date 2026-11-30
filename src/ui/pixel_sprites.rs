@@ -1,5 +1,6 @@
 use crate::sim::civilization::{BuildingKind, CitizenRole, CultureStyle, TechEra};
 use crate::sim::fauna::Species;
+use crate::ui::livestock_sprites::LivestockAtlas;
 use crate::ui::outfit_variants::{
     AgeStage, ClimateBand, DisasterOverlay, OutfitVariant, Season, AGE_VARIANT_FRAMES,
     DISASTER_VARIANT_FRAMES, GARMENT_VARIANT_FRAMES,
@@ -1783,6 +1784,10 @@ pub struct SpriteAtlas {
     /// Ruins (kind x material x tone x cause x decay) plus standalone remnants
     /// (graves, bundles, tipped cart, plague warnings) in one 32 x 32 sheet.
     pub remnants: SpriteSheet,
+
+    /// Five domestic livestock kinds x adult/young x four walk frames, packed
+    /// into one 160 x 80 texture. Built once with the rest of the sprite atlas.
+    pub livestock: LivestockAtlas,
 }
 
 impl SpriteAtlas {
@@ -1954,6 +1959,7 @@ impl SpriteAtlas {
         let fire = build_fire_sheet(ctx);
 
         let remnants = build_remnant_sheet(ctx, outline);
+        let livestock = LivestockAtlas::build(ctx);
 
         Self {
             wildlife,
@@ -1973,6 +1979,7 @@ impl SpriteAtlas {
             ground_details,
             fire,
             remnants,
+            livestock,
         }
     }
 
