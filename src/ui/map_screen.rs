@@ -400,10 +400,21 @@ struct OreDot {
     richness: f32,
 }
 
+/// Round road joint: turns, T-junctions, crossroads and dead ends get a dab
+/// of surface so the strategic map does not read as rectangles made of
+/// one-pixel threads.
+#[derive(Clone, Copy, Debug)]
+struct RoadNode {
+    x: f32,
+    y: f32,
+    radius: f32,
+}
+
 #[derive(Default)]
 struct GeometryCache {
     water: Vec<Segment>,
     roads: Vec<Segment>,
+    road_nodes: Vec<RoadNode>,
     bridges: Vec<(f32, f32)>,
     ore: Vec<OreDot>,
 }
@@ -412,6 +423,7 @@ impl GeometryCache {
     fn build(planet: &Planet) -> Self {
         let mut water = Vec::new();
         let mut roads = Vec::new();
+        let mut road_nodes = Vec::new();
         let mut bridges = Vec::new();
 
         // Horizontal runs are cheap polylines: one segment per contiguous run
@@ -494,6 +506,39 @@ impl GeometryCache {
             }
         }
 
+        // Rounded road joints from the derived 15-mask autotile. Only
+        // non-straight tiles need a node, and the list is bounded so a huge
+        // road network can never balloon the strategic draw.
+        const ROAD_NODE_CAP: usize = 4_096;
+        'tiles: for y in 0..GRID_H {
+            for x in 0..GRID_W {
+                let idx = y * GRID_W + x;
+                if planet.road[idx] < ROAD_TILE_MIN {
+                    continue;
+                }
+                let surface = crate::sim::planet::RoadSurface::from_u8(planet.road_surface[idx]);
+                let art = crate::sim::terrain_autotile::road_autotile_at(
+                    planet, x, y, surface,
+                );
+                let tile = art.tile;
+                if !(tile.is_turn()
+                    || tile.is_t_junction()
+                    || tile.is_crossroads()
+                    || tile.is_dead_end())
+                {
+                    continue;
+                }
+                road_nodes.push(RoadNode {
+                    x: x as f32 + 0.5,
+                    y: y as f32 + 0.5,
+                    radius: (art.surface.width_tiles() * 0.30).clamp(0.5, 1.8),
+                });
+                if road_nodes.len() >= ROAD_NODE_CAP {
+                    break 'tiles;
+                }
+            }
+        }
+
         // Crossings are sparse and always worth a dedicated marker.
         for (idx, &kind) in planet.crossing.iter().enumerate() {
             let crossing = CrossingKind::from_u8(kind);
@@ -524,6 +569,7 @@ impl GeometryCache {
         Self {
             water,
             roads,
+            road_nodes,
             bridges,
             ore,
         }
@@ -876,6 +922,21 @@ impl MapScreen {
                 continue;
             }
             painter.line_segment([a, b], stroke);
+        }
+        // Round the joints so bends and junctions read as a worn path rather
+        // than overlapping rectangles. Radius follows the road surface class.
+        let node_colour = Color32::from_rgba_unmultiplied(222, 196, 146, 210);
+        for node in &self.geometry.road_nodes {
+            let p = world_to_screen(
+                Vec2::new(node.x, node.y),
+                self.camera.center,
+                zoom,
+                rect.center(),
+            );
+            let r = (node.radius * zoom).clamp(0.8, 4.5);
+            if rect.contains(p) {
+                painter.circle_filled(p, r, node_colour);
+            }
         }
         let bridge_r = (zoom * 0.55).clamp(1.2, 3.2);
         for &(x, y) in &self.geometry.bridges {
@@ -1811,6 +1872,41 @@ mod tests {
         let kept = cull_labels(&reversed, viewport, 0.0);
         assert!(kept.contains(&2));
         assert!(!kept.contains(&1));
+    }
+
+    #[test]
+    fn road_geometry_rounds_junctions_and_stays_bounded() {
+        let mut planet = Planet::flat_test();
+        let strength = crate::sim::planet::RoadSurface::Paved.strength();
+        for x in 95..106 {
+            let idx = 100 * GRID_W + x;
+            planet.road[idx] = strength;
+            planet.road_surface[idx] = crate::sim::planet::RoadSurface::Paved as u8;
+        }
+        for y in 95..106 {
+            let idx = y * GRID_W + 100;
+            planet.road[idx] = strength;
+            planet.road_surface[idx] = crate::sim::planet::RoadSurface::Paved as u8;
+        }
+        let cache = GeometryCache::build(&planet);
+        assert!(!cache.road_nodes.is_empty());
+        assert!(cache.road_nodes.len() <= 4_096);
+        // The crossroads centre gets a round joint; a straight run does not.
+        assert!(cache
+            .road_nodes
+            .iter()
+            .any(|n| (n.x - 100.5).abs() < 1e-4 && (n.y - 100.5).abs() < 1e-4));
+        assert!(!cache
+            .road_nodes
+            .iter()
+            .any(|n| (n.x - 97.5).abs() < 1e-4 && (n.y - 100.5).abs() < 1e-4));
+
+        // Rebuilding from the same planet is byte-for-byte deterministic.
+        let again = GeometryCache::build(&planet);
+        assert_eq!(cache.road_nodes.len(), again.road_nodes.len());
+        for (a, b) in cache.road_nodes.iter().zip(again.road_nodes.iter()) {
+            assert_eq!((a.x, a.y, a.radius), (b.x, b.y, b.radius));
+        }
     }
 
     #[test]
