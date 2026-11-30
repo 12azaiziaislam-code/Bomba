@@ -72,12 +72,12 @@
         "slots": 6307
       },
       "procedural": {
-        "entries": 156,
-        "slots": 328
+        "entries": 239,
+        "slots": 411
       },
       "missing": {
-        "entries": 86,
-        "slots": 86
+        "entries": 3,
+        "slots": 3
       }
     },
     "sheets": {
@@ -116,6 +116,10 @@
       "humanoid_parts": {
         "used": 963,
         "capacity": 1024
+      },
+      "livestock": {
+        "used": 40,
+        "capacity": 40
       },
       "offworld_buildings": {
         "used": 18,
@@ -156,10 +160,6 @@
       "wildlife": {
         "used": 56,
         "capacity": 56
-      },
-      "livestock": {
-        "used": 40,
-        "capacity": 40
       }
     }
   },
@@ -81437,9 +81437,9 @@
       "frames": 1,
       "sheet": "ui_icons_planned",
       "atlas_index": 0,
-      "status": "missing",
-      "source": "src/ui/mod.rs::ViewMode",
-      "notes": "16x16 pixel icon for view/solar_system; currently a text glyph or absent"
+      "status": "procedural",
+      "source": "src/ui/icon_atlas.rs::render_icon",
+      "notes": "icon_atlas ui/view/solar_system (texture ui_icon_ui_view_solar_system); family=view; ui_icons_planned[0]; 16x16 procedural glyph"
     },
     {
       "id": "ui/view/earth_surface",
@@ -81451,9 +81451,9 @@
       "frames": 1,
       "sheet": "ui_icons_planned",
       "atlas_index": 1,
-      "status": "missing",
-      "source": "src/ui/mod.rs::ViewMode",
-      "notes": "16x16 pixel icon for view/earth_surface; currently a text glyph or absent"
+      "status": "procedural",
+      "source": "src/ui/icon_atlas.rs::render_icon",
+      "notes": "icon_atlas ui/view/earth_surface (texture ui_icon_ui_view_earth_surface); family=view; ui_icons_planned[1]; 16x16 procedural glyph"
     },
     {
       "id": "ui/view/body_surface",
@@ -81465,9 +81465,9 @@
       "frames": 1,
       "sheet": "ui_icons_planned",
       "atlas_index": 2,
-      "status": "missing",
-      "source": "src/ui/mod.rs::ViewMode",
-      "notes": "16x16 pixel icon for view/body_surface; currently a text glyph or absent"
+      "status": "procedural",
+      "source": "src/ui/icon_atlas.rs::render_icon",
+      "notes": "icon_atlas ui/view/body_surface (texture ui_icon_ui_view_body_surface); family=view; ui_icons_planned[2]; 16x16 procedural glyph"
     },
     {
       "id": "ui/view/tech_tree",
@@ -81479,9 +81479,9 @@
       "frames": 1,
       "sheet": "ui_icons_planned",
       "atlas_index": 3,
-      "status": "missing",
-      "source": "src/ui/mod.rs::ViewMode",
-      "notes": "16x16 pixel icon for view/tech_tree; currently a text glyph or absent"
+      "status": "procedural",
+      "source": "src/ui/icon_atlas.rs::render_icon",
+      "notes": "icon_atlas ui/view/tech_tree (texture ui_icon_ui_view_tech_tree); family=view; ui_icons_planned[3]; 16x16 procedural glyph"
     },
     {
       "id": "ui/inspector/entity",
@@ -81493,9 +81493,9 @@
       "frames": 1,
       "sheet": "ui_icons_planned",
       "atlas_index": 4,
-      "status": "missing",
-      "source": "src/ui/mod.rs::InspectorTab",
-      "notes": "16x16 pixel icon for inspector/entity; currently a text glyph or absent"
+      "status": "procedural",
+      "source": "src/ui/icon_atlas.rs::render_icon",
+      "notes": "icon_atlas ui/inspector/entity (texture ui_icon_ui_inspector_entity); family=inspector; ui_icons_planned[4]; 16x16 procedural glyph"
     },
     {
       "id": "ui/inspector/language",
@@ -81507,9 +81507,9 @@
       "frames": 1,
       "sheet": "ui_icons_planned",
       "atlas_index": 5,
-      "status": "missing",
-      "source": "src/ui/mod.rs::InspectorTab",
-      "notes": "16x16 pixel icon for inspector/language; currently a text glyph or absent"
+      "status": "procedural",
+      "source": "src/ui/icon_atlas.rs::render_icon",
+      "notes": "icon_atlas ui/inspector/language (texture ui_icon_ui_inspector_language); family=inspector; ui_icons_planned[5]; 16x16 procedural glyph"
     },
     {
       "id": "ui/inspector/civilization",
@@ -81521,9 +81521,9 @@
       "frames": 1,
       "sheet": "ui_icons_planned",
       "atlas_index": 6,
-      "status": "missing",
-      "source": "src/ui/mod.rs::InspectorTab",
-      "notes": "16x16 pixel icon for inspector/civilization; currently a text glyph or absent"
+      "status": "procedural",
+      "source": "src/ui/icon_atlas.rs::render_icon",
+      "notes": "icon_atlas ui/inspector/civilization (texture ui_icon_ui_inspector_civilization); family=inspector; ui_icons_planned[6]; 16x16 procedural glyph"
     },
     {
       "id": "ui/inspector/tech",
@@ -81535,9 +81535,9 @@
       "frames": 1,
       "sheet": "ui_icons_planned",
       "atlas_index": 7,
-      "status": "missing",
-      "source": "src/ui/mod.rs::InspectorTab",
-      "notes": "16x16 pixel icon for inspector/tech; currently a text glyph or absent"
+      "status": "procedural",
+      "source": "src/ui/icon_atlas.rs::render_icon",
+      "notes": "icon_atlas ui/inspector/tech (texture ui_icon_ui_inspector_tech); family=inspector; ui_icons_planned[7]; 16x16 procedural glyph"
     },
     {
       "id": "ui/inspector/space",
@@ -81549,9 +81549,9 @@
       "frames": 1,
       "sheet": "ui_icons_planned",
       "atlas_index": 8,
-      "status": "missing",
-      "source": "src/ui/mod.rs::InspectorTab",
-      "notes": "16x16 pixel icon for inspector/space; currently a text glyph or absent"
+      "status": "procedural",
+      "source": "src/ui/icon_atlas.rs::render_icon",
+      "notes": "icon_atlas ui/inspector/space (texture ui_icon_ui_inspector_space); family=inspector; ui_icons_planned[8]; 16x16 procedural glyph"
     },
     {
       "id": "ui/inspector/events",
@@ -81563,9 +81563,9 @@
       "frames": 1,
       "sheet": "ui_icons_planned",
       "atlas_index": 9,
-      "status": "missing",
-      "source": "src/ui/mod.rs::InspectorTab",
-      "notes": "16x16 pixel icon for inspector/events; currently a text glyph or absent"
+      "status": "procedural",
+      "source": "src/ui/icon_atlas.rs::render_icon",
+      "notes": "icon_atlas ui/inspector/events (texture ui_icon_ui_inspector_events); family=inspector; ui_icons_planned[9]; 16x16 procedural glyph"
     },
     {
       "id": "ui/inspector/chronicle",
@@ -81577,9 +81577,9 @@
       "frames": 1,
       "sheet": "ui_icons_planned",
       "atlas_index": 10,
-      "status": "missing",
-      "source": "src/ui/mod.rs::InspectorTab",
-      "notes": "16x16 pixel icon for inspector/chronicle; currently a text glyph or absent"
+      "status": "procedural",
+      "source": "src/ui/icon_atlas.rs::render_icon",
+      "notes": "icon_atlas ui/inspector/chronicle (texture ui_icon_ui_inspector_chronicle); family=inspector; ui_icons_planned[10]; 16x16 procedural glyph"
     },
     {
       "id": "ui/menu/new_world",
@@ -81591,9 +81591,9 @@
       "frames": 1,
       "sheet": "ui_icons_planned",
       "atlas_index": 11,
-      "status": "missing",
-      "source": "src/ui/mod.rs::MenuIcon",
-      "notes": "16x16 pixel icon for menu/new_world; currently a text glyph or absent"
+      "status": "procedural",
+      "source": "src/ui/icon_atlas.rs::render_icon",
+      "notes": "icon_atlas ui/menu/new_world (texture ui_icon_ui_menu_new_world); family=menu; ui_icons_planned[11]; 16x16 procedural glyph"
     },
     {
       "id": "ui/menu/continue",
@@ -81605,9 +81605,9 @@
       "frames": 1,
       "sheet": "ui_icons_planned",
       "atlas_index": 12,
-      "status": "missing",
-      "source": "src/ui/mod.rs::MenuIcon",
-      "notes": "16x16 pixel icon for menu/continue; currently a text glyph or absent"
+      "status": "procedural",
+      "source": "src/ui/icon_atlas.rs::render_icon",
+      "notes": "icon_atlas ui/menu/continue (texture ui_icon_ui_menu_continue); family=menu; ui_icons_planned[12]; 16x16 procedural glyph"
     },
     {
       "id": "ui/menu/save_slots",
@@ -81619,9 +81619,9 @@
       "frames": 1,
       "sheet": "ui_icons_planned",
       "atlas_index": 13,
-      "status": "missing",
-      "source": "src/ui/mod.rs::MenuIcon",
-      "notes": "16x16 pixel icon for menu/save_slots; currently a text glyph or absent"
+      "status": "procedural",
+      "source": "src/ui/icon_atlas.rs::render_icon",
+      "notes": "icon_atlas ui/menu/save_slots (texture ui_icon_ui_menu_save_slots); family=menu; ui_icons_planned[13]; 16x16 procedural glyph"
     },
     {
       "id": "ui/menu/settings",
@@ -81633,9 +81633,9 @@
       "frames": 1,
       "sheet": "ui_icons_planned",
       "atlas_index": 14,
-      "status": "missing",
-      "source": "src/ui/mod.rs::MenuIcon",
-      "notes": "16x16 pixel icon for menu/settings; currently a text glyph or absent"
+      "status": "procedural",
+      "source": "src/ui/icon_atlas.rs::render_icon",
+      "notes": "icon_atlas ui/menu/settings (texture ui_icon_ui_menu_settings); family=menu; ui_icons_planned[14]; 16x16 procedural glyph"
     },
     {
       "id": "ui/menu/exit",
@@ -81647,9 +81647,9 @@
       "frames": 1,
       "sheet": "ui_icons_planned",
       "atlas_index": 15,
-      "status": "missing",
-      "source": "src/ui/mod.rs::MenuIcon",
-      "notes": "16x16 pixel icon for menu/exit; currently a text glyph or absent"
+      "status": "procedural",
+      "source": "src/ui/icon_atlas.rs::render_icon",
+      "notes": "icon_atlas ui/menu/exit (texture ui_icon_ui_menu_exit); family=menu; ui_icons_planned[15]; 16x16 procedural glyph"
     },
     {
       "id": "ui/emote/alert",
@@ -81661,9 +81661,9 @@
       "frames": 1,
       "sheet": "ui_icons_planned",
       "atlas_index": 16,
-      "status": "missing",
-      "source": "src/ui/pixel_sprites.rs::ReactionEmote",
-      "notes": "16x16 pixel icon for emote/alert; currently a text glyph or absent"
+      "status": "procedural",
+      "source": "src/ui/icon_atlas.rs::render_icon",
+      "notes": "icon_atlas ui/emote/alert (texture ui_icon_ui_emote_alert); family=emote; ui_icons_planned[16]; 16x16 procedural glyph"
     },
     {
       "id": "ui/emote/discovery",
@@ -81675,9 +81675,9 @@
       "frames": 1,
       "sheet": "ui_icons_planned",
       "atlas_index": 17,
-      "status": "missing",
-      "source": "src/ui/pixel_sprites.rs::ReactionEmote",
-      "notes": "16x16 pixel icon for emote/discovery; currently a text glyph or absent"
+      "status": "procedural",
+      "source": "src/ui/icon_atlas.rs::render_icon",
+      "notes": "icon_atlas ui/emote/discovery (texture ui_icon_ui_emote_discovery); family=emote; ui_icons_planned[17]; 16x16 procedural glyph"
     },
     {
       "id": "ui/emote/love",
@@ -81689,9 +81689,9 @@
       "frames": 1,
       "sheet": "ui_icons_planned",
       "atlas_index": 18,
-      "status": "missing",
-      "source": "src/ui/pixel_sprites.rs::ReactionEmote",
-      "notes": "16x16 pixel icon for emote/love; currently a text glyph or absent"
+      "status": "procedural",
+      "source": "src/ui/icon_atlas.rs::render_icon",
+      "notes": "icon_atlas ui/emote/love (texture ui_icon_ui_emote_love); family=emote; ui_icons_planned[18]; 16x16 procedural glyph"
     },
     {
       "id": "ui/emote/build",
@@ -81703,9 +81703,9 @@
       "frames": 1,
       "sheet": "ui_icons_planned",
       "atlas_index": 19,
-      "status": "missing",
-      "source": "src/ui/pixel_sprites.rs::ReactionEmote",
-      "notes": "16x16 pixel icon for emote/build; currently a text glyph or absent"
+      "status": "procedural",
+      "source": "src/ui/icon_atlas.rs::render_icon",
+      "notes": "icon_atlas ui/emote/build (texture ui_icon_ui_emote_build); family=emote; ui_icons_planned[19]; 16x16 procedural glyph"
     },
     {
       "id": "ui/emote/sick",
@@ -81717,9 +81717,9 @@
       "frames": 1,
       "sheet": "ui_icons_planned",
       "atlas_index": 20,
-      "status": "missing",
-      "source": "src/ui/pixel_sprites.rs::ReactionEmote",
-      "notes": "16x16 pixel icon for emote/sick; currently a text glyph or absent"
+      "status": "procedural",
+      "source": "src/ui/icon_atlas.rs::render_icon",
+      "notes": "icon_atlas ui/emote/sick (texture ui_icon_ui_emote_sick); family=emote; ui_icons_planned[20]; 16x16 procedural glyph"
     },
     {
       "id": "ui/emote/harvest",
@@ -81731,9 +81731,9 @@
       "frames": 1,
       "sheet": "ui_icons_planned",
       "atlas_index": 21,
-      "status": "missing",
-      "source": "src/ui/pixel_sprites.rs::ReactionEmote",
-      "notes": "16x16 pixel icon for emote/harvest; currently a text glyph or absent"
+      "status": "procedural",
+      "source": "src/ui/icon_atlas.rs::render_icon",
+      "notes": "icon_atlas ui/emote/harvest (texture ui_icon_ui_emote_harvest); family=emote; ui_icons_planned[21]; 16x16 procedural glyph"
     },
     {
       "id": "ui/emote/trade",
@@ -81745,9 +81745,9 @@
       "frames": 1,
       "sheet": "ui_icons_planned",
       "atlas_index": 22,
-      "status": "missing",
-      "source": "src/ui/pixel_sprites.rs::ReactionEmote",
-      "notes": "16x16 pixel icon for emote/trade; currently a text glyph or absent"
+      "status": "procedural",
+      "source": "src/ui/icon_atlas.rs::render_icon",
+      "notes": "icon_atlas ui/emote/trade (texture ui_icon_ui_emote_trade); family=emote; ui_icons_planned[22]; 16x16 procedural glyph"
     },
     {
       "id": "ui/emote/study",
@@ -81759,9 +81759,9 @@
       "frames": 1,
       "sheet": "ui_icons_planned",
       "atlas_index": 23,
-      "status": "missing",
-      "source": "src/ui/pixel_sprites.rs::ReactionEmote",
-      "notes": "16x16 pixel icon for emote/study; currently a text glyph or absent"
+      "status": "procedural",
+      "source": "src/ui/icon_atlas.rs::render_icon",
+      "notes": "icon_atlas ui/emote/study (texture ui_icon_ui_emote_study); family=emote; ui_icons_planned[23]; 16x16 procedural glyph"
     },
     {
       "id": "ui/item_class/food",
@@ -81773,9 +81773,9 @@
       "frames": 1,
       "sheet": "ui_icons_planned",
       "atlas_index": 24,
-      "status": "missing",
-      "source": "src/sim/economy.rs::ItemClass",
-      "notes": "16x16 pixel icon for item_class/food; currently a text glyph or absent"
+      "status": "procedural",
+      "source": "src/ui/icon_atlas.rs::render_icon",
+      "notes": "icon_atlas ui/item_class/food (texture ui_icon_ui_item_class_food); family=item_class; ui_icons_planned[24]; 16x16 procedural glyph"
     },
     {
       "id": "ui/item_class/raw_material",
@@ -81787,9 +81787,9 @@
       "frames": 1,
       "sheet": "ui_icons_planned",
       "atlas_index": 25,
-      "status": "missing",
-      "source": "src/sim/economy.rs::ItemClass",
-      "notes": "16x16 pixel icon for item_class/raw_material; currently a text glyph or absent"
+      "status": "procedural",
+      "source": "src/ui/icon_atlas.rs::render_icon",
+      "notes": "icon_atlas ui/item_class/raw_material (texture ui_icon_ui_item_class_raw_material); family=item_class; ui_icons_planned[25]; 16x16 procedural glyph"
     },
     {
       "id": "ui/item_class/manufactured",
@@ -81801,9 +81801,9 @@
       "frames": 1,
       "sheet": "ui_icons_planned",
       "atlas_index": 26,
-      "status": "missing",
-      "source": "src/sim/economy.rs::ItemClass",
-      "notes": "16x16 pixel icon for item_class/manufactured; currently a text glyph or absent"
+      "status": "procedural",
+      "source": "src/ui/icon_atlas.rs::render_icon",
+      "notes": "icon_atlas ui/item_class/manufactured (texture ui_icon_ui_item_class_manufactured); family=item_class; ui_icons_planned[26]; 16x16 procedural glyph"
     },
     {
       "id": "ui/item_class/capital",
@@ -81815,9 +81815,9 @@
       "frames": 1,
       "sheet": "ui_icons_planned",
       "atlas_index": 27,
-      "status": "missing",
-      "source": "src/sim/economy.rs::ItemClass",
-      "notes": "16x16 pixel icon for item_class/capital; currently a text glyph or absent"
+      "status": "procedural",
+      "source": "src/ui/icon_atlas.rs::render_icon",
+      "notes": "icon_atlas ui/item_class/capital (texture ui_icon_ui_item_class_capital); family=item_class; ui_icons_planned[27]; 16x16 procedural glyph"
     },
     {
       "id": "ui/goods/food",
@@ -81829,9 +81829,9 @@
       "frames": 1,
       "sheet": "ui_icons_planned",
       "atlas_index": 28,
-      "status": "missing",
-      "source": "assets/data/goods.json",
-      "notes": "16x16 pixel icon for goods/food; currently a text glyph or absent"
+      "status": "procedural",
+      "source": "src/ui/icon_atlas.rs::render_icon",
+      "notes": "icon_atlas ui/goods/food (texture ui_icon_ui_goods_food); family=goods; ui_icons_planned[28]; 16x16 procedural glyph"
     },
     {
       "id": "ui/goods/wood",
@@ -81843,9 +81843,9 @@
       "frames": 1,
       "sheet": "ui_icons_planned",
       "atlas_index": 29,
-      "status": "missing",
-      "source": "assets/data/goods.json",
-      "notes": "16x16 pixel icon for goods/wood; currently a text glyph or absent"
+      "status": "procedural",
+      "source": "src/ui/icon_atlas.rs::render_icon",
+      "notes": "icon_atlas ui/goods/wood (texture ui_icon_ui_goods_wood); family=goods; ui_icons_planned[29]; 16x16 procedural glyph"
     },
     {
       "id": "ui/goods/ore",
@@ -81857,9 +81857,9 @@
       "frames": 1,
       "sheet": "ui_icons_planned",
       "atlas_index": 30,
-      "status": "missing",
-      "source": "assets/data/goods.json",
-      "notes": "16x16 pixel icon for goods/ore; currently a text glyph or absent"
+      "status": "procedural",
+      "source": "src/ui/icon_atlas.rs::render_icon",
+      "notes": "icon_atlas ui/goods/ore (texture ui_icon_ui_goods_ore); family=goods; ui_icons_planned[30]; 16x16 procedural glyph"
     },
     {
       "id": "ui/goods/goods",
@@ -81871,9 +81871,9 @@
       "frames": 1,
       "sheet": "ui_icons_planned",
       "atlas_index": 31,
-      "status": "missing",
-      "source": "assets/data/goods.json",
-      "notes": "16x16 pixel icon for goods/goods; currently a text glyph or absent"
+      "status": "procedural",
+      "source": "src/ui/icon_atlas.rs::render_icon",
+      "notes": "icon_atlas ui/goods/goods (texture ui_icon_ui_goods_goods); family=goods; ui_icons_planned[31]; 16x16 procedural glyph"
     },
     {
       "id": "ui/goods/tools",
@@ -81885,9 +81885,9 @@
       "frames": 1,
       "sheet": "ui_icons_planned",
       "atlas_index": 32,
-      "status": "missing",
-      "source": "assets/data/goods.json",
-      "notes": "16x16 pixel icon for goods/tools; currently a text glyph or absent"
+      "status": "procedural",
+      "source": "src/ui/icon_atlas.rs::render_icon",
+      "notes": "icon_atlas ui/goods/tools (texture ui_icon_ui_goods_tools); family=goods; ui_icons_planned[32]; 16x16 procedural glyph"
     },
     {
       "id": "ui/building/hearth",
@@ -81899,9 +81899,9 @@
       "frames": 1,
       "sheet": "ui_icons_planned",
       "atlas_index": 33,
-      "status": "missing",
-      "source": "src/sim/civilization.rs::BuildingKind::key",
-      "notes": "16x16 pixel icon for building/hearth; currently a text glyph or absent"
+      "status": "procedural",
+      "source": "src/ui/icon_atlas.rs::render_icon",
+      "notes": "icon_atlas ui/building/hearth (texture ui_icon_ui_building_hearth); family=building; ui_icons_planned[33]; 16x16 procedural glyph"
     },
     {
       "id": "ui/building/hut",
@@ -81913,9 +81913,9 @@
       "frames": 1,
       "sheet": "ui_icons_planned",
       "atlas_index": 34,
-      "status": "missing",
-      "source": "src/sim/civilization.rs::BuildingKind::key",
-      "notes": "16x16 pixel icon for building/hut; currently a text glyph or absent"
+      "status": "procedural",
+      "source": "src/ui/icon_atlas.rs::render_icon",
+      "notes": "icon_atlas ui/building/hut (texture ui_icon_ui_building_hut); family=building; ui_icons_planned[34]; 16x16 procedural glyph"
     },
     {
       "id": "ui/building/house",
@@ -81927,9 +81927,9 @@
       "frames": 1,
       "sheet": "ui_icons_planned",
       "atlas_index": 35,
-      "status": "missing",
-      "source": "src/sim/civilization.rs::BuildingKind::key",
-      "notes": "16x16 pixel icon for building/house; currently a text glyph or absent"
+      "status": "procedural",
+      "source": "src/ui/icon_atlas.rs::render_icon",
+      "notes": "icon_atlas ui/building/house (texture ui_icon_ui_building_house); family=building; ui_icons_planned[35]; 16x16 procedural glyph"
     },
     {
       "id": "ui/building/estate",
@@ -81941,9 +81941,9 @@
       "frames": 1,
       "sheet": "ui_icons_planned",
       "atlas_index": 36,
-      "status": "missing",
-      "source": "src/sim/civilization.rs::BuildingKind::key",
-      "notes": "16x16 pixel icon for building/estate; currently a text glyph or absent"
+      "status": "procedural",
+      "source": "src/ui/icon_atlas.rs::render_icon",
+      "notes": "icon_atlas ui/building/estate (texture ui_icon_ui_building_estate); family=building; ui_icons_planned[36]; 16x16 procedural glyph"
     },
     {
       "id": "ui/building/farm_plot",
@@ -81955,9 +81955,9 @@
       "frames": 1,
       "sheet": "ui_icons_planned",
       "atlas_index": 37,
-      "status": "missing",
-      "source": "src/sim/civilization.rs::BuildingKind::key",
-      "notes": "16x16 pixel icon for building/farm_plot; currently a text glyph or absent"
+      "status": "procedural",
+      "source": "src/ui/icon_atlas.rs::render_icon",
+      "notes": "icon_atlas ui/building/farm_plot (texture ui_icon_ui_building_farm_plot); family=building; ui_icons_planned[37]; 16x16 procedural glyph"
     },
     {
       "id": "ui/building/barn",
@@ -81969,9 +81969,9 @@
       "frames": 1,
       "sheet": "ui_icons_planned",
       "atlas_index": 38,
-      "status": "missing",
-      "source": "src/sim/civilization.rs::BuildingKind::key",
-      "notes": "16x16 pixel icon for building/barn; currently a text glyph or absent"
+      "status": "procedural",
+      "source": "src/ui/icon_atlas.rs::render_icon",
+      "notes": "icon_atlas ui/building/barn (texture ui_icon_ui_building_barn); family=building; ui_icons_planned[38]; 16x16 procedural glyph"
     },
     {
       "id": "ui/building/clinic",
@@ -81983,9 +81983,9 @@
       "frames": 1,
       "sheet": "ui_icons_planned",
       "atlas_index": 39,
-      "status": "missing",
-      "source": "src/sim/civilization.rs::BuildingKind::key",
-      "notes": "16x16 pixel icon for building/clinic; currently a text glyph or absent"
+      "status": "procedural",
+      "source": "src/ui/icon_atlas.rs::render_icon",
+      "notes": "icon_atlas ui/building/clinic (texture ui_icon_ui_building_clinic); family=building; ui_icons_planned[39]; 16x16 procedural glyph"
     },
     {
       "id": "ui/building/academy",
@@ -81997,9 +81997,9 @@
       "frames": 1,
       "sheet": "ui_icons_planned",
       "atlas_index": 40,
-      "status": "missing",
-      "source": "src/sim/civilization.rs::BuildingKind::key",
-      "notes": "16x16 pixel icon for building/academy; currently a text glyph or absent"
+      "status": "procedural",
+      "source": "src/ui/icon_atlas.rs::render_icon",
+      "notes": "icon_atlas ui/building/academy (texture ui_icon_ui_building_academy); family=building; ui_icons_planned[40]; 16x16 procedural glyph"
     },
     {
       "id": "ui/building/workshop",
@@ -82011,9 +82011,9 @@
       "frames": 1,
       "sheet": "ui_icons_planned",
       "atlas_index": 41,
-      "status": "missing",
-      "source": "src/sim/civilization.rs::BuildingKind::key",
-      "notes": "16x16 pixel icon for building/workshop; currently a text glyph or absent"
+      "status": "procedural",
+      "source": "src/ui/icon_atlas.rs::render_icon",
+      "notes": "icon_atlas ui/building/workshop (texture ui_icon_ui_building_workshop); family=building; ui_icons_planned[41]; 16x16 procedural glyph"
     },
     {
       "id": "ui/building/lab",
@@ -82025,9 +82025,9 @@
       "frames": 1,
       "sheet": "ui_icons_planned",
       "atlas_index": 42,
-      "status": "missing",
-      "source": "src/sim/civilization.rs::BuildingKind::key",
-      "notes": "16x16 pixel icon for building/lab; currently a text glyph or absent"
+      "status": "procedural",
+      "source": "src/ui/icon_atlas.rs::render_icon",
+      "notes": "icon_atlas ui/building/lab (texture ui_icon_ui_building_lab); family=building; ui_icons_planned[42]; 16x16 procedural glyph"
     },
     {
       "id": "ui/building/market",
@@ -82039,9 +82039,9 @@
       "frames": 1,
       "sheet": "ui_icons_planned",
       "atlas_index": 43,
-      "status": "missing",
-      "source": "src/sim/civilization.rs::BuildingKind::key",
-      "notes": "16x16 pixel icon for building/market; currently a text glyph or absent"
+      "status": "procedural",
+      "source": "src/ui/icon_atlas.rs::render_icon",
+      "notes": "icon_atlas ui/building/market (texture ui_icon_ui_building_market); family=building; ui_icons_planned[43]; 16x16 procedural glyph"
     },
     {
       "id": "ui/building/launchpad",
@@ -82053,9 +82053,9 @@
       "frames": 1,
       "sheet": "ui_icons_planned",
       "atlas_index": 44,
-      "status": "missing",
-      "source": "src/sim/civilization.rs::BuildingKind::key",
-      "notes": "16x16 pixel icon for building/launchpad; currently a text glyph or absent"
+      "status": "procedural",
+      "source": "src/ui/icon_atlas.rs::render_icon",
+      "notes": "icon_atlas ui/building/launchpad (texture ui_icon_ui_building_launchpad); family=building; ui_icons_planned[44]; 16x16 procedural glyph"
     },
     {
       "id": "ui/resource/iron",
@@ -82067,9 +82067,9 @@
       "frames": 1,
       "sheet": "ui_icons_planned",
       "atlas_index": 45,
-      "status": "missing",
-      "source": "src/sim/planetary_map.rs::ResourceKind",
-      "notes": "16x16 pixel icon for resource/iron; currently a text glyph or absent"
+      "status": "procedural",
+      "source": "src/ui/icon_atlas.rs::render_icon",
+      "notes": "icon_atlas ui/resource/iron (texture ui_icon_ui_resource_iron); family=resource; ui_icons_planned[45]; 16x16 procedural glyph"
     },
     {
       "id": "ui/resource/silicates",
@@ -82081,9 +82081,9 @@
       "frames": 1,
       "sheet": "ui_icons_planned",
       "atlas_index": 46,
-      "status": "missing",
-      "source": "src/sim/planetary_map.rs::ResourceKind",
-      "notes": "16x16 pixel icon for resource/silicates; currently a text glyph or absent"
+      "status": "procedural",
+      "source": "src/ui/icon_atlas.rs::render_icon",
+      "notes": "icon_atlas ui/resource/silicates (texture ui_icon_ui_resource_silicates); family=resource; ui_icons_planned[46]; 16x16 procedural glyph"
     },
     {
       "id": "ui/resource/water_ice",
@@ -82095,9 +82095,9 @@
       "frames": 1,
       "sheet": "ui_icons_planned",
       "atlas_index": 47,
-      "status": "missing",
-      "source": "src/sim/planetary_map.rs::ResourceKind",
-      "notes": "16x16 pixel icon for resource/water_ice; currently a text glyph or absent"
+      "status": "procedural",
+      "source": "src/ui/icon_atlas.rs::render_icon",
+      "notes": "icon_atlas ui/resource/water_ice (texture ui_icon_ui_resource_water_ice); family=resource; ui_icons_planned[47]; 16x16 procedural glyph"
     },
     {
       "id": "ui/resource/carbon",
@@ -82109,9 +82109,9 @@
       "frames": 1,
       "sheet": "ui_icons_planned",
       "atlas_index": 48,
-      "status": "missing",
-      "source": "src/sim/planetary_map.rs::ResourceKind",
-      "notes": "16x16 pixel icon for resource/carbon; currently a text glyph or absent"
+      "status": "procedural",
+      "source": "src/ui/icon_atlas.rs::render_icon",
+      "notes": "icon_atlas ui/resource/carbon (texture ui_icon_ui_resource_carbon); family=resource; ui_icons_planned[48]; 16x16 procedural glyph"
     },
     {
       "id": "ui/resource/rare_metals",
@@ -82123,9 +82123,9 @@
       "frames": 1,
       "sheet": "ui_icons_planned",
       "atlas_index": 49,
-      "status": "missing",
-      "source": "src/sim/planetary_map.rs::ResourceKind",
-      "notes": "16x16 pixel icon for resource/rare_metals; currently a text glyph or absent"
+      "status": "procedural",
+      "source": "src/ui/icon_atlas.rs::render_icon",
+      "notes": "icon_atlas ui/resource/rare_metals (texture ui_icon_ui_resource_rare_metals); family=resource; ui_icons_planned[49]; 16x16 procedural glyph"
     },
     {
       "id": "ui/resource/helium3",
@@ -82137,9 +82137,9 @@
       "frames": 1,
       "sheet": "ui_icons_planned",
       "atlas_index": 50,
-      "status": "missing",
-      "source": "src/sim/planetary_map.rs::ResourceKind",
-      "notes": "16x16 pixel icon for resource/helium3; currently a text glyph or absent"
+      "status": "procedural",
+      "source": "src/ui/icon_atlas.rs::render_icon",
+      "notes": "icon_atlas ui/resource/helium3 (texture ui_icon_ui_resource_helium3); family=resource; ui_icons_planned[50]; 16x16 procedural glyph"
     },
     {
       "id": "ui/resource/hydrogen",
@@ -82151,9 +82151,9 @@
       "frames": 1,
       "sheet": "ui_icons_planned",
       "atlas_index": 51,
-      "status": "missing",
-      "source": "src/sim/planetary_map.rs::ResourceKind",
-      "notes": "16x16 pixel icon for resource/hydrogen; currently a text glyph or absent"
+      "status": "procedural",
+      "source": "src/ui/icon_atlas.rs::render_icon",
+      "notes": "icon_atlas ui/resource/hydrogen (texture ui_icon_ui_resource_hydrogen); family=resource; ui_icons_planned[51]; 16x16 procedural glyph"
     },
     {
       "id": "ui/resource/sulfur",
@@ -82165,9 +82165,9 @@
       "frames": 1,
       "sheet": "ui_icons_planned",
       "atlas_index": 52,
-      "status": "missing",
-      "source": "src/sim/planetary_map.rs::ResourceKind",
-      "notes": "16x16 pixel icon for resource/sulfur; currently a text glyph or absent"
+      "status": "procedural",
+      "source": "src/ui/icon_atlas.rs::render_icon",
+      "notes": "icon_atlas ui/resource/sulfur (texture ui_icon_ui_resource_sulfur); family=resource; ui_icons_planned[52]; 16x16 procedural glyph"
     },
     {
       "id": "ui/resource/organics",
@@ -82179,9 +82179,9 @@
       "frames": 1,
       "sheet": "ui_icons_planned",
       "atlas_index": 53,
-      "status": "missing",
-      "source": "src/sim/planetary_map.rs::ResourceKind",
-      "notes": "16x16 pixel icon for resource/organics; currently a text glyph or absent"
+      "status": "procedural",
+      "source": "src/ui/icon_atlas.rs::render_icon",
+      "notes": "icon_atlas ui/resource/organics (texture ui_icon_ui_resource_organics); family=resource; ui_icons_planned[53]; 16x16 procedural glyph"
     },
     {
       "id": "ui/resource/uranium",
@@ -82193,9 +82193,9 @@
       "frames": 1,
       "sheet": "ui_icons_planned",
       "atlas_index": 54,
-      "status": "missing",
-      "source": "src/sim/planetary_map.rs::ResourceKind",
-      "notes": "16x16 pixel icon for resource/uranium; currently a text glyph or absent"
+      "status": "procedural",
+      "source": "src/ui/icon_atlas.rs::render_icon",
+      "notes": "icon_atlas ui/resource/uranium (texture ui_icon_ui_resource_uranium); family=resource; ui_icons_planned[54]; 16x16 procedural glyph"
     },
     {
       "id": "ui/hud/play",
@@ -82207,9 +82207,9 @@
       "frames": 1,
       "sheet": "ui_icons_planned",
       "atlas_index": 55,
-      "status": "missing",
-      "source": "src/ui/theme.rs::icon_button",
-      "notes": "16x16 pixel icon for hud/play; currently a text glyph or absent"
+      "status": "procedural",
+      "source": "src/ui/icon_atlas.rs::render_icon",
+      "notes": "icon_atlas ui/hud/play (texture ui_icon_ui_hud_play); family=hud; ui_icons_planned[55]; 16x16 procedural glyph"
     },
     {
       "id": "ui/hud/pause",
@@ -82221,9 +82221,9 @@
       "frames": 1,
       "sheet": "ui_icons_planned",
       "atlas_index": 56,
-      "status": "missing",
-      "source": "src/ui/theme.rs::icon_button",
-      "notes": "16x16 pixel icon for hud/pause; currently a text glyph or absent"
+      "status": "procedural",
+      "source": "src/ui/icon_atlas.rs::render_icon",
+      "notes": "icon_atlas ui/hud/pause (texture ui_icon_ui_hud_pause); family=hud; ui_icons_planned[56]; 16x16 procedural glyph"
     },
     {
       "id": "ui/hud/speed_1",
@@ -82235,9 +82235,9 @@
       "frames": 1,
       "sheet": "ui_icons_planned",
       "atlas_index": 57,
-      "status": "missing",
-      "source": "src/ui/theme.rs::icon_button",
-      "notes": "16x16 pixel icon for hud/speed_1; currently a text glyph or absent"
+      "status": "procedural",
+      "source": "src/ui/icon_atlas.rs::render_icon",
+      "notes": "icon_atlas ui/hud/speed_1 (texture ui_icon_ui_hud_speed_1); family=hud; ui_icons_planned[57]; 16x16 procedural glyph"
     },
     {
       "id": "ui/hud/speed_2",
@@ -82249,9 +82249,9 @@
       "frames": 1,
       "sheet": "ui_icons_planned",
       "atlas_index": 58,
-      "status": "missing",
-      "source": "src/ui/theme.rs::icon_button",
-      "notes": "16x16 pixel icon for hud/speed_2; currently a text glyph or absent"
+      "status": "procedural",
+      "source": "src/ui/icon_atlas.rs::render_icon",
+      "notes": "icon_atlas ui/hud/speed_2 (texture ui_icon_ui_hud_speed_2); family=hud; ui_icons_planned[58]; 16x16 procedural glyph"
     },
     {
       "id": "ui/hud/speed_3",
@@ -82263,9 +82263,9 @@
       "frames": 1,
       "sheet": "ui_icons_planned",
       "atlas_index": 59,
-      "status": "missing",
-      "source": "src/ui/theme.rs::icon_button",
-      "notes": "16x16 pixel icon for hud/speed_3; currently a text glyph or absent"
+      "status": "procedural",
+      "source": "src/ui/icon_atlas.rs::render_icon",
+      "notes": "icon_atlas ui/hud/speed_3 (texture ui_icon_ui_hud_speed_3); family=hud; ui_icons_planned[59]; 16x16 procedural glyph"
     },
     {
       "id": "ui/hud/zoom_in",
@@ -82277,9 +82277,9 @@
       "frames": 1,
       "sheet": "ui_icons_planned",
       "atlas_index": 60,
-      "status": "missing",
-      "source": "src/ui/theme.rs::icon_button",
-      "notes": "16x16 pixel icon for hud/zoom_in; currently a text glyph or absent"
+      "status": "procedural",
+      "source": "src/ui/icon_atlas.rs::render_icon",
+      "notes": "icon_atlas ui/hud/zoom_in (texture ui_icon_ui_hud_zoom_in); family=hud; ui_icons_planned[60]; 16x16 procedural glyph"
     },
     {
       "id": "ui/hud/zoom_out",
@@ -82291,9 +82291,9 @@
       "frames": 1,
       "sheet": "ui_icons_planned",
       "atlas_index": 61,
-      "status": "missing",
-      "source": "src/ui/theme.rs::icon_button",
-      "notes": "16x16 pixel icon for hud/zoom_out; currently a text glyph or absent"
+      "status": "procedural",
+      "source": "src/ui/icon_atlas.rs::render_icon",
+      "notes": "icon_atlas ui/hud/zoom_out (texture ui_icon_ui_hud_zoom_out); family=hud; ui_icons_planned[61]; 16x16 procedural glyph"
     },
     {
       "id": "ui/hud/map",
@@ -82305,9 +82305,9 @@
       "frames": 1,
       "sheet": "ui_icons_planned",
       "atlas_index": 62,
-      "status": "missing",
-      "source": "src/ui/theme.rs::icon_button",
-      "notes": "16x16 pixel icon for hud/map; currently a text glyph or absent"
+      "status": "procedural",
+      "source": "src/ui/icon_atlas.rs::render_icon",
+      "notes": "icon_atlas ui/hud/map (texture ui_icon_ui_hud_map); family=hud; ui_icons_planned[62]; 16x16 procedural glyph"
     },
     {
       "id": "ui/hud/save",
@@ -82319,9 +82319,9 @@
       "frames": 1,
       "sheet": "ui_icons_planned",
       "atlas_index": 63,
-      "status": "missing",
-      "source": "src/ui/theme.rs::icon_button",
-      "notes": "16x16 pixel icon for hud/save; currently a text glyph or absent"
+      "status": "procedural",
+      "source": "src/ui/icon_atlas.rs::render_icon",
+      "notes": "icon_atlas ui/hud/save (texture ui_icon_ui_hud_save); family=hud; ui_icons_planned[63]; 16x16 procedural glyph"
     },
     {
       "id": "ui/hud/load",
@@ -82333,9 +82333,9 @@
       "frames": 1,
       "sheet": "ui_icons_planned",
       "atlas_index": 64,
-      "status": "missing",
-      "source": "src/ui/theme.rs::icon_button",
-      "notes": "16x16 pixel icon for hud/load; currently a text glyph or absent"
+      "status": "procedural",
+      "source": "src/ui/icon_atlas.rs::render_icon",
+      "notes": "icon_atlas ui/hud/load (texture ui_icon_ui_hud_load); family=hud; ui_icons_planned[64]; 16x16 procedural glyph"
     },
     {
       "id": "space/planet/planet_0",
@@ -82887,183 +82887,183 @@
       "id": "space/building/landing_pad",
       "category": "space",
       "size": [
-        32,
-        32
+        20,
+        20
       ],
       "frames": 1,
       "sheet": "offworld_buildings",
       "atlas_index": 0,
-      "status": "missing",
-      "source": "src/sim/space.rs::OffworldBldKind",
-      "notes": "OffworldBldKind::landing_pad; colony structure art not authored"
+      "status": "procedural",
+      "source": "src/ui/space_icons.rs::draw_icon",
+      "notes": "space_icons LandingPad id space/building/landing_pad; family=building; offworld_buildings[0]; 20x20 cell"
     },
     {
       "id": "space/building/biodome",
       "category": "space",
       "size": [
-        32,
-        32
+        20,
+        20
       ],
       "frames": 1,
       "sheet": "offworld_buildings",
       "atlas_index": 1,
-      "status": "missing",
-      "source": "src/sim/space.rs::OffworldBldKind",
-      "notes": "OffworldBldKind::biodome; colony structure art not authored"
+      "status": "procedural",
+      "source": "src/ui/space_icons.rs::draw_icon",
+      "notes": "space_icons Biodome id space/building/biodome; family=building; offworld_buildings[1]; 20x20 cell"
     },
     {
       "id": "space/building/terra_tower",
       "category": "space",
       "size": [
-        32,
-        32
+        20,
+        20
       ],
       "frames": 1,
       "sheet": "offworld_buildings",
       "atlas_index": 2,
-      "status": "missing",
-      "source": "src/sim/space.rs::OffworldBldKind",
-      "notes": "OffworldBldKind::terra_tower; colony structure art not authored"
+      "status": "procedural",
+      "source": "src/ui/space_icons.rs::draw_icon",
+      "notes": "space_icons TerraTower id space/building/terra_tower; family=building; offworld_buildings[2]; 20x20 cell"
     },
     {
       "id": "space/building/research_lab",
       "category": "space",
       "size": [
-        32,
-        32
+        20,
+        20
       ],
       "frames": 1,
       "sheet": "offworld_buildings",
       "atlas_index": 3,
-      "status": "missing",
-      "source": "src/sim/space.rs::OffworldBldKind",
-      "notes": "OffworldBldKind::research_lab; colony structure art not authored"
+      "status": "procedural",
+      "source": "src/ui/space_icons.rs::draw_icon",
+      "notes": "space_icons ResearchLab id space/building/research_lab; family=building; offworld_buildings[3]; 20x20 cell"
     },
     {
       "id": "space/colony/surface",
       "category": "space",
       "size": [
-        32,
-        32
+        20,
+        20
       ],
       "frames": 1,
       "sheet": "offworld_buildings",
       "atlas_index": 4,
-      "status": "missing",
-      "source": "src/sim/space.rs::ColonyKind",
-      "notes": "ColonyKind::surface; colony marker/badge art not authored"
+      "status": "procedural",
+      "source": "src/ui/space_icons.rs::draw_icon",
+      "notes": "space_icons ColonySurface id space/colony/surface; family=colony; offworld_buildings[4]; 20x20 cell"
     },
     {
       "id": "space/colony/aerostat",
       "category": "space",
       "size": [
-        32,
-        32
+        20,
+        20
       ],
       "frames": 1,
       "sheet": "offworld_buildings",
       "atlas_index": 5,
-      "status": "missing",
-      "source": "src/sim/space.rs::ColonyKind",
-      "notes": "ColonyKind::aerostat; colony marker/badge art not authored"
+      "status": "procedural",
+      "source": "src/ui/space_icons.rs::draw_icon",
+      "notes": "space_icons ColonyAerostat id space/colony/aerostat; family=colony; offworld_buildings[5]; 20x20 cell"
     },
     {
       "id": "space/colony/mining_outpost",
       "category": "space",
       "size": [
-        32,
-        32
+        20,
+        20
       ],
       "frames": 1,
       "sheet": "offworld_buildings",
       "atlas_index": 6,
-      "status": "missing",
-      "source": "src/sim/space.rs::ColonyKind",
-      "notes": "ColonyKind::mining_outpost; colony marker/badge art not authored"
+      "status": "procedural",
+      "source": "src/ui/space_icons.rs::draw_icon",
+      "notes": "space_icons ColonyMining id space/colony/mining_outpost; family=colony; offworld_buildings[6]; 20x20 cell"
     },
     {
       "id": "space/mission/moon_outpost",
       "category": "space",
       "size": [
-        32,
-        32
+        20,
+        20
       ],
       "frames": 1,
       "sheet": "offworld_buildings",
       "atlas_index": 7,
-      "status": "missing",
-      "source": "src/sim/space.rs::MissionKind",
-      "notes": "MissionKind::moon_outpost; mission icon not authored"
+      "status": "procedural",
+      "source": "src/ui/space_icons.rs::draw_icon",
+      "notes": "space_icons MissionMoonOutpost id space/mission/moon_outpost; family=mission; offworld_buildings[7]; 20x20 cell"
     },
     {
       "id": "space/mission/mars_colony",
       "category": "space",
       "size": [
-        32,
-        32
+        20,
+        20
       ],
       "frames": 1,
       "sheet": "offworld_buildings",
       "atlas_index": 8,
-      "status": "missing",
-      "source": "src/sim/space.rs::MissionKind",
-      "notes": "MissionKind::mars_colony; mission icon not authored"
+      "status": "procedural",
+      "source": "src/ui/space_icons.rs::draw_icon",
+      "notes": "space_icons MissionMarsColony id space/mission/mars_colony; family=mission; offworld_buildings[8]; 20x20 cell"
     },
     {
       "id": "space/mission/asteroid_mine",
       "category": "space",
       "size": [
-        32,
-        32
+        20,
+        20
       ],
       "frames": 1,
       "sheet": "offworld_buildings",
       "atlas_index": 9,
-      "status": "missing",
-      "source": "src/sim/space.rs::MissionKind",
-      "notes": "MissionKind::asteroid_mine; mission icon not authored"
+      "status": "procedural",
+      "source": "src/ui/space_icons.rs::draw_icon",
+      "notes": "space_icons MissionAsteroidMine id space/mission/asteroid_mine; family=mission; offworld_buildings[9]; 20x20 cell"
     },
     {
       "id": "space/mission/gas_giant_station",
       "category": "space",
       "size": [
-        32,
-        32
+        20,
+        20
       ],
       "frames": 1,
       "sheet": "offworld_buildings",
       "atlas_index": 10,
-      "status": "missing",
-      "source": "src/sim/space.rs::MissionKind",
-      "notes": "MissionKind::gas_giant_station; mission icon not authored"
+      "status": "procedural",
+      "source": "src/ui/space_icons.rs::draw_icon",
+      "notes": "space_icons MissionGasGiantStation id space/mission/gas_giant_station; family=mission; offworld_buildings[10]; 20x20 cell"
     },
     {
       "id": "space/mission/body_outpost",
       "category": "space",
       "size": [
-        32,
-        32
+        20,
+        20
       ],
       "frames": 1,
       "sheet": "offworld_buildings",
       "atlas_index": 11,
-      "status": "missing",
-      "source": "src/sim/space.rs::MissionKind",
-      "notes": "MissionKind::body_outpost; mission icon not authored"
+      "status": "procedural",
+      "source": "src/ui/space_icons.rs::draw_icon",
+      "notes": "space_icons MissionBodyOutpost id space/mission/body_outpost; family=mission; offworld_buildings[11]; 20x20 cell"
     },
     {
       "id": "space/mission/supply_run",
       "category": "space",
       "size": [
-        32,
-        32
+        20,
+        20
       ],
       "frames": 1,
       "sheet": "offworld_buildings",
       "atlas_index": 12,
-      "status": "missing",
-      "source": "src/sim/space.rs::MissionKind",
-      "notes": "MissionKind::supply_run; mission icon not authored"
+      "status": "procedural",
+      "source": "src/ui/space_icons.rs::draw_icon",
+      "notes": "space_icons MissionSupplyRun id space/mission/supply_run; family=mission; offworld_buildings[12]; 20x20 cell"
     },
     {
       "id": "space/surface_overlay/terrain",
@@ -83125,71 +83125,71 @@
       "id": "space/body/star",
       "category": "space",
       "size": [
-        32,
-        32
+        20,
+        20
       ],
       "frames": 1,
       "sheet": "offworld_buildings",
       "atlas_index": 13,
-      "status": "missing",
-      "source": "src/sim/solar_system.rs::BodyKind",
-      "notes": "BodyKind::star; solar-system map glyph"
+      "status": "procedural",
+      "source": "src/ui/space_icons.rs::draw_icon",
+      "notes": "space_icons BodyStar id space/body/star; family=body; offworld_buildings[13]; 20x20 cell"
     },
     {
       "id": "space/body/terrestrial",
       "category": "space",
       "size": [
-        32,
-        32
+        20,
+        20
       ],
       "frames": 1,
       "sheet": "offworld_buildings",
       "atlas_index": 14,
-      "status": "missing",
-      "source": "src/sim/solar_system.rs::BodyKind",
-      "notes": "BodyKind::terrestrial; solar-system map glyph"
+      "status": "procedural",
+      "source": "src/ui/space_icons.rs::draw_icon",
+      "notes": "space_icons BodyTerrestrial id space/body/terrestrial; family=body; offworld_buildings[14]; 20x20 cell"
     },
     {
       "id": "space/body/gas_giant",
       "category": "space",
       "size": [
-        32,
-        32
+        20,
+        20
       ],
       "frames": 1,
       "sheet": "offworld_buildings",
       "atlas_index": 15,
-      "status": "missing",
-      "source": "src/sim/solar_system.rs::BodyKind",
-      "notes": "BodyKind::gas_giant; solar-system map glyph"
+      "status": "procedural",
+      "source": "src/ui/space_icons.rs::draw_icon",
+      "notes": "space_icons BodyGasGiant id space/body/gas_giant; family=body; offworld_buildings[15]; 20x20 cell"
     },
     {
       "id": "space/body/moon",
       "category": "space",
       "size": [
-        32,
-        32
+        20,
+        20
       ],
       "frames": 1,
       "sheet": "offworld_buildings",
       "atlas_index": 16,
-      "status": "missing",
-      "source": "src/sim/solar_system.rs::BodyKind",
-      "notes": "BodyKind::moon; solar-system map glyph"
+      "status": "procedural",
+      "source": "src/ui/space_icons.rs::draw_icon",
+      "notes": "space_icons BodyMoon id space/body/moon; family=body; offworld_buildings[16]; 20x20 cell"
     },
     {
       "id": "space/body/asteroid_belt",
       "category": "space",
       "size": [
-        32,
-        32
+        20,
+        20
       ],
       "frames": 1,
       "sheet": "offworld_buildings",
       "atlas_index": 17,
-      "status": "missing",
-      "source": "src/sim/solar_system.rs::BodyKind",
-      "notes": "BodyKind::asteroid_belt; solar-system map glyph"
+      "status": "procedural",
+      "source": "src/ui/space_icons.rs::draw_icon",
+      "notes": "space_icons BodyAsteroidBelt id space/body/asteroid_belt; family=body; offworld_buildings[17]; 20x20 cell"
     },
     {
       "id": "effect/emote/alert",
