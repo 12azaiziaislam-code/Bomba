@@ -1038,6 +1038,9 @@ impl ConflictSystem {
                 continue;
             };
             let at_war = war_pairs.iter().any(|&(a, b)| a == tid || b == tid);
+            let politics = civ
+                .institutions
+                .policy_effects(tid, civ.tribes[ti].policy);
             {
                 let tribe = &mut civ.tribes[ti];
                 let state = &mut self.states[si];
@@ -1053,7 +1056,7 @@ impl ConflictSystem {
                     + tribe.labs as f32 * 0.8
                     + era * 1.3
                     + policy_bonus
-                    + if at_war { 7.0 } else { 0.0 })
+                    + if at_war { 7.0 * politics.war } else { 0.0 })
                 .clamp(0.0, 110.0);
                 let growth = (target - state.military_industry) * dt_days.min(1.0) * 0.035;
                 state.military_industry = (state.military_industry + growth).clamp(0.0, 110.0);
@@ -1081,9 +1084,9 @@ impl ConflictSystem {
                         .iter()
                         .any(|i| i.kind.is_man_made() && i.source_tribe == Some(tid));
                 let desired_army = if at_war {
-                    pop * 0.16
+                    pop * 0.16 * politics.war
                 } else if threat {
-                    pop * 0.06
+                    pop * 0.06 * politics.war
                 } else {
                     pop * 0.015
                 };

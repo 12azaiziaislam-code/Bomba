@@ -8,6 +8,7 @@
 //! the simulation calls are used directly by the tests with deterministic
 //! random rolls.
 
+use crate::sim::civilization::TribePolicy;
 use crate::sim::economy::{money_to_units, Money};
 use crate::sim::law::{CourtOutcome, CrimeKind, CrimeReport, LawSystem, Verdict};
 use crate::sim::prerequisites::{CivProfile, CivRequirements, GovernmentTier, InstitutionKind};
@@ -118,6 +119,10 @@ pub struct SocietyInputs {
     /// Real prerequisites snapshot used to gate courts, police, prisons and
     /// other institutions.
     pub profile: CivProfile,
+    /// The policy the winning coalition promised and is now implementing.
+    pub policy: TribePolicy,
+    /// Last persisted election, used only as an incumbency signal.
+    pub election: Option<ElectionSnapshot>,
 }
 
 /// Material and security pressures that a war economy imposes on a polity.
@@ -129,6 +134,282 @@ pub struct ConflictStress {
     pub resource_scarcity: f32,
     pub refugee_ratio: f32,
     pub battle_deaths: f32,
+}
+
+/// A persisted election result, copied into the institutions model so party
+/// support is projected from real voters rather than from a fresh coin flip.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ElectionSnapshot {
+    /// Votes for [provider, protector, scholar].
+    pub votes: [u32; 3],
+    pub turnout: u32,
+}
+
+/// The three civic blocs. Their interests are structural: they organise around
+/// food, security and learning, not around an authored party label.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PartyId {
+    Provider,
+    Protector,
+    Scholar,
+}
+
+impl PartyId {
+    pub const ALL: [PartyId; 3] = [PartyId::Provider, PartyId::Protector, PartyId::Scholar];
+
+    pub fn index(self) -> usize {
+        match self {
+            PartyId::Provider => 0,
+            PartyId::Protector => 1,
+            PartyId::Scholar => 2,
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            PartyId::Provider => "Hearth & Harvest",
+            PartyId::Protector => "Shield & Order",
+            PartyId::Scholar => "Quill & Forge",
+        }
+    }
+
+    /// The real interest this bloc organises around.
+    pub fn interest(self) -> &'static str {
+        match self {
+            PartyId::Provider => "Food, farms and household welfare",
+            PartyId::Protector => "Security, health and defence",
+            PartyId::Scholar => "Learning, research and industry",
+        }
+    }
+
+    /// A promise that maps to the policy effects the winner actually pursues.
+    pub fn promise(self) -> &'static str {
+        match self {
+            PartyId::Provider => "Bread first: raise farm yields and food stores.",
+            PartyId::Protector => "Safety first: fund police, clinics and the army.",
+            PartyId::Scholar => "Knowledge first: fund schools, labs and workshops.",
+        }
+    }
+
+    pub fn archetype(self) -> &'static str {
+        match self {
+            PartyId::Provider => "Provider",
+            PartyId::Protector => "Protector",
+            PartyId::Scholar => "Scholar",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PartyStanding {
+    pub party: PartyId,
+    /// Share of the projected vote, 0..1.
+    pub support: f32,
+    /// Consent this bloc commands, 0..1. Incumbents carry the government's
+    /// legitimacy; challengers are judged on their own support.
+    pub legitimacy: f32,
+    /// Corruption exposure: the incumbent carries the state's corruption,
+    /// challengers only their own campaign exposure.
+    pub corruption: f32,
+    /// Share of eligible citizens this bloc would turn out, 0..1.
+    pub turnout: f32,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct PartySnapshot {
+    pub standings: [PartyStanding; 3],
+    pub winner: PartyId,
+    pub turnout: f32,
+}
+
+/// Real conditions a party projection is made from. Population, wealth,
+/// grievance and trust are all measured by the caller; there is no random
+/// term and no authored result.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PartyContext {
+    pub population: u32,
+    pub hungry: u32,
+    pub sick: u32,
+    pub homeless: u32,
+    pub at_war: bool,
+    pub avg_wealth: f32,
+    pub inequality: f32,
+    pub trust: f32,
+    pub corruption: f32,
+    pub crime: f32,
+    pub era: f32,
+    pub tax_rate: f32,
+    pub food_price: f32,
+    pub food_security: f32,
+    pub election: Option<ElectionSnapshot>,
+}
+
+impl PartyContext {
+    fn ratio(part: u32, whole: u32) -> f32 {
+        if whole == 0 {
+            0.0
+        } else {
+            (part as f32 / whole as f32).clamp(0.0, 1.0)
+        }
+    }
+}
+
+/// Deterministic party projection. The same context always produces the same
+/// standings; the winner is the largest projected bloc, never a die roll.
+pub struct PartyModel;
+
+impl PartyModel {
+    pub fn project(ctx: &PartyContext) -> PartySnapshot {
+        let pop = ctx.population.max(1);
+        let hunger = PartyContext::ratio(ctx.hungry, pop);
+        let sickness = PartyContext::ratio(ctx.sick, pop);
+        let homeless = PartyContext::ratio(ctx.homeless, pop);
+        let food_security = ctx.food_security.clamp(0.0, 1.0);
+        let trust = ctx.trust.clamp(0.0, 1.0);
+        let corruption = ctx.corruption.clamp(0.0, 1.0);
+        let crime = ctx.crime.clamp(0.0, 1.0);
+        let tax_grievance = (ctx.tax_rate.clamp(0.0, 1.0) - 0.30).max(0.0);
+        let food_price_grievance = ((ctx.food_price - 1.0) * 0.18).clamp(0.0, 0.30);
+        // Wealth is saturating: a village of ten units and a town of a thousand
+        // both have a real propertied interest, but the scale does not explode.
+        let wealth_norm = (ctx.avg_wealth.max(0.0) / (ctx.avg_wealth.max(0.0) + 25.0)).clamp(0.0, 1.0);
+        let era_norm = (ctx.era / 6.0).clamp(0.0, 1.0);
+
+        let provider_issue = hunger * 0.90
+            + (1.0 - food_security) * 0.55
+            + homeless * 0.25
+            + food_price_grievance * 0.40
+            + tax_grievance * 0.18;
+        let protector_issue = if ctx.at_war { 0.90 } else { 0.0 }
+            + sickness * 0.35
+            + crime * 0.70
+            + (1.0 - trust) * 0.18
+            + homeless * 0.10;
+        let scholar_issue = era_norm * 0.42
+            + wealth_norm * 0.22
+            + (1.0 - crime) * 0.10
+            + (1.0 - hunger) * 0.10
+            + (1.0 - ctx.inequality.clamp(0.0, 1.0)) * 0.08;
+        let issue_total = provider_issue + protector_issue + scholar_issue;
+        let issue = if issue_total <= 1e-5 {
+            [1.0 / 3.0; 3]
+        } else {
+            [
+                provider_issue / issue_total,
+                protector_issue / issue_total,
+                scholar_issue / issue_total,
+            ]
+        };
+
+        // The previous election is the only incumbency signal. Without one,
+        // every bloc starts from an equal baseline and real conditions decide.
+        let (base, incumbent) = match ctx.election {
+            Some(election) => {
+                let total: u32 = election.votes.iter().sum();
+                if total == 0 {
+                    ([1.0 / 3.0; 3], None)
+                } else {
+                    let shares = election.votes.map(|v| v as f32 / total as f32);
+                    let winner = shares
+                        .iter()
+                        .enumerate()
+                        .max_by(|a, b| a.1.total_cmp(b.1))
+                        .map(|(i, _)| i)
+                        .unwrap_or(0);
+                    (shares, Some(winner))
+                }
+            }
+            None => ([1.0 / 3.0; 3], None),
+        };
+
+        let mut raw = [0.0_f32; 3];
+        for i in 0..3 {
+            let mut support = base[i] * 0.52 + issue[i] * 0.48;
+            if Some(i) == incumbent {
+                // Consent and clean government keep the incumbent; a corrupt
+                // office loses votes even when the issue weather favours it.
+                support *= 0.55 + trust * 0.65;
+                support *= (1.0 - corruption * 0.55 - corruption * corruption * 0.50)
+                    .clamp(0.05, 1.0);
+            } else {
+                support *= 0.94 + (1.0 - trust) * 0.08;
+            }
+            raw[i] = support.max(0.001);
+        }
+        let total: f32 = raw.iter().sum();
+        let mut support = [0.0_f32; 3];
+        for i in 0..3 {
+            support[i] = (raw[i] / total).clamp(0.0, 1.0);
+        }
+
+        let turnout_base = (0.34 + trust * 0.46 - crime * 0.18 - corruption * 0.10)
+            .clamp(0.18, 0.96);
+        let mut standings = [PartyStanding {
+            party: PartyId::Provider,
+            support: 0.0,
+            legitimacy: 0.0,
+            corruption: 0.0,
+            turnout: 0.0,
+        }; 3];
+        for i in 0..3 {
+            let party = PartyId::ALL[i];
+            standings[i] = PartyStanding {
+                party,
+                support: support[i],
+                legitimacy: (trust * 0.45 + support[i] * 0.55).clamp(0.0, 1.0),
+                corruption: if Some(i) == incumbent {
+                    corruption
+                } else {
+                    (corruption * 0.40).clamp(0.0, 1.0)
+                },
+                turnout: (turnout_base * (0.85 + support[i] * 0.30)).clamp(0.0, 1.0),
+            };
+        }
+        let winner = support
+            .iter()
+            .enumerate()
+            .max_by(|a, b| a.1.total_cmp(b.1))
+            .map(|(i, _)| PartyId::ALL[i])
+            .unwrap_or(PartyId::Provider);
+        PartySnapshot {
+            standings,
+            winner,
+            turnout: turnout_base,
+        }
+    }
+
+}
+
+/// Policy consequences of the current constitution and governing coalition.
+/// These are multipliers and additive pressures, not displayed placeholders:
+/// the civilization and conflict layers apply exactly these values.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PolicyEffects {
+    /// Multiplier on food actually entering the larder.
+    pub food: f32,
+    /// Multiplier on household tax collected into the treasury.
+    pub tax: f32,
+    /// Additive pressure on the crime target (negative lowers crime).
+    pub crime: f32,
+    /// Additive daily unrest pressure on approval.
+    pub unrest: f32,
+    /// Multiplier on construction labour.
+    pub construction: f32,
+    /// Multiplier on war mobilisation and military industry.
+    pub war: f32,
+}
+
+impl Default for PolicyEffects {
+    fn default() -> Self {
+        Self {
+            food: 1.0,
+            tax: 1.0,
+            crime: 0.0,
+            unrest: 0.0,
+            construction: 1.0,
+            war: 1.0,
+        }
+    }
 }
 
 impl SocietyInputs {
@@ -248,6 +529,14 @@ pub struct Polity {
     /// Mirror of the economy treasury kept for institutions decisions.
     pub treasury: Money,
     pub last_event: Option<String>,
+    /// Derived party standings from the last institutional census. This is a
+    /// cache of a pure projection, not authored state: it is rebuilt from the
+    /// persisted election, population and wealth on the next step and is not
+    /// written to disk.
+    pub parties: Option<PartySnapshot>,
+    /// Public anger from exposed graft, 0..1. Decays; a live scandal is the
+    /// trigger for a recall in a non-authoritarian polity.
+    pub scandal_pressure: f32,
     /// Last law values that were announced, to avoid log spam.
     pub(crate) reported_laws: [f32; 5],
 }
@@ -276,6 +565,8 @@ impl Polity {
             thefts: 0,
             treasury: 0,
             last_event: None,
+            parties: None,
+            scandal_pressure: 0.0,
             reported_laws: [0.45, 0.20, 0.65, 0.20, 0.10],
         }
     }
@@ -315,6 +606,104 @@ impl Polity {
         (self.laws.tax_progressivity * 0.25 + (1.0 - self.fiscal_capacity()) * 0.35
             - self.public_goods() * 0.40)
             .clamp(0.0, 1.0)
+    }
+
+    /// Concrete consequences of the constitution and the governing coalition.
+    /// The civilization layer multiplies real food, tax, construction and war
+    /// flows by these values; the institutions layer adds crime/unrest.
+    pub fn policy_effects(&self, policy: TribePolicy) -> PolicyEffects {
+        let clean = 1.0 - self.corruption.clamp(0.0, 1.0);
+        let trust = self.legitimacy.clamp(0.0, 1.0);
+        let capacity = self.fiscal_capacity();
+        let oversight = (self.courts as f32 * 0.05
+            + self.laws.court_independence * 0.08)
+            .clamp(0.0, 0.28);
+        let (food_policy, defence_policy, industry_policy) = match policy {
+            TribePolicy::FocusFoodAndFarms => (0.10, 0.0, -0.01),
+            TribePolicy::FocusResearchAndSchools => (0.0, 0.0, 0.02),
+            TribePolicy::FocusDefenseAndMedicine => (0.02, 0.10, 0.0),
+            TribePolicy::FocusIndustryAndSpace => (-0.02, 0.04, 0.07),
+        };
+        let food = (0.82
+            + self.laws.property_rights * 0.12
+            + clean * 0.14
+            - self.repression * 0.05
+            - self.crime * 0.05
+            + oversight * 0.20
+            + food_policy)
+            .clamp(0.55, 1.32);
+        let tax = (0.62 + capacity * 0.50 - self.corruption * 0.20 + industry_policy * 0.40)
+            .clamp(0.45, 1.18);
+        let crime = (self.corruption * 0.10
+            + (1.0 - trust) * 0.06
+            + self.inequality * 0.04
+            - self.police as f32 * 0.012
+            - oversight * 0.35
+            - self.laws.property_rights * 0.05)
+            .clamp(-0.18, 0.18);
+        let unrest = ((1.0 - trust) * 0.10
+            + self.corruption * 0.10
+            + self.inequality * 0.06
+            + if self.regime.is_authoritarian() { 0.03 } else { 0.0 }
+            - self.public_goods() * 0.08
+            - self.laws.speech_freedom * 0.02)
+            .clamp(-0.12, 0.25);
+        let construction = (0.78
+            + clean * 0.18
+            + oversight * 0.30
+            + self.laws.property_rights * 0.08
+            + industry_policy)
+            .clamp(0.55, 1.35);
+        let war = (0.72
+            + self.laws.conscription * 0.28
+            + trust * 0.08
+            + clean * 0.05
+            - self.corruption * 0.08
+            + defence_policy)
+            .clamp(0.55, 1.40);
+        PolicyEffects {
+            food,
+            tax,
+            crime,
+            unrest,
+            construction,
+            war,
+        }
+    }
+
+    /// A funded audit of office-holders. Courts and an independent bench make
+    /// the audit bite; a captured state without courts cannot audit itself.
+    pub fn audit_graft(&mut self, year: f64) -> Option<InstitutionEvent> {
+        if self.courts == 0 || self.corruption < 0.03 {
+            return None;
+        }
+        let cost: Money = (90 + self.courts as Money * 45).clamp(90, 600);
+        let recovered: Money = ((self.treasury as f64 * self.corruption as f64 * 0.02)
+            .round() as Money)
+            .clamp(0, 480);
+        let bite = (0.018
+            + self.courts as f32 * 0.012
+            + self.laws.court_independence * 0.025)
+            .clamp(0.015, 0.09);
+        self.corruption = (self.corruption - bite).clamp(0.0, 1.0);
+        self.scandal_pressure = (self.scandal_pressure - 0.12).max(0.0);
+        self.legitimacy = (self.legitimacy + 0.006).clamp(0.02, 0.99);
+        let caught = self.corruption > 0.10;
+        self.last_event = Some(if caught {
+            format!(
+                "Audit recovered {} wealth and cautioned officials",
+                money_to_units(recovered)
+            )
+        } else {
+            "Audit found the administration substantially clean".to_string()
+        });
+        Some(InstitutionEvent::Audit {
+            tribe_id: self.tribe_id,
+            cost,
+            recovered,
+            caught,
+            year,
+        })
     }
 }
 
@@ -369,6 +758,28 @@ pub enum InstitutionEvent {
     CorruptionScandal {
         tribe_id: u32,
         stolen: Money,
+    },
+    /// A live graft exposure. The money was already recorded by
+    /// `OfficialCorruption`; this event is the political consequence.
+    Scandal {
+        tribe_id: u32,
+        official: Option<u64>,
+        amount: Money,
+    },
+    Audit {
+        tribe_id: u32,
+        cost: Money,
+        recovered: Money,
+        caught: bool,
+        year: f64,
+    },
+    /// A peaceful removal of an unpopular leader after a scandal. The regime
+    /// is not replaced; the constitution survives the transition.
+    Recall {
+        tribe_id: u32,
+        old_leader: Option<u64>,
+        new_leader: Option<u64>,
+        reason: &'static str,
     },
     OfficialCorruption {
         tribe_id: u32,
@@ -432,6 +843,41 @@ impl InstitutionEvent {
             InstitutionEvent::CorruptionScandal { stolen, .. } => format!(
                 "Corruption scandal: {} wealth diverted",
                 money_to_units(*stolen)
+            ),
+            InstitutionEvent::Scandal {
+                official, amount, ..
+            } => format!(
+                "Graft exposed: {} took {:.2} wealth",
+                official
+                    .map(|id| format!("#{id}"))
+                    .unwrap_or_else(|| "an official".to_string()),
+                money_to_units(*amount)
+            ),
+            InstitutionEvent::Audit {
+                cost,
+                recovered,
+                caught,
+                ..
+            } => format!(
+                "Audit cost {} and recovered {} ({})",
+                money_to_units(*cost),
+                money_to_units(*recovered),
+                if *caught { "officials cautioned" } else { "no case" }
+            ),
+            InstitutionEvent::Recall {
+                old_leader,
+                new_leader,
+                reason,
+                ..
+            } => format!(
+                "Leader {} recalled; {} now leads ({})",
+                old_leader
+                    .map(|id| format!("#{id}"))
+                    .unwrap_or_else(|| "vacant".to_string()),
+                new_leader
+                    .map(|id| format!("#{id}"))
+                    .unwrap_or_else(|| "nobody".to_string()),
+                reason
             ),
             InstitutionEvent::OfficialCorruption {
                 official,
@@ -562,6 +1008,25 @@ impl Institutions {
             .unwrap_or(0.0)
     }
 
+    pub fn policy_effects(&self, tribe_id: u32, policy: TribePolicy) -> PolicyEffects {
+        self.polities
+            .get(&tribe_id)
+            .map(|p| p.policy_effects(policy))
+            .unwrap_or_default()
+    }
+
+    pub fn parties(&self, tribe_id: u32) -> Option<&PartySnapshot> {
+        self.polities.get(&tribe_id).and_then(|p| p.parties.as_ref())
+    }
+
+    /// Fund an audit. The caller is responsible for charging `cost` and
+    /// crediting `recovered` to the treasury through the economy.
+    pub fn audit_graft(&mut self, tribe_id: u32, year: f64) -> Option<InstitutionEvent> {
+        self.polities
+            .get_mut(&tribe_id)
+            .and_then(|p| p.audit_graft(year))
+    }
+
     /// War and scarcity erode consent and harden the state. Effects are small
     /// per step and clamped: a war can make a government unpopular and more
     /// repressive, but it cannot directly rewrite the regime. Coups and
@@ -612,13 +1077,33 @@ impl Institutions {
         } else {
             0.0
         };
-        let corruption_target = (0.55 - court_effect * 0.8
-            + inputs.tax_rate.clamp(0.0, 1.0) * 0.22
+        // Office itself is a corruption exposure, and a leader who controls
+        // vastly more wealth than the average citizen has both the means and
+        // the incentive to capture the state. Courts and independent benches
+        // are the countervailing audit capacity.
+        let office = if polity.regime.is_authoritarian() {
+            0.10
+        } else {
+            0.035
+        };
+        let wealth_ratio = if inputs.avg_wealth() > 0.5 {
+            (polity.leader_wealth / inputs.avg_wealth()).clamp(0.0, 5.0)
+        } else {
+            0.0
+        };
+        let audit_effect = (court_effect * 0.75 + polity.laws.court_independence * 0.10)
+            .clamp(0.0, 0.42);
+        let corruption_target = (0.14
+            + office
+            + wealth_ratio * 0.035
+            + inputs.tax_rate.clamp(0.0, 1.0) * 0.18
             + monopoly
-            + (1.0 - polity.laws.court_independence) * 0.18
-            + polity.inequality * 0.10)
+            + (1.0 - polity.laws.court_independence) * 0.12
+            + polity.inequality * 0.08
+            - audit_effect)
             .clamp(0.02, 0.98);
         polity.corruption += (corruption_target - polity.corruption) * 0.18;
+        polity.scandal_pressure = (polity.scandal_pressure - 0.012).max(0.0);
 
         let secured = if inputs.at_war { -0.08 } else { 0.04 };
         let food_price_grievance = ((inputs.food_price - 1.0) * 0.12).clamp(0.0, 0.28);
@@ -653,6 +1138,7 @@ impl Institutions {
             .clamp(0.0, 0.95);
         polity.repression += (repression_target - polity.repression) * 0.15;
 
+        let effects = polity.policy_effects(inputs.policy);
         let crime_target = (polity.inequality * 0.30
             + hunger * 0.45
             + homeless * 0.10
@@ -660,6 +1146,7 @@ impl Institutions {
             + polity.corruption * 0.20
             + (1.0 - polity.legitimacy) * 0.10
             + (1.0 / (1.0 + inputs.food_stock.max(0.0) * 0.02)) * 0.12
+            + effects.crime
             - police_effect * 0.70
             - polity.courts as f32 * 0.015)
             .clamp(0.0, 0.90);
@@ -690,6 +1177,30 @@ impl Institutions {
 
         let conscription_target = if inputs.at_war { 0.45 } else { 0.08 };
         polity.laws.conscription += (conscription_target - polity.laws.conscription) * 0.10;
+
+        // The party census is a pure projection of the real statistics just
+        // updated above. It is cached for the political panel so the panel and
+        // the election use the same numbers.
+        let food_security =
+            (inputs.food_stock / (inputs.population.max(1) as f32 * 3.0)).clamp(0.0, 1.0);
+        let party_ctx = PartyContext {
+            population: inputs.population,
+            hungry: inputs.hungry,
+            sick: inputs.sick,
+            homeless: inputs.homeless,
+            at_war: inputs.at_war,
+            avg_wealth: inputs.avg_wealth(),
+            inequality: polity.inequality,
+            trust: polity.legitimacy,
+            corruption: polity.corruption,
+            crime: polity.crime,
+            era: inputs.era as f32,
+            tax_rate: inputs.tax_rate,
+            food_price: inputs.food_price,
+            food_security,
+            election: inputs.election,
+        };
+        polity.parties = Some(PartyModel::project(&party_ctx));
     }
 
     fn choose_thief(
@@ -829,6 +1340,36 @@ impl Institutions {
         })
     }
 
+    /// A graft exposure becomes public. The stolen money was already moved by
+    /// the law layer; this is the political consequence: legitimacy falls and
+    /// scandal pressure rises toward a recall.
+    fn maybe_scandal(&mut self, inputs: &SocietyInputs, dt_days: f32) -> Option<InstitutionEvent> {
+        let (level, treasury) = {
+            let polity = self.polities.get(&inputs.tribe_id)?;
+            (polity.corruption, polity.treasury)
+        };
+        if level < 0.38 || treasury < 80 {
+            return None;
+        }
+        let probability =
+            (1.0 - (-(level - 0.32) * dt_days.clamp(0.0, 10.0) / 14.0).exp()).clamp(0.0, 0.22);
+        if !self.rng.gen_bool(probability as f64) {
+            return None;
+        }
+        let amount = ((treasury as f64 * level as f64 * 0.018).round() as Money).max(1);
+        let official = self.polities.get(&inputs.tribe_id).and_then(|p| p.leader_id);
+        if let Some(polity) = self.polities.get_mut(&inputs.tribe_id) {
+            polity.scandal_pressure = (polity.scandal_pressure + 0.22 + level * 0.34).min(1.0);
+            polity.legitimacy = (polity.legitimacy - 0.015 - level * 0.02).max(0.02);
+            polity.last_event = Some("A corruption scandal broke".to_string());
+        }
+        Some(InstitutionEvent::Scandal {
+            tribe_id: inputs.tribe_id,
+            official,
+            amount,
+        })
+    }
+
     fn coup_pressure(polity: &Polity, inputs: &SocietyInputs) -> f32 {        let avg = inputs.avg_wealth().max(0.5);
         let wealth_ratio = (inputs.leader_wealth() / avg).clamp(0.0, 6.0);
         let security =
@@ -884,6 +1425,47 @@ impl Institutions {
             polity.leader_wealth = inputs.leader_wealth();
             polity.treasury = inputs.treasury;
         }
+
+        // A live scandal in a constitutional polity removes the leader without
+        // a coup. The trigger is real: exposed graft, low consent and a leader
+        // who has lost the confidence of the assembly.
+        let recall = {
+            let polity = self.polities.get(&inputs.tribe_id).unwrap();
+            if !polity.regime.is_authoritarian()
+                && polity.scandal_pressure >= 0.35
+                && polity.corruption >= 0.35
+                && polity.legitimacy <= 0.52
+                && polity.coup_cooldown <= 0.0
+            {
+                inputs
+                    .middle_wealth_id(polity.leader_id)
+                    .or_else(|| inputs.richest_excluding(polity.leader_id).map(|(id, _)| id))
+            } else {
+                None
+            }
+        };
+        if let Some(new_leader) = recall {
+            let old_leader = self
+                .polities
+                .get(&inputs.tribe_id)
+                .and_then(|p| p.leader_id);
+            if let Some(polity) = self.polities.get_mut(&inputs.tribe_id) {
+                polity.leader_id = Some(new_leader);
+                polity.legitimacy = 0.50;
+                polity.corruption = (polity.corruption - 0.14).clamp(0.02, 0.95);
+                polity.scandal_pressure = 0.0;
+                polity.coup_cooldown = 120.0;
+                polity.revolution_cooldown = polity.revolution_cooldown.max(45.0);
+                polity.last_event = Some("A scandal triggered a peaceful recall".to_string());
+            }
+            return Some(InstitutionEvent::Recall {
+                tribe_id: inputs.tribe_id,
+                old_leader,
+                new_leader: Some(new_leader),
+                reason: "graft scandal",
+            });
+        }
+
         let (coup_pressure, coup_ready) = {
             let polity = self.polities.get(&inputs.tribe_id).unwrap();
             (
@@ -1232,6 +1814,10 @@ impl Institutions {
                 });
             }
 
+            if let Some(scandal) = self.maybe_scandal(input, dt) {
+                events.push(scandal);
+            }
+
             let coup_roll = self.rng.gen_range(0.0..1.0_f32);
             let revolution_roll = self.rng.gen_range(0.0..1.0_f32);
             if let Some(event) = self.evaluate_power_shift(input, coup_roll, revolution_roll) {
@@ -1303,6 +1889,8 @@ mod tests {
             leader_ambition: 0.95,
             government_tier: GovernmentTier::TribalCouncil,
             profile: CivProfile::default(),
+            policy: TribePolicy::FocusFoodAndFarms,
+            election: None,
         }
     }
 
@@ -1502,5 +2090,268 @@ mod tests {
             .iter()
             .any(|e| matches!(e, InstitutionEvent::CourtBuilt { .. })));
         assert_eq!(institutions.polity(1).unwrap().courts, 1);
+    }
+
+    fn party_context() -> PartyContext {
+        PartyContext {
+            population: 100,
+            hungry: 5,
+            sick: 2,
+            homeless: 3,
+            at_war: false,
+            avg_wealth: 12.0,
+            inequality: 0.30,
+            trust: 0.62,
+            corruption: 0.12,
+            crime: 0.10,
+            era: 3.0,
+            tax_rate: 0.30,
+            food_price: 1.0,
+            food_security: 0.75,
+            election: None,
+        }
+    }
+
+    #[test]
+    fn party_projection_is_deterministic_and_bounded() {
+        let ctx = party_context();
+        let first = PartyModel::project(&ctx);
+        for _ in 0..64 {
+            let again = PartyModel::project(&ctx);
+            assert_eq!(again, first, "party projection must not be random");
+        }
+        let total: f32 = first.standings.iter().map(|s| s.support).sum();
+        assert!((total - 1.0).abs() < 1e-4, "shares sum to {total}");
+        assert!(first.turnout >= 0.0 && first.turnout <= 1.0);
+        for standing in &first.standings {
+            assert!(standing.support >= 0.0 && standing.support <= 1.0);
+            assert!(standing.legitimacy >= 0.0 && standing.legitimacy <= 1.0);
+            assert!(standing.corruption >= 0.0 && standing.corruption <= 1.0);
+            assert!(standing.turnout >= 0.0 && standing.turnout <= 1.0);
+        }
+    }
+
+    #[test]
+    fn party_support_tracks_hunger_war_and_trust() {
+        let hungry = PartyModel::project(&PartyContext {
+            hungry: 80,
+            food_security: 0.05,
+            ..party_context()
+        });
+        let provider = hungry
+            .standings
+            .iter()
+            .find(|s| s.party == PartyId::Provider)
+            .unwrap();
+        assert!(
+            provider.support > 0.45,
+            "hungry population should back the provider bloc: {:.2}",
+            provider.support
+        );
+
+        let war = PartyModel::project(&PartyContext {
+            at_war: true,
+            trust: 0.45,
+            ..party_context()
+        });
+        assert_eq!(war.winner, PartyId::Protector, "war should elect the protector bloc");
+
+        let peace = PartyModel::project(&PartyContext {
+            hungry: 0,
+            sick: 0,
+            homeless: 0,
+            crime: 0.02,
+            era: 6.0,
+            avg_wealth: 80.0,
+            food_security: 1.0,
+            trust: 0.85,
+            corruption: 0.03,
+            ..party_context()
+        });
+        assert_eq!(peace.winner, PartyId::Scholar, "a learned peaceful polity should elect scholars");
+
+        let distrust = PartyModel::project(&PartyContext {
+            trust: 0.15,
+            corruption: 0.45,
+            election: Some(ElectionSnapshot {
+                votes: [600, 200, 200],
+                turnout: 90,
+            }),
+            ..party_context()
+        });
+        let incumbent = distrust
+            .standings
+            .iter()
+            .find(|s| s.party == PartyId::Provider)
+            .unwrap();
+        assert!(
+            incumbent.corruption > 0.4,
+            "an incumbent must carry the state's corruption"
+        );
+        assert!(
+            incumbent.legitimacy < 0.6,
+            "low trust must lower the incumbent's legitimacy"
+        );
+    }
+
+    #[test]
+    fn election_winner_uses_population_wealth_and_trust_not_a_coin_flip() {
+        let mut ctx = party_context();
+        ctx.election = Some(ElectionSnapshot {
+            votes: [500, 300, 200],
+            turnout: 80,
+        });
+        let first = PartyModel::project(&ctx);
+        let second = PartyModel::project(&ctx);
+        assert_eq!(first.winner, second.winner);
+        assert_eq!(first.standings, second.standings);
+
+        // The same incumbent loses when the population is hungry and trust
+        // collapses, even though the previous election gave it a majority.
+        let changed = PartyModel::project(&PartyContext {
+            hungry: 85,
+            food_security: 0.02,
+            trust: 0.20,
+            corruption: 0.70,
+            election: Some(ElectionSnapshot {
+                votes: [500, 300, 200],
+                turnout: 80,
+            }),
+            ..ctx
+        });
+        assert_ne!(
+            changed.winner,
+            PartyId::Provider,
+            "a corrupt incumbent must not keep office through a fixed roll"
+        );
+        assert!(changed.turnout < first.turnout, "trust collapse lowers turnout");
+    }
+
+    #[test]
+    fn policy_effects_are_bounded_and_depend_on_institutions() {
+        let mut clean = Polity::new(1, Some(1));
+        clean.corruption = 0.05;
+        clean.legitimacy = 0.85;
+        clean.courts = 3;
+        clean.police = 2;
+        clean.laws.property_rights = 0.80;
+        clean.laws.court_independence = 0.80;
+        clean.laws.conscription = 0.10;
+        let mut captured = Polity::new(2, Some(2));
+        captured.corruption = 0.85;
+        captured.legitimacy = 0.25;
+        captured.courts = 0;
+        captured.police = 0;
+        captured.laws.property_rights = 0.12;
+        captured.laws.court_independence = 0.05;
+
+        let clean_fx = clean.policy_effects(TribePolicy::FocusFoodAndFarms);
+        let bad_fx = captured.policy_effects(TribePolicy::FocusFoodAndFarms);
+        assert!(clean_fx.food > bad_fx.food);
+        assert!(clean_fx.tax > bad_fx.tax);
+        assert!(clean_fx.crime < bad_fx.crime);
+        assert!(clean_fx.unrest < bad_fx.unrest);
+        assert!(clean_fx.construction > bad_fx.construction);
+        assert!(clean_fx.war > bad_fx.war);
+
+        for fx in [clean_fx, bad_fx] {
+            assert!((0.55..=1.32).contains(&fx.food));
+            assert!((0.45..=1.18).contains(&fx.tax));
+            assert!((-0.18..=0.18).contains(&fx.crime));
+            assert!((-0.12..=0.25).contains(&fx.unrest));
+            assert!((0.55..=1.35).contains(&fx.construction));
+            assert!((0.55..=1.40).contains(&fx.war));
+        }
+
+        let industry = clean.policy_effects(TribePolicy::FocusIndustryAndSpace);
+        let food = clean.policy_effects(TribePolicy::FocusFoodAndFarms);
+        assert!(industry.construction > food.construction);
+        assert!(industry.war > food.war);
+    }
+
+    #[test]
+    fn corruption_grows_with_office_and_wealth_and_courts_cut_it() {
+        let mut corrupt = Institutions::new(31);
+        let mut courted = Institutions::new(31);
+        let inputs = unequal_inputs(); // leader has 90 wealth, average is about 8
+        courted.ensure_polity(1, inputs.leader_id).courts = 4;
+        courted.ensure_polity(1, inputs.leader_id).laws.court_independence = 0.7;
+        for _ in 0..220 {
+            corrupt.step(&[inputs.clone()], 5.0, 1.0);
+            courted.step(&[inputs.clone()], 5.0, 1.0);
+        }
+        let high = corrupt.corruption(1);
+        let low = courted.corruption(1);
+        assert!((0.0..=1.0).contains(&high));
+        assert!((0.0..=1.0).contains(&low));
+        assert!(
+            high > low + 0.08,
+            "courts and audits must reduce corruption ({high:.3} vs {low:.3})"
+        );
+        assert!(high > 0.35, "a wealthy office-holder should become corrupt");
+    }
+
+    #[test]
+    fn scandal_triggers_a_peaceful_recall() {
+        let mut institutions = Institutions::new(41);
+        let inputs = unequal_inputs();
+        {
+            let polity = institutions.ensure_polity(1, Some(1));
+            polity.regime = Regime::Republic;
+            polity.legitimacy = 0.40;
+            polity.corruption = 0.60;
+            polity.scandal_pressure = 0.70;
+            polity.coup_cooldown = 0.0;
+            polity.revolution_cooldown = 999.0;
+            polity.police = 0;
+            polity.courts = 0;
+        }
+        let event = institutions
+            .evaluate_power_shift(&inputs, 0.0, 0.0)
+            .expect("a live scandal should trigger a recall");
+        match event {
+            InstitutionEvent::Recall {
+                old_leader,
+                new_leader,
+                ..
+            } => {
+                assert_eq!(old_leader, Some(1));
+                assert!(new_leader.is_some());
+                assert_ne!(new_leader, old_leader);
+            }
+            other => panic!("expected recall, got {:?}", other),
+        }
+        let polity = institutions.polity(1).unwrap();
+        assert_eq!(polity.regime, Regime::Republic);
+        assert!(polity.leader_id.is_some());
+        assert_eq!(polity.scandal_pressure, 0.0);
+        assert!(polity.corruption < 0.60);
+    }
+
+    #[test]
+    fn audits_require_courts_and_reduce_corruption() {
+        let mut institutions = Institutions::new(51);
+        let polity = institutions.ensure_polity(1, Some(1));
+        polity.corruption = 0.55;
+        polity.treasury = 5_000;
+        assert!(
+            institutions.audit_graft(1, 1.0).is_none(),
+            "a state without courts cannot audit itself"
+        );
+        let polity = institutions.ensure_polity(1, Some(1));
+        polity.courts = 2;
+        let before = polity.corruption;
+        let event = institutions
+            .audit_graft(1, 1.0)
+            .expect("a courted polity can audit");
+        assert!(matches!(event, InstitutionEvent::Audit { .. }));
+        let after = institutions.polity(1).unwrap().corruption;
+        assert!(after < before);
+        assert!((0.0..=1.0).contains(&after));
+        for _ in 0..200 {
+            let _ = institutions.audit_graft(1, 1.0);
+        }
+        let floor = institutions.polity(1).unwrap().corruption;
+        assert!((0.0..=1.0).contains(&floor));
     }
 }

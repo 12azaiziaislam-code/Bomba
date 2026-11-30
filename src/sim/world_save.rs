@@ -2907,6 +2907,8 @@ fn read_world_extensions<R: Read>(
             thefts,
             treasury,
             last_event,
+            parties: None,
+            scandal_pressure: 0.0,
             reported_laws,
         });
     }
@@ -5277,6 +5279,8 @@ fn read_institutions<R: Read>(d: &mut Dec<R>, sim: &mut Simulation) -> std::io::
                 thefts,
                 treasury,
                 last_event,
+                parties: None,
+                scandal_pressure: 0.0,
                 reported_laws,
             },
         );
@@ -8814,6 +8818,12 @@ mod tests {
         sim.civ.institutions.total_coups = 1;
         sim.civ.institutions.total_revolutions = 2;
         sim.civ.institutions.accum_days = 2.75;
+        let policy_before = sim
+            .civ
+            .institutions
+            .polity(7)
+            .unwrap()
+            .policy_effects(crate::sim::civilization::TribePolicy::FocusFoodAndFarms);
 
         save_world(&path, &sim).expect("save world");
         let mut loaded = Simulation::new_fresh(sim.seed);
@@ -8934,6 +8944,13 @@ mod tests {
         assert_eq!(p.treasury, 4_200);
         assert_eq!(p.last_event.as_deref(), Some("Coup installed #5 as dictator"));
         assert_eq!(p.reported_laws, [0.3, 0.4, 0.1, 0.2, 0.5]);
+        // The derived political effect is identical after a round trip: it is
+        // computed from the persisted constitution, not from transient state.
+        assert_eq!(
+            p.policy_effects(crate::sim::civilization::TribePolicy::FocusFoodAndFarms),
+            policy_before
+        );
+        assert!(p.parties.is_none(), "derived party cache is not persisted");
 
         let _ = std::fs::remove_file(&path);
     }
