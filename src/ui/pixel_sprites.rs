@@ -7080,7 +7080,8 @@ fn make_building_variant(
     // plaster, glazing, chimneys or framed roofs into these frames.
     if material.is_primitive() {
         draw_primitive_building(&mut c, kind, &pal, material, wealth, seed);
-        emboss_structure(&mut c);
+        // Keep primitive art flat: the +26 emboss highlight pushed Highland's
+        // blue accent into the modern-glazing colour band.
         c.apply_outline(outline);
         return c;
     }
@@ -7786,7 +7787,9 @@ fn make_construction_stage(
     // Wealth trim paints last so gold caps and planters always read on top of
     // the crew and material pallet.
     draw_wealth_trim(&mut c, stage, &profile, &pal, family, wealth, &sc);
-    emboss_structure(&mut c);
+    if !family.stage_material().is_primitive() {
+        emboss_structure(&mut c);
+    }
     c.apply_outline(outline);
     c
 }

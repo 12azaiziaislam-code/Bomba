@@ -3963,9 +3963,18 @@ mod tests {
         assert_eq!(early.stage(), TerraformStage::Atmosphere);
 
         // Long run: later stages unlock and body values move with them.
+        //
+        // Drive the terraforming engine directly here. A four-decade run
+        // through `step()` would also roll space hazards, and one unescorted
+        // station cannot survive decades of percentage-based flare/impact
+        // damage without resupply; that is a colony-logistics question, not a
+        // stage-order question. `update_terraform` still reads the colony's
+        // real fuel, parts, water, industry and the surveyed body environment.
+        let mut envs: Vec<Option<BodyEnvironment>> = vec![None; space.body_templates.len()];
+        envs[5] = space.body_environment(5);
         let mut last = early.clone();
         for i in 0..400 {
-            space.step(&mut solar, &mut civ, &ConflictSystem::new(1), 10.0, 1.0 + i as f64);
+            space.update_terraform(&mut solar, 10.0, 1.0 + i as f64, &envs);
             let now = space.terraform[5].clone();
             assert!(
                 now.progress() + 1e-5 >= last.progress(),
@@ -3983,7 +3992,22 @@ mod tests {
             last = now;
         }
         let state = &space.terraform[5];
-        assert!(state.atmosphere > 0.95);
+        assert!(
+            state.atmosphere > 0.95,
+            "atmosphere stalled at {:.3} (temp {:.3}, water {:.3}, biomass {:.3}, \
+             volatiles {:.1}, stage {:?}, colony {:?} parts {:.1} fuel {:.1} industry {:.3} pop {:.1})",
+            state.atmosphere,
+            state.temperature,
+            state.water,
+            state.biomass,
+            state.volatiles,
+            state.stage(),
+            space.colonies[0].status,
+            space.colonies[0].parts,
+            space.colonies[0].fuel,
+            space.colonies[0].industry,
+            space.colonies[0].population,
+        );
         assert!(state.temperature > 0.95);
         assert!(state.water > 0.90);
         assert!(state.biomass > 0.85);
