@@ -1279,6 +1279,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "global allocator counters; run isolated with --ignored"]
     fn memory_buffers_are_reused_without_allocations() {
         let mut scale = LabScale::try_new(config(100_000)).expect("100k fits");
         let resident = resident_pointers(&scale);
@@ -1313,6 +1314,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "global allocator counters; run isolated with --ignored"]
     fn hundred_k_memory_build_uses_a_handful_of_flat_buffers() {
         let config = config(100_000);
         let before = crate::test_memory::snapshot();
