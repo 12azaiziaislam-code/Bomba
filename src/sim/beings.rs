@@ -21,7 +21,9 @@ use crate::sim::injury::{
 };
 use crate::sim::innovation::{Experiment, ExperimentContext, InnovationSystem, Need};
 use crate::sim::gpu;
-use crate::sim::language::{quantize_word, CommContext, LanguageTracker, Lexicon, WordEntryStats};
+use crate::sim::language::{
+    quantize_word, CommContext, LanguageTracker, Lexicon, SemRole, WordEntryStats,
+};
 use crate::sim::live_culture::{
     LessonKind, LiveCulture, LiveCultureReport, LiveTools, RepairOutcome, TeachOutcome, ToolAttempt,
     TRAITS,
@@ -3729,6 +3731,10 @@ impl BeingsWorld {
         // situation vector.
         let mut tick_sounds: Vec<Option<SoundSeq>> = vec![None; n];
         let mut tick_sound_contexts: Vec<Option<ContextVec>> = vec![None; n];
+        // Two-word surface utterances built from what a citizen actually said
+        // this tick and the word it used last tick. Listeners parse these with
+        // their community grammar; nothing here imposes an order.
+        let mut tick_utterances: Vec<Option<([u16; 2], [SemRole; 2])>> = vec![None; n];
         // The live referential code rides on the same speech act. A citizen
         // that has something to report emits one bounded symbol from its own
         // production table; no global vocabulary exists.
@@ -3740,6 +3746,16 @@ impl BeingsWorld {
                 let sound = self.proto_lexicons[i].say(ctx, &mut self.rng);
                 tick_sounds[i] = Some(sound);
                 tick_sound_contexts[i] = Some(ctx);
+                // The previous tick's word is still in `spoken_word` because
+                // the apply pass has not run yet. Two grounded words form the
+                // utterance a neighbour can parse.
+                let previous_word = self.spoken_word[i] as u16;
+                let previous_role = SemRole::from_context(self.spoken_ctx[i]);
+                let current_role = SemRole::from_context(decisions[i].spoken_ctx);
+                tick_utterances[i] = Some((
+                    [previous_word, decisions[i].spoken_word as u16],
+                    [previous_role, current_role],
+                ));
                 let meaning = decisions[i].live_context;
                 let symbol = self.live_signal_codes[i].produce(meaning);
                 tick_live_symbols[i] = Some(symbol);
@@ -3944,6 +3960,33 @@ impl BeingsWorld {
                                 live_feedback[spk] += reward;
                                 live_feedback_count[spk] =
                                     live_feedback_count[spk].saturating_add(1);
+                            }
+                        }
+                        // Parse the speaker's two-word surface form with this
+                        // listener's community grammar. The grounded roles and
+                        // the agreement reward decide whether the convention is
+                        // reinforced, so grammar is learned from comprehension.
+                        if (i & 3) == 0 {
+                            if let Some((utterance, roles)) = tick_utterances[spk] {
+                                let language = crate::sim::social::TribeLanguage {
+                                    words: self.social_words[i],
+                                    changes: 0,
+                                    speakers: 0,
+                                    understood: 0,
+                                };
+                                let tribe_id = self.tribe_id[i];
+                                let child = self.age_days[i] < 10.0;
+                                if let Some(tribe_id) = tribe_id {
+                                    self.language_tracker.observe_grammar(
+                                        tribe_id,
+                                        &language,
+                                        &utterance,
+                                        &roles,
+                                        reward.max(0.0),
+                                        profile.attention(),
+                                        child,
+                                    );
+                                }
                             }
                         }
                         // Count an actual word acquisition, not every exposure.
