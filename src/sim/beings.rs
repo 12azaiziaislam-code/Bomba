@@ -1204,6 +1204,12 @@ pub struct BeingsWorld {
     pub cohort_deaths: u64,
     /// Allows tests and the UI to temporarily disable spatial LOD.
     pub cohort_lod_enabled: bool,
+    /// Hard ceiling on fully simulated (thinking) rows. `0` means unlimited,
+    /// which preserves the historical camera-only LOD. When set, the farthest
+    /// active rows beyond the cap are parked using their regional cohort, and
+    /// dormant rows are not woken past the cap. A live 10k world therefore
+    /// keeps a bounded cognition budget no matter how wide the camera focus is.
+    pub max_active_cognition: usize,
     pub step_count: u64,
     pub full_think_count: usize,
     pub skipped_think_count: usize,
@@ -1356,6 +1362,7 @@ impl BeingsWorld {
             cohort_births: 0,
             cohort_deaths: 0,
             cohort_lod_enabled: true,
+            max_active_cognition: 0,
             step_count: 0,
             full_think_count: 0,
             skipped_think_count: 0,
@@ -1668,6 +1675,13 @@ impl BeingsWorld {
         }
         let (fx, fy, radius) = focus;
         let budget = budget.max(1);
+        // `0` keeps the historical unbounded camera LOD. A non-zero value is a
+        // hard cognition budget for very large populations.
+        let cap = if self.max_active_cognition == 0 {
+            usize::MAX
+        } else {
+            self.max_active_cognition.max(1)
+        };
         let mut converted = 0usize;
 
         // Near -> far. Park agents a comfortable margin beyond the visible
@@ -1689,6 +1703,39 @@ impl BeingsWorld {
             }
         }
 
+        // Hard cognition cap. The farthest active rows are parked first, so
+        // the rows that remain fully simulated are the ones closest to the
+        // camera focus. This is a bounded, deterministic transition: it runs
+        // only while the population is over budget and never invents rows.
+        if self.active_len() > cap {
+            let active = self.active_len();
+            let park = active - cap;
+            let mut ranked: Vec<(f32, usize)> = (0..active)
+                .map(|i| {
+                    let dx = SpatialGrid::wrapped_dx(self.x[i], fx);
+                    let dy = self.y[i] - fy;
+                    (dx * dx + dy * dy, i)
+                })
+                .collect();
+            ranked.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+            let mut retire = vec![false; active];
+            for &(_, i) in ranked.iter().take(park) {
+                retire[i] = true;
+            }
+            let mut i = 0usize;
+            while i < self.active_len() {
+                if retire[i] {
+                    self.retire_being(i, cohorts);
+                    // The row swapped in from the old active boundary inherits
+                    // that row's parking decision.
+                    retire[i] = retire[self.active_len()];
+                    converted += 1;
+                } else {
+                    i += 1;
+                }
+            }
+        }
+
         // Far -> near.  Region centres give a stable hysteresis band so a
         // parked row does not flicker across the focus boundary.
         let near_radius = if radius <= 0.0 {
@@ -1698,25 +1745,36 @@ impl BeingsWorld {
         };
         let near_r2 = near_radius * near_radius;
         let wake_all = radius >= 100_000.0;
-        let mut i = self.active_len();
-        while i < self.ids.len() && converted < budget {
-            let region = self.cohort_region[i] as usize;
-            if region >= COHORT_REGIONS {
-                // Defensive: malformed row, make it active again.
-                self.activate_being(i, planet, cohorts);
-                converted += 1;
-                i = i.max(self.active_len());
-                continue;
+        // One cheap region table replaces per-row distance math for dormant
+        // rows far from the focus. The test is bit-identical to the row-level
+        // centre distance test used before.
+        let mut near_region = [false; COHORT_REGIONS];
+        if !wake_all {
+            for (region, near) in near_region.iter_mut().enumerate() {
+                let (rx, ry) = cohort_region_center(region);
+                let dx = SpatialGrid::wrapped_dx(rx, fx);
+                let dy = ry - fy;
+                *near = dx * dx + dy * dy <= near_r2;
             }
-            let (rx, ry) = cohort_region_center(region);
-            let dx = SpatialGrid::wrapped_dx(rx, fx);
-            let dy = ry - fy;
-            if wake_all || dx * dx + dy * dy <= near_r2 {
+        }
+        if self.active_len() < cap {
+            let mut i = self.active_len();
+            while i < self.ids.len() && converted < budget && self.active_len() < cap {
+                let region = self.cohort_region[i] as usize;
+                if region >= COHORT_REGIONS {
+                    // Defensive: malformed row, make it active again.
+                    self.activate_being(i, planet, cohorts);
+                    converted += 1;
+                    i = i.max(self.active_len());
+                    continue;
+                }
+                if !wake_all && !near_region[region] {
+                    i += 1;
+                    continue;
+                }
                 self.activate_being(i, planet, cohorts);
                 converted += 1;
                 i = i.max(self.active_len());
-            } else {
-                i += 1;
             }
         }
         converted
@@ -2750,11 +2808,13 @@ impl BeingsWorld {
         day: f64,
         kin_proximity: &[KinProximity],
     ) -> Vec<AutonomyIntent> {
-        let n = self.ids.len();
+        let n = self.active_len();
         if n == 0 {
             return Vec::new();
         }
-        let avg_wealth = (self.wealth.iter().sum::<f32>() / n as f32).max(8.0);
+        // Dormant rows do not plan. Averaging only over the active prefix keeps
+        // the same numbers as before when the whole population is active.
+        let avg_wealth = (self.wealth[..n].iter().sum::<f32>() / n as f32).max(8.0);
         let (focus_x, focus_y, focus_radius) = self.cognition_focus;
         let focus_r2 = focus_radius * focus_radius;
         // At high speed a substep can cover a large slice of a day. Planning
@@ -6002,9 +6062,11 @@ impl BeingsWorld {
         }
     }
 
-    /// One bounded pass over real partner/child/parent links for every row.
+    /// One bounded pass over real partner/child/parent links for every active
+    /// row. Dormant rows keep their registry links but are not scored until
+    /// they wake up.
     fn real_kin_proximity(&self, idx_of: &HashMap<u64, usize>) -> Vec<KinProximity> {
-        let n = self.ids.len();
+        let n = self.active_len();
         // Each row reads only its own family record and the read-only position
         // arrays, so the pass can run in parallel with identical results.
         (0..n)
