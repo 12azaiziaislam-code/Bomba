@@ -965,6 +965,8 @@ mod tests {
             knowledge: 0,
             risk: 0.30,
             landing_site: 0,
+            design_id: 0,
+            hull_id: 0,
         }
     }
 
