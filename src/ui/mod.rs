@@ -50,10 +50,10 @@ use outfit_variants::{OutfitEnvironment, OutfitStabilizer, Season};
 use pixel_sprites::SpriteAtlas;
 use rand::Rng;
 use render_world::{
-    context_color, draw_building_interiors, draw_caravans, draw_courtship, draw_disasters,
-    draw_earth_liftoffs, draw_humanoids, draw_infiltration_agents, draw_offworld_surface,
-    draw_public_life, draw_terrain_25d, draw_trees, draw_villages_and_buildings,
-    draw_weather_overlay, draw_wildlife,
+    context_color, draw_building_interiors, draw_caravans, draw_carcasses, draw_courtship,
+    draw_disasters, draw_earth_liftoffs, draw_humanoids, draw_infiltration_agents,
+    draw_offworld_surface, draw_public_life, draw_terrain_25d, draw_trees,
+    draw_villages_and_buildings, draw_weather_overlay, draw_wildlife,
 };
 
 const UV_NORMAL: Rect = Rect::from_min_max(Pos2::new(0.0, 0.0), Pos2::new(1.0, 1.0));
@@ -6606,6 +6606,16 @@ impl GenesisApp {
             draw_public_life(
                 &painter,
                 &self.sim.civ,
+                map_rect,
+                rect,
+                self.earth_zoom,
+                self.anim_time,
+            );
+            // Carrion sits on the ground under the living animals, so a
+            // scavenger visibly stands over the remains it is stripping.
+            draw_carcasses(
+                &painter,
+                &self.sim.fauna.carcasses,
                 map_rect,
                 rect,
                 self.earth_zoom,

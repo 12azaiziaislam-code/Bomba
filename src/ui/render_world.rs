@@ -12,7 +12,7 @@ use crate::sim::courtship::{
 };
 use crate::sim::espionage::SpyState;
 use crate::sim::family::PregnancyRegistry;
-use crate::sim::fauna::{FaunaState, FaunaWorld, Species};
+use crate::sim::fauna::{Carcass, CarcassStage, FaunaState, FaunaWorld, Species};
 use crate::sim::hazards::HazardsSystem;
 use crate::sim::language::CommContext;
 use crate::sim::planet::{
@@ -5561,6 +5561,283 @@ pub fn draw_wildlife(
     }
 }
 
+// --- Carrion --------------------------------------------------------------
+//
+// Carcasses are drawn as flattened remains, never as gore. The four decay
+// stages are distinct silhouettes: hide and haunch (fresh), exposed ribs
+// (turning), a dark collapsed stain (rotten), and a pale, clean skeleton
+// (bones). Flies orbit only while meat remains. The whole pass is programmatic
+// pixel art so it follows zoom exactly and needs no extra atlas cells.
+
+pub const CARCASS_DRAW_CAP: usize = 96;
+/// Below this zoom a carcass is a single ground-coloured pixel.
+pub const CARCASS_SYMBOL_ZOOM: f32 = 1.4;
+/// At and above this zoom the ribs, skull and flies are legible.
+pub const CARCASS_DETAIL_ZOOM: f32 = 3.2;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CarcassLod {
+    Hidden,
+    Symbols,
+    Detail,
+}
+
+impl CarcassLod {
+    pub fn from_zoom(zoom: f32) -> Self {
+        if !zoom.is_finite() || zoom < CARCASS_SYMBOL_ZOOM {
+            Self::Hidden
+        } else if zoom < CARCASS_DETAIL_ZOOM {
+            Self::Symbols
+        } else {
+            Self::Detail
+        }
+    }
+
+    pub fn draws_detail(self) -> bool {
+        self == Self::Detail
+    }
+}
+
+/// Per-frame carcass draw budget. Tight enough that a mass die-off cannot
+/// flood the frame, loose enough to show a full kill site.
+pub fn carcass_draw_cap(zoom: f32) -> usize {
+    match CarcassLod::from_zoom(zoom) {
+        CarcassLod::Hidden => 0,
+        CarcassLod::Symbols => 48,
+        CarcassLod::Detail => CARCASS_DRAW_CAP,
+    }
+}
+
+/// How many carcasses are painted out of `total` at `zoom`. Pure, so the LOD
+/// budget is testable without an egui painter.
+pub fn carcass_visible_count(total: usize, zoom: f32) -> usize {
+    let cap = carcass_draw_cap(zoom);
+    if cap == 0 || total == 0 {
+        0
+    } else if total <= cap {
+        total
+    } else {
+        total.div_ceil(subsample_stride(total, cap))
+    }
+}
+
+fn carcass_seed(c: &Carcass) -> u32 {
+    let xi = (c.x * 16.0).round() as i32 as u32;
+    let yi = (c.y * 16.0).round() as i32 as u32;
+    xi.wrapping_mul(0x9E37_79B1) ^ yi.rotate_left(16)
+}
+
+fn carcass_stage_colors(stage: CarcassStage) -> ([u8; 3], [u8; 3], [u8; 3]) {
+    match stage {
+        // hide, shadow/stain, exposed bone
+        CarcassStage::Fresh => ([118, 82, 52], [66, 48, 34], [222, 214, 192]),
+        CarcassStage::Turning => ([102, 78, 56], [56, 48, 38], [224, 216, 194]),
+        CarcassStage::Rotten => ([88, 84, 62], [48, 50, 38], [214, 208, 186]),
+        CarcassStage::Bones => ([176, 170, 150], [62, 58, 48], [228, 222, 202]),
+    }
+}
+
+fn carcass_c(rgb: [u8; 3], alpha: u8) -> Color32 {
+    Color32::from_rgba_unmultiplied(rgb[0], rgb[1], rgb[2], alpha)
+}
+
+/// Draw all visible carcasses. Call after ground/buildings and before actors
+/// so remains sit on the ground and animals stand over them.
+pub fn draw_carcasses(
+    painter: &egui::Painter,
+    carcasses: &[Carcass],
+    map_rect: Rect,
+    view_rect: Rect,
+    zoom: f32,
+    anim_time: f32,
+) {
+    let lod = CarcassLod::from_zoom(zoom);
+    if lod == CarcassLod::Hidden || carcasses.is_empty() {
+        return;
+    }
+    let stride = subsample_stride(carcasses.len(), carcass_draw_cap(zoom));
+    if stride == usize::MAX {
+        return;
+    }
+
+    // Cull and depth-sort. The index tie-break keeps equal rows stable and
+    // deterministic across frames.
+    let mut order: Vec<(f32, usize)> = Vec::with_capacity(carcasses.len().min(64));
+    let mut i = 0usize;
+    while i < carcasses.len() {
+        let c = &carcasses[i];
+        if c.x.is_finite() && c.y.is_finite() {
+            let pos = Pos2::new(map_rect.left() + c.x * zoom, map_rect.top() + c.y * zoom);
+            if point_in_view(pos, view_rect, 40.0) {
+                order.push((c.y, i));
+            }
+        }
+        i = i.saturating_add(stride.max(1));
+    }
+    order.sort_by(|a, b| {
+        a.0.partial_cmp(&b.0)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then(a.1.cmp(&b.1))
+    });
+
+    for (_, idx) in order {
+        let c = &carcasses[idx];
+        let pos = Pos2::new(map_rect.left() + c.x * zoom, map_rect.top() + c.y * zoom);
+        draw_carcass_at(painter, c, pos, zoom, lod, anim_time);
+    }
+}
+
+fn draw_carcass_at(
+    painter: &egui::Painter,
+    c: &Carcass,
+    ground: Pos2,
+    zoom: f32,
+    lod: CarcassLod,
+    anim_time: f32,
+) {
+    let stage = c.stage();
+    let (hide, stain, bone) = carcass_stage_colors(stage);
+    // Smaller kills draw smaller remains; alpha fades as the carcass is
+    // stripped so a nearly eaten body disappears instead of popping.
+    let size_scale = (0.45 + (c.biomass.max(0.0) / 40.0).sqrt() * 0.55).clamp(0.45, 1.15);
+    let body_len = (0.82 * size_scale * zoom).max(3.0);
+    let body_h = (body_len * 0.34).max(1.5);
+    let fade = (0.35 + 0.65 * (c.biomass / 2.5).clamp(0.0, 1.0)).clamp(0.0, 1.0);
+    let alpha = (232.0 * fade) as u8;
+    let flesh_alpha = (alpha as f32 * (0.28 + 0.72 * c.freshness())) as u8;
+
+    if !lod.draws_detail() {
+        let col = if stage == CarcassStage::Bones {
+            carcass_c(bone, alpha)
+        } else {
+            carcass_c(hide, alpha)
+        };
+        painter.rect_filled(
+            Rect::from_center_size(ground, Vec2::new(3.0, 2.0)),
+            0.5,
+            col,
+        );
+        return;
+    }
+
+    // Dark flattened apron keeps the body anchored to the ground without any
+    // red or glossy "gore" colour.
+    painter.rect_filled(
+        Rect::from_center_size(
+            ground + Vec2::new(0.0, body_h * 0.22),
+            Vec2::new(body_len * 1.18, body_h * 0.82),
+        ),
+        (body_h * 0.28).min(2.0),
+        carcass_c(stain, (alpha as f32 * 0.34) as u8),
+    );
+
+    if stage != CarcassStage::Bones && flesh_alpha > 4 {
+        // Torso and haunch: two flat rectangles read as a fallen animal.
+        painter.rect_filled(
+            Rect::from_center_size(
+                ground + Vec2::new(body_len * 0.04, -body_h * 0.10),
+                Vec2::new(body_len * 0.78, body_h),
+            ),
+            (body_h * 0.22).min(2.0),
+            carcass_c(hide, flesh_alpha),
+        );
+        painter.rect_filled(
+            Rect::from_center_size(
+                ground + Vec2::new(body_len * 0.30, -body_h * 0.02),
+                Vec2::new(body_len * 0.36, body_h * 1.08),
+            ),
+            (body_h * 0.18).min(2.0),
+            carcass_c(hide, (flesh_alpha as f32 * 0.82) as u8),
+        );
+
+        // Neck and head, tucked toward the front.
+        let head = Rect::from_center_size(
+            ground + Vec2::new(-body_len * 0.42, -body_h * 0.06),
+            Vec2::new(body_len * 0.22, body_h * 0.56),
+        );
+        painter.rect_filled(
+            head,
+            (body_h * 0.18).min(2.0),
+            carcass_c(hide, flesh_alpha),
+        );
+        let eye = (body_len * 0.035).max(1.0);
+        painter.rect_filled(
+            Rect::from_center_size(
+                head.center() + Vec2::new(-head.width() * 0.16, -head.height() * 0.10),
+                Vec2::splat(eye),
+            ),
+            0.0,
+            Color32::from_rgba_unmultiplied(28, 24, 20, (flesh_alpha as f32 * 0.7) as u8),
+        );
+    }
+
+    // Ribs and skull emerge as flesh recedes. Bones always show the full cage.
+    let rib_count = match stage {
+        CarcassStage::Fresh => 0,
+        CarcassStage::Turning => 2,
+        CarcassStage::Rotten => 3,
+        CarcassStage::Bones => 4,
+    };
+    let bone_alpha = if stage == CarcassStage::Bones {
+        alpha
+    } else {
+        (alpha as f32 * (0.45 + 0.55 * (1.0 - c.freshness()))) as u8
+    };
+    let stroke_w = (body_h * 0.16).clamp(1.0, 2.0);
+    for k in 0..rib_count {
+        let t = if rib_count <= 1 {
+            0.5
+        } else {
+            k as f32 / (rib_count - 1) as f32
+        };
+        let x = ground.x + body_len * (-0.26 + 0.52 * t);
+        let top = ground.y - body_h * (0.46 + 0.10 * remnant_unit(carcass_seed(c), 20 + k));
+        let bottom = ground.y + body_h * 0.30;
+        painter.line_segment(
+            [Pos2::new(x, top), Pos2::new(x, bottom)],
+            Stroke::new(stroke_w, carcass_c(bone, bone_alpha)),
+        );
+    }
+
+    // Skull and, for bare bones, two leg bones.
+    let skull = Rect::from_center_size(
+        ground + Vec2::new(-body_len * 0.43, -body_h * 0.08),
+        Vec2::new((body_len * 0.20).max(2.0), (body_h * 0.52).max(1.5)),
+    );
+    painter.rect_filled(skull, 0.0, carcass_c(bone, bone_alpha));
+    if stage == CarcassStage::Bones {
+        for k in 0..2u32 {
+            let sx = ground.x - body_len * (0.10 + 0.26 * k as f32);
+            painter.line_segment(
+                [
+                    Pos2::new(sx, ground.y + body_h * 0.18),
+                    Pos2::new(sx + body_len * 0.28, ground.y + body_h * 0.62),
+                ],
+                Stroke::new(stroke_w, carcass_c(bone, bone_alpha)),
+            );
+        }
+    }
+
+    // Flies: two or three one-pixel specks orbiting fresh/turning/rotten
+    // remains. They vanish with the meat, so bones stay quiet.
+    if stage != CarcassStage::Bones && zoom >= 6.0 {
+        let seed = carcass_seed(c);
+        let flies = if stage == CarcassStage::Rotten { 3 } else { 2 };
+        for k in 0..flies {
+            let phase = anim_time * 1.9 + remnant_unit(seed, 40 + k) * std::f32::consts::TAU;
+            let fx = ground.x + phase.cos() * body_len * (0.32 + 0.18 * remnant_unit(seed, 50 + k));
+            let fy = ground.y - body_h * 0.55
+                + phase.sin() * body_h * 0.45
+                - remnant_unit(seed, 60 + k) * body_h * 0.3;
+            painter.rect_filled(
+                Rect::from_center_size(Pos2::new(fx, fy), Vec2::splat(1.0)),
+                0.0,
+                Color32::from_rgba_unmultiplied(38, 36, 30, 170),
+            );
+        }
+    }
+}
+
 /// Shared depth key for a citizen or animal: its feet are the ground contact.
 pub fn actor_depth_key(planet: &Planet, x: f32, y: f32, id: u64) -> DepthKey {
     crate::sim::terrain_25d::world_key(
@@ -10621,6 +10898,24 @@ mod tests {
             let half = interior_floor_rect(building_footprint_rect(map, zoom * 0.5, &b), zoom * 0.5);
             assert!((floor.width() * 0.5 - half.width()).abs() < 1e-2);
             assert!((floor.height() * 0.5 - half.height()).abs() < 1e-2);
+        }
+    }
+
+    #[test]
+    fn carcass_lod_is_bounded_and_deterministic() {
+        assert_eq!(CarcassLod::from_zoom(0.2), CarcassLod::Hidden);
+        assert_eq!(CarcassLod::from_zoom(f32::NAN), CarcassLod::Hidden);
+        assert_eq!(CarcassLod::from_zoom(1.5), CarcassLod::Symbols);
+        assert_eq!(CarcassLod::from_zoom(3.5), CarcassLod::Detail);
+        assert_eq!(carcass_draw_cap(0.2), 0);
+        assert_eq!(carcass_visible_count(500, 0.2), 0);
+        assert!(carcass_draw_cap(8.0) <= CARCASS_DRAW_CAP);
+        for zoom in [1.0_f32, 3.2, 8.0, 40.0] {
+            let a = carcass_visible_count(1_000, zoom);
+            let b = carcass_visible_count(1_000, zoom);
+            assert_eq!(a, b, "carcass LOD must be deterministic");
+            assert!(a <= carcass_draw_cap(zoom));
+            assert!(a <= 1_000);
         }
     }
 
