@@ -9,6 +9,9 @@
 use crate::sim::beings::{BeingsWorld, DeathCause};
 use crate::sim::brain::Discovery;
 use crate::sim::civilization::{CivilizationSystem, GovType, TechEra, Tribe, TribePolicy};
+use crate::sim::combat_vfx::{
+    BattleVfxEvent, CombatVfxWorld, NuclearVfxEvent,
+};
 use crate::sim::fauna::SpatialGrid;
 use crate::sim::hazards::{HazardsSystem, IncidentKind};
 use crate::sim::injury::{MassacreKind, MassacreRecord};
@@ -362,6 +365,8 @@ pub struct ConflictSystem {
     pub betrayals: Vec<Betrayal>,
     pub envoys: Vec<Envoy>,
     pub event_log: VecDeque<String>,
+    /// Presentation-only battle effects and recent-hit feed. Never serialized.
+    pub vfx: CombatVfxWorld,
     pub total_wars_declared: u64,
     pub total_peace_treaties: u64,
     pub total_battles: u64,
@@ -410,6 +415,7 @@ impl ConflictSystem {
             betrayals: Vec::new(),
             envoys: Vec::new(),
             event_log: VecDeque::with_capacity(48),
+            vfx: CombatVfxWorld::new(),
             total_wars_declared: 0,
             total_peace_treaties: 0,
             total_battles: 0,
@@ -2112,6 +2118,58 @@ impl ConflictSystem {
             let killed = report.killed as u64;
             self.total_combat_deaths += killed;
 
+            // Presentation-only VFX/feed, driven by the same damage report.
+            // A rejected declaration or an empty clash never reaches this
+            // path, so no fake hit markers are created.
+            let (wx, wy, ranged) = civ
+                .tribes
+                .iter()
+                .find(|t| t.id == winner)
+                .map(|t| {
+                    (
+                        t.center_x,
+                        t.center_y,
+                        t.era >= TechEra::Agriculture,
+                    )
+                })
+                .unwrap_or((lx, ly, false));
+            let dx = SpatialGrid::wrapped_dx(wx, lx);
+            let dy = ly - wy;
+            let angle = if dx.abs() + dy.abs() > 1e-4 {
+                dy.atan2(dx)
+            } else {
+                0.0
+            };
+            let attacker_name = civ
+                .tribes
+                .iter()
+                .find(|t| t.id == a)
+                .map(|t| t.name.as_str())
+                .unwrap_or("attacker");
+            let defender_name = civ
+                .tribes
+                .iter()
+                .find(|t| t.id == b)
+                .map(|t| t.name.as_str())
+                .unwrap_or("defender");
+            self.vfx.record_battle(BattleVfxEvent {
+                year,
+                attacker: a,
+                attacker_name,
+                defender: b,
+                defender_name,
+                winner,
+                x: lx,
+                y: ly,
+                angle,
+                killed: report.killed,
+                injured: report.injured,
+                exposed: report.exposed,
+                displaced: report.displaced,
+                severity,
+                ranged,
+            });
+
             // Massacres are remembered as bounded history and leave a lasting
             // relationship/memory scar rather than only a one-line event log.
             if report.killed >= crate::sim::injury::MASSACRE_THRESHOLD {
@@ -2548,6 +2606,31 @@ impl ConflictSystem {
         let defender_name = defender_tribe.name.clone();
 
         let report = beings.apply_area_damage(cx, cy, 42.0, 2.8, DeathCause::Nuclear);
+        let attacker_name = civ
+            .tribes
+            .iter()
+            .find(|t| t.id == attacker)
+            .map(|t| t.name.clone())
+            .unwrap_or_else(|| format!("#{}", attacker));
+        let war_id = self
+            .wars
+            .iter()
+            .rev()
+            .find(|w| w.active && w.involves(attacker) && w.involves(defender))
+            .map(|w| w.id)
+            .unwrap_or(0);
+        self.vfx.record_nuclear_strike(NuclearVfxEvent {
+            year,
+            attacker,
+            attacker_name: &attacker_name,
+            defender,
+            defender_name: &defender_name,
+            x: cx,
+            y: cy,
+            killed: report.killed,
+            injured: report.injured,
+            displaced: report.displaced,
+        });
         if report.killed >= crate::sim::injury::MASSACRE_THRESHOLD {
             if beings.record_massacre(MassacreRecord::new(
                 year,
@@ -2849,6 +2932,7 @@ impl ConflictSystem {
         if dt_days <= 0.0 {
             return;
         }
+        self.vfx.begin_step();
         self.sync_states(civ);
         self.decay_treaties(civ, dt_days);
         self.sync_sites(civ);
@@ -3298,6 +3382,15 @@ mod tests {
             civ.get_relation(1, 2).trust < 0.2,
             "massacre must scar the relationship"
         );
+        assert_eq!(
+            conflict.vfx.last_feed().map(|e| e.outcome),
+            Some(crate::sim::combat_vfx::CombatOutcome::NuclearStrike),
+            "a successful strike must appear in the combat feed"
+        );
+        assert!(
+            conflict.vfx.effects_len() > 0,
+            "a successful strike must spawn bounded effects"
+        );
         let _ = weather.step(&mut planet, 1.0, 31.0, 0.0);
     }
 
@@ -3375,6 +3468,88 @@ mod tests {
             deaths > 0 || conflict.total_famine_deaths > 0,
             "destroyed fields plus empty granaries must cause famine deaths"
         );
+    }
+
+    #[test]
+    fn combat_vfx_follow_real_battles_and_reject_refused_actions() {
+        let (mut civ, mut conflict) = two_tribe_setup(TechEra::Metallurgy, 0);
+
+        // Rejected declaration (nuclear deterrence) must not create any VFX.
+        conflict.set_warheads(2, 1);
+        assert!(!conflict.declare_war(&mut civ, 1, 2, CasusBelli::PoliticalAmbition, 2.0));
+        assert_eq!(conflict.vfx.feed_len(), 0);
+        assert_eq!(conflict.vfx.effects_len(), 0);
+
+        // A real declared war and one real battle step.
+        assert!(conflict.declare_war(&mut civ, 2, 1, CasusBelli::ResourceScarcity, 3.0));
+        let mut planet = Planet::generate(9);
+        let mut hazards = HazardsSystem::new(9);
+        let mut weather = WeatherSystem::new(9, &planet);
+        let mut space = SpaceProgram::new(9, &SolarSystem::new(9));
+        let mut beings = BeingsWorld::new(9, &planet, 120);
+        for i in 0..beings.len() {
+            // Cover both settlement centres so the test does not depend on
+            // which side wins the power comparison.
+            if i % 2 == 0 {
+                beings.x[i] = 200.0;
+                beings.y[i] = 200.0;
+            } else {
+                beings.x[i] = 400.0;
+                beings.y[i] = 300.0;
+            }
+            beings.health[i] = 0.9;
+            beings.energy[i] = 60.0;
+            beings.inside_home[i] = false;
+        }
+        conflict.step(
+            &mut planet,
+            &mut civ,
+            &mut beings,
+            &mut hazards,
+            &mut weather,
+            &mut space,
+            0.5,
+            3.0,
+        );
+        assert!(
+            conflict.vfx.feed_len() >= 1,
+            "a resolved battle must record a hit"
+        );
+        assert!(
+            conflict.vfx.effects_len() >= 4,
+            "a resolved battle must spawn bounded effects"
+        );
+        let entry = conflict.vfx.last_feed().expect("battle feed entry");
+        assert_eq!(entry.attacker, 2);
+        assert_eq!(entry.defender, 1);
+        assert!(
+            entry.killed + entry.injured > 0,
+            "the hit must be real: killed={} injured={} at ({:.0},{:.0}) beings={}",
+            entry.killed,
+            entry.injured,
+            entry.x,
+            entry.y,
+            beings.len()
+        );
+        let kinds: Vec<_> = conflict.vfx.effects().iter().map(|e| e.kind).collect();
+        assert!(kinds.contains(&crate::sim::combat_vfx::CombatEffectKind::DustPuff));
+        assert!(kinds.contains(&crate::sim::combat_vfx::CombatEffectKind::ImpactRing));
+
+        // A rejected nuclear launch (no warhead) must not add effects/feed.
+        let effects_before = conflict.vfx.effects_len();
+        let feed_before = conflict.vfx.feed_len();
+        assert!(!conflict.launch_nuclear_strike(
+            &mut planet,
+            &mut civ,
+            &mut beings,
+            &mut hazards,
+            &mut space,
+            1,
+            2,
+            3.5
+        ));
+        assert_eq!(conflict.vfx.effects_len(), effects_before);
+        assert_eq!(conflict.vfx.feed_len(), feed_before);
     }
 
     #[test]

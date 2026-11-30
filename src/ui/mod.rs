@@ -53,7 +53,7 @@ use render_world::{
     context_color, draw_building_interiors, draw_caravans, draw_courtship, draw_disasters,
     draw_earth_liftoffs, draw_humanoids, draw_infiltration_agents, draw_offworld_surface,
     draw_public_life, draw_terrain_25d, draw_trees, draw_villages_and_buildings,
-    draw_weather_overlay, draw_wildlife,
+    draw_weather_overlay, draw_wildlife, draw_combat_vfx,
 };
 
 const UV_NORMAL: Rect = Rect::from_min_max(Pos2::new(0.0, 0.0), Pos2::new(1.0, 1.0));
@@ -1050,6 +1050,10 @@ impl eframe::App for GenesisApp {
 
         let sim_started = std::time::Instant::now();
         self.last_substeps = self.sim.advance(dt);
+        // Combat effects are presentation-only and age in real seconds, not
+        // simulated days, so pauses and warp speed do not freeze or stretch
+        // their visual lifetime.
+        self.sim.conflict.vfx.tick(dt);
         let sim_ms = sim_started.elapsed().as_secs_f32() * 1000.0;
         // Research experiments run off-thread; this only drains the result
         // channel and never blocks the render loop.
@@ -6660,6 +6664,13 @@ impl GenesisApp {
                 rect,
                 self.earth_zoom,
                 self.anim_time,
+            );
+            draw_combat_vfx(
+                &painter,
+                &self.sim.conflict.vfx,
+                map_rect,
+                rect,
+                self.earth_zoom,
             );
             draw_earth_liftoffs(
                 &painter,
