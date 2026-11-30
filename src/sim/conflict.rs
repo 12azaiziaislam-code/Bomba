@@ -1038,6 +1038,7 @@ impl ConflictSystem {
                 continue;
             };
             let at_war = war_pairs.iter().any(|&(a, b)| a == tid || b == tid);
+            let war_support = civ.media.war_support(tid);
             {
                 let tribe = &mut civ.tribes[ti];
                 let state = &mut self.states[si];
@@ -1111,7 +1112,13 @@ impl ConflictSystem {
                     state.war_exhaustion = (state.war_exhaustion - 0.010 * dt_days).max(0.0);
                 }
                 let food_ratio = (tribe.food_stock / (pop * 2.5 + 4.0)).clamp(0.0, 1.0);
-                state.morale = (tribe.approval * 0.55 + food_ratio * 0.35
+                // Media war support is a real input: a settlement that has
+                // been rallied by its press and by verified intel keeps its
+                // army in the field longer than one whose stories undercut
+                // the war.
+                state.morale = (tribe.approval * 0.50
+                    + food_ratio * 0.32
+                    + (war_support - 0.50) * 0.24
                     - state.war_exhaustion * 0.45)
                     .clamp(0.0, 1.0);
 

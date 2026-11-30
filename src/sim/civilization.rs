@@ -1984,6 +1984,12 @@ impl CivilizationSystem {
         self.civ_log.push_back(format!("[Yr {:.1}] {}", year, msg));
     }
 
+    /// Append a message produced by a sibling system (espionage, media) to
+    /// the settlement chronicle without making `push_log` public.
+    pub fn push_external_log(&mut self, year: f64, msg: String) {
+        self.push_log(year, msg);
+    }
+
     fn push_trade_log(&mut self, year: f64, msg: String) {
         if self.trade_log.len() >= 28 {
             self.trade_log.pop_front();
@@ -3628,6 +3634,25 @@ impl CivilizationSystem {
                         v_prot += vote_power;
                     } else {
                         v_schol += vote_power;
+                    }
+                }
+
+                // Media and covert campaigns apply real electoral pressure.
+                // Negative bias moves votes to the opposition; positive bias
+                // protects the governing coalition. The pressure is consumed
+                // and softened by the act of holding the election.
+                let election_bias = self.media.consume_election_bias(t.id);
+                if election_bias.abs() > 0.04 {
+                    let cast = (v_prov + v_schol + v_prot).max(1) as f32;
+                    let extra = (cast * election_bias.abs() * 0.18).round() as u32;
+                    if election_bias < 0.0 {
+                        if t.approval < 0.50 {
+                            v_prot = v_prot.saturating_add(extra);
+                        } else {
+                            v_schol = v_schol.saturating_add(extra);
+                        }
+                    } else {
+                        v_prov = v_prov.saturating_add(extra);
                     }
                 }
 

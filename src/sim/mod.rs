@@ -428,6 +428,22 @@ impl Simulation {
         );
         #[cfg(test)]
         crate::sim::perf_probe::lap("advance.civ", &mut phase);
+        // Covert activity runs after the settlement tick and before conflict:
+        // sabotage/stocks and intel/war support must affect this same war tick.
+        let espionage_report = self.civ.espionage.step(
+            &mut self.civ.tribes,
+            &mut self.civ.knowledge,
+            &mut self.beings,
+            &mut self.civ.relations,
+            Some(&mut self.civ.media),
+            target_days as f32,
+            year,
+        );
+        for msg in espionage_report.events {
+            self.civ.push_external_log(year, msg);
+        }
+        #[cfg(test)]
+        crate::sim::perf_probe::lap("advance.espionage", &mut phase);
         self.conflict.step(
             &mut self.planet,
             &mut self.civ,
