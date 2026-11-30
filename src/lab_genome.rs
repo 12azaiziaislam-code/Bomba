@@ -267,12 +267,9 @@ impl LabGenome {
     pub fn random(seed: u64, arch: LabArch) -> Self {
         let (input, hidden, output) = arch.clamped();
         let params = LabArch::new(input, hidden, output).params_len();
-        let mut weights = Vec::with_capacity(params);
-        for i in 0..params {
-            let key = gene_key(seed, 0, DOMAIN_INIT, 0, i as u32);
-            let unit = unit_from_key(key);
-            weights.push((unit * 2.0 - 1.0) * FOUNDER_WEIGHT_SCALE);
-        }
+        let mut weights = vec![0.0f32; params];
+        let written = Self::write_random_weights(seed, arch, &mut weights);
+        debug_assert_eq!(written, params);
         Self {
             id: seed,
             generation: 0,
@@ -283,6 +280,24 @@ impl LabGenome {
             weights,
             traits: LabTraits::random(seed),
         }
+    }
+
+    /// Write a deterministic founder genome's weights into `out`.
+    ///
+    /// This is the allocation-free construction path used by large lab
+    /// populations: the caller owns one flat `Vec<f32>` and fills each agent's
+    /// slice in place, so no per-agent weight `Vec` is created. Returns how
+    /// many weights were written (`min(out.len(), arch.params_len())`).
+    pub fn write_random_weights(seed: u64, arch: LabArch, out: &mut [f32]) -> usize {
+        let (input, hidden, output) = arch.clamped();
+        let params = LabArch::new(input, hidden, output).params_len();
+        let n = params.min(out.len());
+        for (i, slot) in out[..n].iter_mut().enumerate() {
+            let key = gene_key(seed, 0, DOMAIN_INIT, 0, i as u32);
+            let unit = unit_from_key(key);
+            *slot = (unit * 2.0 - 1.0) * FOUNDER_WEIGHT_SCALE;
+        }
+        n
     }
 
     /// Shape of this genome.
