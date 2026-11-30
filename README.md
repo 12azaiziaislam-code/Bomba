@@ -150,6 +150,9 @@ cargo run --release
 The executable is written to `target\release\genesis_sim.exe`. The first build downloads and
 compiles dependencies, including wgpu, so it takes noticeably longer than subsequent builds.
 
+Release packaging for Windows (portable zip and an optional Inno Setup installer) is documented in
+[`docs/INSTALL.md`](docs/INSTALL.md) and automated by `scripts/package_windows.ps1`.
+
 For a development build with faster compile times:
 
 ```powershell
