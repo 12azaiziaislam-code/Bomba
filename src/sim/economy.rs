@@ -89,7 +89,15 @@ impl Default for ItemRegistry {
 impl ItemRegistry {
     /// Build the registry from the validated content pack in [`defs`].
     pub fn new() -> Self {
-        let defs = defs::content()
+        Self::from_content(defs::content())
+    }
+
+    /// Build the registry from any validated [`defs::ContentDb`].
+    ///
+    /// This is the same construction path used by [`Self::new`]; tests and
+    /// tools can load a pack set explicitly without installing it globally.
+    pub fn from_content(content: &defs::ContentDb) -> Self {
+        let defs = content
             .goods
             .entries()
             .iter()
@@ -267,7 +275,14 @@ impl Recipe {
 }
 
 pub fn default_recipes() -> Vec<Recipe> {
-    let content = defs::content();
+    default_recipes_from(defs::content())
+}
+
+/// Build the production recipe table from a specific validated content pack.
+///
+/// [`default_recipes`] is the runtime wrapper around this function, so a pack
+/// loaded explicitly by a test or tool uses the exact same conversion.
+pub fn default_recipes_from(content: &defs::ContentDb) -> Vec<Recipe> {
     content
         .recipes
         .entries()

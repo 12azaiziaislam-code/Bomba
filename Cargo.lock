@@ -1284,8 +1284,10 @@ name = "genesis_sim"
 version = "0.1.0"
 dependencies = [
  "cpal",
+ "crc32fast",
  "eframe",
  "egui",
+ "flate2",
  "glam",
  "png",
  "rand",

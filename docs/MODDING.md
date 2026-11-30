@@ -1,13 +1,123 @@
 # Modding and content packs
 
 Genesis 2D loads its long-lived game tables from a seven-file JSON content pack. No recompilation
-is needed when a mutable pack is present at runtime. This document describes the format, the
-validation rules and — importantly — what JSON can and cannot change in the current build.
+is needed when a mutable pack is present at runtime. On top of the base pack, optional **content
+packs (mods)** can add goods, recipes, building statistics, technologies, crops, animals and biomes.
 
-The authoritative loader is `src/sim/defs.rs`. If this document and the code disagree, the code is
+This document describes both layers, the manifest, the validation rules and — importantly — what
+JSON can and cannot change in the current build.
+
+The authoritative loader is `src/sim/defs.rs`; pack discovery, manifests, enable/disable state and
+zip reading live in `src/sim/mod_pack.rs`. If this document and the code disagree, the code is
 authoritative.
 
-## Pack location and load order
+## Content-pack mods (folder and zip)
+
+A mod is a folder or `.zip` directly under the mods directory. It contains `mod.json` plus a
+`data/` directory with any subset of the seven content files:
+
+```text
+mods/
+  example/
+    mod.json
+    data/goods.json
+    data/recipes.json
+    data/buildings.json
+  glassworks.zip                 # optional wrapper folder inside is fine
+```
+
+The repository ships two reference packs: `mods/example` (clay, bricks, kiln) and
+`mods/glassworks` (sand -> glass -> lenses plus a glassworks building). The second pack declares an
+optional dependency on the first to exercise ordering.
+
+### `mod.json`
+
+```json
+{
+  "id": "glassworks",
+  "name": "Glassworks",
+  "version": "1.0.0",
+  "format": 1,
+  "game_version": "0.1.0",
+  "author": "Genesis 2D contributors",
+  "description": "A sand -> glass -> lenses chain and a glassworks building.",
+  "dependencies": [],
+  "optional_dependencies": ["example"]
+}
+```
+
+| Field | Required | Rules |
+| --- | --- | --- |
+| `id` | yes | Stable 1-64 character id: lowercase letters, digits, `-` and `_`; starts with a letter or digit. `base`, `core`, `game` and `genesis` are reserved. |
+| `name` | yes | Display name, 1-80 characters. |
+| `version` | yes | `MAJOR[.MINOR[.PATCH]]`, numeric components only. |
+| `format` | yes | Must be `1` in this build. Any other value rejects the pack as incompatible. |
+| `game_version` | no | Minimum running game version, e.g. `0.1.0`. A newer requirement rejects the pack. |
+| `author` | no | Up to 200 characters. |
+| `description` | no | Up to 2000 characters. |
+| `dependencies` | no | Pack ids that must exist and be enabled. Missing/disabled required dependencies reject the dependent. |
+| `optional_dependencies` | no | Present packs are ordered before this pack; missing or disabled ones are ignored. |
+
+`mod.json` is strict JSON: comments, unknown fields, self-dependencies, duplicate entries and an id
+listed in both dependency arrays are rejected. Folder and zip packs without `mod.json` still load
+as legacy packs (id from the folder/archive name, version `0.0.0`, marked `(legacy)` in the report);
+new packs should always include the manifest.
+
+### Installing, enabling and disabling
+
+1. Copy the folder or `.zip` into `mods/` (or the directory chosen with `--mods`).
+2. Packs are enabled by default. To disable one, edit `%APPDATA%/Genesis2D/settings.ini`
+   (`$HOME/.local/share/genesis2d/settings.ini` on Unix):
+
+   ```ini
+   [mods]
+   content_packs_enabled = true
+   disabled_mods = example,glassworks
+   mod_load_order = example,glassworks
+   ```
+
+3. Restart the game. Content is loaded once and is immutable afterwards; there is no hot reload.
+
+`disabled_mods` and `mod_load_order` are comma-separated pack ids. `content_packs_enabled = false`
+turns off scanning entirely. Disabling a pack removes all entries it would append; the base game
+still loads exactly as before.
+
+The mods directory itself is selected in this order: `--mods <dir>` / `--mods=<dir>`,
+`$GENESIS_MODS_DIR`, then `mods/` relative to the working directory.
+
+### Deterministic load order
+
+The loader never depends on filesystem iteration order. It sorts by folder/archive name, then
+resolves:
+
+1. required dependencies first;
+2. optional dependencies that are present and enabled;
+3. ids listed in `mod_load_order`, in that order;
+4. remaining packs by ascending id.
+
+Dependency cycles and missing required dependencies reject the affected packs with an English
+reason. Duplicate pack ids reject **all** packs claiming that id rather than choosing a winner.
+
+### Zip limits and path safety
+
+Zip packs support stored (method 0) and deflate (method 8) entries. ZIP64, encryption, multi-volume
+archives and unsupported compression methods are rejected. Entry names must be relative UTF-8 paths
+using `/`; absolute paths, drive prefixes, `..`, `.`, empty segments, backslashes and duplicate names
+are rejected before data is read. The archive is capped at 64 MiB compressed and 128 MiB expanded,
+each data file at 16 MiB and `mod.json` at 64 KiB. CRC-32 is checked for every entry the loader reads.
+
+### Content report
+
+```text
+genesis_sim --mods my_packs --content-report
+```
+
+prints and writes `genesis_content_report.txt` (falling back to the temp directory). It lists the
+base source, loaded packs with id/version and appended counts, disabled packs, rejected packs with
+their exact reasons, and final registry sizes. The same persisted enable/disable state used by the
+GUI is applied to the report.
+
+## Base pack location and load order
 
 The loader looks for content in this order:
 
@@ -16,9 +126,10 @@ The loader looks for content in this order:
 3. `assets/data` next to the executable.
 4. The pack embedded in the binary at compile time.
 
-A pack is all-or-nothing. If a directory is selected, all seven files must be readable and valid;
-there is no per-file or per-entry fallback to the embedded copy. If no mutable pack is found, the
-embedded pack is used.
+The base pack is all-or-nothing. If a directory is selected, all seven files must be readable and
+valid; there is no per-file or per-entry fallback to the embedded copy. If no mutable base pack is
+found, the embedded pack is used. Mod packs are separate and may contribute any subset of the seven
+files.
 
 ### Validating a pack without recompiling
 
@@ -53,7 +164,7 @@ Place the seven JSON files in an `assets/data` directory beside `genesis_sim.exe
 `GENESIS_DATA_DIR` at them, then restart. If the build is using its embedded pack, rebuild once
 (`cargo build --release`) to bake the new files into the executable.
 
-## Pack layout
+## Base pack layout
 
 ```text
 <data-dir>/
@@ -97,7 +208,8 @@ assigned by the loader, not written in the file.
 | `rarity` | string | `common`, `uncommon`, `rare` or `legendary`. |
 
 Goods and recipes are live economy data: the `ItemRegistry` and `default_recipes()` are built from
-this pack. New goods and recipes are usable by the generic market/production code.
+this pack, including entries appended by mods. New goods and recipes are usable by the generic
+market/production code; there is no separate mod-only list.
 
 Required engine keys: `food`, `wood`, `ore`, `goods`, `tools`.
 
@@ -169,9 +281,11 @@ Building upgrade cycles are rejected. Required engine keys: `hearth`, `hut`, `ho
 `farm_plot`, `clinic`, `academy`, `workshop`, `lab`, `market`, `launchpad`.
 
 For the eleven engine buildings, cost, build time, footprint, home/workplace capacity, upgrade
-path and upgrade cost are read from this file at runtime. Adding a twelfth key does not create a
-new placeable building: `BuildingKind` in `src/sim/civilization.rs` is a closed enum with matching
-construction, rendering and behaviour.
+path and upgrade cost are read from this file at runtime. Adding a twelfth key validates and is
+visible in the same `ContentDb`/content report — mod packs use exactly this path — but it does not
+create a new placeable building: `BuildingKind` in `src/sim/civilization.rs` is a closed enum with
+matching construction, rendering and behaviour. A new placeable kind still needs a Rust variant and
+save support.
 
 ### `tech.json`
 
@@ -341,6 +455,7 @@ The content pack is deliberately a **tuning and data layer**, not a scripting sy
 | Tune existing good prices, perishability, rarity. | Yes, live. |
 | Add goods and production recipes. | Yes, usable by the generic economy. |
 | Tune existing building cost, build time, footprint, capacity, upgrade cost. | Yes, live. |
+| Add a validated building definition (cost/capacity/tech metadata). | Yes, it appears in the same `ContentDb` and content report. |
 | Add a new placeable building with new behaviour/art. | No. Requires `BuildingKind`, construction logic, rendering and save support. |
 | Tune legacy discovery names/prerequisite masks. | Yes, for the legacy discovery layer. |
 | Add a new institutional technology node. | No. Requires `TechId`/`TechNode` in `src/sim/tech.rs`. |
@@ -358,9 +473,11 @@ Because ids are positional, appending data is safer than inserting. Adding goods
 end preserves existing ids; inserting one in the middle shifts every later id and can make a saved
 world refer to the wrong item. Back up `world.bin` before experimenting with a reordered pack.
 
-The content pack itself is not embedded in `world.bin`. A save therefore depends on the same pack
-being available when it is loaded. If required keys disappear, the loader fails before the world is
-read, which is preferable to silently substituting different content.
+The content pack itself is not embedded in `world.bin`, and neither are mod packs. A save therefore
+depends on the same base pack **and the same enabled mod packs in the same order** being available
+when it is loaded. Keep `mod.json` ids and entry order stable across versions; do not reuse a retired
+id. If required keys disappear, the loader fails before the world is read, which is preferable to
+silently substituting different content.
 
 ## Design checklist for a content mod
 

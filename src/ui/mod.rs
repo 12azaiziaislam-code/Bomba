@@ -13,7 +13,7 @@ mod left_panel;
 mod lineage;
 pub mod livestock_sprites;
 pub mod map_screen;
-mod menu;
+pub(crate) mod menu;
 pub mod outfit_variants;
 pub mod pixel_sprites;
 mod remnants_panel;
@@ -369,6 +369,17 @@ impl GenesisApp {
 
         let menu_cfg = MenuSettings::load();
         crate::startup_log("app new: menu settings loaded");
+        // Content is immutable after the first `defs::content()` call below.
+        // Install the persisted pack selection before Simulation::new so the
+        // settings.ini enable/disable state is honoured exactly once.
+        if let Err(existing) =
+            crate::sim::defs::set_mod_selection(menu_cfg.mod_selection())
+        {
+            crate::startup_log(&format!(
+                "app new: content selection already set (active enabled={}); keeping it",
+                existing.enabled
+            ));
+        }
         // Accessibility settings must reach the very first frame, not just the
         // first time the player opens the settings window.
         settings_panel::apply(&cc.egui_ctx, &menu_cfg);
