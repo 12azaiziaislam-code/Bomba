@@ -5,7 +5,7 @@ This directory is the art-side counterpart to the packed sprite atlas in
 the game's sprite layout implies, plus the slots the 5000+ asset upgrade plan
 adds. It is generated, not hand-edited.
 
-- `atlas_manifest.json` — 5,938 entries covering 6,279 frame slots.
+- `atlas_manifest.json` — 5,954 entries covering 9,975 frame slots.
 - `atlas_manifest.schema.json` — JSON Schema for the manifest.
 - `tools/gen_atlas_manifest.py` — the generator and validator.
 
@@ -29,10 +29,10 @@ The only diff should be an actual inventory change.
 Current exact totals:
 
 ```
-entries: 5,938
-slots:   6,279
-aliases: 13
-sheets:  20
+entries: 5,954
+slots:   9,975
+aliases: 16
+sheets:  21
 ```
 
 ## Categories
@@ -41,8 +41,8 @@ Every entry has exactly one of these categories:
 
 | Category | Entries | Slots | What it covers | ID shape |
 |---|---:|---:|---|---|
-| `character` | 235 | 427 | 192 outfits × 2 walk frames, 12 heads, 8 hairs, 23 outfit overlays | `character/outfit/{era}/{culture}/{role}/{wealth}` |
-| `animal` | 19 | 38 | 14 `Species` × 2 frames, plus 5 planned livestock | `animal/{species}` |
+| `character` | 244 | 4,061 | 192 outfits × 4 walk frames, 20 heads, 12 hairs, age/climate overlay tail | `character/outfit/{era}/{culture}/{role}/{wealth}` |
+| `animal` | 19 | 96 | 14 `Species` × 4 frames, plus 5 livestock kinds | `animal/{species}` |
 | `building` | 1,068 | 1,068 | 11 art kinds × 8 materials × 4 cultures × 3 wealth, plus 12 overlays | `building/{kind}/{material}/{culture}/{wealth}` |
 | `construction` | 2,160 | 2,160 | 5 stages × 12 kinds × 3 families × 4 cultures × 3 wealth | `construction/{kind}/{family}/{culture}/{wealth}/{stage}` |
 | `ruin` | 2,125 | 2,125 | 2,112 ruin frames (11 × 8 × 2 tones × 4 causes × 3 decays) + 13 props | `ruin/{kind}/{material}/tone_{tone}/{cause}/decay_{n}` |
@@ -51,11 +51,11 @@ Every entry has exactly one of these categories:
 | `road` | 6 | 96 | 6 `RoadSurface` classes × 16 four-bit autotile masks | `road/{surface}` |
 | `bridge` | 24 | 24 | 4 `CrossingKind` × 3 spans × 2 orientations | `bridge/{kind}/{span}/{axis}` |
 | `tool` | 21 | 74 | 16 era/role tool sets (4 frames each) + caravan and 4 haulers | `tool/{era}/{role}` |
-| `hat` | 24 | 11 | 8 real hat styles + 16 era/role mappings (13 aliases) + 3 planned | `hat/{era}/{role}`, `hat/style_{n}_{name}` |
+| `hat` | 31 | 15 | 15 real hat styles + 16 era/role mappings (all aliases); Stone & Fire roles now have packed bands | `hat/{era}/{role}`, `hat/style_{n}_{name}` |
 | `ui` | 65 | 65 | View, inspector, menu, emote, item, goods, building, resource and HUD icons | `ui/{group}/{name}` |
 | `space` | 61 | 61 | 8 planets, Mars terra overlay, 2 rockets, 7×4 terraform surfaces, colony/mission/body icons | `space/{group}/{name}` |
 | `effect` | 30 | 30 | 8 emotes, 6 weather intensities, 12 disaster phases, 4 selection rings | `effect/{group}/{name}` |
-| **Total** | **5,938** | **6,279** | | |
+| **Total** | **5,954** | **9,975** | | |
 
 `Slots` counts actual atlas cells (or frames) owned. `Entries` also counts
 `alias_of` entries, which point at another entry's slot and consume no new
@@ -69,18 +69,18 @@ atlas cell. Content is centred inside the cell with transparent margins so
 
 | Sheet | Cell | Grid | Used / Capacity | Status |
 |---|---|---:|---:|---|
-| `humanoid_parts` | 20×24 | 51×16 | 499 / 816 | exists |
+| `humanoid_parts` | 20×24 | 64×16 | 966 / 1,024 | exists |
 | `building_variants` | 32×32 | 32×36 | 1,068 / 1,152 | exists |
 | `construction_stages` | 32×32 | 48×46 | 2,160 / 2,208 | exists |
 | `remnants` | 32×32 | 32×67 | 2,125 / 2,144 | exists |
 | `fire` | 24×32 | 8×6 | 48 / 48 | exists |
 | `ground_details` | 16×20 | 16×4 | 23 / 64 | exists |
-| `wildlife` | 18×16 | 8×4 | 28 / 32 | unpacked |
+| `wildlife` | 18×16 | 14×4 | 56 / 56 | exists |
 | `vehicles` | 20×16 | 8×2 | 10 / 16 | unpacked |
 | `emotes` | 10×10 | 8×1 | 8 / 8 | unpacked |
 | `celestial` | 48×48 | 4×3 | 9 / 12 | unpacked |
 | `rockets` | 16×24 | 2×1 | 2 / 2 | unpacked |
-| `character_expansion` | 20×24 | 32×16 | 3 / 512 | planned |
+| `character_expansion` | 20×24 | 32×16 | 0 / 512 | planned |
 | `livestock` | 20×16 | 8×5 | 40 / 40 | exists |
 | `terrain_tiles` | 32×32 | 16×16 | 29 / 256 | planned |
 | `roads_planned` | 32×32 | 8×16 | 96 / 128 | planned |
@@ -111,9 +111,9 @@ Current status split:
 
 | Status | Entries | Slots |
 |---|---:|---:|
-| `exists` | 5,696 | 5,923 |
-| `procedural` | 151 | 260 |
-| `missing` | 91 | 96 |
+| `exists` | 5,715 | 9,564 |
+| `procedural` | 239 | 411 |
+| `missing` | 0 | 0 |
 
 Start art work with `missing`, then convert `procedural` where an atlas slot
 already exists. `exists` entries are already shippable art and mainly need
@@ -141,13 +141,13 @@ quality passes, not new slots.
 The generator mirrors the Rust formulas exactly. Do not reorder a sheet
 without bumping its capacity and the corresponding Rust constants.
 
-- Outfit body: `(((tier*4 + culture)*4 + role)*3 + wealth)*2`
+- Outfit body: `(((tier*4 + culture)*4 + role)*3 + wealth)*4`
   - `tier` 0..4, `culture` Timberland/Sunstone/Verdant/Highland,
     `role` Forager/Builder/Scholar/Healer, `wealth` Humble/Comfortable/Wealthy.
 - Humanoid blocks:
-  `body 0..384`, `heads 384..396`, `hair 396..404`, `tools 404..468`,
-  `hats 468..476`, `age 476..479`, `garments 479..495`, `disasters 495..499`.
-- Tool set: `404 + ((tier*4 + role)*2 + carried)*2 + frame`; each set owns four
+  `body 0..768`, `heads 768..788`, `hair 788..800`, `tools 800..928`,
+  `hats 928..943`, `age 943..946`, `garments 946..962`, `disasters 962..966`.
+- Tool set: `800 + ((tier*4 + role)*2 + carried)*4 + frame`; each set owns four
   consecutive cells.
 - Building: `((kind*8 + material)*4 + culture)*3 + wealth`, with 11 art kinds
   (`Barn` shares `FarmPlot`) followed by 12 overlays at 1056..1068.

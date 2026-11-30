@@ -584,9 +584,9 @@ mod tests {
     }
 
     #[test]
-    fn stone_age_forager_is_bareheaded_and_toolless() {
+    fn stone_age_forager_has_primitive_headwear_and_no_tool() {
         let a = agent(&GENOME_A, TechEra::StoneAndFire, CitizenRole::Forager);
-        assert!(a.hat.is_none());
+        assert!(a.hat.is_some());
         assert!(a.tool.is_none());
         let b = agent(&GENOME_A, TechEra::Engineering, CitizenRole::Builder);
         assert!(b.hat.is_some());

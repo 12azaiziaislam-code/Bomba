@@ -118,8 +118,11 @@ scheme live in [`docs/images/README.md`](docs/images/README.md). In short: `main
 
 ### Art and UI
 
-- A **procedural pixel-art pipeline** with nine packed atlas sheets, 5,947 manifest design entries
-  and 9,971 design slots. Current measured design coverage is **99.97%** (9,968 of 9,971 slots).
+- A **procedural pixel-art pipeline** with nine packed atlas sheets, 5,954 manifest design entries
+  and 9,975 design slots. Current measured design coverage is **100.00%** (9,975 of 9,975 slots).
+- **Runtime-synthesized audio** through `cpal`: seven rate-limited UI/simulation cues plus optional
+  wind-and-bird ambience, generated from oscillators with no sound files. Settings expose mute,
+  master volume and ambience; a missing output device falls back to a silent engine.
 - **Eight inspector tabs**: `CITIZEN`, `LEXICON`, `SOCIETY`, `TECH`, `SPACE`, `EVENTS`,
   `CHRONICLE` and `SYSTEMS`.
 - **Strategic map** with biomes, rivers/lakes, roads/bridges, settlements, state borders, ore
@@ -364,9 +367,9 @@ benchmarks. The GPU nightly is schedule/manual only and requires a self-hosted `
 - **60 FPS is not guaranteed.** The published 2,500-active-citizen run is 14.49 ms median
   simulation time (about 48.8 estimated FPS) and the 10k-total run is about 51-52 estimated FPS at
   its across-seed median. See the performance section above.
-- **Three design slots have no dedicated art.** The three Stone & Fire hat slots are deliberately
-  bare-headed: `humanoid_hat` returns `None` and the renderer draws hair. Coverage is 99.97%, not
-  100%.
+- **No recorded audio assets.** Sound is synthesized at runtime through `cpal`; there is no
+  positional mixer or per-tribe music, and a machine with no output device stays silent. The audio
+  unit tests prove the bus and mixer, not what a physical speaker sounds like.
 - **External PNG import is a sample, not a production pipeline.** `assets/ai/imported.json`
   records three importer fixtures/overrides (`animal/deer`, one hearth and
   `ui/view/solar_system`). It is not a 5,000-image production import and does not change the

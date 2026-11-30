@@ -1048,9 +1048,9 @@ pub(crate) fn packed_frame_uv(
 // `Complete` borrows the finished building frame so no cell is wasted on it.
 // Humanoids: 768 body/outfit frames (192 outfits x 4 walk frames) + 20 heads
 // (5 face shapes x 4 beard levels) + 12 hairs + 128 tools (4 tiers x 4 roles x
-// carried/empty x 4 walk frames) + 12 role hats, plus a bounded 23-frame tail
+// carried/empty x 4 walk frames) + 15 role hats, plus a bounded 23-frame tail
 // for age proportions (3), climate x season garments (16) and disaster residue
-// (4). 963 used cells live in a 64 x 16 grid (1024 cells, 61 spare), up from
+// (4). 966 used cells live in a 64 x 16 grid (1024 cells, 58 spare), up from
 // the old 51 x 16 grid (816 cells, 499 used). The extra columns buy the walk
 // cycle without multiplying the outfit matrix or stealing cells from any other
 // sheet; 64 columns also keeps the texture a power-of-two width (1280 px).
@@ -1122,7 +1122,10 @@ pub const HUMAN_TOOL_BASE: usize = HUMAN_HAIR_BASE + HUMAN_HAIR_FRAMES;
 /// 4 eras x 4 roles x (tool, no tool) x 4 synchronized walk frames.
 pub const HUMAN_TOOL_FRAMES: usize = 4 * 4 * 2 * HUMAN_WALK_FRAMES;
 pub const HUMAN_HAT_BASE: usize = HUMAN_TOOL_BASE + HUMAN_TOOL_FRAMES;
-pub const HUMAN_HAT_FRAMES: usize = 12;
+/// Twelve role/era styles plus three dedicated Stone & Fire bands (brow,
+/// reed/leaf and feather/tally) added so every primitive role has real
+/// headwear instead of falling back to hair.
+pub const HUMAN_HAT_FRAMES: usize = 15;
 /// Age-proportion overlays: child, adult, elder.
 pub const HUMAN_AGE_BASE: usize = HUMAN_HAT_BASE + HUMAN_HAT_FRAMES;
 pub const HUMAN_AGE_FRAMES: usize = AGE_VARIANT_FRAMES;
@@ -1720,7 +1723,7 @@ fn humanoid_hat_index(era: TechEra, role: CitizenRole, wealth: WealthTier) -> Op
             } else if tier >= 1 {
                 Some(1)
             } else {
-                Some(8) // stone-age leather hood
+                Some(12) // stone-age stitched leather brow band
             }
         }
         CitizenRole::Forager => {
@@ -1730,10 +1733,8 @@ fn humanoid_hat_index(era: TechEra, role: CitizenRole, wealth: WealthTier) -> Op
                 Some(if wealth == WealthTier::Wealthy { 7 } else { 2 })
             } else if tier >= 1 {
                 Some(2) // straw field hat
-            } else if wealth == WealthTier::Wealthy {
-                Some(9) // fur trapper hood
             } else {
-                None // stone-age foragers stay bareheaded
+                Some(13) // stone-age woven reed and leaf band
             }
         }
         CitizenRole::Scholar => {
@@ -1744,7 +1745,7 @@ fn humanoid_hat_index(era: TechEra, role: CitizenRole, wealth: WealthTier) -> Op
             } else if tier >= 1 {
                 Some(11) // laurel circlet
             } else {
-                None
+                Some(14) // stone-age feather and tally band
             }
         }
         CitizenRole::Healer => {
@@ -2464,7 +2465,8 @@ impl SpriteAtlas {
         )
     }
 
-    /// Role/era headwear. Returns None for stone-age or uncovered roles.
+    /// Role/era headwear. Every era/role combination currently has a style;
+    /// `None` remains part of the API for future uncovered roles.
     pub fn humanoid_hat(
         &self,
         era: TechEra,
@@ -13370,7 +13372,7 @@ fn make_humanoid_hat_layer(hat: usize, outline: [u8; 4]) -> PixelCanvas {
             c.set(13, 4, rgba(246, 214, 118));
             c.set(6, 3, rgba(78, 94, 132));
         }
-        _ => {
+        11 => {
             // Laurel circlet for early scholars, with alternating leaves.
             let gold = rgba(224, 190, 82);
             let gold_hi = rgba(248, 226, 138);
@@ -13382,6 +13384,97 @@ fn make_humanoid_hat_layer(hat: usize, outline: [u8; 4]) -> PixelCanvas {
             c.set(5, 1, gold);
             c.set(10, 1, gold);
             c.set(7, 2, gold_hi);
+        }
+        12 => {
+            // Stone & Fire builder: stitched leather brow band with temple
+            // lappets and a small knot. Horizontal silhouette so it reads from
+            // the front, back and both profiles instead of looking like hair.
+            let leather = rgba(132, 90, 52);
+            let leather_hi = rgba(172, 124, 74);
+            let leather_dark = rgba(86, 56, 32);
+            let stitch = rgba(222, 198, 158);
+            c.fill_rect(3, 3, 10, 2, leather);
+            c.fill_rect(3, 3, 10, 1, leather_hi);
+            c.fill_rect(3, 4, 10, 1, leather_dark);
+            for x in [4, 6, 8, 10, 12] {
+                c.set(x, 3, stitch);
+            }
+            for x in [5, 7, 9, 11] {
+                c.set(x, 4, stitch);
+            }
+            c.fill_rect(2, 4, 1, 3, leather_dark);
+            c.fill_rect(13, 4, 1, 2, leather_dark);
+            c.set(2, 7, leather);
+            c.set(13, 6, leather);
+            c.fill_rect(7, 2, 2, 1, leather_hi);
+            c.set(7, 2, stitch);
+            c.fill_rect(12, 5, 2, 1, leather_dark);
+        }
+        13 => {
+            // Stone & Fire forager: woven reed band with a crown of green
+            // leaves and a short hanging reed tassel. Tall, spiky silhouette
+            // separates it from the flat builder band and from hair.
+            let reed = rgba(180, 148, 88);
+            let reed_hi = rgba(220, 192, 126);
+            let reed_dark = rgba(128, 98, 54);
+            let leaf = rgba(72, 132, 56);
+            let leaf_hi = rgba(118, 176, 80);
+            let leaf_dark = rgba(42, 86, 40);
+            c.fill_rect(3, 3, 10, 2, reed);
+            c.fill_rect(3, 3, 10, 1, reed_hi);
+            c.fill_rect(3, 4, 10, 1, reed_dark);
+            for x in (3..13).step_by(2) {
+                c.set(x, 3, reed_dark);
+            }
+            c.set(5, 2, leaf_dark);
+            c.set(5, 1, leaf);
+            c.set(6, 2, leaf_hi);
+            c.set(6, 1, leaf);
+            c.set(7, 2, leaf_dark);
+            c.set(7, 1, leaf);
+            c.set(8, 2, leaf_hi);
+            c.set(8, 1, leaf_dark);
+            c.set(9, 2, leaf_dark);
+            c.set(9, 1, leaf);
+            c.set(10, 2, leaf_hi);
+            c.set(10, 1, leaf_dark);
+            c.set(11, 2, leaf_dark);
+            c.set(11, 1, leaf);
+            c.set(12, 2, leaf_dark);
+            c.set(3, 5, reed);
+            c.set(4, 6, reed_dark);
+            c.set(13, 5, reed);
+            c.set(13, 6, reed_hi);
+        }
+        _ => {
+            // Stone & Fire scholar: dark woven band, a tall bone feather with
+            // an ochre companion and a hanging tally of beads. The feather
+            // breaks the head outline so it cannot be mistaken for a haircut.
+            let band = rgba(108, 76, 48);
+            let band_hi = rgba(148, 108, 68);
+            let band_dark = rgba(70, 48, 30);
+            let bone = rgba(228, 216, 188);
+            let bone_dark = rgba(178, 164, 132);
+            let ochre = rgba(176, 82, 58);
+            let char = rgba(54, 50, 48);
+            c.fill_rect(3, 3, 10, 2, band);
+            c.fill_rect(3, 3, 10, 1, band_hi);
+            c.fill_rect(3, 4, 10, 1, band_dark);
+            c.fill_rect(7, 2, 2, 1, bone);
+            c.set(8, 2, ochre);
+            c.fill_rect(10, 1, 1, 3, bone);
+            c.fill_rect(11, 2, 1, 2, bone_dark);
+            c.set(12, 1, ochre);
+            c.set(12, 2, ochre);
+            c.set(12, 3, band_dark);
+            c.set(11, 3, ochre);
+            c.set(5, 1, bone);
+            c.set(5, 2, bone_dark);
+            c.fill_rect(3, 5, 1, 2, band_dark);
+            c.set(3, 7, bone);
+            c.set(4, 6, ochre);
+            c.set(4, 7, char);
+            c.set(5, 7, bone_dark);
         }
     }
     c.apply_outline(outline);
@@ -15115,15 +15208,15 @@ mod tests {
         assert_eq!(HUMAN_HAIR_FRAMES, 12);
         assert_eq!(HUMAN_TOOL_FRAMES, 4 * 4 * 2 * HUMAN_WALK_FRAMES);
         assert_eq!(HUMAN_TOOL_FRAMES, 128);
-        assert_eq!(HUMAN_HAT_FRAMES, 12);
-        assert_eq!(HUMAN_SHEET_FRAMES, 963);
+        assert_eq!(HUMAN_HAT_FRAMES, 15);
+        assert_eq!(HUMAN_SHEET_FRAMES, 966);
         assert_eq!(HUMAN_SHEET_COLS, 64);
         assert_eq!(HUMAN_SHEET_ROWS, 16);
         assert_eq!(HUMAN_SHEET_COLS * HUMAN_SHEET_ROWS, 1024);
         assert!(HUMAN_SHEET_FRAMES < HUMAN_SHEET_COLS * HUMAN_SHEET_ROWS);
         assert_eq!(
             HUMAN_SHEET_COLS * HUMAN_SHEET_ROWS - HUMAN_SHEET_FRAMES,
-            61,
+            58,
             "humanoid sheet lost its documented spare cells"
         );
         assert_eq!(HUMAN_DISASTER_FRAMES, DisasterOverlay::ACTIVE.len());
@@ -15572,7 +15665,7 @@ mod tests {
     fn legacy_humanoid_frames_are_readable_and_budget_holds() {
         // Legacy composites keep their two-frame textures; only the packed
         // layered sheet owns the four-frame cycle.
-        assert_eq!(HUMAN_SHEET_FRAMES, 963);
+        assert_eq!(HUMAN_SHEET_FRAMES, 966);
         assert!(HUMAN_SHEET_FRAMES <= HUMAN_SHEET_COLS * HUMAN_SHEET_ROWS);
         assert!(BUILDING_VARIANT_FRAMES + BUILDING_OVERLAY_FRAMES <= BUILDING_SHEET_FRAMES);
 
@@ -15729,7 +15822,7 @@ mod tests {
         // Atlas budgets and cell grids must not grow because of the art pass.
         assert_eq!(BUILDING_VARIANT_FRAMES, 1056);
         assert_eq!(OUTFIT_VARIANTS, 192);
-        assert_eq!(HUMAN_SHEET_FRAMES, 963);
+        assert_eq!(HUMAN_SHEET_FRAMES, 966);
         assert_eq!((HUMAN_CELL_W, HUMAN_CELL_H), (20, 24));
         assert_eq!((HUMAN_SHEET_COLS, HUMAN_SHEET_ROWS), (64, 16));
         assert_eq!(BUILDING_CELL, 32);
@@ -15903,6 +15996,99 @@ mod tests {
             }
         }
         assert_eq!(checked, OUTFIT_VARIANTS * HUMAN_WALK_FRAMES);
+    }
+
+    #[test]
+    fn stone_age_role_hats_are_distinct_outlined_and_mapped_for_all_facings() {
+        use crate::ui::actor_anim::Facing4;
+        use std::collections::HashSet;
+
+        let cases = [
+            (CitizenRole::Builder, 12usize, "builder leather brow band"),
+            (CitizenRole::Forager, 13, "forager reed and leaf band"),
+            (CitizenRole::Scholar, 14, "scholar feather and tally band"),
+        ];
+        let outline = [250, 1, 249, 255];
+        let mut signatures = HashSet::new();
+        let mut composites = HashSet::new();
+
+        for &(role, style, label) in &cases {
+            for &wealth in &WealthTier::ALL {
+                assert_eq!(
+                    humanoid_hat_index(TechEra::StoneAndFire, role, wealth),
+                    Some(style),
+                    "{label} must be selected for {role:?}/{wealth:?}"
+                );
+            }
+
+            let hat = make_humanoid_hat_layer(style, outline);
+            let again = make_humanoid_hat_layer(style, outline);
+            assert_eq!(hat.data, again.data, "{label} is not deterministic");
+            assert!(
+                hat.opaque_count() > 12,
+                "{label} is too sparse ({} px)",
+                hat.opaque_count()
+            );
+            assert!(
+                hat.data.chunks_exact(4).any(|p| p == outline),
+                "{label} has no dark outline pixels"
+            );
+            let hat_clean = make_humanoid_hat_layer(style, [0; 4]);
+            let (x0, y0, x1, y1) = hat_clean.content_bounds().expect("hat must have content");
+            assert!(
+                x0 >= 1 && y0 >= 1 && x1 + 1 < hat_clean.w && y1 + 1 < hat_clean.h,
+                "{label} touches an authoring edge: {x0}/{y0}/{x1}/{y1}"
+            );
+            assert!(
+                signatures.insert(outfit_pixel_signature(&hat_clean)),
+                "{label} repeats another new hat's pixels"
+            );
+
+            // The hat cell is facing-independent by contract, but the head it
+            // sits on is authored per facing. Compose all four so a missing
+            // rear/profile skull would be caught here rather than in-game.
+            for facing in Facing4::ALL {
+                let head = match facing {
+                    Facing4::South => make_humanoid_head_layer(0, [0; 4]),
+                    Facing4::North => make_humanoid_back_head_layer(0, [0; 4]),
+                    Facing4::East | Facing4::West => make_humanoid_side_head_layer(0, [0; 4]),
+                };
+                let mut composite = PixelCanvas::new(16, 22);
+                for y in 0..22 {
+                    for x in 0..16 {
+                        let hp = head.sample(x, y);
+                        if hp[3] > 0 {
+                            composite.blend(x, y, hp);
+                        }
+                        let pp = hat_clean.sample(x, y);
+                        if pp[3] > 0 {
+                            composite.blend(x, y, pp);
+                        }
+                    }
+                }
+                let (cx0, cy0, cx1, cy1) =
+                    composite.content_bounds().expect("facing composite is empty");
+                assert!(
+                    cx0 >= 1 && cy0 >= 1 && cx1 + 1 < 16 && cy1 + 1 < 22,
+                    "{label} on {facing:?} touches an edge: {cx0}/{cy0}/{cx1}/{cy1}"
+                );
+                composites.insert((
+                    style,
+                    format!("{facing:?}"),
+                    outfit_pixel_signature(&composite),
+                ));
+            }
+        }
+
+        // Every new hat must also be separable from the hair fallback.
+        let hairs: HashSet<_> = (0..HUMAN_HAIR_FRAMES)
+            .map(|style| outfit_pixel_signature(&make_humanoid_hair_layer(style)))
+            .collect();
+        for &(_, style, label) in &cases {
+            let signature = outfit_pixel_signature(&make_humanoid_hat_layer(style, [0; 4]));
+            assert!(!hairs.contains(&signature), "{label} reads like hair");
+        }
+        assert_eq!(composites.len(), cases.len() * Facing4::ALL.len());
     }
 
     #[test]
@@ -17665,7 +17851,7 @@ mod tests {
         // The new art must not steal a single cell from the finished-building
         // or humanoid sheets.
         assert_eq!(BUILDING_VARIANT_FRAMES, 1056);
-        assert_eq!(HUMAN_SHEET_FRAMES, 963);
+        assert_eq!(HUMAN_SHEET_FRAMES, 966);
 
         // Every ruin combo owns a unique cell and the decay levels of one
         // combo sit side by side.

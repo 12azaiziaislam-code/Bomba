@@ -1550,9 +1550,9 @@ fn gap_reason(entry: &Entry) -> (String, Option<String>) {
             None,
         ),
         "hat" => (
-            "Stone & Fire roles are deliberately bare-headed: humanoid_hat returns None and the renderer draws hair."
+            "Hat slot is reserved but no packed style or role mapping addresses it."
                 .to_string(),
-            Some("pixel_sprites::humanoid_hair".to_string()),
+            None,
         ),
         _ => (
             "Reserved slot has no implementation.".to_string(),
@@ -2843,17 +2843,17 @@ mod tests {
 
         assert_eq!(report.totals.entries, manifest.entries.len());
         assert_eq!(report.totals.slots, manifest.summary.slot_count);
-        assert_eq!(report.totals.entries, 5947);
-        assert_eq!(report.totals.slots, 9971);
-        assert_eq!(report.totals.alias_entries, 13);
+        assert_eq!(report.totals.entries, 5954);
+        assert_eq!(report.totals.slots, 9975);
+        assert_eq!(report.totals.alias_entries, 16);
         assert_eq!(report.totals.categories, 14);
         assert_eq!(report.totals.sheets, 21);
 
         assert_eq!(
             counts(manifest, "exists"),
             Counts {
-                entries: 5705,
-                slots: 9557
+                entries: 5715,
+                slots: 9564
             }
         );
         assert_eq!(
@@ -2866,8 +2866,8 @@ mod tests {
         assert_eq!(
             counts(manifest, "missing"),
             Counts {
-                entries: 3,
-                slots: 3
+                entries: 0,
+                slots: 0
             }
         );
 
@@ -2894,13 +2894,13 @@ mod tests {
         assert_eq!(HUMAN_HEAD_FRAMES, 20);
         assert_eq!(HUMAN_HAIR_FRAMES, 12);
         assert_eq!(HUMAN_TOOL_FRAMES, 128);
-        assert_eq!(HUMAN_HAT_FRAMES, 12);
-        assert_eq!(HUMAN_SHEET_FRAMES, 963);
+        assert_eq!(HUMAN_HAT_FRAMES, 15);
+        assert_eq!(HUMAN_SHEET_FRAMES, 966);
         assert_eq!(HUMAN_SHEET_COLS * HUMAN_SHEET_ROWS, 1024);
 
         assert_eq!(HUMAN_VIEW_USED_FRAMES, 3250);
-        assert_eq!(report.totals.manifest_packed_cells, 9733);
-        assert_eq!(report.totals.runtime_packed_frames, 9733);
+        assert_eq!(report.totals.manifest_packed_cells, 9736);
+        assert_eq!(report.totals.runtime_packed_frames, 9736);
         assert_eq!(report.totals.packed_delta, 0);
         assert_eq!(report.totals.stale_humanoid_entries, 0);
         assert_eq!(report.totals.stale_humanoid_start_indices, 0);
@@ -3020,7 +3020,7 @@ mod tests {
             );
             checked += 1;
         }
-        assert_eq!(checked, 272);
+        assert_eq!(checked, 282);
         assert_eq!(audit.report.totals.stale_humanoid_entries, 0);
         assert_eq!(audit.report.totals.stale_humanoid_start_indices, 0);
     }
@@ -3102,29 +3102,19 @@ mod tests {
         let audit = audit();
         let report = &audit.report;
         assert_eq!(report.threshold.minimum_percent, 98.0);
-        assert_eq!(report.totals.implemented_slots, 9968);
-        assert_eq!(report.totals.implemented_entries, 5944);
-        assert_eq!(report.threshold.implemented_percent, 99.97);
+        assert_eq!(report.totals.implemented_slots, 9975);
+        assert_eq!(report.totals.implemented_entries, 5954);
+        assert_eq!(report.threshold.implemented_percent, 100.00);
         assert!(
             report.threshold.passed,
             "coverage fell below the 98.00% floor"
         );
-        assert_eq!(report.gaps.len(), 3);
-        assert_eq!(report.totals.missing_with_stand_in, 3);
+        assert!(report.gaps.is_empty());
+        assert_eq!(report.totals.missing_with_stand_in, 0);
         assert_eq!(report.totals.missing_without_stand_in, 0);
 
         let gap_ids: BTreeSet<&str> = report.gaps.iter().map(|gap| gap.id.as_str()).collect();
-        assert_eq!(gap_ids.len(), 3);
-        assert_eq!(
-            gap_ids,
-            [
-                "hat/stone_and_fire/forager",
-                "hat/stone_and_fire/builder",
-                "hat/stone_and_fire/scholar",
-            ]
-            .into_iter()
-            .collect()
-        );
+        assert!(gap_ids.is_empty());
         for entry in audit
             .manifest
             .entries
@@ -3272,13 +3262,9 @@ mod tests {
             .filter(|entry| entry.category == "hat" && entry.status == "missing")
             .map(|entry| entry.id.as_str())
             .collect();
-        assert_eq!(
-            missing_hats,
-            [
-                "hat/stone_and_fire/forager",
-                "hat/stone_and_fire/builder",
-                "hat/stone_and_fire/scholar",
-            ]
+        assert!(
+            missing_hats.is_empty(),
+            "all hat slots should have packed art: {missing_hats:?}"
         );
     }
 

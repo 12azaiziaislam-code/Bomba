@@ -3,9 +3,9 @@
   "generated_by": "tools/gen_atlas_manifest.py",
   "description": "Mechanical design inventory for the 5000+ asset upgrade. One entry per art slot; alias_of entries reuse a shared slot.",
   "summary": {
-    "entry_count": 5947,
-    "slot_count": 9971,
-    "alias_entry_count": 13,
+    "entry_count": 5954,
+    "slot_count": 9975,
+    "alias_entry_count": 16,
     "category_count": 14,
     "sheet_count": 21,
     "categories": {
@@ -18,8 +18,8 @@
         "slots": 74
       },
       "hat": {
-        "entries": 24,
-        "slots": 11
+        "entries": 31,
+        "slots": 15
       },
       "animal": {
         "entries": 19,
@@ -68,16 +68,16 @@
     },
     "statuses": {
       "exists": {
-        "entries": 5705,
-        "slots": 9557
+        "entries": 5715,
+        "slots": 9564
       },
       "procedural": {
         "entries": 239,
         "slots": 411
       },
       "missing": {
-        "entries": 3,
-        "slots": 3
+        "entries": 0,
+        "slots": 0
       }
     },
     "sheets": {
@@ -94,7 +94,7 @@
         "capacity": 12
       },
       "character_expansion": {
-        "used": 3,
+        "used": 0,
         "capacity": 512
       },
       "construction_stages": {
@@ -114,7 +114,7 @@
         "capacity": 64
       },
       "humanoid_parts": {
-        "used": 963,
+        "used": 966,
         "capacity": 1024
       },
       "humanoid_views": {
@@ -222,11 +222,11 @@
       "cols": 32,
       "rows": 16,
       "capacity": 512,
-      "used": 3,
-      "free": 509,
+      "used": 0,
+      "free": 512,
       "status": "planned",
       "texture": "character_expansion",
-      "note": "Reserved for stone-age role headwear that has no current style."
+      "note": "Reserved capacity; the Stone & Fire role bands now pack into humanoid_parts."
     },
     {
       "name": "construction_stages",
@@ -297,11 +297,11 @@
       "cols": 64,
       "rows": 16,
       "capacity": 1024,
-      "used": 963,
-      "free": 61,
+      "used": 966,
+      "free": 58,
       "status": "exists",
       "texture": "packed_humanoid_parts",
-      "note": "Body/outfit 0..768 (192 outfits x 4 walk frames), heads 768..788, hair 788..800, tools 800..928, hats 928..940, age/garment/disaster 940..963."
+      "note": "Body/outfit 0..768 (192 outfits x 4 walk frames), heads 768..788, hair 788..800, tools 800..928, hats 928..943, age/garment/disaster 943..966."
     },
     {
       "name": "humanoid_views",
@@ -3462,7 +3462,7 @@
       ],
       "frames": 1,
       "sheet": "humanoid_parts",
-      "atlas_index": 940,
+      "atlas_index": 943,
       "status": "exists",
       "source": "src/ui/pixel_sprites.rs::humanoid_age",
       "notes": "AgeStage::Child; height_scale=0.78"
@@ -3476,7 +3476,7 @@
       ],
       "frames": 1,
       "sheet": "humanoid_parts",
-      "atlas_index": 941,
+      "atlas_index": 944,
       "status": "exists",
       "source": "src/ui/pixel_sprites.rs::humanoid_age",
       "notes": "AgeStage::Adult; height_scale=1.0"
@@ -3490,7 +3490,7 @@
       ],
       "frames": 1,
       "sheet": "humanoid_parts",
-      "atlas_index": 942,
+      "atlas_index": 945,
       "status": "exists",
       "source": "src/ui/pixel_sprites.rs::humanoid_age",
       "notes": "AgeStage::Elder; height_scale=0.94"
@@ -3504,7 +3504,7 @@
       ],
       "frames": 1,
       "sheet": "humanoid_parts",
-      "atlas_index": 943,
+      "atlas_index": 946,
       "status": "exists",
       "source": "src/ui/pixel_sprites.rs::humanoid_garment",
       "notes": "Season::Spring x ClimateBand::Desert; season-major slot"
@@ -3518,7 +3518,7 @@
       ],
       "frames": 1,
       "sheet": "humanoid_parts",
-      "atlas_index": 944,
+      "atlas_index": 947,
       "status": "exists",
       "source": "src/ui/pixel_sprites.rs::humanoid_garment",
       "notes": "Season::Spring x ClimateBand::Temperate; season-major slot"
@@ -3532,7 +3532,7 @@
       ],
       "frames": 1,
       "sheet": "humanoid_parts",
-      "atlas_index": 945,
+      "atlas_index": 948,
       "status": "exists",
       "source": "src/ui/pixel_sprites.rs::humanoid_garment",
       "notes": "Season::Spring x ClimateBand::Cold; season-major slot"
@@ -3546,7 +3546,7 @@
       ],
       "frames": 1,
       "sheet": "humanoid_parts",
-      "atlas_index": 946,
+      "atlas_index": 949,
       "status": "exists",
       "source": "src/ui/pixel_sprites.rs::humanoid_garment",
       "notes": "Season::Spring x ClimateBand::Tropical; season-major slot"
@@ -3560,7 +3560,7 @@
       ],
       "frames": 1,
       "sheet": "humanoid_parts",
-      "atlas_index": 947,
+      "atlas_index": 950,
       "status": "exists",
       "source": "src/ui/pixel_sprites.rs::humanoid_garment",
       "notes": "Season::Summer x ClimateBand::Desert; season-major slot"
@@ -3574,7 +3574,7 @@
       ],
       "frames": 1,
       "sheet": "humanoid_parts",
-      "atlas_index": 948,
+      "atlas_index": 951,
       "status": "exists",
       "source": "src/ui/pixel_sprites.rs::humanoid_garment",
       "notes": "Season::Summer x ClimateBand::Temperate; season-major slot"
@@ -3588,7 +3588,7 @@
       ],
       "frames": 1,
       "sheet": "humanoid_parts",
-      "atlas_index": 949,
+      "atlas_index": 952,
       "status": "exists",
       "source": "src/ui/pixel_sprites.rs::humanoid_garment",
       "notes": "Season::Summer x ClimateBand::Cold; season-major slot"
@@ -3602,7 +3602,7 @@
       ],
       "frames": 1,
       "sheet": "humanoid_parts",
-      "atlas_index": 950,
+      "atlas_index": 953,
       "status": "exists",
       "source": "src/ui/pixel_sprites.rs::humanoid_garment",
       "notes": "Season::Summer x ClimateBand::Tropical; season-major slot"
@@ -3616,7 +3616,7 @@
       ],
       "frames": 1,
       "sheet": "humanoid_parts",
-      "atlas_index": 951,
+      "atlas_index": 954,
       "status": "exists",
       "source": "src/ui/pixel_sprites.rs::humanoid_garment",
       "notes": "Season::Autumn x ClimateBand::Desert; season-major slot"
@@ -3630,7 +3630,7 @@
       ],
       "frames": 1,
       "sheet": "humanoid_parts",
-      "atlas_index": 952,
+      "atlas_index": 955,
       "status": "exists",
       "source": "src/ui/pixel_sprites.rs::humanoid_garment",
       "notes": "Season::Autumn x ClimateBand::Temperate; season-major slot"
@@ -3644,7 +3644,7 @@
       ],
       "frames": 1,
       "sheet": "humanoid_parts",
-      "atlas_index": 953,
+      "atlas_index": 956,
       "status": "exists",
       "source": "src/ui/pixel_sprites.rs::humanoid_garment",
       "notes": "Season::Autumn x ClimateBand::Cold; season-major slot"
@@ -3658,7 +3658,7 @@
       ],
       "frames": 1,
       "sheet": "humanoid_parts",
-      "atlas_index": 954,
+      "atlas_index": 957,
       "status": "exists",
       "source": "src/ui/pixel_sprites.rs::humanoid_garment",
       "notes": "Season::Autumn x ClimateBand::Tropical; season-major slot"
@@ -3672,7 +3672,7 @@
       ],
       "frames": 1,
       "sheet": "humanoid_parts",
-      "atlas_index": 955,
+      "atlas_index": 958,
       "status": "exists",
       "source": "src/ui/pixel_sprites.rs::humanoid_garment",
       "notes": "Season::Winter x ClimateBand::Desert; season-major slot"
@@ -3686,7 +3686,7 @@
       ],
       "frames": 1,
       "sheet": "humanoid_parts",
-      "atlas_index": 956,
+      "atlas_index": 959,
       "status": "exists",
       "source": "src/ui/pixel_sprites.rs::humanoid_garment",
       "notes": "Season::Winter x ClimateBand::Temperate; season-major slot"
@@ -3700,7 +3700,7 @@
       ],
       "frames": 1,
       "sheet": "humanoid_parts",
-      "atlas_index": 957,
+      "atlas_index": 960,
       "status": "exists",
       "source": "src/ui/pixel_sprites.rs::humanoid_garment",
       "notes": "Season::Winter x ClimateBand::Cold; season-major slot"
@@ -3714,7 +3714,7 @@
       ],
       "frames": 1,
       "sheet": "humanoid_parts",
-      "atlas_index": 958,
+      "atlas_index": 961,
       "status": "exists",
       "source": "src/ui/pixel_sprites.rs::humanoid_garment",
       "notes": "Season::Winter x ClimateBand::Tropical; season-major slot"
@@ -3728,7 +3728,7 @@
       ],
       "frames": 1,
       "sheet": "humanoid_parts",
-      "atlas_index": 959,
+      "atlas_index": 962,
       "status": "exists",
       "source": "src/ui/pixel_sprites.rs::humanoid_disaster",
       "notes": "DisasterOverlay::soot_ash; Clean deliberately draws no layer"
@@ -3742,7 +3742,7 @@
       ],
       "frames": 1,
       "sheet": "humanoid_parts",
-      "atlas_index": 960,
+      "atlas_index": 963,
       "status": "exists",
       "source": "src/ui/pixel_sprites.rs::humanoid_disaster",
       "notes": "DisasterOverlay::flood_mud; Clean deliberately draws no layer"
@@ -3756,7 +3756,7 @@
       ],
       "frames": 1,
       "sheet": "humanoid_parts",
-      "atlas_index": 961,
+      "atlas_index": 964,
       "status": "exists",
       "source": "src/ui/pixel_sprites.rs::humanoid_disaster",
       "notes": "DisasterOverlay::fire_scorch; Clean deliberately draws no layer"
@@ -3770,7 +3770,7 @@
       ],
       "frames": 1,
       "sheet": "humanoid_parts",
-      "atlas_index": 962,
+      "atlas_index": 965,
       "status": "exists",
       "source": "src/ui/pixel_sprites.rs::humanoid_disaster",
       "notes": "DisasterOverlay::snowstorm_gear; Clean deliberately draws no layer"
@@ -4280,7 +4280,7 @@
       "notes": "Humanoid hat style=5; shared by several era/role mappings"
     },
     {
-      "id": "hat/style_6_unused_style_6",
+      "id": "hat/style_6_herb_wreath",
       "category": "hat",
       "size": [
         16,
@@ -4308,6 +4308,104 @@
       "notes": "Humanoid hat style=7; shared by several era/role mappings"
     },
     {
+      "id": "hat/style_8_hide_hood",
+      "category": "hat",
+      "size": [
+        16,
+        22
+      ],
+      "frames": 1,
+      "sheet": "humanoid_parts",
+      "atlas_index": 936,
+      "status": "exists",
+      "source": "src/ui/pixel_sprites.rs::humanoid_hat",
+      "notes": "Humanoid hat style=8; shared by several era/role mappings; authored alternate not selected by the current population map"
+    },
+    {
+      "id": "hat/style_9_fur_trapper_hood",
+      "category": "hat",
+      "size": [
+        16,
+        22
+      ],
+      "frames": 1,
+      "sheet": "humanoid_parts",
+      "atlas_index": 937,
+      "status": "exists",
+      "source": "src/ui/pixel_sprites.rs::humanoid_hat",
+      "notes": "Humanoid hat style=9; shared by several era/role mappings; authored alternate not selected by the current population map"
+    },
+    {
+      "id": "hat/style_10_scholar_mortarboard",
+      "category": "hat",
+      "size": [
+        16,
+        22
+      ],
+      "frames": 1,
+      "sheet": "humanoid_parts",
+      "atlas_index": 938,
+      "status": "exists",
+      "source": "src/ui/pixel_sprites.rs::humanoid_hat",
+      "notes": "Humanoid hat style=10; shared by several era/role mappings"
+    },
+    {
+      "id": "hat/style_11_laurel_circlet",
+      "category": "hat",
+      "size": [
+        16,
+        22
+      ],
+      "frames": 1,
+      "sheet": "humanoid_parts",
+      "atlas_index": 939,
+      "status": "exists",
+      "source": "src/ui/pixel_sprites.rs::humanoid_hat",
+      "notes": "Humanoid hat style=11; shared by several era/role mappings"
+    },
+    {
+      "id": "hat/style_12_stone_brow_band",
+      "category": "hat",
+      "size": [
+        16,
+        22
+      ],
+      "frames": 1,
+      "sheet": "humanoid_parts",
+      "atlas_index": 940,
+      "status": "exists",
+      "source": "src/ui/pixel_sprites.rs::humanoid_hat",
+      "notes": "Humanoid hat style=12; shared by several era/role mappings"
+    },
+    {
+      "id": "hat/style_13_reed_leaf_band",
+      "category": "hat",
+      "size": [
+        16,
+        22
+      ],
+      "frames": 1,
+      "sheet": "humanoid_parts",
+      "atlas_index": 941,
+      "status": "exists",
+      "source": "src/ui/pixel_sprites.rs::humanoid_hat",
+      "notes": "Humanoid hat style=13; shared by several era/role mappings"
+    },
+    {
+      "id": "hat/style_14_feather_tally_band",
+      "category": "hat",
+      "size": [
+        16,
+        22
+      ],
+      "frames": 1,
+      "sheet": "humanoid_parts",
+      "atlas_index": 942,
+      "status": "exists",
+      "source": "src/ui/pixel_sprites.rs::humanoid_hat",
+      "notes": "Humanoid hat style=14; shared by several era/role mappings"
+    },
+    {
       "id": "hat/stone_and_fire/forager",
       "category": "hat",
       "size": [
@@ -4315,11 +4413,12 @@
         22
       ],
       "frames": 1,
-      "sheet": "character_expansion",
-      "atlas_index": 0,
-      "status": "missing",
+      "sheet": "humanoid_parts",
+      "atlas_index": 941,
+      "status": "exists",
       "source": "src/ui/pixel_sprites.rs::humanoid_hat",
-      "notes": "No current style (stone-age bare head); planned dedicated silhouette"
+      "notes": "tier=0, role=forager; maps to shared style 13.",
+      "alias_of": "hat/style_13_reed_leaf_band"
     },
     {
       "id": "hat/stone_and_fire/builder",
@@ -4329,11 +4428,12 @@
         22
       ],
       "frames": 1,
-      "sheet": "character_expansion",
-      "atlas_index": 1,
-      "status": "missing",
+      "sheet": "humanoid_parts",
+      "atlas_index": 940,
+      "status": "exists",
       "source": "src/ui/pixel_sprites.rs::humanoid_hat",
-      "notes": "No current style (stone-age bare head); planned dedicated silhouette"
+      "notes": "tier=0, role=builder; maps to shared style 12.",
+      "alias_of": "hat/style_12_stone_brow_band"
     },
     {
       "id": "hat/stone_and_fire/scholar",
@@ -4343,11 +4443,12 @@
         22
       ],
       "frames": 1,
-      "sheet": "character_expansion",
-      "atlas_index": 2,
-      "status": "missing",
+      "sheet": "humanoid_parts",
+      "atlas_index": 942,
+      "status": "exists",
       "source": "src/ui/pixel_sprites.rs::humanoid_hat",
-      "notes": "No current style (stone-age bare head); planned dedicated silhouette"
+      "notes": "tier=0, role=scholar; maps to shared style 14.",
+      "alias_of": "hat/style_14_feather_tally_band"
     },
     {
       "id": "hat/stone_and_fire/healer",
@@ -4358,11 +4459,11 @@
       ],
       "frames": 1,
       "sheet": "humanoid_parts",
-      "atlas_index": 932,
+      "atlas_index": 934,
       "status": "exists",
       "source": "src/ui/pixel_sprites.rs::humanoid_hat",
-      "notes": "tier=0, role=healer; maps to shared style 4. Forager uses style 7 at Wealthy.",
-      "alias_of": "hat/style_4_healer_coif"
+      "notes": "tier=0, role=healer; maps to shared style 6.",
+      "alias_of": "hat/style_6_herb_wreath"
     },
     {
       "id": "hat/agriculture/forager",
@@ -4376,7 +4477,7 @@
       "atlas_index": 930,
       "status": "exists",
       "source": "src/ui/pixel_sprites.rs::humanoid_hat",
-      "notes": "tier=1, role=forager; maps to shared style 2. Forager uses style 7 at Wealthy.",
+      "notes": "tier=1, role=forager; maps to shared style 2.",
       "alias_of": "hat/style_2_forager_hood"
     },
     {
@@ -4391,7 +4492,7 @@
       "atlas_index": 929,
       "status": "exists",
       "source": "src/ui/pixel_sprites.rs::humanoid_hat",
-      "notes": "tier=1, role=builder; maps to shared style 1. Forager uses style 7 at Wealthy.",
+      "notes": "tier=1, role=builder; maps to shared style 1.",
       "alias_of": "hat/style_1_builder_cap"
     },
     {
@@ -4403,11 +4504,11 @@
       ],
       "frames": 1,
       "sheet": "humanoid_parts",
-      "atlas_index": 932,
+      "atlas_index": 939,
       "status": "exists",
       "source": "src/ui/pixel_sprites.rs::humanoid_hat",
-      "notes": "tier=1, role=scholar; maps to shared style 4. Forager uses style 7 at Wealthy.",
-      "alias_of": "hat/style_4_healer_coif"
+      "notes": "tier=1, role=scholar; maps to shared style 11.",
+      "alias_of": "hat/style_11_laurel_circlet"
     },
     {
       "id": "hat/agriculture/healer",
@@ -4418,11 +4519,11 @@
       ],
       "frames": 1,
       "sheet": "humanoid_parts",
-      "atlas_index": 932,
+      "atlas_index": 934,
       "status": "exists",
       "source": "src/ui/pixel_sprites.rs::humanoid_hat",
-      "notes": "tier=1, role=healer; maps to shared style 4. Forager uses style 7 at Wealthy.",
-      "alias_of": "hat/style_4_healer_coif"
+      "notes": "tier=1, role=healer; maps to shared style 6.",
+      "alias_of": "hat/style_6_herb_wreath"
     },
     {
       "id": "hat/metallurgy/forager",
@@ -4436,7 +4537,7 @@
       "atlas_index": 930,
       "status": "exists",
       "source": "src/ui/pixel_sprites.rs::humanoid_hat",
-      "notes": "tier=2, role=forager; maps to shared style 2. Forager uses style 7 at Wealthy.",
+      "notes": "tier=2, role=forager; maps to shared style 2. Wealthy foragers use style 7.",
       "alias_of": "hat/style_2_forager_hood"
     },
     {
@@ -4451,7 +4552,7 @@
       "atlas_index": 929,
       "status": "exists",
       "source": "src/ui/pixel_sprites.rs::humanoid_hat",
-      "notes": "tier=2, role=builder; maps to shared style 1. Forager uses style 7 at Wealthy.",
+      "notes": "tier=2, role=builder; maps to shared style 1.",
       "alias_of": "hat/style_1_builder_cap"
     },
     {
@@ -4466,7 +4567,7 @@
       "atlas_index": 931,
       "status": "exists",
       "source": "src/ui/pixel_sprites.rs::humanoid_hat",
-      "notes": "tier=2, role=scholar; maps to shared style 3. Forager uses style 7 at Wealthy.",
+      "notes": "tier=2, role=scholar; maps to shared style 3.",
       "alias_of": "hat/style_3_scholar_cap"
     },
     {
@@ -4481,7 +4582,7 @@
       "atlas_index": 932,
       "status": "exists",
       "source": "src/ui/pixel_sprites.rs::humanoid_hat",
-      "notes": "tier=2, role=healer; maps to shared style 4. Forager uses style 7 at Wealthy.",
+      "notes": "tier=2, role=healer; maps to shared style 4.",
       "alias_of": "hat/style_4_healer_coif"
     },
     {
@@ -4493,11 +4594,11 @@
       ],
       "frames": 1,
       "sheet": "humanoid_parts",
-      "atlas_index": 930,
+      "atlas_index": 935,
       "status": "exists",
       "source": "src/ui/pixel_sprites.rs::humanoid_hat",
-      "notes": "tier=3, role=forager; maps to shared style 2. Forager uses style 7 at Wealthy.",
-      "alias_of": "hat/style_2_forager_hood"
+      "notes": "tier=3, role=forager; maps to shared style 7.",
+      "alias_of": "hat/style_7_wealthy_wide_brim"
     },
     {
       "id": "hat/engineering/builder",
@@ -4511,7 +4612,7 @@
       "atlas_index": 928,
       "status": "exists",
       "source": "src/ui/pixel_sprites.rs::humanoid_hat",
-      "notes": "tier=3, role=builder; maps to shared style 0. Forager uses style 7 at Wealthy.",
+      "notes": "tier=3, role=builder; maps to shared style 0.",
       "alias_of": "hat/style_0_hard_hat"
     },
     {
@@ -4523,11 +4624,11 @@
       ],
       "frames": 1,
       "sheet": "humanoid_parts",
-      "atlas_index": 931,
+      "atlas_index": 938,
       "status": "exists",
       "source": "src/ui/pixel_sprites.rs::humanoid_hat",
-      "notes": "tier=3, role=scholar; maps to shared style 3. Forager uses style 7 at Wealthy.",
-      "alias_of": "hat/style_3_scholar_cap"
+      "notes": "tier=3, role=scholar; maps to shared style 10.",
+      "alias_of": "hat/style_10_scholar_mortarboard"
     },
     {
       "id": "hat/engineering/healer",
@@ -4541,7 +4642,7 @@
       "atlas_index": 933,
       "status": "exists",
       "source": "src/ui/pixel_sprites.rs::humanoid_hat",
-      "notes": "tier=3, role=healer; maps to shared style 5. Forager uses style 7 at Wealthy.",
+      "notes": "tier=3, role=healer; maps to shared style 5.",
       "alias_of": "hat/style_5_physician_cap"
     },
     {

@@ -62,11 +62,12 @@ published audit in `docs/CURRENT_GAPS.md` records a failing full-suite run on an
   powershell -ExecutionPolicy Bypass -File scripts\design_coverage.ps1
   ```
 
-- [ ] Review the regeneration diff. Expected state: 5,947 manifest entries, 9,971 slots, 99.97%
-      implemented, and exactly 3 reserved missing Stone & Fire hat slots. The threshold is 98.00%.
+- [ ] Review the regeneration diff. Expected state: 5,954 manifest entries, 9,975 slots, 100.00%
+      implemented, and zero reserved missing Stone & Fire hat slots. The threshold is 98.00%.
 - [ ] Confirm the report still states that external PNG import is 3 sample overrides, not a
       production 5,000-image import.
-- [ ] Do not count a runtime stand-in (hair instead of a hat) as completed art.
+- [ ] Do not count a runtime stand-in as completed art; the Stone & Fire bands are packed frames,
+      not hair.
 
 ## 4. Save migration and checkpoints
 

@@ -9,27 +9,27 @@
   },
   "threshold": {
     "minimum_percent": 98.0,
-    "implemented_percent": 99.97,
+    "implemented_percent": 100.0,
     "passed": true
   },
   "totals": {
-    "entries": 5947,
-    "slots": 9971,
-    "alias_entries": 13,
+    "entries": 5954,
+    "slots": 9975,
+    "alias_entries": 16,
     "categories": 14,
     "sheets": 21,
-    "exists_entries": 5705,
-    "exists_slots": 9557,
+    "exists_entries": 5715,
+    "exists_slots": 9564,
     "procedural_entries": 239,
     "procedural_slots": 411,
-    "implemented_entries": 5944,
-    "implemented_slots": 9968,
-    "missing_entries": 3,
-    "missing_slots": 3,
-    "missing_with_stand_in": 3,
+    "implemented_entries": 5954,
+    "implemented_slots": 9975,
+    "missing_entries": 0,
+    "missing_slots": 0,
+    "missing_with_stand_in": 0,
     "missing_without_stand_in": 0,
-    "manifest_packed_cells": 9733,
-    "runtime_packed_frames": 9733,
+    "manifest_packed_cells": 9736,
+    "runtime_packed_frames": 9736,
     "packed_delta": 0,
     "stale_humanoid_entries": 0,
     "stale_humanoid_start_indices": 0,
@@ -101,20 +101,19 @@
     },
     {
       "category": "hat",
-      "entries": 24,
-      "slots": 11,
-      "exists_entries": 21,
-      "exists_slots": 8,
+      "entries": 31,
+      "slots": 15,
+      "exists_entries": 31,
+      "exists_slots": 15,
       "procedural_entries": 0,
       "procedural_slots": 0,
-      "missing_entries": 3,
-      "missing_slots": 3,
-      "coverage_percent": 72.73,
+      "missing_entries": 0,
+      "missing_slots": 0,
+      "coverage_percent": 100.0,
       "generators": [
         "humanoid_hat"
       ],
       "sheets": [
-        "character_expansion",
         "humanoid_parts"
       ]
     },
@@ -408,8 +407,8 @@
       "cols": 32,
       "rows": 16,
       "capacity": 512,
-      "used": 3,
-      "free": 509,
+      "used": 0,
+      "free": 512,
       "status": "planned",
       "texture": "character_expansion"
     },
@@ -499,8 +498,8 @@
       "cols": 64,
       "rows": 16,
       "capacity": 1024,
-      "used": 963,
-      "free": 61,
+      "used": 966,
+      "free": 58,
       "status": "exists",
       "texture": "packed_humanoid_parts",
       "runtime": {
@@ -508,7 +507,7 @@
         "cols": 64,
         "rows": 16,
         "capacity": 1024,
-        "used": 963
+        "used": 966
       }
     },
     {
@@ -708,46 +707,15 @@
       }
     }
   ],
-  "gaps": [
-    {
-      "category": "hat",
-      "id": "hat/stone_and_fire/forager",
-      "sheet": "character_expansion",
-      "atlas_index": 0,
-      "frames": 1,
-      "source": "src/ui/pixel_sprites.rs::humanoid_hat",
-      "reason": "Stone & Fire roles are deliberately bare-headed: humanoid_hat returns None and the renderer draws hair.",
-      "stand_in": "pixel_sprites::humanoid_hair"
-    },
-    {
-      "category": "hat",
-      "id": "hat/stone_and_fire/builder",
-      "sheet": "character_expansion",
-      "atlas_index": 1,
-      "frames": 1,
-      "source": "src/ui/pixel_sprites.rs::humanoid_hat",
-      "reason": "Stone & Fire roles are deliberately bare-headed: humanoid_hat returns None and the renderer draws hair.",
-      "stand_in": "pixel_sprites::humanoid_hair"
-    },
-    {
-      "category": "hat",
-      "id": "hat/stone_and_fire/scholar",
-      "sheet": "character_expansion",
-      "atlas_index": 2,
-      "frames": 1,
-      "source": "src/ui/pixel_sprites.rs::humanoid_hat",
-      "reason": "Stone & Fire roles are deliberately bare-headed: humanoid_hat returns None and the renderer draws hair.",
-      "stand_in": "pixel_sprites::humanoid_hair"
-    }
-  ],
+  "gaps": [],
   "findings": [
     {
       "id": "atlas-alignment",
       "severity": "pass",
       "summary": "packed atlas coordinates match the runtime renderer",
-      "details": "humanoid_parts is 64x16 (1024 capacity, 963 used): body 0..767, heads 768..787, hair 788..799, tools 800..927, hats 928..939, age 940..942, garments 943..958, disasters 959..962. wildlife is 14x4 (56 capacity, 56 used), species cell = species_index * 4 + frame. 259 non-alias humanoid-sheet entries (883 design slots) and 14 wildlife entries address valid runtime cells; 0 stale humanoid and 0 stale wildlife entries.",
+      "details": "humanoid_parts is 64x16 (1024 capacity, 966 used): body 0..767, heads 768..787, hair 788..799, tools 800..927, hats 928..942, age 943..945, garments 946..961, disasters 962..965. wildlife is 14x4 (56 capacity, 56 used), species cell = species_index * 4 + frame. 266 non-alias humanoid-sheet entries (890 design slots) and 14 wildlife entries address valid runtime cells; 0 stale humanoid and 0 stale wildlife entries.",
       "entries_affected": 0,
-      "slots_affected": 9733
+      "slots_affected": 9736
     }
   ],
   "external_imports": {
