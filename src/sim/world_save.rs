@@ -133,8 +133,9 @@ use crate::sim::society::{
     MAX_PARCELS_PER_TRIBE, MAX_SOCIETIES, MAX_TRACKED_MEMBERS,
 };
 use crate::sim::space::{
-    ColonyKind, ColonyStatus, EarthLiftoff, MissionKind, OffworldBldKind, OffworldBuilding,
-    OffworldColonist, SpaceColony, SpaceShip, MIN_COLONY_EQUIPMENT, MIN_COLONY_SUPPLIES,
+    BodyTerraform, ColonyKind, ColonyStatus, EarthLiftoff, MissionKind, OffworldBldKind,
+    OffworldBuilding, OffworldColonist, SpaceColony, SpaceShip, MIN_COLONY_EQUIPMENT,
+    MIN_COLONY_SUPPLIES,
 };
 use crate::sim::tech::{TechId, TechState};
 use crate::sim::underground::{
@@ -197,7 +198,11 @@ pub const WORLD_MAGIC: &[u8; 8] = b"GENWRLD1";
 /// their real adherents after the courtship tail. Older files start with no
 /// movements and no invented believers. v15 packs the dynamic planet layers
 /// losslessly; v1-v14 keep the raw layer layout and load unchanged.
-pub const WORLD_VERSION: u16 = 16;
+pub const WORLD_VERSION: u16 = 17;
+/// v17 adds per-body multi-stage terraforming state (atmosphere, warming,
+/// water, biomass, volatile stock and trends). Older files migrate their
+/// single colony `terraforming` fraction into those stages on load.
+const TERRAFORM_STAGE_VERSION: u16 = 17;
 /// First version whose planet dynamic layers use the packed payload. v15 is a
 /// compatible superset: v1-v14 keep the plain `u32 count + raw elements` rows,
 /// and the packed rows reconstruct the identical `f32` bits on load.
@@ -4727,6 +4732,25 @@ fn write_space<W: Write>(e: &mut Enc<W>, sim: &Simulation, version: u16) -> std:
         e.u32(0)?;
     }
     e.u64(s.total_launches)?;
+    if version >= TERRAFORM_STAGE_VERSION {
+        e.u32(s.terraform.len() as u32)?;
+        for t in &s.terraform {
+            e.u32(t.body_idx as u32)?;
+            e.f32(t.base_habitability)?;
+            e.f32(t.base_mean_temp_c)?;
+            e.f32(t.target_mean_temp_c)?;
+            e.f32(t.atmosphere)?;
+            e.f32(t.temperature)?;
+            e.f32(t.water)?;
+            e.f32(t.biomass)?;
+            e.f32(t.volatiles)?;
+            e.f32(t.trend_atmosphere)?;
+            e.f32(t.trend_temperature)?;
+            e.f32(t.trend_water)?;
+            e.f32(t.trend_biomass)?;
+            e.f32(t.trend_volatiles)?;
+        }
+    }
     Ok(())
 }
 
@@ -4939,6 +4963,47 @@ fn read_space<R: Read>(
         (buildings, colonists)
     };
     let total_launches = d.u64()?;
+    let mut terraform = Vec::new();
+    if version >= TERRAFORM_STAGE_VERSION {
+        let n = d.count(64)?;
+        for _ in 0..n {
+            let body_idx = d.u32()? as usize;
+            let base_habitability = d.f32()?;
+            let base_mean_temp_c = d.f32()?;
+            let target_mean_temp_c = d.f32()?;
+            let atmosphere = d.f32()?;
+            let temperature = d.f32()?;
+            let water = d.f32()?;
+            let biomass = d.f32()?;
+            let volatiles = d.f32()?;
+            let trend_atmosphere = d.f32()?;
+            let trend_temperature = d.f32()?;
+            let trend_water = d.f32()?;
+            let trend_biomass = d.f32()?;
+            let trend_volatiles = d.f32()?;
+            if body_idx < body_count {
+                terraform.push(BodyTerraform {
+                    body_idx,
+                    can_terraform: false,
+                    base_habitability,
+                    base_mean_temp_c,
+                    target_mean_temp_c,
+                    atmosphere,
+                    temperature,
+                    water,
+                    biomass,
+                    volatiles,
+                    dust: 0.0,
+                    radiation: 1.0,
+                    trend_atmosphere,
+                    trend_temperature,
+                    trend_water,
+                    trend_biomass,
+                    trend_volatiles,
+                });
+            }
+        }
+    }
     let s = &mut sim.space;
     s.active_liftoffs = liftoffs;
     s.ships_in_transit = ships;
@@ -4947,6 +5012,13 @@ fn read_space<R: Read>(
     s.surface_buildings = surface_buildings;
     s.surface_colonists = surface_colonists;
     s.total_launches = total_launches;
+    if !terraform.is_empty() {
+        s.terraform = terraform;
+    }
+    s.normalize_terraform_states();
+    if version < TERRAFORM_STAGE_VERSION {
+        s.migrate_legacy_terraforming();
+    }
     s.normalize_colony_logistics();
     Ok(())
 }
@@ -12986,6 +13058,100 @@ mod tests {
         let _ = std::fs::remove_file(&broken);
 
         let _ = std::fs::remove_file(&path);
+    }
+
+    fn terraform_test_colony() -> SpaceColony {
+        use crate::sim::civilization::CultureStyle;
+        SpaceColony {
+            id: 1,
+            name: "Mars Test Plot".to_string(),
+            founder_tribe: "Auria".to_string(),
+            culture: CultureStyle::Timberland,
+            color: [120, 90, 60],
+            body_idx: 5,
+            founded_year: 12.0,
+            surface_x: 0.4,
+            surface_y: 0.6,
+            population: 30.0,
+            domes: 3,
+            terraforming: 0.25,
+            science_output: 1.0,
+            supplies: 300.0,
+            oxygen: 90.0,
+            water: 110.0,
+            food: 100.0,
+            fuel: 40.0,
+            parts: 12.0,
+            equipment: 70.0,
+            industry: 0.6,
+            knowledge: 0.7,
+            status: ColonyStatus::Growing,
+            last_resupply_year: 13.0,
+            resource_access: 0.6,
+            hazard_risk: 0.3,
+            landing_quality: 0.7,
+            kind: ColonyKind::Surface,
+            mining_yield: 0.0,
+            mined_units: 0.0,
+        }
+    }
+
+    #[test]
+    fn terraform_stages_roundtrip_and_migrate_from_v16() {
+        use crate::sim::space::TerraformStage;
+
+        let path = temp_path("terraform_v17");
+        let legacy = temp_path("terraform_v16");
+        let mut sim = Simulation::new_fresh(0x7E44_0001);
+        sim.space.colonies.push(terraform_test_colony());
+        {
+            let t = &mut sim.space.terraform[5];
+            t.atmosphere = 0.72;
+            t.temperature = 0.55;
+            t.water = 0.31;
+            t.biomass = 0.12;
+            t.volatiles = 8.5;
+            t.trend_atmosphere = 0.011;
+            t.trend_water = 0.004;
+            t.recompute_side_effects();
+        }
+
+        save_world(&path, &sim).expect("save v17 terraforming");
+        let mut loaded = Simulation::new_fresh(0x7E44_0001);
+        load_world(&path, &mut loaded).expect("load v17 terraforming");
+        let t = loaded.space.terraform_state(5).expect("bodystate");
+        assert!((t.atmosphere - 0.72).abs() < 1e-6);
+        assert!((t.temperature - 0.55).abs() < 1e-6);
+        assert!((t.water - 0.31).abs() < 1e-6);
+        assert!((t.biomass - 0.12).abs() < 1e-6);
+        assert!((t.volatiles - 8.5).abs() < 1e-6);
+        assert_eq!(t.stage(), TerraformStage::Biosphere);
+        assert!(t.dust > 0.0 && t.radiation > 0.0);
+        assert!((loaded.space.body_terraforming(5) - t.progress()).abs() < 1e-6);
+
+        // A v16 file has only the colony fraction; it must migrate into the
+        // measured stages instead of resetting to barren.
+        write_world(&legacy, &sim, 16).expect("save v16 terraforming");
+        let mut migrated = Simulation::new_fresh(0x7E44_0001);
+        load_world(&legacy, &mut migrated).expect("load v16 terraforming");
+        let t = migrated.space.terraform_state(5).expect("migrated state");
+        assert!((t.atmosphere - 0.25).abs() < 1e-6);
+        assert!(t.temperature > 0.0);
+        assert!(t.water > 0.0);
+        assert!(t.biomass > 0.0);
+        assert!(migrated.space.body_terraforming(5) > 0.0);
+        assert_eq!(
+            migrated
+                .space
+                .colonies
+                .iter()
+                .find(|c| c.body_idx == 5)
+                .map(|c| c.terraforming),
+            Some(0.25)
+        );
+
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(&legacy);
     }
 
     #[test]

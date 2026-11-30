@@ -20,7 +20,8 @@ use crate::sim::civilization::{CivilizationSystem, Tribe};
 use crate::sim::planetary_map::{LandingSite, SurfaceSummary};
 use crate::sim::solar_system::BodyKind;
 use crate::sim::space::{
-    BodyEnvironment, ColonyStatus, LaunchAssessment, MissionKind, SpaceColony, TravelPlan,
+    BodyEnvironment, BodyTerraform, ColonyStatus, LaunchAssessment, MissionKind, SpaceColony,
+    TravelPlan,
 };
 use crate::sim::tech::TechId;
 use crate::sim::Simulation;
@@ -177,6 +178,65 @@ pub fn hazard_profile_line(env: &BodyEnvironment, summary: Option<&SurfaceSummar
 /// Supply horizon plus the real per-day consumption rate.
 pub fn supply_horizon_line(days: f32, per_day: f32) -> String {
     format!("{days:.0} d · {per_day:.1}/day")
+}
+
+/// Current terraforming stage and measured completion.
+pub fn terraform_stage_line(state: &BodyTerraform) -> String {
+    format!(
+        "{} · {:.0}% complete",
+        state.stage().name(),
+        state.progress() * 100.0
+    )
+}
+
+/// The four measured stage values behind the stage label.
+pub fn terraform_components_line(state: &BodyTerraform) -> String {
+    format!(
+        "Atmosphere {:.0}% · warming {:.0}% · water {:.0}% · biomass {:.0}%",
+        state.atmosphere * 100.0,
+        state.temperature * 100.0,
+        state.water * 100.0,
+        state.biomass * 100.0
+    )
+}
+
+/// Next physical gate the process still has to clear.
+pub fn terraform_threshold_line(state: &BodyTerraform) -> String {
+    format!("Next threshold: {}", state.next_threshold())
+}
+
+/// Real inputs currently feeding the process.
+pub fn terraform_inputs_line(state: &BodyTerraform, fuel: f32, industry: f32) -> String {
+    format!(
+        "Volatiles {:.1} · fuel {:.0} · industry {:.0}%",
+        state.volatiles,
+        fuel.max(0.0),
+        industry.clamp(0.0, 1.0) * 100.0
+    )
+}
+
+/// Per-year trend of the measured stages plus the derived side effects.
+pub fn terraform_trend_line(state: &BodyTerraform) -> String {
+    let active = state.trend_atmosphere.abs() > 1e-4
+        || state.trend_temperature.abs() > 1e-4
+        || state.trend_water.abs() > 1e-4
+        || state.trend_biomass.abs() > 1e-4;
+    let dust = format!(
+        "dust {:.0}% · radiation {:.0}%",
+        state.dust * 100.0,
+        state.radiation * 100.0
+    );
+    if active {
+        format!(
+            "Atm {:+.1}%/yr · warm {:+.1}%/yr · water {:+.1}%/yr · bio {:+.1}%/yr · {dust}",
+            state.trend_atmosphere * 100.0,
+            state.trend_temperature * 100.0,
+            state.trend_water * 100.0,
+            state.trend_biomass * 100.0
+        )
+    } else {
+        format!("Stalled: no working facilities or inputs · {dust}")
+    }
 }
 
 /// Mission package summary. All values come from the planned `TravelPlan`.
@@ -674,6 +734,36 @@ pub fn show(
             }
         }
 
+        if let Some(tf) = selected_idx.and_then(|idx| sim.space.terraform_state(idx)) {
+            ui.add_space(3.0);
+            theme::content_heading(ui, "Terraforming");
+            theme::stat_row(ui, "Stage", &terraform_stage_line(tf), theme::TEAL);
+            theme::stat_row(ui, "Measured stages", &terraform_components_line(tf), theme::GREEN);
+            theme::stat_row(ui, "Threshold", &terraform_threshold_line(tf), theme::CYAN);
+            let active_colonies: Vec<&SpaceColony> = selected_colonies
+                .iter()
+                .filter(|c| c.status.is_active() && c.population > 0.0)
+                .collect();
+            let body_fuel: f32 = active_colonies.iter().map(|c| c.fuel).sum();
+            let body_industry = active_colonies
+                .iter()
+                .map(|c| c.industry)
+                .fold(0.0_f32, f32::max);
+            theme::stat_row(
+                ui,
+                "Inputs",
+                &terraform_inputs_line(tf, body_fuel, body_industry),
+                theme::AMBER,
+            );
+            theme::stat_row(ui, "Trend", &terraform_trend_line(tf), theme::GOLD);
+            if active_colonies.is_empty() {
+                theme::caption(
+                    ui,
+                    "No working colony on this body: the process cannot advance.",
+                );
+            }
+        }
+
         if body.idx == sim.solar.earth_index {
             theme::caption(ui, "Earth is the origin of every expedition.");
         } else if !body.can_host_colony {
@@ -1015,11 +1105,17 @@ pub fn show(
                         ),
                         theme::GOLD,
                     );
-                } else if c.kind.is_floating() {
+                }
+                if let Some(tf) = sim.space.terraform_state(c.body_idx) {
                     theme::stat_row(
                         ui,
                         "Terraforming",
-                        &format!("{:.0}%", c.terraforming * 100.0),
+                        &format!(
+                            "{} · {:.0}% · {}",
+                            tf.stage().name(),
+                            tf.progress() * 100.0,
+                            tf.next_threshold()
+                        ),
                         theme::TEAL,
                     );
                 }
@@ -1532,5 +1628,44 @@ mod tests {
         let line = hazard_profile_line(&env, None);
         assert!(line.contains("Dust Storms"), "{line}");
         assert!(line.contains("mean risk 42%"), "{line}");
+    }
+
+    #[test]
+    fn terraform_lines_report_measured_stage_inputs_and_trend() {
+        let state = BodyTerraform {
+            body_idx: 5,
+            can_terraform: true,
+            base_habitability: 0.2,
+            base_mean_temp_c: -60.0,
+            target_mean_temp_c: 15.0,
+            atmosphere: 0.62,
+            temperature: 0.44,
+            water: 0.21,
+            biomass: 0.0,
+            volatiles: 12.5,
+            dust: 0.18,
+            radiation: 0.42,
+            trend_atmosphere: 0.021,
+            trend_temperature: 0.012,
+            trend_water: 0.004,
+            trend_biomass: 0.0,
+            trend_volatiles: -0.3,
+        };
+        let stage = terraform_stage_line(&state);
+        assert!(stage.contains("Hydrosphere"), "{stage}");
+        assert!(stage.contains("% complete"), "{stage}");
+        let components = terraform_components_line(&state);
+        assert!(components.contains("Atmosphere 62%"), "{components}");
+        assert!(components.contains("water 21%"), "{components}");
+        let threshold = terraform_threshold_line(&state);
+        assert!(threshold.contains("Surface water 30%"), "{threshold}");
+        let inputs = terraform_inputs_line(&state, 40.0, 0.5);
+        assert!(inputs.contains("Volatiles 12.5"), "{inputs}");
+        assert!(inputs.contains("fuel 40"), "{inputs}");
+        assert!(inputs.contains("industry 50%"), "{inputs}");
+        let trend = terraform_trend_line(&state);
+        assert!(trend.contains("Atm +2.1%/yr"), "{trend}");
+        assert!(trend.contains("dust 18%"), "{trend}");
+        assert!(trend.contains("radiation 42%"), "{trend}");
     }
 }
