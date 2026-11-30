@@ -53,7 +53,7 @@ use render_world::{
     context_color, draw_building_interiors, draw_caravans, draw_courtship, draw_disasters,
     draw_earth_liftoffs, draw_humanoids, draw_infiltration_agents, draw_offworld_surface,
     draw_public_life, draw_terrain_25d, draw_trees, draw_villages_and_buildings,
-    draw_weather_overlay, draw_wildlife,
+    draw_weather_ground_overlay, draw_weather_overlay, draw_wildlife,
 };
 
 const UV_NORMAL: Rect = Rect::from_min_max(Pos2::new(0.0, 0.0), Pos2::new(1.0, 1.0));
@@ -6499,6 +6499,16 @@ impl GenesisApp {
             // citizens, trees and animals keep their own colours.
             painter.rect_filled(map_rect, 0.0, dusk_ground_grade(night));
         }
+        // Weather ground response also paints before sprites: wetness, snow,
+        // drought tint and flood puddles belong to the land, not to actors.
+        draw_weather_ground_overlay(
+            &painter,
+            &self.sim.weather,
+            &self.sim.planet,
+            map_rect,
+            rect,
+            self.earth_zoom,
+        );
         painter.rect_stroke(
             map_rect,
             0.0,
