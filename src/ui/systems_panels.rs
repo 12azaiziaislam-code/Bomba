@@ -1161,7 +1161,7 @@ fn draw_conflict(ui: &mut egui::Ui, sim: &mut Simulation, state: &mut SystemsSta
             theme::CYAN,
         );
         if let Some(s) = &state_snapshot {
-            theme::stat_row(ui, "Army", &format!("{:.0}", s.army), theme::AMBER);
+            theme::stat_row(ui, "Army pool", &format!("{:.0}", s.army), theme::AMBER);
             theme::stat_row(
                 ui,
                 "Military industry",
@@ -1180,6 +1180,46 @@ fn draw_conflict(ui: &mut egui::Ui, sim: &mut Simulation, state: &mut SystemsSta
                 "Warheads / deterrence",
                 &format!("{} / {}", s.warheads, format_percent(s.deterrence)),
                 theme::VIOLET,
+            );
+            let companies: Vec<_> = sim.conflict.armies_of(tid).collect();
+            if !companies.is_empty() {
+                let total: f32 = companies.iter().map(|a| a.strength).sum();
+                let supply = companies
+                    .iter()
+                    .map(|a| a.supply * a.strength)
+                    .sum::<f32>()
+                    / total.max(0.1);
+                let equipment = companies
+                    .iter()
+                    .map(|a| a.equipment * a.strength)
+                    .sum::<f32>()
+                    / total.max(0.1);
+                theme::stat_row(
+                    ui,
+                    "Field supply",
+                    &format_percent(supply),
+                    theme::CYAN,
+                );
+                theme::stat_row(
+                    ui,
+                    "Field equipment",
+                    &format_percent(equipment),
+                    theme::AMBER,
+                );
+            }
+            theme::stat_row(
+                ui,
+                "Space launch clearance",
+                if sim.conflict.space_launch_allowed(tid) {
+                    "granted"
+                } else {
+                    "blocked by war"
+                },
+                if sim.conflict.space_launch_allowed(tid) {
+                    theme::GREEN
+                } else {
+                    theme::RED
+                },
             );
         }
     });
@@ -1250,7 +1290,8 @@ fn draw_conflict(ui: &mut egui::Ui, sim: &mut Simulation, state: &mut SystemsSta
                     tribe_name(sim, pid)
                 )
             } else {
-                "The declaration was refused by treaty, truce or deterrence".to_string()
+                "The declaration was refused: treaty, truce, deterrence or no casus belli"
+                    .to_string()
             };
             state.note(ok, message);
         }
@@ -1339,6 +1380,189 @@ fn draw_conflict(ui: &mut egui::Ui, sim: &mut Simulation, state: &mut SystemsSta
             }
         }
     });
+
+    ui.add_space(5.0);
+    inspector_panels::card(ui, theme::AMBER, "Armies", |ui| {
+        let companies: Vec<_> = sim.conflict.armies_of(tid).collect();
+        if companies.is_empty() {
+            theme::caption(
+                ui,
+                "No field company. Recruit an army through the war economy first.",
+            );
+        } else {
+            for army in companies.iter().take(6) {
+                theme::caption(ui, &army.summary());
+                theme::caption(
+                    ui,
+                    &format!(
+                        "  battles {} | losses {} | experience {:.0}%",
+                        army.battles,
+                        army.casualties,
+                        army.experience * 100.0
+                    ),
+                );
+            }
+        }
+    });
+
+    ui.add_space(5.0);
+    inspector_panels::card(ui, theme::CYAN, "Fronts & Territory", |ui| {
+        let fronts: Vec<_> = sim.conflict.fronts_of(tid).collect();
+        if fronts.is_empty() {
+            theme::caption(ui, "No active front.");
+        } else {
+            for front in fronts.iter().take(4) {
+                let enemy = if front.a == tid { front.b } else { front.a };
+                theme::stat_row(
+                    ui,
+                    &format!("Front vs {}", tribe_name(sim, enemy)),
+                    &format!(
+                        "{:.0}% held, {:.0} days, ({:.0}, {:.0})",
+                        front.control_for(tid) * 100.0,
+                        front.days,
+                        front.x,
+                        front.y
+                    ),
+                    theme::CYAN,
+                );
+            }
+        }
+        let changes: Vec<_> = sim
+            .conflict
+            .territory_changes
+            .iter()
+            .rev()
+            .filter(|c| c.winner == tid || c.loser == tid)
+            .take(5)
+            .collect();
+        for change in changes {
+            theme::caption(
+                ui,
+                &format!(
+                    "Yr {:.1}: {} — {} took {} sites from {}",
+                    change.year,
+                    change.kind.name(),
+                    tribe_name(sim, change.winner),
+                    change.sites,
+                    tribe_name(sim, change.loser)
+                ),
+            );
+        }
+    });
+
+    ui.add_space(5.0);
+    inspector_panels::card(ui, theme::RED, "Sieges", |ui| {
+        let sieges: Vec<_> = sim.conflict.sieges_of(tid).collect();
+        if sieges.is_empty() {
+            theme::caption(ui, "No siege in progress.");
+        } else {
+            for siege in sieges.iter().take(4) {
+                let line = if siege.attacker == tid {
+                    format!(
+                        "Besieging {}: {:.0}% invested, supply cut",
+                        tribe_name(sim, siege.defender),
+                        siege.progress * 100.0
+                    )
+                } else {
+                    format!(
+                        "Under siege by {}: {:.0}% invested, food draining",
+                        tribe_name(sim, siege.attacker),
+                        siege.progress * 100.0
+                    )
+                };
+                theme::caption(ui, &line);
+            }
+        }
+    });
+
+    ui.add_space(5.0);
+    inspector_panels::card(ui, theme::VIOLET, "Battle Log", |ui| {
+        let entries: Vec<_> = sim
+            .conflict
+            .battle_log
+            .iter()
+            .rev()
+            .filter(|b| b.attacker == tid || b.defender == tid)
+            .take(8)
+            .collect();
+        if entries.is_empty() {
+            theme::caption(ui, "No battles recorded yet.");
+        } else {
+            for battle in entries {
+                theme::caption(
+                    ui,
+                    &format!(
+                        "Yr {:.1}: {}",
+                        battle.year,
+                        battle.summary(
+                            &tribe_name(sim, battle.attacker),
+                            &tribe_name(sim, battle.defender)
+                        )
+                    ),
+                );
+                theme::caption(
+                    ui,
+                    &format!(
+                        "  terrain {:.2} | supply {:.0}% / {:.0}% | morale {:.0}% / {:.0}%",
+                        battle.terrain,
+                        battle.attacker_supply * 100.0,
+                        battle.defender_supply * 100.0,
+                        battle.attacker_morale * 100.0,
+                        battle.defender_morale * 100.0
+                    ),
+                );
+            }
+        }
+    });
+
+    if rel.at_war {
+        if let Some(war) = sim
+            .conflict
+            .wars
+            .iter()
+            .rev()
+            .find(|w| w.active && w.involves(tid) && w.involves(pid))
+        {
+            let wid = war.id;
+            if let Some(terms) = sim.conflict.peace_terms_for(wid, tid, year) {
+                ui.add_space(5.0);
+                inspector_panels::card(ui, theme::GREEN, "Peace Terms", |ui| {
+                    theme::caption(
+                        ui,
+                        &terms.describe(&tribe_name(sim, tid), &tribe_name(sim, pid)),
+                    );
+                    let chance = sim.conflict.peace_offer_chance(wid, tid, year);
+                    theme::stat_row(
+                        ui,
+                        "Acceptance chance",
+                        &format_percent(chance),
+                        theme::CYAN,
+                    );
+                    if ui.button("Offer peace").clicked() {
+                        let ok =
+                            sim.conflict
+                                .offer_peace(&mut sim.civ, wid, tid, year);
+                        state.note(
+                            ok,
+                            if ok {
+                                format!(
+                                    "{} accepted {}'s peace terms",
+                                    tribe_name(sim, pid),
+                                    tribe_name(sim, tid)
+                                )
+                            } else {
+                                format!("{} refused the peace terms", tribe_name(sim, pid))
+                            },
+                        );
+                    }
+                    theme::caption(
+                        ui,
+                        "Terms are derived from front control, exhaustion and occupied sites.",
+                    );
+                });
+            }
+        }
+    }
 
     ui.add_space(5.0);
     inspector_panels::card(ui, theme::AMBER, "Combat Feed", |ui| {
