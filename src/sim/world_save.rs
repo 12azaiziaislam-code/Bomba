@@ -176,8 +176,10 @@ pub const WORLD_MAGIC: &[u8; 8] = b"GENWRLD1";
 /// pre-v9 save also has no kinship links, so it loads with link-free records
 /// for its living citizens rather than invented family members. v10 appends the
 /// remnant ledger, the aftermath chronicle and active courtships after the v9
-/// tail; v1-v9 files load those systems empty.
-pub const WORLD_VERSION: u16 = 12;
+/// tail; v1-v9 files load those systems empty. v13 adds per-colony oxygen,
+/// water, food, fuel and parts stocks plus surveyed landing quality; older
+/// files derive them from the aggregate supplies/equipment fields.
+pub const WORLD_VERSION: u16 = 13;
 const MIN_WORLD_VERSION: u16 = 1;
 /// First version whose fauna rows carry separate health, hunger, sex, herd,
 /// disease and the carrion tail.
@@ -199,6 +201,10 @@ const CLIMATE_KNOWLEDGE_VERSION: u16 = 7;
 const ROAD_SURFACE_VERSION: u16 = 8;
 /// First version with colony anchor kind, mining yield and extraction totals.
 const SPACE_COLONY_KIND_VERSION: u16 = 9;
+/// v13 adds per-colony oxygen/water/food/fuel/parts stocks and the surveyed
+/// landing-site quality. Older saves derive these from supplies, equipment and
+/// resource access; their aggregate fields stay semantically compatible.
+const COLONY_LOGISTICS_VERSION: u16 = 13;
 /// First version with autonomy minds, infrastructure, agriculture and the
 /// underground mining tail. Shares the v8 tail with the road surface layer;
 /// the fixed v8 stream order is: road surface, then autonomy, infrastructure,
@@ -3831,6 +3837,14 @@ fn write_space<W: Write>(e: &mut Enc<W>, sim: &Simulation, version: u16) -> std:
                 e.f32(c.mining_yield)?;
                 e.f64(c.mined_units)?;
             }
+            if version >= COLONY_LOGISTICS_VERSION {
+                e.f32(c.oxygen)?;
+                e.f32(c.water)?;
+                e.f32(c.food)?;
+                e.f32(c.fuel)?;
+                e.f32(c.parts)?;
+                e.f32(c.landing_quality)?;
+            }
         }
     }
     write_log(e, &s.space_log)?;
@@ -3990,6 +4004,22 @@ fn read_space<R: Read>(
                 0.0,
             )
         };
+        let (oxygen, water, food, fuel, parts, landing_quality) =
+            if version >= COLONY_LOGISTICS_VERSION {
+                (d.f32()?, d.f32()?, d.f32()?, d.f32()?, d.f32()?, d.f32()?)
+            } else {
+                let oxygen = supplies * 0.30;
+                let water = supplies * 0.36;
+                let food = supplies * 0.34;
+                (
+                    oxygen,
+                    water,
+                    food,
+                    equipment * 0.15,
+                    equipment * 0.25,
+                    (0.30 + resource_access * 0.45).clamp(0.2, 0.9),
+                )
+            };
         colonies.push(SpaceColony {
             id,
             name,
@@ -4005,6 +4035,11 @@ fn read_space<R: Read>(
             terraforming,
             science_output,
             supplies,
+            oxygen,
+            water,
+            food,
+            fuel,
+            parts,
             equipment,
             industry,
             knowledge,
@@ -4012,6 +4047,7 @@ fn read_space<R: Read>(
             last_resupply_year,
             resource_access,
             hazard_risk,
+            landing_quality,
             kind,
             mining_yield,
             mined_units,
@@ -4043,6 +4079,7 @@ fn read_space<R: Read>(
     s.surface_buildings = surface_buildings;
     s.surface_colonists = surface_colonists;
     s.total_launches = total_launches;
+    s.normalize_colony_logistics();
     Ok(())
 }
 
@@ -9799,6 +9836,87 @@ mod tests {
         let _ = std::fs::remove_file(&path);
     }
 
+    /// v13 adds the per-colony life-support, fuel, parts and landing-quality
+    /// block. It must round-trip exactly without disturbing older v9 fields.
+    #[test]
+    fn v13_colony_logistics_round_trip() {
+        use crate::sim::space::{ColonyKind, ColonyStatus, SpaceColony};
+
+        let path = temp_path("v13_logistics");
+        let mut sim = sample_sim();
+        sim.civ.tribes.push(test_tribe());
+        sim.space.colonies.push(SpaceColony {
+            id: 77,
+            name: "Tranquility Yard".to_string(),
+            founder_tribe: "Auria".to_string(),
+            culture: CultureStyle::Timberland,
+            color: [44, 88, 132],
+            body_idx: 4,
+            founded_year: 8.0,
+            surface_x: 120.0,
+            surface_y: 60.0,
+            population: 18.0,
+            domes: 2,
+            terraforming: 0.05,
+            science_output: 1.9,
+            supplies: 37.5,
+            oxygen: 11.5,
+            water: 13.2,
+            food: 12.8,
+            fuel: 6.4,
+            parts: 9.1,
+            equipment: 52.0,
+            industry: 0.55,
+            knowledge: 0.71,
+            status: ColonyStatus::Growing,
+            last_resupply_year: 9.5,
+            resource_access: 0.63,
+            hazard_risk: 0.41,
+            landing_quality: 0.81,
+            kind: ColonyKind::Surface,
+            mining_yield: 0.0,
+            mined_units: 0.0,
+        });
+
+        save_world(&path, &sim).expect("save v13 logistics");
+        let mut loaded = Simulation::new_fresh(sim.seed);
+        load_world(&path, &mut loaded).expect("load v13 logistics");
+        let colony = loaded
+            .space
+            .colonies
+            .iter()
+            .find(|c| c.id == 77)
+            .expect("colony");
+        assert!((colony.oxygen - 11.5).abs() < 1e-6);
+        assert!((colony.water - 13.2).abs() < 1e-6);
+        assert!((colony.food - 12.8).abs() < 1e-6);
+        assert!((colony.fuel - 6.4).abs() < 1e-6);
+        assert!((colony.parts - 9.1).abs() < 1e-6);
+        assert!((colony.landing_quality - 0.81).abs() < 1e-6);
+        assert!((colony.supplies - 37.5).abs() < 1e-6);
+        assert_eq!(colony.kind, ColonyKind::Surface);
+
+        // A v12 file has no logistics block. Loading it must derive stocks
+        // from the aggregate supplies/equipment fields instead of failing.
+        let legacy_path = temp_path("v12_logistics_migration");
+        write_world(&legacy_path, &sim, 12).expect("save v12 logistics");
+        let mut legacy = Simulation::new_fresh(sim.seed);
+        load_world(&legacy_path, &mut legacy).expect("load v12 logistics");
+        let colony = legacy
+            .space
+            .colonies
+            .iter()
+            .find(|c| c.id == 77)
+            .expect("migrated colony");
+        assert!((colony.supplies - 37.5).abs() < 1e-4);
+        assert!(
+            (colony.oxygen + colony.water + colony.food - colony.supplies).abs() < 0.01
+        );
+        assert!(colony.fuel > 0.0);
+        assert!(colony.parts > 0.0);
+        assert!(colony.landing_quality > 0.0);
+    }
+
     /// The merged feature waves all contributed to the same v9 stream. Touch
     /// every v9 block at once so a writer/reader order mismatch between the
     /// bridges, health/innovation, language, beliefs, family, culture, society,
@@ -9971,6 +10089,11 @@ mod tests {
             terraforming: 0.1,
             science_output: 1.5,
             supplies: 40.0,
+            oxygen: 12.0,
+            water: 14.4,
+            food: 13.6,
+            fuel: 3.0,
+            parts: 5.0,
             equipment: 20.0,
             industry: 0.4,
             knowledge: 0.6,
@@ -9978,6 +10101,7 @@ mod tests {
             last_resupply_year: 14.0,
             resource_access: 0.8,
             hazard_risk: 0.2,
+            landing_quality: 0.73,
             kind: ColonyKind::MiningOutpost,
             mining_yield: 1.25,
             mined_units: 300.0,
@@ -10112,6 +10236,8 @@ mod tests {
         assert_eq!(colony.kind, ColonyKind::MiningOutpost);
         assert_eq!(colony.mining_yield, 1.25);
         assert_eq!(colony.mined_units, 300.0);
+        assert!((colony.oxygen - 12.0).abs() < 1e-6);
+        assert!((colony.landing_quality - 0.73).abs() < 1e-6);
 
         // Fauna.
         assert_eq!(loaded.fauna.health[0], 12.5);

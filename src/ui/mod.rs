@@ -1767,8 +1767,13 @@ impl eframe::App for GenesisApp {
                                                 c.founder_tribe, c.founded_year, c.population, c.domes, c.terraforming * 100.0, c.status.name()
                                             ));
                                             ui.small(format!(
-                                                "Supplies: {:.0} ({:.0} d) | Equipment: {:.0} | Industry: {:.0}%",
-                                                c.supplies, c.supply_days_left(), c.equipment, c.industry * 100.0
+                                                "Stock: O2 {:.0} | water {:.0} | food {:.0} | fuel {:.0} | parts {:.0} | {:.0} d",
+                                                c.oxygen,
+                                                c.water,
+                                                c.food,
+                                                c.fuel,
+                                                c.parts,
+                                                c.supply_days_left()
                                             ));
                                         }
                                     }
@@ -6754,21 +6759,26 @@ impl GenesisApp {
                 continue;
             }
             let rad = (self.offworld_zoom * 2.6).clamp(4.0, 13.0);
+            // Beacon colour communicates survey quality: green is safe and
+            // productive, amber is marginal, red is a hazardous site.
+            let beacon = if site.quality >= 0.70 {
+                Color32::from_rgb(140, 250, 190)
+            } else if site.quality >= 0.45 {
+                Color32::from_rgb(255, 210, 110)
+            } else {
+                Color32::from_rgb(255, 120, 96)
+            };
             painter.circle_filled(
                 pos,
                 rad,
-                Color32::from_rgba_unmultiplied(80, 220, 150, 40),
+                Color32::from_rgba_unmultiplied(beacon.r(), beacon.g(), beacon.b(), 40),
             );
-            painter.circle_stroke(
-                pos,
-                rad,
-                Stroke::new(1.4, Color32::from_rgb(140, 250, 190)),
-            );
+            painter.circle_stroke(pos, rad, Stroke::new(1.4, beacon));
             painter.circle_filled(pos, (rad * 0.22).max(1.2), Color32::from_rgb(235, 255, 244));
             painter.text(
                 pos + Vec2::new(0.0, -rad - 3.0),
                 egui::Align2::CENTER_BOTTOM,
-                format!("{} {}", n + 1, site.name),
+                format!("{} {} ({:.0}%)", n + 1, site.name, site.quality * 100.0),
                 egui::FontId::proportional(10.0),
                 Color32::from_rgb(190, 255, 215),
             );

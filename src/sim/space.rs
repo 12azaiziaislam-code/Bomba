@@ -3,8 +3,8 @@ use crate::sim::civilization::{BuildingKind, CivilizationSystem, CultureStyle, T
 use crate::sim::conflict::ConflictSystem;
 use crate::sim::planet::{OffworldKind, OffworldMap, OFFWORLD_H, OFFWORLD_W};
 use crate::sim::planetary_map::{
-    HazardSummary, LandingSite, PlanetaryMap, ResourceDepositSummary, SurfaceClass, SurfaceTileInfo,
-    PLANETARY_H, PLANETARY_W,
+    HazardKind, HazardSummary, LandingSite, PlanetaryMap, ResourceDepositSummary, ResourceKind,
+    SurfaceClass, SurfaceTileInfo, PLANETARY_H, PLANETARY_W,
 };
 use crate::sim::solar_system::{BodyKind, CelestialBody, SolarSystem};
 use glam::DVec2;
@@ -19,6 +19,62 @@ use std::fmt;
 pub const MIN_COLONY_SUPPLIES: f32 = 30.0;
 /// Minimum industrial equipment a lander must deliver before a colony can grow.
 pub const MIN_COLONY_EQUIPMENT: f32 = 25.0;
+/// Per-colonist daily life-support draw. Oxygen, water and food are tracked as
+/// separate stocks so a colony can run out of one before the others.
+pub const COLONY_OXYGEN_PER_POP: f32 = 0.012;
+pub const COLONY_WATER_PER_POP: f32 = 0.018;
+pub const COLONY_FOOD_PER_POP: f32 = 0.016;
+/// Domes and shared habitat systems draw a small baseline even at low population.
+pub const COLONY_OXYGEN_PER_DOME: f32 = 0.004;
+pub const COLONY_WATER_PER_DOME: f32 = 0.006;
+pub const COLONY_FOOD_PER_DOME: f32 = 0.004;
+/// Stock at or below this is treated as a shortage by the UI and simulation.
+pub const COLONY_STOCK_EPSILON: f32 = 0.05;
+
+/// Minimum delivered supplies/equipment for each mission profile. A mining rig
+/// or aerostat is a much heavier industrial package than a surface outpost.
+pub fn mission_minimums(kind: MissionKind) -> (f32, f32) {
+    match kind {
+        MissionKind::MoonOutpost | MissionKind::MarsColony | MissionKind::BodyOutpost => {
+            (MIN_COLONY_SUPPLIES, MIN_COLONY_EQUIPMENT)
+        }
+        MissionKind::AsteroidMine => (MIN_COLONY_SUPPLIES + 10.0, MIN_COLONY_EQUIPMENT + 20.0),
+        MissionKind::GasGiantStation => (MIN_COLONY_SUPPLIES + 20.0, MIN_COLONY_EQUIPMENT + 25.0),
+        MissionKind::SupplyRun => (MIN_COLONY_SUPPLIES, MIN_COLONY_EQUIPMENT),
+    }
+}
+
+/// Landing quality changes both risk and the yield a site can support. These
+/// helpers are shared by travel planning, arrival resolution and tests.
+pub fn landing_risk_for_site(base_risk: f32, site_quality: f32) -> f32 {
+    (base_risk * (1.05 - site_quality.clamp(0.0, 1.0) * 0.35)).clamp(0.0, 0.90)
+}
+
+pub fn landing_yield_multiplier(site_quality: f32) -> f32 {
+    (0.65 + site_quality.clamp(0.0, 1.0) * 0.70).clamp(0.65, 1.35)
+}
+
+/// Deterministic physical/economic envelope of one body. It is derived from
+/// the existing planetary map (terrain, ice, resources, hazards) and the real
+/// orbital/surface data, so it never needs its own save state.
+#[derive(Clone, Debug)]
+pub struct BodyEnvironment {
+    pub body_idx: usize,
+    pub body_name: &'static str,
+    pub hazard_risk: f32,
+    pub dominant_hazards: Vec<HazardKind>,
+    pub landing_site_count: usize,
+    pub best_site_quality: f32,
+    /// 0..1 local availability of each colony input.
+    pub oxygen_access: f32,
+    pub water_access: f32,
+    pub food_access: f32,
+    pub fuel_access: f32,
+    pub parts_access: f32,
+    /// Solar power factor used for reporting (1.0 at Earth's orbit).
+    pub solar_factor: f32,
+}
+
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MissionKind {
@@ -212,9 +268,18 @@ pub struct SpaceColony {
     pub domes: u32,
     pub terraforming: f32,
     pub science_output: f32,
-    /// Food, water, oxygen and other consumables on site.
+    /// Food, water, oxygen and other consumables on site. Kept as the
+    /// aggregate of the three life-support stocks below for save compatibility.
     pub supplies: f32,
-    /// Machinery, pressure domes and spare parts.
+    /// Life-support stockpiles. `supplies` is always the sum of these three.
+    pub oxygen: f32,
+    pub water: f32,
+    pub food: f32,
+    /// Lander propellant / power fuel.
+    pub fuel: f32,
+    /// Spare parts and maintenance stock.
+    pub parts: f32,
+    /// Machinery, pressure domes and industrial plant.
     pub equipment: f32,
     /// 0..1 local industrial capability derived from equipment and population.
     pub industry: f32,
@@ -224,6 +289,9 @@ pub struct SpaceColony {
     pub last_resupply_year: f64,
     pub resource_access: f32,
     pub hazard_risk: f32,
+    /// Survey quality (0..1) of the landing site the colony was founded on.
+    /// Low-quality sites carry more hazard wear and less local yield.
+    pub landing_quality: f32,
     /// Surface, floating aerostat, or belt mining outpost.
     pub kind: ColonyKind,
     /// Ore units per day exported by a mining outpost (0 for other kinds).
@@ -233,17 +301,138 @@ pub struct SpaceColony {
 }
 
 impl SpaceColony {
+    pub fn oxygen_consumption_per_day(&self) -> f32 {
+        (self.population.max(0.0) as f32 * COLONY_OXYGEN_PER_POP
+            + self.domes as f32 * COLONY_OXYGEN_PER_DOME
+            + 0.02)
+            .max(0.0)
+    }
+
+    pub fn water_consumption_per_day(&self) -> f32 {
+        (self.population.max(0.0) as f32 * COLONY_WATER_PER_POP
+            + self.domes as f32 * COLONY_WATER_PER_DOME
+            + 0.03)
+            .max(0.0)
+    }
+
+    pub fn food_consumption_per_day(&self) -> f32 {
+        (self.population.max(0.0) as f32 * COLONY_FOOD_PER_POP
+            + self.domes as f32 * COLONY_FOOD_PER_DOME
+            + 0.02)
+            .max(0.0)
+    }
+
+    pub fn fuel_consumption_per_day(&self) -> f32 {
+        let float_extra = if self.kind.is_floating() { 0.05 } else { 0.0 };
+        (0.02
+            + self.population.max(0.0) as f32 * 0.004
+            + self.hazard_risk * 0.03
+            + float_extra)
+            .max(0.0)
+    }
+
+    pub fn parts_consumption_per_day(&self) -> f32 {
+        (0.002
+            + self.hazard_risk * 0.008
+            + self.domes as f32 * 0.0015
+            + if self.kind.is_floating() { 0.006 } else { 0.0 })
+            .max(0.0)
+    }
+
+    /// Total life-support draw in supplies units per day.
     pub fn consumption_per_day(&self) -> f32 {
-        (self.population.max(0.0) as f32 * 0.030 + 0.15).max(0.0)
+        (self.oxygen_consumption_per_day()
+            + self.water_consumption_per_day()
+            + self.food_consumption_per_day())
+        .max(0.0)
     }
 
     pub fn supply_days_left(&self) -> f32 {
-        let consumption = self.consumption_per_day();
-        if consumption <= 0.0 {
-            0.0
-        } else {
-            self.supplies / consumption
+        let mut days = f32::INFINITY;
+        for (stock, rate) in [
+            (self.oxygen, self.oxygen_consumption_per_day()),
+            (self.water, self.water_consumption_per_day()),
+            (self.food, self.food_consumption_per_day()),
+        ] {
+            if rate > 0.0 {
+                days = days.min((stock / rate).max(0.0));
+            }
         }
+        if days.is_finite() {
+            days
+        } else {
+            0.0
+        }
+    }
+
+    pub fn fuel_days_left(&self) -> f32 {
+        let rate = self.fuel_consumption_per_day();
+        if rate > 0.0 {
+            (self.fuel / rate).max(0.0)
+        } else {
+            0.0
+        }
+    }
+
+    pub fn parts_days_left(&self) -> f32 {
+        let rate = self.parts_consumption_per_day();
+        if rate > 0.0 {
+            (self.parts / rate).max(0.0)
+        } else {
+            0.0
+        }
+    }
+
+    /// Stock components at or below the shortage epsilon. Order is stable for
+    /// logs and tests: oxygen, water, food, fuel, parts.
+    pub fn shortages(&self) -> Vec<&'static str> {
+        let mut out = Vec::with_capacity(5);
+        if self.oxygen <= COLONY_STOCK_EPSILON {
+            out.push("oxygen");
+        }
+        if self.water <= COLONY_STOCK_EPSILON {
+            out.push("water");
+        }
+        if self.food <= COLONY_STOCK_EPSILON {
+            out.push("food");
+        }
+        if self.fuel <= COLONY_STOCK_EPSILON {
+            out.push("fuel");
+        }
+        if self.parts <= COLONY_STOCK_EPSILON {
+            out.push("parts");
+        }
+        out
+    }
+
+    pub fn sync_supplies(&mut self) {
+        self.supplies = (self.oxygen + self.water + self.food).max(0.0);
+    }
+
+    /// Split a delivered life-support package across the three real stocks.
+    /// Carried water is slightly heavier because it is also electrolysis feed.
+    pub fn add_life_support(&mut self, units: f32) {
+        let units = units.max(0.0);
+        self.oxygen = (self.oxygen + units * 0.30).min(4_000.0);
+        self.water = (self.water + units * 0.36).min(4_000.0);
+        self.food = (self.food + units * 0.34).min(4_000.0);
+        self.sync_supplies();
+    }
+
+    pub fn set_life_support(&mut self, units: f32) {
+        let units = units.max(0.0);
+        self.oxygen = units * 0.30;
+        self.water = units * 0.36;
+        self.food = units * 0.34;
+        self.sync_supplies();
+    }
+
+    /// Equipment cargo contains machinery, spare parts and fuel-cell stock.
+    pub fn add_equipment(&mut self, units: f32) {
+        let units = units.max(0.0);
+        self.equipment = (self.equipment + units * 0.60).min(2_000.0);
+        self.parts = (self.parts + units * 0.25).min(1_000.0);
+        self.fuel = (self.fuel + units * 0.15).min(1_000.0);
     }
 
     pub fn population_cap(&self) -> f64 {
@@ -268,6 +457,12 @@ pub struct TravelPlan {
     pub risk: f32,
     pub tech_mask: u16,
     pub landing_site: usize,
+    /// Survey quality of the chosen landing site (0..1).
+    pub site_quality: f32,
+    /// Local hazard at the chosen site (0..1).
+    pub site_hazard: f32,
+    /// Local resource richness at the chosen site (0..1).
+    pub site_richness: f32,
     /// Current Earth-target phase angle in degrees.
     pub phase_angle_deg: f32,
     /// Phase angle that would give an optimal Hohmann departure, in degrees.
@@ -432,6 +627,111 @@ impl SpaceProgram {
         self.surface_map(body_idx).map(|m| &m.summary)
     }
 
+    /// Deterministic environment envelope for a body. This is derived state,
+    /// not persisted: the same seed and body always yield the same accesses.
+    pub fn body_environment(&self, body_idx: usize) -> Option<BodyEnvironment> {
+        let body = self.body_templates.get(body_idx)?;
+        if body.kind == BodyKind::Star {
+            return None;
+        }
+        let orbit_au = body
+            .parent_id
+            .and_then(|pid| self.body_templates.get(pid))
+            .filter(|p| p.kind != BodyKind::Star)
+            .map(|p| p.semi_major_au)
+            .unwrap_or(body.semi_major_au)
+            .max(0.05);
+        let solar_factor = (1.0 / orbit_au.powf(0.9)).clamp(0.03, 1.0) as f32;
+
+        if body.kind == BodyKind::AsteroidBelt {
+            return Some(BodyEnvironment {
+                body_idx,
+                body_name: body.name,
+                hazard_risk: 0.35,
+                dominant_hazards: vec![
+                    HazardKind::Vacuum,
+                    HazardKind::Radiation,
+                    HazardKind::MeteorImpacts,
+                ],
+                landing_site_count: 0,
+                best_site_quality: 0.62,
+                oxygen_access: 0.12,
+                water_access: 0.30,
+                food_access: 0.03,
+                fuel_access: 0.58,
+                parts_access: 0.86,
+                solar_factor,
+            });
+        }
+
+        let map = self.surface_map(body_idx)?;
+        let summary = &map.summary;
+        let total = summary.total_resource_units.max(1.0);
+        let share = |kind: ResourceKind| -> f32 {
+            summary
+                .resources
+                .iter()
+                .find(|r| r.kind == kind)
+                .map(|r| (r.total_units / total) as f32)
+                .unwrap_or(0.0)
+        };
+        let ice = share(ResourceKind::WaterIce);
+        let volatiles = (ice * 2.0
+            + share(ResourceKind::Hydrogen) * 1.5
+            + share(ResourceKind::Helium3) * 1.5)
+            .clamp(0.0, 1.0);
+        let water_access =
+            (summary.water_coverage * 2.2 + ice * 1.8 + 0.03).clamp(0.03, 1.0);
+        let oxygen_access = if body.name == "Earth" {
+            1.0
+        } else {
+            (volatiles * 0.72
+                + if body.surface_pressure_bar > 0.5 {
+                    0.22
+                } else {
+                    0.0
+                }
+                + 0.02)
+                .clamp(0.02, 1.0)
+        };
+        let food_access =
+            (body.habitability * 0.90 + share(ResourceKind::Organics) * 1.5
+                + summary.water_coverage * 0.25)
+                .clamp(0.01, 1.0);
+        let fuel_access = if body.kind == BodyKind::GasGiant {
+            0.95
+        } else {
+            (volatiles * 0.95 + share(ResourceKind::Uranium) * 0.55 + 0.02).clamp(0.02, 1.0)
+        };
+        let parts_access = (share(ResourceKind::Iron) * 1.4
+            + share(ResourceKind::Silicates) * 1.0
+            + share(ResourceKind::RareMetals) * 1.7
+            + 0.04)
+            .clamp(0.02, 1.0);
+        let dominant_hazards = summary
+            .hazards
+            .iter()
+            .take(3)
+            .map(|h| h.kind)
+            .collect::<Vec<_>>();
+        let best_site_quality = map.best_landing_site().map(|s| s.quality).unwrap_or(0.5);
+
+        Some(BodyEnvironment {
+            body_idx,
+            body_name: body.name,
+            hazard_risk: summary.mean_hazard.clamp(0.0, 1.0),
+            dominant_hazards,
+            landing_site_count: map.landing_sites.len(),
+            best_site_quality,
+            oxygen_access,
+            water_access,
+            food_access,
+            fuel_access,
+            parts_access,
+            solar_factor,
+        })
+    }
+
     pub fn inspect_surface_tile(
         &self,
         body_idx: usize,
@@ -503,6 +803,23 @@ impl SpaceProgram {
         target_idx: usize,
         crew: usize,
     ) -> Option<TravelPlan> {
+        let kind = solar
+            .bodies
+            .get(target_idx)
+            .map(MissionKind::for_body)
+            .unwrap_or(MissionKind::BodyOutpost);
+        self.travel_plan_for(solar, target_idx, crew, kind)
+    }
+
+    /// Plan a specific mission profile. Dedicated supply runs trade equipment
+    /// for tankage; mining rigs and aerostats carry heavier industrial cargo.
+    pub fn travel_plan_for(
+        &self,
+        solar: &SolarSystem,
+        target_idx: usize,
+        crew: usize,
+        kind: MissionKind,
+    ) -> Option<TravelPlan> {
         let earth_idx = solar.earth_index;
         if target_idx == earth_idx {
             return None;
@@ -517,9 +834,12 @@ impl SpaceProgram {
         } else {
             Some(self.surface_map(target_idx)?)
         };
-        let site_idx = match &map {
-            Some(m) => m.best_landing_site_index()?,
-            None => 0,
+        let (site_idx, site_quality, site_hazard, site_richness) = match &map {
+            Some(m) => {
+                let site = m.best_landing_site()?;
+                (site.id, site.quality, site.hazard, site.resource_richness)
+            }
+            None => (0, 0.62, 0.35, 0.88),
         };
         let mean_hazard = map.as_ref().map(|m| m.summary.mean_hazard).unwrap_or(0.32);
         let target_class = map
@@ -580,21 +900,43 @@ impl SpaceProgram {
             + local_leg_days)
             .clamp(2.0, 9_000.0);
 
-        let supply_units = (24.0
+        let supply_mult = match kind {
+            MissionKind::SupplyRun => 1.8,
+            MissionKind::MarsColony | MissionKind::GasGiantStation => 1.1,
+            _ => 1.0,
+        };
+        let equipment_mult = match kind {
+            MissionKind::AsteroidMine => 1.25,
+            MissionKind::GasGiantStation => 1.30,
+            MissionKind::MarsColony => 1.10,
+            MissionKind::SupplyRun => 0.65,
+            _ => 1.0,
+        };
+        let supply_units = ((24.0
             + crew as f64 * 1.6
             + duration_days.sqrt() * (crew as f64).sqrt() * 1.9)
+            * supply_mult as f64)
             .round() as f32;
-        let equipment_units = (20.0 + body.gravity_g * 10.0 + mean_hazard * 40.0)
+        let equipment_units = ((20.0 + body.gravity_g * 10.0 + mean_hazard * 40.0)
+            * equipment_mult)
             .round()
             .max(24.0);
         let launch_mass_tons =
             7.0 + crew as f32 * 0.14 + supply_units / 35.0 + equipment_units / 30.0;
         let fuel_units = (launch_mass_tons * delta_v * 0.15).max(12.0).round();
+        let kind_risk = match kind {
+            MissionKind::AsteroidMine => 0.018,
+            MissionKind::GasGiantStation => 0.025,
+            MissionKind::SupplyRun => -0.006,
+            _ => 0.0,
+        };
         let risk = (0.02
             + (1.0 - body.habitability).clamp(0.0, 1.0) * 0.16
-            + mean_hazard * 0.22
+            + site_hazard * 0.22
+            - site_quality * 0.07
             + (duration_days as f32 / 2_500.0) * 0.05
-            + (delta_v / 60.0) * 0.08)
+            + (delta_v / 60.0) * 0.08
+            + kind_risk)
             .clamp(0.02, 0.62);
 
         let mut tech_mask = Discovery::Rocketry as u16;
@@ -637,6 +979,9 @@ impl SpaceProgram {
             risk,
             tech_mask,
             landing_site: site_idx,
+            site_quality,
+            site_hazard,
+            site_richness,
             phase_angle_deg: phase.current_deg,
             required_phase_deg: phase.required_deg,
             window_open: phase.open,
@@ -652,7 +997,23 @@ impl SpaceProgram {
         target_idx: usize,
         crew: usize,
     ) -> LaunchAssessment {
-        let plan = self.travel_plan(solar, target_idx, crew);
+        let kind = solar
+            .bodies
+            .get(target_idx)
+            .map(MissionKind::for_body)
+            .unwrap_or(MissionKind::BodyOutpost);
+        self.assess_launch_for(solar, tribe, target_idx, crew, kind)
+    }
+
+    pub fn assess_launch_for(
+        &self,
+        solar: &SolarSystem,
+        tribe: &Tribe,
+        target_idx: usize,
+        crew: usize,
+        kind: MissionKind,
+    ) -> LaunchAssessment {
+        let plan = self.travel_plan_for(solar, target_idx, crew, kind);
         let mut blockers = Vec::new();
         let mut missing_tech = Vec::new();
 
@@ -766,7 +1127,7 @@ impl SpaceProgram {
         crew: usize,
         kind: MissionKind,
     ) -> Result<u64, LaunchError> {
-        let assessment = self.assess_launch(solar, tribe, target_idx, crew);
+        let assessment = self.assess_launch_for(solar, tribe, target_idx, crew, kind);
         let plan = match assessment.plan {
             Some(p) => p,
             None => {
@@ -878,6 +1239,21 @@ impl SpaceProgram {
             .map(|c| c.supply_days_left())
     }
 
+    /// Days until the next dedicated supply ship reaches this colony. When no
+    /// ship is inbound the player must launch one: there is no abstract trickle.
+    pub fn inbound_resupply_days(&self, colony_id: u32) -> Option<f64> {
+        let colony = self.colonies.iter().find(|c| c.id == colony_id)?;
+        self.ships_in_transit
+            .iter()
+            .filter(|s| {
+                s.kind.is_supply_run()
+                    && s.target_body_idx == colony.body_idx
+                    && s.origin_tribe == colony.founder_tribe
+            })
+            .map(|s| (1.0 - s.progress).max(0.0) * s.duration_days)
+            .min_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal))
+    }
+
     /// Player order: close an active colony and leave the site abandoned.
     /// The remaining stock stays on site, so a later supply run can reopen it
     /// under the same rules as a colony lost to supply failure.
@@ -957,10 +1333,20 @@ impl SpaceProgram {
             return;
         }
 
-        // 1. Keep existing colonies alive before founding new ones.
+        // 1. Keep existing colonies alive before founding new ones. Long
+        // transit lines need a much earlier order: a Mars tanker cannot be
+        // dispatched when the pantry is already empty.
         let mut resupply: Option<(usize, u32)> = None;
         for c in &self.colonies {
-            if c.supplies > MIN_COLONY_SUPPLIES * 1.5 {
+            if c.status == ColonyStatus::Abandoned {
+                continue;
+            }
+            let transit_days = self
+                .travel_plan_for(solar, c.body_idx, 2, MissionKind::SupplyRun)
+                .map(|p| p.total_days() as f32)
+                .unwrap_or(90.0);
+            let supply_trigger = 45.0 + transit_days * 0.90;
+            if c.supply_days_left() > supply_trigger && c.parts_days_left() > 30.0 {
                 continue;
             }
             if self.ships_in_transit.iter().any(|s| {
@@ -973,7 +1359,13 @@ impl SpaceProgram {
             let Some(ti) = civ.tribes.iter().position(|t| t.name == c.founder_tribe) else {
                 continue;
             };
-            let assessment = self.assess_launch(solar, &civ.tribes[ti], c.body_idx, 2);
+            let assessment = self.assess_launch_for(
+                solar,
+                &civ.tribes[ti],
+                c.body_idx,
+                2,
+                MissionKind::SupplyRun,
+            );
             if assessment.can_launch {
                 resupply = Some((ti, c.id));
                 break;
@@ -1087,58 +1479,77 @@ impl SpaceProgram {
         let colony_kind = body.map(ColonyKind::for_body).unwrap_or(ColonyKind::Surface);
         let body_habit = body.map(|b| b.habitability).unwrap_or(0.0);
 
-        let (site_x, site_y, site_name, site_type_name, resource_access, site_hazard) =
-            if colony_kind == ColonyKind::MiningOutpost {
-                // The belt has no single surface map; anchor the outpost to a
-                // representative large body and use its true ore richness.
-                (
-                    PLANETARY_W as f32 * 0.5,
-                    PLANETARY_H as f32 * 0.5,
-                    "Belt Anchorage".to_string(),
-                    "Mining Rig",
-                    0.88_f32,
-                    0.35_f32,
-                )
-            } else {
-                let Some(map) = self.surface_map(b_idx) else {
-                    self.push_log(
-                        year,
-                        format!("{} has no landable surface; ship lost", body_name),
-                    );
-                    return;
-                };
-                let site_idx = ship.landing_site.min(map.landing_sites.len().saturating_sub(1));
-                let Some(site) = map.landing_sites.get(site_idx).cloned() else {
-                    self.push_log(
-                        year,
-                        format!("no surveyed landing site on {}; ship lost", body_name),
-                    );
-                    return;
-                };
-                let richness = map
-                    .resource_richness
-                    .get(site.y * PLANETARY_W + site.x)
-                    .copied()
-                    .unwrap_or(0.25);
-                (
-                    site.x as f32,
-                    site.y as f32,
-                    site.name,
-                    site.site_type.name(),
-                    richness,
-                    site.hazard,
-                )
+        let (
+            site_x,
+            site_y,
+            site_name,
+            site_type_name,
+            resource_access,
+            site_hazard,
+            site_quality,
+        ) = if colony_kind == ColonyKind::MiningOutpost {
+            // The belt has no single surface map; anchor the outpost to a
+            // representative large body and use its true ore richness.
+            (
+                PLANETARY_W as f32 * 0.5,
+                PLANETARY_H as f32 * 0.5,
+                "Belt Anchorage".to_string(),
+                "Mining Rig",
+                0.88_f32,
+                0.35_f32,
+                0.62_f32,
+            )
+        } else {
+            let Some(map) = self.surface_map(b_idx) else {
+                self.push_log(
+                    year,
+                    format!("{} has no landable surface; ship lost", body_name),
+                );
+                return;
             };
+            let site_idx = ship.landing_site.min(map.landing_sites.len().saturating_sub(1));
+            let Some(site) = map.landing_sites.get(site_idx).cloned() else {
+                self.push_log(
+                    year,
+                    format!("no surveyed landing site on {}; ship lost", body_name),
+                );
+                return;
+            };
+            let richness = map
+                .resource_richness
+                .get(site.y * PLANETARY_W + site.x)
+                .copied()
+                .unwrap_or(0.25);
+            let blended_access =
+                (richness * 0.65 + site.resource_richness * 0.35).clamp(0.02, 1.0);
+            (
+                site.x as f32,
+                site.y as f32,
+                site.name,
+                site.site_type.name(),
+                blended_access,
+                site.hazard,
+                site.quality,
+            )
+        };
 
-        let rough = self.rng.gen::<f32>() < ship.risk;
+        let rough_chance = landing_risk_for_site(ship.risk, site_quality);
+        let rough = self.rng.gen::<f32>() < rough_chance;
         let supply_factor = if rough {
             0.78 + self.rng.gen::<f32>() * 0.12
         } else {
             1.0
         };
         let equipment_factor = if rough { 0.85 } else { 1.0 };
-        let delivered_supplies = ship.cargo_supplies * supply_factor;
-        let delivered_equipment = ship.cargo_equipment * equipment_factor;
+        let quality_factor = 0.80 + site_quality.clamp(0.0, 1.0) * 0.20;
+        let delivered_supplies = ship.cargo_supplies * supply_factor * quality_factor;
+        let delivered_equipment = ship.cargo_equipment * equipment_factor * quality_factor;
+        let crew_loss = if rough {
+            ((ship.colonists as f32) * (0.06 + self.rng.gen::<f32>() * 0.14)).round() as usize
+        } else {
+            0
+        };
+        let survivors = ship.colonists.saturating_sub(crew_loss).max(1);
 
         if ship.kind.is_supply_run() {
             let message = if let Some(col) = self
@@ -1146,8 +1557,8 @@ impl SpaceProgram {
                 .iter_mut()
                 .find(|c| c.body_idx == b_idx && c.founder_tribe == ship.origin_tribe)
             {
-                col.supplies = (col.supplies + delivered_supplies).min(4_000.0);
-                col.equipment = (col.equipment + delivered_equipment * 0.5).min(2_000.0);
+                col.add_life_support(delivered_supplies);
+                col.add_equipment(delivered_equipment * 0.5);
                 col.last_resupply_year = year;
                 if col.status == ColonyStatus::Starving {
                     col.status = ColonyStatus::Outpost;
@@ -1155,7 +1566,7 @@ impl SpaceProgram {
                 if col.status == ColonyStatus::Abandoned && col.population < 0.5 {
                     // An abandoned site can be reopened if a supply run arrives
                     // with a small caretaker crew and equipment.
-                    col.population = ship.colonists.max(2) as f64;
+                    col.population = survivors.max(2) as f64;
                     col.status = ColonyStatus::Outpost;
                 }
                 format!(
@@ -1178,10 +1589,10 @@ impl SpaceProgram {
             .iter_mut()
             .find(|c| c.body_idx == b_idx && c.founder_tribe == ship.origin_tribe)
         {
-            col.population += ship.colonists as f64;
+            col.population += survivors as f64;
             col.domes += 1;
-            col.supplies = (col.supplies + delivered_supplies).min(4_000.0);
-            col.equipment = (col.equipment + delivered_equipment).min(2_000.0);
+            col.add_life_support(delivered_supplies);
+            col.add_equipment(delivered_equipment);
             col.last_resupply_year = year;
             if col.status == ColonyStatus::Starving {
                 col.status = ColonyStatus::Outpost;
@@ -1217,7 +1628,8 @@ impl SpaceProgram {
             return;
         }
 
-        if delivered_supplies < MIN_COLONY_SUPPLIES || delivered_equipment < MIN_COLONY_EQUIPMENT {
+        let (min_supplies, min_equipment) = mission_minimums(ship.kind);
+        if delivered_supplies < min_supplies || delivered_equipment < min_equipment {
             self.push_log(
                 year,
                 format!(
@@ -1225,9 +1637,9 @@ impl SpaceProgram {
                     ship.name,
                     body_name,
                     delivered_supplies,
-                    MIN_COLONY_SUPPLIES,
+                    min_supplies,
                     delivered_equipment,
-                    MIN_COLONY_EQUIPMENT
+                    min_equipment
                 ),
             );
             return;
@@ -1239,12 +1651,21 @@ impl SpaceProgram {
         let knowledge = (ship.knowledge.count_ones() as f32
             / Discovery::ALL.len() as f32)
             .clamp(0.0, 1.0);
-        let industry = (delivered_equipment / 120.0).clamp(0.05, 0.80);
+        let site_yield = landing_yield_multiplier(site_quality);
         let mining_yield = if colony_kind.is_mining() {
-            0.55 + resource_access * 1.15
+            (0.45 + resource_access * 1.15) * site_yield
         } else {
             0.0
         };
+        // Mission profile changes how the equipment cargo is packed: rigs
+        // bring spare parts, aerostats bring extra fuel-cell stock.
+        let (fuel_share, parts_share) = match ship.kind {
+            MissionKind::AsteroidMine => (0.12, 0.30),
+            MissionKind::GasGiantStation => (0.22, 0.20),
+            MissionKind::MarsColony => (0.16, 0.26),
+            _ => (0.15, 0.25),
+        };
+        let machinery = delivered_equipment * (1.0 - fuel_share - parts_share);
         let mut colony = SpaceColony {
             id: cid,
             name: cname.clone(),
@@ -1255,22 +1676,29 @@ impl SpaceProgram {
             founded_year: year,
             surface_x: site_x,
             surface_y: site_y,
-            population: ship.colonists as f64,
+            population: survivors as f64,
             domes: 1,
             terraforming: 0.0,
-            science_output: ship.colonists as f32 * 0.12 + 1.2,
-            supplies: delivered_supplies,
-            equipment: delivered_equipment,
-            industry,
+            science_output: survivors as f32 * 0.12 + 1.2,
+            supplies: 0.0,
+            oxygen: 0.0,
+            water: 0.0,
+            food: 0.0,
+            fuel: delivered_equipment * fuel_share,
+            parts: delivered_equipment * parts_share,
+            equipment: machinery,
+            industry: (machinery / 100.0).clamp(0.05, 0.80),
             knowledge,
             status: ColonyStatus::Outpost,
             last_resupply_year: year,
             resource_access,
             hazard_risk: site_hazard,
+            landing_quality: site_quality,
             kind: colony_kind,
             mining_yield,
             mined_units: 0.0,
         };
+        colony.set_life_support(delivered_supplies);
         colony.industry = (colony.equipment / 100.0).clamp(0.05, 1.0);
 
         self.surface_buildings.push(OffworldBuilding {
@@ -1301,7 +1729,7 @@ impl SpaceProgram {
             site_x,
             site_y,
             ship.color,
-            ship.colonists.min(14),
+            survivors.min(14),
         );
 
         self.colonies.push(colony);
@@ -1327,6 +1755,18 @@ impl SpaceProgram {
     fn update_colonies(&mut self, solar: &mut SolarSystem, dt_days: f32, year: f64) {
         let mut logs = Vec::new();
         let dt = dt_days as f64;
+        // Resolve each colony body's environment once per tick. This is the
+        // same deterministic surface data the UI inspects, so production and
+        // hazards cannot drift from the surveyed map.
+        let mut envs: Vec<Option<BodyEnvironment>> = vec![None; self.body_templates.len()];
+        for col in &self.colonies {
+            if let Some(slot) = envs.get_mut(col.body_idx) {
+                if slot.is_none() {
+                    *slot = self.body_environment(col.body_idx);
+                }
+            }
+        }
+
         for col in &mut self.colonies {
             if col.status == ColonyStatus::Abandoned || col.population <= 0.0 {
                 col.population = 0.0;
@@ -1336,79 +1776,160 @@ impl SpaceProgram {
                 continue;
             }
 
-            if col.kind.is_mining() && col.supplies > 0.0 {
+            // Legacy aggregate edits (older saves, scripted tests, debug UI)
+            // are projected back onto the three real stocks.
+            let life_total = col.oxygen + col.water + col.food;
+            if (life_total - col.supplies).abs() > 0.5 {
+                if life_total > 1e-3 {
+                    let scale = (col.supplies / life_total).clamp(0.0, 4.0);
+                    col.oxygen *= scale;
+                    col.water *= scale;
+                    col.food *= scale;
+                } else if col.supplies > 0.0 {
+                    col.set_life_support(col.supplies);
+                } else {
+                    col.oxygen = 0.0;
+                    col.water = 0.0;
+                    col.food = 0.0;
+                }
+            }
+            if col.landing_quality <= 0.0 {
+                col.landing_quality = (0.30 + col.resource_access * 0.45).clamp(0.2, 0.9);
+            }
+
+            let Some(env) = envs.get(col.body_idx).and_then(|e| e.clone()) else {
+                continue;
+            };
+            let site_factor = (0.70 + col.landing_quality * 0.55).clamp(0.65, 1.25);
+            let access_factor = (0.55 + col.resource_access * 0.55).clamp(0.55, 1.0);
+            let access = |value: f32| (value * access_factor * site_factor).clamp(0.0, 1.0);
+            let oxygen_access = access(env.oxygen_access);
+            let water_access = access(env.water_access);
+            let food_access = access(env.food_access);
+            let fuel_access = access(env.fuel_access);
+            let parts_access = access(env.parts_access);
+
+            let life_seed = col.oxygen + col.water + col.food > COLONY_STOCK_EPSILON;
+            let powered = if col.fuel > COLONY_STOCK_EPSILON && life_seed {
+                1.0
+            } else {
+                0.0
+            };
+            let maintained = if col.parts > COLONY_STOCK_EPSILON && life_seed {
+                1.0
+            } else {
+                0.0
+            };
+            let output = (col.industry
+                * (0.35 + col.knowledge * 0.65)
+                * site_factor
+                * powered
+                * maintained)
+                .clamp(0.0, 2.0);
+
+            // Local production is real: it needs local ice/atmosphere/metals,
+            // working parts and (for most processes) fuel. Cold, dry or
+            // metal-poor bodies cannot bootstrap themselves.
+            let water_prod = 0.85 * output * (0.10 + water_access * 0.90);
+            let oxygen_prod = if col.water > COLONY_STOCK_EPSILON || oxygen_access > 0.70 {
+                0.95 * output * (0.10 + oxygen_access * 0.90)
+            } else {
+                0.0
+            };
+            let food_prod = if col.water > COLONY_STOCK_EPSILON {
+                0.60 * output * (0.10 + food_access * 0.90)
+            } else {
+                0.0
+            };
+            let fuel_prod = if col.parts > COLONY_STOCK_EPSILON {
+                0.45 * output * (0.10 + fuel_access * 0.90)
+            } else {
+                0.0
+            };
+            let parts_prod = if col.fuel > COLONY_STOCK_EPSILON {
+                0.35 * output * (0.10 + parts_access * 0.90)
+            } else {
+                0.0
+            };
+
+            let oxygen_use = col.oxygen_consumption_per_day() as f64;
+            let water_use = col.water_consumption_per_day() as f64;
+            let food_use = col.food_consumption_per_day() as f64;
+            let fuel_use = col.fuel_consumption_per_day() as f64;
+            let parts_use = col.parts_consumption_per_day() as f64;
+
+            col.oxygen = ((col.oxygen as f64 + (oxygen_prod as f64 - oxygen_use) * dt).max(0.0))
+                as f32;
+            col.water = ((col.water as f64 + (water_prod as f64 - water_use) * dt).max(0.0)) as f32;
+            col.food = ((col.food as f64 + (food_prod as f64 - food_use) * dt).max(0.0)) as f32;
+            col.fuel = ((col.fuel as f64 + (fuel_prod as f64 - fuel_use) * dt).max(0.0)) as f32;
+            col.parts = ((col.parts as f64 + (parts_prod as f64 - parts_use) * dt).max(0.0)) as f32;
+            col.sync_supplies();
+
+            let oxygen_short = col.oxygen <= COLONY_STOCK_EPSILON;
+            let water_short = col.water <= COLONY_STOCK_EPSILON;
+            let food_short = col.food <= COLONY_STOCK_EPSILON;
+            let fuel_short = col.fuel <= COLONY_STOCK_EPSILON;
+            let parts_short = col.parts <= COLONY_STOCK_EPSILON;
+            let life_short = oxygen_short || water_short || food_short;
+
+            if col.kind.is_mining()
+                && !life_short
+                && col.fuel > COLONY_STOCK_EPSILON
+                && col.parts > COLONY_STOCK_EPSILON
+            {
                 let rate = col.mining_yield as f64
                     * (0.45 + col.industry as f64 * 0.75)
                     * (0.35 + col.knowledge as f64 * 0.65);
                 col.mined_units += (rate * dt).max(0.0);
             }
 
-            let consumption = col.consumption_per_day() as f64;
-            let local_production = if col.supplies > 0.0 {
-                (col.industry as f64
-                    * (0.30 + col.resource_access as f64 * 0.70)
-                    * (0.35 + col.knowledge as f64 * 0.65)
-                    * 1.8)
-                    .max(0.0)
-            } else {
-                0.0
-            };
-            let net = local_production - consumption;
-            col.supplies = ((col.supplies as f64 + net * dt).max(0.0)) as f32;
-
             let was_starving = col.status == ColonyStatus::Starving;
-            if col.supplies <= 0.0 {
-                col.supplies = 0.0;
+            if life_short {
                 col.status = ColonyStatus::Starving;
-                let decline =
-                    col.population * 0.006 * (1.1 + col.hazard_risk as f64 * 0.5);
+                let oxygen_drain = if oxygen_short { 0.0015 } else { 0.0 };
+                let water_drain = if water_short { 0.0012 } else { 0.0 };
+                let food_drain = if food_short { 0.0015 } else { 0.0 };
+                let decline = col.population
+                    * (oxygen_drain + water_drain + food_drain)
+                    * (1.1 + col.hazard_risk as f64 * 0.6);
                 col.population = (col.population - decline * dt).max(0.0);
                 if !was_starving {
+                    let shortages = col.shortages().join(", ");
                     logs.push(format!(
-                        "âš  {} on {} is out of supplies and losing population",
+                        "⚠ {} on {} is short of {} and losing population",
                         col.name,
                         solar
                             .bodies
                             .get(col.body_idx)
                             .map(|b| b.name)
-                            .unwrap_or("Unknown")
-                    ));
-                }
-                if col.population < 0.5 {
-                    col.population = 0.0;
-                    col.status = ColonyStatus::Abandoned;
-                    col.industry = 0.0;
-                    logs.push(format!(
-                        "ðŸ’€ Colony '{}' on {} was abandoned after supply failure",
-                        col.name,
-                        solar
-                            .bodies
-                            .get(col.body_idx)
-                            .map(|b| b.name)
-                            .unwrap_or("Unknown")
+                            .unwrap_or("Unknown"),
+                        shortages
                     ));
                 }
             } else {
+                if col.status == ColonyStatus::Starving {
+                    col.status = ColonyStatus::Outpost;
+                    logs.push(format!(
+                        "✅ {} on {} has recovered life support",
+                        col.name,
+                        solar
+                            .bodies
+                            .get(col.body_idx)
+                            .map(|b| b.name)
+                            .unwrap_or("Unknown")
+                    ));
+                }
                 let cap = col.population_cap().max(1.0);
                 if col.population < cap {
                     let growth = col.population
                         * 0.0016
                         * (0.40 + col.knowledge as f64 * 0.60)
-                        * (1.0 - col.population / cap).max(0.0);
+                        * (1.0 - col.population / cap).max(0.0)
+                        * if fuel_short { 0.55 } else { 1.0 };
                     col.population = (col.population + growth * dt).min(cap);
                 }
-                if col.status == ColonyStatus::Starving {
-                    col.status = ColonyStatus::Outpost;
-                    logs.push(format!(
-                        "âœ… {} on {} has recovered supplies",
-                        col.name,
-                        solar
-                            .bodies
-                            .get(col.body_idx)
-                            .map(|b| b.name)
-                            .unwrap_or("Unknown")
-                    ));
-                } else if col.population >= cap * 0.92 {
+                if col.population >= cap * 0.92 {
                     col.status = ColonyStatus::Stable;
                 } else if col.domes > 1 {
                     col.status = ColonyStatus::Growing;
@@ -1420,12 +1941,17 @@ impl SpaceProgram {
                     && col.domes < 12
                     && col.supplies > MIN_COLONY_SUPPLIES
                     && col.equipment > 20.0
+                    && col.parts > 1.0
+                    && col.fuel > 0.5
                 {
                     col.domes += 1;
-                    col.supplies = (col.supplies - 6.0).max(0.0);
-                    col.equipment -= 8.0;
+                    col.food = (col.food - 4.0).max(0.0);
+                    col.water = (col.water - 2.0).max(0.0);
+                    col.parts = (col.parts - 2.0).max(0.0);
+                    col.equipment = (col.equipment - 8.0).max(0.0);
+                    col.sync_supplies();
                     logs.push(format!(
-                        "ðŸ— {} on {} expanded to {} biodomes",
+                        "🏗 {} on {} expanded to {} biodomes",
                         col.name,
                         solar
                             .bodies
@@ -1437,17 +1963,41 @@ impl SpaceProgram {
                 }
             }
 
-            col.equipment = (col.equipment - 0.0015 * col.hazard_risk * dt_days).max(0.0);
-            col.industry = (col.equipment / 100.0).clamp(0.02, 1.0);
+            if col.population < 0.5 {
+                col.population = 0.0;
+                col.status = ColonyStatus::Abandoned;
+                col.industry = 0.0;
+                logs.push(format!(
+                    "💀 Colony '{}' on {} was abandoned after supply failure",
+                    col.name,
+                    solar
+                        .bodies
+                        .get(col.body_idx)
+                        .map(|b| b.name)
+                        .unwrap_or("Unknown")
+                ));
+            }
+
+            let fuel_wear = if fuel_short { 0.0015 } else { 0.0 };
+            let parts_wear = if parts_short { 0.0040 } else { 0.0 };
+            col.equipment = (col.equipment
+                - (0.0015 * col.hazard_risk * dt_days + fuel_wear * dt_days + parts_wear * dt_days))
+                .max(0.0);
+            let derate = (if fuel_short { 0.55 } else { 1.0 })
+                * (if parts_short { 0.75 } else { 1.0 });
+            col.industry = (col.equipment / 100.0).clamp(0.02, 1.0) * derate;
             if col.population <= 0.0 {
                 col.industry = 0.0;
             }
-            col.science_output = (col.population as f32) * 0.12 + (col.domes as f32) * 1.2;
+            col.science_output = ((col.population as f32) * 0.12 + (col.domes as f32) * 1.2)
+                * (if life_short { 0.55 } else { 1.0 });
             col.knowledge =
                 (col.knowledge + col.science_output * 0.00001 * dt_days).clamp(0.0, 1.0);
 
+            let terraform_ready = !life_short && !fuel_short && !parts_short;
             if let Some(body) = solar.bodies.get_mut(col.body_idx) {
                 if body.kind != BodyKind::GasGiant
+                    && terraform_ready
                     && col.knowledge > 0.35
                     && col.industry > 0.20
                     && col.supplies > MIN_COLONY_SUPPLIES
@@ -1482,7 +2032,10 @@ impl SpaceProgram {
             if !col.kind.is_mining() || !col.status.is_active() || col.population <= 0.0 {
                 continue;
             }
-            if col.supplies <= 0.0 {
+            if col.fuel <= COLONY_STOCK_EPSILON || col.parts <= COLONY_STOCK_EPSILON {
+                continue;
+            }
+            if col.oxygen <= COLONY_STOCK_EPSILON || col.food <= COLONY_STOCK_EPSILON {
                 continue;
             }
             let rate = col.mining_yield
@@ -1586,6 +2139,22 @@ impl SpaceProgram {
             .filter(|c| c.status.is_active())
             .map(|c| c.population.round() as usize)
             .sum()
+    }
+
+    /// Repair derived colony fields after loading a save. Older files have only
+    /// the aggregate `supplies`/`equipment`, so their stocks are split here.
+    pub fn normalize_colony_logistics(&mut self) {
+        for col in &mut self.colonies {
+            let life_total = col.oxygen + col.water + col.food;
+            if life_total <= 0.001 && col.supplies > 0.001 {
+                col.set_life_support(col.supplies);
+            } else if (life_total - col.supplies).abs() > 1.0 {
+                col.sync_supplies();
+            }
+            if col.landing_quality <= 0.0 {
+                col.landing_quality = (0.30 + col.resource_access * 0.45).clamp(0.2, 0.9);
+            }
+        }
     }
 }
 
@@ -2172,8 +2741,11 @@ mod tests {
         tribe.era = TechEra::StoneAndFire;
         assert!(!tribe.launch_ready());
 
-        for name in ["Europa", "Titan", "Jupiter", "Asteroid Belt"] {
-            let target = solar.body_index(name).expect(name);
+        for (target, body) in solar.bodies.iter().enumerate() {
+            if target == solar.earth_index || !body.can_host_colony() {
+                continue;
+            }
+            let name = body.name;
             let assessment = space.assess_launch(&solar, &tribe, target, 12);
             assert!(!assessment.can_launch, "{name} launched too early");
             assert!(
@@ -2191,6 +2763,248 @@ mod tests {
         }
         assert!(space.ships_in_transit.is_empty());
         assert!(space.colonies.is_empty());
+    }
+
+    #[test]
+    fn body_environments_are_deterministic_bounded_and_body_specific() {
+        let seed = 0xB0D1_2026;
+        let solar = SolarSystem::new(seed);
+        let a = SpaceProgram::new(seed, &solar);
+        let b = SpaceProgram::new(seed, &solar);
+        let mut signatures = Vec::new();
+
+        for (idx, body) in solar.bodies.iter().enumerate() {
+            if body.kind == BodyKind::Star {
+                assert!(a.body_environment(idx).is_none());
+                continue;
+            }
+            let ea = a.body_environment(idx).expect("environment");
+            let eb = b.body_environment(idx).expect("environment");
+            assert_eq!(ea.body_name, eb.body_name);
+            for (x, y) in [
+                (ea.hazard_risk, eb.hazard_risk),
+                (ea.best_site_quality, eb.best_site_quality),
+                (ea.oxygen_access, eb.oxygen_access),
+                (ea.water_access, eb.water_access),
+                (ea.food_access, eb.food_access),
+                (ea.fuel_access, eb.fuel_access),
+                (ea.parts_access, eb.parts_access),
+            ] {
+                assert!((x - y).abs() < 1e-6, "{} not deterministic", body.name);
+            }
+            for value in [
+                ea.hazard_risk,
+                ea.best_site_quality,
+                ea.oxygen_access,
+                ea.water_access,
+                ea.food_access,
+                ea.fuel_access,
+                ea.parts_access,
+                ea.solar_factor,
+            ] {
+                assert!(
+                    (0.0..=1.0).contains(&value),
+                    "{} access {value} out of bounds",
+                    body.name
+                );
+            }
+            assert!(ea.dominant_hazards.len() <= 3);
+            for hazard in &ea.dominant_hazards {
+                assert!(HazardKind::ALL.contains(hazard));
+            }
+            assert_eq!(ea.landing_site_count, a.landing_sites(idx).len());
+            if body.kind != BodyKind::AsteroidBelt {
+                assert!(!a.landing_sites(idx).is_empty(), "{} has no sites", body.name);
+                assert!(
+                    a.landing_sites(idx).len() <= 5,
+                    "{} site list is unbounded",
+                    body.name
+                );
+                for site in a.landing_sites(idx) {
+                    assert!(site.x < PLANETARY_W && site.y < PLANETARY_H);
+                    assert!((0.0..=1.0).contains(&site.quality));
+                    assert!((0.0..=1.0).contains(&site.hazard));
+                    assert!((0.0..=1.0).contains(&site.resource_richness));
+                }
+            }
+            signatures.push((ea.water_access, ea.fuel_access, ea.parts_access));
+        }
+
+        assert!(
+            signatures.windows(2).any(|w| {
+                (w[0].0 - w[1].0).abs() > 0.01
+                    || (w[0].1 - w[1].1).abs() > 0.01
+                    || (w[0].2 - w[1].2).abs() > 0.01
+            }),
+            "bodies must not share one generic environment"
+        );
+    }
+
+    #[test]
+    fn colony_logistics_track_separate_stocks_and_shortages() {
+        let (mut solar, mut space) = setup();
+        let mut tribe = test_tribe();
+        let mut civ = civ_with(&tribe);
+        space
+            .launch_to(&solar, &mut tribe, 4, 12, MissionKind::MoonOutpost)
+            .expect("launch");
+        for s in &mut space.ships_in_transit {
+            s.duration_days = 1.0;
+            s.cargo_supplies = 240.0;
+            s.cargo_equipment = 140.0;
+            s.risk = 0.0;
+        }
+        space.step(&mut solar, &mut civ, &ConflictSystem::new(1), 3.0, 0.1);
+        assert_eq!(space.colonies.len(), 1);
+        let colony = &space.colonies[0];
+        assert!(colony.oxygen > 0.0);
+        assert!(colony.water > 0.0);
+        assert!(colony.food > 0.0);
+        assert!(colony.fuel > 0.0);
+        assert!(colony.parts > 0.0);
+        assert!(
+            (colony.supplies - (colony.oxygen + colony.water + colony.food)).abs() < 0.05,
+            "supplies must stay the sum of the three life-support stocks"
+        );
+        let before_water = colony.water;
+        let before_food = colony.food;
+        assert!(before_water > 0.0 && before_food > 0.0);
+        let mut hazardous = colony.clone();
+        hazardous.hazard_risk = 0.9;
+        let mut mild = colony.clone();
+        mild.hazard_risk = 0.1;
+        assert!(
+            hazardous.fuel_consumption_per_day() > mild.fuel_consumption_per_day(),
+            "hazards must increase power/fuel demand"
+        );
+        assert!(
+            hazardous.parts_consumption_per_day() > mild.parts_consumption_per_day(),
+            "hazards must increase maintenance wear"
+        );
+
+        space.step(&mut solar, &mut civ, &ConflictSystem::new(1), 30.0, 0.2);
+        let colony = &space.colonies[0];
+        assert!(colony.consumption_per_day() > 0.0);
+        assert!(colony.supply_days_left() > 0.0);
+        assert!(colony.water >= 0.0 && colony.water <= 4_000.0);
+        assert!(colony.food >= 0.0 && colony.food <= 4_000.0);
+        assert!(colony.shortages().is_empty());
+        assert!(colony.industry > 0.0);
+
+        // Empty every stock. With no parts or fuel, local production cannot
+        // restart itself: a real resupply is required.
+        {
+            let colony = &mut space.colonies[0];
+            colony.oxygen = 0.0;
+            colony.water = 0.0;
+            colony.food = 0.0;
+            colony.fuel = 0.0;
+            colony.parts = 0.0;
+            colony.supplies = 0.0;
+        }
+        let pop_before = space.colonies[0].population;
+        space.step(&mut solar, &mut civ, &ConflictSystem::new(1), 40.0, 0.3);
+        let colony = &space.colonies[0];
+        assert_eq!(
+            colony.shortages(),
+            vec!["oxygen", "water", "food", "fuel", "parts"]
+        );
+        assert_eq!(colony.status, ColonyStatus::Starving);
+        assert!(colony.population < pop_before, "shortages must cost lives");
+        assert_eq!(colony.supplies, 0.0);
+        assert!(colony.industry <= 0.75, "unpowered industry must derate");
+    }
+
+    #[test]
+    fn landing_site_quality_drives_risk_and_yield() {
+        let (solar, space) = setup();
+        for target in [4_usize, 5_usize, 10_usize] {
+            let plan = space
+                .travel_plan(&solar, target, 12)
+                .expect("travel plan for body");
+            let sites = space.landing_sites(target);
+            let best = sites
+                .iter()
+                .max_by(|a, b| a.quality.partial_cmp(&b.quality).unwrap())
+                .expect("best site");
+            let worst = sites
+                .iter()
+                .min_by(|a, b| a.quality.partial_cmp(&b.quality).unwrap())
+                .expect("worst site");
+            assert!((plan.site_quality - best.quality).abs() < 1e-6);
+            assert!(
+                landing_yield_multiplier(best.quality) >= landing_yield_multiplier(worst.quality)
+            );
+            assert!(
+                landing_risk_for_site(plan.risk, best.quality)
+                    <= landing_risk_for_site(plan.risk, worst.quality)
+            );
+        }
+    }
+
+    #[test]
+    fn mission_profile_changes_cargo_cost_and_risk() {
+        let (solar, space) = setup();
+        let outpost = space
+            .travel_plan_for(&solar, 4, 12, MissionKind::MoonOutpost)
+            .expect("outpost plan");
+        let supply = space
+            .travel_plan_for(&solar, 4, 12, MissionKind::SupplyRun)
+            .expect("supply plan");
+        assert!(supply.supply_units > outpost.supply_units * 1.5);
+        assert!(supply.equipment_units < outpost.equipment_units);
+
+        let jupiter = solar.body_index("Jupiter").expect("Jupiter");
+        let generic = space
+            .travel_plan_for(&solar, jupiter, 10, MissionKind::BodyOutpost)
+            .expect("generic plan");
+        let station = space
+            .travel_plan_for(&solar, jupiter, 10, MissionKind::GasGiantStation)
+            .expect("station plan");
+        assert!(station.equipment_units > generic.equipment_units);
+        assert!(station.risk > generic.risk);
+        assert!(
+            mission_minimums(MissionKind::GasGiantStation).1
+                > mission_minimums(MissionKind::BodyOutpost).1
+        );
+
+        let mars = 5;
+        let small = space
+            .travel_plan_for(&solar, mars, 6, MissionKind::MarsColony)
+            .expect("small crew");
+        let large = space
+            .travel_plan_for(&solar, mars, 24, MissionKind::MarsColony)
+            .expect("large crew");
+        assert!(large.supply_units > small.supply_units);
+        assert!(large.launch_mass_tons > small.launch_mass_tons);
+        assert!(large.fuel_units >= small.fuel_units);
+    }
+
+    #[test]
+    fn inbound_resupply_is_visible_and_counts_down() {
+        let (mut solar, mut space) = setup();
+        let mut tribe = test_tribe();
+        let mut civ = civ_with(&tribe);
+        space
+            .launch_to(&solar, &mut tribe, 4, 12, MissionKind::MoonOutpost)
+            .expect("launch");
+        for s in &mut space.ships_in_transit {
+            s.duration_days = 1.0;
+            s.cargo_supplies = 240.0;
+            s.cargo_equipment = 140.0;
+            s.risk = 0.0;
+        }
+        space.step(&mut solar, &mut civ, &ConflictSystem::new(1), 3.0, 0.1);
+        let id = space.colonies[0].id;
+        assert!(space.inbound_resupply_days(id).is_none());
+        space
+            .launch_supply_run(&solar, &mut tribe, id, 2)
+            .expect("supply run");
+        let eta = space.inbound_resupply_days(id).expect("inbound supply");
+        assert!(eta > 0.0);
+        space.step(&mut solar, &mut civ, &ConflictSystem::new(1), 1.0, 0.2);
+        let later = space.inbound_resupply_days(id).expect("still inbound");
+        assert!(later < eta, "ETA must count down: {eta} -> {later}");
     }
 
     fn civ_with(tribe: &Tribe) -> CivilizationSystem {
