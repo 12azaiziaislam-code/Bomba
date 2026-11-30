@@ -1152,6 +1152,25 @@ fn draw_conflict(ui: &mut egui::Ui, sim: &mut Simulation, state: &mut SystemsSta
         }
     });
 
+    ui.add_space(5.0);
+    inspector_panels::card(ui, theme::AMBER, "Combat Feed", |ui| {
+        let feed: Vec<String> = sim
+            .conflict
+            .vfx
+            .feed()
+            .rev()
+            .take(8)
+            .map(|entry| entry.summary())
+            .collect();
+        if feed.is_empty() {
+            theme::caption(ui, "No battles recorded yet.");
+        } else {
+            for line in &feed {
+                theme::caption(ui, line);
+            }
+        }
+    });
+
     if !sim.conflict.envoys.is_empty() {
         ui.add_space(5.0);
         inspector_panels::card(ui, theme::TEXT_DIM, "Recent Envoys", |ui| {

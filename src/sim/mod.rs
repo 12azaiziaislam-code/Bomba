@@ -6,6 +6,7 @@ pub mod agriculture;
 pub mod aftermath;
 pub mod civilization;
 pub mod cohorts;
+pub mod combat_vfx;
 pub mod curiosity;
 pub mod courtship;
 pub mod defs;

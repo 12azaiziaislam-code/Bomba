@@ -6,6 +6,7 @@ use crate::sim::civilization::{
     Building, BuildingKind, CitizenRole, CivilizationSystem, CultureStyle, FurnitureKind,
     IndoorActivity, PublicEventKind, Room, RoomKind, TechEra, Tribe,
 };
+use crate::sim::combat_vfx::{vfx_unit, CombatEffectKind, CombatVfxWorld};
 use crate::sim::courtship::{
     dance_lean, dance_orbit, heart_pulse, seed_unit, BirthFlash, CourtingPair, CourtshipPose,
     CourtshipSystem, PairKind,
@@ -5272,6 +5273,161 @@ pub fn draw_public_life(
                 egui::FontId::proportional(9.5),
                 col,
             );
+        }
+    }
+}
+
+/// Draw bounded, non-gory combat effects over the earth map. LOD selects a
+/// smaller draw budget and skips sub-effect kinds at far zoom; the simulation
+/// keeps at most `MAX_COMBAT_EFFECTS` live effects regardless.
+pub fn draw_combat_vfx(
+    painter: &egui::Painter,
+    vfx: &CombatVfxWorld,
+    map_rect: Rect,
+    view_rect: Rect,
+    zoom: f32,
+) {
+    if zoom < 1.1 || vfx.is_empty() {
+        return;
+    }
+    let max_count = if zoom >= 10.0 {
+        160
+    } else if zoom >= 5.0 {
+        96
+    } else if zoom >= 2.5 {
+        40
+    } else {
+        12
+    };
+    let pad_tiles = 12.0;
+    let min_x = (view_rect.left() - map_rect.left()) / zoom - pad_tiles;
+    let max_x = (view_rect.right() - map_rect.left()) / zoom + pad_tiles;
+    let min_y = (view_rect.top() - map_rect.top()) / zoom - pad_tiles;
+    let max_y = (view_rect.bottom() - map_rect.top()) / zoom + pad_tiles;
+    let show_small = zoom >= 2.4;
+    let show_mid = zoom >= 1.6;
+
+    for effect in vfx.lod_effects(min_x, min_y, max_x, max_y, max_count) {
+        let drawable = match effect.kind {
+            CombatEffectKind::DustPuff | CombatEffectKind::Spark => show_small,
+            CombatEffectKind::ArrowTrail | CombatEffectKind::ShieldFlash => show_mid,
+            CombatEffectKind::ImpactRing => zoom >= 1.2,
+            CombatEffectKind::MoraleShockwave => true,
+        };
+        if !drawable {
+            continue;
+        }
+        let base = Pos2::new(
+            map_rect.left() + effect.x * zoom,
+            map_rect.top() + effect.y * zoom,
+        );
+        if !view_rect.expand(30.0).contains(base) {
+            continue;
+        }
+        let progress = effect.progress();
+        let alpha = (effect.freshness() * (0.45 + effect.intensity * 0.55) * 255.0)
+            .clamp(0.0, 255.0) as u8;
+        if alpha < 3 {
+            continue;
+        }
+        let seed = effect.seed;
+
+        match effect.kind {
+            CombatEffectKind::DustPuff => {
+                let col = Color32::from_rgba_unmultiplied(190, 174, 146, alpha);
+                for i in 0..3u32 {
+                    let a = vfx_unit(seed, 3 + i * 13) * std::f32::consts::TAU;
+                    let spread = (0.2 + vfx_unit(seed, 40 + i * 13)) * (0.35 + progress);
+                    let center = Pos2::new(
+                        base.x + a.cos() * spread * zoom,
+                        base.y + a.sin() * spread * zoom,
+                    );
+                    let r = ((0.26 + progress * 0.8) * zoom
+                        * (0.55 + effect.intensity * 0.7))
+                        .max(0.7);
+                    painter.circle_filled(
+                        center,
+                        r,
+                        Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), alpha / 2),
+                    );
+                }
+            }
+            CombatEffectKind::Spark => {
+                let col = Color32::from_rgba_unmultiplied(255, 224, 150, alpha);
+                let width = (zoom * 0.07).clamp(1.0, 2.0);
+                for i in 0..2u32 {
+                    let dir = effect.angle + (vfx_unit(seed, 7 + i * 11) - 0.5) * 1.3;
+                    let len = ((0.35 + (1.0 - progress) * 1.1) * zoom
+                        * (0.5 + effect.intensity))
+                        .max(1.0);
+                    let tail = Pos2::new(base.x + dir.cos() * len * 0.25, base.y + dir.sin() * len * 0.25);
+                    let head = Pos2::new(base.x + dir.cos() * len, base.y + dir.sin() * len);
+                    painter.line_segment([tail, head], Stroke::new(width, col));
+                }
+            }
+            CombatEffectKind::ImpactRing => {
+                let col = Color32::from_rgba_unmultiplied(236, 207, 158, alpha);
+                let r = ((0.42 + progress * 2.3) * zoom * (0.7 + effect.intensity * 0.6))
+                    .max(1.0);
+                let width = ((1.0 - progress) * zoom * 0.13).clamp(0.8, 2.6);
+                painter.circle_stroke(base, r, Stroke::new(width, col));
+            }
+            CombatEffectKind::ShieldFlash => {
+                let col = Color32::from_rgba_unmultiplied(150, 228, 244, alpha);
+                let r = ((0.55 + progress * 0.4) * zoom).max(1.0);
+                painter.circle_stroke(
+                    base,
+                    r,
+                    Stroke::new((zoom * 0.08).clamp(0.8, 2.0), col),
+                );
+                let width = (zoom * 0.06).clamp(0.8, 1.6);
+                for i in 0..4u32 {
+                    let a = effect.angle
+                        + i as f32 * std::f32::consts::FRAC_PI_2
+                        + vfx_unit(seed, 19 + i) * 0.4;
+                    let inner = Pos2::new(
+                        base.x + a.cos() * r * 0.55,
+                        base.y + a.sin() * r * 0.55,
+                    );
+                    let outer = Pos2::new(
+                        base.x + a.cos() * r * 1.1,
+                        base.y + a.sin() * r * 1.1,
+                    );
+                    painter.line_segment([inner, outer], Stroke::new(width, col));
+                }
+            }
+            CombatEffectKind::ArrowTrail => {
+                let col = Color32::from_rgba_unmultiplied(226, 240, 255, alpha);
+                let dir = Vec2::new(effect.angle.cos(), effect.angle.sin());
+                let len = ((1.1 + effect.intensity * 3.1) * zoom).max(2.0);
+                let tail = base - dir * len;
+                let width = (zoom * 0.08).clamp(1.0, 2.0);
+                painter.line_segment([tail, base], Stroke::new(width, col));
+                let perp = Vec2::new(-dir.y, dir.x);
+                let wing = (zoom * 0.16).clamp(1.0, 2.6);
+                painter.line_segment(
+                    [base, base - dir * wing + perp * wing],
+                    Stroke::new(width, col),
+                );
+                painter.line_segment(
+                    [base, base - dir * wing - perp * wing],
+                    Stroke::new(width, col),
+                );
+            }
+            CombatEffectKind::MoraleShockwave => {
+                let col = Color32::from_rgba_unmultiplied(198, 170, 255, alpha);
+                let r = ((0.7 + progress * 7.0 * effect.intensity) * zoom).max(1.0);
+                painter.circle_filled(
+                    base,
+                    r * 0.8,
+                    Color32::from_rgba_unmultiplied(198, 170, 255, alpha / 10),
+                );
+                painter.circle_stroke(
+                    base,
+                    r,
+                    Stroke::new((zoom * 0.09).clamp(0.9, 2.4), col),
+                );
+            }
         }
     }
 }
