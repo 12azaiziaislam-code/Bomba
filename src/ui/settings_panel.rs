@@ -13,7 +13,7 @@
 use super::menu::{self, ColorBlindPalette, MenuSettings};
 use super::theme;
 use eframe::egui::{
-    self, Align, FontFamily, FontId, Label, RichText, Stroke, TextStyle, Ui, Vec2,
+    self, Align, Color32, FontFamily, FontId, Label, RichText, Stroke, TextStyle, Ui, Vec2,
 };
 
 /// Static shortcut reference. Keys are single tokens so `theme::kbd` renders
@@ -74,6 +74,31 @@ pub fn pixels_per_point(ui_scale: f32) -> f32 {
     }
 }
 
+/// Documented UI-scale presets. They cover the common low-vision needs without
+/// removing the fine-grained slider: 90% fits more rows, 150% is the largest
+/// setting that still leaves the 1024x768 panels scrollable.
+pub const UI_SCALE_PRESETS: [(f32, &str); 4] =
+    [(0.90, "90%"), (1.00, "100%"), (1.25, "125%"), (1.50, "150%")];
+
+/// Ambient animation clock used by the world draws. Reduced motion pins every
+/// decorative effect (water glints, foliage wind, smoke drift, menu twinkle) to
+/// a fixed phase. The simulation clock, `anim_time` itself and all sim state
+/// keep advancing exactly as before; only the visual phase is clamped.
+pub fn ambient_anim_time(reduce_motion: bool, anim_time: f32) -> f32 {
+    if reduce_motion || !anim_time.is_finite() {
+        0.0
+    } else {
+        anim_time
+    }
+}
+
+/// Whether optional particle passes (rain/snow/fog, water glints) should draw
+/// at all. Reduced motion removes them instead of leaving static particles on
+/// screen; terrain, fire hints and all simulation state remain untouched.
+pub fn ambient_animation_enabled(reduce_motion: bool) -> bool {
+    !reduce_motion
+}
+
 /// Everything that requires a style re-application. `show_fps` is intentionally
 /// absent: it is a pure draw-time decision and must not force a restyle.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -106,7 +131,9 @@ pub fn fingerprint(cfg: &MenuSettings) -> UiFingerprint {
 ///
 /// The named text styles are rebuilt from the stock theme sizes multiplied by
 /// the requested body size, spacing follows the same ratio, and semantic
-/// visuals use the selected colour-vision palette. `reduce_motion` zeroes the
+/// visuals use the selected colour-vision palette. The UI scale is applied as
+/// egui's global zoom factor, so text, widgets, padding and stroke widths all
+/// scale together rather than only the font faces. `reduce_motion` zeroes the
 /// animation time, which disables hover/popup easing without touching the
 /// simulation clock.
 pub fn apply(ctx: &egui::Context, cfg: &MenuSettings) {
@@ -166,7 +193,21 @@ pub fn apply(ctx: &egui::Context, cfg: &MenuSettings) {
     style.visuals.widgets.hovered.bg_stroke = Stroke::new(1.2, tokens.info);
 
     if cfg.high_contrast {
-        style.visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.2, text);
+        // Darken the shared surfaces a step so white text and the brighter
+        // strokes have more distance from the panel fill as well as from each
+        // other. Cards painted with the fixed palette keep their own fill; the
+        // text/stroke ramp above still applies to every default egui widget.
+        style.visuals.panel_fill = Color32::from_rgb(3, 6, 13);
+        style.visuals.window_fill = Color32::from_rgb(5, 9, 17);
+        style.visuals.faint_bg_color = Color32::from_rgb(10, 16, 28);
+        style.visuals.extreme_bg_color = Color32::from_rgb(0, 2, 6);
+        style.visuals.widgets.noninteractive.bg_fill = Color32::from_rgb(12, 19, 33);
+        style.visuals.widgets.inactive.bg_fill = Color32::from_rgb(14, 23, 39);
+        style
+            .visuals
+            .widgets
+            .noninteractive
+            .fg_stroke = Stroke::new(1.2, text);
         style.visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.2, theme::HC_STROKE);
         style.visuals.widgets.inactive.bg_stroke = Stroke::new(1.2, theme::HC_STROKE);
         style.visuals.widgets.hovered.bg_stroke = Stroke::new(1.5, tokens.info);
@@ -178,10 +219,10 @@ pub fn apply(ctx: &egui::Context, cfg: &MenuSettings) {
     }
 
     ctx.set_style(style);
-    // Compose with the monitor's native DPI instead of replacing it: 1.0 keeps
-    // the operating-system scale, and the slider adds 80%-140% on top.
-    let native = ctx.native_pixels_per_point().unwrap_or(1.0);
-    ctx.set_pixels_per_point(native * pixels_per_point(cfg.ui_scale));
+    // Use egui's own zoom factor, which composes with the monitor's native DPI
+    // (`pixels_per_point = zoom_factor * native_pixels_per_point`). 1.0 keeps
+    // the operating-system scale; presets add 90%-150% on top.
+    ctx.set_zoom_factor(pixels_per_point(cfg.ui_scale));
 }
 
 /// Restyle only when a relevant value changed. Returns true when a pass ran.
@@ -211,15 +252,24 @@ pub fn accessibility_section(ui: &mut Ui, cfg: &mut MenuSettings) -> bool {
     theme::setting_row(
         ui,
         "UI scale",
-        &format!("{:.2}x", cfg.ui_scale),
+        &format!("{:.0}%", cfg.ui_scale * 100.0),
         theme::CYAN,
     );
+    ui.horizontal_wrapped(|ui| {
+        for (scale, label) in UI_SCALE_PRESETS {
+            if theme::tab(ui, (cfg.ui_scale - scale).abs() < 0.005, label).clicked() {
+                cfg.ui_scale = scale;
+            }
+        }
+    });
     ui.add(
         egui::Slider::new(&mut cfg.ui_scale, menu::MIN_UI_SCALE..=menu::MAX_UI_SCALE)
             .show_value(false)
             .step_by(0.05),
     )
-    .on_hover_text("Scales the complete interface between 80% and 140%.");
+    .on_hover_text(
+        "Fine UI scale from 80% to 150%. Presets cover the common low-vision sizes.",
+    );
     ui.add_space(3.0);
 
     theme::setting_row(
@@ -261,7 +311,14 @@ pub fn accessibility_section(ui: &mut Ui, cfg: &mut MenuSettings) -> bool {
     });
     ui.add_space(3.0);
 
-    ui.checkbox(&mut cfg.reduce_motion, "Reduce motion (no UI easing)");
+    ui.checkbox(
+        &mut cfg.reduce_motion,
+        "Reduce motion (freeze ambient water, weather, foliage and smoke)",
+    )
+    .on_hover_text(
+        "Stops decorative animation and UI easing. The simulation and citizen \
+         behaviour keep running exactly as before.",
+    );
     ui.checkbox(&mut cfg.show_fps, "Show FPS in the top bar");
     theme::caption(
         ui,
@@ -407,6 +464,58 @@ mod tests {
         assert_eq!(theme::scale_font(12.6, theme::BASE_BODY_PX), 12.6);
         assert!(theme::scale_font(17.0, 18.0) > theme::scale_font(17.0, 10.0));
         assert!(theme::scale_font(17.0, f32::NAN) > 0.0);
+    }
+
+    #[test]
+    fn ui_scale_presets_are_ordered_and_persistable() {
+        assert_eq!(UI_SCALE_PRESETS.len(), 4);
+        assert_eq!(UI_SCALE_PRESETS[0].1, "90%");
+        assert_eq!(UI_SCALE_PRESETS[3].1, "150%");
+        for (scale, label) in UI_SCALE_PRESETS {
+            assert!((menu::MIN_UI_SCALE..=menu::MAX_UI_SCALE).contains(&scale));
+            assert_eq!(pixels_per_point(scale), scale, "{label} must not clamp");
+        }
+        // The 150% preset must survive the INI round-trip that runs on launch.
+        let mut cfg = MenuSettings::default();
+        cfg.ui_scale = 1.5;
+        let back = MenuSettings::from_ini(&cfg.to_ini_string());
+        assert_eq!(back.ui_scale, 1.5);
+    }
+
+    #[test]
+    fn high_contrast_darkens_surfaces_and_brightens_text() {
+        let ctx = egui::Context::default();
+        let mut cfg = MenuSettings::default();
+        apply(&ctx, &cfg);
+        let normal = ctx.style().visuals.clone();
+
+        cfg.high_contrast = true;
+        apply(&ctx, &cfg);
+        let high = ctx.style().visuals.clone();
+
+        assert_eq!(high.override_text_color, Some(theme::HC_TEXT));
+        assert_ne!(normal.override_text_color, high.override_text_color);
+        let lum = |c: egui::Color32| {
+            0.2126 * c.r() as f32 + 0.7152 * c.g() as f32 + 0.0722 * c.b() as f32
+        };
+        assert!(
+            lum(high.panel_fill) < lum(normal.panel_fill),
+            "high-contrast panel fill must be darker"
+        );
+        assert!(
+            lum(high.override_text_color.unwrap()) > lum(normal.override_text_color.unwrap())
+        );
+    }
+
+    #[test]
+    fn reduced_motion_freezes_only_the_ambient_draw_clock() {
+        // Live simulation time is passed through untouched when the option is
+        // off; when on, every ambient call site receives a fixed phase.
+        assert_eq!(ambient_anim_time(false, 42.5), 42.5);
+        assert_eq!(ambient_anim_time(true, 42.5), 0.0);
+        assert_eq!(ambient_anim_time(false, f32::NAN), 0.0);
+        assert!(ambient_animation_enabled(false));
+        assert!(!ambient_animation_enabled(true));
     }
 
     #[test]

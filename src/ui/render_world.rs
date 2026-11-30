@@ -9128,7 +9128,9 @@ pub fn draw_weather_ground_overlay(
 
 /// Weather particle + fire pass. Reads real rainfall, temperature and front
 /// strength; never invents weather. Particle counts are hard-capped and far
-/// zoom uses a smaller budget.
+/// zoom uses a smaller budget. With `reduced_motion` the rain/snow/fog particles
+/// are skipped entirely; fire keeps drawing because it carries hazard
+/// information rather than decorative ambient motion.
 pub fn draw_weather_overlay(
     painter: &egui::Painter,
     weather: &WeatherSystem,
@@ -9137,9 +9139,15 @@ pub fn draw_weather_overlay(
     view_rect: Rect,
     zoom: f32,
     anim_time: f32,
+    reduced_motion: bool,
 ) {
     let sample = view_rect.intersect(map_rect);
-    if sample.width() > 1.0 && sample.height() > 1.0 && zoom.is_finite() && zoom > 0.02 {
+    if !reduced_motion
+        && sample.width() > 1.0
+        && sample.height() > 1.0
+        && zoom.is_finite()
+        && zoom > 0.02
+    {
         // Small sample grid: enough to follow fronts without touching every
         // tile on the 1280x640 field.
         let cols = 20usize;

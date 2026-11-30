@@ -67,6 +67,8 @@ mod perf_2500;
 #[cfg(test)]
 mod perf_10k;
 #[cfg(test)]
+mod perf_gate;
+#[cfg(test)]
 mod perf_probe;
 #[cfg(test)]
 mod scenario_checks;
