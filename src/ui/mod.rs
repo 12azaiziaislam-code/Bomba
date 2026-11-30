@@ -5023,6 +5023,49 @@ impl GenesisApp {
             self.sim.beings.language_tracker.established_words
         ));
         ui.separator();
+        theme::content_heading(ui, "Emergent Grammar");
+        let metrics = self.sim.beings.language_tracker.grammar_metrics();
+        if metrics.grammars == 0 {
+            theme::caption(
+                ui,
+                "No grammar observed yet. Role order and case marking appear once citizens talk in sequences.",
+            );
+        } else {
+            ui.label(format!(
+                "Grammaticality {:.0}%  |  Parse accuracy {:.0}%  |  Word-order consensus {:.0}%  |  Compositionality {:.0}%",
+                metrics.grammaticality * 100.0,
+                metrics.parse_accuracy * 100.0,
+                metrics.word_order_consensus * 100.0,
+                metrics.compositionality * 100.0,
+            ));
+            ui.small(format!(
+                "Last parse: confidence {:.0}% | grammaticality {:.0}% | ambiguity {:.0}% | role accuracy {:.0}%",
+                self.sim.beings.language_tracker.last_parse_confidence * 100.0,
+                self.sim.beings.language_tracker.last_parse_grammaticality * 100.0,
+                self.sim.beings.language_tracker.last_parse_ambiguity * 100.0,
+                self.sim.beings.language_tracker.last_parse_accuracy * 100.0,
+            ));
+            for g in self
+                .sim
+                .beings
+                .language_tracker
+                .grammars
+                .tribes
+                .iter()
+                .filter(|g| g.observations > 0 || g.parse_trials > 0)
+                .take(4)
+            {
+                ui.small(format!(
+                    "Tribe {}  words {}  roles {}  confidence {:.0}%  parse {:.0}%",
+                    g.tribe_id,
+                    g.word_order().name(),
+                    g.role_order().name(),
+                    g.confidence() * 100.0,
+                    g.parse_accuracy() * 100.0,
+                ));
+            }
+        }
+        ui.separator();
 
         ui.collapsing("Legacy 16-syllable tracker", |ui| {
             ui.small(format!(

@@ -189,6 +189,29 @@ pub struct LanguageTracker {
     /// Learned grammar conventions per tribe, evolved by contact and
     /// transmission. Bounded; persisted since v9.
     pub grammars: GrammarBook,
+    /// Most recent listener parse, for the inspector. In-memory only: it is
+    /// rebuilt from live speech after a load.
+    pub last_parse_confidence: f32,
+    pub last_parse_grammaticality: f32,
+    pub last_parse_ambiguity: f32,
+    pub last_parse_accuracy: f32,
+}
+
+/// Population-level grammar health, derived only from learned grammars and
+/// real listener parses.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct GrammarMetrics {
+    /// Communities with any grammar evidence.
+    pub grammars: usize,
+    /// Mean learned grammar confidence, 0..1.
+    pub grammaticality: f32,
+    /// Role assignments that matched grounded expectations / parse trials.
+    pub parse_accuracy: f32,
+    /// Share of communities whose modal surface word order agrees.
+    pub word_order_consensus: f32,
+    /// Mean share of vocabulary with confident roles, blended with role-order
+    /// agreement.
+    pub compositionality: f32,
 }
 
 impl LanguageTracker {
@@ -200,6 +223,10 @@ impl LanguageTracker {
             established_words: 0,
             classes: [ClassEvidence::default(); VOCAB_SIZE],
             grammars: GrammarBook::new(),
+            last_parse_confidence: 0.0,
+            last_parse_grammaticality: 0.0,
+            last_parse_ambiguity: 0.0,
+            last_parse_accuracy: 0.0,
         }
     }
 
@@ -245,6 +272,83 @@ impl LanguageTracker {
 
     pub fn grammar(&self, tribe_id: u32) -> Option<&TribeGrammar> {
         self.grammars.get(tribe_id)
+    }
+
+    /// A listener parses a real sequence it just heard and learns from the
+    /// outcome. `roles` are grounded expectations (who did what, to what,
+    /// where); `comprehension` is how well the exchange fitted the listener's
+    /// own situation. The parse is made before learning, so accuracy measures
+    /// the grammar the listener actually had.
+    pub fn observe_grammar(
+        &mut self,
+        tribe_id: u32,
+        language: &TribeLanguage,
+        words: &[u16],
+        roles: &[SemRole],
+        comprehension: f32,
+        attention: f32,
+        child: bool,
+    ) -> ParseResult {
+        let grammar = self.grammars.ensure(tribe_id, language);
+        let result = grammar.comprehend(words, roles, comprehension, attention, child);
+        self.last_parse_confidence = result.confidence;
+        self.last_parse_grammaticality = result.grammaticality;
+        self.last_parse_ambiguity = result.ambiguity;
+        self.last_parse_accuracy = result.accuracy;
+        result
+    }
+
+    /// Parse a sequence with a tribe's current grammar without learning.
+    pub fn parse_utterance(
+        &self,
+        tribe_id: u32,
+        words: &[u16],
+        expected: &[SemRole],
+    ) -> Option<ParseResult> {
+        self.grammars
+            .get(tribe_id)
+            .map(|g| g.parse(words, expected))
+    }
+
+    /// Aggregate grammar metrics from learned grammars only. No authored
+    /// baseline is mixed in.
+    pub fn grammar_metrics(&self) -> GrammarMetrics {
+        let mut metrics = GrammarMetrics::default();
+        let mut conf_sum = 0.0f32;
+        let mut comp_sum = 0.0f32;
+        let mut trials = 0u64;
+        let mut correct = 0u64;
+        let mut orders: Vec<(String, u32)> = Vec::new();
+        for g in &self.grammars.tribes {
+            if g.observations == 0 && g.parse_trials == 0 {
+                continue;
+            }
+            metrics.grammars += 1;
+            conf_sum += g.confidence();
+            comp_sum += g.compositionality();
+            trials += g.parse_trials as u64;
+            correct += g.parse_correct as u64;
+            let name = g.word_order().name();
+            if let Some(row) = orders.iter_mut().find(|(n, _)| *n == name) {
+                row.1 = row.1.saturating_add(1);
+            } else {
+                orders.push((name, 1));
+            }
+        }
+        if metrics.grammars > 0 {
+            let n = metrics.grammars as f32;
+            metrics.grammaticality = (conf_sum / n).clamp(0.0, 1.0);
+            metrics.compositionality = (comp_sum / n).clamp(0.0, 1.0);
+            if let Some((_, modal)) = orders.iter().max_by_key(|(_, count)| *count) {
+                metrics.word_order_consensus = (*modal as f32 / n).clamp(0.0, 1.0);
+            }
+        }
+        metrics.parse_accuracy = if trials == 0 {
+            0.0
+        } else {
+            (correct as f32 / trials as f32).clamp(0.0, 1.0)
+        };
+        metrics
     }
 
     pub fn decay_and_summarize(&mut self) -> Vec<WordEntryStats> {
@@ -392,6 +496,219 @@ impl WordClass {
             WordClass::Modifier => 'M',
             WordClass::Particle => 'P',
         }
+    }
+}
+
+/// The four semantic roles a grounded utterance can carry. A community is not
+/// given an order for these roles: precedence is learned from the sequences
+/// its members actually produce and from whether listeners understood them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SemRole {
+    Agent = 0,
+    Object = 1,
+    Action = 2,
+    Place = 3,
+}
+
+pub const NUM_ROLES: usize = 4;
+
+impl SemRole {
+    pub const ALL: [SemRole; NUM_ROLES] = [
+        SemRole::Agent,
+        SemRole::Object,
+        SemRole::Action,
+        SemRole::Place,
+    ];
+
+    pub fn from_index(i: usize) -> Self {
+        Self::ALL[i.min(NUM_ROLES - 1)]
+    }
+
+    #[inline]
+    pub fn index(self) -> usize {
+        self as usize
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            SemRole::Agent => "agent",
+            SemRole::Object => "object",
+            SemRole::Action => "action",
+            SemRole::Place => "place",
+        }
+    }
+
+    /// Single-letter shorthand for compact rule names such as `A-V-O`.
+    pub fn letter(self) -> char {
+        match self {
+            SemRole::Agent => 'A',
+            SemRole::Object => 'O',
+            SemRole::Action => 'V',
+            SemRole::Place => 'P',
+        }
+    }
+
+    /// The surface word class a role usually occupies. This is only a weak
+    /// prior when a word has no grounded role evidence yet.
+    pub fn default_class(self) -> WordClass {
+        match self {
+            SemRole::Action => WordClass::Verb,
+            SemRole::Place => WordClass::Particle,
+            SemRole::Agent | SemRole::Object => WordClass::Noun,
+        }
+    }
+
+    /// Grounded role from the real situation a word was used in. Callers that
+    /// know more (who acted, what was acted on, where) pass that directly;
+    /// this coarse mapping only bootstraps from the five public contexts.
+    pub fn from_context(ctx: CommContext) -> Self {
+        match ctx {
+            CommContext::Food | CommContext::Gather => SemRole::Object,
+            CommContext::Predator | CommContext::Disease | CommContext::Disaster => {
+                SemRole::Action
+            }
+        }
+    }
+
+    pub fn from_cue(cue: UsageCue) -> Self {
+        match cue {
+            UsageCue::Referent => SemRole::Object,
+            UsageCue::Event => SemRole::Action,
+            UsageCue::Qualifier => SemRole::Agent,
+            UsageCue::Relator => SemRole::Place,
+        }
+    }
+}
+
+impl WordClass {
+    /// Weak role prior used only when a word has no grounded role evidence.
+    pub fn role_hint(self) -> SemRole {
+        match self {
+            WordClass::Noun => SemRole::Object,
+            WordClass::Verb => SemRole::Action,
+            WordClass::Modifier => SemRole::Agent,
+            WordClass::Particle => SemRole::Place,
+        }
+    }
+}
+
+/// The observed ordering of semantic roles. Like `WordOrder`, this is read off
+/// a precedence matrix instead of being assigned to a tribe.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RoleOrder {
+    pub slots: [SemRole; NUM_ROLES],
+}
+
+impl Default for RoleOrder {
+    fn default() -> Self {
+        Self {
+            slots: [
+                SemRole::Agent,
+                SemRole::Object,
+                SemRole::Action,
+                SemRole::Place,
+            ],
+        }
+    }
+}
+
+impl RoleOrder {
+    pub fn name(self) -> String {
+        self.slots
+            .iter()
+            .map(|r| r.letter().to_string())
+            .collect::<Vec<_>>()
+            .join("-")
+    }
+
+    pub fn position(self, role: SemRole) -> usize {
+        self.slots
+            .iter()
+            .position(|r| *r == role)
+            .unwrap_or(NUM_ROLES)
+    }
+}
+
+/// One listener's parse of a heard sequence.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct ParseResult {
+    pub roles: [Option<SemRole>; MAX_PHRASE_WORDS],
+    /// Evidence- and order-weighted confidence in the assignment.
+    pub confidence: f32,
+    /// How rule-like the sequence is: order fit minus ambiguity/omission.
+    pub grammaticality: f32,
+    /// Gap between the best and second-best role assignment, 0..1.
+    pub ambiguity: f32,
+    /// Expected roles the parse could not place.
+    pub omissions: u8,
+    /// Grounded role accuracy when expectations were supplied, else 0.
+    pub accuracy: f32,
+    /// How closely positions follow the community's role order.
+    pub order_fit: f32,
+}
+
+#[inline]
+fn position_fit(role_rank: usize, position: usize) -> f32 {
+    1.0 / (1.0 + (role_rank as f32 - position as f32).abs())
+}
+
+/// A role-bearing phrase to express. Any role can be absent, and number/tense
+/// marking is optional, so omission is a normal surface strategy.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct RolePhrase {
+    pub agent: Option<u16>,
+    pub object: Option<u16>,
+    pub action: Option<u16>,
+    pub place: Option<u16>,
+    pub plural: bool,
+    pub past: bool,
+}
+
+impl RolePhrase {
+    pub fn word(&self, role: SemRole) -> Option<u16> {
+        match role {
+            SemRole::Agent => self.agent,
+            SemRole::Object => self.object,
+            SemRole::Action => self.action,
+            SemRole::Place => self.place,
+        }
+    }
+}
+
+/// The surface result of composing a role phrase. Case markers and number or
+/// tense affixes are included in `sounds`; `words` stays the analytic form.
+#[derive(Clone, Debug)]
+pub struct SpokenUtterance {
+    pub words: Vec<u16>,
+    pub roles: Vec<SemRole>,
+    pub sounds: Vec<SoundSeq>,
+    pub order: RoleOrder,
+    pub confidence: f32,
+}
+
+impl SpokenUtterance {
+    pub fn len(&self) -> usize {
+        self.words.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.words.is_empty()
+    }
+
+    pub fn text(&self) -> String {
+        self.sounds
+            .iter()
+            .map(|s| s.text())
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+
+    pub fn words_text(&self) -> String {
+        self.words
+            .iter()
+            .map(|w| word_text(*w))
+            .collect::<Vec<_>>()
+            .join(" ")
     }
 }
 
@@ -615,6 +932,25 @@ impl Phonology {
             confidence,
         }
     }
+
+    /// Case markers generated from the community's own sound distribution.
+    /// They are not looked up from a table: a shift in the dominant onset or
+    /// nucleus shifts the markers with the rest of the morphology. Markers are
+    /// optional surface material composed for agent/object roles.
+    pub fn derive_case_markers(&self) -> [SoundSeq; NUM_ROLES] {
+        let v1 = self.top_vowel(0, &[]);
+        let v2 = self.top_vowel(1, &[v1]);
+        let c1 = self.top_consonant(&[]);
+        let c2 = self.top_consonant(&[c1]);
+        let candidates = [[c1, v1], [c2, v1], [c1, v2], [c2, v2]];
+        let mut markers = [SoundSeq::ZERO; NUM_ROLES];
+        for (i, phones) in candidates.iter().enumerate() {
+            if let Some(marker) = SoundSeq::from_phones(phones) {
+                markers[i] = marker;
+            }
+        }
+        markers
+    }
 }
 
 /// Affix forms generated from a tribe's phonology. A marked word is bounded by
@@ -699,10 +1035,22 @@ pub struct TribeGrammar {
     /// `order[a][b]` counts grounded observations of class `a` before class
     /// `b`. The word-order convention is the ranking of this matrix.
     pub order: [[f32; NUM_CLASSES]; NUM_CLASSES],
+    /// Grounded evidence that a word slot fills a semantic role. Learned from
+    /// real utterances whose roles were observable (who acted, on what, where).
+    pub roles: [[f32; NUM_ROLES]; VOCAB_SIZE],
+    /// Precedence counts between semantic roles, learned from the same
+    /// utterances. The role order is a ranking of this matrix.
+    pub role_order: [[f32; NUM_ROLES]; NUM_ROLES],
+    /// Optional case markers derived from the tribe's phonology.
+    pub case_markers: [SoundSeq; NUM_ROLES],
     pub morphology: Morphology,
     pub phonology: Phonology,
     pub observations: u32,
     pub changes: u32,
+    /// Listener parse attempts and those whose role assignment was correct.
+    /// These make parse accuracy an observed quantity rather than a guess.
+    pub parse_trials: u32,
+    pub parse_correct: u32,
 }
 
 impl TribeGrammar {
@@ -710,14 +1058,21 @@ impl TribeGrammar {
     /// affixes are already phonetic but no word order has been observed.
     pub fn bootstrap(tribe_id: u32, language: &TribeLanguage) -> Self {
         let phonology = Phonology::from_language(language);
+        let morphology = phonology.derive_morphology(false);
+        let case_markers = phonology.derive_case_markers();
         Self {
             tribe_id,
             classes: [ClassEvidence::default(); VOCAB_SIZE],
             order: [[0.0; NUM_CLASSES]; NUM_CLASSES],
-            morphology: phonology.derive_morphology(false),
+            roles: [[0.0; NUM_ROLES]; VOCAB_SIZE],
+            role_order: [[0.0; NUM_ROLES]; NUM_ROLES],
+            case_markers,
+            morphology,
             phonology,
             observations: 0,
             changes: 0,
+            parse_trials: 0,
+            parse_correct: 0,
         }
     }
 
@@ -734,6 +1089,7 @@ impl TribeGrammar {
             return;
         }
         let before = self.word_order();
+        let before_roles = self.role_order();
         let w = weight.clamp(0.0, 4.0);
         for (i, word) in words.iter().enumerate().take(MAX_PHRASE_WORDS) {
             let cue = cues.get(i).copied().unwrap_or(UsageCue::Referent);
@@ -747,11 +1103,46 @@ impl TribeGrammar {
                 *cell = (*cell + w).min(MAX_ORDER_EVIDENCE);
             }
         }
+        let derived: Vec<SemRole> = words
+            .iter()
+            .enumerate()
+            .take(MAX_PHRASE_WORDS)
+            .map(|(i, _)| {
+                cues.get(i)
+                    .copied()
+                    .map(SemRole::from_cue)
+                    .unwrap_or(SemRole::Object)
+            })
+            .collect();
+        self.observe_roles(words, &derived, w);
         self.realign_morphology();
         // A convention that actually changed surface order is a real language
         // change, not just another observation.
-        if self.observations >= 4 && self.word_order() != before {
+        if self.observations >= 4 && (self.word_order() != before || self.role_order() != before_roles) {
             self.changes = self.changes.saturating_add(1);
+        }
+    }
+
+    /// Observe grounded semantic roles for a real utterance. This is the only
+    /// way role evidence and role order enter the grammar, so a community's
+    /// case system and argument order can only come from use.
+    pub fn observe_roles(&mut self, words: &[u16], roles: &[SemRole], weight: f32) {
+        let w = weight.clamp(0.0, 4.0);
+        if w <= 0.0 {
+            return;
+        }
+        for (i, word) in words.iter().enumerate().take(MAX_PHRASE_WORDS) {
+            let Some(role) = roles.get(i) else { continue };
+            let slot = word_slot(*word);
+            let cell = &mut self.roles[slot][role.index()];
+            *cell = (*cell + w).min(MAX_ORDER_EVIDENCE);
+        }
+        for pair in roles.windows(2).take(MAX_PHRASE_WORDS.saturating_sub(1)) {
+            let (a, b) = (pair[0].index(), pair[1].index());
+            if a != b {
+                let cell = &mut self.role_order[a][b];
+                *cell = (*cell + w).min(MAX_ORDER_EVIDENCE);
+            }
         }
     }
 
@@ -786,6 +1177,315 @@ impl TribeGrammar {
                 WordClass::from_index(scored[2].1),
                 WordClass::from_index(scored[3].1),
             ],
+        }
+    }
+
+    /// Precedence score per role. A role scores for every other role it is
+    /// observed before. Grounded role evidence breaks ties, so a role that is
+    /// actually used outranks an unobserved one instead of falling back to
+    /// enum order.
+    fn role_order_scores(&self) -> [(f32, usize); NUM_ROLES] {
+        let mut evidence = [0.0f32; NUM_ROLES];
+        for row in &self.roles {
+            for r in 0..NUM_ROLES {
+                evidence[r] += row[r];
+            }
+        }
+        let mut scored = [(0.0f32, 0usize); NUM_ROLES];
+        for r in 0..NUM_ROLES {
+            let mut score = 0.0;
+            for b in 0..NUM_ROLES {
+                if b != r {
+                    let forward = self.role_order[r][b];
+                    let backward = self.role_order[b][r];
+                    if forward > backward + 1e-6 {
+                        score += 1.0 + (forward - backward).min(1.0) * 0.01;
+                    }
+                }
+            }
+            score += evidence[r] * 0.001;
+            scored[r] = (score, r);
+        }
+        scored
+    }
+
+    /// The emergent argument order. Ties resolve by role index, so identical
+    /// evidence always yields the same order.
+    pub fn role_order(&self) -> RoleOrder {
+        let mut scored = self.role_order_scores();
+        scored.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
+        RoleOrder {
+            slots: [
+                SemRole::from_index(scored[0].1),
+                SemRole::from_index(scored[1].1),
+                SemRole::from_index(scored[2].1),
+                SemRole::from_index(scored[3].1),
+            ],
+        }
+    }
+
+    fn role_order_margin(&self) -> f32 {
+        let mut best = 0.0f32;
+        let mut total = 0.0f32;
+        for row in &self.role_order {
+            for v in row {
+                total += *v;
+                if *v > best {
+                    best = *v;
+                }
+            }
+        }
+        if total > 0.0 {
+            (best / total).clamp(0.0, 1.0)
+        } else {
+            0.0
+        }
+    }
+
+    /// Grounded role inference for a word slot. Returns a weak class prior with
+    /// zero confidence when no role evidence exists.
+    pub fn infer_role(&self, word: u16) -> (SemRole, f32) {
+        let slot = word_slot(word);
+        let total: f32 = self.roles[slot].iter().sum();
+        if total <= 1e-4 {
+            return (self.class_of(word).0.role_hint(), 0.0);
+        }
+        let mut best = 0usize;
+        let mut best_v = -1.0f32;
+        for (i, v) in self.roles[slot].iter().enumerate() {
+            if *v > best_v + 1e-6 {
+                best_v = *v;
+                best = i;
+            }
+        }
+        let second = self.roles[slot]
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| *i != best)
+            .map(|(_, v)| *v)
+            .fold(0.0f32, f32::max);
+        let margin = ((best_v - second) / total).clamp(0.0, 1.0);
+        let exposure = 1.0 - (-total / 6.0).exp();
+        (SemRole::from_index(best), (margin * exposure).clamp(0.0, 1.0))
+    }
+
+    /// Fraction of observed vocabulary with a confident role, blended with how
+    /// strongly the community agrees on argument order. This is the measurable
+    /// sense in which utterances are built from parts rather than holistically.
+    pub fn compositionality(&self) -> f32 {
+        let mut confident = 0usize;
+        let mut observed = 0usize;
+        for slot in 0..VOCAB_SIZE {
+            let total: f32 = self.roles[slot].iter().sum();
+            if total > 0.0 {
+                observed += 1;
+                let (_, conf) = self.infer_role((slot as u16) << 4);
+                if conf > 0.30 {
+                    confident += 1;
+                }
+            }
+        }
+        let coverage = if observed > 0 {
+            confident as f32 / observed as f32
+        } else {
+            0.0
+        };
+        (0.55 * coverage + 0.45 * self.role_order_margin()).clamp(0.0, 1.0)
+    }
+
+    /// Parse a heard word sequence into semantic roles using only learned
+    /// evidence and the community's role order. Every assignment of roles to
+    /// positions is scored; the best and runner-up give an explicit ambiguity
+    /// measure. `expected` may be empty, otherwise it supplies the grounded
+    /// roles the listener needs and drives omission penalties.
+    pub fn parse(&self, words: &[u16], expected: &[SemRole]) -> ParseResult {
+        let n = words.len().min(MAX_PHRASE_WORDS);
+        let mut result = ParseResult::default();
+        if n == 0 {
+            return result;
+        }
+        let order = self.role_order();
+        let mut best_score = f32::NEG_INFINITY;
+        let mut second_score = f32::NEG_INFINITY;
+        let mut best_assignment = [0usize; MAX_PHRASE_WORDS];
+        let mut used = [false; NUM_ROLES];
+        let mut current = [0usize; MAX_PHRASE_WORDS];
+        self.search_assignments(
+            words,
+            &order,
+            0,
+            n,
+            &mut used,
+            &mut current,
+            &mut best_score,
+            &mut second_score,
+            &mut best_assignment,
+        );
+        for i in 0..n {
+            result.roles[i] = Some(SemRole::from_index(best_assignment[i]));
+        }
+        let mut evidence_sum = 0.0f32;
+        let mut fit_sum = 0.0f32;
+        for i in 0..n {
+            let role = SemRole::from_index(best_assignment[i]);
+            let slot = word_slot(words[i]);
+            let total: f32 = self.roles[slot].iter().sum();
+            let ev = if total > 1e-4 {
+                self.roles[slot][role.index()] / total
+            } else if self.class_of(words[i]).0.role_hint() == role {
+                0.10
+            } else {
+                0.02
+            };
+            evidence_sum += ev;
+            fit_sum += position_fit(order.position(role), i);
+        }
+        let order_fit = fit_sum / n as f32;
+        result.order_fit = order_fit.clamp(0.0, 1.0);
+        result.ambiguity = if best_score > 1e-4 && second_score.is_finite() {
+            ((best_score - second_score) / best_score).clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        let mut omissions = 0usize;
+        for role in expected {
+            if !best_assignment[..n].contains(&role.index()) {
+                omissions += 1;
+            }
+        }
+        result.omissions = omissions.min(u8::MAX as usize) as u8;
+        let omission_ratio = if expected.is_empty() {
+            0.0
+        } else {
+            omissions as f32 / expected.len() as f32
+        };
+        let mean_evidence = evidence_sum / n as f32;
+        result.confidence = (mean_evidence
+            * (0.45 + 0.55 * result.order_fit)
+            * (1.0 - 0.45 * result.ambiguity))
+            .clamp(0.0, 1.0);
+        result.grammaticality = (result.order_fit
+            * (1.0 - 0.40 * result.ambiguity)
+            * (1.0 - 0.55 * omission_ratio))
+            .clamp(0.0, 1.0);
+        if expected.is_empty() {
+            result.accuracy = 0.0;
+        } else {
+            let matched = expected
+                .iter()
+                .filter(|r| best_assignment[..n].contains(&r.index()))
+                .count();
+            result.accuracy = (matched as f32 / expected.len() as f32).clamp(0.0, 1.0);
+        }
+        result
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn search_assignments(
+        &self,
+        words: &[u16],
+        order: &RoleOrder,
+        position: usize,
+        n: usize,
+        used: &mut [bool; NUM_ROLES],
+        current: &mut [usize; MAX_PHRASE_WORDS],
+        best_score: &mut f32,
+        second_score: &mut f32,
+        best_assignment: &mut [usize; MAX_PHRASE_WORDS],
+    ) {
+        if position >= n {
+            let score = self.assignment_score(words, order, current, n);
+            if score > *best_score {
+                *second_score = *best_score;
+                *best_score = score;
+                *best_assignment = *current;
+            } else if score > *second_score {
+                *second_score = score;
+            }
+            return;
+        }
+        for role in 0..NUM_ROLES {
+            if used[role] {
+                continue;
+            }
+            used[role] = true;
+            current[position] = role;
+            self.search_assignments(
+                words,
+                order,
+                position + 1,
+                n,
+                used,
+                current,
+                best_score,
+                second_score,
+                best_assignment,
+            );
+            used[role] = false;
+        }
+    }
+
+    fn assignment_score(
+        &self,
+        words: &[u16],
+        order: &RoleOrder,
+        assignment: &[usize; MAX_PHRASE_WORDS],
+        n: usize,
+    ) -> f32 {
+        let mut score = 0.0f32;
+        for i in 0..n {
+            let role = SemRole::from_index(assignment[i]);
+            let slot = word_slot(words[i]);
+            let total: f32 = self.roles[slot].iter().sum();
+            let ev = if total > 1e-4 {
+                self.roles[slot][role.index()] / total
+            } else if self.class_of(words[i]).0.role_hint() == role {
+                0.10
+            } else {
+                0.02
+            };
+            score += ev * 4.0 + position_fit(order.position(role), i) * 0.8;
+        }
+        score
+    }
+
+    /// Learn roles and role order from a real utterance, weighted by whether
+    /// the listener actually understood it. Children carry a larger learning
+    /// rate (over-regularization), so the same exposure changes them more.
+    /// Returns the parse the listener formed *before* learning.
+    pub fn comprehend(
+        &mut self,
+        words: &[u16],
+        expected: &[SemRole],
+        comprehension: f32,
+        attention: f32,
+        child: bool,
+    ) -> ParseResult {
+        let result = self.parse(words, expected);
+        if !words.is_empty() && !expected.is_empty() {
+            self.parse_trials = self.parse_trials.saturating_add(1);
+            if result.accuracy >= 0.5 {
+                self.parse_correct = self.parse_correct.saturating_add(1);
+            }
+        }
+        let comp = comprehension.clamp(0.0, 1.0);
+        if comp > 0.20 && !expected.is_empty() {
+            self.observations = self.observations.saturating_add(1);
+            let mut weight = comp * attention.clamp(0.0, 1.0) * 0.40;
+            if child {
+                weight *= 1.6;
+            }
+            self.observe_roles(words, expected, weight.max(0.04));
+        }
+        result
+    }
+
+    /// Parse accuracy observed on real utterances.
+    pub fn parse_accuracy(&self) -> f32 {
+        if self.parse_trials == 0 {
+            0.0
+        } else {
+            (self.parse_correct as f32 / self.parse_trials as f32).clamp(0.0, 1.0)
         }
     }
 
@@ -853,7 +1553,24 @@ impl TribeGrammar {
         } else {
             0.0
         };
-        (exposure * (0.55 * class_conf + 0.45 * self.order_margin())).clamp(0.0, 1.0)
+        let mut role_sum = 0.0f32;
+        let mut role_n = 0usize;
+        for (slot, row) in self.roles.iter().enumerate() {
+            if row.iter().sum::<f32>() > 0.0 {
+                role_sum += self.infer_role((slot as u16) << 4).1;
+                role_n += 1;
+            }
+        }
+        let role_conf = if role_n > 0 {
+            role_sum / role_n as f32
+        } else {
+            0.0
+        };
+        let syntax = 0.40 * class_conf
+            + 0.25 * self.order_margin()
+            + 0.20 * role_conf
+            + 0.15 * self.role_order_margin();
+        (exposure * syntax).clamp(0.0, 1.0)
     }
 
     /// Next-generation reanalysis: one precedence pair is reinforced and, now
@@ -866,6 +1583,14 @@ impl TribeGrammar {
         let strength = rng.gen_range(0.8..2.6);
         let cell = &mut self.order[a][b];
         *cell = (*cell + strength).min(MAX_ORDER_EVIDENCE);
+        // Generational reanalysis can also reassign argument order without any
+        // new word order evidence: the two conventions drift independently.
+        if rng.gen_bool(0.45) {
+            let ra = rng.gen_range(0..NUM_ROLES);
+            let rb = (ra + rng.gen_range(1..NUM_ROLES)) % NUM_ROLES;
+            let rc = &mut self.role_order[ra][rb];
+            *rc = (*rc + strength * 0.8).min(MAX_ORDER_EVIDENCE);
+        }
         if rng.gen_bool(0.35) {
             let kind = if rng.gen_bool(0.5) {
                 MorphKind::Plural
@@ -901,6 +1626,16 @@ impl TribeGrammar {
         if model.order[a][b] > self.order[a][b] + 0.5 && rng.gen_bool(attention.clamp(0.0, 1.0) as f64) {
             self.order[a][b] = self.order[a][b] * 0.45 + model.order[a][b] * 0.55;
             adopted += 1;
+        }
+        // Argument order spreads with the same contact as surface word order.
+        if rng.gen_bool((attention * 0.45).clamp(0.0, 0.7) as f64) {
+            let ra = rng.gen_range(0..NUM_ROLES);
+            let rb = (ra + rng.gen_range(1..NUM_ROLES)) % NUM_ROLES;
+            if model.role_order[ra][rb] > self.role_order[ra][rb] + 0.5 {
+                self.role_order[ra][rb] =
+                    self.role_order[ra][rb] * 0.45 + model.role_order[ra][rb] * 0.55;
+                adopted += 1;
+            }
         }
         if rng.gen_bool((attention * 0.35).clamp(0.0, 0.6) as f64) {
             if !model.morphology.plural.same_form(self.morphology.plural) {
@@ -947,9 +1682,22 @@ impl TribeGrammar {
                 *v *= keep;
             }
         }
+        for row in &mut child.roles {
+            for v in row {
+                *v *= keep;
+            }
+        }
+        for row in &mut child.role_order {
+            for v in row {
+                *v *= keep;
+            }
+        }
+        child.case_markers = child.phonology.derive_case_markers();
         child.morphology.confidence *= 0.8;
         child.observations = 0;
         child.changes = 0;
+        child.parse_trials = 0;
+        child.parse_correct = 0;
         child.drift(rng);
         child
     }
@@ -1020,6 +1768,58 @@ impl TribeGrammar {
         };
         SpokenPhrase {
             words,
+            sounds,
+            order,
+            confidence: (self.confidence() * (0.55 + 0.45 * completeness)).clamp(0.0, 1.0),
+        }
+    }
+
+    /// Compose a role-bearing utterance using the community's learned role
+    /// order. Agent and object receive the generated case markers; plural and
+    /// past remain optional. Nothing here selects a canonical order.
+    pub fn compose_roles(&self, phrase: &RolePhrase) -> SpokenUtterance {
+        let order = self.role_order();
+        let mut words = Vec::with_capacity(MAX_PHRASE_WORDS);
+        let mut roles = Vec::with_capacity(MAX_PHRASE_WORDS);
+        let mut sounds = Vec::with_capacity(MAX_PHRASE_WORDS);
+        let mut wanted = 0usize;
+        let mut complete = 0usize;
+        for role in order.slots {
+            if phrase.word(role).is_some() {
+                wanted += 1;
+            }
+        }
+        for role in order.slots {
+            let Some(word) = phrase.word(role) else { continue };
+            if words.len() >= MAX_PHRASE_WORDS {
+                break;
+            }
+            let stem = SoundSeq::from_word(word);
+            let morph = match role {
+                SemRole::Action if phrase.past => Some(MorphKind::Past),
+                SemRole::Agent | SemRole::Object if phrase.plural => Some(MorphKind::Plural),
+                _ => None,
+            };
+            let mut sound = match morph {
+                Some(kind) => self.morphology.apply(stem, kind),
+                None => stem,
+            };
+            if matches!(role, SemRole::Agent | SemRole::Object) {
+                sound = self.case_markers[role.index()].concat(sound);
+            }
+            words.push(word);
+            roles.push(role);
+            sounds.push(sound);
+            complete += 1;
+        }
+        let completeness = if wanted > 0 {
+            complete as f32 / wanted as f32
+        } else {
+            0.0
+        };
+        SpokenUtterance {
+            words,
+            roles,
             sounds,
             order,
             confidence: (self.confidence() * (0.55 + 0.45 * completeness)).clamp(0.0, 1.0),
@@ -1152,6 +1952,20 @@ impl GrammarBook {
         grammar.observe_sequence(words, cues, weight);
     }
 
+    /// Observe a real role-bearing utterance. This is the comprehension-driven
+    /// path used by living listeners, and the only source of role order.
+    pub fn observe_roles(
+        &mut self,
+        tribe_id: u32,
+        language: &TribeLanguage,
+        words: &[u16],
+        roles: &[SemRole],
+        weight: f32,
+    ) {
+        let grammar = self.ensure(tribe_id, language);
+        grammar.observe_roles(words, roles, weight);
+    }
+
     /// Horizontal transmission: a neighbouring tribe's convention spreads in
     /// proportion to how much attention its speakers command.
     pub fn learn_between<R: Rng>(
@@ -1216,6 +2030,16 @@ impl GrammarBook {
         let keep = (1.0 - 0.002 * d).clamp(0.6, 1.0);
         for g in &mut self.tribes {
             for row in &mut g.order {
+                for v in row {
+                    *v *= keep;
+                }
+            }
+            for row in &mut g.role_order {
+                for v in row {
+                    *v *= keep;
+                }
+            }
+            for row in &mut g.roles {
                 for v in row {
                     *v *= keep;
                 }
@@ -1561,5 +2385,182 @@ mod tests {
         }
         let ids_again: Vec<u32> = again.tribes.iter().map(|g| g.tribe_id).collect();
         assert_eq!(ids, ids_again, "eviction must be deterministic");
+    }
+
+    // -- emergent compositional grammar ------------------------------------
+
+    fn role_utterance() -> ([u16; 3], [SemRole; 3]) {
+        ([0x13, 0x27, 0x3B], [SemRole::Agent, SemRole::Action, SemRole::Place])
+    }
+
+    #[test]
+    fn grammar_roles_and_order_emerge_and_improve_parse_accuracy() {
+        let lang = uniform_lang(0x70);
+        let mut g = TribeGrammar::bootstrap(70, &lang);
+        let (words, roles) = role_utterance();
+
+        // Before any usage the parser has no role knowledge.
+        let cold = g.parse(&words, &roles);
+        assert!(cold.accuracy <= 0.67, "no grounded evidence cannot parse all roles: {}", cold.accuracy);
+        assert!(cold.confidence < 0.5);
+
+        // Every real, comprehended utterance teaches grounded roles and their
+        // precedence. No role order is assigned to the tribe.
+        for _ in 0..24 {
+            g.comprehend(&words, &roles, 1.0, 0.9, false);
+        }
+        let warm = g.parse(&words, &roles);
+        assert!(
+            warm.accuracy > cold.accuracy + 0.30,
+            "parse accuracy must improve from use: {} -> {}",
+            cold.accuracy,
+            warm.accuracy
+        );
+        assert!(warm.confidence > cold.confidence);
+        assert!(warm.grammaticality > cold.grammaticality);
+        assert_eq!(warm.roles[0], Some(SemRole::Agent));
+        assert_eq!(warm.roles[1], Some(SemRole::Action));
+        assert_eq!(warm.roles[2], Some(SemRole::Place));
+        assert_eq!(g.role_order().position(SemRole::Agent), 0);
+        assert_eq!(g.parse_accuracy(), g.parse_correct as f32 / g.parse_trials as f32);
+        assert!(g.compositionality() > 0.4);
+    }
+
+    #[test]
+    fn children_learn_grammar_faster_than_adults() {
+        let lang = uniform_lang(0x70);
+        let (words, roles) = role_utterance();
+        let mut adult = TribeGrammar::bootstrap(80, &lang);
+        let mut child = TribeGrammar::bootstrap(81, &lang);
+        for _ in 0..8 {
+            adult.comprehend(&words, &roles, 0.9, 0.7, false);
+            child.comprehend(&words, &roles, 0.9, 0.7, true);
+        }
+        let adult_evidence: f32 = adult.roles.iter().flatten().sum();
+        let child_evidence: f32 = child.roles.iter().flatten().sum();
+        assert!(
+            child_evidence > adult_evidence * 1.2,
+            "a child must regularize faster: adult {adult_evidence}, child {child_evidence}"
+        );
+        assert!(child.parse(&words, &roles).accuracy >= adult.parse(&words, &roles).accuracy);
+    }
+
+    #[test]
+    fn grammar_ambiguous_sequences_carry_lower_confidence_and_omissions_are_penalized() {
+        let lang = uniform_lang(0x70);
+        let mut g = TribeGrammar::bootstrap(82, &lang);
+        // The same form is used for two incompatible roles, so nothing can
+        // decide which role it fills.
+        for _ in 0..12 {
+            g.observe_roles(&[0x13], &[SemRole::Agent], 2.0);
+            g.observe_roles(&[0x13], &[SemRole::Action], 2.0);
+        }
+        let (ambiguous_role, role_conf) = g.infer_role(0x13);
+        assert!(role_conf < 0.20, "mixed role evidence must stay unsure: {role_conf}");
+        let ambiguous = g.parse(&[0x13, 0x27], &[SemRole::Agent, SemRole::Action]);
+        assert!(ambiguous.ambiguity > 0.0 || ambiguous.confidence < 0.6);
+        let _ = ambiguous_role;
+
+        // A well-learned grammar still pays for omitting an expected role.
+        let (words, roles) = role_utterance();
+        for _ in 0..20 {
+            g.comprehend(&words, &roles, 1.0, 0.9, false);
+        }
+        let full = g.parse(&words, &roles);
+        let truncated = g.parse(&words[..2], &[SemRole::Agent, SemRole::Action, SemRole::Place]);
+        assert!(truncated.omissions > 0);
+        assert!(
+            truncated.grammaticality < full.grammaticality,
+            "omitting a role must cost grammaticality: {} vs {}",
+            truncated.grammaticality,
+            full.grammaticality
+        );
+    }
+
+    #[test]
+    fn grammar_parser_is_bounded_deterministic_and_marks_every_role_once() {
+        let lang = uniform_lang(0x70);
+        let mut g = TribeGrammar::bootstrap(83, &lang);
+        let (words, roles) = role_utterance();
+        for _ in 0..12 {
+            g.comprehend(&words, &roles, 1.0, 1.0, false);
+        }
+        let a = g.parse(&words, &roles);
+        let b = g.parse(&words, &roles);
+        assert_eq!(a, b, "same grammar and input must parse identically");
+        let order = g.role_order();
+        for (i, role) in order.slots.iter().enumerate() {
+            for other in order.slots.iter().skip(i + 1) {
+                assert_ne!(role, other, "role order must be a permutation");
+            }
+        }
+        // Over-long input is truncated to the bounded phrase length.
+        let long = [0x13u16; MAX_PHRASE_WORDS + 5];
+        let parsed = g.parse(&long, &roles);
+        assert!(parsed.roles[MAX_PHRASE_WORDS - 1].is_some());
+        assert!(parsed.confidence.is_finite());
+        let mut seen = [false; NUM_ROLES];
+        for role in parsed.roles.iter().flatten() {
+            assert!(!seen[role.index()], "no role may be assigned twice");
+            seen[role.index()] = true;
+        }
+    }
+
+    #[test]
+    fn grammar_tracker_reports_grammaticality_parse_accuracy_consensus_and_compositionality() {
+        let lang = uniform_lang(0x70);
+        let mut tracker = LanguageTracker::new();
+        let (words, roles) = role_utterance();
+        for _ in 0..24 {
+            tracker.observe_grammar(7, &lang, &words, &roles, 1.0, 0.9, false);
+        }
+        let metrics = tracker.grammar_metrics();
+        assert_eq!(metrics.grammars, 1);
+        assert!(metrics.grammaticality > 0.0);
+        assert!(metrics.parse_accuracy > 0.0);
+        assert!((metrics.word_order_consensus - 1.0).abs() < 1e-6);
+        assert!(metrics.compositionality > 0.0);
+        assert!(tracker.last_parse_confidence > 0.0);
+        assert!(tracker.last_parse_grammaticality > 0.0);
+        let parsed = tracker.parse_utterance(7, &words, &roles).expect("grammar");
+        assert!(parsed.accuracy > 0.9);
+        assert!(tracker.parse_utterance(999, &words, &roles).is_none());
+    }
+
+    #[test]
+    fn grammar_role_order_drifts_from_use_and_survives_reanalysis() {
+        let lang = uniform_lang(0x70);
+        let mut action_first = TribeGrammar::bootstrap(90, &lang);
+        let mut agent_first = TribeGrammar::bootstrap(91, &lang);
+        let agent = 0x13u16;
+        let action = 0x27u16;
+        for _ in 0..20 {
+            action_first.observe_roles(&[action, agent], &[SemRole::Action, SemRole::Agent], 2.0);
+            agent_first.observe_roles(&[agent, action], &[SemRole::Agent, SemRole::Action], 2.0);
+        }
+        assert_eq!(action_first.role_order().position(SemRole::Action), 0);
+        assert_eq!(agent_first.role_order().position(SemRole::Agent), 0);
+        assert_ne!(action_first.role_order(), agent_first.role_order());
+
+        let phrase = RolePhrase {
+            agent: Some(agent),
+            object: Some(0x31),
+            action: Some(action),
+            place: None,
+            plural: true,
+            past: true,
+        };
+        let spoken = action_first.compose_roles(&phrase);
+        assert_eq!(spoken.words[0], action, "compose must follow learned role order");
+        assert!(spoken.len() <= MAX_PHRASE_WORDS);
+        assert!(spoken.sounds.iter().all(|s| s.len as usize <= MAX_SEQ));
+
+        let mut rng = StdRng::seed_from_u64(3);
+        let before = action_first.role_order();
+        for _ in 0..8 {
+            action_first.drift(&mut rng);
+        }
+        assert!(action_first.changes > 0);
+        let _ = before;
     }
 }

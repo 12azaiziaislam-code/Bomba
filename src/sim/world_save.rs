@@ -197,7 +197,7 @@ pub const WORLD_MAGIC: &[u8; 8] = b"GENWRLD1";
 /// their real adherents after the courtship tail. Older files start with no
 /// movements and no invented believers. v15 packs the dynamic planet layers
 /// losslessly; v1-v14 keep the raw layer layout and load unchanged.
-pub const WORLD_VERSION: u16 = 15;
+pub const WORLD_VERSION: u16 = 16;
 /// First version whose planet dynamic layers use the packed payload. v15 is a
 /// compatible superset: v1-v14 keep the plain `u32 count + raw elements` rows,
 /// and the packed rows reconstruct the identical `f32` bits on load.
@@ -243,6 +243,9 @@ const V9_VERSION: u16 = 9;
 /// First version with persisted lexicon evidence, per-tribe learned grammar
 /// and the grammatical phrase/metadata stored with each book.
 const GRAMMAR_LEXICON_VERSION: u16 = V9_VERSION;
+/// First version with persisted semantic role evidence, role order, case
+/// markers and listener parse counters.
+const GRAMMAR_ROLES_VERSION: u16 = 16;
 /// First version with per-citizen belief books.
 const BELIEFS_VERSION: u16 = V9_VERSION;
 /// First version with the real kinship registry tail.
@@ -2620,7 +2623,11 @@ fn read_phonology<R: Read>(d: &mut Dec<R>) -> std::io::Result<Phonology> {
     Ok(p)
 }
 
-fn write_tribe_grammar<W: Write>(e: &mut Enc<W>, g: &TribeGrammar) -> std::io::Result<()> {
+fn write_tribe_grammar<W: Write>(
+    e: &mut Enc<W>,
+    g: &TribeGrammar,
+    version: u16,
+) -> std::io::Result<()> {
     e.u32(g.tribe_id)?;
     for c in &g.classes {
         write_class_evidence(e, c)?;
@@ -2633,10 +2640,28 @@ fn write_tribe_grammar<W: Write>(e: &mut Enc<W>, g: &TribeGrammar) -> std::io::R
     write_morphology(e, &g.morphology)?;
     write_phonology(e, &g.phonology)?;
     e.u32(g.observations)?;
-    e.u32(g.changes)
+    e.u32(g.changes)?;
+    if version >= GRAMMAR_ROLES_VERSION {
+        for row in &g.roles {
+            for v in row {
+                e.f32(sanitize(*v, 0.0, crate::sim::language::MAX_ORDER_EVIDENCE))?;
+            }
+        }
+        for row in &g.role_order {
+            for v in row {
+                e.f32(sanitize(*v, 0.0, crate::sim::language::MAX_ORDER_EVIDENCE))?;
+            }
+        }
+        for marker in &g.case_markers {
+            write_sound(e, *marker)?;
+        }
+        e.u32(g.parse_trials)?;
+        e.u32(g.parse_correct)?;
+    }
+    Ok(())
 }
 
-fn read_tribe_grammar<R: Read>(d: &mut Dec<R>) -> std::io::Result<TribeGrammar> {
+fn read_tribe_grammar<R: Read>(d: &mut Dec<R>, version: u16) -> std::io::Result<TribeGrammar> {
     let tribe_id = d.u32()?;
     let mut classes = [ClassEvidence::default(); VOCAB_SIZE];
     for c in &mut classes {
@@ -2652,32 +2677,63 @@ fn read_tribe_grammar<R: Read>(d: &mut Dec<R>) -> std::io::Result<TribeGrammar> 
     let phonology = read_phonology(d)?;
     let observations = d.u32()?;
     let changes = d.u32()?;
+    let mut roles = [[0.0f32; crate::sim::language::NUM_ROLES]; VOCAB_SIZE];
+    let mut role_order = [[0.0f32; crate::sim::language::NUM_ROLES]; crate::sim::language::NUM_ROLES];
+    let mut case_markers = phonology.derive_case_markers();
+    let mut parse_trials = 0u32;
+    let mut parse_correct = 0u32;
+    if version >= GRAMMAR_ROLES_VERSION {
+        for row in &mut roles {
+            for v in row {
+                *v = sanitize(d.f32()?, 0.0, crate::sim::language::MAX_ORDER_EVIDENCE);
+            }
+        }
+        for row in &mut role_order {
+            for v in row {
+                *v = sanitize(d.f32()?, 0.0, crate::sim::language::MAX_ORDER_EVIDENCE);
+            }
+        }
+        for marker in &mut case_markers {
+            *marker = read_sound(d)?;
+        }
+        parse_trials = d.u32()?;
+        parse_correct = d.u32()?.min(parse_trials);
+    }
     Ok(TribeGrammar {
         tribe_id,
         classes,
         order,
+        roles,
+        role_order,
+        case_markers,
         morphology,
         phonology,
         observations,
         changes,
+        parse_trials,
+        parse_correct,
     })
 }
 
-fn write_grammar_book<W: Write>(e: &mut Enc<W>, book: &GrammarBook) -> std::io::Result<()> {
+fn write_grammar_book<W: Write>(
+    e: &mut Enc<W>,
+    book: &GrammarBook,
+    version: u16,
+) -> std::io::Result<()> {
     let n = book.tribes.len().min(MAX_TRIBE_GRAMMARS);
     e.u32(n as u32)?;
     for g in book.tribes.iter().take(n) {
-        write_tribe_grammar(e, g)?;
+        write_tribe_grammar(e, g, version)?;
     }
     e.u64(book.dropped)?;
     e.u64(book.inheritances)
 }
 
-fn read_grammar_book<R: Read>(d: &mut Dec<R>) -> std::io::Result<GrammarBook> {
+fn read_grammar_book<R: Read>(d: &mut Dec<R>, version: u16) -> std::io::Result<GrammarBook> {
     let n = d.count(MAX_TRIBE_GRAMMARS)?;
     let mut tribes = Vec::with_capacity(n);
     for _ in 0..n {
-        tribes.push(read_tribe_grammar(d)?);
+        tribes.push(read_tribe_grammar(d, version)?);
     }
     Ok(GrammarBook {
         tribes,
@@ -2703,7 +2759,7 @@ fn write_language_tracker<W: Write>(
         for c in &t.classes {
             write_class_evidence(e, c)?;
         }
-        write_grammar_book(e, &t.grammars)?;
+        write_grammar_book(e, &t.grammars, version)?;
     }
     Ok(())
 }
@@ -2725,7 +2781,7 @@ fn read_language_tracker<R: Read>(d: &mut Dec<R>, version: u16) -> std::io::Resu
         for c in &mut classes {
             *c = read_class_evidence(d)?;
         }
-        grammars = read_grammar_book(d)?;
+        grammars = read_grammar_book(d, version)?;
     }
     Ok(LanguageTracker {
         counts,
@@ -2734,6 +2790,10 @@ fn read_language_tracker<R: Read>(d: &mut Dec<R>, version: u16) -> std::io::Resu
         established_words,
         classes,
         grammars,
+        last_parse_confidence: 0.0,
+        last_parse_grammaticality: 0.0,
+        last_parse_ambiguity: 0.0,
+        last_parse_accuracy: 0.0,
     })
 }
 
@@ -9661,6 +9721,9 @@ mod tests {
             .grammar(7)
             .expect("restored grammar");
         assert_eq!(restored.word_order(), grammar.word_order());
+        assert_eq!(restored.role_order(), grammar.role_order());
+        assert_eq!(restored.case_markers, grammar.case_markers);
+        assert_eq!(restored.parse_trials, grammar.parse_trials);
         assert_eq!(restored.morphology, grammar.morphology);
         assert_eq!(restored.observations, grammar.observations);
         assert_eq!(restored.changes, grammar.changes);

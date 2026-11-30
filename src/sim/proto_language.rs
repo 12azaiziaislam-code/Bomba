@@ -47,6 +47,13 @@ pub struct SoundSeq {
 }
 
 impl SoundSeq {
+    /// Smallest valid form. Used as a neutral placeholder for generated
+    /// morphology tables, which are still bounded by `MAX_SEQ`.
+    pub const ZERO: Self = Self {
+        len: 1,
+        phones: [0; MAX_SEQ],
+    };
+
     pub fn random<R: Rng>(rng: &mut R) -> Self {
         let len = rng.gen_range(2..=4) as u8;
         let mut phones = [0u8; MAX_SEQ];
