@@ -1625,6 +1625,9 @@ impl eframe::App for GenesisApp {
             })
             .frame(theme::panel_frame())
             .show(ctx, |ui| {
+                // Never let a long space/report value widen the inspector past
+                // its dock; wrapping is handled per row below.
+                ui.set_max_width(ui.available_width());
                 let scroll_key = match self.view_mode {
                     ViewMode::EarthSurface => self.inspector_tab.scroll_key(),
                     ViewMode::Map => "inspector_scroll_map",
@@ -2898,7 +2901,9 @@ impl GenesisApp {
                                         let left_w = (content_w * 0.455).clamp(382.0, 500.0);
                                         let right_w = (content_w - left_w - gap).max(340.0);
                                         ui.horizontal_top(|ui| {
-                                            ui.spacing_mut().item_spacing.x = 0.0;
+                                            // A zero gap here is inherited by every child,
+                                            // which glued "WORLD #seed" to "CAP" on one line.
+                                            ui.spacing_mut().item_spacing.x = gap;
                                             ui.allocate_ui_with_layout(
                                                 Vec2::new(left_w, 0.0),
                                                 egui::Layout::top_down(egui::Align::Min),
@@ -2919,7 +2924,6 @@ impl GenesisApp {
                                                     );
                                                 },
                                             );
-                                            ui.add_space(gap);
                                             ui.allocate_ui_with_layout(
                                                 Vec2::new(right_w, 0.0),
                                                 egui::Layout::top_down(egui::Align::Min),
@@ -2971,8 +2975,8 @@ impl GenesisApp {
                                         );
                                     }
 
-                                    ui.add_space(8.0);
-                                    if menu_studio_button(ui, content_w.min(620.0), design_open)
+                                    ui.add_space(12.0);
+                                    if menu_studio_button(ui, content_w, design_open)
                                     {
                                         design_open = !design_open;
                                     }
@@ -3036,6 +3040,7 @@ impl GenesisApp {
             .inner_margin(egui::Margin::same(pad as i8))
             .show(ui, |ui| {
                 ui.set_width(inner_w);
+                ui.spacing_mut().item_spacing.x = 8.0;
                 menu_panel_header(
                     ui,
                     "WORLD PREVIEW",
@@ -3082,13 +3087,13 @@ impl GenesisApp {
                     }
                     // Scanline texture keeps the preview tied to the pixel-art
                     // world rather than looking like a flat UI thumbnail.
-                    for y in (map_rect.top() as i32..map_rect.bottom() as i32).step_by(4) {
+                    for y in (map_rect.top() as i32..map_rect.bottom() as i32).step_by(5) {
                         p.line_segment(
                             [
                                 Pos2::new(map_rect.left(), y as f32),
                                 Pos2::new(map_rect.right(), y as f32),
                             ],
-                            Stroke::new(1.0, Color32::from_rgba_unmultiplied(4, 8, 14, 24)),
+                            Stroke::new(1.0, Color32::from_rgba_unmultiplied(4, 8, 14, 14)),
                         );
                     }
                     p.rect_stroke(
@@ -3134,25 +3139,31 @@ impl GenesisApp {
                     map_resp.on_hover_text("Procedural terrain generated from the world seed");
                 });
 
-                ui.add_space(6.0);
+                ui.add_space(8.0);
                 let land_pct =
                     (self.sim.planet.land_tiles as f32 / (GRID_W * GRID_H) as f32) * 100.0;
                 ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 14.0;
                     ui.label(
-                        RichText::new(format!("{}x{} TILES", GRID_W, GRID_H))
-                            .font(egui::FontId::monospace(9.8))
-                            .color(theme::TEXT_FAINT),
+                        RichText::new(format!("{GRID_W}×{GRID_H}"))
+                            .font(egui::FontId::monospace(12.0))
+                            .color(theme::TEXT),
                     );
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.label(
-                            RichText::new(format!(
-                                "LAND {:.0}%  |  MEAN {:.1} C",
-                                land_pct, self.sim.planet.mean_surface_temp_c
-                            ))
-                            .font(egui::FontId::monospace(9.8))
-                            .color(theme::TEXT_FAINT),
-                        );
-                    });
+                    ui.label(
+                        RichText::new("tiles")
+                            .size(11.0)
+                            .color(theme::TEXT_DIM),
+                    );
+                    ui.label(
+                        RichText::new(format!("land {land_pct:.0}%"))
+                            .font(egui::FontId::monospace(12.0))
+                            .color(theme::TEAL),
+                    );
+                    ui.label(
+                        RichText::new(format!("{:.1}°C", self.sim.planet.mean_surface_temp_c))
+                            .font(egui::FontId::monospace(12.0))
+                            .color(theme::GOLD),
+                    );
                 });
                 ui.add_space(5.0);
 
@@ -7400,32 +7411,69 @@ fn menu_hero(
         .wrap(),
     );
 
-    ui.add_space(3.0);
-    let label = if learned_n > 0 {
-        format!(
-            "WORLD {}   ·   {} MINDS ON FILE   ·   v{}",
-            seed_display(seed),
-            fmt_thousands(learned_n),
-            env!("CARGO_PKG_VERSION")
-        )
+    ui.add_space(if dense { 6.0 } else { 8.0 });
+    let seed_label = seed_display(seed);
+    let minds = if learned_n > 0 {
+        format!("{} minds", fmt_thousands(learned_n))
     } else {
-        format!(
-            "WORLD {}   ·   CAP {}   ·   START {:.0}x   ·   v{}",
-            seed_display(seed),
-            fmt_thousands(max_cit),
-            init_speed / 0.2,
-            env!("CARGO_PKG_VERSION")
-        )
+        format!("cap {}", fmt_thousands(max_cit))
     };
-    let (stat_row, _) =
-        ui.allocate_exact_size(Vec2::new(ui.available_width(), 14.0), egui::Sense::hover());
-    ui.painter().text(
-        stat_row.center(),
-        egui::Align2::CENTER_CENTER,
-        label,
-        theme::pixel_soft_font(7.2),
-        theme::TEXT_FAINT,
+    let speed = format!("{:.0}×", init_speed / 0.2);
+    let version = format!("v{}", env!("CARGO_PKG_VERSION"));
+    menu_stat_pills(
+        ui,
+        &[
+            (seed_label.as_str(), theme::GOLD),
+            (minds.as_str(), theme::TEAL),
+            (speed.as_str(), theme::TEXT),
+            (version.as_str(), theme::TEXT_DIM),
+        ],
     );
+}
+
+/// Centered read-outs under the title. Each pill keeps its own gap so the
+/// seed never collides with the next label.
+fn menu_stat_pills(ui: &mut egui::Ui, items: &[(&str, Color32)]) {
+    let font = theme::pixel_soft_font(9.0);
+    let row_w = ui.available_width();
+    let mut widths = Vec::with_capacity(items.len());
+    for (text, color) in items {
+        widths.push(
+            ui.painter()
+                .layout_no_wrap((*text).to_owned(), font.clone(), *color)
+                .size()
+                .x
+                + 16.0,
+        );
+    }
+    let gap = 8.0;
+    let total = widths.iter().sum::<f32>() + gap * (items.len().saturating_sub(1) as f32);
+    let (row, _) = ui.allocate_exact_size(Vec2::new(row_w, 22.0), egui::Sense::hover());
+    let p = ui.painter();
+    let mut x = row.center().x - total * 0.5;
+    for (i, (text, color)) in items.iter().enumerate() {
+        let w = widths[i];
+        let rect = Rect::from_min_size(Pos2::new(x, row.top()), Vec2::new(w, 20.0));
+        p.rect_filled(
+            rect,
+            egui::CornerRadius::same(3),
+            Color32::from_rgba_unmultiplied(8, 14, 26, 210),
+        );
+        p.rect_stroke(
+            rect,
+            egui::CornerRadius::same(3),
+            Stroke::new(1.0, color.gamma_multiply(0.55)),
+            egui::StrokeKind::Inside,
+        );
+        p.text(
+            rect.center(),
+            egui::Align2::CENTER_CENTER,
+            *text,
+            font.clone(),
+            *color,
+        );
+        x += w + gap;
+    }
 }
 
 fn seed_display(seed: u64) -> String {
@@ -7447,7 +7495,7 @@ fn fmt_thousands(n: usize) -> String {
 
 fn menu_panel_header(ui: &mut egui::Ui, title: &str, right: &str, accent: Color32) {
     let (rect, _) =
-        ui.allocate_exact_size(Vec2::new(ui.available_width(), 20.0), egui::Sense::hover());
+        ui.allocate_exact_size(Vec2::new(ui.available_width(), 26.0), egui::Sense::hover());
     let p = ui.painter();
     p.rect_filled(
         Rect::from_min_size(rect.min + Vec2::new(0.0, 2.0), Vec2::new(3.0, 12.0)),
@@ -7460,10 +7508,10 @@ fn menu_panel_header(ui: &mut egui::Ui, title: &str, right: &str, accent: Color3
         accent.gamma_multiply(0.4),
     );
     p.text(
-        rect.min + Vec2::new(12.0, 8.0),
+        Pos2::new(rect.left() + 12.0, rect.center().y),
         egui::Align2::LEFT_CENTER,
         title,
-        theme::pixel_font(8.5),
+        theme::pixel_font(10.0),
         theme::TEXT,
     );
     if !right.is_empty() {
@@ -7475,7 +7523,7 @@ fn menu_panel_header(ui: &mut egui::Ui, title: &str, right: &str, accent: Color3
             .size()
             .x;
         let title_w = p
-            .layout_no_wrap(title.to_owned(), theme::pixel_font(8.5), theme::TEXT)
+            .layout_no_wrap(title.to_owned(), theme::pixel_font(10.0), theme::TEXT)
             .size()
             .x;
         let per_char = (right_w / right.chars().count().max(1) as f32).max(1.0);
@@ -7483,7 +7531,7 @@ fn menu_panel_header(ui: &mut egui::Ui, title: &str, right: &str, accent: Color3
         if budget >= 4 {
             let label = theme::truncate_middle(right, budget.min(right.chars().count()));
             p.text(
-                Pos2::new(rect.right(), rect.center().y + 0.5),
+                Pos2::new(rect.right(), rect.center().y),
                 egui::Align2::RIGHT_CENTER,
                 label,
                 right_font,
@@ -7555,6 +7603,7 @@ fn menu_nav_card(
         .inner_margin(egui::Margin::same(pad as i8))
         .show(ui, |ui| {
             ui.set_width(inner_w);
+            ui.spacing_mut().item_spacing.x = 8.0;
             menu_panel_header(
                 ui,
                 "COMMAND DECK",
@@ -7688,26 +7737,20 @@ fn menu_nav_card(
                 ui.add_space(4.0);
                 theme::hairline(ui);
                 ui.add_space(3.0);
-                ui.horizontal_wrapped(|ui| {
-                    ui.label(
-                        RichText::new(format!("WORLD {}", seed_display(cfg.seed)))
-                            .font(egui::FontId::monospace(10.0))
-                            .color(theme::TEXT_FAINT),
-                    );
-                    ui.label(
-                        RichText::new(format!(
-                            "CAP {}  ·  {}x",
-                            fmt_thousands(cfg.max_citizens),
-                            cfg.initial_speed / 0.2
-                        ))
-                        .font(egui::FontId::monospace(10.0))
-                        .color(theme::TEXT_FAINT),
-                    );
-                });
+                ui.label(
+                    RichText::new(format!(
+                        "World {}    ·    cap {}    ·    {:.0}×",
+                        seed_display(cfg.seed),
+                        fmt_thousands(cfg.max_citizens),
+                        cfg.initial_speed / 0.2
+                    ))
+                    .font(egui::FontId::monospace(11.0))
+                    .color(theme::TEXT_DIM),
+                );
                 if learned_n > 0 {
                     ui.label(
-                        RichText::new(format!("Checkpoint ready: {} evolved minds", learned_n))
-                            .size(10.2)
+                        RichText::new(format!("Checkpoint ready  ·  {} evolved minds", learned_n))
+                            .size(11.5)
                             .color(theme::GREEN),
                     );
                 } else {
@@ -7896,57 +7939,50 @@ fn menu_action_card(
     let text_right = if badge_label.is_empty() {
         rect.right() - 12.0
     } else {
-        badge_rect.left() - 6.0
+        badge_rect.left() - 8.0
     };
     let text_clip = Rect::from_min_max(
         Pos2::new(text_x, rect.top() + 2.0),
-        Pos2::new(text_right.max(text_x + 40.0), rect.bottom() - 2.0),
+        Pos2::new(text_right.max(text_x + 40.0), rect.bottom() - 6.0),
     );
     let tp = p.with_clip_rect(text_clip);
     let compact = height < 70.0;
-    let title_y = if compact {
-        rect.center().y - 8.0
+    let title_color = if !enabled {
+        theme::TEXT_FAINT
+    } else if hovered {
+        Color32::WHITE
     } else {
-        rect.top() + 20.0
+        theme::TEXT
+    };
+    let desc_color = if enabled {
+        theme::TEXT_DIM
+    } else {
+        theme::TEXT_FAINT
+    };
+    let title_y = if description.is_empty() {
+        rect.center().y
+    } else if compact {
+        rect.top() + 16.0
+    } else {
+        rect.top() + 22.0
     };
     tp.text(
         Pos2::new(text_x, title_y),
         egui::Align2::LEFT_CENTER,
         title,
-        egui::FontId::proportional(if compact { 13.6 } else { 15.2 }),
-        if !enabled {
-            theme::TEXT_FAINT
-        } else if hovered {
-            Color32::WHITE
-        } else {
-            theme::TEXT
-        },
+        egui::FontId::proportional(if compact { 14.0 } else { 16.0 }),
+        title_color,
     );
-    if !description.is_empty() && compact {
-        tp.text(
-            Pos2::new(text_x, rect.center().y + 10.0),
-            egui::Align2::LEFT_CENTER,
-            description,
-            egui::FontId::proportional(10.0),
-            if enabled {
-                theme::TEXT_DIM
-            } else {
-                theme::TEXT_FAINT
-            },
-        );
-    }
-    if !description.is_empty() && !compact {
-        tp.text(
-            Pos2::new(text_x, rect.top() + 62.0),
-            egui::Align2::LEFT_CENTER,
-            description,
-            egui::FontId::proportional(10.5),
-            if enabled {
-                theme::TEXT_DIM
-            } else {
-                theme::TEXT_FAINT
-            },
-        );
+    if !description.is_empty() {
+        let desc_w = (text_clip.width()).max(40.0);
+        let desc_font = egui::FontId::proportional(if compact { 11.0 } else { 12.0 });
+        let galley = tp.layout(description.to_owned(), desc_font, desc_color, desc_w);
+        let desc_y = if compact {
+            rect.top() + 26.0
+        } else {
+            rect.top() + 36.0
+        };
+        tp.galley(Pos2::new(text_x, desc_y), galley, desc_color);
     }
 
     if enabled {
@@ -8249,9 +8285,9 @@ fn menu_feature_row(ui: &mut egui::Ui, tint: Color32, title: &str, desc: &str, d
                     ui.label(RichText::new(title).size(10.5).strong().color(tint));
                 } else {
                     ui.vertical(|ui| {
-                        ui.label(RichText::new(title).size(11.2).strong().color(tint));
+                        ui.label(RichText::new(title).size(13.0).strong().color(tint));
                         ui.add(
-                            egui::Label::new(RichText::new(desc).size(9.9).color(theme::TEXT_DIM))
+                            egui::Label::new(RichText::new(desc).size(11.5).color(theme::TEXT_DIM))
                                 .wrap(),
                         );
                     });
@@ -8266,7 +8302,7 @@ fn menu_feature_row(ui: &mut egui::Ui, tint: Color32, title: &str, desc: &str, d
 }
 
 fn menu_studio_button(ui: &mut egui::Ui, width: f32, open: bool) -> bool {
-    let inner = (width - 24.0).max(240.0);
+    let inner = (width - 32.0).max(240.0);
     let response = egui::Frame::NONE
         .fill(if open {
             theme::BG_CARD_HI
@@ -8278,22 +8314,30 @@ fn menu_studio_button(ui: &mut egui::Ui, width: f32, open: bool) -> bool {
             theme::GOLD.gamma_multiply(if open { 0.9 } else { 0.55 }),
         ))
         .corner_radius(egui::CornerRadius::same(4))
-        .inner_margin(egui::Margin::symmetric(12, 7))
+        .inner_margin(egui::Margin::symmetric(14, 10))
         .show(ui, |ui| {
             ui.set_width(inner);
             ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 12.0;
                 ui.label(
                     RichText::new("PIXEL DESIGN STUDIO")
-                        .font(theme::pixel_font(9.0))
+                        .font(theme::pixel_font(11.0))
                         .color(theme::GOLD),
                 );
-                ui.label(
-                    RichText::new("16x16 / 32x32  ·  layers  ·  undo  ·  JSON  ·  PNG")
-                        .size(9.0)
-                        .color(theme::TEXT_FAINT),
-                );
+                if inner >= 560.0 {
+                    ui.label(
+                        RichText::new("Draw sprites, keep layers, export JSON and PNG")
+                            .size(12.0)
+                            .color(theme::TEXT_DIM),
+                    );
+                }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     theme::badge(ui, "D", theme::CYAN);
+                    ui.label(
+                        RichText::new("open")
+                            .size(11.0)
+                            .color(theme::TEXT_FAINT),
+                    );
                 });
             });
         })

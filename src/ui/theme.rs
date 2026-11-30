@@ -707,11 +707,17 @@ pub fn stat_row(ui: &mut Ui, label: &str, value: &str, color: Color32) {
                 );
             },
         );
-        ui.with_layout(egui::Layout::right_to_left(Align::Min), |ui| {
-            ui.add(
-                egui::Label::new(RichText::new(value).font(value_font).color(color)).wrap(),
-            );
-        });
+        // Constrain the value to its measured slot instead of letting a long
+        // sentence push the whole row past the panel edge.
+        ui.allocate_ui_with_layout(
+            Vec2::new(value_w.max(48.0), 0.0),
+            egui::Layout::top_down(Align::Max),
+            |ui| {
+                ui.add(
+                    egui::Label::new(RichText::new(value).font(value_font).color(color)).wrap(),
+                );
+            },
+        );
     });
 }
 
@@ -756,11 +762,17 @@ pub fn stat_row_icon(
                 });
             },
         );
-        ui.with_layout(egui::Layout::right_to_left(Align::Min), |ui| {
-            ui.add(
-                egui::Label::new(RichText::new(value).font(value_font).color(color)).wrap(),
-            );
-        });
+        // Constrain the value to its measured slot instead of letting a long
+        // sentence push the whole row past the panel edge.
+        ui.allocate_ui_with_layout(
+            Vec2::new(value_w.max(48.0), 0.0),
+            egui::Layout::top_down(Align::Max),
+            |ui| {
+                ui.add(
+                    egui::Label::new(RichText::new(value).font(value_font).color(color)).wrap(),
+                );
+            },
+        );
     });
 }
 

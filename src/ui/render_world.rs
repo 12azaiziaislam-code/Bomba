@@ -4719,22 +4719,35 @@ pub fn draw_villages_and_buildings(
             continue;
         }
 
+        // At whole-planet zoom a large tribe's true territory radius becomes a
+        // screen-filling neon disc that hides the map. Keep only a thin border
+        // there; the filled claim is useful only at settlement/close zoom.
+        let far_view = zoom < 1.6;
         let stroke_w = if selected_tribe_id == Some(t.id) {
-            2.2
+            2.0
+        } else if far_view {
+            0.8
         } else {
             1.1
         };
-        painter.circle_filled(
-            pos,
-            rp,
-            Color32::from_rgba_unmultiplied(t.color[0], t.color[1], t.color[2], 12),
-        );
+        if !far_view {
+            painter.circle_filled(
+                pos,
+                rp,
+                Color32::from_rgba_unmultiplied(t.color[0], t.color[1], t.color[2], 10),
+            );
+        }
         painter.circle_stroke(
             pos,
             rp,
             Stroke::new(
                 stroke_w,
-                Color32::from_rgba_unmultiplied(t.color[0], t.color[1], t.color[2], 130),
+                Color32::from_rgba_unmultiplied(
+                    t.color[0],
+                    t.color[1],
+                    t.color[2],
+                    if far_view { 42 } else { 120 },
+                ),
             ),
         );
         visible_tribes.push((ti, pos));

@@ -696,10 +696,13 @@ pub fn show(
                     } else {
                         theme::AMBER
                     };
-                    ui.label(
-                        RichText::new(travel_window_label(plan))
-                            .size(11.0)
-                            .color(window_color),
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(travel_window_label(plan))
+                                .size(11.0)
+                                .color(window_color),
+                        )
+                        .wrap(),
                     );
                     theme::stat_row(
                         ui,
@@ -752,10 +755,13 @@ pub fn show(
             ui.add_space(4.0);
             if let Some(assessment) = &assessment {
                 let ready = assessment.can_launch;
-                ui.label(
-                    RichText::new(readiness_line(ready, &assessment.blockers))
-                        .size(11.2)
-                        .color(if ready { theme::GREEN } else { theme::RED }),
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(readiness_line(ready, &assessment.blockers))
+                            .size(11.2)
+                            .color(if ready { theme::GREEN } else { theme::RED }),
+                    )
+                    .wrap(),
                 );
                 theme::stat_row(
                     ui,
