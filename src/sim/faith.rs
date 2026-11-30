@@ -29,6 +29,14 @@ const EMERGENCE_COOLDOWN_DAYS: f64 = 120.0;
 const SCHISM_COOLDOWN_DAYS: f64 = 365.0;
 const FESTIVAL_BASE_DAYS: f64 = 130.0;
 
+/// Citizens age on the compressed biological clock used by `BeingsWorld`:
+/// adults from 12 "days", old age near 280. Faith must use the same units as
+/// the rest of the live simulation; calendar-year thresholds would make every
+/// real citizen a child forever and no movement could ever be founded.
+const ADULT_AGE_DAYS: f32 = 12.0;
+/// Old-age death begins near 280 days; keep festival parents below it.
+const FERTILE_MAX_AGE_DAYS: f32 = 220.0;
+
 /// The real pressures that can give rise to a movement. The caller fills these
 /// from the tribe, its citizens and its diplomatic relations. Tests construct
 /// them directly to exercise the same thresholds.
@@ -773,7 +781,7 @@ impl FaithSystem {
     }
 
     fn founder_score(beings: &BeingsWorld, idx: usize) -> f32 {
-        let age = (beings.age_days[idx] / DAYS_PER_YEAR as f32).min(1.0);
+        let age = (beings.age_days[idx] / 280.0).min(1.0);
         beings.education_level[idx].clamp(0.0, 1.0) * 1.25
             + beings.civic_trust[idx].clamp(0.0, 1.0) * 0.70
             + beings.affection[idx].clamp(0.0, 1.0) * 0.40
@@ -807,7 +815,7 @@ impl FaithSystem {
         let mut candidates: Vec<usize> = members
             .iter()
             .copied()
-            .filter(|&i| beings.age_days[i] >= 7.0 * 365.25)
+            .filter(|&i| beings.age_days[i] >= ADULT_AGE_DAYS)
             .filter(|&i| !exclude.contains(&beings.ids[i]))
             .collect();
         candidates.sort_by(|&a, &b| {
@@ -954,7 +962,7 @@ impl FaithSystem {
         if !self.make_movement_room() {
             return;
         }
-        let Some(founder) = self.pick_founder(beings, members, 14.0 * 365.25) else {
+        let Some(founder) = self.pick_founder(beings, members, ADULT_AGE_DAYS) else {
             return;
         };
         let founder_id = beings.ids[founder];
@@ -1066,7 +1074,7 @@ impl FaithSystem {
                 .filter_map(|id| {
                     beings
                         .index_of_id(*id)
-                        .filter(|&i| beings.age_days[i] >= 14.0 * 365.25)
+                        .filter(|&i| beings.age_days[i] >= ADULT_AGE_DAYS)
                 })
                 .collect::<Vec<_>>()
                 .iter()
@@ -1560,8 +1568,8 @@ impl FaithSystem {
                         break;
                     }
                     let id = beings.ids[i];
-                    let age = beings.age_days[i] / DAYS_PER_YEAR as f32;
-                    if !(18.0..=45.0).contains(&age)
+                    let age = beings.age_days[i];
+                    if !(ADULT_AGE_DAYS..=FERTILE_MAX_AGE_DAYS).contains(&age)
                         || beings.health[i] < 0.45
                         || beings.energy[i] < 0.25
                     {
@@ -1576,8 +1584,8 @@ impl FaithSystem {
                     if beings.tribe_id[pi] != Some(tribe.id) {
                         continue;
                     }
-                    let partner_age = beings.age_days[pi] / DAYS_PER_YEAR as f32;
-                    if !(18.0..=55.0).contains(&partner_age) {
+                    let partner_age = beings.age_days[pi];
+                    if !(ADULT_AGE_DAYS..=FERTILE_MAX_AGE_DAYS).contains(&partner_age) {
                         continue;
                     }
                     if !beings.pregnancies.can_conceive(id, Some(partner), now_day) {
@@ -1894,7 +1902,7 @@ impl FaithSystem {
             return None;
         }
         let members = Self::tick_members(target_tribe, beings);
-        let founder = self.pick_founder(beings, &members, 14.0 * DAYS_PER_YEAR as f32)?;
+        let founder = self.pick_founder(beings, &members, ADULT_AGE_DAYS)?;
         let founder_id = beings.ids[founder];
         let founder_name = beings.names[founder].clone();
         let extra = 1 + (members.len() / 16).min(2);
@@ -2250,7 +2258,7 @@ mod tests {
             b.tribe_id[i] = Some(tribe.id);
             b.x[i] = tribe.center_x;
             b.y[i] = tribe.center_y;
-            b.age_days[i] = 22.0 * 365.25;
+            b.age_days[i] = 22.0;
             b.morale[i] = 0.50;
             b.health[i] = 1.0;
             b.energy[i] = 1.0;
