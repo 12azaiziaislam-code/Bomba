@@ -17,6 +17,11 @@
 //! (v4-v6 omit the weather/knowledge tail; v1-v7 omit the v8 systems tail;
 //! v1-v8 omit every v9 tail block; v1-v9 omit the v10 persistence tail.)
 //!
+//! v15 packs the nine dynamic `f32` planet layers and the `u8` road layers
+//! (Paeth bit-delta varints or repeated-word RLE, PackBits for bytes). The
+//! encoding is lossless: a v15 load restores every layer bit-for-bit. v1-v14
+//! keep the original raw layout and remain readable.
+//!
 //! Every collection is bounded on read. A corrupt, truncated or future-version
 //! file returns `io::Error` instead of panicking.
 //!
@@ -190,8 +195,13 @@ pub const WORLD_MAGIC: &[u8; 8] = b"GENWRLD1";
 /// firm input bottlenecks/losses, route risk/tariffs/margins, war formations,
 /// fronts, sieges and peace terms, and appends emergent faith movements with
 /// their real adherents after the courtship tail. Older files start with no
-/// movements and no invented believers.
-pub const WORLD_VERSION: u16 = 14;
+/// movements and no invented believers. v15 packs the dynamic planet layers
+/// losslessly; v1-v14 keep the raw layer layout and load unchanged.
+pub const WORLD_VERSION: u16 = 15;
+/// First version whose planet dynamic layers use the packed payload. v15 is a
+/// compatible superset: v1-v14 keep the plain `u32 count + raw elements` rows,
+/// and the packed rows reconstruct the identical `f32` bits on load.
+const PACKED_PLANET_VERSION: u16 = 15;
 const MIN_WORLD_VERSION: u16 = 1;
 /// First version whose fauna rows carry separate health, hunger, sex, herd,
 /// disease and the carrion tail.
@@ -530,25 +540,13 @@ impl<R: Read> Dec<R> {
         let _ = what;
         Ok(v)
     }
-    fn f32_exact(&mut self, expected: usize, what: &str) -> std::io::Result<Vec<f32>> {
-        let n = self.count(expected)?;
-        if n != expected {
-            return Err(invalid(what));
-        }
-        let mut v = Vec::with_capacity(n);
-        for _ in 0..n {
-            v.push(self.f32()?);
-        }
-        Ok(v)
-    }
-    fn u8_exact(&mut self, expected: usize, what: &str) -> std::io::Result<Vec<u8>> {
-        let n = self.count(expected)?;
-        if n != expected {
-            return Err(invalid(what));
-        }
+    fn bytes_vec(&mut self, n: usize) -> std::io::Result<Vec<u8>> {
         let mut v = vec![0u8; n];
         self.r.read_exact(&mut v)?;
         Ok(v)
+    }
+    fn bytes_exact(&mut self, expected: usize) -> std::io::Result<Vec<u8>> {
+        self.bytes_vec(expected)
     }
 }
 
@@ -928,37 +926,40 @@ fn write_planet<W: Write>(e: &mut Enc<W>, sim: &Simulation, version: u16) -> std
     if sim.planet.temp.len() != expected
         || sim.planet.biomass.len() != expected
         || sim.planet.moisture.len() != expected
+        || sim.planet.ore.len() != expected
+        || sim.planet.rainfall.len() != expected
+        || sim.planet.soil_moisture.len() != expected
+        || sim.planet.soil_fertility.len() != expected
+        || sim.planet.standing_water.len() != expected
+        || sim.planet.fire.len() != expected
         || sim.planet.road.len() != expected
         || sim.planet.road_surface.len() != expected
         || sim.planet.crossing.len() != expected
-        || sim.planet.ore.len() != expected
     {
         return Err(invalid("planet layers are not grid sized"));
     }
     if sim.planet.bridges.len() > MAX_BRIDGE_SPANS {
         return Err(invalid("planet bridge span list exceeds its bound"));
     }
+    let packed = version >= PACKED_PLANET_VERSION;
     e.f64(sim.planet.total_biomass)?;
     e.f32(sim.planet.mean_surface_temp_c)?;
-    write_f32s(e, &sim.planet.temp)?;
-    write_f32s(e, &sim.planet.biomass)?;
-    write_f32s(e, &sim.planet.moisture)?;
-    write_f32s(e, &sim.planet.ore)?;
+    write_planet_f32s(e, &sim.planet.temp, packed)?;
+    write_planet_f32s(e, &sim.planet.biomass, packed)?;
+    write_planet_f32s(e, &sim.planet.moisture, packed)?;
+    write_planet_f32s(e, &sim.planet.ore, packed)?;
     // Weather-driven dynamic layers (present in current Planet).
-    write_f32s(e, &sim.planet.rainfall)?;
-    write_f32s(e, &sim.planet.soil_moisture)?;
-    write_f32s(e, &sim.planet.soil_fertility)?;
-    write_f32s(e, &sim.planet.standing_water)?;
-    write_f32s(e, &sim.planet.fire)?;
-    e.u32(sim.planet.road.len() as u32)?;
-    e.bytes(&sim.planet.road)?;
+    write_planet_f32s(e, &sim.planet.rainfall, packed)?;
+    write_planet_f32s(e, &sim.planet.soil_moisture, packed)?;
+    write_planet_f32s(e, &sim.planet.soil_fertility, packed)?;
+    write_planet_f32s(e, &sim.planet.standing_water, packed)?;
+    write_planet_f32s(e, &sim.planet.fire, packed)?;
+    write_planet_u8s(e, &sim.planet.road, packed)?;
     if version >= ROAD_SURFACE_VERSION {
-        e.u32(sim.planet.road_surface.len() as u32)?;
-        e.bytes(&sim.planet.road_surface)?;
+        write_planet_u8s(e, &sim.planet.road_surface, packed)?;
     }
     if version >= V9_VERSION {
-        e.u32(sim.planet.crossing.len() as u32)?;
-        e.bytes(&sim.planet.crossing)?;
+        write_planet_u8s(e, &sim.planet.crossing, packed)?;
         e.u32(sim.planet.bridges.len() as u32)?;
         for span in &sim.planet.bridges {
             e.f32(span.ax)?;
@@ -980,25 +981,374 @@ fn write_f32s<W: Write>(e: &mut Enc<W>, xs: &[f32]) -> std::io::Result<()> {
     Ok(())
 }
 
+// ---------------------------------------------------------------------------
+// Packed planet layers (v15)
+// ---------------------------------------------------------------------------
+//
+// The nine dynamic float layers dominate the checkpoint. v15 packs each layer
+// independently with the smallest of three lossless encodings:
+//   0 raw      - the v14 layout, kept as a safety fallback
+//   1 Paeth     - delta against the 2-D bit-pattern predictor, zigzag varint
+//   2 word RLE  - repeated f32 words (plateaus, all-zero weather/fire layers)
+// Byte layers use PackBits with a raw fallback. Every encoder is exact: the
+// reader rebuilds the original `f32` bits or bytes, so the simulation state is
+// unchanged. Corrupt runs/tags/lengths are rejected instead of panicking.
+
+const PACK_RAW: u8 = 0;
+const PACK_DELTA: u8 = 1;
+const PACK_WORD_RLE: u8 = 2;
+const BYTES_RAW: u8 = 0;
+const BYTES_RLE: u8 = 1;
+
+fn zigzag32(v: u32) -> u32 {
+    (v << 1) ^ (((v as i32) >> 31) as u32)
+}
+
+fn unzigzag32(v: u32) -> u32 {
+    (v >> 1) ^ ((v & 1).wrapping_neg())
+}
+
+fn push_varint(out: &mut Vec<u8>, mut value: u32) {
+    while value >= 0x80 {
+        out.push((value as u8) | 0x80);
+        value >>= 7;
+    }
+    out.push(value as u8);
+}
+
+fn read_varint(bytes: &[u8], pos: &mut usize) -> std::io::Result<u32> {
+    let mut value = 0u32;
+    for i in 0..5 {
+        let byte = *bytes
+            .get(*pos)
+            .ok_or_else(|| invalid("truncated varint in packed planet layer"))?;
+        *pos += 1;
+        if i == 4 && byte > 0x0f {
+            return Err(invalid("varint overflows in packed planet layer"));
+        }
+        value |= ((byte & 0x7f) as u32) << (7 * i);
+        if byte & 0x80 == 0 {
+            return Ok(value);
+        }
+    }
+    Err(invalid("varint too long in packed planet layer"))
+}
+
+fn encode_paeth(xs: &[f32]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(xs.len() * 2);
+    for (i, x) in xs.iter().enumerate() {
+        let bits = x.to_bits();
+        let xpos = i % GRID_W;
+        let pred = if xpos > 0 && i >= GRID_W {
+            xs[i - 1]
+                .to_bits()
+                .wrapping_add(xs[i - GRID_W].to_bits())
+                .wrapping_sub(xs[i - GRID_W - 1].to_bits())
+        } else if xpos > 0 {
+            xs[i - 1].to_bits()
+        } else if i >= GRID_W {
+            xs[i - GRID_W].to_bits()
+        } else {
+            0
+        };
+        push_varint(&mut out, zigzag32(bits.wrapping_sub(pred)));
+    }
+    out
+}
+
+fn decode_paeth(bytes: &[u8], count: usize) -> std::io::Result<Vec<f32>> {
+    let mut out: Vec<f32> = Vec::with_capacity(count);
+    let mut pos = 0usize;
+    for i in 0..count {
+        let diff = unzigzag32(read_varint(bytes, &mut pos)?);
+        let xpos = i % GRID_W;
+        let pred = if xpos > 0 && i >= GRID_W {
+            out[i - 1]
+                .to_bits()
+                .wrapping_add(out[i - GRID_W].to_bits())
+                .wrapping_sub(out[i - GRID_W - 1].to_bits())
+        } else if xpos > 0 {
+            out[i - 1].to_bits()
+        } else if i >= GRID_W {
+            out[i - GRID_W].to_bits()
+        } else {
+            0
+        };
+        out.push(f32::from_bits(pred.wrapping_add(diff)));
+    }
+    if pos != bytes.len() {
+        return Err(invalid("trailing bytes in packed planet layer"));
+    }
+    Ok(out)
+}
+
+fn encode_word_rle(xs: &[f32]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(xs.len() * 2);
+    let mut i = 0usize;
+    while i < xs.len() {
+        let bits = xs[i].to_bits();
+        let mut j = i + 1;
+        while j < xs.len() && xs[j].to_bits() == bits {
+            j += 1;
+        }
+        push_varint(&mut out, (j - i) as u32);
+        out.extend_from_slice(&bits.to_le_bytes());
+        i = j;
+    }
+    out
+}
+
+fn decode_word_rle(bytes: &[u8], count: usize) -> std::io::Result<Vec<f32>> {
+    let mut out = Vec::with_capacity(count);
+    let mut pos = 0usize;
+    while out.len() < count {
+        let run = read_varint(bytes, &mut pos)? as usize;
+        if run == 0 || run > count - out.len() {
+            return Err(invalid("invalid run in packed planet layer"));
+        }
+        let raw = bytes
+            .get(pos..pos + 4)
+            .ok_or_else(|| invalid("truncated run value in packed planet layer"))?;
+        pos += 4;
+        let bits = u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]);
+        out.resize(out.len() + run, f32::from_bits(bits));
+    }
+    if pos != bytes.len() {
+        return Err(invalid("trailing bytes in packed planet layer"));
+    }
+    Ok(out)
+}
+
+fn write_planet_f32s<W: Write>(
+    e: &mut Enc<W>,
+    xs: &[f32],
+    packed: bool,
+) -> std::io::Result<()> {
+    e.u32(xs.len() as u32)?;
+    if !packed {
+        for x in xs {
+            e.f32(*x)?;
+        }
+        return Ok(());
+    }
+    let delta = encode_paeth(xs);
+    let rle = encode_word_rle(xs);
+    let raw_len = xs.len() * 4;
+    if delta.len() < raw_len && delta.len() <= rle.len() {
+        e.u8(PACK_DELTA)?;
+        e.u32(delta.len() as u32)?;
+        e.bytes(&delta)
+    } else if rle.len() < raw_len {
+        e.u8(PACK_WORD_RLE)?;
+        e.u32(rle.len() as u32)?;
+        e.bytes(&rle)
+    } else {
+        e.u8(PACK_RAW)?;
+        e.u32(0)?;
+        for x in xs {
+            e.f32(*x)?;
+        }
+        Ok(())
+    }
+}
+
+fn read_planet_f32s<R: Read>(
+    d: &mut Dec<R>,
+    expected: usize,
+    packed: bool,
+    what: &str,
+) -> std::io::Result<Vec<f32>> {
+    let count = d.count(expected)?;
+    if count != expected {
+        return Err(invalid(what));
+    }
+    if !packed {
+        let mut out = Vec::with_capacity(count);
+        for _ in 0..count {
+            out.push(d.f32()?);
+        }
+        return Ok(out);
+    }
+    let mode = d.u8()?;
+    let len = d.u32()? as usize;
+    if len > expected.saturating_mul(5) {
+        return Err(invalid("packed planet layer exceeds its bound"));
+    }
+    match mode {
+        PACK_RAW => {
+            if len != 0 {
+                return Err(invalid("raw planet layer carries a payload length"));
+            }
+            let mut out = Vec::with_capacity(count);
+            for _ in 0..count {
+                out.push(d.f32()?);
+            }
+            Ok(out)
+        }
+        PACK_DELTA => {
+            let bytes = d.bytes_vec(len)?;
+            decode_paeth(&bytes, count)
+        }
+        PACK_WORD_RLE => {
+            let bytes = d.bytes_vec(len)?;
+            decode_word_rle(&bytes, count)
+        }
+        _ => Err(invalid("invalid packed planet layer mode")),
+    }
+}
+
+fn pack_bytes(xs: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(xs.len() / 2 + 8);
+    let mut i = 0usize;
+    while i < xs.len() {
+        let value = xs[i];
+        let mut run = 1usize;
+        while i + run < xs.len() && xs[i + run] == value && run < 128 {
+            run += 1;
+        }
+        if run >= 3 {
+            out.push((257 - run) as u8);
+            out.push(value);
+            i += run;
+        } else {
+            let start = i;
+            let mut j = i;
+            while j < xs.len() && j - start < 128 {
+                if j + 2 < xs.len() && xs[j] == xs[j + 1] && xs[j] == xs[j + 2] {
+                    break;
+                }
+                j += 1;
+            }
+            let len = j - start;
+            out.push((len - 1) as u8);
+            out.extend_from_slice(&xs[start..j]);
+            i = j;
+        }
+    }
+    out
+}
+
+fn unpack_bytes(bytes: &[u8], count: usize) -> std::io::Result<Vec<u8>> {
+    let mut out = Vec::with_capacity(count);
+    let mut pos = 0usize;
+    while out.len() < count {
+        let ctrl = *bytes
+            .get(pos)
+            .ok_or_else(|| invalid("truncated PackBits control in planet layer"))?;
+        pos += 1;
+        if ctrl < 128 {
+            let len = ctrl as usize + 1;
+            if out.len() + len > count || pos + len > bytes.len() {
+                return Err(invalid("invalid literal run in packed planet layer"));
+            }
+            out.extend_from_slice(&bytes[pos..pos + len]);
+            pos += len;
+        } else if ctrl > 128 {
+            let len = 257 - ctrl as usize;
+            let value = *bytes
+                .get(pos)
+                .ok_or_else(|| invalid("truncated repeat run in packed planet layer"))?;
+            pos += 1;
+            if out.len() + len > count {
+                return Err(invalid("repeat run overflows packed planet layer"));
+            }
+            out.resize(out.len() + len, value);
+        } else {
+            return Err(invalid("reserved PackBits control in planet layer"));
+        }
+    }
+    if pos != bytes.len() {
+        return Err(invalid("trailing bytes in packed planet layer"));
+    }
+    Ok(out)
+}
+
+fn write_planet_u8s<W: Write>(e: &mut Enc<W>, xs: &[u8], packed: bool) -> std::io::Result<()> {
+    e.u32(xs.len() as u32)?;
+    if !packed {
+        return e.bytes(xs);
+    }
+    let rle = pack_bytes(xs);
+    if rle.len() < xs.len() {
+        e.u8(BYTES_RLE)?;
+        e.u32(rle.len() as u32)?;
+        e.bytes(&rle)
+    } else {
+        e.u8(BYTES_RAW)?;
+        e.u32(0)?;
+        e.bytes(xs)
+    }
+}
+
+fn read_planet_u8s<R: Read>(
+    d: &mut Dec<R>,
+    expected: usize,
+    packed: bool,
+    what: &str,
+) -> std::io::Result<Vec<u8>> {
+    let count = d.count(expected)?;
+    if count != expected {
+        return Err(invalid(what));
+    }
+    if !packed {
+        return d.bytes_exact(count);
+    }
+    let mode = d.u8()?;
+    let len = d.u32()? as usize;
+    if len > expected.saturating_mul(2) {
+        return Err(invalid("packed byte planet layer exceeds its bound"));
+    }
+    match mode {
+        BYTES_RAW => {
+            if len != 0 {
+                return Err(invalid("raw byte planet layer carries a payload length"));
+            }
+            d.bytes_exact(count)
+        }
+        BYTES_RLE => {
+            let bytes = d.bytes_vec(len)?;
+            unpack_bytes(&bytes, count)
+        }
+        _ => Err(invalid("invalid packed byte planet layer mode")),
+    }
+}
+
 fn read_planet<R: Read>(d: &mut Dec<R>, sim: &mut Simulation, version: u16) -> std::io::Result<()> {
     let expected = GRID_W * GRID_H;
+    let packed = version >= PACKED_PLANET_VERSION;
     sim.planet.total_biomass = d.f64()?;
     sim.planet.mean_surface_temp_c = d.f32()?;
-    sim.planet.temp = d.f32_exact(expected, "planet temperature layer size mismatch")?;
-    sim.planet.biomass = d.f32_exact(expected, "planet biomass layer size mismatch")?;
-    sim.planet.moisture = d.f32_exact(expected, "planet moisture layer size mismatch")?;
-    sim.planet.ore = d.f32_exact(expected, "planet ore layer size mismatch")?;
-    sim.planet.rainfall = d.f32_exact(expected, "planet rainfall layer size mismatch")?;
-    sim.planet.soil_moisture = d.f32_exact(expected, "planet soil moisture layer size mismatch")?;
-    sim.planet.soil_fertility =
-        d.f32_exact(expected, "planet soil fertility layer size mismatch")?;
-    sim.planet.standing_water =
-        d.f32_exact(expected, "planet standing water layer size mismatch")?;
-    sim.planet.fire = d.f32_exact(expected, "planet fire layer size mismatch")?;
-    sim.planet.road = d.u8_exact(expected, "planet road layer size mismatch")?;
+    sim.planet.temp = read_planet_f32s(d, expected, packed, "planet temperature layer size mismatch")?;
+    sim.planet.biomass =
+        read_planet_f32s(d, expected, packed, "planet biomass layer size mismatch")?;
+    sim.planet.moisture =
+        read_planet_f32s(d, expected, packed, "planet moisture layer size mismatch")?;
+    sim.planet.ore = read_planet_f32s(d, expected, packed, "planet ore layer size mismatch")?;
+    sim.planet.rainfall =
+        read_planet_f32s(d, expected, packed, "planet rainfall layer size mismatch")?;
+    sim.planet.soil_moisture =
+        read_planet_f32s(d, expected, packed, "planet soil moisture layer size mismatch")?;
+    sim.planet.soil_fertility = read_planet_f32s(
+        d,
+        expected,
+        packed,
+        "planet soil fertility layer size mismatch",
+    )?;
+    sim.planet.standing_water = read_planet_f32s(
+        d,
+        expected,
+        packed,
+        "planet standing water layer size mismatch",
+    )?;
+    sim.planet.fire = read_planet_f32s(d, expected, packed, "planet fire layer size mismatch")?;
+    sim.planet.road = read_planet_u8s(d, expected, packed, "planet road layer size mismatch")?;
     if version >= ROAD_SURFACE_VERSION {
-        sim.planet.road_surface =
-            d.u8_exact(expected, "planet road surface layer size mismatch")?;
+        sim.planet.road_surface = read_planet_u8s(
+            d,
+            expected,
+            packed,
+            "planet road surface layer size mismatch",
+        )?;
     } else {
         // Older saves only stored wear. Re-derive a conservative class so
         // their roads still render as something better than a bare stripe.
@@ -1021,8 +1371,12 @@ fn read_planet<R: Read>(d: &mut Dec<R>, sim: &mut Simulation, version: u16) -> s
             .collect();
     }
     if version >= V9_VERSION {
-        sim.planet.crossing =
-            d.u8_exact(expected, "planet crossing layer size mismatch")?;
+        sim.planet.crossing = read_planet_u8s(
+            d,
+            expected,
+            packed,
+            "planet crossing layer size mismatch",
+        )?;
         let count = d.u32()? as usize;
         if count > MAX_BRIDGE_SPANS {
             return Err(invalid("bridge span count exceeds its bound"));
@@ -12100,6 +12454,13 @@ mod tests {
         elapsed_days_bits: u64,
         mutation_rate_bits: u32,
         recurrent_hash: u64,
+        economy_goods_bits: u32,
+        economy_taxes: i64,
+        war_battles: u64,
+        war_deaths: u64,
+        faith_movements: usize,
+        faith_conversions: u64,
+        faith_festivals: u64,
     }
 
     fn save_fingerprint(sim: &Simulation) -> SaveFingerprint {
@@ -12123,6 +12484,13 @@ mod tests {
                 .map(|genome| genome.mutation_rate.to_bits())
                 .unwrap_or(0),
             recurrent_hash,
+            economy_goods_bits: sim.civ.economy.stats.goods_crafted.to_bits(),
+            economy_taxes: sim.civ.economy.stats.taxes_collected,
+            war_battles: sim.conflict.total_battles,
+            war_deaths: sim.conflict.total_combat_deaths,
+            faith_movements: sim.civ.faith.movements.len(),
+            faith_conversions: sim.civ.faith.total_conversions,
+            faith_festivals: sim.civ.faith.total_festivals,
         }
     }
 
@@ -12530,6 +12898,202 @@ mod tests {
         let _ = std::fs::remove_file(&second);
     }
 
+    fn assert_f32_layers_equal(label: &str, before: &[f32], after: &[f32]) {
+        assert_eq!(before.len(), after.len(), "{label} length");
+        for (i, (a, b)) in before.iter().zip(after).enumerate() {
+            assert_eq!(a.to_bits(), b.to_bits(), "{label} differs at {i}");
+        }
+    }
+
+    fn assert_planet_layers_equal(before: &crate::sim::planet::Planet, after: &crate::sim::planet::Planet) {
+        assert_eq!(before.total_biomass.to_bits(), after.total_biomass.to_bits());
+        assert_eq!(
+            before.mean_surface_temp_c.to_bits(),
+            after.mean_surface_temp_c.to_bits()
+        );
+        assert_f32_layers_equal("temp", &before.temp, &after.temp);
+        assert_f32_layers_equal("biomass", &before.biomass, &after.biomass);
+        assert_f32_layers_equal("moisture", &before.moisture, &after.moisture);
+        assert_f32_layers_equal("ore", &before.ore, &after.ore);
+        assert_f32_layers_equal("rainfall", &before.rainfall, &after.rainfall);
+        assert_f32_layers_equal("soil_moisture", &before.soil_moisture, &after.soil_moisture);
+        assert_f32_layers_equal("soil_fertility", &before.soil_fertility, &after.soil_fertility);
+        assert_f32_layers_equal("standing_water", &before.standing_water, &after.standing_water);
+        assert_f32_layers_equal("fire", &before.fire, &after.fire);
+        assert_eq!(before.road, after.road, "road layer");
+        assert_eq!(before.road_surface, after.road_surface, "road surface layer");
+        assert_eq!(before.crossing, after.crossing, "crossing layer");
+    }
+
+    #[test]
+    fn save_packed_planet_codec_roundtrips_arbitrary_bits() {
+        use rand::Rng;
+        let mut rng = StdRng::seed_from_u64(0xC0DE_1515);
+        let len = GRID_W * 3 + 17;
+        let mut xs = Vec::with_capacity(len);
+        for _ in 0..len {
+            xs.push(f32::from_bits(rng.gen()));
+        }
+        // Include constants, signed zero and non-finite bit patterns, which a
+        // real planet can contain after a corrupt-but-accepted hazard edit.
+        for (i, v) in xs.iter_mut().enumerate() {
+            if i % 97 == 0 {
+                *v = f32::from_bits(0x7fc0_0001);
+            } else if i % 89 == 0 {
+                *v = -0.0;
+            } else if i % 83 == 0 {
+                *v = 0.0;
+            } else if i % 79 == 0 {
+                *v = 12.5;
+            }
+        }
+
+        let delta = encode_paeth(&xs);
+        let decoded = decode_paeth(&delta, xs.len()).expect("decode Paeth");
+        assert_eq!(decoded.len(), xs.len());
+        for (i, (a, b)) in xs.iter().zip(&decoded).enumerate() {
+            assert_eq!(a.to_bits(), b.to_bits(), "Paeth bit {i}");
+        }
+
+        let rle = encode_word_rle(&xs);
+        let decoded = decode_word_rle(&rle, xs.len()).expect("decode word RLE");
+        for (i, (a, b)) in xs.iter().zip(&decoded).enumerate() {
+            assert_eq!(a.to_bits(), b.to_bits(), "RLE bit {i}");
+        }
+
+        let bytes: Vec<u8> = (0..len).map(|i| (i * 37 + 11) as u8).collect();
+        let packed = pack_bytes(&bytes);
+        let unpacked = unpack_bytes(&packed, bytes.len()).expect("decode PackBits");
+        assert_eq!(unpacked, bytes);
+
+        // Truncated and invalid streams are rejected, never panicked.
+        assert!(decode_paeth(&delta[..delta.len() / 2], xs.len()).is_err());
+        assert!(decode_word_rle(&[0u8; 3], xs.len()).is_err());
+        assert!(unpack_bytes(&[128u8], bytes.len()).is_err());
+    }
+
+    #[test]
+    fn save_v15_planet_layers_roundtrip_bit_exactly() {
+        let path = temp_path("v15_planet_bits");
+        let mut sim = sample_sim();
+        sim.planet.temp[0] = -12.345;
+        sim.planet.temp[GRID_W * 5 + 7] = 44.125;
+        sim.planet.biomass[7] = 0.625;
+        sim.planet.moisture[8] = 0.125;
+        sim.planet.ore[9] = 0.375;
+        sim.planet.rainfall[10] = 0.875;
+        sim.planet.soil_moisture[11] = 0.3;
+        sim.planet.soil_fertility[12] = 0.9;
+        sim.planet.standing_water[13] = 0.45;
+        sim.planet.fire[14] = 0.55;
+        sim.planet.road[15] = 77;
+        sim.planet.road_surface[15] = 3;
+        sim.planet.crossing[15] = 2;
+        sim.planet.total_biomass = 12_345.678;
+        sim.planet.mean_surface_temp_c = -3.25;
+
+        save_world(&path, &sim).expect("save v15 world");
+        let loaded = Simulation::load_world(&path).expect("load v15 world");
+        assert_planet_layers_equal(&sim.planet, &loaded.planet);
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn save_v14_plain_planet_and_v15_packed_planet_load_identically() {
+        let old_path = temp_path("v14_plain_planet");
+        let new_path = temp_path("v15_packed_planet");
+        let sim = sample_sim();
+        write_world(&old_path, &sim, 14).expect("save v14 world");
+        save_world(&new_path, &sim).expect("save v15 world");
+
+        let old = Simulation::load_world(&old_path).expect("load v14 world");
+        let new = Simulation::load_world(&new_path).expect("load v15 world");
+        assert_planet_layers_equal(&old.planet, &new.planet);
+        assert_eq!(save_fingerprint(&old), save_fingerprint(&new));
+
+        let old_size = std::fs::metadata(&old_path).expect("v14 metadata").len();
+        let new_size = std::fs::metadata(&new_path).expect("v15 metadata").len();
+        assert!(
+            new_size < old_size,
+            "packed v15 checkpoint should be smaller: v14={old_size} v15={new_size}"
+        );
+
+        let _ = std::fs::remove_file(&old_path);
+        let _ = std::fs::remove_file(&new_path);
+    }
+
+    #[test]
+    fn save_v15_reload_is_byte_identical() {
+        let first = temp_path("v15_byte_identical_a");
+        let second = temp_path("v15_byte_identical_b");
+        let sim = sample_sim();
+        save_world(&first, &sim).expect("save v15 world");
+        let loaded = Simulation::load_world(&first).expect("load v15 world");
+        save_world(&second, &loaded).expect("save reloaded v15 world");
+        let a = std::fs::read(&first).expect("read first checkpoint");
+        let b = std::fs::read(&second).expect("read second checkpoint");
+        assert_eq!(a.len(), b.len(), "reload changed checkpoint length");
+        assert!(a == b, "save -> load -> save must be byte-identical");
+
+        let _ = std::fs::remove_file(&first);
+        let _ = std::fs::remove_file(&second);
+    }
+
+    #[test]
+    fn save_v15_rejects_corrupt_packed_planet_mode_and_length() {
+        let path = temp_path("v15_corrupt_packed");
+        let sim = sample_sim();
+        save_world(&path, &sim).expect("save v15 world");
+        let seed = read_world_seed(&path).expect("read seed");
+        let bytes = std::fs::read(&path).expect("read checkpoint");
+
+        let mut cursor = std::io::Cursor::new(bytes.as_slice());
+        let planet_start = {
+            let mut d = Dec { r: &mut cursor };
+            let mut magic = [0u8; 8];
+            d.r.read_exact(&mut magic).expect("magic");
+            assert_eq!(&magic, WORLD_MAGIC);
+            assert_eq!(d.u16().expect("version"), WORLD_VERSION);
+            let saved_seed = d.u64().expect("seed");
+            assert_eq!(saved_seed, seed);
+            let mut fresh = Simulation::new_fresh(seed);
+            read_header(&mut d, &mut fresh, saved_seed).expect("header");
+            read_history(&mut d, &mut fresh).expect("history");
+            read_solar(&mut d, &mut fresh).expect("solar");
+            let start = d.r.position() as usize;
+            assert_eq!(
+                u32::from_le_bytes(bytes[start + 12..start + 16].try_into().unwrap()) as usize,
+                GRID_W * GRID_H
+            );
+            start
+        };
+
+        let bad_mode = temp_path("v15_bad_mode");
+        let mut corrupt = bytes.clone();
+        corrupt[planet_start + 16] = 0xff;
+        std::fs::write(&bad_mode, &corrupt).expect("write bad mode");
+        let mut dest = Simulation::new_fresh(seed);
+        assert!(
+            load_world(&bad_mode, &mut dest).is_err(),
+            "invalid packed layer mode must be rejected"
+        );
+
+        let bad_len = temp_path("v15_bad_len");
+        let mut corrupt = bytes.clone();
+        corrupt[planet_start + 17..planet_start + 21].copy_from_slice(&u32::MAX.to_le_bytes());
+        std::fs::write(&bad_len, &corrupt).expect("write bad length");
+        let mut dest = Simulation::new_fresh(seed);
+        assert!(
+            load_world(&bad_len, &mut dest).is_err(),
+            "oversized packed layer payload must be rejected"
+        );
+
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(&bad_mode);
+        let _ = std::fs::remove_file(&bad_len);
+    }
+
     #[test]
     #[ignore = "save/load benchmark; run via scripts/save_bench.ps1 in release mode"]
     fn save_bench_v12_roundtrip_reports_cost() {
@@ -12607,5 +13171,124 @@ mod tests {
                 mb
             );
         }
+    }
+
+    /// v15 size/load benchmark at the real 2,500-citizen scale.
+    #[test]
+    #[ignore = "2,500-citizen v15 save benchmark; run in release with --ignored"]
+    fn save_bench_v15_2500_roundtrip_reports_cost() {
+        const ROUNDS: usize = 3;
+        const SEED: u64 = 1;
+        let mut sim = crate::sim::perf_2500::build_perf_world(SEED);
+        ensure_recurrent_brain(&mut sim);
+        let baseline = save_fingerprint(&sim);
+        assert!(
+            baseline.population >= 2_000,
+            "benchmark world only has {} citizens",
+            baseline.population
+        );
+
+        // The v14 writer is the genuine pre-v15 layout: raw f32/u8 planet
+        // layers. Measuring it in the same process gives a direct before/after.
+        let legacy = temp_path("bench_v15_legacy14");
+        let start = std::time::Instant::now();
+        write_world(&legacy, &sim, 14).expect("save legacy v14 benchmark");
+        let legacy_save_ms = start.elapsed().as_secs_f64() * 1_000.0;
+        let legacy_size = std::fs::metadata(&legacy).expect("legacy metadata").len();
+        let start = std::time::Instant::now();
+        let legacy_loaded = Simulation::load_world(&legacy).expect("load legacy v14 benchmark");
+        let legacy_load_ms = start.elapsed().as_secs_f64() * 1_000.0;
+        assert_eq!(
+            save_fingerprint(&legacy_loaded),
+            baseline,
+            "legacy v14 benchmark drifted"
+        );
+        let _ = std::fs::remove_file(&legacy);
+
+        // Section sizes, measured with the real writers into a byte sink.
+        fn block_len(
+            mut write: impl FnMut(&mut Enc<&mut Vec<u8>>) -> std::io::Result<()>,
+        ) -> usize {
+            let mut buf = Vec::new();
+            {
+                let mut e = Enc { w: &mut buf };
+                write(&mut e).expect("measure world block");
+            }
+            buf.len()
+        }
+        let planet_v14 = block_len(|e| write_planet(e, &sim, 14));
+        let planet_v15 = block_len(|e| write_planet(e, &sim, 15));
+        let beings_block = block_len(|e| write_beings(e, &sim.beings, 15));
+        let civ_block = block_len(|e| write_civ(e, &sim, 15));
+        let mut genome_block = 0usize;
+        let mut brain_block = 0usize;
+        for i in 0..sim.beings.len() {
+            genome_block += block_len(|e| write_genome(e, &sim.beings.genome[i], 15));
+            brain_block += block_len(|e| write_brain(e, &sim.beings.brains[i], 15));
+        }
+
+        let mut save_ms = Vec::with_capacity(ROUNDS);
+        let mut load_ms = Vec::with_capacity(ROUNDS);
+        let mut sizes = Vec::with_capacity(ROUNDS);
+        for round in 0..ROUNDS {
+            let path = temp_path(&format!("bench_v15_2500_{round}"));
+            let start = std::time::Instant::now();
+            sim.save_world(&path).expect("benchmark v15 save");
+            save_ms.push(start.elapsed().as_secs_f64() * 1_000.0);
+            sizes.push(std::fs::metadata(&path).expect("metadata").len());
+
+            let start = std::time::Instant::now();
+            let loaded = Simulation::load_world(&path).expect("benchmark v15 load");
+            load_ms.push(start.elapsed().as_secs_f64() * 1_000.0);
+            assert_eq!(
+                save_fingerprint(&loaded),
+                baseline,
+                "v15 round {round} drifted across save/load"
+            );
+            sim = loaded;
+            let _ = std::fs::remove_file(&path);
+        }
+        let min_size = *sizes.iter().min().expect("v15 size");
+        let max_size = *sizes.iter().max().expect("v15 size");
+        assert!(
+            max_size - min_size <= 1_024,
+            "v15 checkpoint size drifted between rounds: {sizes:?}"
+        );
+
+        let mb = sizes[0] as f64 / (1024.0 * 1024.0);
+        let legacy_mb = legacy_size as f64 / (1024.0 * 1024.0);
+        let reduction = 100.0 * (1.0 - sizes[0] as f64 / legacy_size as f64);
+        println!(
+            "save_bench_v15: seed={SEED} pop={} neat={} rnn={} days={:.2} mutation={:.4} rnn_hash=0x{:016x}",
+            baseline.population,
+            baseline.neat,
+            baseline.recurrent,
+            f64::from_bits(baseline.elapsed_days_bits),
+            f32::from_bits(baseline.mutation_rate_bits),
+            baseline.recurrent_hash
+        );
+        println!(
+            "save_bench_v15: v14 size_mb={legacy_mb:.2} save_ms={legacy_save_ms:.2} load_ms={legacy_load_ms:.2} | v15 size_mb={mb:.2} save_ms min={:.2} median={:.2} max={:.2} | load_ms min={:.2} median={:.2} max={:.2} | reduction={reduction:.1}%",
+            save_ms.iter().copied().fold(f64::INFINITY, f64::min),
+            median(save_ms.clone()),
+            save_ms.iter().copied().fold(f64::NEG_INFINITY, f64::max),
+            load_ms.iter().copied().fold(f64::INFINITY, f64::min),
+            median(load_ms.clone()),
+            load_ms.iter().copied().fold(f64::NEG_INFINITY, f64::max)
+        );
+        println!(
+            "save_bench_v15: blocks_mb planet_v14={:.2} planet_v15={:.2} beings={:.2} (genomes={:.3} brains={:.2}) civ={:.2}",
+            planet_v14 as f64 / (1024.0 * 1024.0),
+            planet_v15 as f64 / (1024.0 * 1024.0),
+            beings_block as f64 / (1024.0 * 1024.0),
+            genome_block as f64 / (1024.0 * 1024.0),
+            brain_block as f64 / (1024.0 * 1024.0),
+            civ_block as f64 / (1024.0 * 1024.0),
+        );
+        assert!(
+            sizes[0] * 4 <= legacy_size * 3,
+            "v15 must save at least 25%: v14={legacy_size} v15={}",
+            sizes[0]
+        );
     }
 }

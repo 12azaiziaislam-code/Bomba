@@ -1,4 +1,54 @@
-# Save/load benchmark (world format v12)
+# Save/load benchmark (world format v15)
+
+The current v15 checkpoint packs the nine dynamic `f32` planet layers and the
+three `u8` road layers. A 2,500-citizen world is 35.5% smaller and loads 12%
+faster than the identical v14 state, with every planet bit and every persisted
+simulation field reproduced exactly. The v12 measurements below are kept as
+the historical baseline for the format that preceded the packing work.
+
+## v15 packed planet layers (2,500 citizens)
+
+The ignored test
+`sim::world_save::tests::save_bench_v15_2500_roundtrip_reports_cost` builds a
+real 2,500-citizen world through `perf_2500::build_perf_world(1)`, saves the
+same live state once with the genuine v14 writer (raw layer layout) and three
+times with the v15 writer, then loads each file into `Simulation::load_world`
+and compares the full save fingerprint.
+
+Environment: AMD Ryzen 7 5800H, 15.4 GiB RAM, Windows, `rustc 1.95.0`,
+`cargo test --release`, target directory `w_save_compact_target`, 2026-11-30.
+
+| format | pop | NEAT | RNN | days | size MB | save ms | load ms |
+| :----- | --: | ---: | --: | ---: | ------: | ------: | ------: |
+| v14 raw layers | 2500 | 1289 | 1211 | 66.72 | 50.51 | 71.87 | 229.44 |
+| v15 packed layers | 2500 | 1289 | 1211 | 66.72 | 32.60 | 96.63 | 201.36 |
+
+Size: **-35.5%**. Load: **-12.2%**. The save-time increase is the one-off cost
+of testing the delta and run-length encodings per layer. A second warm-cache
+run measured v14 85.91 ms save / 242.19 ms load and v15 101.89 ms / 207.89 ms
+(-14.1%), so the load win is stable within normal run-to-run variance.
+
+Section sizes measured with the real writers into a byte sink:
+
+| block | v14 MB | v15 MB |
+| :---- | -----: | -----: |
+| planet dynamic layers | 30.47 | 12.56 |
+| beings (incl. genomes + brains) | 17.12 | 17.12 |
+| - genomes | 0.081 | 0.081 |
+| - brains (NEAT + RNN state) | 11.19 | 11.19 |
+| civilization remainder | 0.01 | 0.01 |
+
+The planet block is exactly 58.8% smaller. Per-citizen data is unchanged; it is
+already dominated by the learned RNN arrays and is the next compression target
+if a future wave needs a smaller checkpoint rather than a faster load.
+
+Run it with:
+
+```powershell
+cargo test --release --bin genesis_sim save_bench_v15_2500_roundtrip_reports_cost -- --ignored --nocapture --test-threads=1
+```
+
+## v12 baseline (historical)
 
 The v12 checkpoint adds the heritable mutation-rate gene (v12) on top of the
 v11 recurrent brain state. This page records its measured cost and the
@@ -99,6 +149,15 @@ All are in `src/sim/world_save.rs` and run in release with the command above:
   `io::Error`; no panic.
 - `save_file_size_stays_bounded_and_is_stable` - a real checkpoint is >1 KiB and
   <64 MiB, and saving a loaded world produces exactly the same byte size.
+- `save_v15_planet_layers_roundtrip_bit_exactly` - all nine `f32` layers and
+  the road/road-surface/crossing bytes compare by raw bits after a v15 load.
+- `save_v14_plain_planet_and_v15_packed_planet_load_identically` - a genuine
+  v14 raw-layer file still loads, and it matches the packed v15 file's planet
+  bits and full save fingerprint.
+- `save_v15_reload_is_byte_identical` - v15 save -> load -> save produces the
+  same file bytes.
+- `save_v15_rejects_corrupt_packed_planet_mode_and_length` - an invalid packed
+  layer tag and an oversized encoded length both return `io::Error`.
 
 ## Backward compatibility
 
@@ -112,6 +171,12 @@ helper:
   recurrent genome hash are preserved; all genomes receive the neutral
   `mutation_rate = 0.20`; the loaded world advances.
 - **v12**: the stored mutation gene is read back bit-for-bit.
+- **v14**: the raw planet layer rows (`u32 count + f32/u8 payload`) are still
+  read by the same version branch that predates packing; loading a v14 file and
+  the equivalent v15 file yields identical planet bits and save fingerprints.
+- **v15**: packed planet layers (Paeth bit-delta varints, repeated-word RLE,
+  PackBits) reconstruct the exact original `f32` bits and bytes. No other
+  section changed layout, so v15 is a strict superset of v14.
 
 No save-format change was required and no correctness bug was found. The
 benchmark itself is `#[ignore]` so CI does not pay the one-minute cost.
