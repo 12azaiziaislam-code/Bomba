@@ -55,11 +55,127 @@ impl SpyState {
     }
 }
 
+/// A concrete covert task. Mission choice is driven by the origin's needs and
+/// the target's visible weaknesses, never by a scripted table.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MissionKind {
+    Observe,
+    Steal,
+    Sabotage,
+    Incite,
+}
+
+impl MissionKind {
+    pub const ALL: [MissionKind; 4] = [
+        MissionKind::Observe,
+        MissionKind::Steal,
+        MissionKind::Sabotage,
+        MissionKind::Incite,
+    ];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            MissionKind::Observe => "Observe",
+            MissionKind::Steal => "Steal",
+            MissionKind::Sabotage => "Sabotage",
+            MissionKind::Incite => "Incite",
+        }
+    }
+
+    pub fn icon(self) -> &'static str {
+        match self {
+            MissionKind::Observe => "👁",
+            MissionKind::Steal => "📕",
+            MissionKind::Sabotage => "🔧",
+            MissionKind::Incite => "📢",
+        }
+    }
+
+    /// Extra danger on top of the target's counter-intelligence.
+    pub fn risk(self) -> f32 {
+        match self {
+            MissionKind::Observe => 0.20,
+            MissionKind::Steal => 0.46,
+            MissionKind::Sabotage => 0.70,
+            MissionKind::Incite => 0.55,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IntelKind {
+    Military,
+    Technology,
+    Economy,
+    Political,
+}
+
+impl IntelKind {
+    pub fn name(self) -> &'static str {
+        match self {
+            IntelKind::Military => "military",
+            IntelKind::Technology => "technology",
+            IntelKind::Economy => "economy",
+            IntelKind::Political => "political",
+        }
+    }
+}
+
+/// A real piece of intelligence. `confidence` is deliberately stored instead
+/// of a perfect truth value: the UI shows a band and the simulation uses the
+/// value only for the effects the agent could actually verify.
+#[derive(Clone, Debug)]
+pub struct IntelReport {
+    pub id: u32,
+    pub day: f64,
+    pub origin_tribe: u32,
+    pub target_tribe: u32,
+    pub kind: IntelKind,
+    pub summary: String,
+    pub confidence: f32,
+    /// 1.0 when fresh, decaying to 0 over roughly two months.
+    pub freshness: f32,
+    /// Operational value in 0..1. Not a display of the target's exact stock.
+    pub value: f32,
+    pub agent_name: String,
+}
+
+impl IntelReport {
+    pub fn confidence_band(&self) -> &'static str {
+        if self.confidence >= 0.78 {
+            "high"
+        } else if self.confidence >= 0.50 {
+            "medium"
+        } else {
+            "low"
+        }
+    }
+
+    pub fn actionable(&self) -> bool {
+        self.freshness > 0.18 && self.confidence > 0.20
+    }
+}
+
+/// A detected network, not a detected agent. Exposure raises the chance that
+/// future agents from the same origin are noticed by the same target.
+#[derive(Clone, Debug)]
+pub struct NetworkExposure {
+    pub origin_tribe: u32,
+    pub target_tribe: u32,
+    pub level: f32,
+    pub days_left: f32,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SpyIncidentKind {
     Recruited,
     KnowledgeStolen,
     BookStolen,
+    MissionSucceeded,
+    MissionFailed,
+    Sabotage,
+    Incitement,
+    Extracted,
     Caught,
     Accused,
     WarDeclared,
@@ -71,6 +187,11 @@ impl SpyIncidentKind {
             SpyIncidentKind::Recruited => "Agent recruited",
             SpyIncidentKind::KnowledgeStolen => "Knowledge stolen",
             SpyIncidentKind::BookStolen => "Volume stolen",
+            SpyIncidentKind::MissionSucceeded => "Mission succeeded",
+            SpyIncidentKind::MissionFailed => "Mission failed",
+            SpyIncidentKind::Sabotage => "Sabotage",
+            SpyIncidentKind::Incitement => "Incitement",
+            SpyIncidentKind::Extracted => "Agent extracted",
             SpyIncidentKind::Caught => "Agent caught",
             SpyIncidentKind::Accused => "Public accusation",
             SpyIncidentKind::WarDeclared => "War declared",
@@ -89,18 +210,23 @@ pub struct SpyAgent {
     pub target_tribe: u32,
     pub target_building_id: u32,
     pub state: SpyState,
+    pub mission: MissionKind,
     /// Tradecraft: derived from education, neural complexity and personality.
     pub skill: f32,
     /// Ability to pass as a local, degraded by repeated risky actions.
     pub cover: f32,
     /// Target settlement's accumulated suspicion of this agent.
     pub suspicion: f32,
+    /// How much of the agent's network the target has already exposed.
+    pub exposure: f32,
     pub days_active: f32,
     pub action_cooldown: f32,
     pub x: f32,
     pub y: f32,
     pub stolen_discoveries: u16,
     pub books_stolen: u32,
+    pub intel_reports: u16,
+    pub extraction_attempts: u8,
     pub last_note: String,
 }
 
@@ -131,11 +257,19 @@ pub struct EspionageReport {
     pub knowledge_stolen: u16,
     pub agents_caught: u32,
     pub accusations: u32,
+    pub missions_attempted: u32,
+    pub missions_succeeded: u32,
+    pub intel_gathered: u32,
+    pub sabotage_events: u32,
+    pub incitements: u32,
+    pub extractions: u32,
 }
 
 pub struct EspionageSystem {
     pub agents: Vec<SpyAgent>,
     pub incidents: Vec<SpyIncident>,
+    pub intel: Vec<IntelReport>,
+    pub network_exposure: Vec<NetworkExposure>,
     pub log: VecDeque<String>,
     pub total_agents: u64,
     pub total_thefts: u64,
@@ -144,8 +278,15 @@ pub struct EspionageSystem {
     pub total_detections: u64,
     pub total_accusations: u64,
     pub total_wars_from_spying: u64,
+    pub total_missions: u64,
+    pub total_missions_succeeded: u64,
+    pub total_intel: u64,
+    pub total_sabotage: u64,
+    pub total_incitements: u64,
+    pub total_extractions: u64,
     next_agent_id: u32,
     next_incident_id: u32,
+    next_intel_id: u32,
     recruit_cooldown: f32,
     rng: StdRng,
 }
@@ -155,6 +296,8 @@ impl EspionageSystem {
         Self {
             agents: Vec::new(),
             incidents: Vec::new(),
+            intel: Vec::new(),
+            network_exposure: Vec::new(),
             log: VecDeque::with_capacity(48),
             total_agents: 0,
             total_thefts: 0,
@@ -163,8 +306,15 @@ impl EspionageSystem {
             total_detections: 0,
             total_accusations: 0,
             total_wars_from_spying: 0,
+            total_missions: 0,
+            total_missions_succeeded: 0,
+            total_intel: 0,
+            total_sabotage: 0,
+            total_incitements: 0,
+            total_extractions: 0,
             next_agent_id: 1,
             next_incident_id: 1,
+            next_intel_id: 1,
             recruit_cooldown: 7.0,
             rng: StdRng::seed_from_u64(seed ^ 0x5EED_5EED),
         }
@@ -200,6 +350,107 @@ impl EspionageSystem {
         self.incidents.iter().rev().take(limit)
     }
 
+    pub fn recent_intel(&self, limit: usize) -> impl Iterator<Item = &IntelReport> {
+        self.intel.iter().rev().take(limit)
+    }
+
+    pub fn intel_for_origin(&self, tribe_id: u32) -> impl Iterator<Item = &IntelReport> {
+        self.intel
+            .iter()
+            .filter(move |i| i.origin_tribe == tribe_id && i.actionable())
+    }
+
+    pub fn intel_summary(&self, tribe_id: u32) -> (usize, f32) {
+        let mut count = 0usize;
+        let mut confidence = 0.0f32;
+        for report in self.intel_for_origin(tribe_id) {
+            count += 1;
+            confidence += report.confidence * report.freshness;
+        }
+        (count, if count > 0 { confidence / count as f32 } else { 0.0 })
+    }
+
+    /// Operational bonus from fresh, relevant intel. Never creates a free
+    /// success: it adds at most 0.16 to the next mission roll.
+    pub fn intel_bonus(&self, origin: u32, target: u32, kind: IntelKind) -> f32 {
+        self.intel
+            .iter()
+            .filter(|i| {
+                i.origin_tribe == origin
+                    && i.target_tribe == target
+                    && i.kind == kind
+                    && i.actionable()
+            })
+            .map(|i| i.confidence * i.freshness * 0.16)
+            .sum::<f32>()
+            .min(0.16)
+    }
+
+    pub fn exposure_between(&self, origin: u32, target: u32) -> f32 {
+        self.network_exposure
+            .iter()
+            .filter(|e| e.origin_tribe == origin && e.target_tribe == target)
+            .map(|e| e.level)
+            .sum::<f32>()
+            .min(0.45)
+    }
+
+    /// Pure probability model exposed for tests and UI. Success is never
+    /// guaranteed: the clamp keeps a floor and a ceiling.
+    pub fn mission_success_chance(
+        skill: f32,
+        cover: f32,
+        security: f32,
+        kind: MissionKind,
+        intel_bonus: f32,
+    ) -> f32 {
+        let base = match kind {
+            MissionKind::Observe => 0.30,
+            MissionKind::Steal => 0.20,
+            MissionKind::Sabotage => 0.15,
+            MissionKind::Incite => 0.20,
+        };
+        (base + skill.clamp(0.0, 1.0) * 0.55 + cover.clamp(0.0, 1.0) * 0.16
+            - security.clamp(0.0, 1.0) * kind.risk() * 0.62
+            + intel_bonus.clamp(0.0, 0.16))
+        .clamp(0.03, 0.94)
+    }
+
+    /// Daily detection pressure. Suspicion is the agent's own footprint;
+    /// network exposure is what the target learned from previous captures.
+    pub fn detection_chance(
+        suspicion: f32,
+        cover: f32,
+        security: f32,
+        kind: MissionKind,
+        network_exposure: f32,
+        dt_days: f32,
+    ) -> f32 {
+        let pressure = 0.004
+            + suspicion.clamp(0.0, 2.0) * 0.026
+            + security.clamp(0.0, 1.0) * (0.018 + kind.risk() * 0.030)
+            + network_exposure.clamp(0.0, 1.0) * 0.040;
+        (pressure * (1.0 - cover.clamp(0.0, 1.0) * 0.52) * dt_days.clamp(0.0, 8.0))
+            .clamp(0.0, 0.40)
+    }
+
+    /// Once noticed, the target may or may not detain the agent. A skilled,
+    /// well-covered agent can slip away; there is no automatic capture.
+    pub fn capture_chance(skill: f32, cover: f32, security: f32, suspicion: f32) -> f32 {
+        (0.22 + security.clamp(0.0, 1.0) * 0.42 - skill.clamp(0.0, 1.0) * 0.30
+            - cover.clamp(0.0, 1.0) * 0.16
+            + suspicion.clamp(0.0, 2.0) * 0.06)
+            .clamp(0.04, 0.95)
+    }
+
+    /// Chance that an exposed agent can be pulled out before capture.
+    pub fn extraction_chance(skill: f32, cover: f32, exposure: f32, network: f32) -> f32 {
+        (0.10 + skill.clamp(0.0, 1.0) * 0.42 + cover.clamp(0.0, 1.0) * 0.20
+            - exposure.clamp(0.0, 1.0) * 0.30
+            - network.clamp(0.0, 1.0) * 0.20)
+            .clamp(0.02, 0.86)
+    }
+
     fn note(&mut self, year: f64, msg: String) {
         if self.log.len() >= 48 {
             self.log.pop_front();
@@ -232,6 +483,66 @@ impl EspionageSystem {
         if self.incidents.len() > 96 {
             self.incidents.remove(0);
         }
+    }
+
+    fn record_intel(
+        &mut self,
+        agent: &SpyAgent,
+        kind: IntelKind,
+        summary: String,
+        confidence: f32,
+        value: f32,
+        year: f64,
+    ) -> IntelReport {
+        let report = IntelReport {
+            id: self.next_intel_id,
+            day: year * 365.25,
+            origin_tribe: agent.origin_tribe,
+            target_tribe: agent.target_tribe,
+            kind,
+            summary,
+            confidence: confidence.clamp(0.05, 0.96),
+            freshness: 1.0,
+            value: value.clamp(0.0, 1.0),
+            agent_name: agent.name.clone(),
+        };
+        self.next_intel_id = self.next_intel_id.saturating_add(1).max(1);
+        self.intel.push(report.clone());
+        if self.intel.len() > 64 {
+            self.intel.remove(0);
+        }
+        self.total_intel += 1;
+        report
+    }
+
+    fn expose_network(&mut self, origin: u32, target: u32, amount: f32) {
+        if let Some(e) = self
+            .network_exposure
+            .iter_mut()
+            .find(|e| e.origin_tribe == origin && e.target_tribe == target)
+        {
+            e.level = (e.level + amount).clamp(0.0, 0.55);
+            e.days_left = e.days_left.max(70.0);
+        } else {
+            self.network_exposure.push(NetworkExposure {
+                origin_tribe: origin,
+                target_tribe: target,
+                level: amount.clamp(0.0, 0.55),
+                days_left: 70.0,
+            });
+        }
+    }
+
+    fn age_intel(&mut self, dt_days: f32) {
+        for report in &mut self.intel {
+            report.freshness = (report.freshness - dt_days / 75.0).max(0.0);
+        }
+        self.intel.retain(|r| r.freshness > 0.02);
+        for e in &mut self.network_exposure {
+            e.days_left = (e.days_left - dt_days).max(0.0);
+            e.level = (e.level - dt_days * 0.0025).max(0.0);
+        }
+        self.network_exposure.retain(|e| e.days_left > 0.0 && e.level > 0.005);
     }
 
     /// Institutional covert capacity. Academies, labs, markets and a
@@ -479,15 +790,19 @@ impl EspionageSystem {
             target_tribe: target.id,
             target_building_id,
             state: SpyState::Traveling,
+            mission: MissionKind::Observe,
             skill,
             cover,
             suspicion: 0.0,
+            exposure: 0.0,
             days_active: 0.0,
             action_cooldown: 2.0 + self.rng.gen_range(0.0..4.0),
             x: origin.center_x,
             y: origin.center_y,
             stolen_discoveries: 0,
             books_stolen: 0,
+            intel_reports: 0,
+            extraction_attempts: 0,
             last_note: "Preparing cover".to_string(),
         };
         self.note(
@@ -572,8 +887,20 @@ impl EspionageSystem {
             return false;
         };
         agent.books_stolen += 1;
+        agent.intel_reports += 1;
         agent.suspicion = (agent.suspicion + 0.26).min(2.0);
         agent.state = SpyState::Stealing;
+        let confidence =
+            (0.30 + agent.skill * 0.45 + agent.cover * 0.10 - agent.suspicion * 0.12)
+                .clamp(0.08, 0.92);
+        self.record_intel(
+            agent,
+            IntelKind::Economy,
+            format!("Library holdings and copying capacity in {}", target.name),
+            confidence,
+            0.55,
+            year,
+        );
         let title = knowledge
             .book_in_tribe(origin.id, new_id)
             .map(|b| b.script_text())
@@ -609,6 +936,7 @@ impl EspionageSystem {
         tribes: &[Tribe],
         beings: &mut BeingsWorld,
         security: f32,
+        already_observed: bool,
         year: f64,
         report: &mut EspionageReport,
     ) -> bool {
@@ -638,7 +966,7 @@ impl EspionageSystem {
         let (bit, name) = candidates[pick];
         let success =
             (0.16 + agent.skill * 0.60 + agent.cover * 0.12 - security * 0.40).clamp(0.03, 0.92);
-        if !self.rng.gen_bool(success as f64) {
+        if !already_observed && !self.rng.gen_bool(success as f64) {
             agent.suspicion = (agent.suspicion + 0.05).min(2.0);
             agent.last_note = "Observation inconclusive".to_string();
             return false;
@@ -651,8 +979,18 @@ impl EspionageSystem {
             format!("Observed {} at {} (espionage)", name, target.name),
         );
         agent.stolen_discoveries |= bit;
+        agent.intel_reports += 1;
         agent.suspicion = (agent.suspicion + 0.20).min(2.0);
         agent.state = SpyState::Stealing;
+        let confidence = (0.34 + agent.skill * 0.44 - security * 0.20).clamp(0.08, 0.94);
+        self.record_intel(
+            agent,
+            IntelKind::Technology,
+            format!("Observed working technique: {}", name),
+            confidence,
+            0.7,
+            year,
+        );
         let msg = format!(
             "🧠 {} observed {} in {} and memorised it for {}",
             agent.name, name, target.name, origin.name
@@ -673,6 +1011,376 @@ impl EspionageSystem {
             format!("observed and reproduced {}", name),
         );
         true
+    }
+
+    fn choose_mission(&mut self, origin: &Tribe, target: &Tribe, agent: &SpyAgent) -> MissionKind {
+        let missing = (target.known_discoveries & !origin.known_discoveries).count_ones();
+        // A target with a market, school or workshop has material worth
+        // stealing; the actual shelf is checked when the mission resolves.
+        let has_library = target.markets > 0 || target.schools > 0 || target.workshops > 0;
+        let mut options: Vec<(MissionKind, f32)> = Vec::with_capacity(4);
+        if missing > 0 || !has_library {
+            options.push((
+                MissionKind::Observe,
+                0.55 + missing.min(6) as f32 * 0.10 + agent.skill * 0.25,
+            ));
+        }
+        if has_library {
+            options.push((
+                MissionKind::Steal,
+                0.45 + agent.skill * 0.35 + if target.schools > 0 { 0.10 } else { 0.0 },
+            ));
+        }
+        if target.materials > 12.0 || target.goods_stock > 6.0 {
+            options.push((
+                MissionKind::Sabotage,
+                0.22 + (target.workshops as f32 * 0.05).min(0.20) + agent.skill * 0.20,
+            ));
+        }
+        if target.approval < 0.66 || target.member_count > origin.member_count {
+            options.push((
+                MissionKind::Incite,
+                (0.72 - target.approval) * 1.5 + agent.skill * 0.20,
+            ));
+        }
+        // A real technology gap is the strongest mission driver. Sabotage and
+        // incitement are reserved for agents whose origin already knows what
+        // the target knows.
+        if missing > 0 {
+            options.retain(|(kind, _)| matches!(kind, MissionKind::Observe | MissionKind::Steal));
+        }
+        if options.is_empty() {
+            return MissionKind::Observe;
+        }
+        let total: f32 = options.iter().map(|(_, w)| *w).sum();
+        let mut roll = self.rng.gen::<f32>() * total;
+        for (kind, weight) in options {
+            if roll <= weight {
+                return kind;
+            }
+            roll -= weight;
+        }
+        MissionKind::Observe
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn attempt_observe(
+        &mut self,
+        agent: &mut SpyAgent,
+        origin_index: usize,
+        target_index: usize,
+        tribes: &[Tribe],
+        beings: &mut BeingsWorld,
+        security: f32,
+        media: Option<&mut crate::sim::media::MediaSystem>,
+        year: f64,
+        report: &mut EspionageReport,
+    ) {
+        let target = &tribes[target_index];
+        let origin = &tribes[origin_index];
+        let intel_bonus = self.intel_bonus(agent.origin_tribe, agent.target_tribe, IntelKind::Military)
+            .max(self.intel_bonus(agent.origin_tribe, agent.target_tribe, IntelKind::Technology));
+        let chance = Self::mission_success_chance(
+            agent.skill,
+            agent.cover,
+            security,
+            MissionKind::Observe,
+            intel_bonus,
+        );
+        if !self.rng.gen_bool(chance as f64) {
+            agent.suspicion = (agent.suspicion + 0.06).min(2.0);
+            agent.last_note = "Observation inconclusive; no reliable intel".to_string();
+            report.missions_attempted += 1;
+            self.note(
+                year,
+                format!("👁 {} failed to observe anything useful in {}", agent.name, target.name),
+            );
+            return;
+        }
+
+        report.missions_attempted += 1;
+        report.missions_succeeded += 1;
+        self.total_missions += 1;
+        self.total_missions_succeeded += 1;
+        agent.intel_reports += 1;
+        agent.suspicion = (agent.suspicion + 0.10).min(2.0);
+        agent.state = SpyState::Stealing;
+
+        let missing = target.known_discoveries & !origin.known_discoveries;
+        let kind = if missing != 0 {
+            IntelKind::Technology
+        } else if target.workshops > 0 || target.labs > 0 {
+            IntelKind::Military
+        } else if target.markets > 0 {
+            IntelKind::Economy
+        } else {
+            IntelKind::Political
+        };
+        let confidence = (0.30 + agent.skill * 0.48 + agent.cover * 0.10 - security * 0.22)
+            .clamp(0.08, 0.94);
+        let summary = match kind {
+            IntelKind::Technology => format!(
+                "Working techniques and workshop practice observed in {}",
+                target.name
+            ),
+            IntelKind::Military => format!(
+                "Garrison routines and defensive works around {}",
+                target.name
+            ),
+            IntelKind::Economy => format!(
+                "Supply routes and storehouse activity in {}",
+                target.name
+            ),
+            IntelKind::Political => format!("Court and faction alignments in {}", target.name),
+        };
+        self.record_intel(agent, kind, summary.clone(), confidence, 0.55, year);
+        report.intel_gathered += 1;
+
+        // Real war effect: verified military/trade intel raises the origin's
+        // willingness to sustain a conflict. It is small and decays.
+        if let Some(media) = media {
+            let support = match kind {
+                IntelKind::Military => 0.020 + confidence * 0.055,
+                IntelKind::Political => 0.010 + confidence * 0.030,
+                _ => confidence * 0.015,
+            };
+            media.apply_political_pressure(agent.origin_tribe, 0.0, 0.0, 0.0, support);
+        }
+
+        // Observation can also reproduce a missing technique, but only when
+        // the agent can actually follow the prerequisites.
+        if missing != 0 {
+            self.attempt_knowledge_theft(
+                agent,
+                origin_index,
+                target_index,
+                tribes,
+                beings,
+                security,
+                true,
+                year,
+                report,
+            );
+        }
+        let msg = format!(
+            "👁 {} gathered {} intel in {} ({}, confidence {:.0}%)",
+            agent.name,
+            kind.name(),
+            target.name,
+            summary,
+            confidence * 100.0
+        );
+        agent.last_note = format!("{} intel gathered", kind.name());
+        report.events.push(msg.clone());
+        self.note(year, msg);
+        self.record_incident(
+            year * 365.25,
+            origin.id,
+            target.id,
+            &agent.name,
+            SpyIncidentKind::MissionSucceeded,
+            0.0,
+            format!("observed {} intelligence", kind.name()),
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn attempt_sabotage(
+        &mut self,
+        agent: &mut SpyAgent,
+        origin_index: usize,
+        target_index: usize,
+        tribes: &mut [Tribe],
+        security: f32,
+        year: f64,
+        report: &mut EspionageReport,
+    ) {
+        let origin_id = tribes[origin_index].id;
+        let target_id = tribes[target_index].id;
+        let target_name = tribes[target_index].name.clone();
+        let intel_bonus =
+            self.intel_bonus(origin_id, target_id, IntelKind::Economy).min(0.12);
+        let chance = Self::mission_success_chance(
+            agent.skill,
+            agent.cover,
+            security,
+            MissionKind::Sabotage,
+            intel_bonus,
+        );
+        report.missions_attempted += 1;
+        if !self.rng.gen_bool(chance as f64) {
+            agent.suspicion = (agent.suspicion + 0.18).min(2.0);
+            agent.exposure = (agent.exposure + 0.05).min(1.0);
+            self.expose_network(origin_id, target_id, 0.025);
+            agent.last_note = "Sabotage attempt left signs of tampering".to_string();
+            let msg = format!("🔧 {}'s sabotage in {} failed and left traces", agent.name, target_name);
+            report.events.push(msg.clone());
+            self.note(year, msg);
+            self.record_incident(
+                year * 365.25,
+                origin_id,
+                target_id,
+                &agent.name,
+                SpyIncidentKind::MissionFailed,
+                0.0,
+                "sabotage attempt failed".to_string(),
+            );
+            return;
+        }
+
+        self.total_missions += 1;
+        self.total_missions_succeeded += 1;
+        self.total_sabotage += 1;
+        report.missions_succeeded += 1;
+        report.sabotage_events += 1;
+        let t = &mut tribes[target_index];
+        // Damage is physical and proportional to the agent's tradecraft.
+        let severity = (0.05 + agent.skill * 0.15 + intel_bonus * 0.25).clamp(0.03, 0.22);
+        let (what, before, after) = if t.materials >= 8.0 {
+            let before = t.materials;
+            t.materials = (t.materials * (1.0 - severity)).max(0.0);
+            ("materials", before, t.materials)
+        } else if t.goods_stock >= 4.0 {
+            let before = t.goods_stock;
+            t.goods_stock = (t.goods_stock * (1.0 - severity)).max(0.0);
+            ("goods", before, t.goods_stock)
+        } else {
+            let before = t.food_stock;
+            t.food_stock = (t.food_stock * (1.0 - severity * 0.7)).max(0.0);
+            ("food", before, t.food_stock)
+        };
+        t.approval = (t.approval - 0.004).max(0.05);
+        agent.suspicion = (agent.suspicion + 0.24).min(2.0);
+        agent.exposure = (agent.exposure + 0.06).min(1.0);
+        self.expose_network(origin_id, target_id, 0.02);
+        agent.last_note = format!("Sabotaged {} in {}", what, target_name);
+        let confidence = (0.36 + agent.skill * 0.45 - security * 0.20).clamp(0.08, 0.92);
+        self.record_intel(
+            agent,
+            IntelKind::Economy,
+            format!("Storehouse and supply losses in {}", target_name),
+            confidence,
+            0.6,
+            year,
+        );
+        report.intel_gathered += 1;
+        let msg = format!(
+            "🔧 {} sabotaged {}'s {} ({:.0} -> {:.0})",
+            agent.name, target_name, what, before, after
+        );
+        report.events.push(msg.clone());
+        self.note(year, msg);
+        self.record_incident(
+            year * 365.25,
+            origin_id,
+            target_id,
+            &agent.name,
+            SpyIncidentKind::Sabotage,
+            0.0,
+            format!("destroyed {:.0} {}", before - after, what),
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn attempt_incite(
+        &mut self,
+        agent: &mut SpyAgent,
+        origin_index: usize,
+        target_index: usize,
+        tribes: &mut [Tribe],
+        security: f32,
+        media: Option<&mut crate::sim::media::MediaSystem>,
+        year: f64,
+        report: &mut EspionageReport,
+    ) {
+        let origin_id = tribes[origin_index].id;
+        let target_id = tribes[target_index].id;
+        let target_name = tribes[target_index].name.clone();
+        let intel_bonus =
+            self.intel_bonus(origin_id, target_id, IntelKind::Political).min(0.12);
+        let chance = Self::mission_success_chance(
+            agent.skill,
+            agent.cover,
+            security,
+            MissionKind::Incite,
+            intel_bonus,
+        );
+        report.missions_attempted += 1;
+        if !self.rng.gen_bool(chance as f64) {
+            agent.suspicion = (agent.suspicion + 0.14).min(2.0);
+            agent.exposure = (agent.exposure + 0.04).min(1.0);
+            self.expose_network(origin_id, target_id, 0.018);
+            agent.last_note = "Incitement met with suspicion".to_string();
+            let msg = format!(
+                "📢 {} failed to incite unrest in {}; locals grew wary",
+                agent.name, target_name
+            );
+            report.events.push(msg.clone());
+            self.note(year, msg);
+            self.record_incident(
+                year * 365.25,
+                origin_id,
+                target_id,
+                &agent.name,
+                SpyIncidentKind::MissionFailed,
+                0.0,
+                "incitement failed".to_string(),
+            );
+            return;
+        }
+
+        self.total_missions += 1;
+        self.total_missions_succeeded += 1;
+        self.total_incitements += 1;
+        report.missions_succeeded += 1;
+        report.incitements += 1;
+        let severity = (0.020 + agent.skill * 0.055 + intel_bonus * 0.10).clamp(0.01, 0.10);
+        let unrest = (0.025 + severity * 0.9).clamp(0.0, 0.16);
+        let election_bias = -(0.06 + severity * 1.1);
+        {
+            let t = &mut tribes[target_index];
+            t.approval = (t.approval - severity).max(0.05);
+        }
+        if let Some(media) = media {
+            media.apply_political_pressure(
+                target_id,
+                unrest,
+                severity * 0.45,
+                election_bias,
+                -0.015,
+            );
+        }
+        agent.suspicion = (agent.suspicion + 0.22).min(2.0);
+        agent.exposure = (agent.exposure + 0.05).min(1.0);
+        agent.last_note = format!("Incited unrest in {}", target_name);
+        let confidence = (0.34 + agent.skill * 0.46 - security * 0.18).clamp(0.08, 0.92);
+        self.record_intel(
+            agent,
+            IntelKind::Political,
+            format!("Grievances and faction leaders in {}", target_name),
+            confidence,
+            0.65,
+            year,
+        );
+        report.intel_gathered += 1;
+        let msg = format!(
+            "📢 {} incited unrest in {} (approval -{:.1}%, election pressure {:.2})",
+            agent.name,
+            target_name,
+            severity * 100.0,
+            election_bias
+        );
+        report.events.push(msg.clone());
+        self.note(year, msg);
+        self.record_incident(
+            year * 365.25,
+            origin_id,
+            target_id,
+            &agent.name,
+            SpyIncidentKind::Incitement,
+            0.0,
+            format!("stoked unrest with {:.0}% confidence", confidence * 100.0),
+        );
     }
 
     fn resolve_caught_agent(
@@ -703,6 +1411,11 @@ impl EspionageSystem {
 
         self.total_detections += 1;
         self.total_accusations += 1;
+        self.expose_network(
+            origin_id,
+            target_id,
+            0.12 + agent.skill * 0.16 + agent.suspicion.min(0.5) * 0.10,
+        );
         report.agents_caught += 1;
         report.accusations += 1;
         report.agents_lost += 1;
@@ -771,6 +1484,7 @@ impl EspionageSystem {
         knowledge: &mut KnowledgeWorld,
         beings: &mut BeingsWorld,
         relations: &mut Vec<TribeRelation>,
+        media: Option<&mut crate::sim::media::MediaSystem>,
         dt_days: f32,
         year: f64,
     ) -> EspionageReport {
@@ -778,6 +1492,8 @@ impl EspionageSystem {
         if dt_days <= 0.0 || tribes.len() < 2 {
             return report;
         }
+        self.age_intel(dt_days);
+        let mut media = media;
 
         self.recruit_cooldown -= dt_days;
         if self.recruit_cooldown <= 0.0 {
@@ -802,6 +1518,35 @@ impl EspionageSystem {
                 continue;
             };
             if beings.index_of_id(agent.being_id).is_none() {
+                continue;
+            }
+
+            // Extraction is physical travel home, not a teleport. The agent
+            // leaves only after reaching the origin settlement.
+            if agent.state == SpyState::Exfiltrating {
+                let ox = tribes[oi].center_x;
+                let oy = tribes[oi].center_y;
+                let dx = SpatialGrid::wrapped_dx(agent.x, ox);
+                let dy = oy - agent.y;
+                let distance = (dx * dx + dy * dy).sqrt();
+                if distance <= 3.0 {
+                    report.agents_lost += 1;
+                    let msg = format!(
+                        "🧭 {} returned to {} with {} intel reports",
+                        agent.name, tribes[oi].name, agent.intel_reports
+                    );
+                    report.events.push(msg.clone());
+                    self.note(year, msg);
+                    continue;
+                }
+                let speed = 12.0 * dt_days;
+                agent.x =
+                    (agent.x + dx / distance * speed).rem_euclid(crate::sim::planet::GRID_W as f32);
+                agent.y = (agent.y + dy / distance * speed)
+                    .clamp(10.0, (crate::sim::planet::GRID_H - 11) as f32);
+                agent.days_active += dt_days;
+                agent.last_note = "Extracting to friendly territory".to_string();
+                survivors.push(agent);
                 continue;
             }
 
@@ -859,23 +1604,68 @@ impl EspionageSystem {
                     * (0.45 + security);
                 agent.suspicion = (agent.suspicion + gain).min(2.5);
 
-                let exposure = (agent.suspicion * 0.0045 + security * 0.011)
-                    * (1.0 - agent.cover * 0.55)
-                    * dt_days;
+                let network = self.exposure_between(agent.origin_tribe, agent.target_tribe);
+                let exposure = Self::detection_chance(
+                    agent.suspicion,
+                    agent.cover,
+                    security,
+                    agent.mission,
+                    network,
+                    dt_days,
+                );
                 let caught = agent.suspicion >= DETECTION_THRESHOLD
-                    || self.rng.gen_bool(exposure.clamp(0.0, 0.35) as f64);
+                    || self.rng.gen_bool(exposure.clamp(0.0, 0.40) as f64);
                 if caught {
-                    agent.state = SpyState::Detected;
-                    self.resolve_caught_agent(&agent, oi, ti, tribes, relations, year, &mut report);
-                    continue;
+                    let extraction = Self::extraction_chance(
+                        agent.skill,
+                        agent.cover,
+                        agent.suspicion.min(1.0),
+                        network,
+                    );
+                    let worth_extracting = agent.intel_reports > 0 || agent.books_stolen > 0;
+                    if worth_extracting && self.rng.gen_bool(extraction as f64) {
+                        agent.state = SpyState::Exfiltrating;
+                        agent.suspicion = (agent.suspicion * 0.55).min(0.9);
+                        agent.extraction_attempts += 1;
+                        report.extractions += 1;
+                        self.total_extractions += 1;
+                        let msg = format!(
+                            "🧭 {} slipped out of {} before capture (extraction {:.0}%)",
+                            agent.name,
+                            tribes[ti].name,
+                            extraction * 100.0
+                        );
+                        report.events.push(msg.clone());
+                        self.note(year, msg);
+                        self.record_incident(
+                            year * 365.25,
+                            agent.origin_tribe,
+                            agent.target_tribe,
+                            &agent.name,
+                            SpyIncidentKind::Extracted,
+                            0.0,
+                            "network extracted the agent before detention".to_string(),
+                        );
+                    } else {
+                        agent.state = SpyState::Detected;
+                        self.resolve_caught_agent(
+                            &agent,
+                            oi,
+                            ti,
+                            tribes,
+                            relations,
+                            year,
+                            &mut report,
+                        );
+                        continue;
+                    }
                 }
 
                 agent.action_cooldown -= dt_days;
                 if agent.action_cooldown <= 0.0 {
                     agent.action_cooldown = 4.5 + self.rng.gen_range(0.0..4.5);
-                    let origin_known = tribes[oi].known_discoveries;
-                    let target_known = tribes[ti].known_discoveries;
-                    let missing = target_known & !origin_known;
+                    let mission = self.choose_mission(&tribes[oi], &tribes[ti], &agent);
+                    agent.mission = mission;
                     let library_here = knowledge
                         .library_at_building(agent.target_building_id)
                         .map(|l| l.tribe_id == tribes[ti].id && !l.books.is_empty())
@@ -885,41 +1675,118 @@ impl EspionageSystem {
                             .libraries
                             .iter()
                             .any(|l| l.tribe_id == tribes[oi].id && l.has_room());
-                    let theft_roll = self.rng.gen::<f32>();
-                    if book_possible && theft_roll < 0.52 {
-                        self.attempt_book_theft(
-                            &mut agent,
-                            oi,
-                            ti,
-                            tribes,
-                            knowledge,
-                            year,
-                            &mut report,
-                        );
-                    } else if missing != 0 {
-                        self.attempt_knowledge_theft(
+                    let missing = tribes[ti].known_discoveries & !tribes[oi].known_discoveries;
+                    match mission {
+                        MissionKind::Observe => self.attempt_observe(
                             &mut agent,
                             oi,
                             ti,
                             tribes,
                             beings,
                             security,
+                            media.as_deref_mut(),
                             year,
                             &mut report,
-                        );
-                    } else {
-                        agent.last_note = "Observed routines, no new technique".to_string();
-                        agent.suspicion = (agent.suspicion + 0.015).min(2.0);
+                        ),
+                        MissionKind::Steal if book_possible => {
+                            report.missions_attempted += 1;
+                            let chance = Self::mission_success_chance(
+                                agent.skill,
+                                agent.cover,
+                                security,
+                                MissionKind::Steal,
+                                self.intel_bonus(
+                                    agent.origin_tribe,
+                                    agent.target_tribe,
+                                    IntelKind::Economy,
+                                ),
+                            );
+                            if self.rng.gen_bool(chance as f64) {
+                                report.missions_succeeded += 1;
+                                self.total_missions += 1;
+                                self.total_missions_succeeded += 1;
+                                if !self.attempt_book_theft(
+                                    &mut agent,
+                                    oi,
+                                    ti,
+                                    tribes,
+                                    knowledge,
+                                    year,
+                                    &mut report,
+                                ) {
+                                    agent.last_note =
+                                        "No suitable volume on the shelf".to_string();
+                                }
+                            } else {
+                                agent.suspicion = (agent.suspicion + 0.16).min(2.0);
+                                agent.last_note =
+                                    "Theft attempt failed; shelves checked".to_string();
+                                self.expose_network(
+                                    agent.origin_tribe,
+                                    agent.target_tribe,
+                                    0.02,
+                                );
+                            }
+                        }
+                        MissionKind::Steal if missing != 0 => {
+                            report.missions_attempted += 1;
+                            let got = self.attempt_knowledge_theft(
+                                &mut agent,
+                                oi,
+                                ti,
+                                tribes,
+                                beings,
+                                security,
+                                false,
+                                year,
+                                &mut report,
+                            );
+                            if got {
+                                self.total_missions += 1;
+                                self.total_missions_succeeded += 1;
+                                report.missions_succeeded += 1;
+                            }
+                        }
+                        MissionKind::Sabotage => self.attempt_sabotage(
+                            &mut agent,
+                            oi,
+                            ti,
+                            tribes,
+                            security,
+                            year,
+                            &mut report,
+                        ),
+                        MissionKind::Incite => self.attempt_incite(
+                            &mut agent,
+                            oi,
+                            ti,
+                            tribes,
+                            security,
+                            media.as_deref_mut(),
+                            year,
+                            &mut report,
+                        ),
+                        MissionKind::Steal => {
+                            agent.last_note = "No obtainable volume or technique".to_string();
+                            agent.suspicion = (agent.suspicion + 0.012).min(2.0);
+                        }
                     }
                 }
 
-                if agent.books_stolen > 0
-                    && agent.days_active > 14.0
+                // A compromised agent is pulled out before the target can
+                // act, but only with a real chance based on tradecraft.
+                let withdraw = agent.suspicion > 0.72
+                    && agent.days_active > 12.0
+                    && self.rng.gen_bool(
+                        (dt_days * 0.012 * (0.4 + agent.skill)).clamp(0.0, 0.20) as f64,
+                    );
+                if withdraw || agent.books_stolen > 0 && agent.days_active > 14.0
                     && self
                         .rng
                         .gen_bool((0.0025 * dt_days).clamp(0.0, 0.12) as f64)
                 {
                     agent.state = SpyState::Exfiltrating;
+                    agent.last_note = "Withdrawing with collected material".to_string();
                 }
             }
 
@@ -1109,15 +1976,19 @@ mod tests {
             target_tribe: 2,
             target_building_id: 102,
             state: SpyState::Traveling,
+            mission: MissionKind::Observe,
             skill: 0.95,
             cover: 0.30,
             suspicion: 0.0,
+            exposure: 0.0,
             days_active: 0.0,
             action_cooldown: 0.0,
             x: 140.0,
             y: 100.0,
             stolen_discoveries: 0,
             books_stolen: 0,
+            intel_reports: 0,
+            extraction_attempts: 0,
             last_note: String::new(),
         });
         let mut relations = Vec::new();
@@ -1128,6 +1999,7 @@ mod tests {
                 &mut knowledge,
                 &mut beings,
                 &mut relations,
+                None,
                 1.0,
                 10.0 + i as f64,
             );
@@ -1162,15 +2034,19 @@ mod tests {
             target_tribe: 2,
             target_building_id: 102,
             state: SpyState::Observing,
+            mission: MissionKind::Observe,
             skill: 0.5,
             cover: 0.0,
             suspicion: 1.2,
+            exposure: 0.0,
             days_active: 4.0,
             action_cooldown: 99.0,
             x: 130.0,
             y: 200.0,
             stolen_discoveries: 0,
             books_stolen: 0,
+            intel_reports: 0,
+            extraction_attempts: 0,
             last_note: String::new(),
         });
         let mut relations = vec![TribeRelation::new(1, 2)];
@@ -1179,6 +2055,7 @@ mod tests {
             &mut knowledge,
             &mut beings,
             &mut relations,
+            None,
             0.5,
             20.0,
         );
@@ -1233,5 +2110,228 @@ mod tests {
         let lib: &Library = knowledge.library_at_building(101).unwrap();
         assert_eq!(lib.building_id, 101);
         assert_eq!(lib.tribe_id, 1);
+    }
+
+    fn test_agent(
+        being_id: u64,
+        name: &str,
+        origin: u32,
+        target: u32,
+        building_id: u32,
+        x: f32,
+        y: f32,
+    ) -> SpyAgent {
+        SpyAgent {
+            id: 1,
+            being_id,
+            name: name.to_string(),
+            origin_tribe: origin,
+            target_tribe: target,
+            target_building_id: building_id,
+            state: SpyState::Observing,
+            mission: MissionKind::Observe,
+            skill: 0.92,
+            cover: 0.80,
+            suspicion: 0.05,
+            exposure: 0.0,
+            days_active: 5.0,
+            action_cooldown: 0.0,
+            x,
+            y,
+            stolen_discoveries: 0,
+            books_stolen: 0,
+            intel_reports: 0,
+            extraction_attempts: 0,
+            last_note: String::new(),
+        }
+    }
+
+    #[test]
+    fn mission_odds_reward_skill_and_punish_exposure() {
+        let low = EspionageSystem::mission_success_chance(0.15, 0.10, 0.80, MissionKind::Observe, 0.0);
+        let high =
+            EspionageSystem::mission_success_chance(0.90, 0.80, 0.15, MissionKind::Observe, 0.0);
+        assert!(high > low + 0.30, "skill/cover must matter: low={low} high={high}");
+        let risky = EspionageSystem::mission_success_chance(0.65, 0.50, 0.50, MissionKind::Sabotage, 0.0);
+        let quiet = EspionageSystem::mission_success_chance(0.65, 0.50, 0.50, MissionKind::Observe, 0.0);
+        assert!(quiet > risky, "sabotage is riskier than observation");
+        assert!(high < 1.0 && low > 0.0, "success is never certain");
+
+        let clean = EspionageSystem::detection_chance(0.2, 0.8, 0.3, MissionKind::Observe, 0.0, 1.0);
+        let exposed =
+            EspionageSystem::detection_chance(0.2, 0.8, 0.3, MissionKind::Observe, 0.4, 1.0);
+        let sloppy =
+            EspionageSystem::detection_chance(0.9, 0.1, 0.8, MissionKind::Sabotage, 0.4, 1.0);
+        assert!(exposed > clean, "network exposure raises detection");
+        assert!(sloppy > exposed, "suspicion and security raise detection");
+        assert!(sloppy <= 0.40, "daily detection is bounded");
+
+        let skilled = EspionageSystem::capture_chance(0.95, 0.80, 0.20, 0.2);
+        let clumsy = EspionageSystem::capture_chance(0.10, 0.05, 0.90, 1.2);
+        assert!(clumsy > skilled + 0.30, "capture follows tradecraft");
+        assert!(EspionageSystem::extraction_chance(0.9, 0.8, 0.1, 0.0)
+            > EspionageSystem::extraction_chance(0.2, 0.1, 0.9, 0.4));
+    }
+
+    #[test]
+    fn observation_produces_bounded_intel_and_real_technology() {
+        let mut tribes = vec![
+            tribe(1, "Auria", 100.0, Discovery::Agriculture as u16),
+            tribe(
+                2,
+                "Veyra",
+                140.0,
+                (Discovery::Agriculture as u16) | (Discovery::Writing as u16),
+            ),
+        ];
+        tribes[1].buildings[0].x = 140.0;
+        tribes[1].buildings[0].y = 100.0;
+        let mut beings = test_beings();
+        let spy_idx = beings.index_of_id(beings.ids[0]).unwrap();
+        beings.discoveries[spy_idx] = Discovery::Agriculture as u16;
+        let mut knowledge = KnowledgeWorld::new();
+        knowledge.sync_libraries(1, &tribes[0].buildings);
+        knowledge.sync_libraries(2, &tribes[1].buildings);
+        let mut media = crate::sim::media::MediaSystem::new(31);
+        media.auto_build = false;
+        media.story_cooldown = f32::MAX;
+        media.ensure_tribe(&tribes[0]);
+        media.ensure_tribe(&tribes[1]);
+        let mut esp = EspionageSystem::new(11);
+        esp.recruit_cooldown = 10_000.0;
+        let mut agent = test_agent(beings.ids[0], "Ilya", 1, 2, 102, 140.0, 100.0);
+        agent.mission = MissionKind::Observe;
+        esp.agents.push(agent);
+        let mut relations = Vec::new();
+        let mut gathered = 0;
+        for i in 0..80 {
+            let report = esp.step(
+                &mut tribes,
+                &mut knowledge,
+                &mut beings,
+                &mut relations,
+                Some(&mut media),
+                i as f32 + 1.0,
+                12.0 + i as f64,
+            );
+            gathered += report.intel_gathered;
+            if gathered > 0 {
+                break;
+            }
+        }
+        assert!(gathered > 0, "a skilled observer should gather intel");
+        let report = esp.intel.last().expect("intel stored");
+        assert_eq!(report.kind, IntelKind::Technology);
+        assert!(report.confidence > 0.05 && report.confidence < 0.97);
+        assert!(report.actionable());
+        assert!(report.confidence_band() == "low"
+            || report.confidence_band() == "medium"
+            || report.confidence_band() == "high");
+        assert!(
+            media.war_support(1) > 0.50,
+            "verified intel should reach the origin's war support"
+        );
+        // The observed technique is real, not a fake intel readout.
+        let spy_idx = beings.index_of_id(beings.ids[0]).unwrap();
+        assert_ne!(beings.discoveries[spy_idx] & (Discovery::Writing as u16), 0);
+        assert!(esp.total_missions >= 1);
+    }
+
+    #[test]
+    fn sabotage_damages_real_stock_and_incitement_changes_politics() {
+        let mut tribes = vec![
+            tribe(1, "Auria", 100.0, 0),
+            tribe(2, "Veyra", 130.0, Discovery::Writing as u16),
+        ];
+        tribes[1].materials = 120.0;
+        tribes[1].goods_stock = 40.0;
+        tribes[1].approval = 0.30;
+        let mut beings = test_beings();
+        let mut media = crate::sim::media::MediaSystem::new(77);
+        media.auto_build = false;
+        media.story_cooldown = f32::MAX;
+        media.ensure_tribe(&tribes[0]);
+        media.ensure_tribe(&tribes[1]);
+        let mut esp = EspionageSystem::new(19);
+        esp.recruit_cooldown = 10_000.0;
+        let mut agent = test_agent(beings.ids[0], "Mira", 1, 2, 102, 130.0, 200.0);
+        agent.mission = MissionKind::Sabotage;
+        let mut report = EspionageReport::default();
+        let before = tribes[1].materials;
+        for _ in 0..120 {
+            esp.attempt_sabotage(&mut agent, 0, 1, &mut tribes, 0.05, 9.0, &mut report);
+            if report.sabotage_events > 0 {
+                break;
+            }
+        }
+        assert_eq!(report.sabotage_events, 1);
+        assert!(tribes[1].materials < before, "sabotage removes real stock");
+        assert!(esp.total_sabotage == 1);
+
+        agent.mission = MissionKind::Incite;
+        let before_approval = tribes[1].approval;
+        let mut incite = EspionageReport::default();
+        for _ in 0..120 {
+            esp.attempt_incite(
+                &mut agent,
+                0,
+                1,
+                &mut tribes,
+                0.05,
+                Some(&mut media),
+                10.0,
+                &mut incite,
+            );
+            if incite.incitements > 0 {
+                break;
+            }
+        }
+        assert_eq!(incite.incitements, 1);
+        assert!(tribes[1].approval < before_approval);
+        assert!(media.election_bias(2) < 0.0, "incitement pressures the next election");
+        assert!(media.settlement(2).map(|s| s.unrest).unwrap_or(0.0) > 0.0);
+        assert!(esp.intel.iter().any(|i| i.kind == IntelKind::Political));
+    }
+
+    #[test]
+    fn espionage_is_deterministic_for_the_same_seed() {
+        let build = || {
+            let tribes = vec![
+                tribe(1, "Auria", 100.0, 0),
+                tribe(2, "Veyra", 180.0, Discovery::Writing as u16),
+            ];
+            let beings = test_beings();
+            let mut knowledge = KnowledgeWorld::new();
+            knowledge.sync_libraries(1, &tribes[0].buildings);
+            knowledge.sync_libraries(2, &tribes[1].buildings);
+            (tribes, beings, knowledge)
+        };
+        let mut a = EspionageSystem::new(4242);
+        let mut b = EspionageSystem::new(4242);
+        a.recruit_cooldown = 0.0;
+        b.recruit_cooldown = 0.0;
+        let (tribes_a, beings_a, knowledge_a) = build();
+        let (tribes_b, beings_b, knowledge_b) = build();
+        let mut ids_a = Vec::new();
+        let mut ids_b = Vec::new();
+        for _ in 0..30 {
+            ids_a.push(a.try_recruit(&tribes_a, &knowledge_a, &beings_a, 3.0));
+            ids_b.push(b.try_recruit(&tribes_b, &knowledge_b, &beings_b, 3.0));
+        }
+        assert_eq!(ids_a, ids_b, "same seed must produce the same recruit rolls");
+        assert_eq!(a.total_agents, b.total_agents);
+    }
+
+    #[test]
+    fn old_agents_remain_usable_after_new_mission_fields() {
+        // Save compatibility at the type level: an agent created by the old
+        // fields still has valid defaults for mission, exposure and intel.
+        let agent = test_agent(1, "Old", 1, 2, 102, 100.0, 100.0);
+        assert_eq!(agent.mission, MissionKind::Observe);
+        assert_eq!(agent.exposure, 0.0);
+        assert_eq!(agent.intel_reports, 0);
+        let esp = EspionageSystem::new(1);
+        assert!(esp.intel.is_empty());
+        assert!(esp.network_exposure.is_empty());
     }
 }

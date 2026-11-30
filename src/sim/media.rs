@@ -181,6 +181,7 @@ pub enum StoryKind {
     Culture,
     Scandal,
     Propaganda,
+    Rumor,
     War,
     Disaster,
     Protest,
@@ -194,6 +195,7 @@ impl StoryKind {
             StoryKind::Culture => "culture",
             StoryKind::Scandal => "scandal",
             StoryKind::Propaganda => "propaganda",
+            StoryKind::Rumor => "rumor",
             StoryKind::War => "war",
             StoryKind::Disaster => "disaster",
             StoryKind::Protest => "protest",
@@ -207,6 +209,7 @@ impl StoryKind {
             StoryKind::Culture => "🎭",
             StoryKind::Scandal => "🗞",
             StoryKind::Propaganda => "📢",
+            StoryKind::Rumor => "🌫",
             StoryKind::War => "⚔",
             StoryKind::Disaster => "🌪",
             StoryKind::Protest => "✊",
@@ -221,6 +224,7 @@ impl StoryKind {
             StoryKind::Culture => (0.45, 0.66, 0.70, 1.10),
             StoryKind::Scandal => (-0.78, 0.62, 1.20, 1.55),
             StoryKind::Propaganda => (0.52, 0.30, 0.90, 0.85),
+            StoryKind::Rumor => (-0.52, 0.24, 1.05, 1.65),
             StoryKind::War => (-0.70, 0.74, 1.30, 1.20),
             StoryKind::Disaster => (-0.55, 0.78, 1.10, 1.30),
             StoryKind::Protest => (-0.48, 0.70, 1.15, 1.40),
@@ -234,6 +238,7 @@ impl StoryKind {
             StoryKind::Scandal => 0.98,
             StoryKind::Protest => 0.90,
             StoryKind::Revolution => 0.85,
+            StoryKind::Rumor => 0.76,
             StoryKind::War => 0.55,
             StoryKind::Disaster => 0.30,
             StoryKind::Achievement => 0.35,
@@ -250,6 +255,7 @@ impl StoryKind {
             StoryKind::Culture => -0.20,
             StoryKind::Scandal => 0.58,
             StoryKind::Propaganda => -0.12,
+            StoryKind::Rumor => 0.34,
             StoryKind::War => 0.46,
             StoryKind::Disaster => 0.52,
             StoryKind::Protest => 0.36,
@@ -264,8 +270,89 @@ impl StoryKind {
             StoryKind::Culture => 0.20,
             StoryKind::Scandal => -0.34,
             StoryKind::Propaganda => 0.10,
+            StoryKind::Rumor => -0.12,
             _ => 0.0,
         }
+    }
+
+    /// Base daily awareness decay. Rumors and scandals fade faster than
+    /// achievements; official propaganda is buoyed by repetition.
+    pub fn base_decay(self) -> f32 {
+        match self {
+            StoryKind::Achievement => 0.0015,
+            StoryKind::Culture => 0.0018,
+            StoryKind::Scandal => 0.0045,
+            StoryKind::Propaganda => 0.0030,
+            StoryKind::Rumor => 0.0160,
+            StoryKind::War => 0.0022,
+            StoryKind::Disaster => 0.0028,
+            StoryKind::Protest => 0.0036,
+            StoryKind::Revolution => 0.0024,
+        }
+    }
+
+    /// War support is not the same as general mood: a state bulletin or a
+    /// local war story can rally people even while approval falls.
+    pub fn war_support_weight(self) -> f32 {
+        match self {
+            StoryKind::War => 0.22,
+            StoryKind::Propaganda => 0.09,
+            StoryKind::Achievement => 0.035,
+            StoryKind::Disaster => 0.030,
+            StoryKind::Scandal => -0.12,
+            StoryKind::Rumor => -0.10,
+            StoryKind::Protest => -0.07,
+            StoryKind::Revolution => -0.14,
+            StoryKind::Culture => 0.010,
+        }
+    }
+}
+
+/// Where a story came from. Source changes initial credibility, how fast the
+/// story decays and whether a receiving settlement can expose it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StorySource {
+    /// Official state output, openly attributed.
+    State,
+    /// Openly attributed foreign publication.
+    Foreign,
+    /// Unattributed word of mouth.
+    Rumor,
+    /// A covert operation with a hidden sponsor.
+    Covert,
+}
+
+impl StorySource {
+    pub fn name(self) -> &'static str {
+        match self {
+            StorySource::State => "state",
+            StorySource::Foreign => "foreign",
+            StorySource::Rumor => "rumor",
+            StorySource::Covert => "covert",
+        }
+    }
+
+    pub fn credibility_multiplier(self) -> f32 {
+        match self {
+            StorySource::State => 1.0,
+            StorySource::Foreign => 0.86,
+            StorySource::Rumor => 0.66,
+            StorySource::Covert => 0.72,
+        }
+    }
+
+    pub fn decay_multiplier(self) -> f32 {
+        match self {
+            StorySource::State => 0.85,
+            StorySource::Foreign => 1.0,
+            StorySource::Rumor => 1.8,
+            StorySource::Covert => 1.35,
+        }
+    }
+
+    /// A hidden source can be exposed; official attributions cannot.
+    pub fn hidden(self) -> bool {
+        matches!(self, StorySource::Rumor | StorySource::Covert)
     }
 }
 
@@ -276,6 +363,7 @@ pub struct StorySpec {
     pub kind: StoryKind,
     pub title: String,
     pub subject_id: Option<u64>,
+    pub source: StorySource,
     pub tone: f32,
     pub credibility: f32,
     pub salience: f32,
@@ -289,11 +377,27 @@ impl StorySpec {
             kind,
             title: title.into(),
             subject_id: None,
+            source: StorySource::State,
             tone,
             credibility,
             salience,
             virality,
         }
+    }
+
+    pub fn with_source(mut self, source: StorySource) -> Self {
+        self.source = source;
+        self
+    }
+
+    /// Effective published credibility after the source penalty.
+    pub fn effective_credibility(&self) -> f32 {
+        (self.credibility * self.source.credibility_multiplier()).clamp(0.03, 1.0)
+    }
+
+    /// Effective daily decay after the source multiplier.
+    pub fn effective_decay(&self) -> f32 {
+        (self.kind.base_decay() * self.source.decay_multiplier()).clamp(0.0, 0.12)
     }
 }
 
@@ -313,15 +417,20 @@ pub struct Story {
     pub kind: StoryKind,
     pub title: String,
     pub subject_id: Option<u64>,
+    pub source: StorySource,
     pub tone: f32,
     pub credibility: f32,
     pub salience: f32,
     pub virality: f32,
+    pub decay_per_day: f32,
     pub created_day: f64,
     pub origin_medium: Option<Medium>,
     pub coverage: Vec<Coverage>,
     pub blocked_transmissions: u32,
     pub peak_audience: f32,
+    /// A hidden sponsor can be uncovered by a capable receiving settlement.
+    pub exposed: bool,
+    pub exposure_day: f64,
 }
 
 impl Story {
@@ -329,6 +438,23 @@ impl Story {
     /// heard the story. This is the UI-facing "reach" number.
     pub fn aware_tribes(&self) -> usize {
         self.coverage.iter().filter(|c| c.awareness >= 0.10).count()
+    }
+
+    /// Population-weighted reach in 0..1. Awareness is not the same as belief.
+    pub fn reach_weight(&self, settlements: &[SettlementMedia]) -> f32 {
+        let mut total = 0.0f32;
+        let mut heard = 0.0f32;
+        for s in settlements {
+            total += s.population.max(1) as f32;
+            if let Some(c) = self.coverage.iter().find(|c| c.tribe_id == s.tribe_id) {
+                heard += c.awareness * s.population.max(1) as f32;
+            }
+        }
+        if total > 0.0 {
+            (heard / total).clamp(0.0, 1.0)
+        } else {
+            0.0
+        }
     }
 }
 
@@ -353,6 +479,13 @@ pub struct SettlementMedia {
     pub opinion: f32,
     /// Public unrest in 0..1. High unrest permits protests and revolutions.
     pub unrest: f32,
+    /// Aggregate willingness to sustain a war, in 0..1. Conflict reads this.
+    pub war_support: f32,
+    /// Public morale in 0..1, built from approval, mood and war strain.
+    pub morale: f32,
+    /// Accumulated electoral pressure in -1..1. Negative values hurt the
+    /// incumbent coalition at the next election; positive values help it.
+    pub election_bias: f32,
     pub protest_days: f32,
     pub scandal_heat: f32,
     pub celebrity_id: Option<u64>,
@@ -381,6 +514,9 @@ impl SettlementMedia {
             censorship: baseline_censorship(t.gov_type),
             opinion: 0.0,
             unrest: 0.0,
+            war_support: 0.50,
+            morale: 0.50,
+            election_bias: 0.0,
             protest_days: 0.0,
             scandal_heat: 0.0,
             celebrity_id: t.leader_id,
@@ -448,6 +584,9 @@ pub struct MoodSignal {
     pub opinion: f32,
     pub media_trust: f32,
     pub censorship: f32,
+    pub war_support: f32,
+    pub morale: f32,
+    pub election_bias: f32,
     pub celebrity_id: Option<u64>,
     pub celebrity_affection: f32,
     pub dominant_medium: Option<Medium>,
@@ -462,6 +601,8 @@ pub struct MediaStats {
     pub censorship_blocks: u64,
     pub scandals: u64,
     pub propaganda: u64,
+    pub rumors: u64,
+    pub source_exposures: u64,
     pub protests: u64,
     pub revolutions: u64,
     pub celebrity_events: u64,
@@ -486,7 +627,7 @@ pub struct MediaSystem {
     /// their material economy allows.
     pub auto_build: bool,
     next_story_id: u32,
-    story_cooldown: f32,
+    pub(crate) story_cooldown: f32,
     rng: StdRng,
     scratch: Vec<Transmission>,
     last_step_work: usize,
@@ -601,6 +742,8 @@ impl MediaSystem {
         let level = origin_medium
             .map(|m| self.settlements[origin_idx].level(m))
             .unwrap_or(0);
+        let published_credibility = spec.effective_credibility();
+        let published_decay = spec.effective_decay();
         let story = Story {
             id: self.next_story_id,
             origin_tribe: origin.id,
@@ -611,15 +754,19 @@ impl MediaSystem {
                 spec.title
             },
             subject_id: spec.subject_id,
+            source: spec.source,
             tone: spec.tone.clamp(-1.0, 1.0),
-            credibility: spec.credibility.clamp(0.05, 1.0),
+            credibility: published_credibility,
             salience: spec.salience.clamp(0.1, 2.0),
             virality: spec.virality.clamp(0.1, 2.5),
+            decay_per_day: published_decay,
             created_day: year * 365.25,
             origin_medium,
             coverage: Vec::with_capacity(MAX_SETTLEMENTS),
             blocked_transmissions: 0,
             peak_audience: 0.0,
+            exposed: false,
+            exposure_day: 0.0,
         };
         // Local word of mouth is always real; infrastructure only makes it
         // faster and louder.
@@ -636,6 +783,7 @@ impl MediaSystem {
         match spec.kind {
             StoryKind::Scandal => self.stats.scandals += 1,
             StoryKind::Propaganda => self.stats.propaganda += 1,
+            StoryKind::Rumor => self.stats.rumors += 1,
             _ => {}
         }
         // Seed effects at the origin only. Everything beyond this point is
@@ -684,6 +832,7 @@ impl MediaSystem {
         self.sync_settlements(tribes);
         self.try_auto_build(tribes, year, logs);
         self.advance_stories(relations, dt, year, logs);
+        self.decay_and_expose(dt, year, logs);
         self.update_politics(tribes, dt, year, logs);
         self.maybe_generate_story(tribes, relations, dt, year, logs);
         self.retire_stories(year);
@@ -916,6 +1065,86 @@ impl MediaSystem {
         }
     }
 
+    /// Rumors and covert stories fade physically (people stop repeating them)
+    /// and can be exposed by a settlement with enough investigative capacity.
+    /// Exposure is probabilistic and local: a hidden source is never known to
+    /// every settlement at once.
+    fn decay_and_expose(&mut self, dt: f32, year: f64, logs: &mut Vec<String>) {
+        let now = year * 365.25;
+        for si in 0..self.stories.len() {
+            let story = &self.stories[si];
+            if !story.source.hidden() || story.exposed {
+                continue;
+            }
+            let mut exposed_here = false;
+            for cov in &story.coverage {
+                if cov.awareness < 0.16 {
+                    continue;
+                }
+                let Some(s) = self.settlements.iter().find(|s| s.tribe_id == cov.tribe_id) else {
+                    continue;
+                };
+                // Investigative capacity comes from literacy, media
+                // institutions and a government that watches information.
+                let capacity = 0.0018
+                    + s.era as usize as f32 * 0.0007
+                    + s.censorship * 0.0030
+                    + (1.0 - s.trust) * 0.0012
+                    + if s.has(Medium::Print) { 0.0010 } else { 0.0 };
+                let chance = (capacity * dt * (0.6 + cov.awareness)).clamp(0.0, 0.30);
+                if self.rng.gen_bool(chance as f64) {
+                    exposed_here = true;
+                    break;
+                }
+            }
+            if exposed_here {
+                let title = self.stories[si].title.clone();
+                let source = self.stories[si].source.name();
+                self.stories[si].exposed = true;
+                self.stories[si].exposure_day = now;
+                self.stories[si].credibility *= 0.55;
+                self.stories[si].decay_per_day *= 1.7;
+                self.stats.source_exposures = self.stats.source_exposures.saturating_add(1);
+                self.emit(
+                    year,
+                    format!(
+                        "🔎 The {source} source behind \"{}\" was exposed; its credibility collapses",
+                        title
+                    ),
+                    logs,
+                );
+            }
+        }
+
+        for story in &mut self.stories {
+            let factor = (1.0 - story.decay_per_day * dt).clamp(0.0, 1.0);
+            for cov in &mut story.coverage {
+                cov.awareness = (cov.awareness * factor).clamp(0.0, 1.0);
+                cov.belief = (cov.belief * factor).clamp(0.0, 1.0);
+            }
+            if story.exposed {
+                for cov in &mut story.coverage {
+                    cov.belief *= 0.985;
+                }
+            }
+        }
+        // Exposed hidden sources reduce trust in the information system where
+        // the story was heard. This is a real correction, not a display flag.
+        for story in &self.stories {
+            if !story.exposed {
+                continue;
+            }
+            for cov in &story.coverage {
+                if cov.awareness < 0.10 {
+                    continue;
+                }
+                if let Some(s) = self.settlements.iter_mut().find(|s| s.tribe_id == cov.tribe_id) {
+                    s.trust = (s.trust - 0.010 * dt).clamp(0.03, 0.97);
+                }
+            }
+        }
+    }
+
     fn apply_story_delta(
         &mut self,
         si: usize,
@@ -980,6 +1209,24 @@ impl MediaSystem {
         s.unrest =
             (s.unrest + delta * kind.unrest_weight() * belief * 0.45 * relevance).clamp(0.0, 1.0);
         s.trust = (s.trust + delta * (credibility - 0.50) * 0.06).clamp(0.03, 0.97);
+        // War support and election pressure are separate from general mood.
+        // Foreign stories have less purchase on local politics than the
+        // settlement's own government output.
+        s.war_support = (s.war_support
+            + delta * kind.war_support_weight() * belief * relevance * 0.55)
+            .clamp(0.0, 1.0);
+        let political_bias = match kind {
+            StoryKind::Scandal | StoryKind::Protest | StoryKind::Revolution | StoryKind::Rumor => {
+                -1.0
+            }
+            StoryKind::Propaganda | StoryKind::Achievement | StoryKind::Culture => 1.0,
+            _ => 0.0,
+        };
+        if political_bias != 0.0 {
+            s.election_bias = (s.election_bias
+                + delta * political_bias * belief * relevance * 0.22)
+                .clamp(-1.0, 1.0);
+        }
         if kind == StoryKind::Scandal {
             s.scandal_heat = (s.scandal_heat + delta * 0.80).min(1.0);
         }
@@ -1057,6 +1304,19 @@ impl MediaSystem {
             s.celebrity_affection = (s.celebrity_affection
                 + (0.50 - s.celebrity_affection) * (0.005 * dt).clamp(0.0, 0.10))
             .clamp(0.0, 1.0);
+            // War support returns to a neutral baseline unless events keep
+            // stoking it. Election pressure likewise fades after the news
+            // cycle.
+            s.war_support =
+                (s.war_support + (0.50 - s.war_support) * (0.0025 * dt).clamp(0.0, 0.08))
+                    .clamp(0.0, 1.0);
+            s.election_bias =
+                (s.election_bias * (1.0 - (0.006 * dt).clamp(0.0, 0.20))).clamp(-1.0, 1.0);
+            s.morale = (0.42 * t.approval
+                + 0.33 * (0.5 + s.opinion * 0.5)
+                + 0.15 * (1.0 - s.unrest)
+                + 0.10 * (1.0 - (s.war_support - 0.5).abs() * 0.6))
+                .clamp(0.0, 1.0);
 
             // Grievance from material politics and slow recovery.
             let grievance = ((0.55 - t.approval).max(0.0) * 0.020
@@ -1204,11 +1464,13 @@ impl MediaSystem {
             StoryKind::Propaganda
         } else if roll < 0.34 + scandal_bias {
             StoryKind::Scandal
-        } else if roll < 0.56 + scandal_bias {
+        } else if roll < 0.44 + scandal_bias {
+            StoryKind::Rumor
+        } else if roll < 0.60 + scandal_bias {
             StoryKind::Achievement
-        } else if roll < 0.74 + scandal_bias {
+        } else if roll < 0.77 + scandal_bias {
             StoryKind::Culture
-        } else if roll < 0.86 {
+        } else if roll < 0.88 {
             StoryKind::Disaster
         } else {
             StoryKind::Culture
@@ -1227,15 +1489,20 @@ impl MediaSystem {
             }
             StoryKind::Achievement => format!("Public works completed in {}", origin.name),
             StoryKind::Culture => format!("Festival unites {}", origin.name),
+            StoryKind::Rumor => format!("Whispers about {}'s leadership", origin.name),
             StoryKind::Disaster => format!("Hardship strikes {}", origin.name),
             StoryKind::Protest => format!("Unrest grows in {}", origin.name),
             StoryKind::Revolution => format!("Revolution in {}", origin.name),
         };
         let mut spec = StorySpec::new(kind, title);
+        if kind == StoryKind::Rumor {
+            spec.source = StorySource::Rumor;
+        }
         spec.subject_id = match kind {
             StoryKind::Achievement
             | StoryKind::Culture
             | StoryKind::Scandal
+            | StoryKind::Rumor
             | StoryKind::Propaganda => leader,
             _ => None,
         };
@@ -1334,6 +1601,72 @@ impl MediaSystem {
         self.settlements.iter().find(|s| s.tribe_id == tribe_id)
     }
 
+    /// Register one settlement without running a full tick. Tests and UI
+    /// actions that need political pressure before the first media step use
+    /// this instead of reaching into the settlement vector.
+    pub fn ensure_tribe(&mut self, tribe: &Tribe) -> usize {
+        self.sync_one_settlement(tribe)
+    }
+
+    /// Applied by espionage and by open political campaigns. Values are
+    /// clamped so repeated operations cannot manufacture certainty.
+    pub fn apply_political_pressure(
+        &mut self,
+        tribe_id: u32,
+        unrest: f32,
+        approval_drag: f32,
+        election_bias: f32,
+        war_support: f32,
+    ) -> bool {
+        let Some(s) = self.settlements.iter_mut().find(|s| s.tribe_id == tribe_id) else {
+            return false;
+        };
+        s.unrest = (s.unrest + unrest).clamp(0.0, 1.0);
+        s.election_bias = (s.election_bias + election_bias).clamp(-1.0, 1.0);
+        s.war_support = (s.war_support + war_support).clamp(0.0, 1.0);
+        s.opinion = (s.opinion - approval_drag).clamp(-1.0, 1.0);
+        true
+    }
+
+    pub fn war_support(&self, tribe_id: u32) -> f32 {
+        self.settlement(tribe_id)
+            .map(|s| s.war_support)
+            .unwrap_or(0.5)
+    }
+
+    pub fn morale(&self, tribe_id: u32) -> f32 {
+        self.settlement(tribe_id).map(|s| s.morale).unwrap_or(0.5)
+    }
+
+    pub fn election_bias(&self, tribe_id: u32) -> f32 {
+        self.settlement(tribe_id)
+            .map(|s| s.election_bias)
+            .unwrap_or(0.0)
+    }
+
+    /// Read and soften the accumulated election pressure when a vote is held.
+    pub fn consume_election_bias(&mut self, tribe_id: u32) -> f32 {
+        let Some(s) = self.settlements.iter_mut().find(|s| s.tribe_id == tribe_id) else {
+            return 0.0;
+        };
+        let bias = s.election_bias;
+        s.election_bias *= 0.45;
+        bias
+    }
+
+    /// Number of live stories that reached at least `threshold` awareness in
+    /// this settlement. Used by the UI without exposing the whole story list.
+    pub fn stories_heard_by(&self, tribe_id: u32, threshold: f32) -> usize {
+        self.stories
+            .iter()
+            .filter(|s| {
+                s.coverage
+                    .iter()
+                    .any(|c| c.tribe_id == tribe_id && c.awareness >= threshold)
+            })
+            .count()
+    }
+
     /// O(settlements) lookup for drawing a settlement badge or an emotion
     /// glyph. The returned signal is deliberately small and copyable.
     pub fn mood_signal(&self, tribe_id: u32) -> Option<MoodSignal> {
@@ -1344,6 +1677,9 @@ impl MediaSystem {
             opinion: s.opinion,
             media_trust: s.trust,
             censorship: s.censorship,
+            war_support: s.war_support,
+            morale: s.morale,
+            election_bias: s.election_bias,
             celebrity_id: s.celebrity_id,
             celebrity_affection: s.celebrity_affection,
             dominant_medium: s.dominant,
@@ -1707,5 +2043,109 @@ mod tests {
             "work per tick must stay bounded, got {max_work}"
         );
         assert!(media.stories.len() <= MAX_STORIES);
+    }
+
+    #[test]
+    fn rumors_are_less_credible_and_decay_faster_than_news() {
+        let writing = Discovery::Writing as u16;
+        let mut tribes = vec![test_tribe(1, 300.0, 400.0, writing)];
+        let mut media = media_world(&tribes);
+        media.settlements[0].levels[Medium::Print.index()] = 2;
+        let news = StorySpec::new(StoryKind::Culture, "A real festival");
+        let rumor = StorySpec::new(StoryKind::Rumor, "A whispered scandal")
+            .with_source(StorySource::Rumor);
+        let news_id = media.publish_story(&tribes[0], news, 0.0).unwrap();
+        let rumor_id = media.publish_story(&tribes[0], rumor, 0.0).unwrap();
+        let news_cred = media
+            .stories
+            .iter()
+            .find(|s| s.id == news_id)
+            .unwrap()
+            .credibility;
+        let rumor_story = media.stories.iter().find(|s| s.id == rumor_id).unwrap();
+        assert!(rumor_story.credibility < news_cred, "rumors start less credible");
+        assert!(rumor_story.decay_per_day > 0.01);
+        let rumor_decay = rumor_story.decay_per_day;
+        let news_decay = media
+            .stories
+            .iter()
+            .find(|s| s.id == news_id)
+            .unwrap()
+            .decay_per_day;
+        assert!(rumor_decay > news_decay * 5.0);
+        run_days(&mut media, &mut tribes, 20);
+        let news_aware = media.story_awareness(news_id, 1).unwrap_or(0.0);
+        let rumor_aware = media.story_awareness(rumor_id, 1).unwrap_or(0.0);
+        assert!(
+            rumor_aware < news_aware,
+            "rumor should fade faster: rumor={rumor_aware} news={news_aware}"
+        );
+        assert!(media.stats.rumors >= 1);
+    }
+
+    #[test]
+    fn war_support_and_election_pressure_come_from_stories() {
+        let writing = Discovery::Writing as u16;
+        let mut tribes = vec![test_tribe(1, 300.0, 400.0, writing)];
+        let mut media = media_world(&tribes);
+        media.settlements[0].levels[Medium::Print.index()] = 2;
+        let mut war = StorySpec::new(StoryKind::War, "War at the border");
+        war.credibility = 0.85;
+        war.salience = 1.3;
+        war.virality = 1.2;
+        media.publish_story(&tribes[0], war, 0.0).unwrap();
+        run_days(&mut media, &mut tribes, 12);
+        assert!(
+            media.war_support(1) > 0.50,
+            "a credible local war story should rally support: {}",
+            media.war_support(1)
+        );
+
+        let mut propaganda = StorySpec::new(StoryKind::Propaganda, "State bulletin");
+        propaganda.credibility = 0.80;
+        propaganda.salience = 1.2;
+        media.publish_story(&tribes[0], propaganda, 1.0).unwrap();
+        run_days(&mut media, &mut tribes, 10);
+        assert!(
+            media.election_bias(1) > 0.0,
+            "state propaganda should help the incumbent coalition"
+        );
+        let bias = media.consume_election_bias(1);
+        assert!(bias > 0.0);
+        assert!(media.election_bias(1) < bias, "election pressure is consumed");
+        assert!(media.morale(1) > 0.0 && media.morale(1) <= 1.0);
+    }
+
+    #[test]
+    fn covert_pressure_and_rumor_sources_are_real_and_bounded() {
+        let writing = Discovery::Writing as u16;
+        let mut tribes = vec![test_tribe(1, 300.0, 400.0, writing)];
+        let mut media = media_world(&tribes);
+        media.settlements[0].levels[Medium::Print.index()] = 1;
+        media.settlements[0].censorship = 0.70;
+        let before = media.settlement(1).unwrap().trust;
+        let mut budget = 0.0f32;
+        for i in 0..16 {
+            let spec = StorySpec::new(StoryKind::Rumor, format!("Hidden claim {i}"))
+                .with_source(StorySource::Covert);
+            media.publish_story(&tribes[0], spec, i as f64 * 2.0).unwrap();
+            budget += 1.0;
+        }
+        run_days(&mut media, &mut tribes, 110);
+        assert!(budget > 0.0);
+        assert!(
+            media.stats.source_exposures > 0,
+            "repeated covert stories should eventually be exposed"
+        );
+        assert!(media.settlement(1).unwrap().trust <= before + 0.01);
+        assert!(!StorySource::State.hidden());
+        assert!(StorySource::Covert.decay_multiplier() > 1.0);
+
+        let ok = media.apply_political_pressure(1, 0.05, 0.02, -0.20, -0.05);
+        assert!(ok);
+        assert!(media.election_bias(1) < 0.0);
+        assert!(media.war_support(1) < 0.50);
+        let s = media.settlement(1).unwrap();
+        assert!(s.unrest >= 0.05 && s.unrest <= 1.0);
     }
 }

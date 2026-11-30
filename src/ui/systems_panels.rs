@@ -13,7 +13,9 @@ use crate::sim::economy::{money_to_units, Money};
 use crate::sim::espionage::MAX_AGENTS_PER_TRIBE;
 use crate::sim::institutions::InstitutionEvent;
 use crate::sim::law::LawArea;
-use crate::sim::media::{Medium, StoryKind, StorySpec, MAX_MEDIA_LEVEL, NUM_MEDIA};
+use crate::sim::media::{
+    Medium, StoryKind, StorySource, StorySpec, MAX_MEDIA_LEVEL, NUM_MEDIA,
+};
 use crate::sim::planet::MapOverlay;
 use crate::sim::Simulation;
 use crate::ui::{icon_atlas::IconAtlas, inspector_panels, theme};
@@ -2106,6 +2108,19 @@ fn draw_media(ui: &mut egui::Ui, sim: &mut Simulation, state: &mut SystemsState)
                 &format_signed_percent(sig.opinion),
                 theme::CYAN,
             );
+            theme::stat_row(ui, "Morale", &format_percent(sig.morale), theme::GREEN);
+            theme::stat_row(
+                ui,
+                "War support",
+                &format_percent(sig.war_support),
+                theme::AMBER,
+            );
+            theme::stat_row(
+                ui,
+                "Election pressure",
+                &format_signed_percent(sig.election_bias),
+                theme::VIOLET,
+            );
             theme::stat_row(ui, "Unrest", &format_percent(sig.unrest), theme::RED);
             theme::stat_row(
                 ui,
@@ -2132,9 +2147,15 @@ fn draw_media(ui: &mut egui::Ui, sim: &mut Simulation, state: &mut SystemsState)
         );
         theme::stat_row(
             ui,
-            "Propaganda / protests",
-            &format!("{} / {}", stats.propaganda, stats.protests),
+            "Propaganda / rumors",
+            &format!("{} / {}", stats.propaganda, stats.rumors),
             theme::AMBER,
+        );
+        theme::stat_row(
+            ui,
+            "Exposed sources / protests",
+            &format!("{} / {}", stats.source_exposures, stats.protests),
+            theme::RED,
         );
         theme::stat_row(
             ui,
@@ -2152,9 +2173,10 @@ fn draw_media(ui: &mut egui::Ui, sim: &mut Simulation, state: &mut SystemsState)
                 .desired_width(f32::INFINITY),
         );
         let availability = ControlAvailability::enabled();
-        if control_button(ui, "Publish propaganda", &availability, theme::VIOLET).clicked() {
+        let mut publish = |kind: StoryKind, source: StorySource, state: &mut SystemsState| {
             let title = state.propaganda_title.trim().to_string();
-            let spec = StorySpec::new(StoryKind::Propaganda, title);
+            let mut spec = StorySpec::new(kind, title);
+            spec.source = source;
             let year = sim.years();
             let name = tribe_name(sim, tid);
             let civ = &mut sim.civ;
@@ -2175,10 +2197,21 @@ fn draw_media(ui: &mut egui::Ui, sim: &mut Simulation, state: &mut SystemsState)
                 "Selected village no longer exists".to_string()
             };
             state.last_action = Some(message);
-        }
+        };
+        ui.horizontal_wrapped(|ui| {
+            if control_button(ui, "Publish propaganda", &availability, theme::VIOLET).clicked() {
+                publish(StoryKind::Propaganda, StorySource::State, state);
+            }
+            if control_button(ui, "Spread rumor", &availability, theme::AMBER).clicked() {
+                publish(StoryKind::Rumor, StorySource::Rumor, state);
+            }
+            if control_button(ui, "Plant covert leak", &availability, theme::RED).clicked() {
+                publish(StoryKind::Rumor, StorySource::Covert, state);
+            }
+        });
         theme::caption(
             ui,
-            "Stories spread through real media networks; censorship and trust reduce their reach.",
+            "Propaganda is attributed to the state. Rumors are cheap, travel fast and decay quickly; hidden sources can be exposed.",
         );
     });
 
@@ -2230,12 +2263,14 @@ fn draw_media(ui: &mut egui::Ui, sim: &mut Simulation, state: &mut SystemsState)
                 theme::caption(
                     ui,
                     &format!(
-                        "{} {} — {} | reach {} | credibility {}",
+                        "{} {} — {} | source {} | reach {} | credibility {}{}",
                         story.kind.icon(),
                         story.title,
                         story.kind.name(),
+                        story.source.name(),
                         sim.civ.media.story_reach(story.id),
-                        format_percent(story.credibility)
+                        format_percent(story.credibility),
+                        if story.exposed { " (EXPOSED)" } else { "" }
                     ),
                 );
             }
@@ -2279,6 +2314,30 @@ fn draw_espionage(ui: &mut egui::Ui, sim: &mut Simulation, state: &mut SystemsSt
         );
         theme::stat_row(
             ui,
+            "Missions succeeded",
+            &format!("{} / {}", esp.total_missions_succeeded, esp.total_missions),
+            theme::GREEN,
+        );
+        theme::stat_row(
+            ui,
+            "Intel reports",
+            &format!("{}", esp.total_intel),
+            theme::CYAN,
+        );
+        theme::stat_row(
+            ui,
+            "Sabotage / incitement",
+            &format!("{} / {}", esp.total_sabotage, esp.total_incitements),
+            theme::AMBER,
+        );
+        theme::stat_row(
+            ui,
+            "Extractions / captures",
+            &format!("{} / {}", esp.total_extractions, esp.total_detections),
+            theme::VIOLET,
+        );
+        theme::stat_row(
+            ui,
             "Wars from scandals",
             &format!("{}", esp.total_wars_from_spying),
             theme::RED,
@@ -2310,7 +2369,7 @@ fn draw_espionage(ui: &mut egui::Ui, sim: &mut Simulation, state: &mut SystemsSt
         }
         theme::caption(
             ui,
-            "The existing espionage rules pick the candidate, origin and target. Success is probabilistic.",
+            "Recruitment picks a real citizen, origin and target. Missions are chosen from the origin's needs and the target's visible weaknesses; every mission can fail, be noticed or be captured.",
         );
         let assign = spy_assignment_availability();
         ui.add_space(3.0);
@@ -2326,19 +2385,71 @@ fn draw_espionage(ui: &mut egui::Ui, sim: &mut Simulation, state: &mut SystemsSt
                 theme::caption(
                     ui,
                     &format!(
-                        "🕵 {} ({} -> {}) — {} | skill {} | cover {} | suspicion {}",
+                        "🕵 {} ({} -> {}) — {} {} | skill {} | cover {} | suspicion {} | exposure {} | intel {}",
                         agent.name,
                         tribe_name(sim, agent.origin_tribe),
                         tribe_name(sim, agent.target_tribe),
-                        agent.state.name(),
+                        agent.mission.icon(),
+                        agent.mission.name(),
                         format_percent(agent.skill),
                         format_percent(agent.cover),
-                        format_percent(agent.suspicion)
+                        format_percent(agent.suspicion),
+                        format_percent(agent.exposure),
+                        agent.intel_reports
                     ),
                 );
             }
         }
     });
+
+    ui.add_space(5.0);
+    inspector_panels::card(ui, theme::CYAN, "Intelligence", |ui| {
+        if let Some(origin) = state.selected_tribe {
+            let (count, confidence) = sim.civ.espionage.intel_summary(origin);
+            theme::stat_row(
+                ui,
+                "Actionable reports",
+                &format!("{} (avg confidence {})", count, format_percent(confidence)),
+                theme::CYAN,
+            );
+        }
+        if sim.civ.espionage.intel.is_empty() {
+            theme::caption(ui, "No verified intelligence has reached any village.");
+        } else {
+            for report in sim.civ.espionage.recent_intel(5) {
+                theme::caption(
+                    ui,
+                    &format!(
+                        "{} → {} | {} | {} confidence | fresh {} | {}",
+                        tribe_name(sim, report.origin_tribe),
+                        tribe_name(sim, report.target_tribe),
+                        report.kind.name(),
+                        report.confidence_band(),
+                        format_percent(report.freshness),
+                        report.summary
+                    ),
+                );
+            }
+        }
+    });
+
+    if !sim.civ.espionage.network_exposure.is_empty() {
+        ui.add_space(5.0);
+        inspector_panels::card(ui, theme::RED, "Counter-intelligence Exposure", |ui| {
+            for exposure in sim.civ.espionage.network_exposure.iter().take(5) {
+                theme::caption(
+                    ui,
+                    &format!(
+                        "{} -> {} | network exposure {} | {:.0} days left",
+                        tribe_name(sim, exposure.origin_tribe),
+                        tribe_name(sim, exposure.target_tribe),
+                        format_percent(exposure.level),
+                        exposure.days_left
+                    ),
+                );
+            }
+        });
+    }
 
     if !sim.civ.espionage.incidents.is_empty() {
         ui.add_space(5.0);
