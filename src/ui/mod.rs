@@ -42,7 +42,9 @@ use crate::sim::Simulation;
 use eframe::egui::{
     self, Color32, ColorImage, Pos2, Rect, RichText, Stroke, TextureHandle, TextureOptions, Vec2,
 };
-use actor_anim::{citizen_view, CitizenAnimInput, PoseStabilizer};
+use actor_anim::{
+    citizen_view, CitizenAnimInput, PoseStabilizer, WildlifePoseStabilizer,
+};
 use glam::{DVec2, Vec3};
 use icon_atlas::IconAtlas;
 use menu::MenuSettings;
@@ -315,6 +317,9 @@ pub struct GenesisApp {
     /// Per-citizen pose memory: cross-fades idle <-> walk, work loops,
     /// court/kiss and birth/cradle without fading the gait cells themselves.
     poses: PoseStabilizer,
+    /// Per-animal behaviour memory: graze/alert/run/stalk/glide/rest with
+    /// hysteresis and a short cross-fade between states.
+    wildlife_poses: WildlifePoseStabilizer,
 
     fps_smooth: f32,
     last_substeps: usize,
@@ -483,6 +488,7 @@ impl GenesisApp {
             stars,
             outfits: OutfitStabilizer::new(),
             poses: PoseStabilizer::new(),
+            wildlife_poses: WildlifePoseStabilizer::new(),
             fps_smooth: 60.0,
             last_substeps: 0,
             tech_tree: tech_tree::TechTreeState::default(),
@@ -1027,6 +1033,7 @@ impl eframe::App for GenesisApp {
         self.outfits.prune(self.sim.elapsed_days);
         // Pose blends live for 0.14 s; anything unseen for a minute is stale.
         self.poses.prune(self.anim_time, 60.0);
+        self.wildlife_poses.prune(self.anim_time, 60.0);
 
         if self.screen == AppScreen::Menu {
             self.draw_menu(ctx);
@@ -6620,6 +6627,7 @@ impl GenesisApp {
                 rect,
                 self.earth_zoom,
                 self.anim_time,
+                &mut self.wildlife_poses,
             );
             draw_caravans(&painter, at, &self.sim.civ, map_rect, rect, self.earth_zoom);
             draw_infiltration_agents(

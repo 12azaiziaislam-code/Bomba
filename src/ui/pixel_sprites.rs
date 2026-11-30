@@ -1,5 +1,6 @@
 use crate::sim::civilization::{BuildingKind, CitizenRole, CultureStyle, TechEra};
 use crate::sim::fauna::Species;
+use crate::ui::actor_anim::WildlifePose;
 use crate::ui::livestock_sprites::LivestockAtlas;
 use crate::ui::outfit_variants::{
     AgeStage, ClimateBand, DisasterOverlay, OutfitVariant, Season, AGE_VARIANT_FRAMES,
@@ -84,6 +85,93 @@ impl PixelCanvas {
     pub fn hline(&mut self, x0: i32, x1: i32, y: i32, c: [u8; 4]) {
         for x in x0..=x1 {
             self.set(x, y, c);
+        }
+    }
+
+    /// Colour at a pixel, or transparent when outside the canvas.
+    #[inline]
+    pub fn sample(&self, x: i32, y: i32) -> [u8; 4] {
+        if x < 0 || y < 0 || (x as usize) >= self.w || (y as usize) >= self.h {
+            return [0, 0, 0, 0];
+        }
+        let i = ((y as usize) * self.w + (x as usize)) * 4;
+        [
+            self.data[i],
+            self.data[i + 1],
+            self.data[i + 2],
+            self.data[i + 3],
+        ]
+    }
+
+    pub fn clear_rect(&mut self, x0: i32, y0: i32, x1: i32, y1: i32) {
+        for y in y0..=y1 {
+            for x in x0..=x1 {
+                self.set(x, y, [0, 0, 0, 0]);
+            }
+        }
+    }
+
+    /// Drop any pixels on the outermost texel ring. Pose transforms can expand
+    /// a silhouette by one pixel; clearing that ring preserves the transparent
+    /// margin NEAREST sampling relies on instead of clipping the sprite.
+    /// Shift the opaque content horizontally so its bounding box is centred,
+    /// and vertically so its lowest pixel sits on `bottom`. Used by wildlife
+    /// pose art: a lying animal and a standing one must share the same ground
+    /// line, otherwise the renderer's bottom-anchored rect makes it float.
+    pub fn anchor_content_bottom(&mut self, bottom: usize) -> Option<(usize, usize, usize, usize)> {
+        let (min_x, min_y, max_x, max_y) = self.content_bounds()?;
+        let dx = ((self.w - 1) as i32 - max_x as i32 - min_x as i32).div_euclid(2);
+        let dy = bottom as i32 - max_y as i32;
+        if dx != 0 || dy != 0 {
+            let orig = self.data.clone();
+            self.data.fill(0);
+            for y in 0..self.h {
+                for x in 0..self.w {
+                    let i = (y * self.w + x) * 4;
+                    if orig[i + 3] == 0 {
+                        continue;
+                    }
+                    let nx = x as i32 + dx;
+                    let ny = y as i32 + dy;
+                    if nx >= 0 && ny >= 0 && (nx as usize) < self.w && (ny as usize) < self.h {
+                        let di = ((ny as usize) * self.w + nx as usize) * 4;
+                        self.data[di..di + 4].copy_from_slice(&orig[i..i + 4]);
+                    }
+                }
+            }
+        }
+        self.content_bounds()
+    }
+
+    pub fn clear_border(&mut self) {
+        if self.w == 0 || self.h == 0 {
+            return;
+        }
+        for x in 0..self.w {
+            self.set(x as i32, 0, [0, 0, 0, 0]);
+            self.set(x as i32, self.h as i32 - 1, [0, 0, 0, 0]);
+        }
+        for y in 0..self.h {
+            self.set(0, y as i32, [0, 0, 0, 0]);
+            self.set(self.w as i32 - 1, y as i32, [0, 0, 0, 0]);
+        }
+    }
+
+    /// Move an inclusive pixel region by whole pixels. Source and destination
+    /// may overlap: the region is copied before the source is cleared.
+    pub fn translate_rect(&mut self, x0: i32, y0: i32, x1: i32, y1: i32, dx: i32, dy: i32) {
+        let mut pixels = Vec::new();
+        for y in y0..=y1 {
+            for x in x0..=x1 {
+                let c = self.sample(x, y);
+                if c[3] > 0 {
+                    pixels.push((x, y, c));
+                }
+            }
+        }
+        self.clear_rect(x0, y0, x1, y1);
+        for (x, y, c) in pixels {
+            self.set(x + dx, y + dy, c);
         }
     }
 
@@ -1217,14 +1305,24 @@ pub fn humanoid_pose_slot(era: TechEra, cult: CultureStyle, role: CitizenRole, w
 // the building/humanoid/fire/remnant budgets. The legacy per-species
 // `wildlife: Vec<[TextureHandle; 2]>` portraits are kept unchanged for the
 // inspector and menu dioramas (28 tiny textures, same as before); only the
-// world pass reads the packed sheet, so adding two poses per species costs one
-// texture rather than 28 more.
+// world pass reads the packed gait sheet plus the behaviour pose sheet below,
+// so adding poses costs textures rather than 28 handles per pose.
 pub const WILDLIFE_WALK_FRAMES: usize = 4;
 pub const WILDLIFE_CELL_W: usize = 18;
 pub const WILDLIFE_CELL_H: usize = 16;
 pub const WILDLIFE_SHEET_COLS: usize = Species::ALL.len();
 pub const WILDLIFE_SHEET_ROWS: usize = WILDLIFE_WALK_FRAMES;
 pub const WILDLIFE_SHEET_FRAMES: usize = WILDLIFE_SHEET_COLS * WILDLIFE_SHEET_ROWS;
+
+// Packed pose sheet: 14 species columns x (7 poses * 2 cells) rows. Grazing,
+// alert, stalking, gliding, resting and running each own two authored cells;
+// normal travel keeps the original four-cell gait sheet. One extra 252 x 224
+// texture replaces what would otherwise be 196 standalone textures.
+pub const WILDLIFE_POSE_FRAMES: usize = 2;
+pub const WILDLIFE_POSE_COUNT: usize = WildlifePose::ALL.len();
+pub const WILDLIFE_POSE_COLS: usize = Species::ALL.len();
+pub const WILDLIFE_POSE_ROWS: usize = WILDLIFE_POSE_COUNT * WILDLIFE_POSE_FRAMES;
+pub const WILDLIFE_POSE_SHEET_FRAMES: usize = WILDLIFE_POSE_COLS * WILDLIFE_POSE_ROWS;
 
 pub const DETAIL_CELL_W: usize = 16;
 pub const DETAIL_CELL_H: usize = 20;
@@ -1939,6 +2037,9 @@ pub struct SpriteAtlas {
     /// Packed 14 x 4 wildlife gait sheet (18 x 16 cells). One texture carries
     /// every species' four-frame walk/idle cycle; see the budget comment above.
     pub wildlife_sheet: SpriteSheet,
+    /// Packed 14 x 14 wildlife pose sheet: seven authored behaviour poses,
+    /// two cells each. See `WILDLIFE_POSE_*` for the layout.
+    pub wildlife_pose_sheet: SpriteSheet,
     // Humanoid base sprites [era_tier 0..5][culture 0..4][frame 0..2]
     pub humanoids: Vec<Vec<[TextureHandle; 2]>>,
     // Buildings [building_kind 0..11][culture 0..4]
@@ -2033,6 +2134,7 @@ impl SpriteAtlas {
         //   0 Deer, 1 Bison, 2 Boar, 3 Wolf, 4 Bear, 5 Eagle, 6 Fish,
         //   7 Hare, 8 Elk, 9 Fox, 10 Cougar, 11 Vulture, 12 Seal, 13 Crab.
         let wildlife_sheet = build_wildlife_sheet(ctx, creature_outline);
+        let wildlife_pose_sheet = build_wildlife_pose_sheet(ctx, creature_outline);
         let species_list = Species::ALL;
         let mut wildlife = Vec::with_capacity(species_list.len());
         for (si, &sp) in species_list.iter().enumerate() {
@@ -2160,6 +2262,7 @@ impl SpriteAtlas {
         Self {
             wildlife,
             wildlife_sheet,
+            wildlife_pose_sheet,
             humanoids,
             buildings,
             trees,
@@ -2194,6 +2297,17 @@ impl SpriteAtlas {
     pub fn wildlife_frame(&self, sp: Species, frame: usize) -> SpriteFrame<'_> {
         self.wildlife_sheet
             .frame(wildlife_frame_index(sp, frame))
+    }
+
+    /// Two-cell behaviour pose (graze/alert/run/stalk/soar/rest/follow).
+    pub fn wildlife_pose(
+        &self,
+        sp: Species,
+        pose: WildlifePose,
+        frame: usize,
+    ) -> SpriteFrame<'_> {
+        self.wildlife_pose_sheet
+            .frame(wildlife_pose_frame_index(sp, pose, frame))
     }
 
     pub fn humanoid_tex(&self, era: TechEra, cult: CultureStyle, frame: usize) -> &TextureHandle {
@@ -2770,7 +2884,10 @@ fn animal_gait(sp: Species) -> AnimalGait {
 /// ~8 px and holds up when the inspector draws it 4-8x larger as a portrait.
 /// All silhouettes are centred by `PixelCanvas::center_content` after the
 /// outline pass, so the transparent margin is even on every side.
-fn make_animal_sprite(sp: Species, frame: usize, outline: [u8; 4]) -> PixelCanvas {
+/// Authored species body. Pose transforms are applied by `make_animal_sprite`
+/// (gait sheet) and `make_animal_pose_sprite` (behaviour sheet) before the
+/// outline and centring pass, so a lowered head keeps a clean silhouette.
+fn make_animal_body(sp: Species, frame: usize) -> PixelCanvas {
     let mut c = PixelCanvas::new(18, 16);
     let gait = animal_gait(sp);
     let f = frame & (WILDLIFE_WALK_FRAMES - 1);
@@ -3420,8 +3537,547 @@ fn make_animal_sprite(sp: Species, frame: usize, outline: [u8; 4]) -> PixelCanva
             c.set(8, 10, dk);
         }
     }
+    c
+}
+
+fn make_animal_sprite(sp: Species, frame: usize, outline: [u8; 4]) -> PixelCanvas {
+    let mut c = make_animal_body(sp, frame);
     c.apply_outline(outline);
     c.center_content();
+    c
+}
+
+/// Per-species anatomy boxes used by the behaviour pose transforms. All
+/// coordinates are in the raw 18 x 16 authoring canvas (before outline and
+/// centring), so a lowered head can never widen the transparent margin.
+struct WildlifePoseRig {
+    head: [i32; 4],
+    /// Antlers, horns, ears or eye stalks that travel with the head.
+    head_extra: Option<[i32; 4]>,
+    body: [i32; 4],
+    legs: [i32; 4],
+    neck_from: (i32, i32),
+    neck_to: (i32, i32),
+    body_sample: (i32, i32),
+    leg_sample: (i32, i32),
+    body_bottom: i32,
+    foot_y: i32,
+    leg_xs: [(i32, i32); 2],
+}
+
+fn wildlife_pose_rig(sp: Species) -> WildlifePoseRig {
+    match sp {
+        Species::Deer => WildlifePoseRig {
+            head: [10, 4, 15, 6],
+            head_extra: Some([9, 2, 15, 3]),
+            body: [2, 5, 10, 10],
+            legs: [3, 10, 10, 13],
+            neck_from: (9, 8),
+            neck_to: (11, 7),
+            body_sample: (6, 8),
+            leg_sample: (4, 11),
+            body_bottom: 10,
+            foot_y: 13,
+            leg_xs: [(4, 13), (9, 13)],
+        },
+        Species::Bison => WildlifePoseRig {
+            head: [11, 4, 15, 9],
+            head_extra: Some([9, 4, 15, 5]),
+            body: [2, 5, 12, 10],
+            legs: [3, 10, 13, 13],
+            neck_from: (10, 8),
+            neck_to: (12, 8),
+            body_sample: (6, 8),
+            leg_sample: (4, 11),
+            body_bottom: 10,
+            foot_y: 13,
+            leg_xs: [(4, 13), (11, 13)],
+        },
+        Species::Boar => WildlifePoseRig {
+            head: [10, 4, 15, 9],
+            head_extra: Some([10, 4, 12, 5]),
+            body: [2, 6, 9, 10],
+            legs: [3, 10, 10, 12],
+            neck_from: (9, 9),
+            neck_to: (11, 9),
+            body_sample: (6, 8),
+            leg_sample: (4, 11),
+            body_bottom: 10,
+            foot_y: 12,
+            leg_xs: [(4, 12), (9, 12)],
+        },
+        Species::Wolf => WildlifePoseRig {
+            head: [10, 3, 15, 6],
+            head_extra: Some([11, 3, 13, 3]),
+            body: [2, 6, 10, 10],
+            legs: [3, 10, 10, 13],
+            neck_from: (9, 8),
+            neck_to: (11, 7),
+            body_sample: (6, 8),
+            leg_sample: (4, 11),
+            body_bottom: 10,
+            foot_y: 13,
+            leg_xs: [(4, 13), (9, 13)],
+        },
+        Species::Bear => WildlifePoseRig {
+            head: [11, 3, 15, 8],
+            head_extra: Some([11, 3, 13, 4]),
+            body: [2, 5, 12, 10],
+            legs: [3, 10, 12, 13],
+            neck_from: (10, 8),
+            neck_to: (12, 8),
+            body_sample: (6, 8),
+            leg_sample: (4, 11),
+            body_bottom: 10,
+            foot_y: 13,
+            leg_xs: [(4, 13), (10, 13)],
+        },
+        Species::Eagle => WildlifePoseRig {
+            head: [12, 5, 15, 8],
+            head_extra: Some([12, 5, 13, 5]),
+            body: [7, 7, 11, 10],
+            legs: [9, 9, 10, 10],
+            neck_from: (11, 8),
+            neck_to: (13, 8),
+            body_sample: (9, 8),
+            leg_sample: (9, 10),
+            body_bottom: 10,
+            foot_y: 10,
+            leg_xs: [(9, 10), (10, 10)],
+        },
+        Species::Fish => WildlifePoseRig {
+            head: [10, 5, 13, 8],
+            head_extra: None,
+            body: [3, 5, 12, 9],
+            legs: [3, 10, 3, 10],
+            neck_from: (10, 8),
+            neck_to: (11, 8),
+            body_sample: (8, 8),
+            leg_sample: (5, 8),
+            body_bottom: 9,
+            foot_y: 9,
+            leg_xs: [(4, 9), (10, 9)],
+        },
+        Species::Hare => WildlifePoseRig {
+            head: [10, 4, 13, 8],
+            head_extra: Some([9, 2, 12, 5]),
+            body: [2, 7, 10, 10],
+            legs: [3, 10, 10, 13],
+            neck_from: (9, 8),
+            neck_to: (11, 8),
+            body_sample: (6, 9),
+            leg_sample: (4, 11),
+            body_bottom: 10,
+            foot_y: 13,
+            leg_xs: [(4, 13), (9, 13)],
+        },
+        Species::Elk => WildlifePoseRig {
+            head: [11, 4, 15, 8],
+            head_extra: Some([7, 2, 15, 4]),
+            body: [2, 5, 12, 10],
+            legs: [3, 10, 12, 13],
+            neck_from: (10, 8),
+            neck_to: (12, 7),
+            body_sample: (6, 8),
+            leg_sample: (4, 11),
+            body_bottom: 10,
+            foot_y: 13,
+            leg_xs: [(4, 13), (10, 13)],
+        },
+        Species::Fox => WildlifePoseRig {
+            head: [10, 3, 15, 7],
+            head_extra: Some([10, 3, 12, 4]),
+            body: [2, 6, 10, 10],
+            legs: [3, 10, 10, 13],
+            neck_from: (9, 8),
+            neck_to: (11, 8),
+            body_sample: (6, 8),
+            leg_sample: (4, 11),
+            body_bottom: 10,
+            foot_y: 13,
+            leg_xs: [(4, 13), (9, 13)],
+        },
+        Species::Cougar => WildlifePoseRig {
+            head: [11, 4, 15, 8],
+            head_extra: Some([11, 4, 13, 4]),
+            body: [2, 7, 11, 10],
+            legs: [4, 10, 11, 13],
+            neck_from: (10, 8),
+            neck_to: (12, 8),
+            body_sample: (6, 8),
+            leg_sample: (5, 11),
+            body_bottom: 10,
+            foot_y: 13,
+            leg_xs: [(5, 13), (10, 13)],
+        },
+        Species::Vulture => WildlifePoseRig {
+            head: [12, 5, 15, 8],
+            head_extra: Some([10, 6, 12, 7]),
+            body: [7, 8, 11, 10],
+            legs: [9, 9, 10, 10],
+            neck_from: (11, 9),
+            neck_to: (13, 8),
+            body_sample: (9, 9),
+            leg_sample: (9, 10),
+            body_bottom: 10,
+            foot_y: 10,
+            leg_xs: [(9, 10), (10, 10)],
+        },
+        Species::Seal => WildlifePoseRig {
+            head: [12, 4, 15, 9],
+            head_extra: None,
+            body: [3, 5, 12, 9],
+            legs: [3, 10, 3, 10],
+            neck_from: (11, 8),
+            neck_to: (13, 8),
+            body_sample: (8, 8),
+            leg_sample: (4, 8),
+            body_bottom: 9,
+            foot_y: 9,
+            leg_xs: [(4, 9), (10, 9)],
+        },
+        Species::Crab => WildlifePoseRig {
+            head: [5, 3, 10, 4],
+            head_extra: None,
+            body: [2, 5, 15, 9],
+            legs: [4, 9, 12, 12],
+            neck_from: (7, 5),
+            neck_to: (7, 5),
+            body_sample: (7, 7),
+            leg_sample: (5, 10),
+            body_bottom: 9,
+            foot_y: 12,
+            leg_xs: [(4, 12), (11, 12)],
+        },
+    }
+}
+
+fn translate_all(c: &mut PixelCanvas, dy: i32) {
+    if let Some((x0, y0, x1, y1)) = c.content_bounds() {
+        c.translate_rect(x0 as i32, y0 as i32, x1 as i32, y1 as i32, 0, dy);
+    }
+}
+
+fn draw_pose_line(
+    c: &mut PixelCanvas,
+    from: (i32, i32),
+    to: (i32, i32),
+    thick: i32,
+    color: [u8; 4],
+    rim: [u8; 4],
+) {
+    let dx = to.0 - from.0;
+    let dy = to.1 - from.1;
+    let steps = dx.abs().max(dy.abs()).max(1);
+    for i in 0..=steps {
+        let t = i as f32 / steps as f32;
+        let x = from.0 + (dx as f32 * t).round() as i32;
+        let y = from.1 + (dy as f32 * t).round() as i32;
+        for k in 0..thick {
+            c.set(x, y + k, color);
+        }
+        if y > 0 {
+            c.set(x, y - 1, rim);
+        }
+    }
+}
+
+/// Apply one behaviour pose to an authored species body. The body itself is
+/// never replaced: heads, necks, legs and carriage move within the same
+/// species silhouette, so a grazing deer still reads as a deer.
+fn apply_wildlife_pose(c: &mut PixelCanvas, sp: Species, pose: WildlifePose, frame: u8) {
+    let rig = wildlife_pose_rig(sp);
+    let body_col = c.sample(rig.body_sample.0, rig.body_sample.1);
+    let leg_col = c.sample(rig.leg_sample.0, rig.leg_sample.1);
+    let rim_col = c.sample(rig.body_sample.0, (rig.body_sample.1 - 1).max(0));
+    let body_col = if body_col[3] == 0 {
+        [140, 110, 80, 255]
+    } else {
+        body_col
+    };
+    let leg_col = if leg_col[3] == 0 { body_col } else { leg_col };
+    let rim_col = if rim_col[3] == 0 { body_col } else { rim_col };
+    let f = i32::from(frame & 1);
+
+    match pose {
+        WildlifePose::Graze => {
+            // Fish, seals and crabs bottom-feed by settling their whole body;
+            // quadrupeds keep their feet planted and drop only the head.
+            if matches!(sp, Species::Fish | Species::Seal | Species::Crab) {
+                translate_all(c, 1 + f);
+                if sp == Species::Crab {
+                    c.hline(4, 11, rig.foot_y + 1, leg_col);
+                }
+                return;
+            }
+            let (dx, dy) = match sp {
+                Species::Bison => (0, 2),
+                Species::Boar => (1, 2),
+                Species::Bear => (1, 3),
+                Species::Elk => (1, 3),
+                Species::Hare => (1, 3),
+                Species::Cougar => (1, 3),
+                Species::Eagle | Species::Vulture => (0, 3),
+                _ => (1, 4),
+            };
+            // Keep the moved head inside the 18 px cell; the body already owns
+            // the left edge and the outline needs one transparent texel.
+            let dx = dx.min((15 - rig.head[2]).max(0));
+            let chew = if f == 1 { -1 } else { 0 };
+            let (dx, dy) = (dx, dy + chew);
+            c.translate_rect(
+                rig.head[0],
+                rig.head[1],
+                rig.head[2],
+                rig.head[3],
+                dx,
+                dy,
+            );
+            if let Some(extra) = rig.head_extra {
+                c.translate_rect(extra[0], extra[1], extra[2], extra[3], dx, dy);
+            }
+            draw_pose_line(
+                c,
+                rig.neck_from,
+                (rig.neck_to.0 + dx, rig.neck_to.1 + dy),
+                2,
+                body_col,
+                rim_col,
+            );
+            // Nose-to-ground contact: one bright pixel so the pose reads as
+            // eating rather than merely looking down.
+            c.set(rig.neck_to.0 + dx + 1, rig.neck_to.1 + dy + 1, rim_col);
+        }
+        WildlifePose::Alert => {
+            if matches!(sp, Species::Fish | Species::Seal) {
+                translate_all(c, -1 - f);
+                return;
+            }
+            if sp == Species::Crab {
+                let lift = 1 + f;
+                c.translate_rect(5, 3, 10, 4, 0, -lift);
+                c.set(5, 4, leg_col);
+                c.set(10, 4, leg_col);
+                c.set(5, 5 - lift, [30, 24, 20, 255]);
+                c.set(10, 5 - lift, [30, 24, 20, 255]);
+                return;
+            }
+            let lift = (match sp {
+                Species::Hare => 2,
+                _ => 1,
+            } + f)
+                .min((rig.head[1] - 2).max(0));
+            c.translate_rect(
+                rig.head[0],
+                rig.head[1],
+                rig.head[2],
+                rig.head[3],
+                0,
+                -lift,
+            );
+            if let Some(extra) = rig.head_extra {
+                let extra_lift = lift.min((extra[1] - 2).max(0));
+                c.translate_rect(extra[0], extra[1], extra[2], extra[3], 0, -extra_lift);
+            }
+            draw_pose_line(
+                c,
+                rig.neck_from,
+                (rig.neck_to.0, rig.neck_to.1 - lift),
+                2,
+                body_col,
+                rim_col,
+            );
+        }
+        WildlifePose::Stalk => {
+            translate_all(c, 1);
+            if sp == Species::Crab {
+                // Claws lead, shell stays low.
+                c.translate_rect(2, 6, 3, 8, -1, 0);
+                c.translate_rect(13, 6, 15, 8, 1, 0);
+                return;
+            }
+            if !matches!(sp, Species::Fish | Species::Seal) {
+                c.clear_rect(
+                    rig.legs[0],
+                    rig.legs[1] + 1,
+                    rig.legs[2],
+                    rig.legs[3] + 1,
+                );
+            }
+            let forward = match sp {
+                Species::Eagle | Species::Vulture => 1,
+                Species::Fish | Species::Seal => 1,
+                _ => 2,
+            };
+            c.translate_rect(
+                rig.head[0],
+                rig.head[1] + 1,
+                rig.head[2],
+                rig.head[3] + 1,
+                forward,
+                0,
+            );
+            if let Some(extra) = rig.head_extra {
+                c.translate_rect(
+                    extra[0],
+                    extra[1] + 1,
+                    extra[2],
+                    extra[3] + 1,
+                    forward,
+                    0,
+                );
+            }
+            draw_pose_line(
+                c,
+                (rig.neck_from.0, rig.neck_from.1 + 1),
+                (rig.neck_to.0 + forward, rig.neck_to.1 + 1),
+                2,
+                body_col,
+                rim_col,
+            );
+            for (x, foot) in rig.leg_xs {
+                let top = rig.body_bottom + 2;
+                for y in top..=foot {
+                    c.set(x, y, leg_col);
+                }
+                c.set(x, foot + 1, rim_col);
+            }
+        }
+        WildlifePose::Rest => {
+            translate_all(c, 2);
+            c.clear_rect(
+                rig.legs[0],
+                rig.legs[1] + 2,
+                rig.legs[2],
+                rig.legs[3] + 2,
+            );
+            // Folded legs / belly contact keeps the animal on the ground.
+            c.hline(
+                rig.body[0] + 1,
+                rig.body[2] - 1,
+                rig.body_bottom + 2,
+                leg_col,
+            );
+            if sp == Species::Crab {
+                c.hline(4, 11, rig.foot_y + 2, leg_col);
+            }
+            if f == 1 {
+                // A single-pixel breath lift on the secondary cell.
+                c.hline(
+                    rig.body[0] + 2,
+                    rig.body[2] - 2,
+                    rig.body_bottom + 1,
+                    rim_col,
+                );
+            }
+        }
+        WildlifePose::Run => {
+            // Gallop cell: head and chest reach forward; the legs come from
+            // the authored gait cells selected by `wildlife_pose_art_frame`.
+            c.translate_rect(
+                rig.head[0],
+                rig.head[1],
+                rig.head[2],
+                rig.head[3],
+                1,
+                0,
+            );
+            if let Some(extra) = rig.head_extra {
+                c.translate_rect(extra[0], extra[1], extra[2], extra[3], 1, 0);
+            }
+            if !matches!(sp, Species::Fish | Species::Seal | Species::Crab) {
+                draw_pose_line(
+                    c,
+                    rig.neck_from,
+                    (rig.neck_to.0 + 1, rig.neck_to.1),
+                    2,
+                    body_col,
+                    rim_col,
+                );
+            }
+        }
+        WildlifePose::Follow => {
+            // Travel keeps the authored gait silhouette. A one-pixel head lift
+            // gives trailing juveniles a readable "looking for the adult" cue
+            // only on the secondary cell.
+            if f == 1 {
+                c.translate_rect(
+                    rig.head[0],
+                    rig.head[1],
+                    rig.head[2],
+                    rig.head[3],
+                    0,
+                    -1,
+                );
+                if let Some(extra) = rig.head_extra {
+                    c.translate_rect(extra[0], extra[1], extra[2], extra[3], 0, -1);
+                }
+            }
+        }
+        WildlifePose::Soar => {
+            // The authored wing/tail stroke carries the aerial and aquatic
+            // glide; ground species use a raised alert head if the matrix is
+            // ever asked for an impossible pose.
+            if !sp.is_aerial() && !sp.is_aquatic() {
+                c.translate_rect(
+                    rig.head[0],
+                    rig.head[1],
+                    rig.head[2],
+                    rig.head[3],
+                    0,
+                    -1,
+                );
+            }
+        }
+    }
+}
+
+fn wildlife_pose_art_frame(pose: WildlifePose, frame: u8) -> usize {
+    match pose {
+        WildlifePose::Run => {
+            if frame & 1 == 0 {
+                1
+            } else {
+                3
+            }
+        }
+        WildlifePose::Follow => {
+            if frame & 1 == 0 {
+                0
+            } else {
+                2
+            }
+        }
+        WildlifePose::Stalk => {
+            if frame & 1 == 0 {
+                0
+            } else {
+                2
+            }
+        }
+        WildlifePose::Soar => {
+            if frame & 1 == 0 {
+                0
+            } else {
+                2
+            }
+        }
+        WildlifePose::Graze | WildlifePose::Alert | WildlifePose::Rest => 0,
+    }
+}
+
+fn make_animal_pose_sprite(
+    sp: Species,
+    pose: WildlifePose,
+    frame: u8,
+    outline: [u8; 4],
+) -> PixelCanvas {
+    let base = wildlife_pose_art_frame(pose, frame);
+    let mut c = make_animal_body(sp, base);
+    apply_wildlife_pose(&mut c, sp, pose, frame);
+    c.apply_outline(outline);
+    c.anchor_content_bottom(WILDLIFE_CELL_H - 2);
+    c.clear_border();
     c
 }
 
@@ -4758,6 +5414,47 @@ fn build_humanoid_view_sheet(ctx: &egui::Context, outline: [u8; 4]) -> SpriteShe
 #[inline]
 pub fn wildlife_frame_index(sp: Species, frame: usize) -> usize {
     sp.index() * WILDLIFE_WALK_FRAMES + frame % WILDLIFE_WALK_FRAMES
+}
+
+/// Packed pose row-major index: row = pose * 2 + cell, column = species.
+#[inline]
+pub fn wildlife_pose_frame_index(sp: Species, pose: WildlifePose, frame: usize) -> usize {
+    let row = pose.index() * WILDLIFE_POSE_FRAMES + frame % WILDLIFE_POSE_FRAMES;
+    row * WILDLIFE_POSE_COLS + sp.index()
+}
+
+fn build_wildlife_pose_sheet(ctx: &egui::Context, outline: [u8; 4]) -> SpriteSheet {
+    let width = WILDLIFE_POSE_COLS * WILDLIFE_CELL_W;
+    let height = WILDLIFE_POSE_ROWS * WILDLIFE_CELL_H;
+    let mut data = vec![0_u8; width * height * 4];
+    for &sp in &Species::ALL {
+        for pose in WildlifePose::ALL {
+            for frame in 0..WILDLIFE_POSE_FRAMES {
+                let canvas = make_animal_pose_sprite(sp, pose, frame as u8, outline);
+                blit_cell(
+                    &mut data,
+                    width,
+                    height,
+                    wildlife_pose_frame_index(sp, pose, frame),
+                    WILDLIFE_CELL_W,
+                    WILDLIFE_CELL_H,
+                    &canvas,
+                );
+            }
+        }
+    }
+    let texture = ctx.load_texture(
+        "packed_wildlife_poses",
+        ColorImage::from_rgba_unmultiplied([width, height], &data),
+        TextureOptions::NEAREST,
+    );
+    SpriteSheet::new(
+        texture,
+        WILDLIFE_CELL_W,
+        WILDLIFE_CELL_H,
+        WILDLIFE_POSE_COLS,
+        WILDLIFE_POSE_ROWS,
+    )
 }
 
 fn build_wildlife_sheet(ctx: &egui::Context, outline: [u8; 4]) -> SpriteSheet {
@@ -14255,6 +14952,117 @@ mod tests {
             );
         }
         assert_eq!(seen.len(), WILDLIFE_SHEET_FRAMES);
+    }
+
+    #[test]
+    fn wildlife_pose_sheet_has_one_cell_per_species_pose_and_frame() {
+        assert_eq!(WILDLIFE_POSE_FRAMES, 2);
+        assert_eq!(WILDLIFE_POSE_COUNT, 7);
+        assert_eq!(WILDLIFE_POSE_COLS, Species::ALL.len());
+        assert_eq!(WILDLIFE_POSE_ROWS, 14);
+        assert_eq!(WILDLIFE_POSE_SHEET_FRAMES, 196);
+        assert_eq!(
+            WILDLIFE_POSE_SHEET_FRAMES,
+            Species::ALL.len() * WildlifePose::ALL.len() * WILDLIFE_POSE_FRAMES
+        );
+        // Performance cap: one small texture, not 196 handles.
+        assert!(WILDLIFE_POSE_SHEET_FRAMES <= 256);
+
+        let mut seen = std::collections::HashSet::new();
+        for &sp in &Species::ALL {
+            for pose in WildlifePose::ALL {
+                for frame in 0..WILDLIFE_POSE_FRAMES {
+                    let cell = wildlife_pose_frame_index(sp, pose, frame);
+                    assert_eq!(
+                        cell,
+                        wildlife_pose_frame_index(sp, pose, frame),
+                        "pose cell pick is not deterministic"
+                    );
+                    assert!(
+                        seen.insert(cell),
+                        "{sp:?}/{pose:?}/{frame} shares a packed pose cell"
+                    );
+                    assert!(cell < WILDLIFE_POSE_SHEET_FRAMES);
+                }
+                // Wrapping a monotonically increasing clock is safe.
+                assert_eq!(
+                    wildlife_pose_frame_index(sp, pose, WILDLIFE_POSE_FRAMES),
+                    wildlife_pose_frame_index(sp, pose, 0)
+                );
+            }
+        }
+        assert_eq!(seen.len(), WILDLIFE_POSE_SHEET_FRAMES);
+    }
+
+    #[test]
+    fn every_species_has_a_distinct_silhouette_in_every_pose() {
+        let outline = [54, 42, 42, 255];
+        for pose in WildlifePose::ALL {
+            for frame in 0..WILDLIFE_POSE_FRAMES {
+                let mut shapes = std::collections::HashSet::new();
+                for &sp in &Species::ALL {
+                    let canvas = make_animal_pose_sprite(sp, pose, frame as u8, outline);
+                    let shape = canvas
+                        .data
+                        .chunks_exact(4)
+                        .fold(0u64, |h, p| h.wrapping_mul(1099511628211) ^ p[3] as u64);
+                    assert!(
+                        shapes.insert(shape),
+                        "{pose:?}/{frame} reuses a generic silhouette"
+                    );
+                }
+                assert_eq!(shapes.len(), Species::ALL.len());
+            }
+        }
+    }
+
+    #[test]
+    fn every_species_has_readable_and_distinct_pose_silhouettes() {
+        let outline = [54, 42, 42, 255];
+        let mut problems = Vec::new();
+        for &sp in &Species::ALL {
+            let mut hashes = std::collections::HashSet::new();
+            for pose in WildlifePose::ALL {
+                for frame in 0..WILDLIFE_POSE_FRAMES {
+                    let canvas = make_animal_pose_sprite(sp, pose, frame as u8, outline);
+                    assert_eq!(canvas.w, WILDLIFE_CELL_W);
+                    assert_eq!(canvas.h, WILDLIFE_CELL_H);
+                    let opaque = canvas.opaque_count();
+                    if opaque < 24 {
+                        problems.push(format!(
+                            "{sp:?}/{pose:?}/{frame} pose is nearly empty ({opaque} px)"
+                        ));
+                    }
+                    let (x0, y0, x1, y1) = canvas.content_bounds().expect("pose content");
+                    if x0 < 1 || y0 < 1 || x1 + 1 >= canvas.w || y1 + 1 >= canvas.h {
+                        problems.push(format!(
+                            "{sp:?}/{pose:?}/{frame} bounds {x0},{y0}..{x1},{y1}"
+                        ));
+                    }
+                    if y1 != WILDLIFE_CELL_H - 2 {
+                        problems.push(format!(
+                            "{sp:?}/{pose:?}/{frame} lost the shared ground line ({y1})"
+                        ));
+                    }
+                    let again = make_animal_pose_sprite(sp, pose, frame as u8, outline);
+                    assert_eq!(canvas.data, again.data, "{sp:?}/{pose:?} is not deterministic");
+                    hashes.insert(variant_hash(
+                        canvas
+                            .data
+                            .chunks_exact(4)
+                            .fold(0u64, |h, p| h.wrapping_mul(1099511628211) ^ p[3] as u64),
+                    ));
+                }
+            }
+            let minimum = if sp.is_aerial() || sp.is_aquatic() { 3 } else { 4 };
+            if hashes.len() < minimum {
+                problems.push(format!(
+                    "{sp:?} only produced {} distinct pose silhouettes",
+                    hashes.len()
+                ));
+            }
+        }
+        assert!(problems.is_empty(), "{problems:#?}");
     }
 
     #[test]

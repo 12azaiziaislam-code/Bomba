@@ -82,6 +82,16 @@ fn resting_phase(age_days: f32, id: u64) -> bool {
     (age_days + offset).rem_euclid(REST_PERIOD_DAYS) < REST_WINDOW_DAYS
 }
 
+/// Read-only pose hook: the render pass uses the same rest window as the
+/// simulation without duplicating the constants.
+#[inline]
+pub fn resting_now(age_days: f32, id: u64) -> bool {
+    if !age_days.is_finite() {
+        return false;
+    }
+    resting_phase(age_days, id)
+}
+
 /// Stable direction used when two animals occupy the exact same point.
 #[inline]
 fn pair_angle(a: u64, b: u64) -> f32 {
