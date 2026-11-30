@@ -200,6 +200,35 @@ fn overview(ui: &mut egui::Ui, app: &mut GenesisApp, density: RailDensity) {
     );
     theme::stat_row(
         ui,
+        "Curiosity / Competence",
+        &format!(
+            "{:.0}% / {:.0}%",
+            app.sim.beings.avg_curiosity * 100.0,
+            app.sim.beings.avg_competence * 100.0
+        ),
+        theme::VIOLET,
+    );
+    theme::stat_row(
+        ui,
+        "Learning / Exploring",
+        &format!(
+            "{:.0}% · {:.0}%",
+            app.sim.beings.avg_learning_progress * 100.0,
+            app.sim.beings.exploration_pct * 100.0
+        ),
+        theme::CYAN,
+    );
+    theme::stat_row(
+        ui,
+        "Goals won / Explore events",
+        &format!(
+            "{} / {}",
+            app.sim.beings.goal_successes, app.sim.beings.total_explorations
+        ),
+        theme::TEXT,
+    );
+    theme::stat_row(
+        ui,
         "Sick / Speaking",
         &format!(
             "{} · {:.0}%",
