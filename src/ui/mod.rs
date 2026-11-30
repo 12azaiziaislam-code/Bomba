@@ -18,6 +18,7 @@ mod remnants_panel;
 pub mod render_world;
 pub mod systems_panels;
 pub mod settings_panel;
+pub mod space_icons;
 pub mod space_panel;
 mod tech_tree;
 mod theme;
