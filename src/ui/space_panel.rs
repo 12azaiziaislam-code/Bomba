@@ -1254,6 +1254,70 @@ pub fn show(
     });
 
     // ------------------------------------------------------------------
+    // Active alerts and event log
+    // ------------------------------------------------------------------
+    let alerts = sim.space.active_alerts();
+    if !alerts.is_empty() {
+        let header = if alerts
+            .iter()
+            .any(|a| a.level == crate::sim::space_events::AlertLevel::Critical)
+        {
+            theme::RED
+        } else {
+            theme::AMBER
+        };
+        theme::section_card(ui, "Active Alerts", header, |ui| {
+            for alert in &alerts {
+                let color = match alert.level {
+                    crate::sim::space_events::AlertLevel::Critical => theme::RED,
+                    crate::sim::space_events::AlertLevel::Warning => theme::AMBER,
+                    crate::sim::space_events::AlertLevel::Info => theme::CYAN,
+                };
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(format!(
+                            "{} · {}",
+                            alert.level.name(),
+                            alert.message
+                        ))
+                        .size(10.4)
+                        .color(color),
+                    )
+                    .wrap(),
+                );
+            }
+        });
+    }
+
+    if !sim.space.events.events.is_empty() {
+        theme::section_card(ui, "Deep Space Events", theme::VIOLET, |ui| {
+            for event in sim.space.events.recent(8) {
+                let color = if event.kind.is_danger() && event.severity >= 0.6 {
+                    theme::RED
+                } else if event.kind.is_rescue() {
+                    theme::CYAN
+                } else {
+                    theme::TEXT_DIM
+                };
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(format!(
+                            "[Yr {:.1}] {} ({:.0}%): {}",
+                            event.year,
+                            event.kind.name(),
+                            event.severity * 100.0,
+                            event.message
+                        ))
+                        .size(10.2)
+                        .color(color),
+                    )
+                    .wrap(),
+                );
+            }
+        });
+    }
+
+    // ------------------------------------------------------------------
     // Space log
     // ------------------------------------------------------------------
     if !sim.space.space_log.is_empty() {

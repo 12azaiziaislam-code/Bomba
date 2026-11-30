@@ -7,6 +7,7 @@ use crate::sim::planetary_map::{
     SurfaceClass, SurfaceTileInfo, PLANETARY_H, PLANETARY_W,
 };
 use crate::sim::solar_system::{BodyKind, CelestialBody, SolarSystem};
+use crate::sim::space_events::{AlertLevel, SpaceAlert, SpaceEventLog};
 use glam::DVec2;
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
@@ -511,6 +512,10 @@ pub struct SpaceProgram {
     pub ships_in_transit: Vec<SpaceShip>,
     pub colonies: Vec<SpaceColony>,
     pub space_log: VecDeque<String>,
+    /// Deep-space hazards, distress calls and rescue missions. The log is
+    /// derived session state and is rebuilt from ship/colony conditions after
+    /// loading a save.
+    pub events: SpaceEventLog,
     /// Body specs kept for lazy deterministic surface generation.
     body_templates: Vec<CelestialBody>,
     /// Indexed by solar-system body index. Generated on first access; the Sun
@@ -544,6 +549,7 @@ impl SpaceProgram {
             ships_in_transit: Vec::new(),
             colonies: Vec::new(),
             space_log: VecDeque::with_capacity(28),
+            events: SpaceEventLog::new(seed),
             body_templates: solar.bodies.clone(),
             surface_maps,
             active_surface_body: solar.earth_index,
@@ -1285,6 +1291,7 @@ impl SpaceProgram {
         }
 
         self.advance_transit(solar, dt_days, year);
+        self.step_space_events(solar, civ, dt_days, year);
         self.update_colonies(solar, dt_days, year);
         self.export_mining_output(civ, dt_days);
         self.animate_surface_colonists(dt_days);
@@ -1697,6 +1704,114 @@ impl SpaceProgram {
             ),
         );
     }
+
+    /// Advance deterministic hazards, distress calls and rescue missions. Body
+    /// environments are resolved once per tick from the same surveyed maps the
+    /// colony economy uses, so probabilities cannot drift from the world state.
+    fn step_space_events(
+        &mut self,
+        _solar: &SolarSystem,
+        civ: &mut CivilizationSystem,
+        dt_days: f32,
+        year: f64,
+    ) {
+        let mut envs: Vec<Option<BodyEnvironment>> = vec![None; self.body_templates.len()];
+        for ship in &self.ships_in_transit {
+            if let Some(slot) = envs.get_mut(ship.target_body_idx) {
+                if slot.is_none() {
+                    *slot = self.body_environment(ship.target_body_idx);
+                }
+            }
+        }
+        for colony in &self.colonies {
+            if let Some(slot) = envs.get_mut(colony.body_idx) {
+                if slot.is_none() {
+                    *slot = self.body_environment(colony.body_idx);
+                }
+            }
+        }
+        self.events.step(
+            &mut self.ships_in_transit,
+            &mut self.colonies,
+            &envs,
+            civ,
+            dt_days,
+            year,
+        );
+        for msg in self.events.drain_logs() {
+            self.push_log(year, msg);
+        }
+    }
+
+    /// Active operational alerts derived from real ship and colony condition.
+    /// The UI calls this every frame; it never stores invented warnings.
+    pub fn active_alerts(&self) -> Vec<SpaceAlert> {
+        let mut out = Vec::new();
+        for rescue in &self.events.rescues {
+            out.push(SpaceAlert {
+                level: AlertLevel::Warning,
+                message: format!(
+                    "Rescue tug for {} arrives in {:.0} days (success {:.0}%)",
+                    rescue.ship_name,
+                    rescue.days_remaining.max(0.0),
+                    rescue.success_chance * 100.0
+                ),
+            });
+        }
+        for ship in &self.ships_in_transit {
+            let condition = self.events.condition(ship.id);
+            if condition < 0.55 {
+                out.push(SpaceAlert {
+                    level: if condition < 0.30 {
+                        AlertLevel::Critical
+                    } else {
+                        AlertLevel::Warning
+                    },
+                    message: format!(
+                        "{} is at {:.0}% condition on the {} route",
+                        ship.name,
+                        condition * 100.0,
+                        self.body_templates
+                            .get(ship.target_body_idx)
+                            .map(|b| b.name)
+                            .unwrap_or("unknown")
+                    ),
+                });
+            }
+        }
+        for colony in &self.colonies {
+            if colony.status == ColonyStatus::Starving {
+                out.push(SpaceAlert {
+                    level: AlertLevel::Critical,
+                    message: format!(
+                        "{} is starving: short of {}",
+                        colony.name,
+                        colony.shortages().join(", ")
+                    ),
+                });
+            } else if colony.hazard_risk > 0.65 {
+                out.push(SpaceAlert {
+                    level: AlertLevel::Warning,
+                    message: format!(
+                        "{} sits on a high-hazard site ({:.0}%)",
+                        colony.name,
+                        colony.hazard_risk * 100.0
+                    ),
+                });
+            }
+        }
+        for event in self.events.events.iter().rev().take(6) {
+            if event.kind.is_danger() && event.severity >= 0.65 {
+                out.push(SpaceAlert {
+                    level: AlertLevel::Warning,
+                    message: format!("{}: {}", event.kind.name(), event.message),
+                });
+            }
+        }
+        out.truncate(8);
+        out
+    }
+
     fn update_colonies(&mut self, solar: &mut SolarSystem, dt_days: f32, year: f64) {
         let mut logs = Vec::new();
         let dt = dt_days as f64;

@@ -136,6 +136,7 @@ use crate::sim::space::{
     ColonyKind, ColonyStatus, EarthLiftoff, MissionKind, OffworldBldKind, OffworldBuilding,
     OffworldColonist, SpaceColony, SpaceShip, MIN_COLONY_EQUIPMENT, MIN_COLONY_SUPPLIES,
 };
+use crate::sim::space_events::SpaceEventLog;
 use crate::sim::tech::{TechId, TechState};
 use crate::sim::underground::{
     Cell, CellKind, CellPos, MineEntrance, OreKind, RegionRestore, LEVELS, MAX_ENTRANCES, MAX_FACE,
@@ -4939,6 +4940,7 @@ fn read_space<R: Read>(
         (buildings, colonists)
     };
     let total_launches = d.u64()?;
+    let seed = sim.seed;
     let s = &mut sim.space;
     s.active_liftoffs = liftoffs;
     s.ships_in_transit = ships;
@@ -4947,6 +4949,9 @@ fn read_space<R: Read>(
     s.surface_buildings = surface_buildings;
     s.surface_colonists = surface_colonists;
     s.total_launches = total_launches;
+    // Event logs are derived session state. Loading always starts from the
+    // deterministic seed and the real ship/colony condition in the file.
+    s.events = SpaceEventLog::new(seed);
     s.normalize_colony_logistics();
     Ok(())
 }
@@ -11225,6 +11230,39 @@ mod tests {
         assert_eq!(loaded.beings.injuries.len(), n);
         assert_eq!(loaded.beings.innovation.len(), n);
         advance_frames(&mut loaded, 10);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// Deep-space event logs are derived session state. A v16 file written
+    /// while alerts and rescue missions were active must still load, and the
+    /// loaded simulation starts from a clean deterministic event log.
+    #[test]
+    fn v16_space_events_load_without_breaking_saves() {
+        use crate::sim::space_events::{SpaceEvent, SpaceEventKind};
+
+        let path = temp_path("v16_space_events");
+        let mut sim = sample_sim();
+        sim.space.events.events.push_back(SpaceEvent {
+            id: 1,
+            year: 2.0,
+            kind: SpaceEventKind::AsteroidImpact,
+            severity: 0.8,
+            body_name: "Mars".to_string(),
+            ship_name: Some("Auria-1".to_string()),
+            colony_name: None,
+            message: "Asteroid debris struck Auria-1".to_string(),
+            damage: 12.0,
+            cargo_lost: 12.0,
+            crew_lost: 1,
+            rescue_cost: 0.0,
+        });
+        save_world(&path, &sim).expect("save v16 with events");
+        let mut loaded = Simulation::new_fresh(sim.seed);
+        load_world(&path, &mut loaded).expect("load v16 with events");
+        assert_eq!(WORLD_VERSION, 16);
+        assert!(loaded.space.events.events.is_empty());
+        assert!(loaded.space.events.rescues.is_empty());
+        assert_eq!(loaded.space.events.total_events, 0);
         let _ = std::fs::remove_file(&path);
     }
 
