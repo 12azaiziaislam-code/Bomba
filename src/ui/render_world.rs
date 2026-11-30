@@ -27,6 +27,7 @@ use crate::ui::pixel_sprites::{
     variant_hash, BuildingMaterial, BuildingOverlay, BuildingStage, GroundDetail, ReactionEmote,
     SpriteAtlas, SpriteFrame, WealthTier, HUMAN_HEAD_SHAPES, HUMAN_WALK_FRAMES,
 };
+use crate::ui::space_icons::{SpaceIcon, SpaceIconAtlas};
 use eframe::egui::{self, Color32, Pos2, Rect, Stroke, Vec2};
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
@@ -5849,29 +5850,19 @@ pub fn draw_offworld_surface(
     let buildings: Vec<_> = space.buildings_on_body(body_idx).collect();
     let colonists: Vec<_> = space.colonists_on_body(body_idx).collect();
 
-    let b_sz = Vec2::splat((zoom * 2.8).clamp(12.0, 42.0));
+    let b_sz = Vec2::splat((zoom * 3.0).clamp(14.0, 40.0));
+    let icons = SpaceIconAtlas::get(painter.ctx());
     for b in buildings {
         let pos = Pos2::new(map_rect.left() + b.x * zoom, map_rect.top() + b.y * zoom);
         if !view_rect.expand(45.0).contains(pos) {
             continue;
         }
         let b_col = Color32::from_rgb(b.color[0], b.color[1], b.color[2]);
-        let kind = match b.kind {
-            OffworldBldKind::LandingPad => BuildingKind::Launchpad,
-            OffworldBldKind::Biodome => BuildingKind::Lab,
-            OffworldBldKind::TerraTower => BuildingKind::Workshop,
-            OffworldBldKind::ResearchLab => BuildingKind::Academy,
-        };
-        let frame = atlas.building_variant(
-            kind,
-            TechEra::Aerospace,
-            CultureStyle::Highland,
-            WealthTier::Wealthy,
-        );
-        painter.image(
-            frame.texture.id(),
-            Rect::from_center_size(pos, b_sz),
-            frame.uv,
+        let rect = Rect::from_center_size(pos, b_sz);
+        icons.paint(
+            painter,
+            rect,
+            SpaceIcon::for_offworld_building(b.kind),
             Color32::WHITE,
         );
         match b.kind {

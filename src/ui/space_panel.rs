@@ -13,11 +13,14 @@
 //! civilisation DAG's `set_player_research_target`. When an action cannot run,
 //! the button is disabled and the exact first blocker is shown underneath.
 
+use super::space_icons::{SpaceIcon, SpaceIconAtlas};
 use super::theme;
 use crate::sim::beings::BeingsWorld;
 use crate::sim::civilization::{CivilizationSystem, Tribe};
 use crate::sim::solar_system::BodyKind;
-use crate::sim::space::{ColonyStatus, LaunchAssessment, SpaceColony, TravelPlan};
+use crate::sim::space::{
+    ColonyStatus, LaunchAssessment, MissionKind, SpaceColony, TravelPlan,
+};
 use crate::sim::tech::TechId;
 use crate::sim::Simulation;
 use eframe::egui::{self, Color32, RichText};
@@ -260,6 +263,7 @@ pub fn show(
     state: &mut SpacePanelState,
     selected_tribe_id: Option<u32>,
 ) {
+    let icons = SpaceIconAtlas::get(ui.ctx());
     let focus_idx = focus_tribe_index(&sim.civ, selected_tribe_id);
     let focus_name = focus_idx
         .map(|idx| sim.civ.tribes[idx].name.clone())
@@ -484,31 +488,33 @@ pub fn show(
     theme::section_card(ui, "Solar Bodies", theme::GOLD, |ui| {
         for body in &bodies {
             let selected_here = state.selected_body == Some(body.idx);
-            let label = format!(
-                "{}  ·  {}  ·  {}",
-                body.name,
-                body_kind_label(body.kind),
-                landability_for_kind(body.kind)
-            );
-            let resp = ui.selectable_value(
-                &mut state.selected_body,
-                Some(body.idx),
-                RichText::new(label).size(11.2),
-            );
-            if resp.clicked() {
-                state.planned_body = None;
-            }
-            theme::caption(
-                ui,
-                format!(
-                    "hab {:.0}% · {:.2} g · {:.0} °C · {} colon{}",
-                    body.habitability * 100.0,
-                    body.gravity_g,
-                    body.mean_temp_c,
-                    body.colony_count,
-                    if body.colony_count == 1 { "y" } else { "ies" }
-                ),
-            );
+            ui.horizontal_top(|ui| {
+                icons.show(ui, SpaceIcon::for_body_kind(body.kind), 16.0);
+                ui.vertical(|ui| {
+                    let label =
+                        format!("{}  ·  {}", body.name, body_kind_label(body.kind));
+                    let resp = ui.selectable_value(
+                        &mut state.selected_body,
+                        Some(body.idx),
+                        RichText::new(label).size(11.2),
+                    );
+                    if resp.clicked() {
+                        state.planned_body = None;
+                    }
+                    theme::caption(
+                        ui,
+                        format!(
+                            "{} · hab {:.0}% · {:.2} g · {:.0} °C · {} colon{}",
+                            landability_for_kind(body.kind),
+                            body.habitability * 100.0,
+                            body.gravity_g,
+                            body.mean_temp_c,
+                            body.colony_count,
+                            if body.colony_count == 1 { "y" } else { "ies" }
+                        ),
+                    );
+                });
+            });
             if selected_here {
                 ui.add_space(2.0);
             }
@@ -525,6 +531,7 @@ pub fn show(
             theme::CYAN,
         );
         ui.horizontal_wrapped(|ui| {
+            icons.show(ui, SpaceIcon::for_body_kind(body.kind), 18.0);
             theme::badge(
                 ui,
                 landability_for_kind(body.kind),
@@ -699,8 +706,27 @@ pub fn show(
 
             if state.planned_body == Some(body.idx) {
                 if let Some(plan) = &plan {
+                    let mission_kind = sim
+                        .solar
+                        .bodies
+                        .get(body.idx)
+                        .map(MissionKind::for_body)
+                        .unwrap_or(MissionKind::BodyOutpost);
                     ui.add_space(4.0);
                     theme::section_card(ui, "Mission Plan", theme::CYAN, |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            icons.show(
+                                ui,
+                                SpaceIcon::for_mission_kind(mission_kind),
+                                18.0,
+                            );
+                            ui.label(
+                                RichText::new(mission_kind.name())
+                                    .size(11.0)
+                                    .color(theme::CYAN),
+                            );
+                        });
+                        ui.add_space(2.0);
                         theme::stat_row(
                             ui,
                             "Destination / class",
@@ -761,8 +787,9 @@ pub fn show(
             for row in &colonies {
                 let c = &row.colony;
                 ui.horizontal_wrapped(|ui| {
+                    icons.show(ui, SpaceIcon::for_colony_kind(c.kind), 16.0);
                     ui.label(
-                        RichText::new(format!("🪐 {}", c.name))
+                        RichText::new(c.name.clone())
                             .size(11.6)
                             .color(Color32::from_rgb(c.color[0], c.color[1], c.color[2])),
                     );
@@ -868,15 +895,18 @@ pub fn show(
                     .get(ship.target_body_idx)
                     .map(|b| b.name)
                     .unwrap_or("Unknown");
-                ui.label(
-                    RichText::new(format!("🚀 {} · {}", ship.name, ship.kind.name()))
-                        .size(11.0)
-                        .color(Color32::from_rgb(
-                            ship.color[0],
-                            ship.color[1],
-                            ship.color[2],
-                        )),
-                );
+                ui.horizontal_wrapped(|ui| {
+                    icons.show(ui, SpaceIcon::for_mission_kind(ship.kind), 15.0);
+                    ui.label(
+                        RichText::new(format!("{} · {}", ship.name, ship.kind.name()))
+                            .size(11.0)
+                            .color(Color32::from_rgb(
+                                ship.color[0],
+                                ship.color[1],
+                                ship.color[2],
+                            )),
+                    );
+                });
                 theme::stat_row(
                     ui,
                     "Target / progress",
