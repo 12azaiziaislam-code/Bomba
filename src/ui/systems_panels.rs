@@ -527,6 +527,111 @@ fn draw_economy(
     let election_timer_days = tribe.election_timer_days;
     let food_stock = tribe.food_stock;
     let materials = tribe.materials;
+    let money_supply = sim.civ.economy.ledger.issued();
+    let ledger_ok = sim.civ.economy.ledger.audit();
+    let sector = sim.civ.economy.firm_sector_stats(tid);
+    let credit = sim.civ.economy.credit_report(tid);
+    let loss_makers = sim
+        .civ
+        .economy
+        .firms
+        .iter()
+        .filter(|f| f.tribe_id == tid && f.profit_last < 0)
+        .count();
+    let input_blocked = sim
+        .civ
+        .economy
+        .firms
+        .iter()
+        .filter(|f| f.tribe_id == tid && f.input_short)
+        .count();
+    let mut price_rows: Vec<(String, String, egui::Color32)> = Vec::new();
+    if let Some(te) = economy {
+        let mut defs: Vec<_> = sim.civ.economy.registry.iter().collect();
+        defs.sort_by(|a, b| {
+            b.base_price
+                .partial_cmp(&a.base_price)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+        for def in defs {
+            let Some(book) = te.market.book(def.id) else {
+                continue;
+            };
+            let ratio = book.price / book.base_price.max(0.01);
+            let color = if ratio > 1.15 {
+                theme::RED
+            } else if ratio < 0.9 {
+                theme::TEAL
+            } else {
+                theme::TEXT
+            };
+            let flag = if book.shortage > 0.15 {
+                "SHORT"
+            } else if book.glut > 0.25 {
+                "GLUT"
+            } else {
+                ""
+            };
+            price_rows.push((
+                def.name.clone(),
+                format!(
+                    "{:.2} ({:+.0}%)  sup {:.0} / dem {:.0}  vol {:.0}  stock {:.0} {}",
+                    book.price,
+                    (ratio - 1.0) * 100.0,
+                    book.supply,
+                    book.demand,
+                    book.volume,
+                    te.market.stock.amount(def.id),
+                    flag
+                ),
+                color,
+            ));
+        }
+    }
+    let inflation = economy.map(|t| t.inflation).unwrap_or(0.0);
+    let cpi = economy.map(|t| t.cpi).unwrap_or(1.0);
+    let wage_level = economy.map(|t| t.wage_level).unwrap_or(0.0);
+    let mut active_routes = 0u32;
+    let mut cargo_value = 0.0f32;
+    let mut risk_sum = 0.0f32;
+    let mut expected_margin: Money = 0;
+    for r in sim
+        .civ
+        .economy
+        .routes
+        .iter()
+        .filter(|r| r.active && (r.from_tribe == tid || r.to_tribe == tid))
+    {
+        active_routes += 1;
+        cargo_value += r.quantity * r.unit_price;
+        risk_sum += r.risk;
+        expected_margin = expected_margin.saturating_add(r.expected_margin);
+    }
+    let avg_risk = if active_routes > 0 {
+        risk_sum / active_routes as f32
+    } else {
+        0.0
+    };
+    let tariffs = economy.map(|t| t.tax_tariff).unwrap_or(0);
+    let cargo_lost = economy.map(|t| t.cargo_lost).unwrap_or(0.0);
+    let shortages: Vec<(String, String)> = sim
+        .civ
+        .economy
+        .shortage_report(tid)
+        .into_iter()
+        .take(3)
+        .map(|(item, price, shortage, stock)| {
+            (
+                sim.civ.economy.registry.get(item).name.clone(),
+                format!(
+                    "{:.2}  short {:.0}%  stock {:.0}",
+                    price,
+                    shortage * 100.0,
+                    stock
+                ),
+            )
+        })
+        .collect();
 
     inspector_panels::card(ui, theme::GOLD, "Treasury & Output", |ui| {
         theme::stat_row_icon(
@@ -535,6 +640,18 @@ fn draw_economy(
             &format_money(treasury),
             theme::GOLD,
             icons.and_then(|a| a.icon_ref("ui/item_class/capital")),
+        );
+        theme::stat_row(
+            ui,
+            "Money supply",
+            &format_money(money_supply),
+            theme::TEXT,
+        );
+        theme::stat_row(
+            ui,
+            "Ledger audit",
+            if ledger_ok { "Balanced" } else { "Broken" },
+            if ledger_ok { theme::GREEN } else { theme::RED },
         );
         theme::stat_row(
             ui,
@@ -590,6 +707,138 @@ fn draw_economy(
             theme::GREEN,
         );
     });
+
+    ui.add_space(5.0);
+    inspector_panels::card(ui, theme::TEAL, "Prices & Inflation", |ui| {
+        theme::stat_row(
+            ui,
+            "Basket index",
+            &format!("{:.3}", cpi),
+            theme::TEXT,
+        );
+        theme::stat_row(
+            ui,
+            "Annual inflation",
+            &format!("{:+.1}%", inflation * 100.0),
+            if inflation > 0.02 {
+                theme::RED
+            } else if inflation < -0.01 {
+                theme::TEAL
+            } else {
+                theme::GREEN
+            },
+        );
+        theme::stat_row(
+            ui,
+            "Average daily wage",
+            &format!("{:.2} wealth", wage_level),
+            theme::GOLD,
+        );
+        for (name, value, color) in &price_rows {
+            theme::stat_row(ui, name, value, *color);
+        }
+        theme::caption(ui, "Price (vs reference)  supply/demand  merchant stock");
+    });
+
+    ui.add_space(5.0);
+    inspector_panels::card(ui, theme::VIOLET, "Firm Health", |ui| {
+        theme::stat_row(
+            ui,
+            "Firms / workers",
+            &format!("{} / {}", sector.firms, sector.workers),
+            theme::VIOLET,
+        );
+        theme::stat_row(
+            ui,
+            "Operating profit",
+            &format_money(sector.profit_last),
+            if sector.profit_last >= 0 {
+                theme::GREEN
+            } else {
+                theme::RED
+            },
+        );
+        theme::stat_row(
+            ui,
+            "Loss-making firms",
+            &format!("{}", loss_makers),
+            if loss_makers > 0 { theme::RED } else { theme::TEXT_DIM },
+        );
+        theme::stat_row(
+            ui,
+            "Input-blocked firms",
+            &format!("{}", input_blocked),
+            if input_blocked > 0 { theme::AMBER } else { theme::TEXT_DIM },
+        );
+        theme::stat_row(ui, "Firm cash", &format_money(sector.cash), theme::TEAL);
+        theme::stat_row(ui, "Firm debt", &format_money(sector.debt), theme::AMBER);
+        theme::stat_row(
+            ui,
+            "Lending rate",
+            &format_percent(credit.lending_rate),
+            theme::CYAN,
+        );
+        theme::stat_row(
+            ui,
+            "Bankruptcies (world)",
+            &format!("{}", sim.civ.economy.stats.bankruptcies),
+            theme::TEXT_DIM,
+        );
+    });
+
+    ui.add_space(5.0);
+    inspector_panels::card(ui, theme::AMBER, "Trade Routes & Tariffs", |ui| {
+        theme::stat_row(
+            ui,
+            "Active routes",
+            &format!("{}", active_routes),
+            theme::AMBER,
+        );
+        theme::stat_row(
+            ui,
+            "Cargo value",
+            &format!("{:.1} wealth", cargo_value),
+            theme::TEXT,
+        );
+        theme::stat_row(
+            ui,
+            "Average transit risk",
+            &format!("{:.1}%", avg_risk * 100.0),
+            if avg_risk > 0.15 { theme::RED } else { theme::TEAL },
+        );
+        theme::stat_row(
+            ui,
+            "Expected margin",
+            &format_money(expected_margin),
+            if expected_margin >= 0 {
+                theme::GREEN
+            } else {
+                theme::RED
+            },
+        );
+        theme::stat_row(
+            ui,
+            "Realised route margin",
+            &format_money(sim.civ.economy.stats.route_margin),
+            theme::TEXT_DIM,
+        );
+        theme::stat_row(ui, "Tariffs collected", &format_money(tariffs), theme::GOLD);
+        theme::stat_row(
+            ui,
+            "Cargo lost in transit",
+            &format!("{:.1}", cargo_lost),
+            if cargo_lost > 0.0 { theme::RED } else { theme::TEXT_DIM },
+        );
+    });
+
+    if !shortages.is_empty() {
+        ui.add_space(5.0);
+        inspector_panels::card(ui, theme::RED, "Shortages", |ui| {
+            for (name, value) in &shortages {
+                theme::stat_row(ui, name, value, theme::RED);
+            }
+        });
+    }
 
     ui.add_space(5.0);
     inspector_panels::card(ui, theme::AMBER, "Tax Orders", |ui| {
