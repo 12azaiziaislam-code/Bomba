@@ -1,6 +1,7 @@
 pub mod actor_anim;
 pub mod appearance;
 mod arabic;
+pub mod design_editor;
 pub mod gpu_panel;
 pub mod icon_atlas;
 mod inspector_panels;
@@ -318,6 +319,8 @@ pub struct GenesisApp {
     tech_notice_error: bool,
     /// In-game RESEARCH view: background lab runs + latest `lab_out` summary.
     lab_view: lab_view::LabView,
+    /// Layered pixel design studio opened from the main menu (D).
+    design_editor: design_editor::DesignEditor,
     systems: systems_panels::SystemsState,
     /// Space and colony management screen state. Shared by the SPACE tab and
     /// the detached management window so selection survives both views.
@@ -481,6 +484,7 @@ impl GenesisApp {
             tech_notice: None,
             tech_notice_error: false,
             lab_view: lab_view::LabView::new(),
+            design_editor: design_editor::DesignEditor::default(),
             systems: systems_panels::SystemsState::default(),
             space_panel: space_panel::SpacePanelState::default(),
             space_open: false,
@@ -1019,6 +1023,9 @@ impl eframe::App for GenesisApp {
 
         if self.screen == AppScreen::Menu {
             self.draw_menu(ctx);
+            if self.design_editor.is_open() {
+                self.design_editor.ui(ctx);
+            }
             ctx.request_repaint();
             return;
         }
@@ -2780,38 +2787,44 @@ impl GenesisApp {
         let mut saves_open = self.menu_saves_open;
         let mut load_slot_request: Option<String> = None;
         let settings_was_open = self.menu_settings_open;
+        let editor_was_open = self.design_editor.is_open();
+        let mut design_open = editor_was_open;
 
         // Keyboard-first access. No text fields are focused on this screen, so
         // plain key presses are safe and discoverable from the card badges.
-        let (enter, c_key, l_key, s_key, escape) = ctx.input(|i| {
+        let (enter, c_key, l_key, s_key, d_key, escape) = ctx.input(|i| {
             (
                 i.key_pressed(egui::Key::Enter),
                 i.key_pressed(egui::Key::C),
                 i.key_pressed(egui::Key::L),
                 i.key_pressed(egui::Key::S),
+                i.key_pressed(egui::Key::D),
                 i.key_pressed(egui::Key::Escape),
             )
         });
         let typing = ctx.wants_keyboard_input();
-        if enter && !settings_open && !saves_open && !typing {
+        if enter && !settings_open && !saves_open && !typing && !editor_was_open {
             start_new_world = true;
         }
-        if c_key && has_save && !settings_open && !saves_open && !typing {
+        if c_key && has_save && !settings_open && !saves_open && !typing && !editor_was_open {
             continue_world = true;
         }
-        if l_key && !typing {
+        if l_key && !typing && !editor_was_open {
             saves_open = !saves_open;
             if saves_open {
                 settings_open = false;
             }
         }
-        if s_key && !typing {
+        if s_key && !typing && !editor_was_open {
             settings_open = !settings_open;
             if settings_open {
                 saves_open = false;
             }
         }
-        if escape && (settings_open || saves_open) {
+        if d_key && !typing && !settings_open && !saves_open {
+            design_open = !design_open;
+        }
+        if escape && !editor_was_open && (settings_open || saves_open) {
             settings_open = false;
             saves_open = false;
         }
@@ -2934,6 +2947,11 @@ impl GenesisApp {
                                         );
                                     }
 
+                                    ui.add_space(8.0);
+                                    if menu_studio_button(ui, content_w.min(620.0), design_open)
+                                    {
+                                        design_open = !design_open;
+                                    }
                                     ui.add_space(10.0);
                                     menu_footer(ui);
                                     ui.add_space(16.0);
@@ -2957,12 +2975,23 @@ impl GenesisApp {
         let menu_acted = settings_open != settings_was_open
             || start_new_world
             || continue_world
-            || exit_app;
+            || exit_app
+            || design_open != editor_was_open;
+        if design_open != editor_was_open {
+            if design_open {
+                self.design_editor.open();
+            } else {
+                self.design_editor.close();
+            }
+        }
         if menu_acted {
             self.audio.play(SoundId::UiClick);
         }
         if exit_app {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
+        if start_new_world || continue_world || load_slot_request.is_some() {
+            self.design_editor.close();
         }
         if let Some(id) = load_slot_request {
             self.load_save_slot(&id);
@@ -8141,6 +8170,46 @@ fn menu_feature_row(ui: &mut egui::Ui, tint: Color32, title: &str, desc: &str, d
         response.on_hover_text(desc);
     }
     ui.add_space(if dense { 2.0 } else { 3.0 });
+}
+
+fn menu_studio_button(ui: &mut egui::Ui, width: f32, open: bool) -> bool {
+    let inner = (width - 24.0).max(240.0);
+    let response = egui::Frame::NONE
+        .fill(if open {
+            theme::BG_CARD_HI
+        } else {
+            Color32::from_rgba_unmultiplied(14, 22, 38, 232)
+        })
+        .stroke(Stroke::new(
+            1.0,
+            theme::GOLD.gamma_multiply(if open { 0.9 } else { 0.55 }),
+        ))
+        .corner_radius(egui::CornerRadius::same(4))
+        .inner_margin(egui::Margin::symmetric(12, 7))
+        .show(ui, |ui| {
+            ui.set_width(inner);
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new("PIXEL DESIGN STUDIO")
+                        .font(theme::pixel_font(9.0))
+                        .color(theme::GOLD),
+                );
+                ui.label(
+                    RichText::new("16x16 / 32x32  ·  layers  ·  undo  ·  JSON  ·  PNG")
+                        .size(9.0)
+                        .color(theme::TEXT_FAINT),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    theme::badge(ui, "D", theme::CYAN);
+                });
+            });
+        })
+        .response
+        .interact(egui::Sense::click());
+    if response.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    response.clicked()
 }
 
 fn menu_footer(ui: &mut egui::Ui) {
