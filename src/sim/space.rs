@@ -575,7 +575,7 @@ impl SpaceProgram {
 
     pub fn surface_map(&self, body_idx: usize) -> Option<&PlanetaryMap> {
         let body = self.body_templates.get(body_idx)?;
-        if body.kind == BodyKind::Star || body.kind == BodyKind::AsteroidBelt {
+        if body.kind == BodyKind::Star {
             return None;
         }
         Some(
@@ -586,16 +586,18 @@ impl SpaceProgram {
     }
 
     /// Whether a body can have a surveyed surface, without generating it yet.
+    /// Every destination (terrestrial world, moon, gas-giant deck or belt
+    /// anchorage) has a deterministic map; only the Sun does not.
     pub fn body_has_surface(&self, body_idx: usize) -> bool {
         self.body_templates
             .get(body_idx)
-            .map(|b| b.is_landable() || b.supports_aerostat())
+            .map(|b| b.kind != BodyKind::Star)
             .unwrap_or(false)
     }
 
     pub fn surface_map_mut(&mut self, body_idx: usize) -> Option<&mut PlanetaryMap> {
         let body = self.body_templates.get(body_idx)?.clone();
-        if body.kind == BodyKind::Star || body.kind == BodyKind::AsteroidBelt {
+        if body.kind == BodyKind::Star {
             return None;
         }
         let seed = self.seed;
@@ -642,27 +644,6 @@ impl SpaceProgram {
             .unwrap_or(body.semi_major_au)
             .max(0.05);
         let solar_factor = (1.0 / orbit_au.powf(0.9)).clamp(0.03, 1.0) as f32;
-
-        if body.kind == BodyKind::AsteroidBelt {
-            return Some(BodyEnvironment {
-                body_idx,
-                body_name: body.name,
-                hazard_risk: 0.35,
-                dominant_hazards: vec![
-                    HazardKind::Vacuum,
-                    HazardKind::Radiation,
-                    HazardKind::MeteorImpacts,
-                ],
-                landing_site_count: 0,
-                best_site_quality: 0.62,
-                oxygen_access: 0.12,
-                water_access: 0.30,
-                food_access: 0.03,
-                fuel_access: 0.58,
-                parts_access: 0.86,
-                solar_factor,
-            });
-        }
 
         let map = self.surface_map(body_idx)?;
         let summary = &map.summary;
@@ -828,24 +809,12 @@ impl SpaceProgram {
         if body.kind == BodyKind::Star || !body.can_host_colony() {
             return None;
         }
-        let asteroid = body.kind == BodyKind::AsteroidBelt;
-        let map = if asteroid {
-            None
-        } else {
-            Some(self.surface_map(target_idx)?)
-        };
-        let (site_idx, site_quality, site_hazard, site_richness) = match &map {
-            Some(m) => {
-                let site = m.best_landing_site()?;
-                (site.id, site.quality, site.hazard, site.resource_richness)
-            }
-            None => (0, 0.62, 0.35, 0.88),
-        };
-        let mean_hazard = map.as_ref().map(|m| m.summary.mean_hazard).unwrap_or(0.32);
-        let target_class = map
-            .as_ref()
-            .map(|m| m.class)
-            .unwrap_or(SurfaceClass::Rocky);
+        let map = self.surface_map(target_idx)?;
+        let site = map.best_landing_site()?;
+        let (site_idx, site_quality, site_hazard, site_richness) =
+            (site.id, site.quality, site.hazard, site.resource_richness);
+        let mean_hazard = map.summary.mean_hazard;
+        let target_class = map.class;
         let crew = crew.max(1);
 
         let local_moon = body.parent_id == Some(earth_idx);
@@ -1479,27 +1448,7 @@ impl SpaceProgram {
         let colony_kind = body.map(ColonyKind::for_body).unwrap_or(ColonyKind::Surface);
         let body_habit = body.map(|b| b.habitability).unwrap_or(0.0);
 
-        let (
-            site_x,
-            site_y,
-            site_name,
-            site_type_name,
-            resource_access,
-            site_hazard,
-            site_quality,
-        ) = if colony_kind == ColonyKind::MiningOutpost {
-            // The belt has no single surface map; anchor the outpost to a
-            // representative large body and use its true ore richness.
-            (
-                PLANETARY_W as f32 * 0.5,
-                PLANETARY_H as f32 * 0.5,
-                "Belt Anchorage".to_string(),
-                "Mining Rig",
-                0.88_f32,
-                0.35_f32,
-                0.62_f32,
-            )
-        } else {
+        let (site_x, site_y, site_name, site_type_name, resource_access, site_hazard, site_quality) = {
             let Some(map) = self.surface_map(b_idx) else {
                 self.push_log(
                     year,
@@ -1733,11 +1682,7 @@ impl SpaceProgram {
         );
 
         self.colonies.push(colony);
-        self.active_surface_body = if colony_kind == ColonyKind::MiningOutpost {
-            self.active_surface_body
-        } else {
-            b_idx
-        };
+        self.active_surface_body = b_idx;
         self.push_log(
             year,
             format!(
@@ -2356,6 +2301,54 @@ mod tests {
     }
 
     #[test]
+    fn asteroid_belt_uses_a_generated_surface_not_a_fixed_anchor() {
+        let (solar, space) = setup();
+        let belt = solar.body_index("Asteroid Belt").expect("belt");
+        assert!(space.body_has_surface(belt));
+        let map = space.surface_map(belt).expect("belt surface");
+        assert_eq!(map.body_name, "Asteroid Belt");
+        assert!(!map.elevation.is_empty());
+        assert!(!map.landing_sites.is_empty());
+        assert!(!map.resources().is_empty());
+
+        let plan = space.travel_plan(&solar, belt, 10).expect("belt plan");
+        let best = map.best_landing_site().expect("best belt site");
+        assert_eq!(plan.landing_site, best.id);
+        assert!((plan.site_quality - best.quality).abs() < 1e-6);
+        assert!((plan.site_hazard - best.hazard).abs() < 1e-6);
+
+        // The fixed 0.5/0.5 "Belt Anchorage" point is gone: the snapshot of
+        // surveyed pads is the only source of landing coordinates.
+        assert!(map
+            .landing_sites
+            .iter()
+            .any(|s| s.x != PLANETARY_W / 2 || s.y != PLANETARY_H / 2));
+        let env = space.body_environment(belt).expect("belt environment");
+        assert_eq!(env.landing_site_count, map.landing_sites.len());
+        assert!((env.best_site_quality - best.quality).abs() < 1e-6);
+    }
+
+    #[test]
+    fn surface_maps_are_generated_once_and_cached_per_body() {
+        let solar = SolarSystem::new(0xCA5E_2026);
+        let space = SpaceProgram::new(0xCA5E_2026, &solar);
+        for idx in 0..solar.bodies.len() {
+            if solar.bodies[idx].kind == BodyKind::Star {
+                assert!(space.surface_map(idx).is_none());
+                continue;
+            }
+            let first = space.surface_map(idx).expect("first map");
+            let second = space.surface_map(idx).expect("second map");
+            assert!(
+                std::ptr::eq(first, second),
+                "{} rebuilt its map instead of reusing the cached cell",
+                solar.bodies[idx].name
+            );
+            assert_eq!(first.body_idx, idx);
+        }
+    }
+
+    #[test]
     fn launch_prerequisites_cover_tech_pad_fuel_supplies_and_equipment() {
         let (solar, space) = setup();
         let mut tribe = test_tribe();
@@ -2813,19 +2806,17 @@ mod tests {
                 assert!(HazardKind::ALL.contains(hazard));
             }
             assert_eq!(ea.landing_site_count, a.landing_sites(idx).len());
-            if body.kind != BodyKind::AsteroidBelt {
-                assert!(!a.landing_sites(idx).is_empty(), "{} has no sites", body.name);
-                assert!(
-                    a.landing_sites(idx).len() <= 5,
-                    "{} site list is unbounded",
-                    body.name
-                );
-                for site in a.landing_sites(idx) {
-                    assert!(site.x < PLANETARY_W && site.y < PLANETARY_H);
-                    assert!((0.0..=1.0).contains(&site.quality));
-                    assert!((0.0..=1.0).contains(&site.hazard));
-                    assert!((0.0..=1.0).contains(&site.resource_richness));
-                }
+            assert!(!a.landing_sites(idx).is_empty(), "{} has no sites", body.name);
+            assert!(
+                a.landing_sites(idx).len() <= crate::sim::planetary_map::MAX_LANDING_SITES,
+                "{} site list is unbounded",
+                body.name
+            );
+            for site in a.landing_sites(idx) {
+                assert!(site.x < PLANETARY_W && site.y < PLANETARY_H);
+                assert!((0.0..=1.0).contains(&site.quality));
+                assert!((0.0..=1.0).contains(&site.hazard));
+                assert!((0.0..=1.0).contains(&site.resource_richness));
             }
             signatures.push((ea.water_access, ea.fuel_access, ea.parts_access));
         }
