@@ -324,7 +324,7 @@ DISASTER_KINDS = ["volcano", "drought", "blizzard", "meteor"]
 SELECTION_TARGETS = ["citizen", "animal", "building", "ruin"]
 
 # Hat style slots currently baked into the humanoid sheet.  `humanoid_hat`
-# maps (era, role, wealth) onto these eight style indices.
+# maps (era, role, wealth) onto these style indices.
 HAT_STYLES = [
     ("hard_hat", 0),
     ("builder_cap", 1),
@@ -332,8 +332,15 @@ HAT_STYLES = [
     ("scholar_cap", 3),
     ("healer_coif", 4),
     ("physician_cap", 5),
-    ("unused_style_6", 6),
+    ("herb_wreath", 6),
     ("wealthy_wide_brim", 7),
+    ("hide_hood", 8),
+    ("fur_trapper_hood", 9),
+    ("scholar_mortarboard", 10),
+    ("laurel_circlet", 11),
+    ("stone_brow_band", 12),
+    ("reed_leaf_band", 13),
+    ("feather_tally_band", 14),
 ]
 
 # ---------------------------------------------------------------------------
@@ -348,10 +355,10 @@ SHEETS = {
         "rows": 16,
         "status": "exists",
         "texture": "packed_humanoid_parts",
-        "expected_used": 963,
+        "expected_used": 966,
         "note": (
             "Body/outfit 0..768 (192 outfits x 4 walk frames), heads 768..788, "
-            "hair 788..800, tools 800..928, hats 928..940, age/garment/disaster 940..963."
+            "hair 788..800, tools 800..928, hats 928..943, age/garment/disaster 943..966."
         ),
     },
     "humanoid_views": {
@@ -473,8 +480,8 @@ SHEETS = {
         "rows": 16,
         "status": "planned",
         "texture": "character_expansion",
-        "expected_used": 3,
-        "note": "Reserved for stone-age role headwear that has no current style.",
+        "expected_used": 0,
+        "note": "Reserved capacity; the Stone & Fire role bands now pack into humanoid_parts.",
     },
     "terrain_tiles": {
         "cell": [32, 32],
@@ -626,11 +633,11 @@ HUMAN_HAIR_FRAMES = 12
 HUMAN_TOOL_BASE = HUMAN_HAIR_BASE + HUMAN_HAIR_FRAMES  # 800
 HUMAN_TOOL_FRAMES = 4 * 4 * 2 * HUMAN_WALK_FRAMES  # 128
 HUMAN_HAT_BASE = HUMAN_TOOL_BASE + HUMAN_TOOL_FRAMES  # 928
-HUMAN_HAT_FRAMES = 12
+HUMAN_HAT_FRAMES = 15
 HUMAN_AGE_BASE = HUMAN_HAT_BASE + HUMAN_HAT_FRAMES  # 940
 HUMAN_GARMENT_BASE = HUMAN_AGE_BASE + 3  # 943
 HUMAN_DISASTER_BASE = HUMAN_GARMENT_BASE + 16  # 959
-HUMAN_SHEET_FRAMES = HUMAN_DISASTER_BASE + 4  # 963
+HUMAN_SHEET_FRAMES = HUMAN_DISASTER_BASE + 4  # 966
 
 # Authored view/pose sheet (separate from the legacy 64 x 16 front walk sheet).
 HUMAN_VIEW_BACK_BASE = 0
@@ -904,23 +911,38 @@ def hat_style_for(tier: int, role: str) -> int | None:
             return 0
         if tier >= 1:
             return 1
-        return None
+        return 12
     if role == "forager":
-        return 2 if tier >= 1 else None
+        if tier >= 3:
+            return 7
+        if tier >= 2:
+            return 2
+        if tier >= 1:
+            return 2
+        return 13
     if role == "scholar":
+        if tier >= 3:
+            return 10
         if tier >= 2:
             return 3
         if tier >= 1:
-            return 4
-        return None
+            return 11
+        return 14
     if role == "healer":
-        return 5 if tier >= 3 else 4
+        if tier >= 3:
+            return 5
+        if tier >= 2:
+            return 4
+        return 6
     raise ValueError(role)
 
 
 def add_hats(m: Manifest) -> None:
     # Eight real style slots in the humanoid sheet.
     for name, style in HAT_STYLES:
+        note = f"Humanoid hat style={style}; shared by several era/role mappings"
+        if style in (8, 9):
+            note += "; authored alternate not selected by the current population map"
         m.add(
             entry_id=f"hat/style_{style}_{name}",
             category="hat",
@@ -930,7 +952,7 @@ def add_hats(m: Manifest) -> None:
             atlas_index=HUMAN_HAT_BASE + style,
             status="exists",
             source="src/ui/pixel_sprites.rs::humanoid_hat",
-            notes=f"Humanoid hat style={style}; shared by several era/role mappings",
+            notes=note,
         )
 
     # Per-era/per-role entries.  Existing combinations alias a shared style
@@ -961,8 +983,12 @@ def add_hats(m: Manifest) -> None:
                     source="src/ui/pixel_sprites.rs::humanoid_hat",
                     alias_of=f"hat/style_{style}_{HAT_STYLES[style][0]}",
                     notes=(
-                        f"tier={tier}, role={role}; maps to shared style {style}. "
-                        "Forager uses style 7 at Wealthy."
+                        f"tier={tier}, role={role}; maps to shared style {style}."
+                        + (
+                            " Wealthy foragers use style 7."
+                            if role == "forager" and tier == 2
+                            else ""
+                        )
                     ),
                 )
 

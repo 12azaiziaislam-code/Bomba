@@ -54,7 +54,7 @@ Checked by reading the source and by the suite above (these tests were not the f
 | Full release suite | **Red** | 913 pass / 1 fail / 25 ignored | The 25 ignored tests were not run, except the save bench below. |
 | Village survives 50 fast years | **Fail** | Panic quoted above | No profile of *why* tribes hit zero. |
 | Art goldens | Pass | `art_regression.ps1` | Does not cover livestock, UI icons, or offworld-only sprites. |
-| Design coverage audit | Pass at **98.47%** | `docs/DESIGN_COVERAGE.md`, script re-run | Audit checks generators and slots, not whether a sprite reads at 8–14 px. |
+| Design coverage audit | Pass at **100.00%** | `docs/DESIGN_COVERAGE.md`, script re-run | Audit checks generators and slots, not whether a sprite reads at 8–14 px. |
 | Save bench this session | Pass, **docs stale** | See table | Not a 2,500-citizen or FPS measurement. |
 
 This session's save bench (warp 200, 120 frames, three round-trips, seeds 1 / 42 / 2026):
@@ -69,28 +69,42 @@ This session's save bench (warp 200, 120 frames, three round-trips, seeds 1 / 42
 
 Advance wall time for those 120 frames was 14.3 s, 10.8 s, and 10.2 s (about **85–119 ms per `advance` call** at populations 823–1245). That is not the P0 target (≤10 ms sim, ≥60 FPS at 2,500–3,000 rendered citizens). No egui frame-time sample was taken.
 
-## P0 — the 5,938 designs
+## Audio audit
+
+The brief for this branch assumed there was no audio backend. That is not true in this tree, and the
+audit below records the real state instead of inventing a gap:
+
+| Check | Result |
+|---|---|
+| Dependency | `cpal = "0.18"` in `Cargo.toml` (Windows WASAPI backend on this target). |
+| Backend | `src/audio.rs`: pure `SoundBus`/`AudioWatcher`/`Mixer` plus a `cpal` device layer. Seven one-shot cues (`UiClick`, `BuildComplete`, `Discovery`, `Birth`, `Death`, `WarRaid`, `Launch`) and optional wind/bird ambience are synthesized from oscillators; no sound files are loaded. |
+| Wiring | `src/ui/mod.rs` creates `AudioEngine`, resets counters after load, observes simulation counters each frame, and exposes mute/volume/ambience in menu settings. The HUD has a SOUND/MUTED toggle. |
+| Failure mode | No output device, a busy endpoint or a driver panic leaves the engine silent (`available() == false`); the game does not block or crash. |
+| Tests | `src/audio.rs` unit tests cover mute/volume, cooldown, bounded queues, load-burst suppression, voice stealing, finite/bounded output, retirement and quiet ambience. They do not need a speaker. |
+| Honest limits | No recorded/licensed assets, no positional mixer, no per-tribe music, and no measured latency or loudness on a physical device in this audit. The tests prove the DSP and bus, not what a room hears. |
+
+## P0 — the 5,954 designs
 
 From the committed coverage report, re-validated by the script:
 
 | | Entries | Slots |
 |---|---:|---:|
-| Manifest | 5938 | |
-| Design slots | | 6279 |
-| Packed `exists` | 5696 | 5923 |
-| Procedural | 151 | 260 |
-| **Missing** | **91** | **96** |
-| Implemented | | **98.47%** (6183/6279), threshold 98% |
+| Manifest | 5954 | |
+| Design slots | | 9975 |
+| Packed `exists` | 5715 | 9564 |
+| Procedural | 239 | 411 |
+| **Missing** | **0** | **0** |
+| Implemented | | **100.00%** (9975/9975), threshold 98% |
 
-Missing breakdown: **65 UI, 18 space, 5 livestock, 3 hat**. 15 of the 91 have a runtime stand-in (hair instead of a stone-age hat, an Earth building frame for an offworld building, emote textures outside the UI sheet). 76 have no stand-in. A stand-in is not the missing slot.
+Missing breakdown: **none**. The three Stone & Fire hat slots landed as packed frames; the UI, space and livestock categories were already authored before this audit. Stand-ins are no longer counted as missing slots anywhere in the manifest.
 
 | Gap | State |
 |---|---|
-| Livestock cattle/sheep/goat/pig/chicken, juvenile+adult, 4 walk frames | **Absent.** Wildlife atlas is 14 wild species only. |
-| 65 UI icons | **Absent** as an atlas. HUD uses text and vector widgets. |
-| 18 space/colony/mission/body icons | **Absent** as dedicated art. Four building kinds reuse finished Earth frames. |
-| 3 stone-age hats | `humanoid_hat` returns `None`; hair is drawn. Documented as deliberate, still counted missing. |
-| Manifest `atlas_index` | **Drift, not a renderer coordinate.** `humanoid_parts` manifest 51×16 / 499 used vs runtime **64×16 / 963**. Wildlife manifest 8×4 / 28 vs runtime **14×4 / 56**. **272** stale humanoid-sheet entries. |
+| Livestock cattle/sheep/goat/pig/chicken, juvenile+adult, 4 walk frames | **Present** in `packed_livestock`: 5 kinds × 2 ages × 4 walk frames (40 cells), not aliased onto wildlife. |
+| 65 UI icons | **Runtime-drawn, not a packed atlas.** `icon_atlas::render_icon` draws 65 16×16 glyphs individually. |
+| 18 space/colony/mission/body icons | **Runtime-drawn, not a packed atlas.** `space_icons::draw_icon` draws 18 20×20 icons; offworld buildings still reuse Earth frames. |
+| 3 stone-age hats | **Present.** `hat/stone_and_fire/{forager,builder,scholar}` now alias packed styles 13/12/14. They are not `None` plus hair. |
+| Manifest `atlas_index` | **Aligned.** `humanoid_parts` is 64x16 / 966 used and wildlife 14x4 / 56 used, matching the runtime sheets. 0 stale humanoid and 0 stale wildlife entries. |
 | External PNG import | **3 sample files** in `assets/ai/imported.json` (`animal/deer`, one hearth, `ui/view/solar_system`). Not 5,000 production images. |
 
 ## P0 — live learning

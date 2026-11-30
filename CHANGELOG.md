@@ -4,6 +4,29 @@ Reverse-chronological notes for the recent development batches. Entries describe
 this tree and cite measured values where they exist; they are not a promise of future work. The
 project version remains `0.1.0` and has no release tag yet.
 
+## Art and audio audit (2026-11-30)
+
+### Stone & Fire headwear
+
+- Added three real packed hat frames at the existing 16 x 22 authoring size:
+  a stitched leather brow band for builders, a woven reed/leaf band for foragers and a
+  feather/tally band for scholars. Each has a dark outline, transparent atlas margin and a
+  silhouette distinct from the hair fallback and from the other two bands.
+- `humanoid_hat` now maps every Stone & Fire role to a packed style, so the three
+  `hat/stone_and_fire/*` manifest slots are `exists` aliases instead of missing slots.
+- Corrected the hat inventory: the manifest now lists all fifteen authored styles and mirrors
+  the current `humanoid_hat` era/role mapping. The humanoid sheet grows from 963 to 966 used cells
+  (58 spare), and design coverage is 9,975 implemented slots out of 9,975 (100.00%).
+
+### Audio audit
+
+- The tree already has a working audio backend: `cpal = "0.18"` in `Cargo.toml`,
+  `src/audio.rs` (procedural synth, bounded sound bus, device layer) and the menu/HUD wiring in
+  `src/ui/mod.rs`. There is no missing "audio system" to build.
+- Remaining limits are documented honestly: all cues are synthesized (no recorded or licensed
+  assets), the game stays silent when no output device opens, and the audio unit tests exercise
+  the mixer/bus without a speaker. There is no per-tribe music or positional audio mixer.
+
 ## Batch 18 - space, terraforming and shipyards (2026-11-30)
 
 ### Space bodies and landing maps
