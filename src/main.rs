@@ -10,6 +10,94 @@ pub static NvOptimusEnablement: u32 = 1;
 #[used]
 pub static AmdPowerXpressRequestHighPerformance: u32 = 1;
 
+/// Test-only allocation instrumentation.
+///
+/// The lab memory tests need real allocator counts and high-water bytes, not
+/// numbers estimated from `Vec::capacity`. This wrapper delegates to `System`
+/// and keeps three relaxed atomics; it exists only in test binaries, so the
+/// shipped game binary and its allocator are untouched.
+#[cfg(test)]
+pub(crate) mod test_memory {
+    use std::alloc::{GlobalAlloc, Layout, System};
+    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+
+    static CURRENT: AtomicUsize = AtomicUsize::new(0);
+    static PEAK: AtomicUsize = AtomicUsize::new(0);
+    static ALLOCATIONS: AtomicU64 = AtomicU64::new(0);
+
+    /// Snapshot of the counters at one instant.
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    pub(crate) struct Snapshot {
+        /// Bytes currently allocated.
+        pub current: usize,
+        /// Highest `current` seen since the last [`reset_peak`].
+        pub peak: usize,
+        /// Allocation/reallocation events since process start.
+        pub allocations: u64,
+    }
+
+    #[inline]
+    fn record(size: usize) {
+        ALLOCATIONS.fetch_add(1, Ordering::Relaxed);
+        let current = CURRENT.fetch_add(size, Ordering::Relaxed) + size;
+        PEAK.fetch_max(current, Ordering::Relaxed);
+    }
+
+    pub(crate) fn snapshot() -> Snapshot {
+        Snapshot {
+            current: CURRENT.load(Ordering::Relaxed),
+            peak: PEAK.load(Ordering::Relaxed),
+            allocations: ALLOCATIONS.load(Ordering::Relaxed),
+        }
+    }
+
+    /// Reset the high-water mark to the current live bytes.
+    pub(crate) fn reset_peak() {
+        PEAK.store(CURRENT.load(Ordering::Relaxed), Ordering::Relaxed);
+    }
+
+    pub(crate) struct Tracking;
+
+    // SAFETY: every call forwards to `System` unchanged. The counters only
+    // observe successful allocations and are updated before returning; they
+    // never allocate themselves.
+    unsafe impl GlobalAlloc for Tracking {
+        unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+            let ptr = System.alloc(layout);
+            if !ptr.is_null() {
+                record(layout.size());
+            }
+            ptr
+        }
+
+        unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+            let ptr = System.alloc_zeroed(layout);
+            if !ptr.is_null() {
+                record(layout.size());
+            }
+            ptr
+        }
+
+        unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+            CURRENT.fetch_sub(layout.size(), Ordering::Relaxed);
+            System.dealloc(ptr, layout);
+        }
+
+        unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+            let new_ptr = System.realloc(ptr, layout, new_size);
+            if !new_ptr.is_null() {
+                CURRENT.fetch_sub(layout.size(), Ordering::Relaxed);
+                record(new_size);
+            }
+            new_ptr
+        }
+    }
+}
+
+#[cfg(test)]
+#[global_allocator]
+static TEST_ALLOCATOR: test_memory::Tracking = test_memory::Tracking;
+
 mod audio;
 // Not wired into the tick loop yet; the public API is exercised by its tests.
 #[allow(dead_code)]
