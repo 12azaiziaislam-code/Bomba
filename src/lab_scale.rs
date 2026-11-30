@@ -59,7 +59,8 @@ pub const DEFAULT_MAX_ACTIVE: usize = 8_192;
 /// Hard population ceiling accepted by [`ScaleConfig`].
 pub const MAX_AGENTS: usize = 100_000;
 
-/// Largest batch accepted by the planner. Matches the batched mind ceiling.
+/// Largest batch accepted by the planner. Matches the batched mind request
+/// ceiling; requests above one GPU chunk are split into chunked dispatches.
 pub const MAX_BATCH: usize = crate::gpu_mind::MAX_BATCH_AGENTS;
 
 /// Default sensor width (matches the integrated core's controller).
@@ -351,9 +352,7 @@ impl LabScale {
         let batch = if cohorts.active == 0 {
             0
         } else {
-            desired_batch
-                .min(max_batch_by_budget)
-                .min(cohorts.active)
+            desired_batch.min(max_batch_by_budget).min(cohorts.active)
         };
 
         let mut weights = Vec::with_capacity(agents.saturating_mul(params));
@@ -377,9 +376,7 @@ impl LabScale {
 
         let memory = ScaleMemory {
             weights: weights.len() * 4,
-            observations: batch
-                .saturating_mul(arch.input)
-                .saturating_mul(4),
+            observations: batch.saturating_mul(arch.input).saturating_mul(4),
             positions: positions.len() * 4,
             total: 0,
             cap: config.total_budget_bytes(),
@@ -627,10 +624,7 @@ pub fn benchmark(config: ScaleConfig) -> ScaleReport {
     let mut scale = LabScale::new(config);
     let build_ms = build_started.elapsed().as_secs_f64() * 1000.0;
     let report = scale.run();
-    println!(
-        "[lab_scale] build_ms={build_ms:.3} | {}",
-        report
-    );
+    println!("[lab_scale] build_ms={build_ms:.3} | {}", report);
     report
 }
 
@@ -651,7 +645,13 @@ fn sensor_value(seed: u64, world: [f32; 2], agent: usize, x: f32, y: f32, sensor
         0 => nx * 2.0 - 1.0,
         1 => ny * 2.0 - 1.0,
         _ => {
-            let key = gene_key(seed, agent as u64, SENSOR_DOMAIN, agent as u32, sensor as u32);
+            let key = gene_key(
+                seed,
+                agent as u64,
+                SENSOR_DOMAIN,
+                agent as u32,
+                sensor as u32,
+            );
             let unit = unit_from_key(key);
             let blend = nx * sensor as f32 + ny * (sensor as f32 + 1.0) + unit;
             let fraction = blend - blend.floor();
@@ -712,6 +712,58 @@ mod tests {
         assert_eq!(report.agents, 50_000);
         assert_eq!(report.batches, 2);
         assert_eq!(report.bytes, memory.total);
+    }
+
+    #[test]
+    fn hundred_k_config_within_gpu_bounds() {
+        let config = ScaleConfig {
+            agents: 100_000,
+            batch: 100_000,
+            max_active: 100_000,
+            ..ScaleConfig::default()
+        };
+        assert_eq!(MAX_AGENTS, 100_000);
+        assert!(MAX_BATCH >= MAX_AGENTS);
+        let mut scale = LabScale::new(config.clone());
+
+        assert_eq!(scale.agents(), 100_000);
+        assert_eq!(scale.arch().params_len(), 229);
+        assert_eq!(scale.active(), 100_000);
+        assert_eq!(scale.dormant(), 0);
+        assert_eq!(scale.batch_size(), 100_000);
+        assert_eq!(scale.batches(), 1);
+        assert_eq!(scale.gpu_eligible_batches(), 1);
+
+        let memory = scale.memory();
+        assert!(memory.within_caps());
+        assert!(memory.weights <= config.weight_budget_bytes);
+        assert!(memory.weights <= DEFAULT_WEIGHT_BUDGET);
+        assert!(memory.observations <= config.observation_budget_bytes);
+        assert!(memory.positions <= config.position_budget_bytes);
+        // 100k * 229 genes * 4 B fits the default 128 MiB weight budget.
+        assert_eq!(memory.weights, 100_000 * 229 * 4);
+        assert!(memory.weights <= 128 * 1024 * 1024);
+
+        // One LabScale batch is one full-population request, but the GPU mind
+        // kernel still splits it into bounded storage-buffer chunks.
+        let cap = crate::gpu_mind::batch_capacity(8, 16, 5, MAX_AGENTS);
+        assert!(cap < MAX_AGENTS, "GPU chunk cap={cap}");
+        assert_eq!(
+            crate::gpu_mind::chunk_count(MAX_AGENTS, cap),
+            MAX_AGENTS.div_ceil(cap)
+        );
+
+        let report = scale.run();
+        assert_eq!(report.agents, 100_000);
+        assert_eq!(report.active, 100_000);
+        assert_eq!(report.batches, 1);
+        assert_eq!(report.bytes, memory.total);
+        assert!(report.ms.is_finite() && report.ms >= 0.0);
+
+        // Same config, same actions: no hidden state depends on the batch plan.
+        let mut twin = LabScale::new(config);
+        twin.run();
+        assert_eq!(scale.checksum(), twin.checksum());
     }
 
     #[test]
@@ -791,7 +843,10 @@ mod tests {
             gpu_eligible_batch_count(DEFAULT_BATCH + DEFAULT_GPU_THRESHOLD - 1, DEFAULT_BATCH),
             1
         );
-        assert_eq!(gpu_eligible_batch_count(10_000, DEFAULT_GPU_THRESHOLD - 1), 0);
+        assert_eq!(
+            gpu_eligible_batch_count(10_000, DEFAULT_GPU_THRESHOLD - 1),
+            0
+        );
     }
 
     #[test]

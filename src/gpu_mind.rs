@@ -20,20 +20,33 @@
 //! actions:      n           (u32 in the buffer, u16 on the host)
 //! ```
 //!
-//! One invocation handles one agent, so the dispatch is
+//! One invocation handles one agent, so one dispatch is
 //! `ceil(n / 64) x 1 x 1` with `@workgroup_size(64)`. The shader mirrors
 //! [`crate::mind::MindRuntime::observe`] operation for operation (same
 //! summation order, tanh after the hidden bias, argmax with a strict `>` so
 //! ties keep the lowest index), which keeps CPU and GPU actions identical.
 //!
+//! ## 100k agents: chunked dispatches
+//!
+//! A single dispatch cannot hold 100k minds with wide genomes without
+//! exceeding the per-buffer bounds. [`MAX_BATCH_AGENTS`] is therefore the cap
+//! on *requests*, not on one dispatch: [`GpuMindBatch::batch_cap`] is the
+//! largest agent count whose weights and observations fit the bounded storage
+//! buffers, and a larger request is split into `ceil(n / batch_cap)`
+//! dispatches. Every chunk uploads only its own weights and observations, so
+//! per-dispatch GPU memory is independent of the population size. Weight chunks
+//! are kept resident for reuse (the steady state where minds change less often
+//! than sensors); that cache is bounded by the request cap, at most
+//! `MAX_BATCH_AGENTS * params * 4` bytes (92 MiB for 100k 229-parameter minds).
+//!
 //! ## Fallback
 //!
 //! CPU is always compiled and always correct. The GPU path is used only when
-//! the `gpu` cargo feature is on, an adapter exists, and the requested batch
-//! fits the bounded buffers. Otherwise every agent is served by a cached
-//! [`MindRuntime`], and [`GpuMindBatch::fallback_reason`] explains why.
-//! The device and pipeline are created once in [`GpuMindBatch::new`] and reused
-//! for every [`GpuMindBatch::infer`] call.
+//! the `gpu` cargo feature is on and an adapter exists. Otherwise every agent
+//! is served by the portable flat forward pass and
+//! [`GpuMindBatch::fallback_reason`] explains why. The device and pipeline are
+//! created once in [`GpuMindBatch::new`] and reused for every
+//! [`GpuMindBatch::infer`] call.
 //!
 //! Recurrent minds (`mlp-tanh-recurrent`) are rejected by the constructor:
 //! their hidden state makes each agent a state machine, which is not a
@@ -41,13 +54,13 @@
 
 #![allow(dead_code)]
 
-use crate::mind::{
-    params_len, LabObservation, MindArtifact, MindRuntime, ARCH_MLP, INPUT_CLAMP, WEIGHT_LIMIT,
-};
+use crate::mind::{params_len, MindArtifact, ARCH_MLP, INPUT_CLAMP, WEIGHT_LIMIT};
 
-/// Hard cap on agents per batch, independent of the requested `max_batch`.
-pub const MAX_BATCH_AGENTS: usize = 65_536;
-/// Upper bound on the per-batch weight buffer (all agents together).
+/// Hard cap on agents **per request**, independent of the requested
+/// `max_batch`. Requests above [`GpuMindBatch::batch_cap`] are split into
+/// chunked dispatches.
+pub const MAX_BATCH_AGENTS: usize = 100_000;
+/// Upper bound on one dispatch's weight buffer (all agents in that chunk).
 pub const MAX_WEIGHT_BYTES: usize = 64 * 1024 * 1024;
 /// Upper bound on the per-batch observation buffer.
 pub const MAX_OBSERVATION_BYTES: usize = 32 * 1024 * 1024;
@@ -127,10 +140,11 @@ fn sanitize(x: f32, clamp: f32) -> f32 {
     }
 }
 
-/// Largest batch that fits the bounded buffers for this shape.
+/// Largest chunk that fits the bounded buffers for this shape.
 ///
-/// Returns 0 for a zero request or an invalid shape. This is the effective cap
-/// used by the GPU path; requests larger than it are served by the CPU.
+/// Returns 0 for a zero request or an invalid shape. This is the effective
+/// per-dispatch cap used by the GPU path; requests larger than it are split
+/// into that many dispatches rather than being rejected.
 pub fn batch_capacity(input: usize, hidden: usize, output: usize, requested: usize) -> usize {
     if requested == 0 {
         return 0;
@@ -141,9 +155,17 @@ pub fn batch_capacity(input: usize, hidden: usize, output: usize, requested: usi
     let requested = requested.min(MAX_BATCH_AGENTS);
     let weight_cap = MAX_WEIGHT_BYTES / params.saturating_mul(4).max(1);
     let observation_cap = MAX_OBSERVATION_BYTES / input.max(1).saturating_mul(4);
-    requested
-        .min(weight_cap.max(1))
-        .min(observation_cap.max(1))
+    requested.min(weight_cap.max(1)).min(observation_cap.max(1))
+}
+
+/// Number of chunked dispatches needed for `agents` agents at `chunk` agents
+/// per dispatch. Returns 0 for either zero input.
+pub fn chunk_count(agents: usize, chunk: usize) -> usize {
+    if agents == 0 || chunk == 0 {
+        0
+    } else {
+        agents.div_ceil(chunk)
+    }
 }
 
 /// Reinterpret a little-endian `f32` slice as bytes for a storage buffer.
@@ -232,12 +254,12 @@ pub struct GpuMindBatch {
     /// Agents beyond `n_weights` use the template weights.
     weights: Vec<f32>,
     n_weights: usize,
-    /// Lazily-built per-agent CPU fallback runtimes.
-    cpu_cache: Vec<Option<MindRuntime>>,
-    /// Reused buffer for the flat, sanitised observation block.
+    /// Reused buffer for one chunk's flat, sanitised observation block.
     obs_scratch: Vec<f32>,
-    /// Reused buffer when the template weights must be repeated for many agents.
-    weights_scratch: Vec<f32>,
+    /// Reused buffer for one chunk's weights when the template must be
+    /// replicated or uploaded and template weights are mixed. Bounded by
+    /// `batch_cap * params`, never by the population size.
+    chunk_weights: Vec<f32>,
     /// Bumped whenever the uploaded weights change; lets the backend skip the
     /// weight upload when a population's minds are stable across ticks.
     weight_epoch: u64,
@@ -269,10 +291,7 @@ impl GpuMindBatch {
     ///
     /// A missing adapter or a failed device is not an error: the batch starts
     /// in CPU mode and [`fallback_reason`] reports the blocker.
-    pub fn new(
-        artifact_template: &MindArtifact,
-        max_batch: usize,
-    ) -> Result<Self, GpuMindError> {
+    pub fn new(artifact_template: &MindArtifact, max_batch: usize) -> Result<Self, GpuMindError> {
         artifact_template
             .validate()
             .map_err(|e| GpuMindError::InvalidArtifact(e.to_string()))?;
@@ -308,9 +327,8 @@ impl GpuMindBatch {
             batch_cap,
             weights: Vec::new(),
             n_weights: 0,
-            cpu_cache: Vec::new(),
             obs_scratch: Vec::new(),
-            weights_scratch: Vec::new(),
+            chunk_weights: Vec::new(),
             weight_epoch: 0,
             force_cpu: false,
             fallback_reason: None,
@@ -322,9 +340,10 @@ impl GpuMindBatch {
         Ok(batch)
     }
 
-    /// `true` when a CUDA-like GPU path is compiled, initialized, and not
-    /// explicitly forced off. It does not guarantee that the next call fits
-    /// [`batch_cap`]; check [`last_route`] for the kernel actually used.
+    /// `true` when a GPU compute path is compiled, initialized, and not
+    /// explicitly forced off. Any request up to [`max_batch`](Self::max_batch)
+    /// can use it; requests above [`batch_cap`](Self::batch_cap) are chunked.
+    /// Check [`last_route`](Self::last_route) for the kernel actually used.
     pub fn is_gpu(&self) -> bool {
         !self.force_cpu && self.kernel_present()
     }
@@ -348,10 +367,41 @@ impl GpuMindBatch {
         self.max_batch
     }
 
-    /// Largest batch the GPU buffers can hold for this shape. Requests above
-    /// this fall back to the CPU.
+    /// Largest chunk the GPU storage buffers can hold for this shape. A larger
+    /// request is split into that many dispatches; it is not rejected.
     pub fn batch_cap(&self) -> usize {
         self.batch_cap
+    }
+
+    /// Number of GPU dispatches [`infer`](Self::infer) would use for `n` agents
+    /// (`ceil(n / batch_cap)`). Zero for an empty request.
+    pub fn chunks_for(&self, n: usize) -> usize {
+        chunk_count(n.min(self.max_batch), self.batch_cap)
+    }
+
+    /// Adapter name when a GPU device is live, else `None`. Honest reporting
+    /// for UIs and benchmarks; never probes a device.
+    pub fn adapter(&self) -> Option<&str> {
+        #[cfg(feature = "gpu")]
+        {
+            self.kernel.as_ref().map(|k| k.adapter())
+        }
+        #[cfg(not(feature = "gpu"))]
+        {
+            None
+        }
+    }
+
+    /// Graphics backend (`DX12`, `Vulkan`, ...) when a GPU device is live.
+    pub fn backend(&self) -> Option<&str> {
+        #[cfg(feature = "gpu")]
+        {
+            self.kernel.as_ref().map(|k| k.backend())
+        }
+        #[cfg(not(feature = "gpu"))]
+        {
+            None
+        }
     }
 
     pub fn input(&self) -> usize {
@@ -396,7 +446,8 @@ impl GpuMindBatch {
                     supported: ARCH_MLP,
                 });
             }
-            if mind.input != self.input || mind.hidden != self.hidden || mind.output != self.output {
+            if mind.input != self.input || mind.hidden != self.hidden || mind.output != self.output
+            {
                 return Err(GpuMindError::InvalidArtifact(format!(
                     "mind {i} is {}x{}x{}, batch expects {}x{}x{}",
                     mind.input, mind.hidden, mind.output, self.input, self.hidden, self.output
@@ -409,13 +460,10 @@ impl GpuMindBatch {
         for (i, mind) in minds.iter().enumerate() {
             let start = i * self.params;
             self.weights[start..start + self.params].copy_from_slice(&mind.weights);
-            if let Some(slot) = self.cpu_cache.get_mut(i) {
-                *slot = None;
-            }
         }
         self.n_weights = self.n_weights.max(count);
         self.weight_epoch = self.weight_epoch.wrapping_add(1);
-        self.weights_scratch.clear();
+        self.chunk_weights.clear();
         Ok(count)
     }
 
@@ -443,12 +491,9 @@ impl GpuMindBatch {
         {
             *dst = sanitize(*src, WEIGHT_LIMIT);
         }
-        for slot in self.cpu_cache.iter_mut().take(count) {
-            *slot = None;
-        }
         self.n_weights = self.n_weights.max(count);
         self.weight_epoch = self.weight_epoch.wrapping_add(1);
-        self.weights_scratch.clear();
+        self.chunk_weights.clear();
         Ok(count)
     }
 
@@ -464,18 +509,14 @@ impl GpuMindBatch {
     /// Like [`infer`](Self::infer) but also returns the raw `output` scores per
     /// agent (`n * output`, row-major). These are the pre-argmax logits, which
     /// makes CPU/GPU parity measurable instead of just action-vs-action.
-    pub fn infer_with_scores(
-        &mut self,
-        observations: &[f32],
-        n: usize,
-    ) -> (Vec<u16>, Vec<f32>) {
+    pub fn infer_with_scores(&mut self, observations: &[f32], n: usize) -> (Vec<u16>, Vec<f32>) {
         let n = n.min(self.max_batch);
         if n == 0 {
             return (Vec::new(), Vec::new());
         }
 
         #[cfg(feature = "gpu")]
-        if self.is_gpu() && n <= self.batch_cap {
+        if self.is_gpu() {
             match self.try_gpu(observations, n) {
                 Ok(result) => {
                     self.last_route = MindRoute::Gpu;
@@ -517,7 +558,6 @@ impl GpuMindBatch {
             self.input,
             self.hidden,
             self.output,
-            self.params,
             self.batch_cap,
         ) {
             Ok(kernel) => self.kernel = Some(kernel),
@@ -537,14 +577,19 @@ impl GpuMindBatch {
         }
     }
 
-    /// Sanitise and flatten `n` observations into the reused scratch buffer.
-    fn prepare_observations(&mut self, observations: &[f32], n: usize) {
-        let total = n * self.input;
+    /// Sanitise and flatten one chunk's observations into the reused scratch
+    /// buffer. `start` is the agent index of the first row.
+    fn prepare_observations(&mut self, observations: &[f32], start: usize, n: usize) {
+        let input = self.input;
+        let total = n * input;
         self.obs_scratch.clear();
         self.obs_scratch.reserve(total);
-        for i in 0..total {
-            let raw = observations.get(i).copied().unwrap_or(0.0);
-            self.obs_scratch.push(sanitize(raw, INPUT_CLAMP));
+        for agent in 0..n {
+            let base = (start + agent) * input;
+            for k in 0..input {
+                let raw = observations.get(base + k).copied().unwrap_or(0.0);
+                self.obs_scratch.push(sanitize(raw, INPUT_CLAMP));
+            }
         }
     }
 
@@ -554,64 +599,71 @@ impl GpuMindBatch {
         observations: &[f32],
         n: usize,
     ) -> Result<(Vec<u16>, Vec<f32>), GpuMindError> {
-        self.prepare_observations(observations, n);
-        // Uploaded minds are already contiguous; only replicate the template
-        // when some agents have no individual weights. The scratch block is
-        // kept between calls (it is only cleared when weights are uploaded).
-        if n > self.n_weights {
-            let needed = n.saturating_mul(self.params);
-            if self.weights_scratch.len() < needed {
-                self.weights_scratch.reserve(needed - self.weights_scratch.len());
-                if self.weights_scratch.is_empty() && self.n_weights > 0 {
-                    self.weights_scratch
-                        .extend_from_slice(&self.weights[..self.n_weights * self.params]);
-                }
-                while self.weights_scratch.len() < needed {
-                    self.weights_scratch
-                        .extend_from_slice(&self.template.weights);
+        let chunk = self.batch_cap.max(1);
+        if self.kernel.is_none() {
+            return Err(GpuMindError::NoAdapter);
+        }
+        let params = self.params;
+        let mut actions = Vec::with_capacity(n);
+        let mut scores = Vec::with_capacity(n * self.output);
+        let mut start = 0usize;
+
+        while start < n {
+            let count = chunk.min(n - start);
+            self.prepare_observations(observations, start, count);
+            let needed = count * params;
+
+            // Uploaded minds are contiguous, so a chunk wholly covered by them
+            // can be borrowed directly. Chunks using any template agents need a
+            // bounded scratch block (size is `count * params`, never `n * params`),
+            // unless the kernel already has this exact chunk resident.
+            let uploaded = start + count <= self.n_weights;
+            let cached = self.kernel.as_ref().map_or(false, |kernel| {
+                kernel.has_weights(self.weight_epoch, start, count)
+            });
+            if !uploaded && !cached {
+                self.chunk_weights.resize(needed, 0.0);
+                for slot in 0..count {
+                    let agent = start + slot;
+                    let dst = &mut self.chunk_weights[slot * params..(slot + 1) * params];
+                    if agent < self.n_weights {
+                        dst.copy_from_slice(&self.weights[agent * params..(agent + 1) * params]);
+                    } else {
+                        dst.copy_from_slice(&self.template.weights);
+                    }
                 }
             }
-        }
 
-        let weights: &[f32] = if n <= self.n_weights {
-            &self.weights[..n * self.params]
-        } else {
-            &self.weights_scratch[..n * self.params]
-        };
-        let weights_bytes = f32_bytes(weights);
-        let observation_bytes = f32_bytes(&self.obs_scratch);
-        // These are disjoint fields, so the immutable borrows can coexist.
-        let kernel = self.kernel.as_ref().ok_or(GpuMindError::NoAdapter)?;
-        kernel.run(
-            n,
-            weights_bytes.as_ref(),
-            observation_bytes.as_ref(),
-            self.output,
-            self.weight_epoch,
-        )
+            let weights: &[f32] = if uploaded {
+                let base = start * params;
+                &self.weights[base..base + needed]
+            } else if cached {
+                &[]
+            } else {
+                &self.chunk_weights[..needed]
+            };
+            let weights_bytes = f32_bytes(weights);
+            let observation_bytes = f32_bytes(&self.obs_scratch);
+            // These are disjoint fields, so the immutable borrows can coexist.
+            let kernel = self.kernel.as_ref().ok_or(GpuMindError::NoAdapter)?;
+            let (chunk_actions, chunk_scores) = kernel.run(
+                count,
+                start,
+                weights_bytes.as_ref(),
+                observation_bytes.as_ref(),
+                self.output,
+                self.weight_epoch,
+            )?;
+            actions.extend_from_slice(&chunk_actions);
+            scores.extend_from_slice(&chunk_scores);
+            start += count;
+        }
+        Ok((actions, scores))
     }
 
-    fn ensure_cpu_runtime(&mut self, agent: usize) {
-        if self.cpu_cache.len() <= agent {
-            self.cpu_cache.resize_with(agent + 1, || None);
-        }
-        if self.cpu_cache[agent].is_some() {
-            return;
-        }
-        let weights: Vec<f32> = if agent < self.n_weights {
-            self.weights[agent * self.params..(agent + 1) * self.params].to_vec()
-        } else {
-            self.template.weights.clone()
-        };
-        let mut artifact = self.template.clone();
-        artifact.weights = weights.clone();
-        artifact.genome = weights;
-        artifact.refresh_interface_hash();
-        let runtime = MindRuntime::new(artifact)
-            .expect("a template-validated shape must always build a runtime");
-        self.cpu_cache[agent] = Some(runtime);
-    }
-
+    /// Portable CPU reference for the whole request. Uses the shared flat
+    /// forward pass (same arithmetic as `MindRuntime::observe`) so the fallback
+    /// does not build one runtime per agent and stays bounded at 100k agents.
     fn cpu_infer(&mut self, observations: &[f32], n: usize) -> (Vec<u16>, Vec<f32>) {
         let input = self.input;
         let hidden = self.hidden;
@@ -629,24 +681,12 @@ impl GpuMindBatch {
                 *slot = sanitize(raw, INPUT_CLAMP);
             }
 
-            self.ensure_cpu_runtime(agent);
-            // Move the sensor vector into the observation and take it back so
-            // the fallback does one allocation for the whole batch, not one per
-            // agent.
-            let observation = LabObservation::new(std::mem::take(&mut sensors));
-            let action = self.cpu_cache[agent]
-                .as_mut()
-                .expect("runtime was just ensured")
-                .observe(&observation)
-                .index;
-            sensors = observation.sensors;
-            actions.push(action);
-
             let weights: &[f32] = if agent < self.n_weights {
                 &self.weights[agent * self.params..(agent + 1) * self.params]
             } else {
                 &self.template.weights
             };
+            let row = &mut scores[agent * output..(agent + 1) * output];
             cpu_forward_scores(
                 weights,
                 input,
@@ -654,8 +694,9 @@ impl GpuMindBatch {
                 output,
                 &sensors,
                 &mut hidden_scratch,
-                &mut scores[agent * output..(agent + 1) * output],
+                row,
             );
+            actions.push(argmax(row));
         }
         (actions, scores)
     }
@@ -777,8 +818,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                 .is_some();
             let _ = tx.send(found);
         });
-        rx.recv_timeout(Duration::from_secs(2))
-            .map_err(|_| ())
+        rx.recv_timeout(Duration::from_secs(2)).map_err(|_| ())
     }
 
     static DETECT: std::sync::OnceLock<Result<wgpu::Backends, String>> = std::sync::OnceLock::new();
@@ -813,16 +853,26 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         queue: wgpu::Queue,
         pipeline: wgpu::ComputePipeline,
         params_buf: wgpu::Buffer,
-        weights_buf: wgpu::Buffer,
         observations_buf: wgpu::Buffer,
         scores_buf: wgpu::Buffer,
         actions_buf: wgpu::Buffer,
         readback_buf: wgpu::Buffer,
         input: usize,
         hidden: usize,
-        /// `(epoch, agents_written)` of the resident weight buffer.
-        weights_state: std::cell::Cell<Option<(u64, usize)>>,
+        /// Resident weight chunks, one storage buffer per chunk. Keeping all
+        /// chunks lets a repeated 100k request skip every weight upload, while
+        /// each buffer stays inside the per-dispatch bound. Cleared when the
+        /// weight epoch changes (population minds were uploaded).
+        weights_cache: std::cell::RefCell<Vec<WeightChunk>>,
         adapter: String,
+        backend: String,
+    }
+
+    struct WeightChunk {
+        agent_offset: usize,
+        epoch: u64,
+        agents: usize,
+        buffer: wgpu::Buffer,
     }
 
     impl MindKernel {
@@ -833,12 +883,11 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             input: usize,
             hidden: usize,
             output: usize,
-            params: usize,
             batch_cap: usize,
         ) -> Result<Self, GpuMindError> {
             let (tx, rx) = std::sync::mpsc::channel();
             std::thread::spawn(move || {
-                let _ = tx.send(Self::new(backends, input, hidden, output, params, batch_cap));
+                let _ = tx.send(Self::new(backends, input, hidden, output, batch_cap));
             });
             match rx.recv_timeout(Duration::from_secs(6)) {
                 Ok(result) => result,
@@ -853,7 +902,6 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             input: usize,
             hidden: usize,
             output: usize,
-            params: usize,
             batch_cap: usize,
         ) -> Result<Self, GpuMindError> {
             let instance = new_instance(backends);
@@ -894,17 +942,10 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                 cache: None,
             });
 
-            let weights_bytes = batch_cap.saturating_mul(params).saturating_mul(4) as u64;
             let observation_bytes = batch_cap.saturating_mul(input).saturating_mul(4) as u64;
             let score_bytes = batch_cap.saturating_mul(output).saturating_mul(4) as u64;
             let action_bytes = batch_cap.saturating_mul(4) as u64;
 
-            let weights_buf = device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("mind-weights"),
-                size: weights_bytes.max(4),
-                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            });
             let observations_buf = device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("mind-observations"),
                 size: observation_bytes.max(4),
@@ -941,15 +982,15 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                 queue,
                 pipeline,
                 params_buf,
-                weights_buf,
                 observations_buf,
                 scores_buf,
                 actions_buf,
                 readback_buf,
                 input,
                 hidden,
-                weights_state: std::cell::Cell::new(None),
+                weights_cache: std::cell::RefCell::new(Vec::new()),
                 adapter: info.name,
+                backend: format!("{:?}", info.backend),
             })
         }
 
@@ -957,11 +998,26 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             &self.adapter
         }
 
-        /// One dispatch for `n` agents. `weights` covers `n * params` and
-        /// `observations` covers `n * input` values, as little-endian bytes.
+        pub(super) fn backend(&self) -> &str {
+            &self.backend
+        }
+
+        /// True when a resident buffer already holds this exact chunk, so the
+        /// caller can skip building a replicated weight block.
+        pub(super) fn has_weights(&self, epoch: u64, agent_offset: usize, n: usize) -> bool {
+            self.weights_cache.borrow().iter().any(|chunk| {
+                chunk.epoch == epoch && chunk.agent_offset == agent_offset && chunk.agents >= n
+            })
+        }
+
+        /// One dispatch for `n` agents starting at `agent_offset`. `weights`
+        /// covers `n * params` and `observations` covers `n * input` values, as
+        /// little-endian bytes. `agent_offset` is only used to decide whether
+        /// the resident weight buffer already holds this exact chunk.
         pub(super) fn run(
             &self,
             n: usize,
+            agent_offset: usize,
             weights: &[u8],
             observations: &[u8],
             output: usize,
@@ -971,14 +1027,46 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                 return Ok((Vec::new(), Vec::new()));
             }
             // Minds usually change far less often than sensors do: skip the
-            // weight upload while the same epoch covers at least `n` agents.
-            let resident = self.weights_state.get();
-            let reuse_weights =
-                matches!(resident, Some((epoch, written)) if epoch == weight_epoch && written >= n);
-            if !reuse_weights {
-                self.queue.write_buffer(&self.weights_buf, 0, weights);
-                self.weights_state.set(Some((weight_epoch, n)));
+            // weight upload while the same epoch covers this exact chunk. One
+            // resident buffer per chunk means a repeated 100k request re-uploads
+            // no weights at all.
+            {
+                let mut cache = self.weights_cache.borrow_mut();
+                cache.retain(|chunk| chunk.epoch == weight_epoch);
+                let reuse = cache
+                    .iter()
+                    .any(|chunk| chunk.agent_offset == agent_offset && chunk.agents >= n);
+                if !reuse {
+                    let buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
+                        label: Some("mind-weights-chunk"),
+                        size: weights.len().max(4) as u64,
+                        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                        mapped_at_creation: false,
+                    });
+                    self.queue.write_buffer(&buffer, 0, weights);
+                    cache.retain(|chunk| chunk.agent_offset != agent_offset);
+                    cache.push(WeightChunk {
+                        agent_offset,
+                        epoch: weight_epoch,
+                        agents: n,
+                        buffer,
+                    });
+                    // Bound the cache even for pathological one-agent chunks.
+                    if cache.len() > 256 {
+                        let last = cache.pop().expect("just pushed a chunk");
+                        cache.clear();
+                        cache.push(last);
+                    }
+                }
             }
+            let cache = self.weights_cache.borrow();
+            let weight_buffer = cache
+                .iter()
+                .find(|chunk| chunk.agent_offset == agent_offset && chunk.agents >= n)
+                .map(|chunk| &chunk.buffer)
+                .ok_or_else(|| {
+                    GpuMindError::Execution("weight chunk missing after upload".into())
+                })?;
             self.queue
                 .write_buffer(&self.observations_buf, 0, observations);
 
@@ -1000,7 +1088,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                     },
                     wgpu::BindGroupEntry {
                         binding: 1,
-                        resource: self.weights_buf.as_entire_binding(),
+                        resource: weight_buffer.as_entire_binding(),
                     },
                     wgpu::BindGroupEntry {
                         binding: 2,
@@ -1081,7 +1169,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::mind::{MindArtifact, ARCH_MLP};
+    use crate::mind::{LabObservation, MindArtifact, MindRuntime, ARCH_MLP};
     use rand::rngs::StdRng;
     use rand::{Rng, SeedableRng};
     use std::time::Instant;
@@ -1144,11 +1232,7 @@ mod tests {
             let sensors = sanitised(obs, agent);
             let mind = minds.get(agent).unwrap_or(template);
             let mut runtime = MindRuntime::new(mind.clone()).unwrap();
-            actions.push(
-                runtime
-                    .observe(&LabObservation::new(sensors.clone()))
-                    .index,
-            );
+            actions.push(runtime.observe(&LabObservation::new(sensors.clone())).index);
             let mut logits = vec![0.0f32; ACTIONS];
             cpu_forward_scores(
                 &mind.weights,
@@ -1325,6 +1409,165 @@ mod tests {
         assert_eq!(got, expect);
     }
 
+    #[test]
+    fn gpu_mind_100k_config_chunks_and_bounds() {
+        assert_eq!(MAX_BATCH_AGENTS, 100_000);
+        assert_eq!(chunk_count(0, 4_096), 0);
+        assert_eq!(chunk_count(4_096, 0), 0);
+        assert_eq!(chunk_count(1, 4_096), 1);
+        assert_eq!(chunk_count(4_096, 4_096), 1);
+        assert_eq!(chunk_count(4_097, 4_096), 2);
+        assert_eq!(chunk_count(100_000, 4_096), 25);
+
+        let template = template_mind(91);
+        let mut batch = GpuMindBatch::new(&template, 100_000).unwrap();
+        assert_eq!(batch.max_batch(), 100_000);
+        let cap = batch.batch_cap();
+        assert!(cap >= 1 && cap <= MAX_BATCH_AGENTS, "cap={cap}");
+        // The default 16x8x4 shape needs more than 64 MiB for 100k minds, so
+        // the request must be chunked, not silently truncated or rejected.
+        assert!(
+            cap < MAX_BATCH_AGENTS,
+            "default shape should need chunking, cap={cap}"
+        );
+        assert_eq!(batch.chunks_for(0), 0);
+        assert_eq!(batch.chunks_for(cap), 1);
+        assert_eq!(batch.chunks_for(cap + 1), 2);
+        assert_eq!(batch.chunks_for(100_000), 100_000usize.div_ceil(cap));
+        assert_eq!(
+            chunk_count(100_000, cap),
+            100_000usize.div_ceil(cap),
+            "chunk count must match ceil(n / cap)"
+        );
+
+        // Per-dispatch buffers stay inside the documented caps.
+        let params = params_len(SENSORS, HIDDEN, ACTIONS, false).unwrap();
+        assert!(cap * params * 4 <= MAX_WEIGHT_BYTES);
+        assert!(cap * SENSORS * 4 <= MAX_OBSERVATION_BYTES);
+        assert!(batch.upload_weights(&vec![0.0; 100_000 * params]).is_ok());
+
+        // Larger shapes shrink the chunk instead of exceeding the buffers.
+        let wide = batch_capacity(256, 256, 128, MAX_BATCH_AGENTS);
+        assert!(wide >= 1 && wide < MAX_BATCH_AGENTS, "wide cap={wide}");
+        assert!(wide * params_len(256, 256, 128, false).unwrap() * 4 <= MAX_WEIGHT_BYTES);
+    }
+
+    #[test]
+    fn gpu_mind_100k_chunked_parity_and_determinism() {
+        const N: usize = 100_000;
+        let template = template_mind(101);
+        let params = template.weights.len();
+        let mut batch = GpuMindBatch::new(&template, N).unwrap();
+        let cap = batch.batch_cap();
+        assert!(cap < N, "want chunked dispatches, cap={cap}");
+
+        // 100k distinct minds (18M floats for the default shape), generated
+        // deterministically without an RNG state.
+        let flat: Vec<f32> = (0..N * params)
+            .map(|i| {
+                let x = (i as u64)
+                    .wrapping_mul(0x9e37_79b9_7f4a_7c15)
+                    .rotate_left(17)
+                    ^ (i as u64).wrapping_mul(0xc2b2_ae35);
+                ((x >> 40) as u32 % 3_001) as f32 / 1_000.0 - 1.5
+            })
+            .collect();
+        assert_eq!(batch.upload_weights(&flat).unwrap(), N);
+        let obs = observations(N, 102);
+
+        let (actions, scores) = batch.infer_with_scores(&obs, N);
+        assert_eq!(actions.len(), N);
+        assert_eq!(scores.len(), N * ACTIONS);
+        let route = batch.last_route();
+        if route == MindRoute::Gpu {
+            assert!(batch.adapter().is_some());
+            assert!(batch.backend().is_some());
+        } else {
+            assert!(batch.fallback_reason().is_some());
+        }
+
+        // CPU parity on a sample, including both sides of every chunk boundary.
+        let mut hidden = vec![0.0f32; HIDDEN];
+        let mut logits = vec![0.0f32; ACTIONS];
+        let mut sample = vec![0usize, 1, cap.saturating_sub(1), cap, cap + 1, N - 1];
+        for i in 0..N {
+            if i % 9_973 == 0 {
+                sample.push(i);
+            }
+        }
+        sample.retain(|i| *i < N);
+        sample.sort_unstable();
+        sample.dedup();
+        for &agent in &sample {
+            let sensors = sanitised(&obs, agent);
+            let weights = &flat[agent * params..(agent + 1) * params];
+            cpu_forward_scores(
+                weights,
+                SENSORS,
+                HIDDEN,
+                ACTIONS,
+                &sensors,
+                &mut hidden,
+                &mut logits,
+            );
+            for o in 0..ACTIONS {
+                let g = scores[agent * ACTIONS + o];
+                let c = logits[o];
+                let delta = (g - c).abs();
+                assert!(
+                    delta <= PARITY_ABS_TOLERANCE + PARITY_REL_TOLERANCE * c.abs(),
+                    "agent {agent} output {o}: gpu={g} cpu={c} delta={delta} route={route:?}"
+                );
+            }
+            assert_eq!(
+                actions[agent],
+                argmax(&logits),
+                "agent {agent} action mismatch (route={route:?})"
+            );
+        }
+
+        // Re-running the same request is bit-identical (chunk order, buffers
+        // and weight cache are all deterministic).
+        let (again, again_scores) = batch.infer_with_scores(&obs, N);
+        assert_eq!(actions, again);
+        assert_eq!(
+            scores.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            again_scores.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
+        );
+
+        // Forced CPU fallback covers the same 100k request and agrees on the
+        // sample instead of truncating at batch_cap.
+        batch.set_force_cpu(true);
+        let cpu = batch.infer(&obs, N);
+        assert_eq!(cpu.len(), N);
+        for &agent in &sample {
+            assert_eq!(cpu[agent], actions[agent], "CPU fallback agent {agent}");
+        }
+
+        // Template-only minds are replicated per chunk without allocating an
+        // n-sized weight block.
+        let mut template_batch = GpuMindBatch::new(&template, N).unwrap();
+        let template_actions = template_batch.infer(&obs, N);
+        assert_eq!(template_actions.len(), N);
+        for &agent in &sample {
+            let sensors = sanitised(&obs, agent);
+            cpu_forward_scores(
+                &template.weights,
+                SENSORS,
+                HIDDEN,
+                ACTIONS,
+                &sensors,
+                &mut hidden,
+                &mut logits,
+            );
+            assert_eq!(
+                template_actions[agent],
+                argmax(&logits),
+                "template agent {agent}"
+            );
+        }
+    }
+
     #[cfg(not(feature = "gpu"))]
     #[test]
     fn gpu_mind_cpu_fallback_without_feature() {
@@ -1332,10 +1575,7 @@ mod tests {
         let obs = observations(120, 72);
         let mut batch = GpuMindBatch::new(&template, 128).unwrap();
         assert!(!batch.is_gpu());
-        assert!(batch
-            .fallback_reason()
-            .unwrap_or_default()
-            .contains("gpu"));
+        assert!(batch.fallback_reason().unwrap_or_default().contains("gpu"));
         let got = batch.infer(&obs, 120);
         let (expect, _) = cpu_reference(&[], &template, &obs, 120);
         assert_eq!(got, expect);
@@ -1344,33 +1584,35 @@ mod tests {
 
     #[test]
     #[ignore = "benchmark; run with --ignored --nocapture"]
-    fn gpu_mind_bench_1k_10k() {
+    fn gpu_mind_bench_1k_10k_100k() {
         let template = template_mind(81);
-        let mut batch = GpuMindBatch::new(&template, 10_000).unwrap();
+        let mut batch = GpuMindBatch::new(&template, 100_000).unwrap();
         eprintln!(
-            "[gpu-mind-bench] gpu_available={} reason={:?} batch_cap={}",
+            "[gpu-mind-bench] adapter={:?} backend={:?} gpu_available={} reason={:?} \
+             batch_cap={} max_batch={}",
+            batch.adapter(),
+            batch.backend(),
             batch.is_gpu(),
             batch.fallback_reason(),
-            batch.batch_cap()
+            batch.batch_cap(),
+            batch.max_batch()
         );
 
         let mut hidden = vec![0.0f32; HIDDEN];
         let mut logits = vec![0.0f32; ACTIONS];
         let mut sensors = vec![0.0f32; SENSORS];
 
-        for (case, &n) in [1_000usize, 10_000].iter().enumerate() {
+        for (case, &n) in [1_000usize, 10_000, 100_000].iter().enumerate() {
             let obs = observations(n, 900 + case as u64);
 
             // CPU reference: flat forward, same math the fallback uses.
+            let mut cpu_actions = Vec::with_capacity(n);
             let cpu_ms = {
                 let start = Instant::now();
                 for agent in 0..n {
                     let base = agent * SENSORS;
                     for (k, slot) in sensors.iter_mut().enumerate() {
-                        *slot = sanitize(
-                            obs.get(base + k).copied().unwrap_or(0.0),
-                            INPUT_CLAMP,
-                        );
+                        *slot = sanitize(obs.get(base + k).copied().unwrap_or(0.0), INPUT_CLAMP);
                     }
                     cpu_forward_scores(
                         &template.weights,
@@ -1381,6 +1623,7 @@ mod tests {
                         &mut hidden,
                         &mut logits,
                     );
+                    cpu_actions.push(argmax(&logits));
                 }
                 start.elapsed().as_secs_f64() * 1000.0
             };
@@ -1391,10 +1634,25 @@ mod tests {
             let gpu_ms = start.elapsed().as_secs_f64() * 1000.0;
             assert_eq!(got.len(), n);
             let route = batch.last_route();
+            // Sample parity, including chunk boundaries.
+            let cap = batch.batch_cap();
+            let mut sample = vec![0usize, cap.saturating_sub(1), cap, n - 1];
+            sample.extend((0..n).step_by(9_973));
+            sample.sort_unstable();
+            sample.dedup();
+            for &agent in &sample {
+                if agent < n {
+                    assert_eq!(
+                        got[agent], cpu_actions[agent],
+                        "agent {agent} action mismatch on {route:?}"
+                    );
+                }
+            }
 
             eprintln!(
-                "[gpu-mind-bench] agents={n:>5} sensors={SENSORS} hidden={HIDDEN} outputs={ACTIONS} \
-                 cpu={cpu_ms:.3}ms {route:?}={gpu_ms:.3}ms speedup={:.2}x",
+                "[gpu-mind-bench] agents={n:>6} sensors={SENSORS} hidden={HIDDEN} outputs={ACTIONS} \
+                 chunks={} cpu={cpu_ms:.3}ms {route:?}={gpu_ms:.3}ms speedup={:.2}x",
+                batch.chunks_for(n),
                 cpu_ms / gpu_ms.max(1e-9)
             );
         }

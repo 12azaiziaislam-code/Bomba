@@ -1,9 +1,18 @@
-//! GPU evolution operators: mutation, uniform/two-point crossover, and bounds
-//! clamping over flat arrays of genomes.
+//! CUDA-style GPU evolution operators: mutation, uniform/two-point crossover,
+//! and bounds clamping over flat arrays of genomes.
 //!
 //! The CPU reference kernel is always compiled and is the ground truth. The GPU
 //! path is opt-in ([`GpuEvolver::enable`]) and every failure falls back to the
 //! CPU kernel instead of panicking, mirroring `src/sim/gpu.rs`.
+//!
+//! # 100k agents: genome-aligned chunks
+//!
+//! A 100k-agent population at the default lab shape (8x16x5, 229 genes) is
+//! 22.9M `f32` genes, larger than one bounded storage buffer. Calls therefore
+//! split into genome-aligned chunks of at most [`MAX_CHUNK_GENES`] genes. The
+//! genome index passed to the hash includes a per-chunk `genome_base`, so the
+//! result is bit-identical to one big dispatch. Buffers are allocated once per
+//! device and reused for every chunk and every call.
 //!
 //! # Determinism
 //!
@@ -58,9 +67,16 @@ pub const DOMAIN_MUTATION: u32 = 0;
 /// Domain tag for crossover draws (keeps crossover independent of mutation).
 pub const DOMAIN_CROSSOVER: u32 = 1;
 
-/// Maximum number of genes in one dispatch. 16M genes * 4 bytes = 64 MiB per
-/// storage buffer, and crossover needs only two.
-pub const MAX_GENES: usize = 16 * 1024 * 1024;
+/// Maximum total genes accepted by one [`GpuEvolver`] call. 64M genes is
+/// 256 MiB of caller-owned `f32` data; the GPU itself never allocates more
+/// than one [`MAX_CHUNK_GENES`] workspace. 100k default-shape agents use
+/// 22.9M genes, comfortably inside this bound.
+pub const MAX_GENES: usize = 64 * 1024 * 1024;
+
+/// Maximum genes per dispatch. Each of the two gene buffers is 4 bytes per
+/// gene, so the chunk workspace is bounded at 32 MiB per buffer (96 MiB total
+/// for crossover, including readback).
+pub const MAX_CHUNK_GENES: usize = 8 * 1024 * 1024;
 
 /// Minimum gene count before a dispatch can beat the CPU kernel. Small genomes
 /// (a handful of minds per birth) stay on the deterministic CPU path.
@@ -141,10 +157,9 @@ impl std::fmt::Display for EvolveGpuError {
             EvolveGpuError::FeatureNotCompiled => write!(f, "built without the `gpu` feature"),
             EvolveGpuError::NoAdapter => write!(f, "no suitable GPU adapter found"),
             EvolveGpuError::Init(e) => write!(f, "GPU initialization failed: {e}"),
-            EvolveGpuError::BatchTooLarge { genes } => write!(
-                f,
-                "gene batch {genes} exceeds the GPU cap of {MAX_GENES}"
-            ),
+            EvolveGpuError::BatchTooLarge { genes } => {
+                write!(f, "gene batch {genes} exceeds the GPU cap of {MAX_GENES}")
+            }
             EvolveGpuError::Execution(e) => write!(f, "GPU execution failed: {e}"),
         }
     }
@@ -158,6 +173,25 @@ pub fn genes_fit_gpu(genes: usize) -> bool {
 /// True when a batch is large enough that a GPU dispatch is worthwhile.
 pub fn worth_gpu(genes: usize) -> bool {
     genes >= GPU_MIN_GENES && genes_fit_gpu(genes)
+}
+
+/// Largest genome-aligned chunk for `genes_per_genome`.
+///
+/// The result is a multiple of `genes_per_genome` (except that one genome
+/// larger than [`MAX_CHUNK_GENES`] is allowed as a single chunk), so a chunk
+/// never splits a genome and the shader's `genome_base` correction is exact.
+pub fn chunk_len(genes_per_genome: usize) -> usize {
+    let gpg = genes_per_genome.max(1);
+    (MAX_CHUNK_GENES / gpg).max(1) * gpg
+}
+
+/// Number of genome-aligned dispatches for `genes` genes (0 when empty).
+pub fn chunk_count(genes: usize, genes_per_genome: usize) -> usize {
+    if genes == 0 {
+        0
+    } else {
+        genes.div_ceil(chunk_len(genes_per_genome))
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -221,12 +255,7 @@ pub fn mutate_cpu(weights: &mut [f32], rate: f32, seed: u64) {
 }
 
 /// In-place mutation of `weights` as `genomes = len / genes_per_genome` rows.
-pub fn mutate_genomes_cpu(
-    weights: &mut [f32],
-    genes_per_genome: usize,
-    rate: f32,
-    seed: u64,
-) {
+pub fn mutate_genomes_cpu(weights: &mut [f32], genes_per_genome: usize, rate: f32, seed: u64) {
     mutate_genomes_stream_cpu(weights, genes_per_genome, rate, seed, 0);
 }
 
@@ -380,9 +409,13 @@ struct Params {
     stream_lo: u32,
     stream_hi: u32,
     n_groups: u32,
+    genome_base: u32,
     _pad0: u32,
     _pad1: u32,
     _pad2: u32,
+    _pad3: u32,
+    _pad4: u32,
+    _pad5: u32,
 };
 
 @group(0) @binding(0) var<uniform> params: Params;
@@ -421,8 +454,8 @@ fn sanitize(x: f32) -> f32 {
 
 fn row_indices(i: u32) -> vec2<u32> {
     let g = max(params.genes_per_genome, 1u);
-    let genome = i / g;
-    return vec2<u32>(genome, i - genome * g);
+    let genome = i / g + params.genome_base;
+    return vec2<u32>(genome, i - (i / g) * g);
 }
 
 @compute @workgroup_size(64)
@@ -625,7 +658,102 @@ fn clamp_weights(@builtin(global_invocation_id) gid: vec3<u32>) {
         mutate_pipeline: wgpu::ComputePipeline,
         crossover_pipeline: wgpu::ComputePipeline,
         clamp_pipeline: wgpu::ComputePipeline,
+        /// Reused, bounded per-chunk buffers; grown only when a larger genome
+        /// chunk arrives, never per call.
+        workspace: Option<Workspace>,
         pub(super) info: EvolveInfo,
+    }
+
+    struct Workspace {
+        params: wgpu::Buffer,
+        genes_a: wgpu::Buffer,
+        genes_b: wgpu::Buffer,
+        readback: wgpu::Buffer,
+        violations: wgpu::Buffer,
+        /// Capacity in genes (the logical chunk is passed to the shader).
+        capacity: usize,
+    }
+
+    impl Workspace {
+        fn new(device: &wgpu::Device, genes: usize) -> Self {
+            let bytes = genes.max(1) as u64 * 4;
+            let storage = wgpu::BufferUsages::STORAGE
+                | wgpu::BufferUsages::COPY_DST
+                | wgpu::BufferUsages::COPY_SRC;
+            let genes_a = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("evolution-genes-a"),
+                size: bytes,
+                usage: storage,
+                mapped_at_creation: false,
+            });
+            let genes_b = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("evolution-genes-b"),
+                size: bytes,
+                usage: storage,
+                mapped_at_creation: false,
+            });
+            let readback = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("evolution-readback"),
+                // +4 bytes packs the atomic violation count after the genes.
+                size: bytes + 4,
+                usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            let violations = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("evolution-violations"),
+                size: 4,
+                usage: storage,
+                mapped_at_creation: false,
+            });
+            let params = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("evolution-params"),
+                size: 64,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            Self {
+                params,
+                genes_a,
+                genes_b,
+                readback,
+                violations,
+                capacity: genes.max(1),
+            }
+        }
+    }
+
+    /// Reinterpret little-endian f32s as bytes for `queue.write_buffer`.
+    fn f32_bytes(values: &[f32]) -> std::borrow::Cow<'_, [u8]> {
+        #[cfg(target_endian = "little")]
+        {
+            // SAFETY: f32 is plain old data with no padding; the byte slice
+            // covers exactly the same memory with alignment 1.
+            std::borrow::Cow::Borrowed(unsafe {
+                std::slice::from_raw_parts(values.as_ptr().cast::<u8>(), values.len() * 4)
+            })
+        }
+        #[cfg(not(target_endian = "little"))]
+        {
+            let mut bytes = Vec::with_capacity(values.len() * 4);
+            for v in values {
+                bytes.extend_from_slice(&v.to_le_bytes());
+            }
+            std::borrow::Cow::Owned(bytes)
+        }
+    }
+
+    fn decode_f32_into(bytes: &[u8], out: &mut [f32]) {
+        for (i, w) in out.iter_mut().enumerate() {
+            let b = &bytes[i * 4..i * 4 + 4];
+            *w = f32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+        }
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum PassKind {
+        Mutate,
+        Crossover,
+        Clamp,
     }
 
     impl Kernel {
@@ -637,13 +765,19 @@ fn clamp_weights(@builtin(global_invocation_id) gid: vec3<u32>) {
                 .max_by_key(|a| rank(&a.get_info()))
                 .ok_or(EvolveGpuError::NoAdapter)?;
             let ai = adapter.get_info();
+            let adapter_limits = adapter.limits();
             let (device, queue) = block_on(adapter.request_device(
                 &wgpu::DeviceDescriptor {
                     label: Some("genesis-gpu-evolution"),
                     required_features: wgpu::Features::empty(),
-                    // params + two gene buffers + violation counter.
+                    // params + two gene buffers + violation counter. Ask for
+                    // the adapter's buffer limits so a 32 MiB chunk fits even
+                    // when the conservative downlevel set is smaller.
                     required_limits: wgpu::Limits {
                         max_storage_buffers_per_shader_stage: 8,
+                        max_buffer_size: adapter_limits.max_buffer_size,
+                        max_storage_buffer_binding_size:
+                            adapter_limits.max_storage_buffer_binding_size,
                         ..wgpu::Limits::downlevel_defaults()
                     },
                     memory_hints: wgpu::MemoryHints::Performance,
@@ -686,125 +820,100 @@ fn clamp_weights(@builtin(global_invocation_id) gid: vec3<u32>) {
                 mutate_pipeline,
                 crossover_pipeline,
                 clamp_pipeline,
+                workspace: None,
                 info,
             })
         }
 
-        fn upload_f32(&self, label: &str, data: &[f32]) -> wgpu::Buffer {
-            let bytes = data.len() * 4;
-            let buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some(label),
-                size: bytes as u64,
-                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
-                mapped_at_creation: true,
-            });
+        fn ensure_workspace(&mut self, genes: usize) {
+            let genes = genes.max(1);
+            if self
+                .workspace
+                .as_ref()
+                .map(|w| w.capacity >= genes)
+                .unwrap_or(false)
             {
-                let mut view = buffer.slice(..).get_mapped_range_mut();
-                for (i, v) in data.iter().enumerate() {
-                    view[i * 4..i * 4 + 4].copy_from_slice(&v.to_le_bytes());
-                }
+                return;
             }
-            buffer.unmap();
-            buffer
+            self.workspace = Some(Workspace::new(&self.device, genes));
         }
 
-        fn zero_u32(&self, label: &str) -> wgpu::Buffer {
-            let buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some(label),
-                size: 4,
-                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
-                mapped_at_creation: true,
-            });
-            buffer
-                .slice(..)
-                .get_mapped_range_mut()
-                .copy_from_slice(&0u32.to_le_bytes());
-            buffer.unmap();
-            buffer
+        fn workspace(&self) -> Result<&Workspace, EvolveGpuError> {
+            self.workspace
+                .as_ref()
+                .ok_or_else(|| EvolveGpuError::Execution("evolution workspace missing".into()))
         }
 
-        fn params_buffer(
+        #[allow(clippy::too_many_arguments)]
+        fn write_params(
             &self,
+            ws: &Workspace,
             n: usize,
             genes_per_genome: usize,
             threshold: u32,
             mode: u32,
             seed: u64,
             stream: u64,
-        ) -> wgpu::Buffer {
-            let mut bytes = Vec::with_capacity(48);
-            bytes.extend_from_slice(&(n as u32).to_le_bytes());
-            bytes.extend_from_slice(&(genes_per_genome.max(1) as u32).to_le_bytes());
-            bytes.extend_from_slice(&threshold.to_le_bytes());
-            bytes.extend_from_slice(&mode.to_le_bytes());
-            bytes.extend_from_slice(&(seed as u32).to_le_bytes());
-            bytes.extend_from_slice(&((seed >> 32) as u32).to_le_bytes());
-            bytes.extend_from_slice(&(stream as u32).to_le_bytes());
-            bytes.extend_from_slice(&((stream >> 32) as u32).to_le_bytes());
-            bytes.extend_from_slice(&workgroups(n).to_le_bytes());
-            for _ in 0..3 {
-                bytes.extend_from_slice(&0u32.to_le_bytes());
+            genome_base: u32,
+        ) {
+            let mut p = [0u32; 16];
+            p[0] = n as u32;
+            p[1] = genes_per_genome.max(1) as u32;
+            p[2] = threshold;
+            p[3] = mode;
+            p[4] = seed as u32;
+            p[5] = (seed >> 32) as u32;
+            p[6] = stream as u32;
+            p[7] = (stream >> 32) as u32;
+            p[8] = workgroups(n);
+            p[9] = genome_base;
+            let mut bytes = [0u8; 64];
+            for (i, v) in p.iter().enumerate() {
+                bytes[i * 4..i * 4 + 4].copy_from_slice(&v.to_le_bytes());
             }
-
-            let buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("evolution-params"),
-                size: 48,
-                usage: wgpu::BufferUsages::UNIFORM,
-                mapped_at_creation: true,
-            });
-            buffer
-                .slice(..)
-                .get_mapped_range_mut()
-                .copy_from_slice(&bytes);
-            buffer.unmap();
-            buffer
+            self.queue.write_buffer(&ws.params, 0, &bytes);
         }
 
-        fn read_bytes(&self, src: &wgpu::Buffer, len: u64) -> Result<Vec<u8>, EvolveGpuError> {
-            let readback = self.device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("evolution-readback"),
-                size: len,
-                usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            });
-            let mut encoder = self
-                .device
-                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                    label: Some("evolution-readback-encoder"),
-                });
-            encoder.copy_buffer_to_buffer(src, 0, &readback, 0, len);
-            self.queue.submit(Some(encoder.finish()));
-
-            let slice = readback.slice(..);
-            let (tx, rx) = std::sync::mpsc::channel();
-            slice.map_async(wgpu::MapMode::Read, move |r| {
-                let _ = tx.send(r);
-            });
-            let _ = self.device.poll(wgpu::Maintain::Wait);
-            rx.recv_timeout(Duration::from_secs(10))
-                .map_err(|_| EvolveGpuError::Execution("readback timed out".into()))?
-                .map_err(|e| EvolveGpuError::Execution(e.to_string()))?;
-
-            let data = slice.get_mapped_range();
-            let out = data.to_vec();
-            drop(data);
-            readback.unmap();
-            Ok(out)
-        }
-
+        /// One compute pass plus the copy to the reusable readback buffer.
+        /// Only the bindings actually referenced by the entry point are
+        /// included, so the auto layout matches. Clamp appends the violation
+        /// counter after the genes.
         fn dispatch(
             &self,
             pipeline: &wgpu::ComputePipeline,
-            entries: &[wgpu::BindGroupEntry<'_>],
+            ws: &Workspace,
             n: usize,
             label: &str,
+            kind: PassKind,
         ) {
             let layout = pipeline.get_bind_group_layout(0);
+            let mut entries = vec![
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: ws.params.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: ws.genes_a.as_entire_binding(),
+                },
+            ];
+            match kind {
+                PassKind::Mutate => {}
+                PassKind::Crossover => entries.push(wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: ws.genes_b.as_entire_binding(),
+                }),
+                PassKind::Clamp => entries.push(wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: ws.violations.as_entire_binding(),
+                }),
+            }
             let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some(label),
                 layout: &layout,
-                entries,
+                entries: &entries,
             });
+            let bytes = (n * 4) as u64;
             let mut encoder = self
                 .device
                 .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some(label) });
@@ -817,11 +926,36 @@ fn clamp_weights(@builtin(global_invocation_id) gid: vec3<u32>) {
                 pass.set_bind_group(0, &bind_group, &[]);
                 pass.dispatch_workgroups(workgroups(n), 1, 1);
             }
+            encoder.copy_buffer_to_buffer(&ws.genes_a, 0, &ws.readback, 0, bytes);
+            if kind == PassKind::Clamp {
+                encoder.copy_buffer_to_buffer(&ws.violations, 0, &ws.readback, bytes, 4);
+            }
             self.queue.submit(Some(encoder.finish()));
         }
 
+        fn read_back(&self, ws: &Workspace, len: u64) -> Result<Vec<u8>, EvolveGpuError> {
+            let slice = ws.readback.slice(0..len);
+            let (tx, rx) = std::sync::mpsc::channel();
+            slice.map_async(wgpu::MapMode::Read, move |r| {
+                let _ = tx.send(r);
+            });
+            let _ = self.device.poll(wgpu::Maintain::Wait);
+            match rx.recv_timeout(Duration::from_secs(10)) {
+                Err(_) => {
+                    ws.readback.unmap();
+                    Err(EvolveGpuError::Execution("readback timed out".into()))
+                }
+                Ok(Err(e)) => Err(EvolveGpuError::Execution(e.to_string())),
+                Ok(Ok(())) => {
+                    let data = slice.get_mapped_range().to_vec();
+                    ws.readback.unmap();
+                    Ok(data)
+                }
+            }
+        }
+
         pub(super) fn mutate(
-            &self,
+            &mut self,
             weights: &mut [f32],
             genes_per_genome: usize,
             rate: f32,
@@ -835,45 +969,42 @@ fn clamp_weights(@builtin(global_invocation_id) gid: vec3<u32>) {
             if !genes_fit_gpu(n) {
                 return Err(EvolveGpuError::BatchTooLarge { genes: n });
             }
-            let params = self.params_buffer(
-                n,
-                genes_per_genome,
-                mutation_threshold(rate),
-                0,
-                seed,
-                stream,
-            );
-            let genes = self.upload_f32("mutation-genes", weights);
-            self.dispatch(
-                &self.mutate_pipeline,
-                &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: params.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: genes.as_entire_binding(),
-                    },
-                ],
-                n,
-                "evolution-mutate-pass",
-            );
-
-            let bytes = self.read_bytes(&genes, (n * 4) as u64)?;
-            for (i, w) in weights.iter_mut().enumerate() {
-                *w = f32::from_le_bytes([
-                    bytes[i * 4],
-                    bytes[i * 4 + 1],
-                    bytes[i * 4 + 2],
-                    bytes[i * 4 + 3],
-                ]);
+            let genome = genes_per_genome.max(1);
+            let chunk = chunk_len(genome);
+            let threshold = mutation_threshold(rate);
+            let mut start = 0usize;
+            while start < n {
+                let count = chunk.min(n - start);
+                self.ensure_workspace(count);
+                let ws = self.workspace()?;
+                self.write_params(
+                    ws,
+                    count,
+                    genome,
+                    threshold,
+                    0,
+                    seed,
+                    stream,
+                    (start / genome) as u32,
+                );
+                let bytes = f32_bytes(&weights[start..start + count]);
+                self.queue.write_buffer(&ws.genes_a, 0, bytes.as_ref());
+                self.dispatch(
+                    &self.mutate_pipeline,
+                    ws,
+                    count,
+                    "evolution-mutate-pass",
+                    PassKind::Mutate,
+                );
+                let data = self.read_back(ws, (count * 4) as u64)?;
+                decode_f32_into(&data, &mut weights[start..start + count]);
+                start += count;
             }
             Ok(())
         }
 
         pub(super) fn crossover(
-            &self,
+            &mut self,
             a: &[f32],
             b: &[f32],
             genes_per_genome: usize,
@@ -888,50 +1019,43 @@ fn clamp_weights(@builtin(global_invocation_id) gid: vec3<u32>) {
             if !genes_fit_gpu(n) {
                 return Err(EvolveGpuError::BatchTooLarge { genes: n });
             }
-            let params = self.params_buffer(
-                n,
-                genes_per_genome,
-                PROB_UNITS,
-                mode.as_u32(),
-                seed,
-                stream,
-            );
-            let buf_a = self.upload_f32("crossover-parent-a", &a[..n]);
-            let buf_b = self.upload_f32("crossover-parent-b", &b[..n]);
-            self.dispatch(
-                &self.crossover_pipeline,
-                &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: params.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: buf_a.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 2,
-                        resource: buf_b.as_entire_binding(),
-                    },
-                ],
-                n,
-                "evolution-crossover-pass",
-            );
-
-            let bytes = self.read_bytes(&buf_a, (n * 4) as u64)?;
-            let mut out = Vec::with_capacity(n);
-            for i in 0..n {
-                out.push(f32::from_le_bytes([
-                    bytes[i * 4],
-                    bytes[i * 4 + 1],
-                    bytes[i * 4 + 2],
-                    bytes[i * 4 + 3],
-                ]));
+            let genome = genes_per_genome.max(1);
+            let chunk = chunk_len(genome);
+            let mut out = vec![0.0f32; n];
+            let mut start = 0usize;
+            while start < n {
+                let count = chunk.min(n - start);
+                self.ensure_workspace(count);
+                let ws = self.workspace()?;
+                self.write_params(
+                    ws,
+                    count,
+                    genome,
+                    PROB_UNITS,
+                    mode.as_u32(),
+                    seed,
+                    stream,
+                    (start / genome) as u32,
+                );
+                let a_bytes = f32_bytes(&a[start..start + count]);
+                self.queue.write_buffer(&ws.genes_a, 0, a_bytes.as_ref());
+                let b_bytes = f32_bytes(&b[start..start + count]);
+                self.queue.write_buffer(&ws.genes_b, 0, b_bytes.as_ref());
+                self.dispatch(
+                    &self.crossover_pipeline,
+                    ws,
+                    count,
+                    "evolution-crossover-pass",
+                    PassKind::Crossover,
+                );
+                let data = self.read_back(ws, (count * 4) as u64)?;
+                decode_f32_into(&data, &mut out[start..start + count]);
+                start += count;
             }
             Ok(out)
         }
 
-        pub(super) fn clamp(&self, weights: &mut [f32]) -> Result<usize, EvolveGpuError> {
+        pub(super) fn clamp(&mut self, weights: &mut [f32]) -> Result<usize, EvolveGpuError> {
             let n = weights.len();
             if n == 0 {
                 return Ok(0);
@@ -939,45 +1063,32 @@ fn clamp_weights(@builtin(global_invocation_id) gid: vec3<u32>) {
             if !genes_fit_gpu(n) {
                 return Err(EvolveGpuError::BatchTooLarge { genes: n });
             }
-            let params = self.params_buffer(n, n, PROB_UNITS, 0, 0, 0);
-            let genes = self.upload_f32("clamp-genes", weights);
-            let violations = self.zero_u32("clamp-violations");
-            self.dispatch(
-                &self.clamp_pipeline,
-                &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: params.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: genes.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 3,
-                        resource: violations.as_entire_binding(),
-                    },
-                ],
-                n,
-                "evolution-clamp-pass",
-            );
-
-            let gene_bytes = self.read_bytes(&genes, (n * 4) as u64)?;
-            for (i, w) in weights.iter_mut().enumerate() {
-                *w = f32::from_le_bytes([
-                    gene_bytes[i * 4],
-                    gene_bytes[i * 4 + 1],
-                    gene_bytes[i * 4 + 2],
-                    gene_bytes[i * 4 + 3],
-                ]);
+            let chunk = chunk_len(1);
+            let mut violations = 0usize;
+            let mut start = 0usize;
+            while start < n {
+                let count = chunk.min(n - start);
+                self.ensure_workspace(count);
+                let ws = self.workspace()?;
+                self.write_params(ws, count, 1, PROB_UNITS, 0, 0, 0, 0);
+                self.queue
+                    .write_buffer(&ws.violations, 0, &0u32.to_le_bytes());
+                let bytes = f32_bytes(&weights[start..start + count]);
+                self.queue.write_buffer(&ws.genes_a, 0, bytes.as_ref());
+                self.dispatch(
+                    &self.clamp_pipeline,
+                    ws,
+                    count,
+                    "evolution-clamp-pass",
+                    PassKind::Clamp,
+                );
+                let data = self.read_back(ws, (count * 4 + 4) as u64)?;
+                decode_f32_into(&data[..count * 4], &mut weights[start..start + count]);
+                let c = &data[count * 4..count * 4 + 4];
+                violations += u32::from_le_bytes([c[0], c[1], c[2], c[3]]) as usize;
+                start += count;
             }
-            let count_bytes = self.read_bytes(&violations, 4)?;
-            Ok(u32::from_le_bytes([
-                count_bytes[0],
-                count_bytes[1],
-                count_bytes[2],
-                count_bytes[3],
-            ]) as usize)
+            Ok(violations)
         }
     }
 }
@@ -1166,7 +1277,7 @@ impl GpuEvolver {
         #[cfg(feature = "gpu")]
         {
             if self.enabled && worth_gpu(n) {
-                if let Some(k) = &self.kernel {
+                if let Some(k) = self.kernel.as_mut() {
                     match k.mutate(weights, genes_per_genome, rate, seed, stream) {
                         Ok(()) => {
                             self.last_fallback_reason = None;
@@ -1230,7 +1341,7 @@ impl GpuEvolver {
         #[cfg(feature = "gpu")]
         {
             if self.enabled && worth_gpu(n) {
-                if let Some(k) = &self.kernel {
+                if let Some(k) = self.kernel.as_mut() {
                     match k.crossover(&a[..n], &b[..n], genes_per_genome, mode, seed, stream) {
                         Ok(v) => {
                             self.last_fallback_reason = None;
@@ -1256,7 +1367,7 @@ impl GpuEvolver {
         #[cfg(feature = "gpu")]
         {
             if self.enabled && worth_gpu(n) {
-                if let Some(k) = &self.kernel {
+                if let Some(k) = self.kernel.as_mut() {
                     match k.clamp(weights) {
                         Ok(count) => {
                             self.last_fallback_reason = None;
@@ -1294,7 +1405,10 @@ mod tests {
         // The step range stays inside the documented bound and the quantum is
         // an exact power of two (required for FMA-proof CPU/GPU parity).
         let max_step = STEP_STEPS as f32 * STEP_QUANTUM;
-        assert!(max_step <= MUTATION_STEP, "max step {max_step} exceeds bound");
+        assert!(
+            max_step <= MUTATION_STEP,
+            "max step {max_step} exceeds bound"
+        );
         assert!(max_step > MUTATION_STEP * 0.99, "step range is too small");
         assert_eq!(STEP_QUANTUM, 2.0f32.powi(-10));
     }
@@ -1348,11 +1462,7 @@ mod tests {
         // assert the draw can actually change a large fraction.
         let mut one = base.clone();
         mutate_genomes_cpu(&mut one, 500, 1.0, 7);
-        let changed = zero
-            .iter()
-            .zip(one.iter())
-            .filter(|(x, y)| x != y)
-            .count();
+        let changed = zero.iter().zip(one.iter()).filter(|(x, y)| x != y).count();
         assert!(
             changed > zero.len() / 10,
             "rate 1 only changed {changed}/{} genes",
@@ -1684,55 +1794,193 @@ mod tests {
         assert!(!worth_gpu(GPU_MIN_GENES - 1));
         assert!(worth_gpu(GPU_MIN_GENES));
         assert!(!worth_gpu(MAX_GENES + 1));
-        // Two 64 MiB gene buffers stay well inside default device limits.
-        assert!(MAX_GENES * 4 * 2 <= 192 * 1024 * 1024);
+        // The per-dispatch workspace is bounded independently of the total
+        // call size: two gene buffers + readback, 32 MiB each.
+        assert_eq!(chunk_len(1), MAX_CHUNK_GENES);
+        assert!(MAX_CHUNK_GENES * 4 * 3 <= 128 * 1024 * 1024);
+        assert!(MAX_GENES > MAX_CHUNK_GENES);
+        assert_eq!(
+            chunk_count(MAX_GENES, 1),
+            MAX_GENES.div_ceil(MAX_CHUNK_GENES)
+        );
     }
 
     #[test]
-    #[ignore = "benchmark; run with --ignored --nocapture"]
-    fn bench_mutation_10k_genomes_x_1k_genes() {
-        let genomes = 10_000;
-        let genes = 1_000;
-        let mut rng = StdRng::seed_from_u64(2024);
-        let base = random_genes(&mut rng, genomes * genes);
+    fn gpu_evolution_chunk_math_100k() {
+        // Default lab shape: 8 sensors x 16 hidden x 5 actions = 229 genes.
+        let genes_per_genome = 229;
+        let total = 100_000 * genes_per_genome;
+        assert_eq!(total, 22_900_000);
+        assert!(
+            genes_fit_gpu(total),
+            "100k default genomes must fit the call cap"
+        );
+        assert!(worth_gpu(total));
+
+        let chunk = chunk_len(genes_per_genome);
+        assert_eq!(chunk % genes_per_genome, 0, "chunks must not split genomes");
+        assert!(chunk <= MAX_CHUNK_GENES);
+        let chunks = chunk_count(total, genes_per_genome);
+        assert_eq!(chunks, total.div_ceil(chunk));
+        assert_eq!(chunks, 3, "22.9M genes need three ~8M-gene chunks");
+        assert!(chunks * chunk >= total);
+        // Every chunk boundary is a whole-genome boundary, so the shader's
+        // genome_base correction reproduces the global hash keys.
+        for i in 0..chunks {
+            let start = i * chunk;
+            assert_eq!(start % genes_per_genome, 0);
+            let count = chunk.min(total - start);
+            assert_eq!(count % genes_per_genome, 0);
+        }
+
+        assert_eq!(chunk_count(0, genes_per_genome), 0);
+        // One genome larger than the chunk target is allowed as one chunk.
+        let huge = MAX_CHUNK_GENES + 7;
+        assert_eq!(chunk_len(huge), huge);
+        assert_eq!(chunk_count(huge * 2, huge), 2);
+    }
+
+    #[test]
+    fn gpu_evolution_100k_agents_parity_and_determinism() {
+        const GENOMES: usize = 100_000;
+        const GENES: usize = 229;
+        let total = GENOMES * GENES;
+        let seed = 0x100_0000_5eed;
+        let rate = 0.12;
+
+        let mut ev = GpuEvolver::new();
+        let Some(info) = enable_or_skip(&mut ev) else {
+            // No adapter: the same 100k request must still be served correctly
+            // by the deterministic CPU kernel, with a clear reason recorded.
+            let mut cpu: Vec<f32> = (0..total)
+                .map(|i| (mix32(i as u32) as f32 / u32::MAX as f32) * 5.0 - 2.5)
+                .collect();
+            ev.mutate_genomes(&mut cpu, GENES, rate, seed);
+            assert_eq!(ev.last_route, EvolveRoute::Cpu);
+            assert!(ev.last_fallback_reason.is_some());
+            assert!(cpu.iter().all(|g| g.is_finite() && g.abs() <= GENE_LIMIT));
+            return;
+        };
+        assert!(info.available);
+
+        // Deterministic, cheap pseudo-random genes without a heavy RNG.
+        let base: Vec<f32> = (0..total)
+            .map(|i| (mix32(i as u32) as f32 / u32::MAX as f32) * 5.0 - 2.5)
+            .collect();
+
+        let mut cpu = base.clone();
+        mutate_genomes_cpu(&mut cpu, GENES, rate, seed);
+        let mut gpu = base.clone();
+        ev.mutate_genomes(&mut gpu, GENES, rate, seed);
+        assert_eq!(ev.last_route, EvolveRoute::Gpu);
+        assert_genes_eq(&gpu, &cpu);
+        assert_eq!(chunk_count(total, GENES), 3);
+
+        // Re-running the same GPU mutation is bit-identical.
+        let mut again = base.clone();
+        ev.mutate_genomes(&mut again, GENES, rate, seed);
+        assert_genes_eq(&again, &gpu);
+        drop(cpu);
+        drop(gpu);
+        drop(again);
+        drop(base);
+        drop(ev);
+
+        // Crossover across all 100k genomes (uniform and two-point) is also
+        // chunked and bit-exact. Generate fresh parents to keep peak memory
+        // bounded for the test.
+        let a: Vec<f32> = (0..total)
+            .map(|i| (mix32(i as u32 ^ 0x51ee_d001) as f32 / u32::MAX as f32) * 4.0 - 2.0)
+            .collect();
+        let b: Vec<f32> = (0..total)
+            .map(|i| (mix32(i as u32 ^ 0x51ee_d002) as f32 / u32::MAX as f32) * 4.0 - 2.0)
+            .collect();
+        let mut ev = GpuEvolver::new();
+        let Some(_info) = enable_or_skip(&mut ev) else {
+            return;
+        };
+        for mode in [CrossoverMode::Uniform, CrossoverMode::TwoPoint] {
+            let cpu = crossover_batch_cpu(&a, &b, GENES, mode, 0x100_0000_c0de);
+            let gpu = ev.crossover_batch(&a, &b, GENES, mode, 0x100_0000_c0de);
+            assert_eq!(ev.last_route, EvolveRoute::Gpu, "{mode:?}");
+            assert_genes_eq(&gpu, &cpu);
+        }
+    }
+
+    #[test]
+    #[ignore = "100k-agent benchmark; run with --ignored --nocapture"]
+    fn bench_100k_agents_evolution() {
+        const GENOMES: usize = 100_000;
+        const GENES: usize = 229; // default lab shape 8 x 16 x 5
+        let total = GENOMES * GENES;
+        let mut rng = StdRng::seed_from_u64(0x100_000);
+        let base = random_genes(&mut rng, total);
         let rate = 0.1f32;
         let seed = 0xfeed_face_00c0_ffeeu64;
 
         let mut ev = GpuEvolver::new();
         let info = ev.enable();
         eprintln!(
-            "[bench-evolution] adapter={:?} backend={:?} available={} genes={}",
+            "[bench-evolution-100k] adapter={:?} backend={:?} available={} genomes={GENOMES} \
+             genes_per_genome={GENES} total_genes={total} chunks={}",
             info.adapter,
             info.backend,
             info.available,
-            base.len()
+            chunk_count(total, GENES)
         );
 
         let mut cpu = base.clone();
-        let _ = mutate_genomes_cpu(&mut cpu, genes, rate, seed); // warm up
         let t = Instant::now();
-        mutate_genomes_cpu(&mut cpu, genes, rate, seed);
+        mutate_genomes_cpu(&mut cpu, GENES, rate, seed);
         let cpu_ms = t.elapsed().as_secs_f64() * 1000.0;
 
         if !info.available {
             eprintln!(
-                "[bench-evolution] genomes={genomes} genes={genes} cpu={cpu_ms:.3}ms gpu=unavailable ({})",
+                "[bench-evolution-100k] gpu=unavailable ({}); cpu mutation={cpu_ms:.3}ms",
                 info.reason.as_deref().unwrap_or("no adapter")
             );
             return;
         }
 
-        let mut gpu = base;
-        let _ = ev.mutate_genomes(&mut gpu, genes, rate, seed); // warm up
+        // Warm up the device/pipelines/workspace without polluting the timed
+        // input; the timed run starts from the same base genes as the CPU one.
+        let mut warm = base.clone();
+        ev.mutate_genomes(&mut warm, GENES, rate, seed);
+        drop(warm);
+        let mut gpu = base.clone();
         let t = Instant::now();
-        ev.mutate_genomes(&mut gpu, genes, rate, seed);
+        ev.mutate_genomes(&mut gpu, GENES, rate, seed);
         let gpu_ms = t.elapsed().as_secs_f64() * 1000.0;
         assert_eq!(ev.last_route, EvolveRoute::Gpu);
         assert_genes_eq(&gpu, &cpu);
         eprintln!(
-            "[bench-evolution] genomes={genomes} genes={genes} total_genes={} cpu={cpu_ms:.3}ms gpu={gpu_ms:.3}ms speedup={:.2}x",
-            genomes * genes,
-            cpu_ms / gpu_ms.max(1e-9)
+            "[bench-evolution-100k] op=mutate cpu={cpu_ms:.3}ms gpu={gpu_ms:.3}ms \
+             speedup={:.2}x route={:?}",
+            cpu_ms / gpu_ms.max(1e-9),
+            ev.last_route
         );
+        drop(cpu);
+        drop(gpu);
+
+        // Crossover, both strategies, same 100k genomes.
+        let a = base;
+        let b = random_genes(&mut rng, total);
+        for mode in [CrossoverMode::Uniform, CrossoverMode::TwoPoint] {
+            let t = Instant::now();
+            let cpu_child = crossover_batch_cpu(&a, &b, GENES, mode, seed);
+            let cpu_cross_ms = t.elapsed().as_secs_f64() * 1000.0;
+
+            let t = Instant::now();
+            let gpu_child = ev.crossover_batch(&a, &b, GENES, mode, seed);
+            let gpu_cross_ms = t.elapsed().as_secs_f64() * 1000.0;
+            assert_eq!(ev.last_route, EvolveRoute::Gpu);
+            assert_genes_eq(&gpu_child, &cpu_child);
+            eprintln!(
+                "[bench-evolution-100k] op=crossover-{mode:?} cpu={cpu_cross_ms:.3}ms \
+                 gpu={gpu_cross_ms:.3}ms speedup={:.2}x route={:?}",
+                cpu_cross_ms / gpu_cross_ms.max(1e-9),
+                ev.last_route
+            );
+        }
     }
 }

@@ -230,11 +230,11 @@ pub struct LabGpu {
 impl LabGpu {
     /// Build a bridge for at most `max_agents` minds. No GPU work happens here.
     ///
-    /// `max_agents` is clamped to `1..=gpu_mind::MAX_BATCH_AGENTS`.
+    /// `max_agents` is clamped to `1..=gpu_mind::MAX_BATCH_AGENTS` (100k).
+    /// Requests above the per-dispatch chunk size are split into multiple GPU
+    /// dispatches by the wrapped batch.
     pub fn new(max_agents: usize) -> Self {
-        let max_agents = max_agents
-            .max(1)
-            .min(gpu_mind::MAX_BATCH_AGENTS);
+        let max_agents = max_agents.max(1).min(gpu_mind::MAX_BATCH_AGENTS);
         let mut rng = StdRng::seed_from_u64(LAB_TEMPLATE_SEED);
         let template = MindArtifact::random(LAB_SENSORS, LAB_HIDDEN, LAB_ACTIONS, false, &mut rng)
             .expect("the fixed lab template shape is valid");
@@ -276,8 +276,7 @@ impl LabGpu {
         let input = input.clamp(1, crate::mind::MAX_DIM);
         let hidden = hidden.clamp(1, crate::mind::MAX_DIM);
         let output = output.clamp(1, crate::mind::MAX_DIM);
-        let shape = (input as u64)
-            .rotate_left(21)
+        let shape = (input as u64).rotate_left(21)
             ^ (hidden as u64).rotate_left(42)
             ^ (output as u64).rotate_left(11);
         let mut rng = StdRng::seed_from_u64(LAB_TEMPLATE_SEED ^ shape);
@@ -680,6 +679,9 @@ impl LabGpu {
         self.mind_init = true;
         match GpuMindBatch::new(&self.template, self.max_agents) {
             Ok(batch) => {
+                if self.adapter.is_none() {
+                    self.adapter = batch.adapter().map(str::to_string);
+                }
                 self.reasons[K_MIND] = batch.fallback_reason().map(str::to_string);
                 self.mind = Some(batch);
             }
@@ -719,8 +721,7 @@ impl LabGpu {
                     }
                     self.reasons[K_NEAREST] = None;
                 } else {
-                    self.reasons[K_NEAREST] =
-                        perception.fallback_reason().map(str::to_string);
+                    self.reasons[K_NEAREST] = perception.fallback_reason().map(str::to_string);
                 }
             }
         }
@@ -792,10 +793,12 @@ impl LabGpu {
                         .fallback_reason()
                         .unwrap_or("GPU mind kernel unavailable")
                         .to_string()),
-                    Some(mind) if n > mind.batch_cap() => Err(format!(
-                        "batch of {n} exceeds the GPU mind capacity of {}",
-                        mind.batch_cap()
+                    Some(mind) if n > mind.max_batch() => Err(format!(
+                        "batch of {n} exceeds the GPU mind request cap of {}",
+                        mind.max_batch()
                     )),
+                    // Requests above `batch_cap` stay on the GPU: the wrapped
+                    // batch splits them into chunked dispatches.
                     Some(_) => Ok(()),
                     None => Err(self.reasons[K_MIND]
                         .clone()
@@ -823,8 +826,7 @@ impl LabGpu {
             K_EVOLVE => {
                 self.ensure_evolve();
                 if !self.evolver.is_enabled() {
-                    return Err(self
-                        .reasons[K_EVOLVE]
+                    return Err(self.reasons[K_EVOLVE]
                         .clone()
                         .or_else(|| self.evolver.info().reason)
                         .unwrap_or_else(|| "GPU evolution kernel unavailable".to_string()));
@@ -847,13 +849,7 @@ impl LabGpu {
         }
     }
 
-    fn record(
-        &mut self,
-        kernel: usize,
-        route: LabRoute,
-        reason: Option<String>,
-        start: Instant,
-    ) {
+    fn record(&mut self, kernel: usize, route: LabRoute, reason: Option<String>, start: Instant) {
         self.routes[kernel] = route;
         self.reasons[kernel] = reason;
         self.last_ms[kernel] = Some(start.elapsed().as_secs_f64() * 1000.0);
@@ -1095,6 +1091,138 @@ mod tests {
         assert_eq!(gpu_weights, cpu_weights, "mutation must be bit-identical");
 
         eprintln!("[lab-gpu] parity ok; {}", lab.status());
+    }
+
+    #[test]
+    fn lab_gpu_100k_request_cap_and_cpu_fallback() {
+        let agents = 100_000;
+        let mut lab = LabGpu::new(agents);
+        assert_eq!(lab.max_agents(), agents);
+        lab.set_threshold(1);
+        lab.disable();
+
+        let obs = observations(agents.min(1_000));
+        // The disabled path uses the reusable CPU template, not a per-agent
+        // runtime, so a 100k request stays bounded and does not truncate.
+        let actions = lab.infer(&obs, agents);
+        assert_eq!(actions.len(), agents);
+        let status = lab.status();
+        assert_eq!(status.max_agents, agents);
+        assert_eq!(status.kernels[K_MIND].route, LabRoute::Cpu);
+        assert!(status.kernels[K_MIND]
+            .reason
+            .as_deref()
+            .unwrap_or_default()
+            .contains("disabled"));
+
+        // Uploading 100k flat genomes is accepted (the GPU path chunks them;
+        // the CPU path keeps them for fallback parity).
+        let params = crate::mind::params_len(LAB_SENSORS, LAB_HIDDEN, LAB_ACTIONS, false).unwrap();
+        let flat: Vec<f32> = (0..agents * params)
+            .map(|i| ((i as u32).wrapping_mul(2_654_435_761) >> 8) as f32 / 8_388_608.0 - 0.5)
+            .collect();
+        assert_eq!(lab.upload_genomes(&flat), agents);
+    }
+
+    #[test]
+    #[ignore = "100k-agent benchmark; run with --ignored --nocapture"]
+    fn lab_gpu_bench_100k_mind_and_evolution() {
+        const AGENTS: usize = 100_000;
+        let params = crate::mind::params_len(LAB_SENSORS, LAB_HIDDEN, LAB_ACTIONS, false).unwrap();
+        let genes = AGENTS * params;
+        let mut lab = LabGpu::new(AGENTS);
+        lab.set_threshold(1);
+
+        let mut rng = StdRng::seed_from_u64(0x100_000);
+        let weights: Vec<f32> = (0..genes).map(|_| rng.gen_range(-1.5f32..1.5)).collect();
+        assert_eq!(lab.upload_genomes(&weights), AGENTS);
+        let obs = observations(AGENTS);
+        let adapter = lab.adapter().unwrap_or("none").to_string();
+        let init_reason = lab
+            .status()
+            .kernels
+            .iter()
+            .find(|k| k.name == "mind")
+            .and_then(|k| k.reason.clone());
+        eprintln!(
+            "[lab-gpu-100k] adapter={adapter} agents={AGENTS} sensors={LAB_SENSORS} \
+             hidden={LAB_HIDDEN} actions={LAB_ACTIONS} genes={genes} mind_reason={init_reason:?}"
+        );
+
+        lab.set_force_cpu(true);
+        let t = Instant::now();
+        let cpu_actions = lab.infer(&obs, AGENTS);
+        let cpu_ms = t.elapsed().as_secs_f64() * 1000.0;
+
+        lab.set_force_cpu(false);
+        if !lab.enable() {
+            eprintln!(
+                "[lab-gpu-100k] gpu=unavailable; cpu mind={cpu_ms:.3}ms status={}",
+                lab.status()
+            );
+            return;
+        }
+        // Warm the device, pipeline and resident weight chunks; the timed call
+        // measures the steady state where a population's minds are stable.
+        let _ = lab.infer(&obs, AGENTS);
+        let t = Instant::now();
+        let gpu_actions = lab.infer(&obs, AGENTS);
+        let gpu_ms = t.elapsed().as_secs_f64() * 1000.0;
+        let mind_route = lab.last_mind_route();
+        if mind_route != LabRoute::Gpu {
+            eprintln!(
+                "[lab-gpu-100k] mind fell back: {} (cpu={cpu_ms:.3}ms gpu={gpu_ms:.3}ms)",
+                lab.status()
+            );
+            return;
+        }
+        assert_eq!(gpu_actions.len(), AGENTS);
+
+        // Sample parity (including the ends); full output is 100k actions.
+        for &agent in [0usize, 1, AGENTS / 2, AGENTS - 2, AGENTS - 1].iter() {
+            assert_eq!(gpu_actions[agent], cpu_actions[agent], "agent {agent}");
+        }
+        let mut sample_mismatches = 0usize;
+        for agent in (0..AGENTS).step_by(9_973) {
+            if gpu_actions[agent] != cpu_actions[agent] {
+                sample_mismatches += 1;
+            }
+        }
+        eprintln!(
+            "[lab-gpu-100k] op=mind route={mind_route} cpu={cpu_ms:.3}ms gpu={gpu_ms:.3}ms \
+             speedup={:.2}x sample_mismatches={sample_mismatches}",
+            cpu_ms / gpu_ms.max(1e-9)
+        );
+
+        // Evolution on the same 100k-agent weight block (17.2M genes at the
+        // default 16x8x4 shape), CPU vs chunked GPU.
+        let seed = 0x100_0000_5eed;
+        let rate = 0.1f32;
+        let mut cpu_weights = weights.clone();
+        lab.set_force_cpu(true);
+        let t = Instant::now();
+        lab.mutate(&mut cpu_weights, rate, seed);
+        let cpu_evo_ms = t.elapsed().as_secs_f64() * 1000.0;
+
+        lab.set_force_cpu(false);
+        let mut gpu_weights = weights.clone();
+        // Warm the evolution device/pipelines/workspace outside the timed call.
+        lab.mutate(&mut gpu_weights, rate, seed);
+        gpu_weights.copy_from_slice(&weights);
+        let t = Instant::now();
+        lab.mutate(&mut gpu_weights, rate, seed);
+        let gpu_evo_ms = t.elapsed().as_secs_f64() * 1000.0;
+        let evolve_route = lab.status().kernels[K_EVOLVE].route;
+        if evolve_route == LabRoute::Gpu {
+            assert_eq!(gpu_weights, cpu_weights, "mutation must be bit-identical");
+            eprintln!(
+                "[lab-gpu-100k] op=mutate route={evolve_route} cpu={cpu_evo_ms:.3}ms \
+                 gpu={gpu_evo_ms:.3}ms speedup={:.2}x",
+                cpu_evo_ms / gpu_evo_ms.max(1e-9)
+            );
+        } else {
+            eprintln!("[lab-gpu-100k] evolution fell back: {}", lab.status());
+        }
     }
 
     #[test]
