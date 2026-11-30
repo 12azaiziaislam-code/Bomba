@@ -179,6 +179,11 @@ mod cog_exp;
 // deterministic; exercised by its tests and the `mind_transfer` binary.
 #[allow(dead_code)]
 mod mind_transfer;
+// Live citizen brains (RNN genome or NEAT topology + phenotype) can be exported
+// to self-checking files, imported into another citizen/world and evaluated
+// across worlds. Headless and deterministic; exercised by its tests.
+#[allow(dead_code)]
+mod live_mind;
 // Source-level audit of design/atlas_manifest.json against the real packed
 // atlas constants. Report generation is test-driven; the module is compiled
 // only into the test harness and is not part of the running game.

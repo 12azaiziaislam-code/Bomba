@@ -1,4 +1,4 @@
-use crate::sim::curiosity::{ForwardModel, ACT, OBS};
+use crate::sim::curiosity::{ForwardModel, ForwardModelState, ACT, OBS};
 use crate::sim::rnn_brain::{RnnExport, RnnMind, RNN_GENOME, RNN_HIDDEN};
 use rand::Rng;
 
@@ -188,14 +188,14 @@ pub enum NodeKind {
     Output,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct NodeGene {
     pub kind: NodeKind,
     pub layer: f32,
     pub bias: f32,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct ConnectionGene {
     pub from: u16,
     pub to: u16,
@@ -257,6 +257,41 @@ pub struct NeuralBrain {
     rng_state: u64,
 }
 
+/// Upper bound on nodes/connections accepted from a portable brain file. These
+/// mirror the world-save limits so an imported file can never allocate more
+/// than a saved world already could.
+pub const MAX_STATE_NODES: usize = 1_024;
+pub const MAX_STATE_CONNECTIONS: usize = 16_384;
+
+/// Complete portable phenotype of a [`NeuralBrain`].
+///
+/// Both implementations are represented: the RNN keeps its [`RnnExport`] and
+/// the NEAT brain keeps its evolved topology plus every plastic state value
+/// that can change the next forward pass (activation, eligibility, exploration
+/// RNG, reward expectation and world model).
+#[derive(Clone, Debug, PartialEq)]
+pub struct BrainState {
+    pub recurrent: Option<RnnExport>,
+    pub nodes: Vec<NodeGene>,
+    pub connections: Vec<ConnectionGene>,
+    pub act: Vec<f32>,
+    pub prev_act: Vec<f32>,
+    pub eligibility: Vec<f32>,
+    pub plasticity: f32,
+    pub lifetime_updates: u32,
+    pub trace_decay: f32,
+    pub expected_reward: f32,
+    pub prediction_error: f32,
+    pub dopamine: f32,
+    pub habituation: f32,
+    pub exploration: f32,
+    pub novelty: f32,
+    pub competence: f32,
+    pub pending_intrinsic: f32,
+    pub rng_state: u64,
+    pub world_model: ForwardModelState,
+}
+
 /// Smallest exploration the brain keeps so a mature agent can still escape a
 /// stale loop. It is intentionally tiny: mature behaviour stays predictable.
 const MIN_EXPLORATION: f32 = 0.012;
@@ -266,6 +301,16 @@ const MAX_WEIGHT: f32 = 4.0;
 const RECURRENT_MUTATION_RATE: f32 = 0.006;
 /// Homeostatic decay applied to every plastic synapse on each reward update.
 const WEIGHT_DECAY: f32 = 0.9996;
+
+/// Finite, range-limited value used when restoring imported brain state.
+#[inline]
+fn bounded(value: f32, fallback: f32, lo: f32, hi: f32) -> f32 {
+    if value.is_finite() {
+        value.clamp(lo, hi)
+    } else {
+        fallback
+    }
+}
 
 impl NeuralBrain {
     pub fn new_minimal<R: Rng>(rng: &mut R) -> Self {
@@ -458,6 +503,162 @@ impl NeuralBrain {
 
     pub fn export_recurrent(&self) -> Option<RnnExport> {
         self.recurrent.as_deref().map(RnnMind::export)
+    }
+
+    /// Snapshot every value needed to reproduce this brain's next decision.
+    pub fn state(&self) -> BrainState {
+        BrainState {
+            recurrent: self.export_recurrent(),
+            nodes: self.nodes.clone(),
+            connections: self.connections.clone(),
+            act: self.act.clone(),
+            prev_act: self.prev_act.clone(),
+            eligibility: self.eligibility.clone(),
+            plasticity: self.plasticity,
+            lifetime_updates: self.lifetime_updates,
+            trace_decay: self.trace_decay,
+            expected_reward: self.expected_reward,
+            prediction_error: self.prediction_error,
+            dopamine: self.dopamine,
+            habituation: self.habituation,
+            exploration: self.exploration,
+            novelty: self.novelty,
+            competence: self.competence,
+            pending_intrinsic: self.pending_intrinsic,
+            rng_state: self.rng_state,
+            world_model: self.world_model.state(),
+        }
+    }
+
+    /// Restore a [`BrainState`], rejecting structurally impossible values and
+    /// sanitising every number into its documented bound. This is the only
+    /// entry point an imported brain file uses, so corrupt input cannot reach
+    /// the simulation's forward pass.
+    pub fn from_state(state: BrainState) -> Result<Self, String> {
+        if state.nodes.len() > MAX_STATE_NODES {
+            return Err(format!(
+                "brain has {} nodes; at most {MAX_STATE_NODES} are allowed",
+                state.nodes.len()
+            ));
+        }
+        if state.connections.len() > MAX_STATE_CONNECTIONS {
+            return Err(format!(
+                "brain has {} connections; at most {MAX_STATE_CONNECTIONS} are allowed",
+                state.connections.len()
+            ));
+        }
+        if state.recurrent.is_none() {
+            if state.nodes.len() < NUM_INPUTS + NUM_OUTPUTS {
+                return Err(format!(
+                    "brain has {} nodes; at least {} are required",
+                    state.nodes.len(),
+                    NUM_INPUTS + NUM_OUTPUTS
+                ));
+            }
+            for c in &state.connections {
+                if c.from as usize >= state.nodes.len() || c.to as usize >= state.nodes.len() {
+                    return Err(format!(
+                        "brain connection {} -> {} points outside {} nodes",
+                        c.from,
+                        c.to,
+                        state.nodes.len()
+                    ));
+                }
+            }
+        }
+
+        let mut brain = if let Some(export) = state.recurrent {
+            Self::from_recurrent_export(export)?
+        } else {
+            let nodes: Vec<NodeGene> = state
+                .nodes
+                .iter()
+                .map(|n| NodeGene {
+                    kind: n.kind,
+                    layer: bounded(n.layer, 0.0, -1.0, 2.0),
+                    bias: bounded(n.bias, 0.0, -2.5, 2.5),
+                })
+                .collect();
+            let connections: Vec<ConnectionGene> = state
+                .connections
+                .iter()
+                .map(|c| ConnectionGene {
+                    from: c.from,
+                    to: c.to,
+                    weight: bounded(c.weight, 0.0, -MAX_WEIGHT, MAX_WEIGHT),
+                    enabled: c.enabled,
+                })
+                .collect();
+            let n_len = nodes.len();
+            let mut brain = Self {
+                recurrent: None,
+                nodes,
+                connections,
+                eval_order: Vec::new(),
+                incoming_offsets: Vec::new(),
+                incoming_indices: Vec::new(),
+                act: vec![0.0; n_len],
+                prev_act: vec![0.0; n_len],
+                eligibility: Vec::new(),
+                plasticity: 0.025,
+                lifetime_updates: 0,
+                trace_decay: 0.86,
+                expected_reward: 0.0,
+                prediction_error: 0.0,
+                dopamine: 0.0,
+                habituation: 0.0,
+                exploration: 0.18,
+                novelty: 0.0,
+                competence: 0.0,
+                world_model: ForwardModel::new(),
+                pending_intrinsic: 0.0,
+                rng_state: 0x9E37_79B9_7F4A_7C15,
+            };
+            brain.rebuild_eval_order();
+            brain
+        };
+
+        brain.plasticity = bounded(state.plasticity, 0.025, 0.0, 0.25);
+        brain.lifetime_updates = state.lifetime_updates;
+        brain.trace_decay = bounded(state.trace_decay, 0.86, 0.0, 1.0);
+        brain.expected_reward = bounded(state.expected_reward, 0.0, -1.5, 1.5);
+        brain.prediction_error = bounded(state.prediction_error, 0.0, -2.0, 2.0);
+        brain.dopamine = bounded(state.dopamine, 0.0, 0.0, 2.0);
+        brain.habituation = bounded(state.habituation, 0.0, 0.0, 0.85);
+        brain.exploration = bounded(state.exploration, 0.18, MIN_EXPLORATION, 0.30);
+        brain.novelty = bounded(state.novelty, 0.0, 0.0, 1.0);
+        brain.competence = bounded(state.competence, 0.0, 0.0, 1.0);
+        brain.pending_intrinsic = bounded(
+            state.pending_intrinsic,
+            0.0,
+            0.0,
+            crate::sim::curiosity::MAX_INTRINSIC,
+        );
+        brain.rng_state = if state.rng_state == 0 {
+            0x9E37_79B9_7F4A_7C15
+        } else {
+            state.rng_state
+        };
+        brain.world_model = ForwardModel::from_state(state.world_model);
+
+        // Restore the NEAT activation path. The arrays are resized to the
+        // rebuilt topology, so a file that omits or overstates them cannot
+        // desynchronise the forward pass.
+        let n_len = brain.nodes.len();
+        brain.act.resize(n_len, 0.0);
+        brain.prev_act.resize(n_len, 0.0);
+        for (slot, value) in brain.act.iter_mut().zip(state.act.iter()) {
+            *slot = bounded(*value, 0.0, -8.0, 8.0);
+        }
+        for (slot, value) in brain.prev_act.iter_mut().zip(state.prev_act.iter()) {
+            *slot = bounded(*value, 0.0, -8.0, 8.0);
+        }
+        let c_len = brain.connections.len();
+        brain.eligibility.resize(c_len, 0.0);
+        for (slot, value) in brain.eligibility.iter_mut().zip(state.eligibility.iter()) {
+            *slot = bounded(*value, 0.0, -4.0, 4.0);
+        }
+        Ok(brain)
     }
 
     pub fn rnn_activation(&self, index: usize) -> Option<f32> {

@@ -268,6 +268,10 @@ pub struct GenesisApp {
     /// Path of the most recent decision-trace CSV export, shown under the
     /// TRACE inspector card.
     trace_export_note: Option<String>,
+    /// Path used by the PORTABLE MIND card for export and import.
+    mind_export_path: String,
+    /// Result of the most recent live mind export/import/evaluation.
+    mind_transfer_note: Option<String>,
 
     // Visual options & textures
     overlay: MapOverlay,
@@ -457,6 +461,8 @@ impl GenesisApp {
             selected_surface_tile: None,
             follow_selected_being: false,
             trace_export_note: None,
+            mind_export_path: String::new(),
+            mind_transfer_note: None,
             overlay: MapOverlay::Biome,
             show_day_night,
             show_signals_and_vision,
@@ -3640,6 +3646,164 @@ impl GenesisApp {
         load_request
     }
 
+    /// Export, import and cross-world evaluation of this citizen's real brain.
+    ///
+    /// The file carries the full RNN genome/phenotype or the NEAT topology and
+    /// plastic state, plus provenance and an interface hash. Import validates
+    /// the checksum, interface and brain bounds before replacing the citizen's
+    /// brain, so a corrupt or incompatible file cannot reach the simulation.
+    fn draw_live_mind_card(&mut self, ui: &mut egui::Ui, snap: &BeingSnapshot, idx: usize) {
+        let mut do_export = false;
+        let mut do_import = false;
+        let mut do_evaluate = false;
+
+        inspector_panels::card(ui, theme::VIOLET, "PORTABLE MIND", |ui| {
+            ui.add(
+                egui::Label::new(
+                    RichText::new(
+                        "Export this citizen's actual brain, or import a compatible mind from another citizen or world.",
+                    )
+                    .size(10.0)
+                    .color(theme::TEXT_DIM),
+                )
+                .wrap(),
+            );
+            let arch = if snap.brain.is_recurrent() {
+                "RNN 256"
+            } else {
+                "NEAT"
+            };
+            ui.label(
+                RichText::new(format!(
+                    "Live brain: {arch} · {NUM_INPUTS} sensors · {NUM_OUTPUTS} actions"
+                ))
+                .monospace()
+                .size(9.5)
+                .color(theme::TEXT_DIM),
+            );
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new("File")
+                        .monospace()
+                        .size(9.5)
+                        .color(theme::TEXT_DIM),
+                );
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.mind_export_path)
+                        .hint_text("path to a .glvm mind file")
+                        .desired_width(f32::INFINITY),
+                );
+            });
+            ui.horizontal(|ui| {
+                do_export = ui.button("Export mind").clicked();
+                do_import = ui.button("Import mind").clicked();
+                do_evaluate = ui.button("Evaluate transfer").clicked();
+            });
+            if let Some(note) = &self.mind_transfer_note {
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(note.as_str())
+                            .monospace()
+                            .size(9.4)
+                            .color(theme::TEXT_DIM),
+                    )
+                    .wrap(),
+                );
+            }
+        });
+
+        let path = if self.mind_export_path.trim().is_empty() {
+            std::env::temp_dir().join(format!("genesis_live_mind_{}.glvm", snap.id))
+        } else {
+            std::path::PathBuf::from(self.mind_export_path.trim())
+        };
+
+        if do_export {
+            let provenance = self.live_mind_provenance(snap, idx);
+            match crate::live_mind::export_live_mind(&snap.brain, &provenance, &path) {
+                Ok(interface) => {
+                    self.mind_export_path = path.display().to_string();
+                    self.mind_transfer_note = Some(format!(
+                        "Exported citizen #{} ({interface:#018x}) to {}",
+                        snap.id,
+                        path.display()
+                    ));
+                }
+                Err(error) => {
+                    self.mind_transfer_note = Some(format!("Export failed: {error}"));
+                }
+            }
+        }
+
+        if do_import {
+            match crate::live_mind::import_live_mind(&path, crate::live_mind::live_interface_hash())
+            {
+                Ok(mind) => {
+                    if idx < self.sim.beings.brains.len() {
+                        let provenance = mind.provenance.clone();
+                        let arch = mind.arch_label();
+                        self.sim.beings.brains[idx] = mind.brain;
+                        self.mind_transfer_note = Some(format!(
+                            "Imported {arch} from citizen #{} (lineage {}, gen {}) into citizen #{}.",
+                            provenance.being_id,
+                            provenance.lineage_id,
+                            provenance.generation,
+                            snap.id
+                        ));
+                    } else {
+                        self.mind_transfer_note =
+                            Some("Import failed: selected citizen no longer exists.".to_string());
+                    }
+                }
+                Err(error) => {
+                    self.mind_transfer_note = Some(format!("Import failed: {error}"));
+                }
+            }
+        }
+
+        if do_evaluate {
+            let suite = crate::mind_transfer::SuiteConfig {
+                eval: crate::mind_transfer::EvalConfig {
+                    seed: 7,
+                    agents: 24,
+                    ticks: 120,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let report = crate::live_mind::evaluate_live_suite(&snap.brain, &suite);
+            self.mind_transfer_note = Some(format!(
+                "Transfer: {}",
+                crate::live_mind::transfer_summary(&report)
+            ));
+        }
+    }
+
+    fn live_mind_provenance(
+        &self,
+        snap: &BeingSnapshot,
+        idx: usize,
+    ) -> crate::live_mind::LiveProvenance {
+        let mut provenance = crate::live_mind::LiveProvenance::new(
+            snap.id,
+            snap.lineage_id,
+            snap.generation,
+            snap.name.clone(),
+        );
+        if let Some(genome) = self.sim.beings.genome.get(idx) {
+            provenance.traits = [
+                genome.speed_gene,
+                genome.sensor_range,
+                genome.immunity_gene,
+                genome.longevity_gene,
+                genome.mutation_rate,
+                snap.energy,
+                snap.age_days,
+            ];
+        }
+        provenance
+    }
+
     fn draw_building_inspector(
         &self,
         ui: &mut egui::Ui,
@@ -3834,6 +3998,8 @@ impl GenesisApp {
 
         let trace = self.sim.beings.traces.get(idx);
         inspector_panels::draw_trace_card(ui, trace, snap.id, &mut self.trace_export_note);
+
+        self.draw_live_mind_card(ui, snap, idx);
 
         ui.add_space(4.0);
         egui::CollapsingHeader::new("Field Telemetry (simulation detail)")

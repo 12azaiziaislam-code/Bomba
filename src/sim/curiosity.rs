@@ -26,7 +26,7 @@
 pub const OBS: usize = 5;
 /// Number of action values fed to the model.
 pub const ACT: usize = 3;
-const CTX: usize = OBS + ACT + 1; // observations, actions, bias
+pub const CTX: usize = OBS + ACT + 1; // observations, actions, bias
 
 /// Largest intrinsic reward per tick. Food is worth up to 0.6, so curiosity
 /// stays an order of magnitude below survival signals.
@@ -48,6 +48,17 @@ pub struct ForwardModel {
     err_fast: f32,
     err_slow: f32,
     /// Ticks of experience. Curiosity fades as the model matures.
+    pub updates: u32,
+}
+
+/// Complete learned state of a [`ForwardModel`], used by mind export/import.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ForwardModelState {
+    pub w: [[f32; CTX]; OBS],
+    pub prev_ctx: [f32; CTX],
+    pub has_prev: bool,
+    pub err_fast: f32,
+    pub err_slow: f32,
     pub updates: u32,
 }
 
@@ -91,6 +102,55 @@ impl ForwardModel {
     /// Current smoothed prediction error (telemetry and tests).
     pub fn error(&self) -> f32 {
         self.err_fast
+    }
+
+    /// A copyable snapshot of every learned value, for mind portability.
+    pub fn state(&self) -> ForwardModelState {
+        ForwardModelState {
+            w: self.w,
+            prev_ctx: self.prev_ctx,
+            has_prev: self.has_prev,
+            err_fast: self.err_fast,
+            err_slow: self.err_slow,
+            updates: self.updates,
+        }
+    }
+
+    /// Restore a snapshot. Non-finite values are zeroed and every weight is
+    /// clamped to the learning bound, so an imported mind cannot inject an
+    /// unbounded regressor into the simulation.
+    pub fn from_state(state: ForwardModelState) -> Self {
+        let mut model = Self::new();
+        for i in 0..OBS {
+            for j in 0..CTX {
+                let value = state.w[i][j];
+                model.w[i][j] = if value.is_finite() {
+                    value.clamp(-WEIGHT_LIMIT, WEIGHT_LIMIT)
+                } else {
+                    0.0
+                };
+            }
+        }
+        for (slot, value) in model.prev_ctx.iter_mut().zip(state.prev_ctx) {
+            *slot = if value.is_finite() {
+                value.clamp(-2.0, 2.0)
+            } else {
+                0.0
+            };
+        }
+        model.has_prev = state.has_prev;
+        model.err_fast = if state.err_fast.is_finite() {
+            state.err_fast.clamp(0.0, 4.0)
+        } else {
+            0.0
+        };
+        model.err_slow = if state.err_slow.is_finite() {
+            state.err_slow.clamp(0.0, 4.0)
+        } else {
+            0.0
+        };
+        model.updates = state.updates;
+        model
     }
 
     /// Feed the new observation. `act` are the actions chosen *this* tick,
