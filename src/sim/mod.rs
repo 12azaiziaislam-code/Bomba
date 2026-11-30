@@ -32,6 +32,7 @@ pub mod law;
 pub mod live_culture;
 pub mod live_signal;
 pub mod media;
+pub mod openended;
 pub mod persistence;
 pub mod planet;
 pub mod planetary_map;

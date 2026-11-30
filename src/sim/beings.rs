@@ -32,6 +32,7 @@ use crate::sim::live_signal::{
     LiveSignalCode, LiveSignalMeaning, LiveSignalReport, LiveSignalTelemetry,
     LIVE_SIGNAL_LEARNING_RATE,
 };
+use crate::sim::openended::{LiveObservation, LiveOpenEnded, LiveOpenEndedMetrics};
 use crate::sim::planet::{Biome, Planet, GRID_H, GRID_W};
 use crate::sim::proto_language::{ContextVec, ProtoLexicon, SoundSeq, SpeakerProfile};
 use crate::sim::schools::{Curriculum, Schools, SUBJECT_COUNT};
@@ -1179,6 +1180,9 @@ pub struct BeingsWorld {
     /// Per-citizen trial-and-error learning and the bounded buffer of skills
     /// currently being demonstrated to neighbours.
     pub innovation: InnovationSystem,
+    /// Live novelty archive, lineage niche grid and curriculum. Sampled from
+    /// real citizen behaviour; only reorders eligible mates inside births.
+    pub openended: LiveOpenEnded,
     /// What each citizen believes, including claims that are wrong. Observation
     /// forms beliefs, speech spreads them, and decisions consult them.
     pub beliefs: BeliefSystem,
@@ -1375,6 +1379,7 @@ impl BeingsWorld {
             gpu: gpu::Accelerator::new(),
             autonomy: AutonomySystem::new(),
             innovation: InnovationSystem::new(seed),
+            openended: LiveOpenEnded::new(seed),
             beliefs: BeliefSystem::new(),
             family: FamilyRegistry::new(),
             pregnancies: PregnancyRegistry::new(),
@@ -5722,6 +5727,10 @@ impl BeingsWorld {
         // Recompute what the living population + school archives can still
         // provide. Any fall caused by death is a real cultural loss.
         self.live_culture.refresh_available();
+        // Sample a bounded window of real citizens into the live novelty
+        // archive. This never mutates the world; it only observes movement,
+        // food intake, real social links and discovered knowledge.
+        self.sample_openended(autonomy_day);
         // These aggregates are presentation/save telemetry. Refreshing them a
         // few times per second is indistinguishable in the UI, while the brain
         // structure counters are the most expensive part of the tail pass.
@@ -5755,6 +5764,44 @@ impl BeingsWorld {
                 planet.is_water_at(x, y) || planet.building_id[planet.idx_at(x, y)] != 0
             },
         )
+    }
+
+    /// Sample a bounded round-robin window of active citizens into the live
+    /// novelty archive / niche grid. Descriptors come from real movement, real
+    /// food eaten, real social links and real discoveries. Returns the number
+    /// of citizens sampled this tick.
+    pub fn sample_openended(&mut self, day: f64) -> usize {
+        let n = self.active_len();
+        self.openended.decay(day);
+        let Some(start) = self.openended.take_sample_start(n) else {
+            return 0;
+        };
+        let budget = self.openended.sample_budget().min(n);
+        for offset in 0..budget {
+            let i = (start + offset) % n;
+            let id = self.ids[i];
+            let obs = LiveObservation {
+                id,
+                lineage: self.genome[i].lineage_id,
+                x: self.x[i],
+                y: self.y[i],
+                world_width: GRID_W as f32,
+                food_eaten: self.food_eaten[i],
+                relationships: self.family.relationships(id).len() as u32,
+                discovery_bits: self.discoveries[i],
+                health: self.health[i],
+                food_inv: self.food_inv[i],
+                offspring: self.offspring_count[i],
+                day,
+            };
+            self.openended.observe(obs);
+        }
+        budget
+    }
+
+    /// Real live novelty / MAP-Elites readings for the research inspector.
+    pub fn openended_report(&self) -> LiveOpenEndedMetrics {
+        self.openended.metrics()
     }
 
     pub fn recompute_stats(&mut self) {
@@ -5994,8 +6041,15 @@ impl BeingsWorld {
             if self.autonomy.bond_with(j, id) < 0.25 {
                 continue;
             }
-            if best.map_or(true, |(_, a)| person.affinity > a) {
-                best = Some((person.id, person.affinity));
+            // Conservative open-ended pressure: an otherwise eligible mate
+            // whose lineage explores an underfilled niche gets a small bonus.
+            // Health/food/adult/bond gates above are unchanged.
+            let openness = self
+                .openended
+                .lineage_bonus(self.genome[j].lineage_id);
+            let score = person.affinity + 0.12 * openness;
+            if best.map_or(true, |(_, a)| score > a) {
+                best = Some((person.id, score));
             }
         }
         best.map(|(partner, _)| partner)
@@ -6281,6 +6335,15 @@ impl BeingsWorld {
                         .filter(|p| p.affinity >= 0.40)
                         .map(|p| (p.id, p.affinity)),
                 );
+            }
+            // Underfilled lineages get a small explicit bonus, but a real
+            // mutual bond and every proximity/adult gate still decide whether
+            // a partnership can form at all.
+            for bond in &mut bonds {
+                if let Some(&j) = idx_of.get(&bond.0) {
+                    let openness = self.openended.lineage_bonus(self.genome[j].lineage_id);
+                    bond.1 += 0.10 * openness;
+                }
             }
             bonds.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
             for &(partner_id, _) in &bonds {
@@ -6796,8 +6859,9 @@ fn settle_gait(phase: f32, dt: f32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::sim::openended::LiveBehaviour;
 
-    fn flat_world(beings: usize) -> BeingsWorld {
+    pub(super) fn flat_world(beings: usize) -> BeingsWorld {
         let planet = Planet::flat_test();
         BeingsWorld::new(0x51AD_1234, &planet, beings)
     }
@@ -7010,7 +7074,7 @@ mod tests {
         assert_eq!(w.family.parents_of(ids[2]), &[ids[0], ids[1]]);
     }
 
-    fn couple_world() -> (BeingsWorld, Vec<u64>) {
+    pub(super) fn couple_world() -> (BeingsWorld, Vec<u64>) {
         let mut w = flat_world(3);
         let ids: Vec<u64> = w.ids.clone();
         let pers = w.personality.clone();
@@ -7356,6 +7420,8 @@ mod tests {
 #[cfg(test)]
 mod personal_space_tests {
     use super::*;
+    use crate::sim::openended::LiveBehaviour;
+    use crate::sim::beings::tests::{couple_world, flat_world};
 
     fn separate(stack: bool) -> (Vec<f32>, Vec<f32>) {
         let n = 48usize;
@@ -7420,5 +7486,121 @@ mod personal_space_tests {
                 ys[i]
             );
         }
+    }
+
+    #[test]
+    fn live_openended_samples_real_behaviour_within_bounds() {
+        let mut w = flat_world(8);
+        w.x[0] = 100.0;
+        w.y[0] = 100.0;
+        w.food_eaten[0] = 1.0;
+        w.discoveries[0] = 0b101;
+        w.health[0] = 1.0;
+        w.food_inv[0] = 8.0;
+        w.offspring_count[0] = 2;
+        w.sample_openended(10.0);
+        w.x[0] = 112.0;
+        w.y[0] = 100.0;
+        w.food_eaten[0] = 5.0;
+        w.sample_openended(10.5);
+
+        let m = w.openended_report();
+        assert!(m.samples >= 2, "real citizens must be sampled");
+        assert!(m.profiles >= 1);
+        assert!(m.archive_size > 0);
+        assert!(m.archive_size <= m.archive_capacity);
+        assert!(m.filled > 0);
+        assert!(m.filled <= m.capacity);
+        assert!(m.coverage > 0.0 && m.coverage <= 1.0);
+        assert!(m.qd_score >= 0.0);
+        assert!(m.novelty_mean.is_finite());
+        assert!(m.frontier <= m.capacity);
+        assert!(m.lineages >= 1);
+    }
+
+    #[test]
+    fn underfilled_lineage_is_preferred_without_bypassing_mate_gates() {
+        let mut w = flat_world(3);
+        let ids = w.ids.clone();
+        for i in 0..3 {
+            w.age_days[i] = 30.0;
+            w.x[i] = 100.0 + i as f32;
+            w.y[i] = 100.0;
+            w.health[i] = 1.0;
+            w.food_inv[i] = 8.0;
+            w.energy[i] = w.max_energy[i];
+            w.morale[i] = 0.9;
+        }
+        w.genome[1].lineage_id = 11;
+        w.genome[2].lineage_id = 22;
+        let target = w.openended.current_target().expect("empty frontier");
+        w.openended
+            .observe_behaviour(ids[1], 11, target, 0.8, 365.0);
+        w.openended.observe_behaviour(
+            ids[2],
+            22,
+            LiveBehaviour::new(
+                1.0 - target.movement,
+                1.0 - target.forage,
+                1.0 - target.social,
+                1.0 - target.tech,
+            ),
+            0.8,
+            365.0,
+        );
+        for (a, b) in [(0, 1), (0, 2), (1, 0), (2, 0)] {
+            w.autonomy
+                .remember_person(a, ids[b], w.x[b], w.y[b], 0.60, 365.0);
+        }
+        assert_eq!(
+            w.co_parent_for(0),
+            Some(ids[1]),
+            "the underfilled lineage should win an otherwise equal mate choice"
+        );
+
+        // Novelty cannot create a partner where no real bond exists.
+        let mut solo = flat_world(2);
+        solo.openended.observe_behaviour(
+            solo.ids[1],
+            1,
+            LiveBehaviour::new(1.0, 1.0, 1.0, 1.0),
+            1.0,
+            365.0,
+        );
+        assert_eq!(solo.co_parent_for(0), None);
+    }
+
+    #[test]
+    fn novelty_pressure_does_not_override_conception_conditions_or_caps() {
+        let (mut w, ids) = couple_world();
+        let day = 365.0;
+        w.openended.observe_behaviour(
+            ids[0],
+            w.genome[0].lineage_id,
+            LiveBehaviour::new(1.0, 1.0, 1.0, 1.0),
+            1.0,
+            day,
+        );
+        w.openended.observe_behaviour(
+            ids[1],
+            w.genome[1].lineage_id,
+            LiveBehaviour::new(0.0, 0.0, 0.0, 0.0),
+            1.0,
+            day,
+        );
+        let desire = w
+            .autonomy
+            .family_desire_with_partner(0, 1.0, 1.0, 0.9, 0)
+            .unwrap()
+            + w.autonomy.pronatalism(0, w.culture[0]).unwrap();
+        assert!(w.conception_candidate(0, day, 10_000, 0, desire).is_some());
+
+        // A starving parent still cannot conceive, however novel its lineage.
+        w.energy[0] = w.max_energy[0] * 0.25;
+        assert!(w.conception_candidate(0, day, 10_000, 0, desire).is_none());
+        w.energy[0] = w.max_energy[0];
+
+        // Population pressure still wins, so novelty cannot explode the world.
+        assert!(w.conception_candidate(0, day, 3, 0, desire).is_none());
     }
 }
