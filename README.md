@@ -296,6 +296,11 @@ cargo fmt --all -- --check
 - `cargo fmt --all -- --check` on Linux, marked non-blocking
 - Rust dependency caching via `Swatinem/rust-cache`
 
+Tag pushes matching `v*` (and manual runs of the Release workflow) build, test
+and package a Windows zip with a SHA-256 checksum. See
+[`docs/RELEASE.md`](docs/RELEASE.md) for the release layout and
+`scripts/release_package.ps1` for the local equivalent.
+
 ## Project structure
 
 ```text
