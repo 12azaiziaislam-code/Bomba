@@ -218,6 +218,10 @@ const MIN_WORLD_VERSION: u16 = 1;
 /// First version whose fauna rows carry separate health, hunger, sex, herd,
 /// disease and the carrion tail.
 const FAUNA_ECOLOGY_VERSION: u16 = 9;
+/// First version with per-being proto-language lexicons and the last heard /
+/// spoken sound rows. The writer and reader must both agree on this gate: v1
+/// files predate the block entirely.
+const PROTO_LANGUAGE_VERSION: u16 = 2;
 /// First version whose buildings carry the extended multi-tile block.
 const BUILDING_STATE_VERSION: u16 = 3;
 /// First version with economy, institutions and conflict state.
@@ -769,7 +773,7 @@ pub fn load_world(path: impl AsRef<Path>, sim: &mut Simulation) -> std::io::Resu
         return Err(invalid("truncated or corrupt world file"));
     }
 
-    if version < 3 {
+    if version < WORLD_EXTENSION_VERSION {
         migrate_legacy_world(sim);
     }
 
@@ -792,9 +796,11 @@ pub fn load_world(path: impl AsRef<Path>, sim: &mut Simulation) -> std::io::Resu
     Ok(beings)
 }
 
-/// v1/v2 files have no economy/institutions/library/climate payload. Keep the
+/// v1-v3 files have no economy/institutions/library/climate payload. Keep the
 /// freshly generated defaults but seed the per-tribe records so the next step
-/// does not have to special-case the first tick after a load.
+/// does not have to special-case the first tick after a load. v4 is the first
+/// version that writes the extension block, so the gate stays aligned with
+/// `write_world_extensions` instead of freezing at the old v3 boundary.
 fn migrate_legacy_world(sim: &mut Simulation) {
     for i in 0..sim.civ.tribes.len() {
         let (id, tax_rate, leader_id) = {
@@ -1659,12 +1665,14 @@ fn write_beings<W: Write>(e: &mut Enc<W>, b: &BeingsWorld, version: u16) -> std:
         write_opt_utterance(e, b.last_spoken[i])?;
         write_opt_utterance(e, b.heard_utterance[i])?;
         write_policy(e, &b.social_policies[i])?;
-        write_proto_lexicon(e, &b.proto_lexicons[i], version)?;
-        write_opt_sound(e, b.last_sound[i])?;
-        write_opt_context(e, b.last_sound_context[i])?;
-        write_opt_sound(e, b.heard_sound[i])?;
-        write_opt_context(e, b.heard_sound_context[i])?;
-        e.f32(b.heard_sound_reward[i])?;
+        if version >= PROTO_LANGUAGE_VERSION {
+            write_proto_lexicon(e, &b.proto_lexicons[i], version)?;
+            write_opt_sound(e, b.last_sound[i])?;
+            write_opt_context(e, b.last_sound_context[i])?;
+            write_opt_sound(e, b.heard_sound[i])?;
+            write_opt_context(e, b.heard_sound_context[i])?;
+            e.f32(b.heard_sound_reward[i])?;
+        }
         e.f32(b.mem_food_x[i])?;
         e.f32(b.mem_food_y[i])?;
         e.f32(b.mem_food_str[i])?;
@@ -1899,7 +1907,7 @@ fn read_beings<R: Read>(
         b.last_spoken.push(read_opt_utterance(d)?);
         b.heard_utterance.push(read_opt_utterance(d)?);
         b.social_policies.push(read_policy(d)?);
-        if version >= 2 {
+        if version >= PROTO_LANGUAGE_VERSION {
             b.proto_lexicons.push(read_proto_lexicon(d, version)?);
             b.last_sound.push(read_opt_sound(d)?);
             b.last_sound_context.push(read_opt_context(d)?);
@@ -3197,7 +3205,12 @@ fn write_world_extensions<W: Write>(
         e.f32(polity.repression)?;
         e.u16(polity.courts)?;
         e.u16(polity.police)?;
-        e.u16(polity.prisons)?;
+        // v4 predates the persisted prison count; the reader below skips this
+        // field below v5, so the writer must skip it too or every later polity
+        // field shifts by two bytes.
+        if version >= POLITY_PRISON_VERSION {
+            e.u16(polity.prisons)?;
+        }
         e.f32(polity.inequality)?;
         e.f32(polity.crime)?;
         write_opt_u64(e, polity.leader_id)?;
@@ -13418,6 +13431,467 @@ mod tests {
         let mut loaded = Simulation::new_fresh(sim.seed);
         assert!(load_world(&broken, &mut loaded).is_err());
         let _ = std::fs::remove_file(&broken);
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// Every on-disk version from the oldest readable checkpoint to the
+    /// current one must load into a fresh seed-built world with its
+    /// populations and bounded planet layers intact. This is the regression
+    /// net for a write gate drifting away from its read gate: v1 originally
+    /// wrote the v2+ proto-language block that the reader deliberately skips.
+    #[test]
+    fn every_world_version_round_trips_core_state() {
+        let mut sim = sample_sim();
+        sim.civ.tribes.push(test_tribe());
+        // Exercise the v4/v5 polity tail: v4 files predate the persisted
+        // prison count, so the writer must omit it exactly where the reader
+        // stops expecting it.
+        sim.civ.institutions.ensure_polity(7, Some(1)).prisons = 3;
+        sim.civ.economy.ensure_tribe(7, 0.2);
+        let beings = sim.beings.len();
+        let fauna = sim.fauna.ids.len();
+        let tribes = sim.civ.tribes.len();
+        let layer_len = GRID_W * GRID_H;
+
+        for version in MIN_WORLD_VERSION..=WORLD_VERSION {
+            let path = temp_path(&format!("all_versions_v{version}"));
+            write_world(&path, &sim, version)
+                .unwrap_or_else(|e| panic!("write v{version} failed: {e}"));
+            let mut loaded = Simulation::new_fresh(sim.seed);
+            let restored = load_world(&path, &mut loaded)
+                .unwrap_or_else(|e| panic!("load v{version} failed: {e}"));
+
+            assert_eq!(restored, beings, "v{version} restored being count");
+            assert_eq!(loaded.beings.len(), beings, "v{version} living beings");
+            assert_eq!(loaded.fauna.ids.len(), fauna, "v{version} fauna count");
+            assert_eq!(loaded.civ.tribes.len(), tribes, "v{version} tribe count");
+            if version >= POLITY_PRISON_VERSION {
+                assert_eq!(
+                    loaded.civ.institutions.polities.get(&7).map(|p| p.prisons),
+                    Some(3),
+                    "v{version} prison count must survive"
+                );
+            }
+
+            for (label, len) in [
+                ("temp", loaded.planet.temp.len()),
+                ("biomass", loaded.planet.biomass.len()),
+                ("moisture", loaded.planet.moisture.len()),
+                ("ore", loaded.planet.ore.len()),
+                ("rainfall", loaded.planet.rainfall.len()),
+                ("soil_moisture", loaded.planet.soil_moisture.len()),
+                ("soil_fertility", loaded.planet.soil_fertility.len()),
+                ("standing_water", loaded.planet.standing_water.len()),
+                ("fire", loaded.planet.fire.len()),
+                ("road", loaded.planet.road.len()),
+                ("road_surface", loaded.planet.road_surface.len()),
+                ("crossing", loaded.planet.crossing.len()),
+            ] {
+                assert_eq!(len, layer_len, "v{version} {label} layer length");
+            }
+            assert!(
+                loaded.planet.total_biomass.is_finite()
+                    && loaded.planet.mean_surface_temp_c.is_finite(),
+                "v{version} planet scalars must stay finite"
+            );
+            for i in 0..beings {
+                assert!(
+                    loaded.beings.x[i].is_finite()
+                        && loaded.beings.y[i].is_finite()
+                        && loaded.beings.energy[i].is_finite(),
+                    "v{version} being {i} has a non-finite core float"
+                );
+            }
+            for i in 0..fauna {
+                assert!(
+                    loaded.fauna.x[i].is_finite()
+                        && loaded.fauna.y[i].is_finite()
+                        && loaded.fauna.energy[i].is_finite(),
+                    "v{version} fauna {i} has a non-finite core float"
+                );
+            }
+
+            let _ = std::fs::remove_file(&path);
+        }
+    }
+
+    /// v16 predates the multi-stage terraforming tail. Its colony fraction is
+    /// the only source of progress and must seed the measured stages instead
+    /// of resetting the planet to barren. The yard is a v18 feature and must
+    /// start empty.
+    #[test]
+    fn v16_terraforming_migrates_from_colony_and_yard_starts_empty() {
+        use crate::sim::ships::ShipClass;
+
+        let mut sim = Simulation::new_fresh(0x7E44_0016);
+        sim.space.colonies.push(terraform_test_colony());
+        sim.space
+            .yard
+            .add_design(ShipDesign::standard(ShipClass::Cargo, "Auria", 12.0))
+            .expect("design");
+
+        let path = temp_path("v16_terraforming_migration");
+        write_world(&path, &sim, 16).expect("write v16");
+        let mut loaded = Simulation::new_fresh(sim.seed);
+        load_world(&path, &mut loaded).expect("load v16");
+
+        assert!(loaded.space.yard.designs.is_empty());
+        assert!(loaded.space.yard.hulls.is_empty());
+        assert!(loaded.space.yard.orders.is_empty());
+
+        let t = loaded.space.terraform_state(5).expect("migrated Mars state");
+        assert!((t.atmosphere - 0.25).abs() < 1e-6);
+        assert!((t.temperature - 0.20).abs() < 1e-6);
+        assert!((t.water - 0.15).abs() < 1e-6);
+        assert!((t.biomass - 0.10).abs() < 1e-6);
+        assert_eq!(t.volatiles, 0.0);
+        assert!(t.progress() > 0.0);
+        assert_eq!(
+            loaded
+                .space
+                .colonies
+                .iter()
+                .find(|c| c.body_idx == 5)
+                .map(|c| c.terraforming),
+            Some(0.25)
+        );
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// A genuine v17 checkpoint carries the terraforming tail but no shipyard
+    /// tail. Stage values and trends must round-trip bit-exactly, and the yard
+    /// must be created empty rather than inheriting fresh-world state.
+    #[test]
+    fn v17_terraform_tail_loads_and_yard_starts_empty() {
+        use crate::sim::ships::ShipClass;
+
+        let mut sim = Simulation::new_fresh(0x7E44_0017);
+        sim.space.colonies.push(terraform_test_colony());
+        {
+            let t = &mut sim.space.terraform[5];
+            t.atmosphere = 0.72;
+            t.temperature = 0.55;
+            t.water = 0.31;
+            t.biomass = 0.12;
+            t.volatiles = 8.5;
+            t.trend_atmosphere = 0.011;
+            t.trend_temperature = -0.02;
+            t.trend_water = 0.004;
+            t.trend_biomass = 0.001;
+            t.trend_volatiles = -1.5;
+            t.recompute_side_effects();
+        }
+        let before = sim.space.terraform[5].clone();
+
+        let design_id = sim
+            .space
+            .yard
+            .add_design(ShipDesign::standard(ShipClass::Cargo, "Auria", 12.0))
+            .expect("design");
+        let mut builder = test_tribe();
+        builder.materials = 5_000.0;
+        sim.space
+            .yard
+            .queue_build(&mut builder, design_id, 12.0)
+            .expect("hull");
+
+        let path = temp_path("v17_terraform_tail");
+        write_world(&path, &sim, 17).expect("write v17");
+        let mut loaded = Simulation::new_fresh(sim.seed);
+        load_world(&path, &mut loaded).expect("load v17");
+
+        assert!(loaded.space.yard.designs.is_empty());
+        assert!(loaded.space.yard.hulls.is_empty());
+        assert!(loaded.space.yard.orders.is_empty());
+        assert_eq!(loaded.space.yard.next_design_id, 1);
+        assert_eq!(loaded.space.yard.next_hull_id, 1);
+        assert_eq!(loaded.space.yard.next_order_id, 1);
+
+        let t = loaded.space.terraform_state(5).expect("terraforming state");
+        assert_eq!(t.atmosphere.to_bits(), before.atmosphere.to_bits());
+        assert_eq!(t.temperature.to_bits(), before.temperature.to_bits());
+        assert_eq!(t.water.to_bits(), before.water.to_bits());
+        assert_eq!(t.biomass.to_bits(), before.biomass.to_bits());
+        assert_eq!(t.volatiles.to_bits(), before.volatiles.to_bits());
+        assert_eq!(
+            t.trend_atmosphere.to_bits(),
+            before.trend_atmosphere.to_bits()
+        );
+        assert_eq!(
+            t.trend_temperature.to_bits(),
+            before.trend_temperature.to_bits()
+        );
+        assert_eq!(t.trend_water.to_bits(), before.trend_water.to_bits());
+        assert_eq!(t.trend_biomass.to_bits(), before.trend_biomass.to_bits());
+        assert_eq!(
+            t.trend_volatiles.to_bits(),
+            before.trend_volatiles.to_bits()
+        );
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// The current combined format must restore both tails together: measured
+    /// terraforming and the shipyard design/hull/order tables, including each
+    /// in-transit ship's design and hull links.
+    #[test]
+    fn v18_terraform_and_shipyard_round_trip_exactly() {
+        use crate::sim::ships::ShipClass;
+
+        let mut sim = sample_sim();
+        sim.space.colonies.push(terraform_test_colony());
+        {
+            let t = &mut sim.space.terraform[5];
+            t.atmosphere = 0.72;
+            t.temperature = 0.55;
+            t.water = 0.31;
+            t.biomass = 0.12;
+            t.volatiles = 8.5;
+            t.trend_atmosphere = 0.011;
+            t.trend_temperature = -0.02;
+            t.trend_water = 0.004;
+            t.trend_biomass = 0.001;
+            t.trend_volatiles = -1.5;
+            t.recompute_side_effects();
+        }
+        let terraform_before = sim.space.terraform[5].clone();
+
+        let design_id = sim
+            .space
+            .yard
+            .add_design(ShipDesign::standard(ShipClass::Cargo, "Auria", 12.0))
+            .expect("design");
+        let mut builder = test_tribe();
+        builder.materials = 5_000.0;
+        let hull_id = sim
+            .space
+            .yard
+            .queue_build(&mut builder, design_id, 12.0)
+            .expect("hull");
+        {
+            let hull = sim
+                .space
+                .yard
+                .hulls
+                .iter_mut()
+                .find(|h| h.id == hull_id)
+                .expect("hull row");
+            hull.status = HullStatus::Ready;
+            hull.missions = 4;
+        }
+        let hull_name = sim
+            .space
+            .yard
+            .hull(hull_id)
+            .expect("hull")
+            .name
+            .clone();
+        sim.space.ships_in_transit.push(SpaceShip {
+            id: 91,
+            name: hull_name,
+            origin_tribe: builder.name.clone(),
+            color: [9, 8, 7],
+            kind: MissionKind::SupplyRun,
+            target_body_idx: 4,
+            start_pos: DVec2::ZERO,
+            pos: DVec2::new(3.0, 4.0),
+            vel_dir: DVec2::X,
+            progress: 0.4,
+            duration_days: 100.0,
+            colonists: 3,
+            cargo_supplies: 70.0,
+            cargo_equipment: 30.0,
+            knowledge: 5,
+            risk: 0.2,
+            landing_site: 0,
+            design_id,
+            hull_id,
+        });
+
+        let designs_before = sim.space.yard.designs.clone();
+        let hulls_before = sim.space.yard.hulls.clone();
+        let orders_before = sim.space.yard.orders.clone();
+        let next_ids_before = (
+            sim.space.yard.next_design_id,
+            sim.space.yard.next_hull_id,
+            sim.space.yard.next_order_id,
+        );
+
+        let path = temp_path("v18_combined_tails");
+        write_world(&path, &sim, 18).expect("write v18");
+        let mut loaded = Simulation::new_fresh(sim.seed);
+        load_world(&path, &mut loaded).expect("load v18");
+
+        assert_eq!(loaded.space.yard.designs, designs_before);
+        assert_eq!(loaded.space.yard.hulls, hulls_before);
+        assert_eq!(loaded.space.yard.orders, orders_before);
+        assert_eq!(
+            (
+                loaded.space.yard.next_design_id,
+                loaded.space.yard.next_hull_id,
+                loaded.space.yard.next_order_id
+            ),
+            next_ids_before
+        );
+
+        let t = loaded.space.terraform_state(5).expect("terraforming state");
+        assert_eq!(t.atmosphere.to_bits(), terraform_before.atmosphere.to_bits());
+        assert_eq!(
+            t.temperature.to_bits(),
+            terraform_before.temperature.to_bits()
+        );
+        assert_eq!(t.water.to_bits(), terraform_before.water.to_bits());
+        assert_eq!(t.biomass.to_bits(), terraform_before.biomass.to_bits());
+        assert_eq!(t.volatiles.to_bits(), terraform_before.volatiles.to_bits());
+        assert_eq!(
+            t.trend_atmosphere.to_bits(),
+            terraform_before.trend_atmosphere.to_bits()
+        );
+        assert_eq!(
+            t.trend_temperature.to_bits(),
+            terraform_before.trend_temperature.to_bits()
+        );
+        assert_eq!(
+            t.trend_water.to_bits(),
+            terraform_before.trend_water.to_bits()
+        );
+        assert_eq!(
+            t.trend_biomass.to_bits(),
+            terraform_before.trend_biomass.to_bits()
+        );
+        assert_eq!(
+            t.trend_volatiles.to_bits(),
+            terraform_before.trend_volatiles.to_bits()
+        );
+
+        let ship = loaded
+            .space
+            .ships_in_transit
+            .iter()
+            .find(|s| s.id == 91)
+            .expect("in-transit ship");
+        assert_eq!(ship.design_id, design_id);
+        assert_eq!(ship.hull_id, hull_id);
+        assert_eq!(&ship.name, &loaded.space.yard.hulls[0].name);
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// Quarter, half and three-quarter truncations all fail with an error and
+    /// never panic through the decoder.
+    #[test]
+    fn truncated_world_at_quarter_offsets_is_rejected() {
+        let path = temp_path("truncated_quarters");
+        let sim = sample_sim();
+        save_world(&path, &sim).expect("save world");
+        let bytes = std::fs::read(&path).expect("read saved world");
+
+        for percent in [25usize, 50, 75] {
+            let cut = bytes.len() * percent / 100;
+            assert!(cut > 10, "checkpoint too small for a {percent}% cut");
+            let broken = temp_path(&format!("truncated_{percent}pct"));
+            std::fs::write(&broken, &bytes[..cut]).expect("write truncated file");
+            let mut loaded = Simulation::new_fresh(sim.seed);
+            assert!(
+                load_world(&broken, &mut loaded).is_err(),
+                "{percent}% truncation must be rejected"
+            );
+            let _ = std::fs::remove_file(&broken);
+        }
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// Version zero, a future version and a damaged magic header are all
+    /// rejected before any world state is trusted.
+    #[test]
+    fn version_zero_future_and_bad_magic_are_rejected() {
+        let path = temp_path("version_header_guard");
+        let sim = sample_sim();
+        save_world(&path, &sim).expect("save world");
+        let bytes = std::fs::read(&path).expect("read saved world");
+
+        for (label, version) in [
+            ("version_zero", 0u16),
+            ("future_version", WORLD_VERSION + 1),
+        ] {
+            let mut corrupt = bytes.clone();
+            corrupt[8..10].copy_from_slice(&version.to_le_bytes());
+            let broken = temp_path(label);
+            std::fs::write(&broken, &corrupt).expect("write corrupt header");
+            let mut loaded = Simulation::new_fresh(sim.seed);
+            assert!(
+                load_world(&broken, &mut loaded).is_err(),
+                "{label} must be rejected"
+            );
+            assert!(
+                read_world_seed(&broken).is_err(),
+                "read_world_seed must reject {label}"
+            );
+            let _ = std::fs::remove_file(&broken);
+        }
+
+        let mut bad_magic = bytes;
+        bad_magic[0] = b'X';
+        let broken = temp_path("bad_magic_header");
+        std::fs::write(&broken, &bad_magic).expect("write corrupt magic");
+        let mut loaded = Simulation::new_fresh(sim.seed);
+        assert!(load_world(&broken, &mut loaded).is_err());
+        assert!(read_world_seed(&broken).is_err());
+        let _ = std::fs::remove_file(&broken);
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// Loading the same checkpoint twice into fresh worlds must reproduce the
+    /// same key metrics. No load path may depend on ambient RNG or leftover
+    /// destination state.
+    #[test]
+    fn loading_the_same_file_twice_is_deterministic() {
+        use crate::sim::ships::ShipClass;
+
+        let mut sim = sample_sim();
+        sim.civ.tribes.push(test_tribe());
+        sim.space.colonies.push(terraform_test_colony());
+        sim.space.terraform[5].atmosphere = 0.4;
+        sim.space.terraform[5].recompute_side_effects();
+        sim.space
+            .yard
+            .add_design(ShipDesign::standard(ShipClass::Cargo, "Auria", 12.0))
+            .expect("design");
+
+        let path = temp_path("deterministic_reload");
+        save_world(&path, &sim).expect("save world");
+
+        let mut first = Simulation::new_fresh(sim.seed);
+        load_world(&path, &mut first).expect("first load");
+        let mut second = Simulation::new_fresh(sim.seed);
+        load_world(&path, &mut second).expect("second load");
+
+        assert_eq!(save_fingerprint(&first), save_fingerprint(&second));
+        assert_eq!(
+            first.elapsed_days.to_bits(),
+            second.elapsed_days.to_bits()
+        );
+        assert_eq!(first.total_ticks, second.total_ticks);
+        assert_eq!(first.beings.ids, second.beings.ids);
+        assert_eq!(first.fauna.ids, second.fauna.ids);
+        assert_eq!(
+            first.planet.total_biomass.to_bits(),
+            second.planet.total_biomass.to_bits()
+        );
+        assert_eq!(
+            first.planet.mean_surface_temp_c.to_bits(),
+            second.planet.mean_surface_temp_c.to_bits()
+        );
+        assert_f32_layers_equal("deterministic temp", &first.planet.temp, &second.planet.temp);
+        assert_eq!(first.space.yard.designs, second.space.yard.designs);
+        assert_eq!(
+            first.space.terraform_state(5).map(|t| t.atmosphere.to_bits()),
+            second.space.terraform_state(5).map(|t| t.atmosphere.to_bits())
+        );
 
         let _ = std::fs::remove_file(&path);
     }
