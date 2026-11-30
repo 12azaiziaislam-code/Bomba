@@ -22,6 +22,10 @@ use crate::sim::injury::{
 use crate::sim::innovation::{Experiment, ExperimentContext, InnovationSystem, Need};
 use crate::sim::gpu;
 use crate::sim::language::{quantize_word, CommContext, LanguageTracker, Lexicon, WordEntryStats};
+use crate::sim::live_culture::{
+    LessonKind, LiveCulture, LiveCultureReport, LiveTools, RepairOutcome, TeachOutcome, ToolAttempt,
+    TRAITS,
+};
 use crate::sim::planet::{Biome, Planet, GRID_H, GRID_W};
 use crate::sim::proto_language::{ContextVec, ProtoLexicon, SoundSeq, SpeakerProfile};
 use crate::sim::social::{act_term, concept_term, SocialPolicy, Utterance, NUM_TERMS};
@@ -433,6 +437,16 @@ pub struct BeingSnapshot {
     pub civic_trust: f32,
     pub role: CitizenRole,
     pub has_tool: bool,
+    /// Remaining tool durability (`0..=100`). Zero means broken.
+    pub tool_durability: f32,
+    /// Learned tool skill in `0..=1`.
+    pub tool_skill: f32,
+    /// Tool tasks attempted by this citizen.
+    pub tool_uses: u32,
+    /// Best live organic skill level for this citizen.
+    pub culture_best: f32,
+    /// Mean live organic skill level for this citizen.
+    pub culture_mean: f32,
     pub carried_mats: f32,
     pub food_inv: f32,
     pub wood_inv: f32,
@@ -608,6 +622,8 @@ macro_rules! being_rows_swap {
         $s.inside_home.swap($a, $b);
         $s.role.swap($a, $b);
         $s.has_tool.swap($a, $b);
+        $s.live_culture.swap($a, $b);
+        $s.live_tools.swap($a, $b);
         $s.bios.swap($a, $b);
         $s.food_eaten.swap($a, $b);
         $s.prey_hunted.swap($a, $b);
@@ -693,6 +709,8 @@ macro_rules! being_rows_pop {
         let _ = $s.inside_home.pop();
         let _ = $s.role.pop();
         let _ = $s.has_tool.pop();
+        $s.live_culture.pop();
+        $s.live_tools.pop();
         let _ = $s.bios.pop();
         let _ = $s.food_eaten.pop();
         let _ = $s.prey_hunted.pop();
@@ -1051,7 +1069,14 @@ pub struct BeingsWorld {
     pub mine_x: Vec<f32>,
     pub mine_y: Vec<f32>,
     pub role: Vec<CitizenRole>,
+    /// Physical tool possession. The renderer reads this; actual usefulness is
+    /// decided by the hidden durability/skill in `live_tools`.
     pub has_tool: Vec<bool>,
+    /// Live cumulative culture (organic skill levels, archives, lessons).
+    /// In-memory only; rebuilt from persisted discoveries on load.
+    pub live_culture: LiveCulture,
+    /// Per-citizen tool durability and learned tool skill. In-memory only.
+    pub live_tools: LiveTools,
     pub bios: Vec<VecDeque<String>>,
 
     pub food_eaten: Vec<f32>,
@@ -1236,6 +1261,8 @@ impl BeingsWorld {
             mine_y: Vec::with_capacity(2048),
             role: Vec::with_capacity(2048),
             has_tool: Vec::with_capacity(2048),
+            live_culture: LiveCulture::new(seed),
+            live_tools: LiveTools::new(),
             bios: Vec::with_capacity(2048),
             food_eaten: Vec::with_capacity(2048),
             prey_hunted: Vec::with_capacity(2048),
@@ -1889,6 +1916,7 @@ impl BeingsWorld {
         self.has_work_target.push(false);
         self.working.push(false);
         self.discoveries.push(discoveries);
+        self.live_culture.push_being(id, discoveries);
         self.build_intent.push(false);
         self.has_will.push(false);
         self.emote.push(ReactionEmote::None);
@@ -1915,6 +1943,7 @@ impl BeingsWorld {
         self.mine_y.push(py);
         self.role.push(CitizenRole::Forager);
         self.has_tool.push(false);
+        self.live_tools.push_being(id, false);
         self.bios.push(bio);
         self.food_eaten.push(0.0);
         self.prey_hunted.push(0);
@@ -2043,6 +2072,202 @@ impl BeingsWorld {
     /// believes tools fail will leave the materials in the store.
     pub fn adopts_tools(&self, idx: usize) -> bool {
         !self.beliefs.rejects_tools(idx)
+    }
+
+    /// Reconcile live culture/tool rows with the living population after a
+    /// load. Levels are rebuilt from persisted discoveries; tool durability is
+    /// not saved and a carried tool is restored fresh.
+    pub fn ensure_live_culture_sync(&mut self) {
+        self.live_culture.ensure_synced(&self.ids, &self.discoveries);
+        self.live_tools.ensure_synced(&self.ids, &self.has_tool);
+    }
+
+    /// A tool helps only while it is physically carried and has durability.
+    pub fn has_working_tool(&self, idx: usize) -> bool {
+        self.has_tool.get(idx).copied().unwrap_or(false) && self.live_tools.is_working(idx)
+    }
+
+    /// Effective tool power in `0..=1` (`0` with no tool or a broken one).
+    pub fn tool_power_at(&self, idx: usize) -> f32 {
+        if self.has_tool.get(idx).copied().unwrap_or(false) {
+            self.live_tools.power(idx)
+        } else {
+            0.0
+        }
+    }
+
+    /// Give a freshly crafted tool. This is the only live path that grants one;
+    /// the civilization layer calls it after paying real materials.
+    pub fn craft_tool(&mut self, idx: usize) {
+        if idx < self.ids.len() {
+            self.has_tool[idx] = true;
+            self.live_tools.grant(idx);
+        }
+    }
+
+    /// Score one real tool task for a living citizen. `roll` is a fresh draw
+    /// from the world RNG; success and wear are decided here, not scripted.
+    pub fn live_tool_attempt(&mut self, idx: usize, difficulty: f32, roll: f32) -> ToolAttempt {
+        let competence = if idx < self.ids.len() {
+            (0.05 + 0.45 * self.education_level[idx].clamp(0.0, 1.0)
+                + 0.25 * self.brains[idx].competence.clamp(0.0, 1.0))
+            .clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let possession = self.has_tool.get(idx).copied().unwrap_or(false);
+        self.live_tools
+            .attempt(idx, possession, competence, difficulty, roll)
+    }
+
+    /// Attempt a repair at home or at a workplace. Consumes one unit of carried
+    /// material per attempt, whether or not the repair succeeds.
+    pub fn live_tool_repair(&mut self, idx: usize, roll: f32) -> Option<RepairOutcome> {
+        if idx >= self.ids.len() || !self.has_tool[idx] || self.carried_mats[idx] < 1.0 {
+            return None;
+        }
+        if self.live_tools.durability_at(idx)
+            >= crate::sim::live_culture::MAX_DURABILITY - 0.01
+        {
+            return None;
+        }
+        let outcome = self.live_tools.repair(idx, true, roll)?;
+        self.carried_mats[idx] = (self.carried_mats[idx] - 1.0).max(0.0);
+        Some(outcome)
+    }
+
+    /// Relationship quality used by a real lesson. Parent/child and partners
+    /// are privileged; unrelated neighbours earn fidelity through proximity
+    /// and affection.
+    fn lesson_relationship(&self, teacher: usize, learner: usize) -> f32 {
+        let (Some(&teacher_id), Some(&learner_id)) = (self.ids.get(teacher), self.ids.get(learner))
+        else {
+            return 0.1;
+        };
+        let parent_child = self.family.parents_of(learner_id).contains(&teacher_id)
+            || self.family.parents_of(teacher_id).contains(&learner_id);
+        if parent_child {
+            return 0.95;
+        }
+        if self.family.partner_of(teacher_id) == Some(learner_id)
+            || self.family.partner_of(learner_id) == Some(teacher_id)
+        {
+            return 0.90;
+        }
+        if self.family.is_kin(teacher_id, learner_id) {
+            return 0.75;
+        }
+        let dx = SpatialGrid::wrapped_dx(self.x[teacher], self.x[learner]);
+        let dy = self.y[learner] - self.y[teacher];
+        let proximity = (1.0 - (dx * dx + dy * dy).sqrt() / 12.0).clamp(0.0, 1.0);
+        (0.10 + 0.50 * proximity + 0.35 * self.affection[learner].clamp(0.0, 1.0))
+            .clamp(0.0, 0.95)
+    }
+
+    /// Teach the best available skill in either direction. Only living citizens
+    /// with a real skill gap produce a lesson. On success the learner also gains
+    /// the persisted discovery bit, so a taught recipe/tool is actually usable.
+    pub fn live_culture_teach_between(&mut self, a: usize, b: usize) -> Option<TeachOutcome> {
+        if a == b || a >= self.ids.len() || b >= self.ids.len() {
+            return None;
+        }
+        let forward = self
+            .live_culture
+            .lesson_for_known(a, b, self.discoveries[b]);
+        let backward = self
+            .live_culture
+            .lesson_for_known(b, a, self.discoveries[a]);
+        let (teacher, learner, trait_index) = match (forward, backward) {
+            (Some((trait_index, _, _)), Some((back_index, _, _))) => {
+                let f_gap = self.live_culture.level(a, trait_index)
+                    - self.live_culture.level(b, trait_index);
+                let b_gap = self.live_culture.level(b, back_index)
+                    - self.live_culture.level(a, back_index);
+                if f_gap >= b_gap {
+                    (a, b, trait_index)
+                } else {
+                    (b, a, back_index)
+                }
+            }
+            (Some((trait_index, _, _)), None) => (a, b, trait_index),
+            (None, Some((trait_index, _, _))) => (b, a, trait_index),
+            (None, None) => return None,
+        };
+
+        let dx = SpatialGrid::wrapped_dx(self.x[teacher], self.x[learner]);
+        let dy = self.y[learner] - self.y[teacher];
+        let proximity = (1.0 - (dx * dx + dy * dy).sqrt() / 12.0).clamp(0.0, 1.0);
+        let relationship = self.lesson_relationship(teacher, learner);
+        let attention = (0.25 + 0.50 * proximity + 0.25 * self.affection[learner])
+            .clamp(0.05, 1.0);
+        let skill_gap =
+            (self.education_level[teacher] - self.education_level[learner]).clamp(-1.0, 1.0);
+        let teacher_id = self.ids[teacher];
+        let learner_id = self.ids[learner];
+        let vertical = self.family.parents_of(learner_id).contains(&teacher_id)
+            || self.family.parents_of(teacher_id).contains(&learner_id);
+        let kind = if vertical {
+            LessonKind::Vertical
+        } else {
+            LessonKind::Peer
+        };
+        let outcome = self.live_culture.teach(
+            teacher,
+            learner,
+            trait_index,
+            relationship,
+            attention,
+            skill_gap,
+            kind,
+        )?;
+        let discovery = TRAITS[trait_index];
+        self.discoveries[learner] |= discovery as u16;
+        self.education_level[learner] = (self.education_level[learner] + 0.008).min(1.0);
+        self.autonomy.record(
+            learner,
+            Outcome::Taught,
+            self.age_days[learner] as f64,
+            0.25,
+        );
+        Some(outcome)
+    }
+
+    /// Mirror the institutional archive union into the live culture layer.
+    pub fn sync_cultural_archive(&mut self, mask: u16) {
+        self.live_culture.sync_archive_mask(mask);
+    }
+
+    /// Best/mean word confidence among living proto-lexicons. This is a real
+    /// measurement of what citizens currently understand, not a lab number.
+    fn live_word_levels(&self) -> (f32, f32) {
+        let mut best = 0.0f32;
+        let mut sum = 0.0f32;
+        let mut count = 0usize;
+        for lexicon in &self.proto_lexicons {
+            for entry in &lexicon.entries {
+                let confidence = entry.confidence.clamp(0.0, 1.0);
+                best = best.max(confidence);
+                sum += confidence;
+                count += 1;
+            }
+        }
+        if count == 0 {
+            (0.0, 0.0)
+        } else {
+            (best, sum / count as f32)
+        }
+    }
+
+    /// Honest live culture/tool telemetry for the research panel and tests.
+    pub fn live_culture_report(&self, elapsed_days: f64) -> LiveCultureReport {
+        let (word_best, word_mean) = self.live_word_levels();
+        self.live_culture.report(
+            word_best,
+            word_mean,
+            &self.live_tools,
+            self.ids.len(),
+            elapsed_days,
+        )
     }
 
     /// Effective strength of this citizen's remembered food spot after their
@@ -2638,6 +2863,10 @@ impl BeingsWorld {
             mind_seed,
         );
         self.innovation.ensure_synced(&self.ids);
+        // Live culture/tool rows follow the same stable-id contract. On a
+        // fresh world they are already parallel; after a load they are rebuilt
+        // from persisted discoveries and the physical `has_tool` flag.
+        self.ensure_live_culture_sync();
 
         // Belief rows are aligned by stable citizen id and hearsay forgets
         // slowly. This is also the migration point for saves that predate the
@@ -3407,7 +3636,7 @@ impl BeingsWorld {
                         // faithfully, distant or marginal ones noisily.
                         let prestige = (self.education_level[spk] * 0.50
                             + (self.wealth[spk] / 60.0).clamp(0.0, 0.30)
-                            + if self.has_tool[spk] { 0.10 } else { 0.0 })
+                            + if self.has_working_tool(spk) { 0.10 } else { 0.0 })
                         .clamp(0.0, 1.0);
                         let closeness =
                             (proximity * 0.65 + self.affection[i] * 0.25 + 0.10).clamp(0.0, 1.0);
@@ -3419,6 +3648,7 @@ impl BeingsWorld {
                             closeness,
                             child: self.age_days[i] < 10.0,
                         };
+                        let learned_before = self.proto_lexicons[i].learned;
                         self.proto_lexicons[i].hear_from_prepared(
                             sound,
                             my_ctx,
@@ -3427,6 +3657,14 @@ impl BeingsWorld {
                             grounding[i],
                             &mut self.rng,
                         );
+                        // Count an actual word acquisition, not every exposure.
+                        // Reinforcing a known form is practice; a new form is a
+                        // transmission and carries the listener's real
+                        // attention/fidelity into the live culture panel.
+                        if self.proto_lexicons[i].learned > learned_before {
+                            self.live_culture
+                                .record_word_transmission(profile.fidelity(), profile.attention());
+                        }
                         // Conversation is also where beliefs travel. A close,
                         // trusted speaker is retold faithfully; a distrusted
                         // one is heavily discounted by `trust_of`.
@@ -3546,7 +3784,7 @@ impl BeingsWorld {
                     // small amount of carried stone/wood.
                     if self.tribe_id[i].is_some()
                         && self.era[i] >= TechEra::Agriculture
-                        && self.has_tool[i]
+                        && self.has_working_tool(i)
                         && self.carried_mats[i] >= 0.02
                         && self.rng.gen_bool(0.14)
                     {
@@ -3622,6 +3860,18 @@ impl BeingsWorld {
                         self.emote_timer[i] = 3.4;
                         if let Some(d) = Discovery::ALL.iter().find(|&&d| (d as u16) == bit) {
                             self.add_bio(i, year, format!("Studied {} at Academy", d.name()));
+                            // A school copy preserves the skill and improves
+                            // the student's own quality, with the same
+                            // imperfect read fidelity as a book.
+                            if let Some(trait_index) =
+                                crate::sim::live_culture::trait_index(*d)
+                            {
+                                let shelf = self
+                                    .live_culture
+                                    .archive_level(trait_index)
+                                    .max(crate::sim::live_culture::ARCHIVE_LEVEL);
+                                let _ = self.live_culture.learn_from_book(i, trait_index, shelf);
+                            }
                         }
                         if (self.school_archive_mask[i] & !self.discoveries[i]) == 0 {
                             self.total_school_graduations += 1;
@@ -3656,6 +3906,29 @@ impl BeingsWorld {
                 self.walk_phase[i] = settle_gait(self.walk_phase[i], sim_dt);
             }
 
+            // A worn or broken tool is repaired at home or at a workplace,
+            // consuming one carried material. The repair can fail; either way
+            // the material is spent. This is the only way a broken tool can
+            // become useful again.
+            if (self.inside_home[i] || self.working[i])
+                && self.has_tool[i]
+                && self.live_tools.durability_at(i)
+                    < crate::sim::live_culture::MAX_DURABILITY * 0.55
+                && self.carried_mats[i] >= 1.0
+                && self.rng.gen_bool((0.10 * sim_dt as f64).min(0.50))
+            {
+                let roll = self.rng.gen::<f32>();
+                if let Some(repair) = self.live_tool_repair(i, roll) {
+                    if repair.success {
+                        self.emote[i] = ReactionEmote::Harvest;
+                        self.emote_timer[i] = 1.6;
+                        if self.rng.gen_bool(0.05) {
+                            self.add_bio(i, year, "Repaired a tool".to_string());
+                        }
+                    }
+                }
+            }
+
             self.age_days[i] += sim_dt;
             let brain_tax = self.brains[i].energy_tax();
             let sprint_tax = if dec.sprint { 2.2 } else { 0.0 };
@@ -3685,7 +3958,28 @@ impl BeingsWorld {
                     0.0
                 };
                 if yield_mat > 0.0 {
-                    let tool_m = if self.has_tool[i] { 1.4 } else { 1.0 };
+                    // Gathering is a real task. It is attempted occasionally
+                    // while harvesting; the draw decides success, a working
+                    // tool raises the chance and the payoff, and every use
+                    // wears the tool. There is no free bonus for owning a
+                    // broken tool.
+                    let task = if self.rng.gen_bool((0.10 * sim_dt as f64).min(0.50)) {
+                        let roll = self.rng.gen::<f32>();
+                        Some(self.live_tool_attempt(i, 0.40, roll))
+                    } else {
+                        None
+                    };
+                    let tool_m = match task {
+                        Some(outcome) if outcome.success => {
+                            if outcome.used_tool {
+                                1.55
+                            } else {
+                                1.15
+                            }
+                        }
+                        Some(_) => 0.75,
+                        None => 1.0,
+                    };
                     let amt = yield_mat * tool_m * sim_dt;
                     self.carried_mats[i] = (self.carried_mats[i] + amt).min(18.0);
                     if matches!(b, Biome::Forest | Biome::Taiga) {
@@ -3737,16 +4031,21 @@ impl BeingsWorld {
                         .observe(x, y, autonomy_day as f32, self.discoveries[i], sim_dt);
                 if let Some(bit) = observed_skill {
                     self.discoveries[i] |= bit as u16;
+                    if let Some(d) = Discovery::ALL.iter().find(|d| **d as u16 == bit as u16) {
+                        self.live_culture.note_discovery(
+                            i,
+                            *d,
+                            crate::sim::live_culture::START_LEVEL,
+                        );
+                        if self.rng.gen_bool(0.25) {
+                            self.add_bio(i, year, format!("Learned {} by watching", d.name()));
+                        }
+                    }
                     reward += 0.25;
                     self.emote[i] = ReactionEmote::Discovery;
                     self.emote_timer[i] = 3.0;
                     self.autonomy
                         .record(i, Outcome::Taught, autonomy_day, 0.8);
-                    if let Some(d) = Discovery::ALL.iter().find(|d| **d as u16 == bit as u16) {
-                        if self.rng.gen_bool(0.25) {
-                            self.add_bio(i, year, format!("Learned {} by watching", d.name()));
-                        }
-                    }
                 }
 
                 // A knowledgeable citizen who is motivated to teach performs
@@ -3788,7 +4087,20 @@ impl BeingsWorld {
                                         - self.education_level[k_idx])
                                         .clamp(-1.0, 1.0);
                                     self.autonomy.transmit_with(k_idx, i, 0.20, rel, gap);
+                                    // The demonstration is visible, but a real
+                                    // lesson also copies the *quality* of the
+                                    // teacher's recipe/tool, not just the bit.
+                                    let _ = self.live_culture_teach_between(i, k_idx);
                                 }
+                            }
+                            // Everyday teaching: a parent, partner or nearby
+                            // skilled neighbour gives a short lesson without a
+                            // formal demonstration. Bounded per tick.
+                            if dist < 10.0
+                                && self.energy[i] > self.max_energy[i] * 0.35
+                                && self.rng.gen_bool((0.05 * sim_dt as f64).min(0.5))
+                            {
+                                let _ = self.live_culture_teach_between(i, k_idx);
                             }
                         }
                     }
@@ -3870,6 +4182,12 @@ impl BeingsWorld {
                     if let Some(d) = out.discovery {
                         debug_assert!(d.is_organic(), "solo tech leaked {}", d.key());
                         self.discoveries[i] |= d as u16;
+                        self.live_culture.note_discovery(
+                            i,
+                            d,
+                            crate::sim::live_culture::START_LEVEL
+                                + 0.20 * self.education_level[i].clamp(0.0, 1.0),
+                        );
                         self.total_inventions += 1;
                         reward += 0.90;
                         self.autonomy
@@ -3895,6 +4213,17 @@ impl BeingsWorld {
                         );
                     } else if out.success {
                         reward += 0.10;
+                    }
+                    // Successful practice is a real improvement of the skill,
+                    // not a lab-only counter. Failed trials still teach
+                    // competence in `ExperimentalMind`, but do not raise the
+                    // transmitted quality of the recipe.
+                    if out.success {
+                        self.live_culture.practice(
+                            i,
+                            exp.target(),
+                            0.08 + 0.30 * out.competence_gain.max(0.0),
+                        );
                     }
                 }
             }
@@ -4117,48 +4446,55 @@ impl BeingsWorld {
                 }
             }
             if dec.eat_hunt > -0.15 {
-                let tool_mult = if self.has_tool[i] { 1.25 } else { 1.0 };
                 if dec.eat_hunt > 0.35
                     && self.energy[i] < self.max_energy[i] * 0.82
                     && fauna.herbivore_count > 160
                 {
                     if let Some(h_idx) = dec.prey_target {
                         if h_idx < fauna.len() && fauna.species[h_idx].is_herbivore_prey() {
-                            prey_killed.push(h_idx);
-                            self.energy[i] =
-                                (self.energy[i] + 48.0 * tool_mult).min(self.max_energy[i]);
-                            self.food_inv[i] = (self.food_inv[i] + 2.4).min(14.0);
-                            self.prey_hunted[i] += 1;
-                            self.food_eaten[i] += 1.0;
-                            self.mem_food_x[i] = self.x[i];
-                            self.mem_food_y[i] = self.y[i];
-                            self.mem_food_str[i] = 1.0;
-                            self.beliefs.observe_food(
-                                i,
-                                self.x[i],
-                                self.y[i],
-                                true,
-                                0.85,
-                                autonomy_day,
-                                &mut self.rng,
-                            );
-                            if self.has_tool[i] {
-                                self.beliefs.observe_efficacy(
+                            // A hunt is a real task. The tool improves success
+                            // and payoff and wears on every attempt; a broken
+                            // tool is just dead weight.
+                            let roll = self.rng.gen::<f32>();
+                            let hunt = self.live_tool_attempt(i, 0.55, roll);
+                            if hunt.success {
+                                prey_killed.push(h_idx);
+                                let tool_mult = if hunt.used_tool { 1.35 } else { 1.0 };
+                                self.energy[i] = (self.energy[i] + 48.0 * tool_mult)
+                                    .min(self.max_energy[i]);
+                                self.food_inv[i] = (self.food_inv[i] + 2.4).min(14.0);
+                                self.prey_hunted[i] += 1;
+                                self.food_eaten[i] += 1.0;
+                                self.mem_food_x[i] = self.x[i];
+                                self.mem_food_y[i] = self.y[i];
+                                self.mem_food_str[i] = 1.0;
+                                self.beliefs.observe_food(
                                     i,
-                                    TOOL_EFFICACY,
+                                    self.x[i],
+                                    self.y[i],
                                     true,
-                                    0.55,
+                                    0.85,
                                     autonomy_day,
                                     &mut self.rng,
                                 );
+                                if hunt.used_tool {
+                                    self.beliefs.observe_efficacy(
+                                        i,
+                                        TOOL_EFFICACY,
+                                        true,
+                                        0.55,
+                                        autonomy_day,
+                                        &mut self.rng,
+                                    );
+                                }
+                                reward += 0.85;
+                                self.autonomy
+                                    .record(i, Outcome::Ate, autonomy_day, 1.2);
                             }
-                            reward += 0.85;
-                            self.autonomy
-                                .record(i, Outcome::Ate, autonomy_day, 1.2);
                         }
                     }
                 } else if self.energy[i] < self.max_energy[i] * 0.94 {
-                    let eaten = planet.graze_at(self.x[i], self.y[i], 0.17 * tool_mult * sim_dt);
+                    let eaten = planet.graze_at(self.x[i], self.y[i], 0.17 * sim_dt);
                     if eaten > 0.001 {
                         self.energy[i] = (self.energy[i] + eaten * 98.0).min(self.max_energy[i]);
                         self.food_inv[i] = (self.food_inv[i] + eaten * 3.5).min(14.0);
@@ -4223,7 +4559,7 @@ impl BeingsWorld {
                     &self.infection_strain,
                 );
                 let group_shield = (1.0 / (1.0 + nearby_kin as f32 * 0.45)).max(0.28);
-                let tool_def = if self.has_tool[i] { 0.65 } else { 1.0 };
+                let tool_def = 1.0 - 0.35 * self.tool_power_at(i);
                 let bite = 24.0 * sim_dt * group_shield * tool_def;
                 self.energy[i] -= bite;
                 let trauma = (bite / 70.0).clamp(0.0, 0.45);
@@ -4513,11 +4849,11 @@ impl BeingsWorld {
                 let child_lex = self.lexicons[i].inherit(&mut self.rng);
                 let child_proto_lex = self.proto_lexicons[i].inherit(&mut self.rng);
                 let child_rec_imm = (self.recovered_immunity[i] * 0.45).clamp(0.0, 0.5);
-                // Children only retain simple domestic skills from parents (must learn advanced tech!)
-                let child_disc = self.discoveries[i]
-                    & ((Discovery::Fire as u16)
-                        | (Discovery::FlintTools as u16)
-                        | (Discovery::ShelterCraft as u16));
+                // Birth transfers no skill bit. A child starts empty and must
+                // be taught by a living parent/neighbour; if every carrier dies
+                // first, the recipe is genuinely lost. Prior versions copied
+                // three domestic bits for free, which hid that loss path.
+                let child_disc = 0u16;
                 let child_gen = self.generation[i] + 1;
                 let birth_msg = if self.inside_home[i] {
                     format!(
@@ -4800,6 +5136,9 @@ impl BeingsWorld {
         }
 
         self.dictionary = self.language_tracker.decay_and_summarize();
+        // Recompute what the living population + school archives can still
+        // provide. Any fall caused by death is a real cultural loss.
+        self.live_culture.refresh_available();
         self.recompute_stats();
         #[cfg(test)]
         crate::sim::perf_probe::lap("beings.tail", &mut phase);
@@ -5669,6 +6008,11 @@ impl BeingsWorld {
             civic_trust: self.civic_trust[idx],
             role: self.role[idx],
             has_tool: self.has_tool[idx],
+            tool_durability: self.live_tools.durability_at(idx),
+            tool_skill: self.live_tools.skill_at(idx),
+            tool_uses: self.live_tools.uses_at(idx),
+            culture_best: self.live_culture.best_for(idx),
+            culture_mean: self.live_culture.mean_for(idx),
             carried_mats: self.carried_mats[idx],
             food_inv: self.food_inv[idx],
             wood_inv: self.wood_inv[idx],
@@ -6147,6 +6491,58 @@ mod tests {
             !w.single_parent_candidate(0, day, 0.30),
             "ordinary desire never produces a single-parent birth"
         );
+    }
+
+    #[test]
+    fn live_culture_teaching_and_tool_wear_are_wired_into_citizens() {
+        let mut w = flat_world(3);
+        // Put a real teacher and learner next to each other, with a real
+        // parent/child edge instead of a lab pair.
+        let ids: Vec<u64> = w.ids.clone();
+        w.family.record_birth(ids[1], ids[0], None, 1, 2);
+        w.x[0] = 100.0;
+        w.y[0] = 100.0;
+        w.x[1] = 101.0;
+        w.y[1] = 100.0;
+        w.education_level[0] = 0.80;
+        w.education_level[1] = 0.10;
+        w.live_culture.note_discovery(0, Discovery::Fire, 85.0);
+        w.live_culture.refresh_available();
+
+        let lesson = w
+            .live_culture_teach_between(0, 1)
+            .expect("parent teaches a real recipe");
+        assert!(lesson.after > 0.0);
+        assert!(lesson.fidelity > 0.5);
+        assert!(w.discoveries[1] & Discovery::Fire as u16 != 0);
+        assert!(w.snapshot_by_id(ids[1]).unwrap().culture_best > 0.0);
+
+        // A crafted tool is a physical object with durability, not a free
+        // bonus flag. A successful real task wears it and teaches tool skill.
+        w.craft_tool(0);
+        assert!(w.has_working_tool(0));
+        let before = w.live_tools.durability_at(0);
+        let attempt = w.live_tool_attempt(0, 0.40, 0.0);
+        assert!(attempt.success && attempt.used_tool);
+        assert!(w.live_tools.durability_at(0) < before);
+        assert!(w.snapshot_by_id(ids[0]).unwrap().tool_durability < before);
+
+        // Repair is a real action that consumes carried material.
+        w.carried_mats[0] = 2.0;
+        let worn = w.live_tools.durability_at(0);
+        let repair = w.live_tool_repair(0, 0.0).expect("repair path is live");
+        assert!(repair.success);
+        assert!(w.live_tools.durability_at(0) > worn);
+        assert!((w.carried_mats[0] - 1.0).abs() < 1e-5);
+
+        // Break it through real use, then prove it stops helping.
+        for _ in 0..300 {
+            w.live_tool_attempt(0, 0.40, 0.99);
+        }
+        assert_eq!(w.live_tools.durability_at(0), 0.0);
+        assert!(!w.has_working_tool(0));
+        let broken = w.live_tool_attempt(0, 0.40, 0.0);
+        assert!(!broken.used_tool);
     }
 }
 

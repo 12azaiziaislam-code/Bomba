@@ -3775,6 +3775,31 @@ impl GenesisApp {
             ),
             theme::TEXT_DIM,
         );
+        let tool_txt = if snap.has_tool {
+            format!(
+                "{:.0}% dur{} · skill {:.0}% · {} uses",
+                snap.tool_durability,
+                if snap.tool_durability > 0.0 {
+                    ""
+                } else {
+                    " (BROKEN)"
+                },
+                snap.tool_skill * 100.0,
+                snap.tool_uses
+            )
+        } else {
+            "none".to_string()
+        };
+        theme::stat_row_wide(ui, "Tool", &tool_txt, theme::TEXT_DIM);
+        theme::stat_row_wide(
+            ui,
+            "Culture (live)",
+            &format!(
+                "best {:.0} · mean {:.0}",
+                snap.culture_best, snap.culture_mean
+            ),
+            theme::TEXT_DIM,
+        );
         let home_txt = match snap.home_id {
             Some(hid) => format!(
                 "Home #{}{}",
@@ -4615,6 +4640,9 @@ impl GenesisApp {
                     let kernel =
                         gpu_panel::kernel_time_text(self.sim.beings.gpu.last_kernel_ms);
                     let digest = inspector_panels::latest_lab_digest();
+                    // Live citizens, not a lab cohort: levels, lessons,
+                    // losses and real task outcomes.
+                    let live = self.sim.beings.live_culture_report(self.sim.elapsed_days);
 
                     inspector_panels::card(ui, theme::GOLD, "Research", |ui| {
                         ui.horizontal_wrapped(|ui| {
@@ -4669,6 +4697,71 @@ impl GenesisApp {
                             "Last experiment",
                             &experiment,
                             theme::VIOLET,
+                        );
+                        theme::stat_row_wide(
+                            ui,
+                            "Live culture",
+                            &format!(
+                                "best {:.0} · mean {:.0} · peak {:.0} ({})",
+                                live.best_level,
+                                live.mean_level,
+                                live.peak_level,
+                                live.best_trait
+                            ),
+                            theme::GREEN,
+                        );
+                        theme::stat_row_wide(
+                            ui,
+                            "Lessons / losses",
+                            &format!(
+                                "{} taught ({} kin, {} peer, {} book) · {} lost · {:.0}% fidelity",
+                                live.transmissions,
+                                live.vertical_transmissions,
+                                live.peer_transmissions,
+                                live.book_transmissions,
+                                live.losses,
+                                live.mean_fidelity * 100.0
+                            ),
+                            theme::CYAN,
+                        );
+                        theme::stat_row_wide(
+                            ui,
+                            "Words (live)",
+                            &format!(
+                                "{} transmissions · best {:.0} · mean {:.0} · {:.0}% fidelity",
+                                live.word_transmissions,
+                                live.word_best,
+                                live.word_mean,
+                                live.word_fidelity * 100.0
+                            ),
+                            theme::TEAL,
+                        );
+                        theme::stat_row_wide(
+                            ui,
+                            "Tools (live)",
+                            &format!(
+                                "{} working ({:.0}% carry) · {:.2} tasks/cit-day · {} with {:.0}% vs {} bare {:.0}%",
+                                live.tools.working_tools,
+                                live.tools.carrying_rate * 100.0,
+                                live.tools.use_rate,
+                                live.tools.uses_with,
+                                live.tools.success_with_tool * 100.0,
+                                live.tools.uses_without,
+                                live.tools.success_without_tool * 100.0
+                            ),
+                            theme::AMBER,
+                        );
+                        theme::stat_row_wide(
+                            ui,
+                            "Tool upkeep",
+                            &format!(
+                                "{:.0}% mean durability · {} repairs ({} tried) · {} breaks",
+                                live.tools.mean_durability,
+                                live.tools.repairs,
+                                live.tools.repair_attempts,
+                                live.tools.breaks
+                            ),
+                            theme::TEXT_DIM,
                         );
                         ui.add_space(2.0);
                         if theme::action_button(ui, "Open Tech Tree", theme::GOLD).clicked() {

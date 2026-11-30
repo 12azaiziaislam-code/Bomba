@@ -1315,6 +1315,11 @@ fn read_beings<R: Read>(
     let b = &mut sim.beings;
     b.recent_births.clear();
     b.family.clear();
+    // Live culture/tool state is in-memory only and must never leak from the
+    // previously loaded world into this one. Rebuild it from the persisted
+    // discoveries/has_tool rows on the next simulation step.
+    b.live_culture = crate::sim::live_culture::LiveCulture::new(sim.seed);
+    b.live_tools = crate::sim::live_culture::LiveTools::new();
     b.ids.clear();
     b.names.clear();
     b.personality.clear();
