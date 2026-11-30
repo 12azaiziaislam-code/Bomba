@@ -91,6 +91,19 @@ fn pair_angle(a: u64, b: u64) -> f32 {
         ^ b.wrapping_mul(0xC2B2_AE3D_27D4_EB4F);
     ((h >> 11) & 0xFFFF) as f32 / 65_536.0 * TAU
 }
+
+/// Ecological diet trait. This is the species-level equivalent of a diet gene:
+/// it decides whether an animal can digest carrion at all and how much of the
+/// gross meat energy its gut extracts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DietClass {
+    Carnivore,
+    Scavenger,
+    Omnivore,
+    Herbivore,
+    Aquatic,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Species {
     // v1-v8 species (stable u8 codes 0..=6)
@@ -219,6 +232,43 @@ impl Species {
             Species::Fish => "Aquatic feeder",
             Species::Crab => "Scavenger (aquatic)",
         }
+    }
+
+    /// Diet trait used by the carrion model. It is deliberately separate from
+    /// the display label so ecology code never parses UI strings.
+    pub fn diet_class(self) -> DietClass {
+        match self {
+            Species::Deer | Species::Bison | Species::Hare | Species::Elk => DietClass::Herbivore,
+            Species::Boar => DietClass::Omnivore,
+            Species::Wolf | Species::Bear | Species::Cougar | Species::Eagle | Species::Seal => {
+                DietClass::Carnivore
+            }
+            Species::Fox | Species::Vulture | Species::Crab => DietClass::Scavenger,
+            Species::Fish => DietClass::Aquatic,
+        }
+    }
+
+    /// Fraction of the gross energy in a bite of carrion that this diet can
+    /// actually extract. Scavenger guts tolerate rot and bone-picking best;
+    /// carnivores are efficient but lose more to decay; omnivores are
+    /// generalists; herbivores cannot live on meat and get almost nothing.
+    pub fn carrion_efficiency(self) -> f32 {
+        match self.diet_class() {
+            DietClass::Scavenger => 0.95,
+            DietClass::Carnivore => 0.82,
+            DietClass::Omnivore => 0.62,
+            DietClass::Herbivore => 0.04,
+            DietClass::Aquatic => 0.08,
+        }
+    }
+
+    /// Whether this animal actively looks for carrion. Herbivores do not:
+    /// their digestive trait makes it a starvation snack, not a food source.
+    /// Humans are not part of this trait system: their existing hunt path
+    /// already yields food and `BeingsWorld` has no butchery stage, so no
+    /// human carrion route is invented here.
+    pub fn seeks_carrion(self) -> bool {
+        self.carrion_efficiency() >= 0.5
     }
 
     pub fn group_noun(self) -> &'static str {
@@ -566,18 +616,132 @@ impl FaunaState {
 }
 
 /// A decaying carcass left by a successful hunt. Carcasses are a bounded
-/// resource (see `MAX_CARCASSES`) that scavengers convert back into energy.
+/// resource (see `MAX_CARCASSES`) that carrion eaters convert back into energy.
+///
+/// Only `x`, `y`, `biomass` and `decay_days` are persisted (v9+). The rot
+/// stage and remaining meat energy are derived from those fields, so the
+/// carcass remains fully save-compatible without a new version.
 #[derive(Clone, Copy, Debug)]
 pub struct Carcass {
     pub x: f32,
     pub y: f32,
     pub biomass: f32,
+    /// Days of carrion lifetime remaining. Fresh animals start at
+    /// [`CARCASS_LIFETIME_DAYS`]; loading clamps older, longer-lived saves.
     pub decay_days: f32,
 }
 
 /// Hard cap on standing carcasses. Old carcasses are recycled first, so memory
 /// and per-tick scavenging cost stay flat no matter how long the world runs.
 pub const MAX_CARCASSES: usize = 128;
+
+/// Total lifetime of a carcass from fresh kill to bare bones. Predators and
+/// scavengers can only extract meat while `freshness()` is positive.
+pub const CARCASS_LIFETIME_DAYS: f32 = 9.0;
+/// Gross energy per unit of perfectly fresh biomass. Diet efficiency is
+/// applied on top of this, so a herbivore gains almost nothing. 3.2 preserves
+/// the energy density the pre-diet scavenging model already used.
+pub const CARCASS_ENERGY_PER_BIOMASS: f32 = 3.2;
+/// Maximum biomass one animal strips from a carcass in one simulated day.
+pub const CARCASS_BITE_BIOMASS_PER_DAY: f32 = 18.0;
+/// Carcasses smaller than this are no longer worth tracking or drawing.
+pub const CARCASS_MIN_BIOMASS: f32 = 0.4;
+/// Passive mass loss (drying, insects, microbes) per simulated day.
+pub const CARCASS_ROT_BIOMASS_PER_DAY: f32 = 0.02;
+/// How far a hungry carrion eater can smell a carcass.
+pub const CARCASS_SCENT_RADIUS: f32 = 90.0;
+/// How close an animal must be to actually take a bite.
+pub const CARCASS_FEED_RADIUS: f32 = 16.0;
+
+/// Visible decay class. Fresh meat is worth the most, then turning, then
+/// rotten; bones are a visual remnant with no food value.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CarcassStage {
+    Fresh,
+    Turning,
+    Rotten,
+    Bones,
+}
+
+impl CarcassStage {
+    /// Stage boundaries in days since death. NaNs are treated as fresh so a
+    /// corrupt value cannot panic or make an edible carcass invisible.
+    pub fn from_age(age_days: f32) -> Self {
+        let age = if age_days.is_finite() {
+            age_days.max(0.0)
+        } else {
+            0.0
+        };
+        if age < 1.5 {
+            Self::Fresh
+        } else if age < 4.5 {
+            Self::Turning
+        } else if age < 7.0 {
+            Self::Rotten
+        } else {
+            Self::Bones
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Fresh => "fresh carcass",
+            Self::Turning => "turning carcass",
+            Self::Rotten => "rotten carcass",
+            Self::Bones => "bones",
+        }
+    }
+}
+
+impl Carcass {
+    /// Days since death, clamped to the current carcass lifetime. The clamp
+    /// migrates old saves that stored a 90-day decay budget: they load as
+    /// fresh carrion instead of staying edible for months.
+    pub fn age_days(&self) -> f32 {
+        let decay = if self.decay_days.is_finite() {
+            self.decay_days
+        } else {
+            0.0
+        };
+        (CARCASS_LIFETIME_DAYS - decay).clamp(0.0, CARCASS_LIFETIME_DAYS)
+    }
+
+    pub fn stage(&self) -> CarcassStage {
+        CarcassStage::from_age(self.age_days())
+    }
+
+    /// Fraction of fresh meat energy still available. It stays at 1.0 for the
+    /// first day and a half, falls to 0.65 while turning, then to zero when
+    /// only bones remain.
+    pub fn freshness(&self) -> f32 {
+        let age = self.age_days();
+        if age < 1.5 {
+            1.0
+        } else if age < 4.5 {
+            1.0 - 0.35 * ((age - 1.5) / 3.0)
+        } else if age < 7.0 {
+            0.65 - 0.65 * ((age - 4.5) / 2.5)
+        } else {
+            0.0
+        }
+    }
+
+    /// Gross edible energy left in the carcass at its current decay stage.
+    pub fn meat_energy(&self) -> f32 {
+        self.biomass.max(0.0) * CARCASS_ENERGY_PER_BIOMASS * self.freshness()
+    }
+
+    /// True while the carcass can still feed something. Bones are kept for
+    /// their visual decay stage but yield no free food.
+    pub fn is_edible(&self) -> bool {
+        self.meat_energy() >= 0.5
+    }
+
+    /// True when the carcass has rotted or been stripped away entirely.
+    pub fn is_gone(&self) -> bool {
+        self.biomass <= CARCASS_MIN_BIOMASS || !(self.decay_days > 0.0)
+    }
+}
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Neighbor {
@@ -1847,55 +2011,86 @@ impl FaunaWorld {
                         dvy = best_dir.1;
                         state = FaunaState::Foraging;
                     }
-                } else if sp.is_hunter() {
-                    let hunt_r = if sp == Species::Wolf {
-                        38.0
-                    } else if sp == Species::Cougar {
-                        42.0
-                    } else if sp == Species::Eagle {
-                        34.0
-                    } else {
-                        30.0
-                    };
-                    if let Some((h_idx, hdx, hdy, d2)) = spatial.query_prey_for(
-                        i,
-                        qx,
-                        qy,
-                        hunt_r,
-                        xs,
-                        ys,
-                        sps,
-                        healths,
-                        max_healths,
-                        sp,
-                    ) {
-                        let len = d2.sqrt().max(0.001);
-                        dvx = hdx / len;
-                        dvy = hdy / len;
-                        state = FaunaState::Hunting;
-                        let reach = match sp {
-                            Species::Cougar => 7.0,
-                            Species::Bear => 6.0,
-                            Species::Wolf => 6.0,
-                            _ => 5.0,
-                        };
-                        if d2 < reach * reach {
-                            prey_target = Some(h_idx);
+                } else if sp.is_hunter() || sp.is_scavenger() {
+                    // Carrion already on the ground beats a chase when the
+                    // animal is hungry. Satiated predators ignore it and hunt
+                    // normally, leaving the remains to dedicated scavengers.
+                    let carrion_hunger = if sp.is_scavenger() { 0.82 } else { 0.62 };
+                    let mut carrion_bound = false;
+                    if sp.seeks_carrion() && energies[i] < max_energies[i] * carrion_hunger {
+                        if let Some((c_dx, c_dy)) = nearest_carcass(
+                            planet_ref,
+                            carcasses,
+                            sp,
+                            qx,
+                            qy,
+                            CARCASS_SCENT_RADIUS,
+                        ) {
+                            let len = (c_dx * c_dx + c_dy * c_dy).sqrt().max(0.001);
+                            dvx = c_dx / len;
+                            dvy = c_dy / len;
+                            state = FaunaState::Foraging;
+                            carrion_bound = true;
                         }
-                    } else if sp.is_scavenger() {
-                        if let Some((c_dx, c_dy)) = nearest_carcass(carcasses, qx, qy, 90.0) {
+                    }
+
+                    let mut hunting = false;
+                    if !carrion_bound && sp.is_hunter() {
+                        let hunt_r = if sp == Species::Wolf {
+                            38.0
+                        } else if sp == Species::Cougar {
+                            42.0
+                        } else if sp == Species::Eagle {
+                            34.0
+                        } else {
+                            30.0
+                        };
+                        if let Some((h_idx, hdx, hdy, d2)) = spatial.query_prey_for(
+                            i,
+                            qx,
+                            qy,
+                            hunt_r,
+                            xs,
+                            ys,
+                            sps,
+                            healths,
+                            max_healths,
+                            sp,
+                        ) {
+                            let len = d2.sqrt().max(0.001);
+                            dvx = hdx / len;
+                            dvy = hdy / len;
+                            state = FaunaState::Hunting;
+                            hunting = true;
+                            let reach = match sp {
+                                Species::Cougar => 7.0,
+                                Species::Bear => 6.0,
+                                Species::Wolf => 6.0,
+                                _ => 5.0,
+                            };
+                            if d2 < reach * reach {
+                                prey_target = Some(h_idx);
+                            }
+                        }
+                    }
+
+                    // Scavengers still patrol towards nearby remains when no
+                    // hunt presented itself; this keeps vultures circling a
+                    // kill instead of wandering off before it is stripped.
+                    if !carrion_bound && !hunting && sp.is_scavenger() {
+                        if let Some((c_dx, c_dy)) = nearest_carcass(
+                            planet_ref,
+                            carcasses,
+                            sp,
+                            qx,
+                            qy,
+                            CARCASS_SCENT_RADIUS,
+                        ) {
                             let len = (c_dx * c_dx + c_dy * c_dy).sqrt().max(0.001);
                             dvx = c_dx / len;
                             dvy = c_dy / len;
                             state = FaunaState::Foraging;
                         }
-                    }
-                } else if sp.is_scavenger() {
-                    if let Some((c_dx, c_dy)) = nearest_carcass(carcasses, qx, qy, 90.0) {
-                        let len = (c_dx * c_dx + c_dy * c_dy).sqrt().max(0.001);
-                        dvx = c_dx / len;
-                        dvy = c_dy / len;
-                        state = FaunaState::Foraging;
                     }
                 }
 
@@ -2455,8 +2650,9 @@ impl FaunaWorld {
 
         #[cfg(test)]
         crate::sim::perf_probe::lap("fauna.apply", &mut phase);
-        // Scavengers get first claim on fresh carrion before rows are removed.
-        self.feed_scavengers(sim_dt, &killed, n);
+        // Carrion eaters get first claim on fresh remains before rows are
+        // removed. The returned energy is bounded by the meat actually eaten.
+        let _scavenged_energy = self.feed_scavengers(planet, sim_dt, &killed, n);
 
         for i in (0..n).rev() {
             if killed[i] && i < self.active_len() {
@@ -2532,40 +2728,87 @@ impl FaunaWorld {
             x,
             y,
             biomass,
-            decay_days: 90.0,
+            decay_days: CARCASS_LIFETIME_DAYS,
         });
     }
 
-    /// Let scavengers and opportunistic predators strip carcasses. Cost is
-    /// bounded by `MAX_CARCASSES`; each carcass does at most one grid query.
-    fn feed_scavengers(&mut self, sim_dt: f32, killed: &[bool], n: usize) {
-        if self.carcasses.is_empty() {
-            return;
+    /// Let carrion eaters strip carcasses. Cost is bounded by
+    /// `MAX_CARCASSES`; each carcass does at most one grid query. A feeder can
+    /// take one bite per tick, so a dense pile cannot refill a predator
+    /// instantly. Returns the energy actually transferred into animals.
+    fn feed_scavengers(
+        &mut self,
+        planet: &Planet,
+        sim_dt: f32,
+        killed: &[bool],
+        n: usize,
+    ) -> f32 {
+        if self.carcasses.is_empty() || !(sim_dt > 0.0) {
+            return 0.0;
         }
         let species = &self.species;
         let active = n.min(self.active_len());
         let xs = &self.x;
         let ys = &self.y;
+        // Snapshot who is actually hungry. The spatial predicate then cannot
+        // hand every carcass to the same already-full animal.
+        let hungry: Vec<bool> = (0..active)
+            .map(|idx| self.energy[idx] < self.max_energy[idx] * 0.995)
+            .collect();
+        let mut fed = vec![false; active];
         let mut kept: Vec<Carcass> = Vec::with_capacity(self.carcasses.len());
         let carrion = std::mem::take(&mut self.carcasses);
+        let mut returned = 0.0f32;
         for mut c in carrion {
-            let feeder = self.spatial.first_within(c.x, c.y, 18.0, xs, ys, |idx| {
-                idx < active && !killed[idx] && species[idx].is_scavenger()
-            });
+            let water = planet.is_water_at(c.x, c.y);
+            let feeder = if c.is_edible() {
+                self.spatial
+                    .first_within(c.x, c.y, CARCASS_FEED_RADIUS, xs, ys, |idx| {
+                        idx < active
+                            && !killed.get(idx).copied().unwrap_or(false)
+                            && !fed[idx]
+                            && hungry[idx]
+                            && species[idx].seeks_carrion()
+                            && can_reach_carcass(species[idx], water)
+                    })
+            } else {
+                None
+            };
             if let Some(fi) = feeder {
-                let bite = c.biomass.min(26.0);
-                self.energy[fi] = (self.energy[fi] + bite * 3.2).min(self.max_energy[fi]);
-                self.health[fi] = (self.health[fi] + 2.5).min(self.max_health[fi]);
-                c.biomass -= bite;
-                self.total_scavenge_events = self.total_scavenge_events.saturating_add(1);
+                let efficiency = species[fi].carrion_efficiency();
+                let energy_per_biomass =
+                    CARCASS_ENERGY_PER_BIOMASS * c.freshness() * efficiency;
+                if energy_per_biomass > 0.01 {
+                    let appetite = (self.max_energy[fi] - self.energy[fi]).max(0.0);
+                    let bite = c
+                        .biomass
+                        .min(CARCASS_BITE_BIOMASS_PER_DAY * sim_dt)
+                        .min(appetite / energy_per_biomass);
+                    if bite > 0.001 {
+                        let gained = bite * energy_per_biomass;
+                        self.energy[fi] = (self.energy[fi] + gained).min(self.max_energy[fi]);
+                        // Meat also repairs a little tissue, never more than
+                        // the bite's physical mass can justify.
+                        self.health[fi] =
+                            (self.health[fi] + bite * 0.06).min(self.max_health[fi]);
+                        c.biomass -= bite;
+                        fed[fi] = true;
+                        returned += gained;
+                        self.total_scavenge_events =
+                            self.total_scavenge_events.saturating_add(1);
+                    }
+                }
             }
-            c.biomass *= (1.0 - 0.025 * sim_dt).max(0.0);
+            // Rot continues independently of feeding: meat dries and decays
+            // even if no animal ever finds it.
+            c.biomass *= (1.0 - CARCASS_ROT_BIOMASS_PER_DAY * sim_dt).clamp(0.0, 1.0);
             c.decay_days -= sim_dt;
-            if c.biomass > 0.5 && c.decay_days > 0.0 {
+            if !c.is_gone() {
                 kept.push(c);
             }
         }
         self.carcasses = kept;
+        returned
     }
     /// One deterministic push-apart pass for exact overlaps.
     ///
@@ -2808,9 +3051,26 @@ fn spawn_ok(planet: &Planet, sp: Species, x: f32, y: f32, relaxed: bool) -> bool
     relaxed || sp.prefers_biome(b)
 }
 
-/// Nearest carcass in `(dx, dy, distance)` form.
+/// Can `sp` physically reach a carcass lying in water (`aquatic == true`) or
+/// on land? Aerial scavengers can drop onto either; a bear can wade to a
+/// shoreline fish; land animals cannot eat a carcass underwater.
+fn can_reach_carcass(sp: Species, aquatic: bool) -> bool {
+    if sp.is_aerial() {
+        true
+    } else if aquatic {
+        sp.is_aquatic() || sp == Species::Bear
+    } else {
+        !sp.is_aquatic()
+    }
+}
+
+/// Nearest carcass in `(dx, dy)` form that `sp` can actually eat. Empty,
+/// rotted and inaccessible remains are ignored, so a predator never chases
+/// free scenery.
 fn nearest_carcass(
+    planet: &Planet,
     carcasses: &[Carcass],
+    sp: Species,
     qx: f32,
     qy: f32,
     radius: f32,
@@ -2819,6 +3079,9 @@ fn nearest_carcass(
     let mut best: Option<(f32, f32)> = None;
     let mut best_d2 = r2;
     for c in carcasses {
+        if !c.is_edible() || !can_reach_carcass(sp, planet.is_water_at(c.x, c.y)) {
+            continue;
+        }
         let dx = SpatialGrid::wrapped_dx(qx, c.x);
         let dy = c.y - qy;
         let d2 = dx * dx + dy * dy;
@@ -3097,5 +3360,191 @@ mod tests {
             world.carcasses.first().map(|c| c.biomass).unwrap_or(0.0) < before_mass,
             "carrion biomass should fall as it is eaten"
         );
+    }
+
+    #[test]
+    fn carcass_decays_fresh_to_bones_and_vanishes() {
+        let (mut world, planet) = empty_world(0xC4A5);
+        let (x, y) = land_point(&planet);
+        world.spawn_carcass(x, y, 40.0);
+        world.spatial.rebuild(&[], &[]);
+
+        let fresh = world.carcasses[0];
+        assert_eq!(fresh.stage(), CarcassStage::Fresh);
+        assert!((fresh.freshness() - 1.0).abs() < 1e-6);
+        let fresh_energy = fresh.meat_energy();
+        assert!(fresh_energy > 100.0, "a 40 kg carcass must be real food");
+
+        // Rot proceeds even when no animal is near.
+        let _ = world.feed_scavengers(&planet, 0.5, &[], 0);
+        let decayed = world.carcasses[0];
+        assert!(decayed.biomass < fresh.biomass);
+        assert!(decayed.meat_energy() < fresh_energy);
+        assert!(decayed.decay_days < CARCASS_LIFETIME_DAYS);
+
+        // Turning -> rotten -> bones, with strictly falling food value.
+        world.carcasses[0].decay_days = 4.0; // age 5.0 days
+        let rotten = world.carcasses[0];
+        assert_eq!(rotten.stage(), CarcassStage::Rotten);
+        assert!(rotten.meat_energy() < fresh_energy * 0.6);
+        assert!(rotten.is_edible());
+
+        world.carcasses[0].decay_days = 0.2; // age 8.8 days
+        let bones = world.carcasses[0];
+        assert_eq!(bones.stage(), CarcassStage::Bones);
+        assert_eq!(bones.meat_energy(), 0.0);
+        assert!(!bones.is_edible(), "bones must not be free food");
+
+        let _ = world.feed_scavengers(&planet, 0.5, &[], 0);
+        assert!(
+            world.carcasses.is_empty(),
+            "spent carrion must leave the bounded pool"
+        );
+
+        // v9-v13 saves could carry a 90-day decay budget. The derived age
+        // clamps it to a fresh carcass instead of months of free meat.
+        let legacy = Carcass {
+            x,
+            y,
+            biomass: 12.0,
+            decay_days: 90.0,
+        };
+        assert_eq!(legacy.age_days(), 0.0);
+        assert_eq!(legacy.stage(), CarcassStage::Fresh);
+    }
+
+    #[test]
+    fn carcass_diet_efficiency_orders_scavenger_carnivore_omnivore_herbivore() {
+        let scavenger = Species::Vulture.carrion_efficiency();
+        let carnivore = Species::Wolf.carrion_efficiency();
+        let omnivore = Species::Boar.carrion_efficiency();
+        let herbivore = Species::Deer.carrion_efficiency();
+        assert!(scavenger > carnivore, "scavengers must digest rot best");
+        assert!(carnivore > omnivore);
+        assert!(omnivore > herbivore);
+        assert!(herbivore < 0.1);
+        assert!(!Species::Deer.seeks_carrion());
+        assert!(Species::Wolf.seeks_carrion());
+        assert!(Species::Boar.seeks_carrion());
+
+        // The trait must change what a real feeding event returns, not just a
+        // label: same fresh carcass, same starting energy, different gut.
+        let feed_once = |sp: Species, seed: u64| -> (f32, f32, f32) {
+            let (mut world, planet) = empty_world(seed);
+            let (x, y) = land_point(&planet);
+            world.spawn_carcass(x, y, 40.0);
+            let i = add(
+                &mut world,
+                sp,
+                x + 1.5,
+                y,
+                0,
+                0,
+                20.0,
+                sp.max_health(),
+                30.0,
+            );
+            let n = world.active_len();
+            world.spatial.rebuild(&world.x[..n], &world.y[..n]);
+            let before_energy = world.energy[i];
+            let before_mass = world.carcasses[0].biomass;
+            let returned = world.feed_scavengers(&planet, 0.5, &[], n);
+            (
+                returned,
+                world.energy[i] - before_energy,
+                before_mass - world.carcasses[0].biomass,
+            )
+        };
+
+        let (vulture_gain, vulture_delta, vulture_mass) = feed_once(Species::Vulture, 0xD1E7);
+        let (wolf_gain, wolf_delta, wolf_mass) = feed_once(Species::Wolf, 0xD1E8);
+        let (boar_gain, boar_delta, boar_mass) = feed_once(Species::Boar, 0xD1E9);
+        let (deer_gain, deer_delta, _) = feed_once(Species::Deer, 0xD1EA);
+
+        assert!(vulture_gain > 0.0 && wolf_gain > 0.0 && boar_gain > 0.0);
+        assert!(
+            vulture_gain > wolf_gain && wolf_gain > boar_gain,
+            "digestion order broken: {vulture_gain} / {wolf_gain} / {boar_gain}"
+        );
+        assert!((vulture_delta - vulture_gain).abs() < 1e-4);
+        assert!((wolf_delta - wolf_gain).abs() < 1e-4);
+        assert!((boar_delta - boar_gain).abs() < 1e-4);
+        assert_eq!(deer_gain, 0.0, "herbivores must not gain meat energy");
+        assert_eq!(deer_delta, 0.0);
+
+        // Energy transferred is bounded by the meat removed times its gross
+        // energy density. No hidden multiplier can create food.
+        let gross = |mass: f32| mass * CARCASS_ENERGY_PER_BIOMASS;
+        assert!(vulture_gain <= gross(vulture_mass) + 1e-3);
+        assert!(wolf_gain <= gross(wolf_mass) + 1e-3);
+        assert!(boar_gain <= gross(boar_mass) + 1e-3);
+    }
+
+    #[test]
+    fn empty_carcass_pool_and_bones_give_no_free_food() {
+        let (mut world, mut planet) = empty_world(0xE0F0);
+        let mut courtship = CourtshipSystem::new(0xE0F0);
+        let (x, y) = land_point(&planet);
+        let v = add(&mut world, Species::Vulture, x, y, 0, 0, 30.0, 32.0, 30.0);
+        let before = world.energy[v];
+        for _ in 0..10 {
+            world.step(&mut planet, 0.5, 5_000, &mut courtship);
+        }
+        assert_eq!(world.total_scavenge_events, 0);
+        assert!(world.energy[v] <= before, "empty world must not feed anyone");
+
+        // A skeleton in the same spot is scenery, not a meal.
+        world.spawn_carcass(x + 1.0, y, 12.0);
+        world.carcasses[0].decay_days = 0.2;
+        let before_bones = world.energy[v];
+        let _ = world.feed_scavengers(&planet, 0.5, &[], world.active_len());
+        assert_eq!(world.energy[v], before_bones);
+        assert_eq!(world.total_scavenge_events, 0);
+    }
+
+    #[test]
+    fn carcass_pool_is_capped_and_deterministic() {
+        fn build(seed: u64) -> FaunaWorld {
+            let (mut world, _planet) = empty_world(seed);
+            for k in 0..(MAX_CARCASSES + 20) {
+                let x = (k % 50) as f32 + 10.0;
+                let y = (k / 50) as f32 + 20.0;
+                world.spawn_carcass(x, y, 1.0 + k as f32 * 0.25);
+            }
+            world
+        }
+        let a = build(0xCA9A);
+        let b = build(0xCA9A);
+        assert_eq!(a.carcasses.len(), MAX_CARCASSES);
+        assert_eq!(b.carcasses.len(), MAX_CARCASSES);
+        for (ca, cb) in a.carcasses.iter().zip(b.carcasses.iter()) {
+            assert_eq!(
+                (ca.x, ca.y, ca.biomass, ca.decay_days),
+                (cb.x, cb.y, cb.biomass, cb.decay_days)
+            );
+            assert_eq!(ca.decay_days, CARCASS_LIFETIME_DAYS);
+        }
+        // FIFO eviction: the first twenty spawned were recycled.
+        let first = &a.carcasses[0];
+        assert_eq!((first.x, first.y), (30.0, 20.0));
+    }
+
+    #[test]
+    fn carcass_hungry_predator_prefers_carrion_over_a_chase() {
+        let (mut world, mut planet) = empty_world(0xC0DE);
+        let mut courtship = CourtshipSystem::new(0xC0DE);
+        let (x, y) = land_point(&planet);
+        let corpse_x = x + 16.0;
+        world.spawn_carcass(corpse_x, y, 40.0);
+        // Live prey is nearby, but a hungry wolf should take the free meal.
+        add(&mut world, Species::Hare, x - 8.0, y, 0, 0, 70.0, 38.0, 10.0);
+        let wolf = add(&mut world, Species::Wolf, x, y, 1, 0, 60.0, 82.0, 30.0);
+        world.step(&mut planet, 0.1, 5_000, &mut courtship);
+        assert_eq!(
+            world.state[wolf],
+            FaunaState::Foraging,
+            "hungry predator ignored the carcass"
+        );
+        assert_eq!(world.total_predation_kills, 0);
     }
 }

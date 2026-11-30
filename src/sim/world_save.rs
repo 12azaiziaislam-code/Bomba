@@ -1173,7 +1173,12 @@ fn read_fauna<R: Read>(
             let x = sanitize(d.f32()?, 0.0, MAX_COORD);
             let y = sanitize(d.f32()?, 0.0, MAX_COORD);
             let biomass = sanitize(d.f32()?, 0.0, MAX_COORD);
-            let decay_days = sanitize(d.f32()?, 0.0, MAX_DAYS);
+            // v9-v13 stored a longer decay budget than the current 9-day
+            // carcass lifetime. Clamp on load so legacy carrion starts fresh
+            // instead of remaining edible for months. No new field or version
+            // is needed: stage and meat energy are derived from this value.
+            let decay_days = sanitize(d.f32()?, 0.0, MAX_DAYS)
+                .min(crate::sim::fauna::CARCASS_LIFETIME_DAYS);
             f.carcasses.push(crate::sim::fauna::Carcass {
                 x,
                 y,
@@ -8508,7 +8513,7 @@ mod tests {
             x: 11.5,
             y: 22.5,
             biomass: 9.5,
-            decay_days: 44.0,
+            decay_days: 6.0,
         });
         sim.fauna.total_predation_kills = 7;
         sim.fauna.total_scavenge_events = 3;
@@ -8530,7 +8535,7 @@ mod tests {
         assert_eq!(loaded.fauna.state[i], FaunaState::Herding);
         assert_eq!(loaded.fauna.carcasses.len(), 1);
         let c = &loaded.fauna.carcasses[0];
-        assert_eq!((c.x, c.y, c.biomass, c.decay_days), (11.5, 22.5, 9.5, 44.0));
+        assert_eq!((c.x, c.y, c.biomass, c.decay_days), (11.5, 22.5, 9.5, 6.0));
         assert_eq!(loaded.fauna.total_predation_kills, 7);
         assert_eq!(loaded.fauna.total_scavenge_events, 3);
         assert_eq!(loaded.fauna.total_disease_deaths, 1);
@@ -8538,6 +8543,34 @@ mod tests {
         assert_eq!(loaded.fauna.next_herd_id, 999);
         assert_eq!(loaded.fauna.next_id, 123_456);
 
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn legacy_carcass_decay_is_clamped_on_load() {
+        // v9-v13 wrote a 90-day decay budget. The current model derives age
+        // from `decay_days`, so loading must clamp it to the 9-day lifetime or
+        // an ancient save would keep fresh meat for months.
+        let path = temp_path("legacy_carcass");
+        let mut sim = sample_sim();
+        sim.fauna.carcasses.clear();
+        sim.fauna.carcasses.push(crate::sim::fauna::Carcass {
+            x: 14.0,
+            y: 28.0,
+            biomass: 12.0,
+            decay_days: 90.0,
+        });
+        save_world(&path, &sim).expect("save legacy carcass");
+        let mut loaded = Simulation::new_fresh(sim.seed);
+        load_world(&path, &mut loaded).expect("load legacy carcass");
+        assert_eq!(loaded.fauna.carcasses.len(), 1);
+        let c = &loaded.fauna.carcasses[0];
+        assert_eq!(
+            c.decay_days,
+            crate::sim::fauna::CARCASS_LIFETIME_DAYS,
+            "legacy decay budget must clamp to the current lifetime"
+        );
+        assert_eq!(c.stage(), crate::sim::fauna::CarcassStage::Fresh);
         let _ = std::fs::remove_file(&path);
     }
 
