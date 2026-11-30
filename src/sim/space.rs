@@ -7,6 +7,10 @@ use crate::sim::planetary_map::{
     SurfaceClass, SurfaceTileInfo, PLANETARY_H, PLANETARY_W,
 };
 use crate::sim::solar_system::{BodyKind, CelestialBody, SolarSystem};
+use crate::sim::ships::{
+    BuildOrder, MissionRequirements, ModuleKind, ShipClass, ShipDesign, ShipHull, ShipStats,
+    ShipYard,
+};
 use crate::sim::space_events::{AlertLevel, SpaceAlert, SpaceEventLog};
 use glam::DVec2;
 use rand::rngs::StdRng;
@@ -440,6 +444,10 @@ pub struct SpaceShip {
     pub risk: f32,
     /// Index into the target body's surveyed landing sites.
     pub landing_site: usize,
+    /// Blueprint the hull was built from (0 for ships saved before designs).
+    pub design_id: u64,
+    /// Physical hull in the shipyard (0 for legacy saves).
+    pub hull_id: u64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -735,6 +743,9 @@ pub struct SpaceProgram {
     /// derived session state and is rebuilt from ship/colony conditions after
     /// loading a save.
     pub events: SpaceEventLog,
+    /// Blueprints, construction orders and physical hulls. Ships are built
+    /// from real modules; missions launch a specific hull.
+    pub yard: ShipYard,
     /// Body specs kept for lazy deterministic surface generation.
     body_templates: Vec<CelestialBody>,
     /// Indexed by solar-system body index. Generated on first access; the Sun
@@ -777,6 +788,7 @@ impl SpaceProgram {
             colonies: Vec::new(),
             space_log: VecDeque::with_capacity(28),
             events: SpaceEventLog::new(seed),
+            yard: ShipYard::new(),
             body_templates: solar.bodies.clone(),
             surface_maps,
             active_surface_body: solar.earth_index,
@@ -1343,15 +1355,125 @@ impl SpaceProgram {
             .can_launch
     }
 
-    /// Launch a real expedition. Consumes fuel (goods), life support (food) and
-    /// equipment (materials) before the ship leaves Earth.
-    pub fn launch_to(
+    /// Register a player-authored blueprint. Invalid module lists are rejected
+    /// with the physical reason; identical designs reuse the same id.
+    pub fn design_ship(
+        &mut self,
+        tribe: &Tribe,
+        name: impl Into<String>,
+        class: ShipClass,
+        modules: Vec<ModuleKind>,
+    ) -> Result<u64, String> {
+        let design = ShipDesign::new(
+            0,
+            name,
+            class,
+            modules,
+            tribe.name.clone(),
+            self.current_year,
+        );
+        self.yard
+            .add_design(design)
+            .map_err(|e| e.to_string())
+    }
+
+    /// Blueprint best suited to a mission, created on demand. It is a real
+    /// design with real module masses, not a placeholder.
+    pub fn standard_design_for(
+        &mut self,
+        tribe: &Tribe,
+        kind: MissionKind,
+    ) -> Result<u64, String> {
+        let class = ShipClass::for_mission(kind);
+        self.yard
+            .ensure_standard_design(class, &tribe.name, self.current_year)
+            .map_err(|e| e.to_string())
+    }
+
+    pub fn design_stats(&self, design_id: u64) -> Option<ShipStats> {
+        self.yard.design(design_id).map(|d| d.stats())
+    }
+
+    pub fn design_name(&self, design_id: u64) -> Option<&str> {
+        self.yard.design(design_id).map(|d| d.name.as_str())
+    }
+
+    pub fn build_orders<'a>(
+        &'a self,
+        tribe: &'a str,
+    ) -> impl Iterator<Item = &'a BuildOrder> + 'a {
+        self.yard.orders.iter().filter(move |o| o.tribe == tribe)
+    }
+
+    pub fn hulls_for<'a>(&'a self, tribe: &'a str) -> impl Iterator<Item = &'a ShipHull> + 'a {
+        self.yard.hulls.iter().filter(move |h| h.tribe == tribe)
+    }
+
+    pub fn ready_hull_count(&self, tribe: &str) -> usize {
+        self.yard.ready_count(tribe)
+    }
+
+    /// Queue construction of a real hull. The yard pays the full module cost
+    /// up front; the hull only becomes launchable when its build time elapses.
+    pub fn queue_ship(&mut self, tribe: &mut Tribe, design_id: u64) -> Result<u64, String> {
+        self.yard
+            .queue_build(tribe, design_id, self.current_year)
+            .map_err(|e| e.to_string())
+    }
+
+    /// Repair a hull grounded for unpaid upkeep.
+    pub fn repair_grounded_hull(&mut self, tribe: &mut Tribe, hull_id: u64) -> bool {
+        self.yard.reground_hull(tribe, hull_id)
+    }
+
+    /// Real requirements of a mission profile against a target body: the
+    /// planner's delta-v plus landing reserve, crew, cargo tonnes, atmosphere
+    /// and gravity.
+    pub fn mission_requirements_for(
+        &self,
+        solar: &SolarSystem,
+        target_idx: usize,
+        crew: usize,
+        kind: MissionKind,
+    ) -> Option<MissionRequirements> {
+        let plan = self.travel_plan_for(solar, target_idx, crew, kind)?;
+        let body = solar.bodies.get(target_idx)?;
+        Some(MissionRequirements::new(
+            kind,
+            body.name,
+            plan.delta_v_kms,
+            plan.crew,
+            MissionRequirements::cargo_tons_for(plan.supply_units, plan.equipment_units),
+            body.surface_pressure_bar > 0.05,
+            body.gravity_g,
+        ))
+    }
+
+    /// Check one blueprint against one target. `None` means there is no travel
+    /// plan at all (wrong body/no surface).
+    pub fn design_fit_for(
+        &self,
+        solar: &SolarSystem,
+        target_idx: usize,
+        crew: usize,
+        kind: MissionKind,
+        design_id: u64,
+    ) -> Option<crate::sim::ships::MissionFit> {
+        let design = self.yard.design(design_id)?;
+        let req = self.mission_requirements_for(solar, target_idx, crew, kind)?;
+        Some(design.mission_fit(&req))
+    }
+
+    /// Launch a specific, already-built hull. This is the real gameplay path:
+    /// the design must fit the mission and the yard must have a Ready hull.
+    pub fn launch_with_design(
         &mut self,
         solar: &SolarSystem,
         tribe: &mut Tribe,
         target_idx: usize,
         crew: usize,
         kind: MissionKind,
+        design_id: u64,
     ) -> Result<u64, LaunchError> {
         let assessment = self.assess_launch_for(solar, tribe, target_idx, crew, kind);
         let plan = match assessment.plan {
@@ -1367,18 +1489,61 @@ impl SpaceProgram {
                 message: assessment.blockers.join("; "),
             });
         }
-        let body = match solar.bodies.get(target_idx) {
-            Some(b) => b,
-            None => {
-                return Err(LaunchError {
-                    message: "invalid target body".to_string(),
-                })
-            }
-        };
+        let design = self
+            .yard
+            .design(design_id)
+            .cloned()
+            .ok_or_else(|| LaunchError {
+                message: format!("unknown ship design {design_id}"),
+            })?;
+        let req = self
+            .mission_requirements_for(solar, target_idx, crew, kind)
+            .ok_or_else(|| LaunchError {
+                message: "no travel plan for this target".to_string(),
+            })?;
+        let fit = design.mission_fit(&req);
+        if !fit.ready {
+            return Err(LaunchError {
+                message: format!(
+                    "{} cannot fly this mission: {}",
+                    design.name,
+                    fit.blockers.join("; ")
+                ),
+            });
+        }
+        // Physical margins feed the real landing risk: a thin delta-v reserve
+        // or a single engine is a genuine failure mode, not a label.
+        let mut ship_risk = plan.risk;
+        if fit.delta_v_margin < fit.required_delta_v_kms * 0.10 {
+            ship_risk += 0.02;
+        }
+        if design.stats().engine_count == 1 {
+            ship_risk += 0.01;
+        }
+        let ship_risk = ship_risk.clamp(0.01, 0.85);
+        let hull = self
+            .yard
+            .ready_hulls_for(&tribe.name, design_id)
+            .next()
+            .map(|h| (h.id, h.name.clone()))
+            .ok_or_else(|| LaunchError {
+                message: format!(
+                    "no ready {} hull; build one in the shipyard first",
+                    design.class.name()
+                ),
+            })?;
+        let body = solar.bodies.get(target_idx).ok_or_else(|| LaunchError {
+            message: "invalid target body".to_string(),
+        })?;
 
         tribe.goods_stock = (tribe.goods_stock - plan.fuel_units).max(0.0);
         tribe.food_stock = (tribe.food_stock - plan.supply_units).max(0.0);
         tribe.materials = (tribe.materials - plan.equipment_units).max(0.0);
+        self.yard
+            .deploy_hull(hull.0)
+            .map_err(|e| LaunchError {
+                message: e.to_string(),
+            })?;
 
         let sid = self.next_ship_id;
         self.next_ship_id += 1;
@@ -1400,7 +1565,7 @@ impl SpaceProgram {
         });
         self.ships_in_transit.push(SpaceShip {
             id: sid,
-            name: format!("{}-{}", tribe.name, sid),
+            name: hull.1.clone(),
             origin_tribe: tribe.name.clone(),
             color: tribe.color,
             kind,
@@ -1414,25 +1579,83 @@ impl SpaceProgram {
             cargo_supplies: plan.supply_units,
             cargo_equipment: plan.equipment_units,
             knowledge: tribe.known_discoveries,
-            risk: plan.risk,
+            risk: ship_risk,
             landing_site: plan.landing_site,
+            design_id,
+            hull_id: hull.0,
         });
 
         let year = self.current_year;
         self.push_log(
             year,
             format!(
-                "ðŸš€ {} launched '{}' toward {} ({:.0} d, {:.0} t, risk {:.0}%)",
-                tribe.name,
-                kind.name(),
+                "{} {} '{}' launched toward {} ({:.0} d, {:.0} km/s, {:.1} t)",
+                design.class.name(),
+                design.name,
+                hull.1,
                 body.name,
                 plan.duration_days,
-                plan.launch_mass_tons,
-                plan.risk * 100.0
+                fit.available_delta_v_kms,
+                design.stats().wet_mass_t
             ),
         );
         Ok(sid)
     }
+
+    /// Launch a real expedition. Consumes fuel (goods), life support (food) and
+    /// equipment (materials) before the ship leaves Earth.
+    pub fn launch_to(
+        &mut self,
+        solar: &SolarSystem,
+        tribe: &mut Tribe,
+        target_idx: usize,
+        crew: usize,
+        kind: MissionKind,
+    ) -> Result<u64, LaunchError> {
+        // Check the mission before touching the yard: a blocked launch must not
+        // consume materials by building a hull that never flies.
+        let precheck = self.assess_launch_for(solar, tribe, target_idx, crew, kind);
+        if !precheck.can_launch {
+            return Err(LaunchError {
+                message: precheck.blockers.join("; "),
+            });
+        }
+        let class = ShipClass::for_mission(kind);
+        let design_id = self
+            .yard
+            .ensure_standard_design(class, &tribe.name, self.current_year)
+            .map_err(|e| LaunchError {
+                message: e.to_string(),
+            })?;
+        // Refuse an impossible mission before spending any materials on a
+        // standard hull that could not fly it.
+        if let Some(fit) = self.design_fit_for(solar, target_idx, crew, kind, design_id) {
+            if !fit.ready {
+                return Err(LaunchError {
+                    message: format!(
+                        "{} cannot fly this mission: {}",
+                        self.yard
+                            .design(design_id)
+                            .map(|d| d.name.as_str())
+                            .unwrap_or("ship"),
+                        fit.blockers.join("; ")
+                    ),
+                });
+            }
+        }
+        // Legacy/automatic path: a hull is still paid for. If the yard has no
+        // ready hull, this mobilizes the standard design at full material cost
+        // instead of conjuring a free rocket.
+        if self.yard.any_ready_hull(&tribe.name, design_id).is_none() {
+            self.yard
+                .mobilize(tribe, design_id, self.current_year)
+                .map_err(|e| LaunchError {
+                    message: e.to_string(),
+                })?;
+        }
+        self.launch_with_design(solar, tribe, target_idx, crew, kind, design_id)
+    }
+
 
     pub fn launch_supply_run(
         &mut self,
@@ -1528,6 +1751,11 @@ impl SpaceProgram {
             return;
         }
         self.current_year = year;
+
+        for line in self.yard.step(dt_days, year) {
+            self.push_log(year, line);
+        }
+        self.yard.charge_maintenance(civ, dt_days);
 
         for lo in &mut self.active_liftoffs {
             lo.altitude += dt_days * 12.0;
@@ -1691,11 +1919,14 @@ impl SpaceProgram {
 
         for idx in arrived.into_iter().rev() {
             let ship = self.ships_in_transit.swap_remove(idx);
-            self.resolve_arrival(solar, ship, year);
+            let success = self.resolve_arrival(solar, &ship, year);
+            if ship.hull_id != 0 {
+                self.yard.settle_hull(ship.hull_id, success);
+            }
         }
     }
 
-    fn resolve_arrival(&mut self, solar: &mut SolarSystem, ship: SpaceShip, year: f64) {
+    fn resolve_arrival(&mut self, solar: &mut SolarSystem, ship: &SpaceShip, year: f64) -> bool {
         let b_idx = ship.target_body_idx;
         let body_name = solar
             .bodies
@@ -1712,7 +1943,7 @@ impl SpaceProgram {
                     year,
                     format!("{} has no landable surface; ship lost", body_name),
                 );
-                return;
+                return false;
             };
             let site_idx = ship.landing_site.min(map.landing_sites.len().saturating_sub(1));
             let Some(site) = map.landing_sites.get(site_idx).cloned() else {
@@ -1720,7 +1951,7 @@ impl SpaceProgram {
                     year,
                     format!("no surveyed landing site on {}; ship lost", body_name),
                 );
-                return;
+                return false;
             };
             let richness = map
                 .resource_richness
@@ -1787,7 +2018,7 @@ impl SpaceProgram {
                 )
             };
             self.push_log(year, message);
-            return;
+            return true;
         }
 
         let mut expanded: Option<(String, f32, f32)> = None;
@@ -1832,7 +2063,7 @@ impl SpaceProgram {
                     ship.name, col_name, body_name, delivered_supplies
                 ),
             );
-            return;
+            return true;
         }
 
         let (min_supplies, min_equipment) = mission_minimums(ship.kind);
@@ -1849,7 +2080,7 @@ impl SpaceProgram {
                     min_equipment
                 ),
             );
-            return;
+            return false;
         }
 
         let cid = self.next_colony_id;
@@ -1954,6 +2185,7 @@ impl SpaceProgram {
                 ship.risk * 100.0
             ),
         );
+        true
     }
 
     /// Advance deterministic hazards, distress calls and rescue missions. Body
@@ -2808,6 +3040,7 @@ mod tests {
     };
     use crate::sim::conflict::ConflictSystem;
     use crate::sim::social::TribeLanguage;
+    use crate::sim::ships::HullStatus;
     use crate::sim::tech::TechState;
     use rand::rngs::StdRng;
     use rand::SeedableRng;
@@ -3024,6 +3257,63 @@ mod tests {
         assert!(moon.risk > 0.0 && moon.risk < 1.0);
         assert!(space.travel_plan(&solar, 0, 12).is_none());
         assert!(space.travel_plan(&solar, solar.earth_index, 12).is_none());
+    }
+
+    #[test]
+    fn designed_ship_must_be_built_and_fit_before_launch() {
+        let (solar, mut space) = setup();
+        let mut tribe = test_tribe();
+
+        // A probe cannot carry a crewed expedition, whatever the mission count.
+        let probe = space
+            .design_ship(
+                &tribe,
+                "Probe Mk1",
+                ShipClass::Probe,
+                ShipClass::Probe.standard_modules(),
+            )
+            .expect("probe design");
+        let err = space
+            .launch_with_design(&solar, &mut tribe, 4, 12, MissionKind::MoonOutpost, probe)
+            .unwrap_err();
+        assert!(err.message.contains("cannot fly"), "{}", err.message);
+        assert!(space.ships_in_transit.is_empty());
+        assert!(space.yard.hull(1).is_none(), "failed fit built a hull");
+
+        // A real crew hull has to be paid for, built, and only then launched.
+        let crew = space
+            .standard_design_for(&tribe, MissionKind::MoonOutpost)
+            .expect("crew design");
+        let hull_id = space.queue_ship(&mut tribe, crew).expect("queue hull");
+        let err = space
+            .launch_with_design(&solar, &mut tribe, 4, 12, MissionKind::MoonOutpost, crew)
+            .unwrap_err();
+        assert!(err.message.contains("no ready"), "{}", err.message);
+
+        let days = space.design_stats(crew).unwrap().construction_days;
+        let completed = space.yard.step(days, 0.0);
+        assert_eq!(completed.len(), 1);
+        let fit = space
+            .design_fit_for(&solar, 4, 12, MissionKind::MoonOutpost, crew)
+            .expect("fit");
+        assert!(fit.ready, "blockers: {:?}", fit.blockers);
+
+        let ship_id = space
+            .launch_with_design(&solar, &mut tribe, 4, 12, MissionKind::MoonOutpost, crew)
+            .expect("launch built hull");
+        let ship = space
+            .ships_in_transit
+            .iter()
+            .find(|s| s.id == ship_id)
+            .expect("ship in transit");
+        assert_eq!(ship.design_id, crew);
+        assert_eq!(ship.hull_id, hull_id);
+        assert_eq!(
+            space.yard.hull(hull_id).unwrap().status,
+            HullStatus::Deployed
+        );
+        // The hull came from the yard, so it is not free.
+        assert!(tribe.materials < 5_000.0);
     }
 
     #[test]

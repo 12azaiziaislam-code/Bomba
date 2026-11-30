@@ -20,6 +20,7 @@ use crate::sim::civilization::{CivilizationSystem, Tribe};
 use crate::sim::planetary_map::{
     LandingSite, SurfaceOverlay, SurfaceSummary, PLANETARY_TEX_H, PLANETARY_TEX_W,
 };
+use crate::sim::ships::{MissionFit, ModuleKind, ShipClass, ShipDesign};
 use crate::sim::solar_system::BodyKind;
 use crate::sim::space::{
     BodyEnvironment, BodyTerraform, ColonyStatus, LaunchAssessment, MissionKind, SpaceColony,
@@ -331,6 +332,10 @@ pub struct SpacePanelState {
     pub preview_overlay: SurfaceOverlay,
     preview_key: Option<(usize, SurfaceOverlay, i32)>,
     preview_texture: Option<egui::TextureHandle>,
+    /// Shipyard draft: class, modules and the selected built blueprint.
+    pub design_class: ShipClass,
+    pub draft_modules: Vec<ModuleKind>,
+    pub selected_design: Option<u64>,
 }
 
 impl Default for SpacePanelState {
@@ -344,6 +349,9 @@ impl Default for SpacePanelState {
             preview_overlay: SurfaceOverlay::Terrain,
             preview_key: None,
             preview_texture: None,
+            design_class: ShipClass::Crew,
+            draft_modules: ShipClass::Crew.standard_modules(),
+            selected_design: None,
         }
     }
 }
@@ -379,6 +387,8 @@ enum PendingAction {
     Supply { colony_id: u32 },
     Abandon { colony_id: u32 },
     Research(TechId),
+    SaveDesign { class: ShipClass, modules: Vec<ModuleKind> },
+    BuildShip { design_id: u64 },
 }
 
 /// Legend rows for the inline surface preview. Every row is measured from the
@@ -627,6 +637,88 @@ pub fn show(
         .collect::<Vec<_>>()
     });
 
+    // ------------------------------------------------------------------
+    // Shipyard state. Blueprints and hulls are per-village, so they are
+    // filtered to the command village rather than shown globally.
+    // ------------------------------------------------------------------
+    let yard_designs: Vec<ShipDesign> = focus_tribe
+        .map(|tribe| {
+            sim.space
+                .yard
+                .designs
+                .iter()
+                .filter(|d| d.tribe == tribe.name)
+                .cloned()
+                .collect()
+        })
+        .unwrap_or_default();
+    if let Some(sel) = state.selected_design {
+        if !yard_designs.iter().any(|d| d.id == sel) {
+            state.selected_design = None;
+        }
+    }
+    if state.selected_design.is_none() {
+        state.selected_design = yard_designs.first().map(|d| d.id);
+    }
+    let draft = ShipDesign::new(
+        0,
+        "Draft",
+        state.design_class,
+        state.draft_modules.clone(),
+        focus_name.clone(),
+        sim.space.current_year,
+    );
+    let draft_stats = draft.stats();
+    let draft_error = draft.validate().err();
+    let build_orders: Vec<(u64, String, f32, f32, String)> = focus_tribe
+        .map(|tribe| {
+            sim.space
+                .yard
+                .orders
+                .iter()
+                .filter(|o| o.tribe == tribe.name)
+                .map(|o| {
+                    let name = sim
+                        .space
+                        .yard
+                        .design(o.design_id)
+                        .map(|d| d.name.clone())
+                        .unwrap_or_else(|| "Unknown".to_string());
+                    (o.id, name, o.progress(), o.remaining_days, o.tribe.clone())
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let ready_hulls = focus_tribe
+        .map(|tribe| sim.space.ready_hull_count(&tribe.name))
+        .unwrap_or(0);
+    let selected_design = state
+        .selected_design
+        .and_then(|id| sim.space.yard.design(id).cloned());
+    let selected_stats = selected_design.as_ref().map(|d| d.stats());
+
+    let selected_kind = selected_idx.and_then(|idx| {
+        sim.solar
+            .bodies
+            .get(idx)
+            .map(crate::sim::space::MissionKind::for_body)
+    });
+    let ship_fit: Option<MissionFit> = match (selected_idx, state.selected_design, selected_kind) {
+        (Some(idx), Some(did), Some(kind)) => {
+            sim.space
+                .design_fit_for(&sim.solar, idx, state.crew, kind, did)
+        }
+        _ => None,
+    };
+    let selected_ready_hulls = match (state.selected_design, focus_tribe) {
+        (Some(design_id), Some(tribe)) => sim
+            .space
+            .yard
+            .ready_hulls_for(&tribe.name, design_id)
+            .count(),
+        _ => 0,
+    };
+
     let mut pending: Option<PendingAction> = None;
 
     // ------------------------------------------------------------------
@@ -729,6 +821,221 @@ pub fn show(
             }
         },
     );
+
+    // ------------------------------------------------------------------
+    // Shipyard: blueprints, modules, stats and the build queue
+    // ------------------------------------------------------------------
+    theme::section_card(ui, "Shipyard", theme::CYAN, |ui| {
+        let Some(tribe) = focus_tribe else {
+            theme::caption(ui, "No village can operate a shipyard.");
+            return;
+        };
+        theme::content_heading(ui, "Design a hull");
+        ui.horizontal_wrapped(|ui| {
+            for class in ShipClass::ALL {
+                if ui
+                    .selectable_label(
+                        state.design_class == class,
+                        RichText::new(class.name()).size(10.6),
+                    )
+                    .on_hover_text(class.role())
+                    .clicked()
+                {
+                    state.design_class = class;
+                    state.draft_modules = class.standard_modules();
+                }
+            }
+        });
+        theme::caption(
+            ui,
+            format!(
+                "{} · {} of {} slots used",
+                state.design_class.role(),
+                state.draft_modules.len(),
+                state.design_class.slots()
+            ),
+        );
+        ui.horizontal_wrapped(|ui| {
+            for kind in ModuleKind::ALL {
+                let count = state
+                    .draft_modules
+                    .iter()
+                    .filter(|m| **m == kind)
+                    .count();
+                let active = count > 0;
+                let label = format!("{} {}", kind.short(), count);
+                if ui.selectable_label(active, RichText::new(label).size(10.0)).clicked() {
+                    if let Some(pos) = state.draft_modules.iter().position(|m| *m == kind) {
+                        state.draft_modules.remove(pos);
+                    } else if state.draft_modules.len() < state.design_class.slots() {
+                        state.draft_modules.push(kind);
+                    }
+                }
+            }
+        });
+
+        theme::stat_row(
+            ui,
+            "Mass dry / wet",
+            &format!(
+                "{:.1} t / {:.1} t",
+                draft_stats.dry_mass_t, draft_stats.wet_mass_t
+            ),
+            theme::TEXT_DIM,
+        );
+        theme::stat_row(
+            ui,
+            "Delta-v",
+            &format!(
+                "{:.1} km/s · {} engines · {} tanks",
+                draft_stats.delta_v_kms, draft_stats.engine_count, draft_stats.fuel_modules
+            ),
+            theme::GREEN,
+        );
+        theme::stat_row(
+            ui,
+            "Crew / cargo",
+            &format!(
+                "{} berths · {:.1} t cargo · {:.0} supplies",
+                draft_stats.crew_capacity, draft_stats.cargo_t, draft_stats.life_support_units
+            ),
+            theme::TEXT_DIM,
+        );
+        theme::stat_row(
+            ui,
+            "Build / upkeep",
+            &format!(
+                "{:.0} materials · {:.0} d · {:.3}/day",
+                draft_stats.construction_materials,
+                draft_stats.construction_days,
+                draft_stats.maintenance_per_day
+            ),
+            theme::AMBER,
+        );
+        theme::stat_row(
+            ui,
+            "Recovery",
+            if draft_stats.reusable {
+                "reusable hull (heat shield + two engines)"
+            } else {
+                "expendable hull"
+            },
+            if draft_stats.reusable {
+                theme::GREEN
+            } else {
+                theme::TEXT_FAINT
+            },
+        );
+        if let Some(err) = &draft_error {
+            ui.add(
+                egui::Label::new(RichText::new(format!("✖ {err}")).size(10.2).color(theme::RED))
+                    .wrap(),
+            );
+        }
+        ui.add_space(3.0);
+        let save_state = if draft_error.is_none() {
+            ActionState::Ready
+        } else {
+            ActionState::blocked(draft_error.clone().unwrap_or_default())
+        };
+        if ui
+            .add_enabled_ui(save_state.is_ready(), |ui| {
+                theme::action_button(ui, "Save blueprint", theme::CYAN).clicked()
+            })
+            .inner
+        {
+            pending = Some(PendingAction::SaveDesign {
+                class: state.design_class,
+                modules: state.draft_modules.clone(),
+            });
+        }
+
+        ui.add_space(5.0);
+        theme::hairline(ui);
+        theme::content_heading(ui, "Blueprints and build queue");
+        if yard_designs.is_empty() {
+            theme::caption(ui, "No blueprint saved yet. Design one above.");
+        }
+        for design in &yard_designs {
+            let stats = design.stats();
+            let selected_here = state.selected_design == Some(design.id);
+            ui.horizontal_wrapped(|ui| {
+                if ui
+                    .selectable_label(
+                        selected_here,
+                        RichText::new(format!(
+                            "{} · {} · {:.1} km/s · {:.0} mat",
+                            design.name,
+                            design.class.name(),
+                            stats.delta_v_kms,
+                            stats.construction_materials
+                        ))
+                        .size(10.4),
+                    )
+                    .clicked()
+                {
+                    state.selected_design = Some(design.id);
+                }
+                let can_build = stats.construction_materials <= tribe.materials_available();
+                if ui
+                    .add_enabled_ui(can_build, |ui| {
+                        theme::action_button(ui, "Build", theme::GREEN).clicked()
+                    })
+                    .inner
+                {
+                    pending = Some(PendingAction::BuildShip {
+                        design_id: design.id,
+                    });
+                }
+            });
+            theme::caption(
+                ui,
+                &format!(
+                    "{} modules · {:.0} d build · {}",
+                    design.modules.len(),
+                    stats.construction_days,
+                    if stats.reusable { "reusable" } else { "expendable" }
+                ),
+            );
+        }
+        if let Some(stats) = selected_stats {
+            if let Some(design) = &selected_design {
+                theme::stat_row(
+                    ui,
+                    "Selected",
+                    &format!(
+                        "{} · {} ready hull{} · {:.0} mat",
+                        design.name,
+                        selected_ready_hulls,
+                        if selected_ready_hulls == 1 { "" } else { "s" },
+                        stats.construction_materials
+                    ),
+                    theme::CYAN,
+                );
+            }
+        }
+        if !build_orders.is_empty() {
+            for (_, name, progress, remaining, _) in &build_orders {
+                theme::stat_row(
+                    ui,
+                    "Building",
+                    &format!(
+                        "{} · {:.0}% · {:.0} d left",
+                        name,
+                        progress * 100.0,
+                        remaining
+                    ),
+                    theme::AMBER,
+                );
+            }
+        } else if ready_hulls > 0 {
+            theme::caption(ui, &format!("{ready_hulls} hull(s) ready for launch."));
+        }
+        theme::caption(
+            ui,
+            "Construction pays the full module cost up front. Only a finished hull can launch.",
+        );
+    });
 
     // ------------------------------------------------------------------
     // Bodies
@@ -992,6 +1299,71 @@ pub fn show(
             }
 
             ui.add_space(4.0);
+            if let Some(fit) = &ship_fit {
+                let (label, color) = if fit.ready {
+                    ("HULL FIT", theme::GREEN)
+                } else {
+                    ("HULL UNFIT", theme::RED)
+                };
+                ui.add(
+                    egui::Label::new(RichText::new(label).size(10.8).color(color)).wrap(),
+                );
+                theme::stat_row(
+                    ui,
+                    "Delta-v margin",
+                    &format!(
+                        "{:.1} / {:.1} km/s · margin {:.1}",
+                        fit.available_delta_v_kms,
+                        fit.required_delta_v_kms,
+                        fit.delta_v_margin
+                    ),
+                    if fit.delta_v_margin >= 0.0 {
+                        theme::GREEN
+                    } else {
+                        theme::RED
+                    },
+                );
+                theme::stat_row(
+                    ui,
+                    "Hull capacity",
+                    &format!(
+                        "{} / {} crew · {:.1} / {:.1} t cargo",
+                        fit.crew,
+                        fit.crew_capacity,
+                        fit.cargo_used_t,
+                        fit.cargo_capacity_t
+                    ),
+                    theme::TEXT_DIM,
+                );
+                for blocker in fit.blockers.iter().take(3) {
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(format!("⚠ {blocker}")).size(10.0).color(theme::RED),
+                        )
+                        .wrap(),
+                    );
+                }
+                for warning in fit.warnings.iter().take(2) {
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(format!("· {warning}"))
+                                .size(9.8)
+                                .color(theme::TEXT_FAINT),
+                        )
+                        .wrap(),
+                    );
+                }
+                if state.selected_design.is_some() {
+                    theme::caption(
+                        ui,
+                        &format!(
+                            "{selected_ready_hulls} ready hull(s) for this blueprint. Build one in the shipyard if zero."
+                        ),
+                    );
+                }
+            }
+
+            ui.add_space(4.0);
             if let Some(assessment) = &assessment {
                 let ready = assessment.can_launch;
                 ui.add(
@@ -1028,7 +1400,17 @@ pub fn show(
             }
 
             ui.add_space(4.0);
-            let launch_state = launch_action(body.can_host_colony, assessment.as_ref());
+            let mut launch_state = launch_action(body.can_host_colony, assessment.as_ref());
+            if let Some(fit) = &ship_fit {
+                if !fit.ready {
+                    launch_state = ActionState::blocked(
+                        fit.primary_blocker().unwrap_or("selected hull cannot fly this mission"),
+                    );
+                } else if selected_ready_hulls == 0 {
+                    launch_state =
+                        ActionState::blocked("no ready hull for this blueprint; build one first");
+                }
+            }
             let plan_state = if plan.is_some() {
                 ActionState::Ready
             } else {
@@ -1064,6 +1446,8 @@ pub fn show(
 
                 let launch_label = if existing {
                     "Reinforce colony"
+                } else if state.selected_design.is_some() {
+                    "Launch built hull"
                 } else {
                     "Found colony"
                 };
@@ -1345,6 +1729,21 @@ pub fn show(
                     ),
                     theme::TEXT_DIM,
                 );
+                if let Some(design) = sim.space.yard.design(ship.design_id) {
+                    let stats = design.stats();
+                    theme::stat_row(
+                        ui,
+                        "Hull",
+                        &format!(
+                            "{} · {:.1} km/s · {:.1} t · {}",
+                            design.class.name(),
+                            stats.delta_v_kms,
+                            stats.wet_mass_t,
+                            if stats.reusable { "reusable" } else { "expendable" }
+                        ),
+                        theme::CYAN,
+                    );
+                }
             }
         }
     });
@@ -1470,7 +1869,55 @@ pub fn show(
                 state.notice_error = true;
             }
         }
+        PendingAction::SaveDesign { class, modules } => {
+            let result = focus_idx.map(|idx| {
+                let Simulation { space, civ, .. } = sim;
+                let tribe = &civ.tribes[idx];
+                space.design_ship(
+                    tribe,
+                    format!("{} Custom", class.name()),
+                    class,
+                    modules,
+                )
+            });
+            match result {
+                Some(Ok(_)) => {
+                    state.notice = Some("Ship blueprint saved to the yard.".into());
+                    state.notice_error = false;
+                }
+                Some(Err(err)) => {
+                    state.notice = Some(err);
+                    state.notice_error = true;
+                }
+                None => {
+                    state.notice = Some("No village can own a blueprint.".into());
+                    state.notice_error = true;
+                }
+            }
+        }
+        PendingAction::BuildShip { design_id } => {
+            let result = focus_idx.map(|idx| {
+                let Simulation { space, civ, .. } = sim;
+                let tribe = &mut civ.tribes[idx];
+                space.queue_ship(tribe, design_id)
+            });
+            match result {
+                Some(Ok(_)) => {
+                    state.notice = Some("Hull laid down in the shipyard.".into());
+                    state.notice_error = false;
+                }
+                Some(Err(err)) => {
+                    state.notice = Some(err);
+                    state.notice_error = true;
+                }
+                None => {
+                    state.notice = Some("No village can build a hull.".into());
+                    state.notice_error = true;
+                }
+            }
+        }
         PendingAction::Launch { body } => {
+            let selected_design = state.selected_design;
             let result = focus_idx.map(|idx| {
                 let Simulation {
                     solar, space, civ, ..
@@ -1481,7 +1928,12 @@ pub fn show(
                     .get(body)
                     .map(crate::sim::space::MissionKind::for_body)
                     .unwrap_or(crate::sim::space::MissionKind::BodyOutpost);
-                space.launch_to(solar, tribe, body, state.crew, kind)
+                match selected_design {
+                    Some(design_id) => {
+                        space.launch_with_design(solar, tribe, body, state.crew, kind, design_id)
+                    }
+                    None => space.launch_to(solar, tribe, body, state.crew, kind),
+                }
             });
             match result {
                 Some(Ok(_)) => {
