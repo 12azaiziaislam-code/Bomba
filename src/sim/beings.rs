@@ -47,6 +47,11 @@ use std::time::Instant;
 /// into a single clump at normal zoom.
 pub const CITIZEN_PERSONAL_SPACE: f32 = 0.72;
 
+/// Even when the camera focus sits over empty ground, a populated world keeps
+/// at least this many citizens fully simulated. They are existing dormant
+/// rows, not new people; the bound keeps the LOD cost fixed.
+pub const MIN_ACTIVE_FOCUS: usize = 16;
+
 /// Per-section timings reported by the 2,500-citizen benchmark. They are
 /// accumulated per citizen and added to the phase probe once per frame.
 #[cfg(all(test, feature = "perf-sections"))]
@@ -1672,12 +1677,18 @@ impl BeingsWorld {
 
         // Near -> far. Park agents a comfortable margin beyond the visible
         // focus; `radius + 160` keeps the hysteresis band wide enough that a
-        // region cannot flicker between full and cohort simulation.
+        // region cannot flicker between full and cohort simulation. A small
+        // core is never parked: a populated world must always keep some
+        // citizens thinking and working, even if the camera focus sits over a
+        // region whose parked rows have drifted elsewhere.
         let far_radius = (radius.max(0.0) + 160.0).max(48.0);
         let far_r2 = far_radius * far_radius;
         if radius < 100_000.0 {
             let mut i = 0usize;
-            while i < self.active_len() && converted < budget {
+            while i < self.active_len()
+                && converted < budget
+                && self.active_len() > MIN_ACTIVE_FOCUS
+            {
                 let dx = SpatialGrid::wrapped_dx(self.x[i], fx);
                 let dy = self.y[i] - fy;
                 if dx * dx + dy * dy > far_r2 {
@@ -1718,6 +1729,42 @@ impl BeingsWorld {
             } else {
                 i += 1;
             }
+        }
+
+        // If the focus area has no parked rows, the settlement's people have
+        // drifted to another region. Wake the nearest dormant citizens until
+        // the world has a real working core again. This activates existing
+        // rows only; it never creates people or resources.
+        if self.active_len() < MIN_ACTIVE_FOCUS && self.active_len() < self.ids.len() {
+            let mut woken = 0usize;
+            while self.active_len() < MIN_ACTIVE_FOCUS && self.active_len() < self.ids.len() {
+                let mut best: Option<(f32, usize)> = None;
+                for j in self.active_len()..self.ids.len() {
+                    let region = self.cohort_region[j] as usize;
+                    let (rx, ry) = if region < COHORT_REGIONS {
+                        cohort_region_center(region)
+                    } else {
+                        (self.x[j], self.y[j])
+                    };
+                    let dx = SpatialGrid::wrapped_dx(rx, fx);
+                    let dy = ry - fy;
+                    let d2 = dx * dx + dy * dy;
+                    if best.map_or(true, |(bd, _)| d2 < bd) {
+                        best = Some((d2, j));
+                    }
+                }
+                let Some((_, j)) = best else {
+                    break;
+                };
+                // A dormant row without a valid region cannot be released
+                // from a cohort cell; repair it from its own position first.
+                if self.cohort_region[j] as usize >= COHORT_REGIONS {
+                    self.cohort_region[j] = cohort_region_at(self.x[j], self.y[j]) as u16;
+                }
+                self.activate_being(j, planet, cohorts);
+                woken += 1;
+            }
+            converted += woken;
         }
         converted
     }
@@ -6488,6 +6535,29 @@ mod tests {
             energy: 50.0,
             recurrent: false,
         }
+    }
+
+    #[test]
+    fn lod_never_goes_fully_dormant_on_empty_focus() {
+        // A camera focused on empty ground must not freeze the whole species.
+        // The LOD pass parks far rows but keeps an existing core active.
+        let planet = Planet::flat_test();
+        let mut w = BeingsWorld::new(0x10D0_0001, &planet, 64);
+        let mut cohorts = CohortSystem::new();
+        let focus = (0.0, 0.0, 1.0);
+        for _ in 0..8 {
+            w.sync_cohort_lod(&planet, &mut cohorts, focus, 512);
+        }
+        assert!(
+            w.active_len() >= MIN_ACTIVE_FOCUS,
+            "LOD left only {} active citizens with {} alive",
+            w.active_len(),
+            w.ids.len()
+        );
+        assert!(
+            w.active_len() <= w.ids.len(),
+            "LOD active set exceeded the population"
+        );
     }
 
     #[test]

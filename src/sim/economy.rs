@@ -2735,6 +2735,15 @@ impl Economy {
         if dt <= 0.0 {
             return Vec::new();
         }
+        // Price dynamics are clamped for stability, but inflation is a rate
+        // over the *real* interval between samples. Annualising by the clamped
+        // 8-day step would report a 450% rate for a stable economy during
+        // fast-forward, where one call can cover a whole year.
+        let elapsed_days = if dt_days.is_finite() {
+            dt_days.max(dt).max(0.05)
+        } else {
+            dt
+        };
         let mut events = Vec::new();
         for input in inputs {
             let t = self.ensure_tribe(input.tribe_id, input.tax_rate);
@@ -2922,7 +2931,7 @@ impl Economy {
             let prev = if t.cpi > 0.0 { t.cpi } else { 1.0 };
             t.cpi_prev = prev;
             t.cpi = cpi;
-            let instant = ((cpi / prev) - 1.0) * (365.0 / dt);
+            let instant = ((cpi / prev) - 1.0) * (365.0 / elapsed_days);
             let damped = instant.clamp(-0.95, 9.0);
             t.inflation = (t.inflation * 0.7 + damped * 0.3).clamp(-0.95, 9.0);
         }
@@ -3596,6 +3605,39 @@ mod tests {
             report
         );
         assert!(economy.ledger.audit());
+    }
+
+    #[test]
+    fn inflation_uses_the_real_elapsed_interval() {
+        // Fast-forward can pass a whole year to one economy step while the
+        // price dynamics stay clamped to 8 days. Annualising by that clamped
+        // step used to invent four-digit inflation in a stable market.
+        let mut economy = Economy::new(63);
+        let input = TribeEconomyInput {
+            tribe_id: 1,
+            population: 300,
+            era: 1,
+            markets: 0,
+            farms: 0,
+            food_stock: 0.0,
+            agri_food_supply: 0.0,
+            ..TribeEconomyInput::default()
+        };
+        economy.step(std::slice::from_ref(&input), 365.0, 1.0);
+        let te = economy.tribes.get(&1).unwrap();
+        let one_year = te.cpi / te.cpi_prev.max(1e-6) - 1.0;
+        let expected = (one_year * 0.3).clamp(-0.95, 9.0);
+        assert!(
+            (te.inflation - expected).abs() < 1e-4,
+            "inflation {:.4} should follow the yearly CPI change {:.4}",
+            te.inflation,
+            expected
+        );
+        assert!(
+            te.inflation.abs() < 1.0,
+            "a single yearly step reported {:.0}% inflation",
+            te.inflation * 100.0
+        );
     }
 
     #[test]

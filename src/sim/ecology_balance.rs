@@ -20,6 +20,7 @@
 
 use crate::sim::beings::DeathCounts;
 use crate::sim::civilization::BuildingKind;
+use crate::sim::economy::money_to_units;
 use crate::sim::fauna::Species;
 use crate::sim::Simulation;
 
@@ -60,6 +61,36 @@ pub struct EcologySample {
     pub extinction_reboots: u64,
     pub deaths: DeathCounts,
     pub biomass: f32,
+    /// Highest smoothed annual basket inflation in any settlement. The price
+    /// book itself is bounded, so a runaway value means a genuine economy bug.
+    pub inflation_max: f32,
+    /// Mean annual basket inflation across settlements.
+    pub inflation_mean: f32,
+    /// Highest basket price index (1.0 = reference prices).
+    pub cpi_max: f32,
+    /// Coin in circulation across every ledger account, in wealth units.
+    pub money_supply: f32,
+    pub treasuries: f32,
+    pub firms: usize,
+    pub bankruptcies: u64,
+    pub firm_defaults: u64,
+    /// Live wars (not the cumulative declaration count).
+    pub active_wars: usize,
+    pub wars_declared: u64,
+    pub peace_treaties: u64,
+    pub combat_deaths: u64,
+    /// Age of the oldest still-active war, in simulated years.
+    pub longest_war_years: f64,
+    pub faith_movements: usize,
+    pub faith_festivals: u64,
+    pub faith_adherents: usize,
+    pub faith_identity_max: f32,
+    /// Cumulative movements founded (0 means faith never emerged).
+    pub faith_founded: u64,
+    /// Completed schools, clinics, markets, barns, workshops and labs.
+    pub institutional_buildings: usize,
+    pub space_colonies: usize,
+    pub launches: u64,
     pub non_finite: bool,
 }
 
@@ -72,6 +103,13 @@ impl EcologySample {
     /// alive. `Deer` alone is enough for the acceptance gate.
     pub fn living_wild_species(&self) -> usize {
         self.species.iter().filter(|&&n| n > 0).count()
+    }
+
+    /// A stable institution is either a completed civic building or a living
+    /// faith movement with real adherents. Both are funded, staffed world
+    /// state; neither is granted by the harness.
+    pub fn stable_institutions(&self) -> usize {
+        self.institutional_buildings + self.faith_movements
     }
 
     pub fn row(&self) -> String {
@@ -98,6 +136,35 @@ impl EcologySample {
             self.human_births,
             self.human_deaths,
             self.founder_rescues,
+        )
+    }
+
+    pub fn detail_row(&self) -> String {
+        format!(
+            "        | economy: inflation max {:+.0}% mean {:+.0}% | cpi {:.2} | coin {:.0} \
+             | treas {:.0} | firms {:>2} | bankrupt {} defaults {} | wars {} live / {} declared / {} peace \
+             | oldest war {:.1}y | combat deaths {} | faith {} mov {} adh {} fest | identity {:.2} \
+             | institutions {:>2} | space {} colonies / {} launches",
+            self.inflation_max * 100.0,
+            self.inflation_mean * 100.0,
+            self.cpi_max,
+            self.money_supply,
+            self.treasuries,
+            self.firms,
+            self.bankruptcies,
+            self.firm_defaults,
+            self.active_wars,
+            self.wars_declared,
+            self.peace_treaties,
+            self.longest_war_years,
+            self.combat_deaths,
+            self.faith_movements,
+            self.faith_adherents,
+            self.faith_festivals,
+            self.faith_identity_max,
+            self.institutional_buildings,
+            self.space_colonies,
+            self.launches,
         )
     }
 }
@@ -205,6 +272,7 @@ impl EcologyReport {
         );
         for s in &self.samples {
             println!("{}", s.row());
+            println!("{}", s.detail_row());
         }
         if let Some(s) = self.final_sample() {
             let species: Vec<String> = Species::ALL
@@ -261,12 +329,29 @@ fn sample(sim: &Simulation) -> EcologySample {
     let mut food = 0.0_f32;
     let mut settlements = 0usize;
     let mut farms = 0usize;
+    let mut institutional_buildings = 0usize;
     for t in &sim.civ.tribes {
         food += t.food_stock;
         if t.member_count >= 10 {
             settlements += 1;
         }
         farms += t.operational_buildings(BuildingKind::FarmPlot) as usize;
+        institutional_buildings += t
+            .buildings
+            .iter()
+            .filter(|b| {
+                b.construction_left <= 0.0
+                    && matches!(
+                        b.kind,
+                        BuildingKind::Barn
+                            | BuildingKind::Clinic
+                            | BuildingKind::Academy
+                            | BuildingKind::Workshop
+                            | BuildingKind::Lab
+                            | BuildingKind::Market
+                    )
+            })
+            .count();
     }
     let livestock_heads: u32 = sim.civ.agri.herds.iter().map(|h| h.head()).sum();
     let livestock_herds = sim.civ.agri.herds.len();
@@ -305,10 +390,60 @@ fn sample(sim: &Simulation) -> EcologySample {
         .map(|sp| species[sp.index()] as usize)
         .sum();
 
+    let mut inflation_max = 0.0_f32;
+    let mut inflation_sum = 0.0_f32;
+    let mut cpi_max = 0.0_f32;
+    let mut treasury_sum = 0.0_f32;
+    let mut tracked_tribes = 0usize;
+    for t in sim.civ.economy.tribes.values() {
+        inflation_max = inflation_max.max(t.inflation);
+        inflation_sum += t.inflation;
+        cpi_max = cpi_max.max(t.cpi);
+        treasury_sum += money_to_units(sim.civ.economy.ledger.balance(
+            crate::sim::economy::AccountId::Treasury(t.tribe_id),
+        ));
+        tracked_tribes += 1;
+    }
+    let inflation_mean = if tracked_tribes > 0 {
+        inflation_sum / tracked_tribes as f32
+    } else {
+        0.0
+    };
+    let money_supply = money_to_units(sim.civ.economy.ledger.total());
+    let econ_stats = sim.civ.economy.stats;
+    let active_wars = sim.conflict.wars.iter().filter(|w| w.active).count();
+    let longest_war_years = sim
+        .conflict
+        .wars
+        .iter()
+        .filter(|w| w.active)
+        .map(|w| (sim.years() - w.started_year).max(0.0))
+        .fold(0.0_f64, f64::max);
+    let faith_movements = sim.civ.faith.movements.len();
+    let faith_adherents = sim
+        .civ
+        .faith
+        .movements
+        .iter()
+        .map(|m| m.adherent_count())
+        .sum();
+    let faith_identity_max = sim
+        .civ
+        .faith
+        .tribes
+        .iter()
+        .map(|t| t.identity)
+        .fold(0.0_f32, f32::max);
+
     let mut non_finite = !food.is_finite()
         || !sim.elapsed_days.is_finite()
         || !sim.planet.total_biomass.is_finite()
-        || !livestock_health.is_finite();
+        || !livestock_health.is_finite()
+        || !inflation_max.is_finite()
+        || !inflation_mean.is_finite()
+        || !cpi_max.is_finite()
+        || !money_supply.is_finite()
+        || !longest_war_years.is_finite();
     non_finite |= sim.fauna.energy.iter().any(|v| !v.is_finite())
         || sim.fauna.health.iter().any(|v| !v.is_finite())
         || sim.fauna.x.iter().any(|v| !v.is_finite())
@@ -359,6 +494,27 @@ fn sample(sim: &Simulation) -> EcologySample {
         extinction_reboots: sim.beings.extinction_reboots,
         deaths: sim.beings.death_counts,
         biomass: sim.planet.total_biomass as f32,
+        inflation_max,
+        inflation_mean,
+        cpi_max,
+        money_supply,
+        treasuries: treasury_sum,
+        firms: sim.civ.economy.firms.len(),
+        bankruptcies: econ_stats.bankruptcies,
+        firm_defaults: econ_stats.loan_defaults,
+        active_wars,
+        wars_declared: sim.conflict.total_wars_declared,
+        peace_treaties: sim.conflict.total_peace_treaties,
+        combat_deaths: sim.conflict.total_combat_deaths,
+        longest_war_years,
+        faith_movements,
+        faith_festivals: sim.civ.faith.total_festivals,
+        faith_adherents,
+        faith_identity_max,
+        faith_founded: sim.civ.faith.total_movements,
+        institutional_buildings,
+        space_colonies: sim.space.colonies.len(),
+        launches: sim.space.total_launches,
         non_finite,
     }
 }
@@ -368,8 +524,34 @@ fn check_sample(s: &EcologySample, failures: &mut Vec<String>) {
     if s.non_finite {
         failures.push(format!("year {:.1}: non-finite world value", s.year));
     }
+    if s.humans > 0 && s.active_humans == 0 {
+        failures.push(format!(
+            "year {:.1}: {} humans alive but the LOD active set is empty",
+            s.year, s.humans
+        ));
+    }
     if s.food < 0.0 {
         failures.push(format!("year {:.1}: negative stored food {:.2}", s.year, s.food));
+    }
+    if s.money_supply < 0.0 {
+        failures.push(format!(
+            "year {:.1}: negative coin supply {:.2}",
+            s.year, s.money_supply
+        ));
+    }
+    if s.inflation_max > 4.0 {
+        failures.push(format!(
+            "year {:.1}: hyperinflation ({:.0}% annual, cpi {:.2})",
+            s.year,
+            s.inflation_max * 100.0,
+            s.cpi_max
+        ));
+    }
+    if s.longest_war_years > 5.0 {
+        failures.push(format!(
+            "year {:.1}: a war has been active for {:.1} years",
+            s.year, s.longest_war_years
+        ));
     }
     if s.livestock_heads > 0 && s.livestock_health < 0.0 {
         failures.push(format!(
@@ -472,6 +654,12 @@ pub fn run(config: &EcologyConfig) -> EcologyReport {
         if s.living_wild_species() == 0 {
             failures.push(format!("every wild species went extinct by year {:.1}", s.year));
         }
+        if config.years >= 50.0 && s.stable_institutions() == 0 {
+            failures.push(format!(
+                "no stable institution (civic building or faith movement) survived to year {:.1}",
+                s.year
+            ));
+        }
         if s.founder_rescues > 0 {
             failures.push(format!(
                 "wildlife founder rescue spawned {} animals (free spawn)",
@@ -489,6 +677,30 @@ pub fn run(config: &EcologyConfig) -> EcologyReport {
         }
         if s.livestock_heads == 0 {
             notes.push(format!("no livestock in year {:.1}", s.year));
+        }
+        if s.faith_movements == 0 && s.faith_founded > 0 {
+            notes.push(format!(
+                "every faith movement had ended by year {:.1} ({} were founded)",
+                s.year, s.faith_founded
+            ));
+        }
+        if s.deaths.unknown > 0 {
+            notes.push(format!(
+                "{} deaths with no physical cause by year {:.1}",
+                s.deaths.unknown, s.year
+            ));
+        }
+        if s.bankruptcies > 0 {
+            notes.push(format!(
+                "{} firm bankruptcies by year {:.1}",
+                s.bankruptcies, s.year
+            ));
+        }
+        if s.space_colonies > 0 {
+            notes.push(format!(
+                "{} space colonies and {} launches by year {:.1}",
+                s.space_colonies, s.launches, s.year
+            ));
         }
     }
 
@@ -559,16 +771,29 @@ mod tests {
         assert_eq!(a.frames, b.frames, "frame count diverged");
         for (x, y) in a.samples.iter().zip(b.samples.iter()) {
             assert_eq!(x.humans, y.humans, "human population is not deterministic");
+            assert_eq!(x.active_humans, y.active_humans, "active LOD set diverged");
             assert_eq!(x.livestock_heads, y.livestock_heads, "livestock diverged");
             assert_eq!(x.species, y.species, "wild species counts diverged");
             assert_eq!(x.human_births, y.human_births, "births diverged");
             assert_eq!(x.human_deaths, y.human_deaths, "deaths diverged");
+            assert_eq!(x.institutional_buildings, y.institutional_buildings);
+            assert_eq!(x.faith_movements, y.faith_movements);
+            assert_eq!(x.faith_founded, y.faith_founded);
+            assert_eq!(x.active_wars, y.active_wars);
+            assert_eq!(x.wars_declared, y.wars_declared);
+            assert_eq!(x.space_colonies, y.space_colonies);
+            assert_eq!(x.bankruptcies, y.bankruptcies);
             assert!(!x.non_finite && !y.non_finite, "non-finite value in short run");
         }
         for s in &a.samples {
             assert!(s.food.is_finite());
             assert!(s.livestock_health.is_finite());
             assert!(s.biomass.is_finite());
+            assert!(s.inflation_max.is_finite());
+            assert!(s.inflation_mean.is_finite());
+            assert!(s.cpi_max.is_finite());
+            assert!(s.money_supply.is_finite());
+            assert!(s.longest_war_years.is_finite());
             assert!(s.humans <= config.max_beings + sim_human_slack());
         }
     }
@@ -621,15 +846,17 @@ mod tests {
         );
     }
 
-    /// The acceptance sweep: three fixed seeds, 100 years each, with humans,
-    /// livestock and at least one wild species alive at the end. Ignored by
-    /// default because it is a multi-minute release test.
+    /// The acceptance sweep: three fixed seeds, 200 years each, with humans,
+    /// livestock, wildlife and at least one stable institution alive at the
+    /// end. Founder rescue and the extinction nursery stay off, so any rescue
+    /// is reported as a failure. Ignored by default because it is a
+    /// multi-minute release test.
     #[test]
-    #[ignore = "100-year ecology sweep; run with --ignored --nocapture"]
-    fn ecology_hundred_year_three_seeds() {
+    #[ignore = "200-year ecology sweep; run with --ignored --nocapture"]
+    fn ecology_two_hundred_year_three_seeds() {
         let seeds = [0x5CA7_1001, 0x5CA7_1002, 0x5CA7_1003];
         let results = run_seeds(
-            &EcologyConfig::new(0, 100.0)
+            &EcologyConfig::new(0, 200.0)
                 .max_beings(260)
                 .sample_every(10.0),
             &seeds,
@@ -641,7 +868,7 @@ mod tests {
             .collect();
         assert!(
             results.iter().filter(|(_, passed)| *passed).count() >= 3,
-            "fewer than three seeds kept humans, livestock and wildlife for 100 years"
+            "fewer than three seeds kept humans, livestock, wildlife and an institution for 200 years"
         );
         assert!(failures.is_empty(), "failing ecology seeds: {failures:?}");
     }
