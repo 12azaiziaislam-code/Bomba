@@ -6,6 +6,9 @@ Thumbs.db
 /artifacts/
 /dist/
 
+# Local release packages from scripts/release_package.ps1.
+/dist/
+
 *.log
 
 # Python bytecode from the tools/ helpers.

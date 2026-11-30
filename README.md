@@ -391,6 +391,11 @@ benchmarks. The GPU nightly is schedule/manual only and requires a self-hosted `
 
 For the full gameplay and progression reference, see [`docs/GAMEPLAY.md`](docs/GAMEPLAY.md).
 
+Tag pushes matching `v*` (and manual runs of the Release workflow) build, test
+and package a Windows zip with a SHA-256 checksum. See
+[`docs/RELEASE.md`](docs/RELEASE.md) for the release layout and
+`scripts/release_package.ps1` for the local equivalent.
+
 ## Project structure
 
 ```text

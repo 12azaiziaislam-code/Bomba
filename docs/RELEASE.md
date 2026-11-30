@@ -1,0 +1,92 @@
+# Release packaging
+
+Genesis 2D ships as a Windows x64 zip containing the executable, runtime data and
+documentation. Packaging is handled by the same script locally and in CI.
+
+## Tag release
+
+Push a tag that starts with `v`:
+
+```powershell
+git tag v0.1.0
+git push origin v0.1.0
+```
+
+[`.github/workflows/release.yml`](../.github/workflows/release.yml) then:
+
+1. builds `cargo build --release --locked` on `windows-latest`,
+2. runs the full `cargo test --release --locked -- --test-threads=1` suite,
+3. packages the zip and SHA-256 checksum with `scripts/release_package.ps1 -SkipBuild`,
+4. uploads the artifact and creates a GitHub Release with the zip, checksum and
+   generated release notes attached.
+
+`workflow_dispatch` runs the same build, test and artifact upload without
+creating a GitHub Release. Use it to validate packaging or to attach files
+manually.
+
+The workflow needs `contents: write` to publish releases. It uses a single job
+with a 120 minute timeout, and a manual run is never cancelled by a concurrent
+release build for the same ref.
+
+## Local package
+
+From the repository root:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts/release_package.ps1
+```
+
+The script reads the version from `Cargo.toml`, builds the release executable
+with the active `CARGO_TARGET_DIR` (or `target/`), and writes:
+
+```text
+dist/
+  Genesis2D-<version>-win64.zip
+  Genesis2D-<version>-win64.zip.sha256
+```
+
+The zip has one top-level folder:
+
+```text
+Genesis2D-<version>-win64/
+  genesis_sim.exe
+  README.md
+  LICENSE
+  assets/    # data pack, fonts and AI overrides
+  docs/      # architecture, modding, GPU and performance notes
+```
+
+`assets/data` is shipped because the loader checks it next to the executable
+before falling back to the embedded pack (see "Content modding" in the README).
+The embedded fonts still work if `assets/` is removed.
+
+Useful options:
+
+```powershell
+# Package an existing target\release\genesis_sim.exe without rebuilding
+powershell -ExecutionPolicy Bypass -File scripts/release_package.ps1 -SkipBuild
+
+# Write somewhere other than dist/
+powershell -ExecutionPolicy Bypass -File scripts/release_package.ps1 -OutDir out
+
+# Limit parallel build jobs
+powershell -ExecutionPolicy Bypass -File scripts/release_package.ps1 -Jobs 2
+```
+
+The script verifies required zip members, writes the checksum and prints the
+file size. It only overwrites its own output files in `dist/` and never deletes
+unrelated files. `dist/` is ignored by git.
+
+Verify a download on Windows:
+
+```powershell
+Get-FileHash .\Genesis2D-<version>-win64.zip -Algorithm SHA256
+Get-Content .\Genesis2D-<version>-win64.zip.sha256
+```
+
+## Related CI
+
+- `ci.yml` runs the release build and test suite on Windows and Linux for every
+  push and pull request.
+- `fast-ci.yml` runs the CPU-only checks and benchmark compile on Linux.
+- `gpu-nightly.yml` runs opt-in GPU benchmarks on a self-hosted runner.
