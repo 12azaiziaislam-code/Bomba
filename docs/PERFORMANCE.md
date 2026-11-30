@@ -165,36 +165,37 @@ Rayon is used for batchable work:
 The simulation does not spawn a persistent worker pool of its own; it uses Rayon's global pool.
 Single-threaded CI therefore measures a different performance profile from a normal desktop run.
 
-## Optional GPU compute
+## GPU compute and rendering
 
-The `gpu` Cargo feature compiles an optional wgpu backend:
+The shipped default feature set is `gpu` + `gpu-render`:
 
 ```powershell
-cargo build --release --features gpu
+cargo build --release              # wgpu rendering + GPU compute (default)
+cargo build --release --no-default-features   # CPU/OpenGL-only build
 ```
+
+The UI renders through wgpu (DX12 preferred on Windows) and asks for the high-performance adapter.
+Set `GENESIS_RENDERER=glow` to force the OpenGL path at runtime.
+
+The optional compute accelerator is enabled at startup when an adapter opens. The toggle is in the
+left rail under **PERFORMANCE > GPU TELEMETRY**. It accelerates one workload only: the batched
+nearest-context distance kernel in `src/sim/gpu.rs` used by language grounding.
 
 Design constraints:
 
-- **CPU is always compiled and always works.** Without the feature, the same API reports
-  `FeatureNotCompiled`.
-- **No startup probe.** `Simulation::new` never creates a device or enumerates adapters, so startup
-  cannot stall on a driver.
-- **Opt-in only.** A caller must invoke `Simulation::set_gpu_enabled(true)` (or the lower-level
-  `Accelerator::enable`).
-- **Bounded buffers.** One dispatch accepts at most **65,536 queries** and **4,096 entries**.
-  Larger batches fall back to the CPU kernel.
+- **CPU fallback always works.** Without an adapter, or without the `gpu` feature, the same API
+  serves the request from the CPU kernel.
+- **Bounded buffers.** One dispatch accepts at most **65,536 queries** and **262,144 entries**.
+  Larger batches fall back to the CPU kernel, and small batches stay on the CPU because dispatch
+  overhead dominates.
 - **Automatic fallback.** No adapter, initialisation failure, oversize batch, execution error or
   timeout returns the CPU result instead of panicking.
-- **Parity tested.** The GPU and CPU kernels are compared within a `1e-3` absolute tolerance.
+- **Parity tested.** The GPU and CPU kernels are compared within `1e-3` absolute tolerance.
 
-What it accelerates: the batched nearest-context problem from language grounding — one 8-axis
-context vector per query, compared against a shared set of context vectors. That is a regular
-`queries x entries` distance problem, unlike the branchy per-citizen neural forward pass.
-
-Current status: the accelerator is exposed through `Simulation::batch_context_matches` and
-`sim::gpu`; there is no in-game toggle and the default simulation does not route its private
-lexicon lookups through it. Treat it as an opt-in library facility, not a switch that speeds up the
-stock game today.
+What it accelerates is a regular `queries x entries` distance problem, unlike the branchy per-citizen
+neural forward pass. Live mind inference, evolution and perception are not routed through this
+kernel; their GPU paths are lab/benchmark code (`docs/GPU_100K.md`). Treat the live accelerator as a
+language-grounding facility, not a switch that speeds up every tick.
 
 ## Measuring performance
 

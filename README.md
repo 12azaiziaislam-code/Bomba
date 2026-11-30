@@ -5,24 +5,20 @@
 Genesis 2D is a native 2D simulation sandbox written in Rust with `egui`/`eframe`. It is not a
 scripted strategy campaign: a procedural Earth, its wildlife and a population of neural-network
 citizens are simulated continuously. Villages form, languages drift, institutions rise and fall,
-economies trade, wars break out, and — after a long technological climb — civilisations reach
-orbit and settle other worlds.
+economies trade, wars break out, and, after a long technological climb, civilisations reach orbit
+and settle other worlds.
 
 The project is a research-grade sandbox at version `0.1.0`. Simulation rules and save formats are
-still evolving; back up interesting `world.bin` checkpoints before updating.
+still evolving; back up interesting `world.bin` checkpoints before updating. This README describes
+the current release tree and prefers measured numbers over promises. Where a target is not met, it
+says so.
 
 ## Screenshots
 
-Screenshot files are intentionally left as placeholders in this repository. Add PNG captures under
-`docs/images/` using the names below; see [`docs/images/README.md`](docs/images/README.md).
-
-| Screen | Placeholder file |
-| --- | --- |
-| Main menu | `docs/images/main-menu.png` |
-| Solar system / orbital view | `docs/images/solar-system.png` |
-| Earth surface with villages and citizens | `docs/images/earth-surface.png` |
-| Inspector and language panel | `docs/images/inspector-language.png` |
-| Off-world colony surface | `docs/images/colony-surface.png` |
+No screenshot PNGs are committed to this repository yet. The recommended capture list and naming
+scheme live in [`docs/images/README.md`](docs/images/README.md). In short: `main-menu.png`,
+`solar-system.png`, `earth-surface.png`, `inspector-language.png` and `colony-surface.png` under
+`docs/images/`.
 
 ## What is simulated
 
@@ -36,69 +32,101 @@ Screenshot files are intentionally left as placeholders in this repository. Add 
   desertification pressure and weather episodes.
 - **Hazards and disease**: volcanoes, droughts, blizzards, meteor strikes, pathogen outbreaks and
   injuries. Disasters mutate the terrain and the population.
-- **2.5D relief rendering**, day/night shadows and three map overlays (biomes, temperature,
-  biomass).
+- **2.5D relief rendering**, day/night shadows, a continuous terrain tint and a strategic planet
+  map with eight toggleable layers.
 - A **multi-scale world hierarchy** above the home region, with streamed chunks, named landmarks
   and discovery records, plus a **3D-cell underground** of caves, ore veins, mines, supports and
   collapses.
 - **Procedural wildlife**: herbivores, pack predators, apex predators, birds and fish with
-  foraging, hunting, reproduction and population cycles.
+  foraging, hunting, reproduction, carrion and population cycles. Wildlife emotes and smooth
+  weather-ground response are presentation-only additions.
+- **Deterministic off-world surfaces**: 320 x 160 tile maps for every landable body, including
+  resources, hazards, landing sites and colony sites.
 
 ### Minds, language and society
 
 - **Neural citizen brains** with mutable topology, lifetime synaptic plasticity and reward-driven
-  learning.
+  learning. Both NEAT-style and recurrent (RNN) citizens coexist in the same world.
 - An **autonomy layer** above the reflex brain: learned goals (survive, learn, family, wealth,
-  status, explore), small plans, bounded memories of places/people/events, and emergent
-  aspirations.
+  status, explore), small plans, bounded memories of places/people/events, curiosity-driven
+  exploration and emergent aspirations.
 - **Invented proto-languages**: each citizen associates its own sound sequences with situations
   (food, predators, kin, hazards, technology, sickness). Nearby listeners ground heard sounds
   against their own state, so vocabulary spreads, drifts and can become shared.
-- A legacy **16-syllable diplomacy tracker** with word meanings, purity, use counts and a global
-  consensus score.
+- **Emergent grammar (save v16)**: learned word classes, semantic roles, word order, case markers
+  and listener parsing on top of the sound lexicon. The older 16-syllable diplomacy tracker is
+  still available as a coarse convergence measure.
+- **Schools and literacy**: real teachers, curriculum and literacy drive what a tribe can research
+  and record.
 - **Social policies** learned from outcomes, plus trade, gifts, teaching, offers, threats, war
   declarations, peace proposals, wills and other inter-tribe utterances.
+- **Mind portability and open-ended births**: live citizen minds can be exported/imported for
+  cross-world evaluation, and births carry novelty/MAP-Elites pressure.
 
-### Civilisation, economy and institutions
+### Civilisation, economy, politics and war
 
 - Groups of **eight or more humanoids settle organically** into villages with names, colours and
-  culture styles.
+  culture styles (**Timberland**, **Sunstone**, **Verdant**, **Highland**).
 - **Construction** of multi-tile homes, farms, barns, clinics, academies, workshops, markets, labs
   and launchpads, including construction stages, material delivery, upgrades and enterable
   building interiors.
 - An **institutional technology DAG** of 22 nodes across eight eras. Research requires real
-  schools, labs, workshops, literacy, materials and industrial capacity — a discovery bit or a UI
+  schools, labs, workshops, literacy, materials and industrial capacity; a discovery bit or a UI
   flag cannot complete a node.
 - **Physical knowledge**: books are written in a tribe's current sound language, stored on library
   shelves, copied, translated, stolen, burned or lost to decay. When the last copy and living
   memory disappear, knowledge can regress.
-- **Agriculture**: persistent fields with crops, growth stages, soil nutrients, moisture, pests,
+- **Agriculture**: persistent fields with crops, growth stages, soil nutrients, moisture, pests and
   rotation history; livestock herds with breeds, feed, disease and products; barns where grain
   spoils.
 - **Economy**: items, recipes, inventories, firms, markets, integer-cent money, taxes, trade
-  routes and caravans.
+  routes, caravans, dynamic prices and firm health.
 - **Infrastructure**: road, water, sewer, power, telecom and sea networks as explicit graphs with
   capacity, condition, maintenance and service coverage.
 - **Institutions and politics**: government tiers, elections, approval, laws, courts, police,
-  prisons, corruption, inequality, coups, revolutions and emergency rule.
+  prisons, corruption, inequality, coups, revolutions and emergency rule. Parties, legitimacy and
+  policy effects add depth.
+- **Culture and faith**: emergent beliefs, rites, festivals, artworks, priests, sacred sites and
+  faith movements with real adherents.
 - **Media and espionage**: settlement-owned print, radio, telephone, television and internet stacks
   that propagate stories, plus emergent agents who observe, steal books or copy techniques and may
   be accused.
-
-### War and space
-
-- **Conflict** is emergent: war pressure is computed from resource scarcity, fear, political
-  ambition, relative power, trust, treaties and deterrence. Wars bring raids, occupations,
+- **War**: war pressure is computed from resource scarcity, fear, political ambition, relative
+  power, trust, treaties and deterrence. Wars bring armies, battles, fronts, sieges, occupations,
   reparations, refugees, economic damage and famine pressure.
 - **Nuclear weapons** are a late-game capability gated by chemistry, rocketry, computing, labs and
   an arms industry. Their use is catastrophic and leaves persistent fallout and nuclear winter.
+
+### Space, colonies and terraforming
+
 - **Spaceflight** requires the complete institutional chain: Rocketry, Aerospace and Launch
   Infrastructure research, an operational launchpad, a university, workshops, crews, fuel, food,
-  materials and a surveyed landing site. The simulation's space programme then flies missions to
-  the Moon, Mars, the gas giants and other landable bodies.
-- **Colonies** track population, supplies, equipment, industry, biodomes and terraforming.
-  Off-world surfaces are real tile maps with resources, hazards, landing sites and animated
-  astronauts.
+  materials and a surveyed landing site. Missions can be planned and launched from the **COLONIES**
+  panel once those conditions are met.
+- **Mission kinds**: Lunar Outpost, Mars Colony, Belt Mining Rig, Orbital Habitat, Surface
+  Expedition and Supply Run.
+- **Ship design (save v18)**: ship classes, modules, mass/delta-v/life-support statistics,
+  blueprints, physical hulls, build orders and mission fit. A hull must be built before it can
+  launch.
+- **Colonies** track population, supplies, oxygen, water, food, fuel, parts, equipment, industry,
+  biodomes and landing quality. Industry is derived from equipment, derated by fuel/parts
+  shortages and lost with the population.
+- **Space events**: hazards, distress, rescue missions and a transient space-event log.
+- **Terraforming (save v17)**: per-body staged atmosphere, warming, water and biomass progress,
+  volatile stock and habitability effects. Progress comes only from working colonies, consumes
+  real volatiles and fuel power, and is gated by the previous physical stage.
+
+### Art and UI
+
+- A **procedural pixel-art pipeline** with nine packed atlas sheets, 5,947 manifest design entries
+  and 9,971 design slots. Current measured design coverage is **99.97%** (9,968 of 9,971 slots).
+- **Eight inspector tabs**: `CITIZEN`, `LEXICON`, `SOCIETY`, `TECH`, `SPACE`, `EVENTS`,
+  `CHRONICLE` and `SYSTEMS`.
+- **Strategic map** with biomes, rivers/lakes, roads/bridges, settlements, state borders, ore
+  deposits, hazards/weather and charted chunks.
+- **Technology DAG screen**, in-game **RESEARCH** lab panel, and a pixel **design editor**.
+- Display and accessibility settings: UI scale, font size, high contrast, colour-blind palettes
+  and reduced motion.
 
 ## Build and run (Windows)
 
@@ -108,7 +136,8 @@ Screenshot files are intentionally left as placeholders in this repository. Add 
 - [Rust](https://rustup.rs/) stable using the MSVC toolchain (the default on Windows; check with
   `rustup show`).
 - Visual Studio Build Tools with the "Desktop development with C++" workload.
-- A GPU/driver capable of OpenGL (the default renderer is `eframe`/`glow`).
+- A GPU/driver capable of DirectX 12 (the default build uses `eframe`/`wgpu`) or OpenGL (the
+  runtime glow fallback).
 
 ### Commands
 
@@ -119,7 +148,7 @@ cargo run --release
 ```
 
 The executable is written to `target\release\genesis_sim.exe`. The first build downloads and
-compiles dependencies, so it takes noticeably longer than subsequent builds.
+compiles dependencies, including wgpu, so it takes noticeably longer than subsequent builds.
 
 For a development build with faster compile times:
 
@@ -127,18 +156,48 @@ For a development build with faster compile times:
 cargo run
 ```
 
-To compile the optional wgpu compute backend (CPU remains the default and always works):
+The default feature set is `gpu` + `gpu-render`: the UI renders through wgpu (DX12 preferred on
+Windows) and the optional compute accelerator is enabled at startup when an adapter is available.
+Useful variants:
 
 ```powershell
-cargo build --release --features gpu
-```
+# Force the OpenGL renderer
+$env:GENESIS_RENDERER = "glow"
+cargo run --release
 
-The GPU path is opt-in at the library level (`Simulation::set_gpu_enabled(true)`) and is never
-initialised during startup. There is currently no in-game GPU toggle; the simulation uses the
-deterministic CPU kernels unless an embedding caller explicitly enables it.
+# Build without wgpu rendering or GPU compute (CPU/OpenGL only)
+cargo build --release --no-default-features
+```
 
 The application also builds on Linux; the CI workflow installs the required Wayland/X11/OpenGL
 development packages. macOS is not covered by CI but uses the same `eframe` stack.
+
+### GPU notes
+
+- GPU compute is an accelerator for one workload only: the batched nearest-context distance kernel
+  used by language grounding. It is not a general neural-network or rendering backend.
+- The default runtime enables it if an adapter opens; otherwise the game continues on the CPU with
+  no simulation change. Adapter detection is bounded and cached, and failures fall back instead of
+  panicking.
+- The toggle is in the left rail under **PERFORMANCE > GPU TELEMETRY**. The top bar shows a
+  `GPU ACTIVE` / `GPU READY` / `CPU FALLBACK` chip.
+- Current bounded batch: 65,536 queries and 262,144 entries per dispatch; parity with the CPU
+  reference is tested within `1e-3`. Small batches stay on the CPU.
+- The lab-scale 100k-agent GPU benchmarks are separate from the live tick. See
+  [`docs/GPU.md`](docs/GPU.md) and [`docs/GPU_100K.md`](docs/GPU_100K.md).
+
+### Performance expectations
+
+60 FPS is a target, not a guarantee. The published measurements are:
+
+| Workload | Result |
+| --- | --- |
+| 2,500 fully active citizens | 14.49 ms median simulation, **48.8 estimated FPS** with a 6 ms draw budget; 10 ms target not met. |
+| 10,000 total citizens, capped at 1,600 active citizens and 800 active animals | 13.23-13.49 ms across-seed median, **51-52 estimated FPS**; slowest seed 15.5-16.3 ms, borderline against 16 ms. |
+
+The 6 ms draw budget in those benchmarks is an assumption, not a measured render time. See
+[`docs/PERFORMANCE.md`](docs/PERFORMANCE.md), [`docs/PERF_2500.md`](docs/PERF_2500.md) and
+[`docs/PERF_10K.md`](docs/PERF_10K.md).
 
 ## Controls
 
@@ -146,52 +205,30 @@ development packages. macOS is not covered by CI but uses the same `eframe` stac
 
 | Input | Action |
 | --- | --- |
-| `Enter` | Start a new world with the current seed |
-| `C` | Continue the existing `world.bin` checkpoint (when present) |
-| `S` | Open/close world settings |
-| `Esc` | Close settings |
-
-The settings panel edits the world seed, initial population cap, starting speed and default visual
-layers. Settings are stored automatically.
+| `Enter` | Start a new world with the current seed (does not load saved brains). |
+| `C` | Continue the existing checkpoint or learned state (when present). |
+| `L` | Open/close the save archive. |
+| `S` | Open/close world settings. |
+| `D` | Open/close the design editor. |
+| `Esc` | Close settings or the save archive. |
 
 ### In game
 
 | Input | Action |
 | --- | --- |
-| `Space` | Pause / resume the simulation |
-| Left-drag | Pan the current view |
-| Mouse wheel | Zoom in/out at the cursor |
-| Left-click | Inspect a citizen, animal, building, village or map tile |
+| `Space` | Pause / resume the simulation. |
+| `F1` | Open/close display, accessibility and keybinding settings. |
+| Left-drag | Pan the current view. |
+| Mouse wheel | Zoom in/out at the cursor. |
+| Left-click | Inspect a citizen, building, village, animal or map tile. |
 
-The top bar provides:
+The top bar exposes the view tabs (`SOLAR`, `EARTH`, `COLONIES`, `MAP`, `TECH`, `RESEARCH`), the
+`SURFACES` menu, `LAYERS`, zoom buttons and the `WARP` presets. The left rail holds the camera
+shortcuts, disaster/spawn sandbox controls, population ceilings, layer toggles and the GPU
+telemetry section. The right inspector holds the eight tabs listed above.
 
-- **PAUSE / RESUME** and **MENU** (saves the world and returns to the menu).
-- **SOLAR**, **EARTH** and **SURFACES** view tabs. `SURFACES` lists non-Earth bodies with landable
-  surfaces.
-- **LAYERS**: biome/temperature/biomass overlay, villages/buildings, speech and vision, 2.5D
-  relief, and the day/night cycle.
-- **WARP**: `1x`, `10x`, `50x`, `250x`, `1000x`, `5000x`, `25000x`. These are simulation-time
-  multipliers; `1x` equals **0.2 simulated days per real second**, and `25000x` equals 5000
-  simulated days per real second. The engine automatically reduces effective work under CPU
-  pressure, so the selected multiplier remains a target rather than a guarantee.
-
-The left telemetry rail has camera shortcuts (**Smartest Citizen**, **Zoom Village**, **Deep Zoom
-Interior**), disaster and spawning sandbox controls, population ceilings, layer toggles, a live LOD
-readout, and **New Earth Seed**.
-
-The right **SCIENTIFIC INSPECTOR** is the main reading surface:
-
-| Tab | What it shows |
-| --- | --- |
-| `CITIZEN` | Selected building, citizen, animal or tile. Citizen dossiers include needs, personality, goals, skills, health, family and biography; building dossiers include construction, stockpiles, rooms and occupants; tile readout includes biome, temperature, ore, elevation, moisture, biomass and 2.5D relief. |
-| `LEXICON` | Proto-language size, invented vs. learned sounds, silent lexicons, and the legacy 16-syllable dictionary with meaning, purity and usage. |
-| `SOCIETY` | Village list, era, government, policy, leader/approval, taxes and election timer, stocks, technology progress, buildings, agriculture, media, libraries/books, public events, covert networks, diplomacy, war and language statistics. |
-| `SPACE` | Launch count, colonies, off-world population, ships in transit and the space chronicle. |
-| `EVENTS` | World event and civilisation logs. |
-
-Clicking the map with nothing selected focuses the tile readout. At high zoom the renderer switches
-from aggregate settlement markers to individual sprites and finally to building cutaways with rooms
-and occupants.
+See [`docs/CONTROLS.md`](docs/CONTROLS.md) for the complete, source-verified control reference,
+including the strategic map, technology tree, space panel and save archive.
 
 ## Saving and save location
 
@@ -207,45 +244,79 @@ Files:
 
 | File | Contents |
 | --- | --- |
-| `world.bin` | Full dynamic world checkpoint: time, planet layers, beings, fauna, civilisation, economy, conflict, space, climate, knowledge, autonomy, infrastructure, agriculture and underground state. Static terrain, solar-body definitions and off-world maps are regenerated from the seed. |
+| `world.bin` | Full dynamic world checkpoint: time, planet layers, beings, fauna, civilisation, economy, conflict, space, climate, knowledge, autonomy, infrastructure, agriculture, underground state, terraforming and shipyard state. Static terrain, solar-body definitions and off-world maps are regenerated from the seed. |
 | `learning.bin` | Versioned learning checkpoint: citizen brains, social policies, social word maps, private proto-lexicons and last heard/spoken sounds. |
-| `settings.ini` | Hand-editable menu settings (seed, population cap, starting speed, layer defaults). |
+| `settings.ini` | Hand-editable menu settings (seed, population cap, starting speed, layer defaults, display/accessibility options). |
+| `saves\<id>.gsv` | A named full-world save from the save archive. |
+| `saves\<id>.meta` | Compact metadata for fast archive listing; it is validated against the `.gsv` size. |
 
 The learning checkpoint is saved every 60 seconds while playing. The full world is saved when you
-press **MENU** and when the application exits normally. **Continue** loads `world.bin` when it
-exists; **New World** starts a clean world without inheriting saved brains. Deleting `world.bin`
-therefore removes the resumed civilisation, while deleting `learning.bin` clears learned minds on the
-next start.
+press **MENU**, when you use the top-bar save/load buttons, and when the application exits
+normally. **Continue** loads `world.bin` when it exists; **New World** starts a clean world without
+inheriting saved brains. The save archive (`saves\`) holds named slots that can be created,
+overwritten, loaded and deleted independently of the rolling checkpoint.
 
-World checkpoints use format `GENWRLD1` version 8 in this tree (a separate save-health
-wave raises it to version 9) and remain readable back to version 1. Learning
-checkpoints use `GENLRN02` version 3 and remain readable back to version 2. See
-[`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) for migration details.
+### Save compatibility (v1 to v18)
+
+The full-world format uses magic `GENWRLD1`. The current writer is **version 18** and the reader
+accepts **v1 through v18**. Loading is migration-aware: the static world is rebuilt from the saved
+seed, then the dynamic sections are streamed into it and derived state is rebuilt.
+
+| Version | Main addition |
+| --- | --- |
+| 1 | Base world, planet, fauna, beings and civilisation. |
+| 2 | Per-being proto-language lexicons and last heard/spoken sounds. |
+| 3 | Multi-tile buildings: footprints, rooms, stockpiles. |
+| 4 | Economy accounts, institutions and the conflict/war layer. |
+| 5 | Institutional technology DAG per tribe; prison counts in polities. |
+| 6 | Planetary surface maps, generic per-body structures, ship cargo and colony equipment/knowledge. |
+| 7 | Climate episodes and the physical library/book knowledge layer. |
+| 8 | Per-tile road surface class, autonomy minds, infrastructure graph, agriculture and underground mining. |
+| 9 | Health/injuries, bridge/ford crossings, persisted grammar evidence, citizen belief books, kinship, culture, society/classes, formal law, deeper wildlife ecology and colony anchor kinds. |
+| 10 | Remnant ledger, aftermath chronicle and active courtship pairs. |
+| 11 | Optional deep recurrent (RNN) brain per citizen. |
+| 12 | Heritable mutation-rate gene. |
+| 13 | Per-colony oxygen/water/food/fuel/parts stocks and surveyed landing quality. |
+| 14 | Mint auditing, market depth, firm bottlenecks, trade-route risk, war formations/fronts/sieges/peace terms and faith movements. |
+| 15 | Lossless packed planet layers (smaller file, faster load; v1-v14 raw layers still readable). |
+| 16 | Persisted semantic roles, role order, case markers and listener parse counters. |
+| 17 | Per-body multi-stage terraforming state. |
+| 18 | Ship blueprints, physical hulls, build orders and per-ship design links; combined terraforming + shipyard format. |
+
+The committed tests exercise representative migrations and round-trips (v2, v7-v16, the v15
+bit-exact packed-layer path, and current v18 terraforming/shipyard state). Corrupt,
+truncated and future-version files are rejected with an `io::Error` instead of panicking. Version
+1 is accepted by the reader range but has no dedicated committed test fixture. See
+[`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) and [`docs/SAVE_BENCH.md`](docs/SAVE_BENCH.md).
+
+Learning checkpoints use magic `GENLRN02`, writer version **4**, minimum readable version **2**.
+Version 2 files load with empty proto-lexicons; version 4 adds the recurrent brain state.
 
 ## Content modding
 
-Game content tables live in `assets/data/*.json` and are loaded and validated by `src/sim/defs.rs`.
-Some behaviour remains in Rust — most notably the institutional technology DAG and the enum-driven
-crop, animal and biome types — as described in the modding guide. The pack contains seven files:
-`goods.json`, `recipes.json`, `buildings.json`, `tech.json`, `crops.json`, `animals.json` and
-`biomes.json`.
+Game content tables live in `assets/data/*.json` and are loaded and validated by
+`src/sim/defs.rs`. Some behaviour remains in Rust, most notably the institutional technology DAG
+and the enum-driven crop, animal and biome types, as described in the modding guide. The pack
+contains seven files: `goods.json`, `recipes.json`, `buildings.json`, `tech.json`, `crops.json`,
+`animals.json` and `biomes.json`.
 
 At runtime the loader searches, in order:
 
-1. `$GENESIS_DATA_DIR` / `%GENESIS_DATA_DIR%` — a directory containing all seven files.
+1. `$GENESIS_DATA_DIR` / `%GENESIS_DATA_DIR%`: a directory containing all seven files.
 2. `assets/data` relative to the current working directory.
 3. `assets/data` next to the executable.
 4. The copy embedded into the binary at compile time.
 
-A mutable pack found at runtime is used without recompiling; edit the files and restart the game.
-If the game falls back to the embedded pack, rebuild once to bake in the changes. A pack is
-all-or-nothing: all seven files must be present and valid, or loading fails with a precise error
-list.
+The CLI also accepts `--mods <dir>` (or `GENESIS_MODS_DIR`) for the mod-pack path, and
+`--content-report` prints a validation report without starting the UI. A mutable pack found at
+runtime is used without recompiling; edit the files and restart the game. If the game falls back
+to the embedded pack, rebuild once to bake in the changes. A pack is all-or-nothing: all seven
+files must be present and valid, or loading fails with a precise error list.
 
 See [`docs/MODDING.md`](docs/MODDING.md) and [`assets/data/README.md`](assets/data/README.md) for
 the schema, validation rules and current limitations.
 
-## Testing
+## Testing and CI
 
 ```powershell
 # Recommended: long simulation tests run without competing for CPU
@@ -254,6 +325,9 @@ cargo test --release -- --test-threads=1
 # Content loader and validator tests
 cargo test --release defs
 
+# Save/load migrations and round-trips
+cargo test --release save_ -- --test-threads=1
+
 # Compile-only check of the binary
 cargo check --release
 
@@ -261,51 +335,69 @@ cargo check --release
 cargo test --release visual_regression -- --test-threads=1
 ```
 
-Visual changes to pixel art are caught by stored SHA-256 digests in
-`tests/golden_art.txt`. See [docs/ART_REGRESSION.md](docs/ART_REGRESSION.md) and
-`scripts/art_regression.ps1` (`-Update` refreshes the goldens after an
-intentional change).
+Convenience scripts:
 
-The suite exercises procedural generation, ecosystem balance, neural learning, language
-compositionality, civilisation formation, the technology/prerequisite chain, spaceflight,
-save/load round-trips and scenario invariants. Several tests are deliberately long-running
-simulation scenarios; single-threaded execution keeps their timing measurements meaningful.
+| Script | Purpose |
+| --- | --- |
+| `scripts\test-fast.ps1` | Fast `testfast` profile test run (use `-Full` for the release profile). |
+| `scripts\art_regression.ps1` | Golden-hash art check; `-Update` refreshes goldens after an intentional change. |
+| `scripts\design_coverage.ps1` | Regenerates and validates `docs\DESIGN_COVERAGE.md`. |
+| `scripts\save_bench.ps1` | Legacy v12 save benchmark (the v15 command is documented in `docs\SAVE_BENCH.md`). |
+| `scripts\perf_2500.ps1` | Ignored 2,500-citizen frame benchmark. |
+| `scripts\perf_10k.ps1` | Ignored 10,000-total-citizen benchmark. |
+| `scripts\test-gpu.ps1` | GPU parity tests; `-Bench` adds the ignored GPU benchmark. |
 
-On a memory-constrained machine, the large release test binary can exhaust LLVM. CI raises codegen
-units for the test build; the same workaround can be used locally:
+Visual changes to pixel art are caught by stored SHA-256 digests in `tests/golden_art.txt`. See
+[`docs/ART_REGRESSION.md`](docs/ART_REGRESSION.md) and [`docs/DESIGN_COVERAGE.md`](docs/DESIGN_COVERAGE.md).
 
-```powershell
-$env:CARGO_PROFILE_RELEASE_CODEGEN_UNITS = "16"
-cargo test --release --locked -- --test-threads=1
-```
+CI is split across [`.github/workflows/ci.yml`](.github/workflows/ci.yml),
+`.github/workflows/fast-ci.yml` and `.github/workflows/gpu-nightly.yml`. The main workflow runs on
+`windows-latest` and `ubuntu-latest`: release check, release tests single-threaded, and a
+non-blocking formatting check. The fast workflow is CPU-only and also compiles the GPU feature and
+benchmarks. The GPU nightly is schedule/manual only and requires a self-hosted `gpu` runner.
 
-Formatting is advisory in CI and currently does not block merges:
+## Honest limitations and current gaps
 
-```powershell
-cargo fmt --all -- --check
-```
+- **60 FPS is not guaranteed.** The published 2,500-active-citizen run is 14.49 ms median
+  simulation time (about 48.8 estimated FPS) and the 10k-total run is about 51-52 estimated FPS at
+  its across-seed median. See the performance section above.
+- **Three design slots have no dedicated art.** The three Stone & Fire hat slots are deliberately
+  bare-headed: `humanoid_hat` returns `None` and the renderer draws hair. Coverage is 99.97%, not
+  100%.
+- **External PNG import is a sample, not a production pipeline.** `assets/ai/imported.json`
+  records three importer fixtures/overrides (`animal/deer`, one hearth and
+  `ui/view/solar_system`). It is not a 5,000-image production import and does not change the
+  manifest.
+- **GPU compute only accelerates language grounding.** The live tick does not route batched mind
+  inference, evolution or perception through the GPU; those are lab/benchmark paths. The 100k GPU
+  numbers are not end-to-end simulation tick times.
+- **The saved-world benchmark page is partly historical.** `docs/SAVE_BENCH.md` leads with v15
+  packing numbers and keeps v12 as a baseline. `scripts\save_bench.ps1` still targets the v12
+  ignored benchmark. Use the v15 command in that document for current save measurements.
+- **No installer is present in this tree.** The release roadmap lists packaging/installer work,
+  but this checkout has no installer script. A release candidate must package the executable and
+  data explicitly, or wait for the parallel installer work to land.
+- **The last published audit predates this tree.** [`docs/CURRENT_GAPS.md`](docs/CURRENT_GAPS.md)
+  records a full-suite run and coverage figures from an earlier commit. Some numbers there (save
+  v12, 98.47% design coverage, older tab counts) are superseded by this README and
+  [`docs/DESIGN_COVERAGE.md`](docs/DESIGN_COVERAGE.md). The release gate is
+  [`docs/RELEASE_CHECKLIST.md`](docs/RELEASE_CHECKLIST.md), not that historical snapshot.
+- **Climate is deliberately capped.** Weather advances at most one simulated day per rendered
+  advance, so at extreme warp the climate layer lags the calendar. This is documented bounded work,
+  not hidden.
 
-## CI
-
-[`.github/workflows/ci.yml`](.github/workflows/ci.yml) runs on pushes and pull requests against
-`windows-latest` and `ubuntu-latest`:
-
-- `cargo check --release --locked`
-- `cargo test --release --locked -- --test-threads=1` (thin LTO kept, with higher codegen units,
-  debug info disabled and two build jobs to keep LLVM within runner memory)
-- `cargo fmt --all -- --check` on Linux, marked non-blocking
-- Rust dependency caching via `Swatinem/rust-cache`
+For the full gameplay and progression reference, see [`docs/GAMEPLAY.md`](docs/GAMEPLAY.md).
 
 ## Project structure
 
 ```text
 src/
-  main.rs              application entry point and window setup
+  main.rs              application entry point, renderer selection, content CLI
   sim/
     mod.rs             Simulation orchestrator and frame pipeline
     solar_system.rs    orbital bodies and seasons
     planet.rs          procedural home world, biomes, overlays
-    planetary_map.rs   procedural off-world surfaces
+    planetary_map.rs   deterministic off-world surfaces
     terrain_25d.rs     2.5D relief shading data
     world_map.rs       multi-scale chunk hierarchy and landmarks
     weather.rs         climate, rainfall, soil, wildfire
@@ -314,57 +406,60 @@ src/
     fauna.rs           wildlife agents and population dynamics
     beings.rs          neural citizens, genomes, health, LOD
     brain.rs           neural network topology and plasticity
-    autonomy.rs        goals, plans and bounded memory
-    language.rs        legacy syllable lexicon
+    rnn_brain.rs       recurrent brain state and export
+    autonomy.rs        goals, plans, memories
+    language.rs        grammar, lexicon and parsing
     proto_language.rs  invented sound sequences and grounding
     social.rs          tribe languages, concepts and speech acts
+    schools.rs         teachers, curriculum and literacy
     cohorts.rs         regional statistical LOD
     civilization.rs    tribes, construction, technology, politics
     agriculture.rs     fields, crops, livestock, barns
     economy.rs         items, firms, markets, money, trade
     infrastructure.rs  road/utility/transport graphs
     knowledge.rs       physical books, libraries, translation
-    innovation.rs      experiments and invention
     institutions.rs    regimes, laws, corruption, revolutions
     media.rs           settlement communication stacks
     espionage.rs       agents, theft, accusations
+    culture.rs         beliefs, rites, festivals and art
+    faith.rs           emergent faith movements
     tech.rs            authoritative 22-node technology DAG
-    prerequisites.rs   government/institution/structure gates
     conflict.rs        war pressure, diplomacy, nuclear weapons
     space.rs           launches, colonies, terraforming
-    injury.rs          wounds, distress and massacres
-    dossier.rs         narrative dossier helpers
-    defs.rs            data-driven content pack loader/validator
+    ships.rs           ship classes, modules, hulls, build orders
+    space_events.rs    hazards, distress and rescue log
+    save_slots.rs      named save archive
+    world_save.rs      versioned full-world checkpoint
     persistence.rs     learning checkpoint format
-    world_save.rs      versioned full-world checkpoint format
-    gpu.rs             optional wgpu batch accelerator
-    scenario_checks.rs test-only scenario invariants
   ui/
     mod.rs             application shell, views, inspector tabs
     render_world.rs    world rendering and agent LOD
+    left_panel.rs      telemetry rail and sandbox controls
     inspector_panels.rs citizen/fauna dossier panels
+    space_panel.rs     space programme, shipyard and colonies
+    map_screen.rs      strategic planet map
+    tech_tree.rs       institutional technology DAG screen
     pixel_sprites.rs   procedural pixel-art atlas
-    outfit_variants.rs clothing and appearance variants
-    theme.rs           colours, fonts, widget styles
+    settings_panel.rs  accessibility settings and keybindings
     menu.rs            persistent menu settings
-    arabic.rs          Arabic text shaping helper
 assets/
   data/                content pack (seven JSON files + schema notes)
   fonts/               bundled fonts and licence texts
 docs/
+  CONTROLS.md          complete source-verified control reference
   ARCHITECTURE.md      simulation loop, modules, save versioning
   GAMEPLAY.md          player guide and progression reference
   MODDING.md           content-pack format and limitations
-  PERFORMANCE.md       LOD, cohorts and GPU notes
-.github/workflows/
-  ci.yml               Windows/Linux build and test CI
+  PERFORMANCE.md       LOD, cohorts and performance notes
+  RELEASE_CHECKLIST.md pre-tag verification and packaging steps
+CHANGELOG.md           recent batches and measured changes
 ```
 
 ## License and third-party assets
 
 Project source is released under the [MIT License](LICENSE).
 
-The `Silkscreen` and Noto Emoji font files are distributed under the SIL Open Font License; their
+The `Silkscreen` and `Noto Emoji` font files are distributed under the SIL Open Font License; their
 original licence texts are in `assets/fonts/OFL-Silkscreen.txt` and
 `assets/fonts/OFL-NotoEmoji.txt`. `ArabicUI.ttf` is bundled for Arabic glyph coverage; consult its
 source/embedded metadata for redistribution terms. Third-party Rust crates keep their own licences

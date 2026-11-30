@@ -1,0 +1,114 @@
+# Changelog
+
+Reverse-chronological notes for the recent development batches. Entries describe what is present in
+this tree and cite measured values where they exist; they are not a promise of future work. The
+project version remains `0.1.0` and has no release tag yet.
+
+## Batch 18 - space, terraforming and shipyards (2026-11-30)
+
+### Space bodies and landing maps
+
+- Deterministic per-body surfaces and landing maps for every destination except the Sun. The space
+  panel previews body class, habitability, gravity, temperature, colony count, resource and hazard
+  overlays, and landing-site quality.
+- Expanded space programme UI: travel windows, crew and package readouts, arrival risk, explicit
+  launch blockers and the space chronicle.
+- A map/space visual pass adds coasts, forests, village roofs, planetary rings and planet albedo.
+
+### Space events
+
+- Deep-space hazards, distress and rescue events with damage, cargo/crew loss, rescue cost and a
+  bounded event log. The event log is transient session state: older saves load with a clean,
+  deterministic event log.
+
+### Terraforming (save v17)
+
+- Per-body multi-stage terraforming state: atmosphere, warming, water, biomass, volatile stock,
+  trends and derived habitability/hazard effects.
+- Progress comes only from working colonies on a terraformable body, consumes real volatile stock
+  and fuel power, and is gated by the previous physical stage.
+
+### Ships and colony industry (save v18)
+
+- Ship classes, modules, mass/delta-v/life-support statistics, blueprints, physical hulls, build
+  orders and mission fit. Construction pays the full module cost up front; only a finished hull can
+  launch.
+- Colony industry is derived from equipment, derated by fuel and parts shortages, and lost when the
+  population reaches zero. Mining outposts report ore yield and lifetime extraction.
+- Save format v18 combines the terraforming tail (v17) and the shipyard tail. A v17 file has only
+  the terraforming tail, so its shipyard starts empty on load.
+
+### Visual and test fixes
+
+- Continuous terrain tint instead of a visible tint grid.
+- Smooth weather-ground response (wetness, snow, drought tint and flood puddles) painted before
+  actors.
+- Wildlife reaction emotes added to the packed sprite path.
+- SpaceShip test fixtures now carry design and hull ids.
+
+## Batch 17 - language, schools, curiosity and live minds (2026-11-30)
+
+### Emergent grammar (save v16)
+
+- Learned semantic roles, role order, case markers and listener parse counters on top of the sound
+  lexicon.
+- Grammar evidence is persisted in save v16. Older saves load with the prior lexicon behavior and
+  re-learn roles from live speech.
+
+### Schools, teachers and literacy
+
+- Real teachers, curriculum and literacy in `src/sim/schools.rs`, wired into citizen and
+  civilisation ticks.
+- Literacy and school capacity now gate research and book use rather than acting as a UI flag.
+
+### Curiosity and emergent goals
+
+- Learning-progress tracking, exploration pressure and curiosity-driven goals in the autonomy
+  layer and citizen brain.
+- Inspector and left-rail readouts expose the live curiosity state.
+
+### Open-ended births and mind portability
+
+- Live births carry novelty and MAP-Elites pressure through `src/sim/openended.rs`.
+- Live citizen minds can be exported, imported and evaluated across worlds through
+  `src/live_mind.rs`.
+- UI fixes for the far-zoom territory disc and inspector text overflow.
+
+## Batch 16 - scale, GPU benchmarks and save compaction (2026-11-30)
+
+### 10k live-population benchmark
+
+- Added `src/sim/perf_10k.rs` and `scripts/perf_10k.ps1`: a real 10,000-total-citizen world with
+  hard caps of 1,600 fully simulated citizens and 800 fully simulated animals; the rest remain in
+  regional cohorts.
+- Measured across seeds 1, 42 and 2026: **13.23-13.49 ms across-seed median simulation time**,
+  **51-52 estimated FPS** at the benchmark's 6 ms draw assumption. The slowest seed measured
+  15.5-16.3 ms, so the 16 ms target is borderline rather than guaranteed.
+- Deterministic active/dormant partitioning, active-only cognition work and cheaper wake scans were
+  added without changing the default unlimited-camera LOD for normal play.
+
+### GPU 100k and 10k batched benchmarks
+
+- `src/gpu_mind.rs`, `src/gpu_evolution.rs`, `src/lab_gpu.rs` and `src/lab_scale.rs` gained bounded
+  100k-agent chunking and benchmark coverage.
+- On an RTX 3070 Laptop GPU (DX12): 100k-agent mind inference measured 25.72-35.87 ms CPU versus
+  11.54-14.38 ms GPU (**2.11-2.58x**); mutation measured 105.25-118.36 ms versus
+  53.52-68.96 ms (**1.63-2.12x**) in the lab bridge.
+- The 10,000-agent mind-inference case measured 2.53-3.66 ms CPU versus 0.99-2.36 ms GPU
+  (**1.48-2.70x**). The GPU loses below roughly 1k-2k agents because upload/dispatch/readback
+  dominate. These are lab paths, not live simulation tick times.
+
+### Save format v15
+
+- The v15 checkpoint packs the nine dynamic `f32` planet layers and three `u8` road layers with
+  lossless delta/RLE/PackBits encoding. Every planet bit and persisted field round-trips exactly.
+- At 2,500 citizens: **35.5% smaller** (50.51 MB to 32.60 MB) and **12.2% faster to load**
+  (229.44 ms to 201.36 ms). Save time rose from 71.87 ms to 96.63 ms because the writer tests the
+  encodings per layer.
+- v1-v14 keep the raw layer layout and load unchanged; v15 reload is byte-identical.
+
+### Stability and memory
+
+- 200-year multi-seed stability run with economy, war and faith.
+- 100k lab memory budget and allocation audit.
+- Post-merge test and golden-art stabilization.
