@@ -42,6 +42,7 @@ pub mod remnants;
 pub mod rnn_brain;
 pub mod save_slots;
 pub mod schools;
+pub mod ships;
 pub mod social;
 pub mod society;
 pub mod solar_system;

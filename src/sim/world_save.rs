@@ -136,6 +136,9 @@ use crate::sim::space::{
     ColonyKind, ColonyStatus, EarthLiftoff, MissionKind, OffworldBldKind, OffworldBuilding,
     OffworldColonist, SpaceColony, SpaceShip, MIN_COLONY_EQUIPMENT, MIN_COLONY_SUPPLIES,
 };
+use crate::sim::ships::{
+    BuildOrder, HullStatus, ModuleKind, ShipClass, ShipDesign, ShipHull, ShipYard,
+};
 use crate::sim::tech::{TechId, TechState};
 use crate::sim::underground::{
     Cell, CellKind, CellPos, MineEntrance, OreKind, RegionRestore, LEVELS, MAX_ENTRANCES, MAX_FACE,
@@ -196,8 +199,9 @@ pub const WORLD_MAGIC: &[u8; 8] = b"GENWRLD1";
 /// fronts, sieges and peace terms, and appends emergent faith movements with
 /// their real adherents after the courtship tail. Older files start with no
 /// movements and no invented believers. v15 packs the dynamic planet layers
-/// losslessly; v1-v14 keep the raw layer layout and load unchanged.
-pub const WORLD_VERSION: u16 = 16;
+/// losslessly; v1-v14 keep the raw layer layout and load unchanged. v17 adds
+/// ship blueprints, physical hulls, build orders and per-ship design links.
+pub const WORLD_VERSION: u16 = 17;
 /// First version whose planet dynamic layers use the packed payload. v15 is a
 /// compatible superset: v1-v14 keep the plain `u32 count + raw elements` rows,
 /// and the packed rows reconstruct the identical `f32` bits on load.
@@ -215,6 +219,8 @@ const TECH_STATE_VERSION: u16 = 5;
 /// First version with generic planetary surfaces, ship cargo and colony
 /// equipment/knowledge fields.
 const SPACE_EXTENDED_VERSION: u16 = 6;
+/// Ship blueprints, physical hulls, build orders and per-ship design links.
+const SHIP_DESIGN_VERSION: u16 = 17;
 /// First version whose polities persist prison counts.
 const POLITY_PRISON_VERSION: u16 = 5;
 /// First version with the weather and physical-knowledge tail.
@@ -4675,6 +4681,10 @@ fn write_space<W: Write>(e: &mut Enc<W>, sim: &Simulation, version: u16) -> std:
             e.f32(sh.risk)?;
             e.u32(sh.landing_site as u32)?;
         }
+        if version >= SHIP_DESIGN_VERSION {
+            e.u64(sh.design_id)?;
+            e.u64(sh.hull_id)?;
+        }
     }
     e.u32(s.colonies.len() as u32)?;
     for c in &s.colonies {
@@ -4727,6 +4737,9 @@ fn write_space<W: Write>(e: &mut Enc<W>, sim: &Simulation, version: u16) -> std:
         e.u32(0)?;
     }
     e.u64(s.total_launches)?;
+    if version >= SHIP_DESIGN_VERSION {
+        write_shipyard(e, &s.yard)?;
+    }
     Ok(())
 }
 
@@ -4775,23 +4788,31 @@ fn read_space<R: Read>(
         let progress = d.f64()?;
         let duration_days = d.f64()?.max(0.001);
         let colonists = d.u64()? as usize;
-        let (cargo_supplies, cargo_equipment, knowledge, risk, landing_site) = if version >= SPACE_EXTENDED_VERSION {
-            (
-                d.f32()?,
-                d.f32()?,
-                d.u16()?,
-                d.f32()?,
-                d.u32()? as usize,
-            )
-        } else {
-            (
-                (colonists as f32 * 4.0 + 40.0).max(MIN_COLONY_SUPPLIES),
-                45.0,
-                0,
-                0.05,
-                0,
-            )
-        };
+        let (cargo_supplies, cargo_equipment, knowledge, risk, landing_site, design_id, hull_id) =
+            if version >= SPACE_EXTENDED_VERSION {
+                let extended = (
+                    d.f32()?,
+                    d.f32()?,
+                    d.u16()?,
+                    d.f32()?,
+                    d.u32()? as usize,
+                );
+                if version >= SHIP_DESIGN_VERSION {
+                    (extended.0, extended.1, extended.2, extended.3, extended.4, d.u64()?, d.u64()?)
+                } else {
+                    (extended.0, extended.1, extended.2, extended.3, extended.4, 0, 0)
+                }
+            } else {
+                (
+                    (colonists as f32 * 4.0 + 40.0).max(MIN_COLONY_SUPPLIES),
+                    45.0,
+                    0,
+                    0.05,
+                    0,
+                    0,
+                    0,
+                )
+            };
         ships.push(SpaceShip {
             id,
             name,
@@ -4810,6 +4831,8 @@ fn read_space<R: Read>(
             knowledge,
             risk,
             landing_site,
+            design_id,
+            hull_id,
         });
     }
     let n = d.count(MAX_COLONIES)?;
@@ -4939,6 +4962,11 @@ fn read_space<R: Read>(
         (buildings, colonists)
     };
     let total_launches = d.u64()?;
+    let yard = if version >= SHIP_DESIGN_VERSION {
+        read_shipyard(d)?
+    } else {
+        ShipYard::new()
+    };
     let s = &mut sim.space;
     s.active_liftoffs = liftoffs;
     s.ships_in_transit = ships;
@@ -4947,8 +4975,115 @@ fn read_space<R: Read>(
     s.surface_buildings = surface_buildings;
     s.surface_colonists = surface_colonists;
     s.total_launches = total_launches;
+    s.yard = yard;
     s.normalize_colony_logistics();
     Ok(())
+}
+
+fn write_shipyard<W: Write>(e: &mut Enc<W>, yard: &ShipYard) -> std::io::Result<()> {
+    e.u64(yard.next_design_id)?;
+    e.u64(yard.next_hull_id)?;
+    e.u64(yard.next_order_id)?;
+
+    e.u32(yard.designs.len() as u32)?;
+    for d in &yard.designs {
+        e.u64(d.id)?;
+        e.str(&d.name)?;
+        e.u8(ship_class_to_u8(d.class))?;
+        e.u32(d.modules.len() as u32)?;
+        for m in &d.modules {
+            e.u8(module_to_u8(*m))?;
+        }
+        e.str(&d.tribe)?;
+        e.f64(d.created_year)?;
+    }
+
+    e.u32(yard.hulls.len() as u32)?;
+    for h in &yard.hulls {
+        e.u64(h.id)?;
+        e.u64(h.design_id)?;
+        e.str(&h.name)?;
+        e.str(&h.tribe)?;
+        e.u8(hull_status_to_u8(h.status))?;
+        e.f64(h.built_year)?;
+        e.u32(h.missions)?;
+    }
+
+    e.u32(yard.orders.len() as u32)?;
+    for o in &yard.orders {
+        e.u64(o.id)?;
+        e.u64(o.hull_id)?;
+        e.u64(o.design_id)?;
+        e.str(&o.tribe)?;
+        e.f32(o.remaining_days)?;
+        e.f32(o.total_days)?;
+        e.f32(o.materials_paid)?;
+        e.f64(o.started_year)?;
+    }
+    Ok(())
+}
+
+fn read_shipyard<R: Read>(d: &mut Dec<R>) -> std::io::Result<ShipYard> {
+    let next_design_id = d.u64()?.max(1);
+    let next_hull_id = d.u64()?.max(1);
+    let next_order_id = d.u64()?.max(1);
+    let n = d.count(MAX_LOG)?;
+    let mut designs = Vec::with_capacity(n);
+    for _ in 0..n {
+        let id = d.u64()?;
+        let name = d.str()?;
+        let class = ship_class_from_u8(d.u8()?)?;
+        let modules_n = d.count(64)?;
+        let mut modules = Vec::with_capacity(modules_n);
+        for _ in 0..modules_n {
+            modules.push(module_from_u8(d.u8()?)?);
+        }
+        let tribe = d.str()?;
+        let created_year = d.f64()?;
+        designs.push(ShipDesign {
+            id,
+            name,
+            class,
+            modules,
+            tribe,
+            created_year,
+        });
+    }
+    let n = d.count(MAX_SHIPS)?;
+    let mut hulls = Vec::with_capacity(n);
+    for _ in 0..n {
+        hulls.push(ShipHull {
+            id: d.u64()?,
+            design_id: d.u64()?,
+            name: d.str()?,
+            tribe: d.str()?,
+            status: hull_status_from_u8(d.u8()?)?,
+            built_year: d.f64()?,
+            missions: d.u32()?,
+        });
+    }
+    let n = d.count(MAX_SHIPS)?;
+    let mut orders = Vec::with_capacity(n);
+    for _ in 0..n {
+        orders.push(BuildOrder {
+            id: d.u64()?,
+            hull_id: d.u64()?,
+            design_id: d.u64()?,
+            tribe: d.str()?,
+            remaining_days: d.f32()?.max(0.0),
+            total_days: d.f32()?.max(0.0),
+            materials_paid: d.f32()?.max(0.0),
+            started_year: d.f64()?,
+        });
+    }
+    Ok(ShipYard {
+        designs,
+        orders,
+        hulls,
+        next_design_id,
+        next_hull_id,
+        next_order_id,
+    })
 }
 
 fn write_dvec2<W: Write>(e: &mut Enc<W>, v: DVec2) -> std::io::Result<()> {
@@ -7387,6 +7522,69 @@ fn colony_kind_to_u8(v: ColonyKind) -> u8 {
         ColonyKind::Aerostat => 1,
         ColonyKind::MiningOutpost => 2,
     }
+}
+fn ship_class_to_u8(v: ShipClass) -> u8 {
+    match v {
+        ShipClass::Probe => 0,
+        ShipClass::Cargo => 1,
+        ShipClass::Crew => 2,
+        ShipClass::Miner => 3,
+        ShipClass::Tanker => 4,
+    }
+}
+fn ship_class_from_u8(v: u8) -> std::io::Result<ShipClass> {
+    Ok(match v {
+        0 => ShipClass::Probe,
+        1 => ShipClass::Cargo,
+        2 => ShipClass::Crew,
+        3 => ShipClass::Miner,
+        4 => ShipClass::Tanker,
+        _ => return Err(invalid("invalid ship class")),
+    })
+}
+fn module_to_u8(v: ModuleKind) -> u8 {
+    match v {
+        ModuleKind::Engine => 0,
+        ModuleKind::Fuel => 1,
+        ModuleKind::LifeSupport => 2,
+        ModuleKind::Cargo => 3,
+        ModuleKind::Drill => 4,
+        ModuleKind::Lab => 5,
+        ModuleKind::HeatShield => 6,
+    }
+}
+fn module_from_u8(v: u8) -> std::io::Result<ModuleKind> {
+    Ok(match v {
+        0 => ModuleKind::Engine,
+        1 => ModuleKind::Fuel,
+        2 => ModuleKind::LifeSupport,
+        3 => ModuleKind::Cargo,
+        4 => ModuleKind::Drill,
+        5 => ModuleKind::Lab,
+        6 => ModuleKind::HeatShield,
+        _ => return Err(invalid("invalid ship module")),
+    })
+}
+fn hull_status_to_u8(v: HullStatus) -> u8 {
+    match v {
+        HullStatus::Building => 0,
+        HullStatus::Ready => 1,
+        HullStatus::Deployed => 2,
+        HullStatus::Grounded => 3,
+        HullStatus::Lost => 4,
+        HullStatus::Retired => 5,
+    }
+}
+fn hull_status_from_u8(v: u8) -> std::io::Result<HullStatus> {
+    Ok(match v {
+        0 => HullStatus::Building,
+        1 => HullStatus::Ready,
+        2 => HullStatus::Deployed,
+        3 => HullStatus::Grounded,
+        4 => HullStatus::Lost,
+        5 => HullStatus::Retired,
+        _ => return Err(invalid("invalid hull status")),
+    })
 }
 fn colony_kind_from_u8(v: u8) -> std::io::Result<ColonyKind> {
     Ok(match v {
@@ -12771,6 +12969,128 @@ mod tests {
         assert!(old.conflict.battle_log.is_empty());
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_file(&legacy);
+    }
+
+    #[test]
+    fn shipyard_designs_hulls_orders_and_ship_links_roundtrip() {
+        use crate::sim::ships::ShipClass;
+
+        let path = temp_path("shipyard_roundtrip");
+        let mut sim = sample_sim();
+        let design_id = sim
+            .space
+            .yard
+            .add_design(crate::sim::ships::ShipDesign::standard(
+                ShipClass::Cargo,
+                "Auria",
+                12.0,
+            ))
+            .expect("design");
+        let mut builder = test_tribe();
+        builder.materials = 5_000.0;
+        let hull_id = sim
+            .space
+            .yard
+            .queue_build(&mut builder, design_id, 12.0)
+            .expect("hull");
+        let hull_name = sim.space.yard.hull(hull_id).unwrap().name.clone();
+        let order_days = sim.space.yard.orders[0].remaining_days;
+        sim.space.ships_in_transit.push(SpaceShip {
+            id: 77,
+            name: hull_name.clone(),
+            origin_tribe: builder.name.clone(),
+            color: [1, 2, 3],
+            kind: MissionKind::SupplyRun,
+            target_body_idx: 4,
+            start_pos: DVec2::ZERO,
+            pos: DVec2::ZERO,
+            vel_dir: DVec2::X,
+            progress: 0.25,
+            duration_days: 100.0,
+            colonists: 2,
+            cargo_supplies: 60.0,
+            cargo_equipment: 40.0,
+            knowledge: 7,
+            risk: 0.1,
+            landing_site: 0,
+            design_id,
+            hull_id,
+        });
+
+        sim.save_world(&path).expect("save shipyard");
+        let loaded = Simulation::load_world(&path).expect("load shipyard");
+
+        assert_eq!(loaded.space.yard.designs.len(), 1);
+        let design = &loaded.space.yard.designs[0];
+        assert_eq!(design.id, design_id);
+        assert_eq!(design.class, ShipClass::Cargo);
+        assert_eq!(design.modules, ShipClass::Cargo.standard_modules());
+        assert_eq!(design.tribe, "Auria");
+        assert_eq!(loaded.space.yard.hulls.len(), 1);
+        let hull = &loaded.space.yard.hulls[0];
+        assert_eq!(hull.id, hull_id);
+        assert_eq!(hull.status, HullStatus::Building);
+        assert_eq!(loaded.space.yard.orders.len(), 1);
+        assert!((loaded.space.yard.orders[0].remaining_days - order_days).abs() < 1e-3);
+        let ship = loaded
+            .space
+            .ships_in_transit
+            .iter()
+            .find(|s| s.id == 77)
+            .expect("ship");
+        assert_eq!(ship.design_id, design_id);
+        assert_eq!(ship.hull_id, hull_id);
+        assert_eq!(ship.name, hull_name);
+        assert_eq!(
+            loaded.space.yard.next_design_id,
+            sim.space.yard.next_design_id
+        );
+        assert_eq!(loaded.space.yard.next_hull_id, sim.space.yard.next_hull_id);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn v16_save_migrates_without_shipyard_and_keeps_legacy_ships() {
+        let path = temp_path("shipyard_v16_migration");
+        let mut sim = sample_sim();
+        sim.space.ships_in_transit.push(SpaceShip {
+            id: 88,
+            name: "Legacy-88".to_string(),
+            origin_tribe: "Auria".to_string(),
+            color: [4, 5, 6],
+            kind: MissionKind::MoonOutpost,
+            target_body_idx: 4,
+            start_pos: DVec2::ZERO,
+            pos: DVec2::ZERO,
+            vel_dir: DVec2::X,
+            progress: 0.5,
+            duration_days: 10.0,
+            colonists: 6,
+            cargo_supplies: 60.0,
+            cargo_equipment: 40.0,
+            knowledge: 0,
+            risk: 0.1,
+            landing_site: 0,
+            design_id: 9,
+            hull_id: 9,
+        });
+        // Emit a genuine pre-shipyard file: v16 has no design/hull tail.
+        write_world(&path, &sim, 16).expect("write v16");
+        let loaded = Simulation::load_world(&path).expect("load v16");
+
+        assert!(loaded.space.yard.designs.is_empty());
+        assert!(loaded.space.yard.hulls.is_empty());
+        assert!(loaded.space.yard.orders.is_empty());
+        let ship = loaded
+            .space
+            .ships_in_transit
+            .iter()
+            .find(|s| s.id == 88)
+            .expect("legacy ship");
+        assert_eq!(ship.design_id, 0);
+        assert_eq!(ship.hull_id, 0);
+        assert_eq!(ship.cargo_supplies, 60.0);
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]
