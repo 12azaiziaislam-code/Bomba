@@ -24,6 +24,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
+use super::mod_pack::{self, DisabledPack};
+pub use super::mod_pack::ModSelection;
+
 pub const GOODS_FILE: &str = "goods.json";
 pub const RECIPES_FILE: &str = "recipes.json";
 pub const BUILDINGS_FILE: &str = "buildings.json";
@@ -382,8 +385,13 @@ pub const EMBEDDED_SOURCES: DataSources<'static> = DataSources {
 /// One successfully loaded `mods/<pack>` content pack.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LoadedPackReport {
+    /// Manifest id, or the synthesised legacy id for a pack without `mod.json`.
+    pub id: String,
     pub name: String,
+    pub version: String,
     pub path: PathBuf,
+    /// True when the pack had no `mod.json` and received a legacy manifest.
+    pub legacy: bool,
     /// Number of entries this pack appended per file. Files it did not
     /// contribute to are absent.
     pub added: BTreeMap<&'static str, usize>,
@@ -408,7 +416,7 @@ pub struct RejectedPackReport {
 /// Rejected packs never abort startup: they are listed here with the exact
 /// validation errors while the game continues with the base pack plus the
 /// packs that did validate.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ContentReport {
     /// "embedded", or the base data directory that was read.
     pub base_source: String,
@@ -418,10 +426,30 @@ pub struct ContentReport {
     pub mods_dir_found: bool,
     /// Set when the mods directory exists but could not be read.
     pub mods_dir_error: Option<String>,
+    /// False when settings disable content packs entirely.
+    pub mods_enabled: bool,
+    /// Valid packs skipped because settings disable them.
+    pub disabled: Vec<DisabledPack>,
     pub packs: Vec<LoadedPackReport>,
     pub rejected: Vec<RejectedPackReport>,
     /// Final entry count per registry.
     pub entries: BTreeMap<&'static str, usize>,
+}
+
+impl Default for ContentReport {
+    fn default() -> Self {
+        Self {
+            base_source: String::new(),
+            mods_dir: None,
+            mods_dir_found: false,
+            mods_dir_error: None,
+            mods_enabled: true,
+            disabled: Vec::new(),
+            packs: Vec::new(),
+            rejected: Vec::new(),
+            entries: BTreeMap::new(),
+        }
+    }
 }
 
 impl ContentReport {
@@ -438,22 +466,35 @@ impl ContentReport {
 impl std::fmt::Display for ContentReport {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         writeln!(f, "content source: {}", self.base_source)?;
-        match &self.mods_dir {
-            Some(dir) if self.mods_dir_found => writeln!(
-                f,
-                "mods directory: {} ({} packs loaded, {} rejected)",
-                dir.display(),
-                self.packs.len(),
-                self.rejected.len()
-            )?,
-            Some(dir) => writeln!(f, "mods directory: {} (not present)", dir.display())?,
-            None => writeln!(f, "mods directory: disabled")?,
+        if !self.mods_enabled {
+            writeln!(f, "mods directory: disabled by settings")?;
+        } else {
+            match &self.mods_dir {
+                Some(dir) if self.mods_dir_found => writeln!(
+                    f,
+                    "mods directory: {} ({} packs loaded, {} rejected, {} disabled)",
+                    dir.display(),
+                    self.packs.len(),
+                    self.rejected.len(),
+                    self.disabled.len()
+                )?,
+                Some(dir) => writeln!(f, "mods directory: {} (not present)", dir.display())?,
+                None => writeln!(f, "mods directory: disabled")?,
+            }
         }
         if let Some(error) = &self.mods_dir_error {
             writeln!(f, "mods directory error: {error}")?;
         }
         for pack in &self.packs {
-            write!(f, "  loaded {} [{}]:", pack.name, pack.path.display())?;
+            write!(
+                f,
+                "  loaded {} [id {} v{} at {}]{}:",
+                pack.name,
+                pack.id,
+                pack.version,
+                pack.path.display(),
+                if pack.legacy { " (legacy)" } else { "" }
+            )?;
             let mut any = false;
             for file in CONTENT_FILES {
                 if let Some(count) = pack.added.get(file) {
@@ -471,6 +512,15 @@ impl std::fmt::Display for ContentReport {
             for reason in &pack.reasons {
                 writeln!(f, "    - {reason}")?;
             }
+        }
+        for pack in &self.disabled {
+            writeln!(
+                f,
+                "  disabled {} (id {}) [{}]",
+                pack.name,
+                pack.id,
+                pack.path.display()
+            )?;
         }
         write!(f, "entries:")?;
         for file in CONTENT_FILES {
@@ -764,109 +814,6 @@ fn read_owned_sources(dir: &Path) -> Result<OwnedSources, Vec<ValidationError>> 
     } else {
         Err(errors)
     }
-}
-
-/// Read the optional JSON files of one `mods/<pack>` directory. Unknown JSON
-/// names are rejected so a typo cannot silently disable a file.
-fn read_pack_files(
-    pack_dir: &Path,
-) -> Result<BTreeMap<&'static str, Vec<serde_json::Value>>, Vec<String>> {
-    let data_dir = pack_dir.join(PACK_DATA_DIR);
-    if !data_dir.is_dir() {
-        return Err(vec![format!(
-            "missing {PACK_DATA_DIR}/ directory in {}",
-            pack_dir.display()
-        )]);
-    }
-    let mut paths = Vec::new();
-    match std::fs::read_dir(&data_dir) {
-        Ok(entries) => {
-            for entry in entries {
-                match entry {
-                    Ok(entry) => paths.push(entry.path()),
-                    Err(err) => {
-                        return Err(vec![format!("cannot read {}: {err}", data_dir.display())])
-                    }
-                }
-            }
-        }
-        Err(err) => return Err(vec![format!("cannot read {}: {err}", data_dir.display())]),
-    }
-    // Directory iteration order is platform dependent; sort for determinism.
-    paths.sort();
-
-    let mut files = BTreeMap::new();
-    let mut errors = Vec::new();
-    for path in paths {
-        if path.extension().and_then(|ext| ext.to_str()) != Some("json") {
-            continue;
-        }
-        let Some(file) = path
-            .file_name()
-            .and_then(|name| name.to_str())
-            .and_then(|name| CONTENT_FILES.iter().copied().find(|file| *file == name))
-        else {
-            errors.push(format!(
-                "unknown data file '{}' (expected one of {})",
-                path.display(),
-                CONTENT_FILES.join(", ")
-            ));
-            continue;
-        };
-        match std::fs::read_to_string(&path) {
-            Ok(text) => match serde_json::from_str::<Vec<serde_json::Value>>(&text) {
-                Ok(values) => {
-                    files.insert(file, values);
-                }
-                Err(err) => errors.push(format!(
-                    "{}: expected a JSON array of objects: {err}",
-                    path.display()
-                )),
-            },
-            Err(err) => errors.push(format!("cannot read {}: {err}", path.display())),
-        }
-    }
-    if files.is_empty() && errors.is_empty() {
-        errors.push(format!(
-            "no content files in {} (expected at least one of {})",
-            data_dir.display(),
-            CONTENT_FILES.join(", ")
-        ));
-    }
-    if errors.is_empty() {
-        Ok(files)
-    } else {
-        Err(errors)
-    }
-}
-
-/// Sorted pack directories under the mods directory. Missing directories are
-/// not an error: mods are optional.
-fn list_pack_dirs(mods_dir: &Path) -> Result<Vec<PathBuf>, String> {
-    if !mods_dir.exists() {
-        return Ok(Vec::new());
-    }
-    if !mods_dir.is_dir() {
-        return Err(format!("{} is not a directory", mods_dir.display()));
-    }
-    let entries = std::fs::read_dir(mods_dir)
-        .map_err(|err| format!("cannot read {}: {err}", mods_dir.display()))?;
-    let mut packs = Vec::new();
-    for entry in entries {
-        let path = entry
-            .map_err(|err| format!("cannot read {}: {err}", mods_dir.display()))?
-            .path();
-        if path.is_dir() {
-            packs.push(path);
-        }
-    }
-    // Pack order is part of the deterministic id assignment.
-    packs.sort_by_key(|path| {
-        path.file_name()
-            .map(|name| name.to_string_lossy().into_owned())
-            .unwrap_or_default()
-    });
-    Ok(packs)
 }
 
 impl ContentDb {
@@ -1350,14 +1297,31 @@ impl ContentDb {
 
     /// Validate base sources, then append every pack under `mods_dir`.
     ///
-    /// Packs are processed in sorted directory-name order. A pack is validated
-    /// against the base plus all previously accepted packs; if it fails it is
-    /// rolled back and reported in [`ContentReport::rejected`], so one broken
-    /// mod cannot stop the game or corrupt ids from earlier packs.
+    /// Packs are processed in deterministic load order (dependencies first,
+    /// then the persisted order list, then id). A pack is validated against the
+    /// base plus all previously accepted packs; if it fails it is rolled back
+    /// and reported in [`ContentReport::rejected`], so one broken mod cannot
+    /// stop the game or corrupt ids from earlier packs.
     pub fn load_sources_with_mods(
         sources: DataSources<'_>,
         base_source: &str,
         mods_dir: Option<&Path>,
+    ) -> Result<(Self, ContentReport), Vec<ValidationError>> {
+        Self::load_sources_with_selection(
+            sources,
+            base_source,
+            mods_dir,
+            &ModSelection::all_enabled(),
+        )
+    }
+
+    /// Like [`Self::load_sources_with_mods`], with explicit enable/disable and
+    /// preferred load order. Used by the runtime settings and by tests.
+    pub fn load_sources_with_selection(
+        sources: DataSources<'_>,
+        base_source: &str,
+        mods_dir: Option<&Path>,
+        selection: &ModSelection,
     ) -> Result<(Self, ContentReport), Vec<ValidationError>> {
         // A broken base pack is fatal: there is no safe fallback.
         let base = Self::load_sources(sources)?;
@@ -1367,78 +1331,74 @@ impl ContentDb {
         let mut report = ContentReport {
             base_source: base_source.to_string(),
             mods_dir: mods_dir.map(Path::to_path_buf),
+            mods_enabled: selection.enabled,
             ..ContentReport::default()
         };
 
         if let Some(dir) = mods_dir {
-            if dir.is_dir() {
+            if selection.enabled && dir.is_dir() {
                 report.mods_dir_found = true;
-                match list_pack_dirs(dir) {
-                    Ok(pack_dirs) => {
-                        for pack_dir in pack_dirs {
-                            let name = pack_dir
-                                .file_name()
-                                .map(|name| name.to_string_lossy().into_owned())
-                                .unwrap_or_else(|| "?".to_string());
-                            let files = match read_pack_files(&pack_dir) {
-                                Ok(files) => files,
-                                Err(reasons) => {
-                                    report.rejected.push(RejectedPackReport {
-                                        name,
-                                        path: pack_dir,
-                                        reasons,
-                                    });
-                                    continue;
-                                }
-                            };
-
-                            let mut candidate = combined.clone();
-                            let mut added = BTreeMap::new();
-                            let mut append_error = None;
-                            for (file, values) in files {
-                                match candidate.append_values(file, values) {
-                                    Ok(count) => {
-                                        if count > 0 {
-                                            added.insert(file, count);
-                                        }
-                                    }
-                                    Err(error) => {
-                                        append_error = Some(error);
-                                        break;
+            }
+            match mod_pack::load_packs(dir, selection) {
+                Ok(discovery) => {
+                    report.mods_enabled = discovery.mods_enabled;
+                    report.disabled = discovery.disabled;
+                    for rejection in discovery.rejected {
+                        report.rejected.push(RejectedPackReport {
+                            name: rejection.name,
+                            path: rejection.path,
+                            reasons: rejection.reasons,
+                        });
+                    }
+                    for candidate in discovery.candidates {
+                        let name = candidate.manifest.name.clone();
+                        let mut next = combined.clone();
+                        let mut added = BTreeMap::new();
+                        let mut append_error = None;
+                        for (file, values) in candidate.files {
+                            match next.append_values(file, values) {
+                                Ok(count) => {
+                                    if count > 0 {
+                                        added.insert(file, count);
                                     }
                                 }
-                            }
-                            if let Some(error) = append_error {
-                                report.rejected.push(RejectedPackReport {
-                                    name,
-                                    path: pack_dir,
-                                    reasons: vec![error],
-                                });
-                                continue;
-                            }
-
-                            match Self::load_sources(candidate.as_sources()) {
-                                Ok(candidate_db) => {
-                                    combined = candidate;
-                                    db = candidate_db;
-                                    report.packs.push(LoadedPackReport {
-                                        name,
-                                        path: pack_dir,
-                                        added,
-                                    });
+                                Err(error) => {
+                                    append_error = Some(error);
+                                    break;
                                 }
-                                Err(errors) => report.rejected.push(RejectedPackReport {
-                                    name,
-                                    path: pack_dir,
-                                    reasons: errors.iter().map(|e| e.to_string()).collect(),
-                                }),
                             }
                         }
+                        if let Some(error) = append_error {
+                            report.rejected.push(RejectedPackReport {
+                                name,
+                                path: candidate.path,
+                                reasons: vec![error],
+                            });
+                            continue;
+                        }
+
+                        match Self::load_sources(next.as_sources()) {
+                            Ok(candidate_db) => {
+                                combined = next;
+                                db = candidate_db;
+                                report.packs.push(LoadedPackReport {
+                                    id: candidate.manifest.id,
+                                    name,
+                                    version: candidate.manifest.version,
+                                    path: candidate.path,
+                                    legacy: candidate.legacy,
+                                    added,
+                                });
+                            }
+                            Err(errors) => report.rejected.push(RejectedPackReport {
+                                name,
+                                path: candidate.path,
+                                reasons: errors.iter().map(|e| e.to_string()).collect(),
+                            }),
+                        }
                     }
-                    Err(error) => report.mods_dir_error = Some(error),
                 }
-            } else if dir.exists() {
-                report.mods_dir_error = Some(format!("{} is not a directory", dir.display()));
+                Err(error) => report.mods_dir_error = Some(error),
             }
         }
 
@@ -1458,8 +1418,21 @@ impl ContentDb {
     pub fn load_with_mods(
         mods_dir: Option<&Path>,
     ) -> Result<(Self, ContentReport), Vec<ValidationError>> {
+        Self::load_with_selection(mods_dir, &active_mod_selection())
+    }
+
+    /// Runtime load with an explicit pack selection.
+    pub fn load_with_selection(
+        mods_dir: Option<&Path>,
+        selection: &ModSelection,
+    ) -> Result<(Self, ContentReport), Vec<ValidationError>> {
         let (base_source, sources) = discover_base_sources()?;
-        Self::load_sources_with_mods(sources.as_sources(), &base_source, mods_dir)
+        Self::load_sources_with_selection(
+            sources.as_sources(),
+            &base_source,
+            mods_dir,
+            selection,
+        )
     }
 
     pub fn biome(&self, ordinal: usize) -> Option<&BiomeDef> {
@@ -1627,6 +1600,7 @@ fn detect_building_cycles(db: &ContentDb, errors: &mut Vec<ValidationError>) {
 static CONTENT: OnceLock<ContentDb> = OnceLock::new();
 static CONTENT_REPORT: OnceLock<ContentReport> = OnceLock::new();
 static MODS_DIR_OVERRIDE: OnceLock<PathBuf> = OnceLock::new();
+static MODS_SELECTION: OnceLock<ModSelection> = OnceLock::new();
 
 /// Override the mods directory before content is first loaded.
 ///
@@ -1634,6 +1608,20 @@ static MODS_DIR_OVERRIDE: OnceLock<PathBuf> = OnceLock::new();
 /// content was already initialized or another override was set first.
 pub fn set_mods_dir(dir: impl Into<PathBuf>) -> Result<(), PathBuf> {
     MODS_DIR_OVERRIDE.set(dir.into())
+}
+
+/// Set the persisted enable/disable and load-order choices before content is
+/// first initialized. Returns the effective value if content already loaded or
+/// another selection was installed first.
+pub fn set_mod_selection(selection: ModSelection) -> Result<(), ModSelection> {
+    MODS_SELECTION.set(selection.normalized())
+}
+
+fn active_mod_selection() -> ModSelection {
+    MODS_SELECTION
+        .get()
+        .cloned()
+        .unwrap_or_else(ModSelection::all_enabled)
 }
 
 fn active_mods_dir() -> Option<PathBuf> {
@@ -1760,16 +1748,52 @@ mod tests {
             .expect("base content is valid")
     }
 
+    fn load_mods_with(root: &Path, selection: &ModSelection) -> (ContentDb, ContentReport) {
+        ContentDb::load_sources_with_selection(
+            EMBEDDED_SOURCES,
+            "embedded",
+            Some(root),
+            selection,
+        )
+        .expect("base content is valid")
+    }
+
+    fn write_manifest_pack(
+        root: &Path,
+        folder: &str,
+        manifest: &str,
+        files: &[(&str, &str)],
+    ) {
+        let base = root.join(folder);
+        std::fs::create_dir_all(base.join(PACK_DATA_DIR)).unwrap();
+        std::fs::write(base.join(mod_pack::MOD_MANIFEST_FILE), manifest).unwrap();
+        for (file, contents) in files {
+            std::fs::write(base.join(PACK_DATA_DIR).join(file), contents).unwrap();
+        }
+    }
+
+    fn manifest(id: &str, extra: &str) -> String {
+        format!(
+            r#"{{"id":"{id}","name":"{id} pack","version":"1.0.0","format":1{extra}}}"#
+        )
+    }
+
+    fn repo_mods_root() -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR")).join(MODS_DIR)
+    }
+
     #[test]
     fn example_mod_pack_loads_and_appends_entries() {
-        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join(MODS_DIR);
-        let (db, report) = load_mods(&root);
+        let (db, report) = load_mods(&repo_mods_root());
 
         let example = report
             .packs
             .iter()
-            .find(|pack| pack.name == "example")
+            .find(|pack| pack.id == "example")
             .expect("example pack is loaded");
+        assert_eq!(example.name, "Example Clayworks");
+        assert_eq!(example.version, "1.0.0");
+        assert!(!example.legacy);
         assert_eq!(example.added.get(GOODS_FILE), Some(&2));
         assert_eq!(example.added.get(RECIPES_FILE), Some(&1));
         assert_eq!(example.added.get(BUILDINGS_FILE), Some(&1));
@@ -1790,8 +1814,31 @@ mod tests {
         );
 
         let text = report.to_string();
-        assert!(text.contains("loaded example"), "{text}");
-        assert!(text.contains("goods=7"), "{text}");
+        assert!(text.contains("loaded Example Clayworks"), "{text}");
+        assert!(text.contains("id example v1.0.0"), "{text}");
+    }
+
+    #[test]
+    fn second_example_pack_adds_a_full_production_chain() {
+        let (db, report) = load_mods(&repo_mods_root());
+        let glass = report
+            .packs
+            .iter()
+            .find(|pack| pack.id == "glassworks")
+            .expect("glassworks pack is loaded");
+        assert_eq!(glass.added.get(GOODS_FILE), Some(&3));
+        assert_eq!(glass.added.get(RECIPES_FILE), Some(&2));
+        assert_eq!(glass.added.get(BUILDINGS_FILE), Some(&1));
+        assert!(report.rejected.is_empty(), "{report}");
+        assert!(db.goods.contains("sand"));
+        assert!(db.goods.contains("glass"));
+        assert!(db.goods.contains("lenses"));
+        assert!(db.recipes.contains("melt_glass"));
+        assert!(db.recipes.contains("grind_lenses"));
+        assert_eq!(
+            db.buildings.get("glassworks").unwrap().workplace_capacity,
+            3
+        );
     }
 
     #[test]
@@ -1906,6 +1953,436 @@ mod tests {
         }
         assert_eq!(report.packs[0].added.get(GOODS_FILE), Some(&1));
         assert_eq!(report.packs[1].added.get(GOODS_FILE), Some(&1));
+    }
+
+    #[test]
+    fn folder_mod_pack_with_manifest_loads() {
+        let root = mods_fixture_root("manifest_folder");
+        write_manifest_pack(
+            &root,
+            "a_pack",
+            &manifest("a_pack", ""),
+            &[(GOODS_FILE, &format!("[{}]", good_entry("silver", "Silver")))],
+        );
+        let (db, report) = load_mods(&root);
+        assert!(report.rejected.is_empty(), "{report}");
+        assert_eq!(report.packs.len(), 1);
+        assert_eq!(report.packs[0].id, "a_pack");
+        assert_eq!(report.packs[0].version, "1.0.0");
+        assert_eq!(db.goods.get("silver").unwrap().id, 5);
+    }
+
+    #[test]
+    fn legacy_mod_pack_without_manifest_still_loads() {
+        let root = mods_fixture_root("legacy_folder");
+        write_pack(
+            &root,
+            "legacy",
+            &[(GOODS_FILE, &format!("[{}]", good_entry("silver", "Silver")))],
+        );
+        let (db, report) = load_mods(&root);
+        assert!(report.rejected.is_empty(), "{report}");
+        assert_eq!(report.packs[0].id, "legacy");
+        assert!(report.packs[0].legacy);
+        assert!(db.goods.contains("silver"));
+        assert!(report.to_string().contains("(legacy)"));
+    }
+
+    #[test]
+    fn zip_mod_pack_loads_and_appends_entries() {
+        let root = mods_fixture_root("zip_pack");
+        let goods = format!("[{}]", good_entry("silver", "Silver"));
+        let zip = zip_bytes(&[
+            (mod_pack::MOD_MANIFEST_FILE, &manifest("zip_pack", "")),
+            ("data/goods.json", &goods),
+        ]);
+        std::fs::write(root.join("zip_pack.zip"), zip).unwrap();
+        let (db, report) = load_mods(&root);
+        assert!(report.rejected.is_empty(), "{report}");
+        assert_eq!(report.packs.len(), 1);
+        assert_eq!(report.packs[0].id, "zip_pack");
+        assert!(db.goods.contains("silver"));
+        assert_eq!(db.goods.get("silver").unwrap().id, 5);
+    }
+
+    #[test]
+    fn deflate_zip_mod_pack_with_wrapper_folder_loads() {
+        let root = mods_fixture_root("zip_deflate");
+        let goods = format!("[{}]", good_entry("silver", "Silver"));
+        let zip = zip_bytes_deflate(&[
+            ("README.txt", "Glassworks pack"),
+            ("pack/", ""),
+            ("pack/mod.json", &manifest("zip_deflate", "")),
+            ("pack/data/", ""),
+            ("pack/data/goods.json", &goods),
+        ]);
+        std::fs::write(root.join("wrapped.zip"), zip).unwrap();
+        let (db, report) = load_mods(&root);
+        assert!(report.rejected.is_empty(), "{report}");
+        assert_eq!(report.packs[0].id, "zip_deflate");
+        assert!(db.goods.contains("silver"));
+    }
+
+    #[test]
+    fn zip_mod_path_traversal_is_rejected() {
+        let root = mods_fixture_root("zip_traversal");
+        let goods = format!("[{}]", good_entry("silver", "Silver"));
+        let zip = zip_bytes(&[
+            (mod_pack::MOD_MANIFEST_FILE, &manifest("traversal", "")),
+            ("data/../evil/goods.json", &goods),
+        ]);
+        std::fs::write(root.join("traversal.zip"), zip).unwrap();
+        let (db, report) = load_mods(&root);
+        assert_eq!(report.packs.len(), 0);
+        assert_eq!(report.rejected.len(), 1);
+        assert!(
+            report.rejected[0]
+                .reasons
+                .iter()
+                .any(|reason| reason.contains("path traversal")),
+            "{report}"
+        );
+        assert_eq!(db.goods.len(), 5);
+    }
+
+    #[test]
+    fn conflicting_mod_definitions_reject_the_later_pack() {
+        let root = mods_fixture_root("conflict");
+        let silver = format!("[{}]", good_entry("silver", "Silver"));
+        write_manifest_pack(&root, "a_good", &manifest("a_good", ""), &[(GOODS_FILE, &silver)]);
+        write_manifest_pack(&root, "b_good", &manifest("b_good", ""), &[(GOODS_FILE, &silver)]);
+        let (db, report) = load_mods(&root);
+        assert_eq!(report.packs.len(), 1, "{report}");
+        assert_eq!(report.packs[0].id, "a_good");
+        assert_eq!(report.rejected.len(), 1, "{report}");
+        assert_eq!(report.rejected[0].name, "b_good pack");
+        assert!(report.rejected[0]
+            .reasons
+            .iter()
+            .any(|reason| reason.contains("duplicate key")));
+        assert_eq!(db.goods.get("silver").unwrap().id, 5);
+        assert_eq!(db.goods.len(), 6);
+    }
+
+    #[test]
+    fn duplicate_mod_manifest_ids_reject_the_group() {
+        let root = mods_fixture_root("duplicate_ids");
+        let silver = format!("[{}]", good_entry("silver", "Silver"));
+        let clay = format!("[{}]", good_entry("clay", "Clay"));
+        write_manifest_pack(&root, "first", &manifest("same_id", ""), &[(GOODS_FILE, &silver)]);
+        write_manifest_pack(&root, "second", &manifest("same_id", ""), &[(GOODS_FILE, &clay)]);
+        let (db, report) = load_mods(&root);
+        assert_eq!(report.packs.len(), 0);
+        assert_eq!(report.rejected.len(), 2, "{report}");
+        assert!(report
+            .rejected
+            .iter()
+            .all(|pack| pack.reasons.iter().any(|reason| reason.contains("duplicate pack id"))));
+        assert_eq!(db.goods.len(), 5);
+    }
+
+    #[test]
+    fn incompatible_mod_manifest_format_and_game_version_are_rejected() {
+        let root = mods_fixture_root("incompatible");
+        let goods = format!("[{}]", good_entry("silver", "Silver"));
+        write_manifest_pack(
+            &root,
+            "a_format",
+            r#"{"id":"a_format","name":"A","version":"1.0.0","format":99}"#,
+            &[(GOODS_FILE, &goods)],
+        );
+        write_manifest_pack(
+            &root,
+            "b_game",
+            r#"{"id":"b_game","name":"B","version":"1.0.0","format":1,"game_version":"99.0.0"}"#,
+            &[(GOODS_FILE, &goods)],
+        );
+        let (db, report) = load_mods(&root);
+        assert_eq!(report.packs.len(), 0);
+        assert_eq!(report.rejected.len(), 2, "{report}");
+        assert!(report.rejected.iter().any(|pack| pack
+            .reasons
+            .iter()
+            .any(|reason| reason.contains("format 99"))));
+        assert!(report.rejected.iter().any(|pack| pack
+            .reasons
+            .iter()
+            .any(|reason| reason.contains("game version"))));
+        assert_eq!(db.goods.len(), 5);
+    }
+
+    #[test]
+    fn malformed_mod_manifest_and_bad_id_are_rejected_readably() {
+        let root = mods_fixture_root("bad_manifest");
+        let goods = format!("[{}]", good_entry("silver", "Silver"));
+        write_manifest_pack(&root, "a_json", "{not json", &[(GOODS_FILE, &goods)]);
+        write_manifest_pack(
+            &root,
+            "b_id",
+            &manifest("bad id", ""),
+            &[(GOODS_FILE, &goods)],
+        );
+        let (db, report) = load_mods(&root);
+        assert_eq!(report.packs.len(), 0);
+        assert_eq!(report.rejected.len(), 2, "{report}");
+        let text = report.to_string();
+        assert!(text.contains("invalid JSON"), "{text}");
+        assert!(text.contains("may only contain"), "{text}");
+        assert_eq!(db.goods.len(), 5);
+    }
+
+    #[test]
+    fn mod_dependencies_order_packs_and_missing_deps_are_rejected() {
+        let root = mods_fixture_root("dependencies");
+        let silver = format!("[{}]", good_entry("silver", "Silver"));
+        let clay = format!("[{}]", good_entry("clay", "Clay"));
+        write_manifest_pack(
+            &root,
+            "a_user",
+            &manifest("a_user", r#","dependencies":["b_library"]"#),
+            &[(GOODS_FILE, &clay)],
+        );
+        write_manifest_pack(
+            &root,
+            "b_library",
+            &manifest("b_library", ""),
+            &[(GOODS_FILE, &silver)],
+        );
+        write_manifest_pack(
+            &root,
+            "c_orphan",
+            &manifest("c_orphan", r#","dependencies":["ghost"]"#),
+            &[(GOODS_FILE, &format!("[{}]", good_entry("tin", "Tin")))],
+        );
+
+        let selection = ModSelection::all_enabled();
+        let (db, report) = load_mods_with(&root, &selection);
+        assert_eq!(report.rejected.len(), 1, "{report}");
+        assert_eq!(report.rejected[0].name, "c_orphan pack");
+        assert!(report.rejected[0]
+            .reasons
+            .iter()
+            .any(|reason| reason.contains("ghost")));
+        let order: Vec<&str> = report.packs.iter().map(|pack| pack.id.as_str()).collect();
+        assert_eq!(order, vec!["b_library", "a_user"]);
+        assert_eq!(db.goods.get("silver").unwrap().id, 5);
+        assert_eq!(db.goods.get("clay").unwrap().id, 6);
+
+        // A required dependency that is not enabled rejects the dependent.
+        let selection = ModSelection::with_disabled(["b_library"]);
+        let (_, report) = load_mods_with(&root, &selection);
+        assert!(report.packs.is_empty(), "{report}");
+        assert!(report
+            .rejected
+            .iter()
+            .any(|pack| pack.reasons.iter().any(|reason| reason.contains("disabled"))));
+    }
+
+    #[test]
+    fn optional_missing_mod_dependency_is_ignored() {
+        let root = mods_fixture_root("optional_missing");
+        write_manifest_pack(
+            &root,
+            "solo",
+            &manifest("solo", r#","optional_dependencies":["not_installed"]"#),
+            &[(GOODS_FILE, &format!("[{}]", good_entry("silver", "Silver")))],
+        );
+        let (db, report) = load_mods(&root);
+        assert!(report.rejected.is_empty(), "{report}");
+        assert_eq!(report.packs.len(), 1);
+        assert_eq!(report.packs[0].id, "solo");
+        assert!(db.goods.contains("silver"));
+    }
+
+    #[test]
+    fn disabled_mod_pack_has_no_effect_and_is_reported() {
+        let root = mods_fixture_root("disabled");
+        let silver = format!("[{}]", good_entry("silver", "Silver"));
+        write_manifest_pack(&root, "optional", &manifest("optional", ""), &[(GOODS_FILE, &silver)]);
+        let selection = ModSelection::with_disabled(["optional"]);
+        let (db, report) = load_mods_with(&root, &selection);
+        assert!(db.goods.contains("food"));
+        assert!(!db.goods.contains("silver"));
+        assert_eq!(db.goods.len(), 5);
+        assert!(report.packs.is_empty());
+        assert_eq!(report.disabled.len(), 1);
+        assert_eq!(report.disabled[0].id, "optional");
+        assert!(report.to_string().contains("disabled optional"));
+    }
+
+    #[test]
+    fn disabling_all_mods_keeps_base_content_identical() {
+        let root = mods_fixture_root("all_disabled");
+        write_manifest_pack(
+            &root,
+            "optional",
+            &manifest("optional", ""),
+            &[(GOODS_FILE, &format!("[{}]", good_entry("silver", "Silver")))],
+        );
+        let mut selection = ModSelection::all_enabled();
+        selection.enabled = false;
+        let (disabled_db, report) = load_mods_with(&root, &selection);
+        let base = ContentDb::load_embedded().unwrap();
+        assert!(!report.mods_enabled);
+        assert!(report.packs.is_empty());
+        assert_eq!(disabled_db.goods.len(), base.goods.len());
+        assert_eq!(disabled_db.recipes.len(), base.recipes.len());
+        assert_eq!(disabled_db.buildings.len(), base.buildings.len());
+    }
+
+    #[test]
+    fn missing_or_empty_mods_directory_matches_embedded_content() {
+        let base = ContentDb::load_embedded().unwrap();
+        let missing = std::env::temp_dir().join(format!(
+            "genesis_no_mods_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let (db, report) = load_mods(&missing);
+        assert!(!report.mods_dir_found);
+        assert!(report.packs.is_empty());
+        assert!(report.rejected.is_empty());
+        for (a, b) in db.goods.entries().iter().zip(base.goods.entries()) {
+            assert_eq!(a.key, b.key);
+            assert_eq!(a.id, b.id);
+        }
+        assert_eq!(db.recipes.len(), base.recipes.len());
+        assert_eq!(db.buildings.len(), base.buildings.len());
+        assert_eq!(db.tech.len(), base.tech.len());
+    }
+
+    #[test]
+    fn modded_goods_recipes_and_building_reach_the_economy() {
+        use crate::sim::economy::{default_recipes_from, Inventory, ItemRegistry};
+
+        let (db, report) = load_mods(&repo_mods_root());
+        assert!(report.rejected.is_empty(), "{report}");
+        let registry = ItemRegistry::from_content(&db);
+        let sand = db.goods.id_of("sand").expect("modded sand good");
+        let glass = db.goods.id_of("glass").expect("modded glass good");
+        assert_eq!(registry.get(crate::sim::economy::ItemId(sand)).name, "Sand");
+        assert_eq!(
+            registry.get(crate::sim::economy::ItemId(glass)).base_price,
+            2.0
+        );
+
+        let recipes = default_recipes_from(&db);
+        let melt = recipes
+            .iter()
+            .find(|recipe| recipe.name == "Melt glass")
+            .expect("modded recipe enters the economy table");
+        let mut inventory = Inventory::default();
+        inventory.add(crate::sim::economy::ItemId(sand), 6.0);
+        let produced = melt.execute(&mut inventory, 2.0);
+        assert_eq!(produced, 2.0);
+        assert_eq!(inventory.amount(crate::sim::economy::ItemId(glass)), 2.0);
+
+        let building = db
+            .buildings
+            .get("glassworks")
+            .expect("modded building is in the content registry");
+        assert_eq!(building.workplace_capacity, 3);
+        assert_eq!(building.tech.as_deref(), Some("masonry"));
+    }
+
+    #[test]
+    fn mod_order_prefers_saved_order_then_id() {
+        let root = mods_fixture_root("saved_order");
+        let silver = format!("[{}]", good_entry("silver", "Silver"));
+        let clay = format!("[{}]", good_entry("clay", "Clay"));
+        write_manifest_pack(&root, "alpha", &manifest("alpha", ""), &[(GOODS_FILE, &silver)]);
+        write_manifest_pack(&root, "beta", &manifest("beta", ""), &[(GOODS_FILE, &clay)]);
+        let mut selection = ModSelection::all_enabled();
+        selection.order = vec!["beta".to_string(), "alpha".to_string()];
+        let (db, report) = load_mods_with(&root, &selection);
+        let order: Vec<&str> = report.packs.iter().map(|pack| pack.id.as_str()).collect();
+        assert_eq!(order, vec!["beta", "alpha"]);
+        assert_eq!(db.goods.get("clay").unwrap().id, 5);
+        assert_eq!(db.goods.get("silver").unwrap().id, 6);
+    }
+
+    // --- Minimal ZIP writer for the tests ---------------------------------
+
+    fn push_u16(out: &mut Vec<u8>, value: u16) {
+        out.extend_from_slice(&value.to_le_bytes());
+    }
+
+    fn push_u32(out: &mut Vec<u8>, value: u32) {
+        out.extend_from_slice(&value.to_le_bytes());
+    }
+
+    fn zip_bytes(entries: &[(&str, &str)]) -> Vec<u8> {
+        zip_bytes_with(entries, false)
+    }
+
+    fn zip_bytes_deflate(entries: &[(&str, &str)]) -> Vec<u8> {
+        zip_bytes_with(entries, true)
+    }
+
+    fn zip_bytes_with(entries: &[(&str, &str)], deflate: bool) -> Vec<u8> {
+        use std::io::Write;
+        let mut out = Vec::new();
+        let mut central = Vec::new();
+        for (name, contents) in entries {
+            let name_bytes = name.as_bytes();
+            let crc = crc32fast::hash(contents.as_bytes());
+            let (method, data) = if deflate {
+                let mut encoder =
+                    flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::default());
+                encoder.write_all(contents.as_bytes()).unwrap();
+                (8u16, encoder.finish().unwrap())
+            } else {
+                (0u16, contents.as_bytes().to_vec())
+            };
+            let offset = out.len() as u32;
+            push_u32(&mut out, 0x0403_4b50);
+            push_u16(&mut out, 20);
+            push_u16(&mut out, 0);
+            push_u16(&mut out, method);
+            push_u16(&mut out, 0);
+            push_u16(&mut out, 0);
+            push_u32(&mut out, crc);
+            push_u32(&mut out, data.len() as u32);
+            push_u32(&mut out, contents.len() as u32);
+            push_u16(&mut out, name_bytes.len() as u16);
+            push_u16(&mut out, 0);
+            out.extend_from_slice(name_bytes);
+            out.extend_from_slice(&data);
+
+            push_u32(&mut central, 0x0201_4b50);
+            push_u16(&mut central, 20);
+            push_u16(&mut central, 20);
+            push_u16(&mut central, 0);
+            push_u16(&mut central, method);
+            push_u16(&mut central, 0);
+            push_u16(&mut central, 0);
+            push_u32(&mut central, crc);
+            push_u32(&mut central, data.len() as u32);
+            push_u32(&mut central, contents.len() as u32);
+            push_u16(&mut central, name_bytes.len() as u16);
+            push_u16(&mut central, 0);
+            push_u16(&mut central, 0);
+            push_u16(&mut central, 0);
+            push_u16(&mut central, 0);
+            push_u32(&mut central, 0);
+            push_u32(&mut central, offset);
+            central.extend_from_slice(name_bytes);
+        }
+        let central_offset = out.len() as u32;
+        let central_size = central.len() as u32;
+        out.extend_from_slice(&central);
+        push_u32(&mut out, 0x0605_4b50);
+        push_u16(&mut out, 0);
+        push_u16(&mut out, 0);
+        push_u16(&mut out, entries.len() as u16);
+        push_u16(&mut out, entries.len() as u16);
+        push_u32(&mut out, central_size);
+        push_u32(&mut out, central_offset);
+        push_u16(&mut out, 0);
+        out
     }
 
     #[test]

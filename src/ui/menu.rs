@@ -4,6 +4,7 @@
 //! user-data root as the learning checkpoint:
 //! `%APPDATA%/Genesis2D/settings.ini` on Windows.
 
+use crate::sim::mod_pack::ModSelection;
 use std::path::PathBuf;
 
 const FILE_NAME: &str = "settings.ini";
@@ -91,6 +92,12 @@ pub struct MenuSettings {
     pub reduce_motion: bool,
     /// Show the live FPS badge in the top bar.
     pub show_fps: bool,
+    /// Global switch for content packs under `mods/`. Applied at startup.
+    pub mods_enabled: bool,
+    /// Pack ids that must not load. Ids are stable strings from `mod.json`.
+    pub disabled_mods: Vec<String>,
+    /// Preferred pack ids, first to last. Dependencies still load first.
+    pub mod_load_order: Vec<String>,
 }
 
 impl Default for MenuSettings {
@@ -111,6 +118,9 @@ impl Default for MenuSettings {
             color_blind: ColorBlindPalette::Default,
             reduce_motion: false,
             show_fps: true,
+            mods_enabled: true,
+            disabled_mods: Vec::new(),
+            mod_load_order: Vec::new(),
         }
     }
 }
@@ -165,7 +175,11 @@ impl MenuSettings {
              high_contrast = {}\n\
              color_blind = {}\n\
              reduce_motion = {}\n\
-             show_fps = {}\n",
+             show_fps = {}\n\
+             [mods]\n\
+             content_packs_enabled = {}\n\
+             disabled_mods = {}\n\
+             mod_load_order = {}\n",
             s.day_night,
             s.signals,
             s.tribes,
@@ -180,8 +194,21 @@ impl MenuSettings {
             s.high_contrast,
             s.color_blind.id(),
             s.reduce_motion,
-            s.show_fps
+            s.show_fps,
+            s.mods_enabled,
+            s.disabled_mods.join(","),
+            s.mod_load_order.join(",")
         )
+    }
+
+    /// The effective pack selection used by the loader. Content is immutable
+    /// after startup, so a change here applies on the next launch.
+    pub fn mod_selection(&self) -> ModSelection {
+        let mut selection = ModSelection::default();
+        selection.enabled = self.mods_enabled;
+        selection.disabled = self.disabled_mods.iter().cloned().collect();
+        selection.order = self.mod_load_order.clone();
+        selection.normalized()
     }
 
     pub fn normalize(&mut self) {
@@ -202,6 +229,8 @@ impl MenuSettings {
             self.font_size = DEFAULT_FONT_SIZE;
         }
         self.font_size = self.font_size.clamp(MIN_FONT_SIZE, MAX_FONT_SIZE);
+        self.disabled_mods = normalize_id_list(std::mem::take(&mut self.disabled_mods));
+        self.mod_load_order = normalize_id_list(std::mem::take(&mut self.mod_load_order));
     }
 
     pub fn path() -> PathBuf {
@@ -312,9 +341,32 @@ impl MenuSettings {
                     self.show_fps = v;
                 }
             }
+            "content_packs_enabled" | "mods_enabled" | "content_packs" => {
+                if let Some(v) = parse_bool(raw) {
+                    self.mods_enabled = v;
+                }
+            }
+            "disabled_mods" | "disabled_packs" => {
+                self.disabled_mods = parse_id_list(raw);
+            }
+            "mod_load_order" | "load_order" => {
+                self.mod_load_order = parse_id_list(raw);
+            }
             _ => {}
         }
     }
+}
+
+fn parse_id_list(raw: &str) -> Vec<String> {
+    normalize_id_list(raw.split(',').map(str::to_string).collect())
+}
+
+fn normalize_id_list(ids: Vec<String>) -> Vec<String> {
+    let mut seen = std::collections::BTreeSet::new();
+    ids.into_iter()
+        .map(|id| id.trim().to_ascii_lowercase())
+        .filter(|id| !id.is_empty() && seen.insert(id.clone()))
+        .collect()
 }
 
 fn parse_bool(raw: &str) -> Option<bool> {
@@ -399,6 +451,31 @@ mod tests {
         assert!(text.contains("color_blind = protanopia"));
         let back = MenuSettings::from_ini(&text);
         assert_eq!(back, s);
+    }
+
+    #[test]
+    fn mod_selection_persists_and_round_trips() {
+        let mut s = MenuSettings::default();
+        assert!(s.mod_selection().enabled);
+        s.mods_enabled = false;
+        s.disabled_mods = vec![" Example ".into(), "example".into(), "glassworks".into()];
+        s.mod_load_order = vec!["Glassworks".into(), "example".into()];
+        s.normalize();
+        assert_eq!(s.disabled_mods, vec!["example", "glassworks"]);
+        assert_eq!(s.mod_load_order, vec!["glassworks", "example"]);
+        let text = s.to_ini_string();
+        assert!(text.contains("content_packs_enabled = false"), "{text}");
+        assert!(text.contains("disabled_mods = example,glassworks"), "{text}");
+        let back = MenuSettings::from_ini(&text);
+        assert_eq!(back, s);
+        let selection = back.mod_selection();
+        assert!(!selection.enabled);
+        assert!(!selection.is_enabled("other"));
+        let mut enabled = selection.clone();
+        enabled.enabled = true;
+        assert!(!enabled.is_enabled("example"));
+        assert!(enabled.is_enabled("other"));
+        assert_eq!(selection.order, vec!["glassworks", "example"]);
     }
 
     #[test]

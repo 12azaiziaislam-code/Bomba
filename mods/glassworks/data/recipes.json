@@ -1,0 +1,22 @@
+[
+  {
+    "key": "melt_glass",
+    "name": "Melt glass",
+    "output": "glass",
+    "output_qty": 1.0,
+    "inputs": [
+      { "good": "sand", "qty": 2.0 }
+    ],
+    "labor_days": 0.8
+  },
+  {
+    "key": "grind_lenses",
+    "name": "Grind lenses",
+    "output": "lenses",
+    "output_qty": 1.0,
+    "inputs": [
+      { "good": "glass", "qty": 2.0 }
+    ],
+    "labor_days": 1.5
+  }
+]

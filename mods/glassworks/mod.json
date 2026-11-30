@@ -1,0 +1,10 @@
+{
+  "id": "glassworks",
+  "name": "Glassworks",
+  "version": "1.0.0",
+  "format": 1,
+  "game_version": "0.1.0",
+  "author": "Genesis 2D contributors",
+  "description": "Second reference pack: a sand -> glass -> lenses production chain and a glassworks building.",
+  "optional_dependencies": ["example"]
+}

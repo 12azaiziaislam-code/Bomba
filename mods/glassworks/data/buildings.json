@@ -1,0 +1,15 @@
+[
+  {
+    "key": "glassworks",
+    "name": "Glassworks",
+    "category": "industry",
+    "cost": 30.0,
+    "build_days": 3.0,
+    "footprint": 2.0,
+    "home_capacity": 0,
+    "workplace_capacity": 3,
+    "upgrade_to": null,
+    "upgrade_cost": 0.0,
+    "tech": "masonry"
+  }
+]

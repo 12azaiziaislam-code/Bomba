@@ -1,0 +1,10 @@
+{
+  "id": "example",
+  "name": "Example Clayworks",
+  "version": "1.0.0",
+  "format": 1,
+  "game_version": "0.1.0",
+  "author": "Genesis 2D contributors",
+  "description": "Reference pack: adds clay and bricks, a fire-brick recipe and a kiln building.",
+  "optional_dependencies": []
+}

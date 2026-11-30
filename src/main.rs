@@ -300,6 +300,10 @@ fn configure_content_from_args() {
     }
 
     if report_requested {
+        // The content report must reflect the same persisted enable/disable
+        // state that the GUI uses. This is the first content touch, so the
+        // selection is still installable here.
+        let _ = sim::defs::set_mod_selection(ui::menu::MenuSettings::load().mod_selection());
         let report = sim::defs::content_report().to_string();
         eprintln!("{report}");
         let mut candidates = vec![std::path::PathBuf::from("genesis_content_report.txt")];
