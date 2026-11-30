@@ -16,7 +16,7 @@ use crate::sim::fauna::{Carcass, CarcassStage, FaunaState, FaunaWorld, Species};
 use crate::sim::hazards::HazardsSystem;
 use crate::sim::language::CommContext;
 use crate::sim::planet::{
-    Biome, BridgeSpan, CrossingKind, Planet, RoadSurface, GRID_H, GRID_W,
+    soil_capacity, Biome, BridgeSpan, CrossingKind, Planet, RoadSurface, GRID_H, GRID_W,
 };
 use crate::sim::Simulation;
 use crate::sim::space::{OffworldBldKind, SpaceProgram};
@@ -8215,10 +8215,300 @@ pub fn draw_fire_overlay(
     }
 }
 
-/// Pixel-art climate overlay sampled on a bounded grid so it stays cheap even
-/// on the full 1280x640 map. Draws rain streaks, flood glints and a dry haze,
-/// then delegates burning tiles to [`draw_fire_overlay`]. It reads the
-/// simulation state; it never invents weather.
+// ---------------------------------------------------------------------------
+// Weather visuals: derived ground response + capped particles
+// ---------------------------------------------------------------------------
+//
+// The climate simulation already owns every real value this renderer uses:
+// `rainfall`, `soil_moisture`, `standing_water`, `temp`, the regional pressure
+// table and the active front list. Nothing here is stored or serialized, so
+// saves keep the existing layout.
+//
+// Two passes keep the effect legible without a full-screen wash:
+// 1. `draw_weather_ground_overlay` runs before sprites and paints per-cell
+//    wetness, snow cover, drought tint and flood puddles on the ground.
+// 2. `draw_weather_overlay` runs after sprites and draws capped rain/snow/fog
+//    particles plus the existing fire pass.
+
+/// Hard per-frame cap on weather particles (rain streaks, snowflakes, fog).
+pub const WEATHER_PARTICLE_CAP: usize = 720;
+/// Hard cap on ground-response sample cells in one frame.
+pub const WEATHER_GROUND_CELL_CAP: usize = 768;
+/// Below this zoom no precipitation particles are drawn at all.
+pub const WEATHER_MIN_PARTICLE_ZOOM: f32 = 0.12;
+
+const WEATHER_HASH_SALT: u64 = 0x57EA_7E12_9C3B_D4F1;
+const WEATHER_RAIN_SEED: u64 = WEATHER_HASH_SALT ^ 0x0000_1111_2222_3333;
+const WEATHER_SNOW_SEED: u64 = WEATHER_HASH_SALT ^ 0x4444_5555_6666_7777;
+const WEATHER_FOG_SEED: u64 = WEATHER_HASH_SALT ^ 0x8888_9999_AAAA_BBBB;
+
+#[inline]
+fn finite01(value: f32) -> f32 {
+    if value.is_finite() {
+        value.clamp(0.0, 1.0)
+    } else {
+        0.0
+    }
+}
+
+#[inline]
+fn weather_hash01(mut x: u64) -> f32 {
+    x ^= x >> 33;
+    x = x.wrapping_mul(0xFF51_AFD7_ED55_8CCD);
+    x ^= x >> 33;
+    x = x.wrapping_mul(0xC4CE_B9FE_1A85_EC53);
+    x ^= x >> 33;
+    (x & 0x00FF_FFFF) as f32 / 16_777_215.0
+}
+
+/// Per-frame particle budget. Far zoom gets a small budget so a whole-world
+/// view costs a fraction of a close-up; the result never exceeds the hard cap.
+pub fn weather_particle_budget(zoom: f32) -> usize {
+    if !zoom.is_finite() || zoom <= WEATHER_MIN_PARTICLE_ZOOM {
+        return 0;
+    }
+    let t = ((zoom - WEATHER_MIN_PARTICLE_ZOOM) / 2.4).clamp(0.0, 1.0);
+    let base = 96.0;
+    let n = base + (WEATHER_PARTICLE_CAP as f32 - base) * t;
+    (n.round() as usize).min(WEATHER_PARTICLE_CAP)
+}
+
+/// Ground-response grid. Far zoom uses fewer, larger cells; close zoom spends
+/// more cells so wet ground and puddles stay local. Area is always capped.
+pub fn weather_ground_grid(zoom: f32) -> (usize, usize) {
+    let (cols, rows) = if !zoom.is_finite() || zoom < 0.75 {
+        (24, 14)
+    } else if zoom < 2.5 {
+        (32, 18)
+    } else {
+        (36, 20)
+    };
+    debug_assert!(cols * rows <= WEATHER_GROUND_CELL_CAP);
+    (cols, rows)
+}
+
+/// Split the particle budget between rain, snow and fog. All three counts sum
+/// to at most `budget`; hostile or NaN intensities collapse to zero.
+pub fn weather_particle_counts(
+    budget: usize,
+    rain: f32,
+    snow: f32,
+    fog: f32,
+) -> (usize, usize, usize) {
+    let budget = budget.min(WEATHER_PARTICLE_CAP);
+    if budget == 0 {
+        return (0, 0, 0);
+    }
+    let rain = finite01(rain);
+    let snow = finite01(snow);
+    let fog = finite01(fog);
+
+    let fog_count = ((budget as f32 * 0.08 * fog).round() as usize).min(budget);
+    let precip_budget = budget - fog_count;
+    let precip_signal = (rain + snow).clamp(0.0, 1.0);
+    let precip_total = ((precip_budget as f32 * precip_signal).round() as usize).min(precip_budget);
+    let rain_share = if rain + snow > 1e-4 {
+        rain / (rain + snow)
+    } else {
+        0.0
+    };
+    let rain_count = ((precip_total as f32 * rain_share).round() as usize).min(precip_total);
+    let snow_count = precip_total - rain_count;
+    (rain_count, snow_count, fog_count)
+}
+
+/// Deterministic particle position inside `rect`. Same inputs always produce
+/// the same point; the caller only animates by advancing `time`.
+pub fn weather_particle_pos(
+    index: usize,
+    seed: u64,
+    time: f32,
+    rect: Rect,
+    fall_speed: f32,
+) -> Pos2 {
+    let w = rect.width().max(1.0);
+    let h = rect.height().max(1.0);
+    let i = index as u64;
+    let hx = weather_hash01(seed ^ i.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+    let hy = weather_hash01(
+        seed.rotate_left(17) ^ (i + 1).wrapping_mul(0xD1B5_4A32_D192_ED03),
+    );
+    let speed = if fall_speed.is_finite() {
+        fall_speed.abs()
+    } else {
+        0.0
+    };
+    let t = if time.is_finite() { time } else { 0.0 };
+    Pos2::new(
+        rect.left() + hx * w,
+        rect.top() + (t * speed + hy * h).rem_euclid(h),
+    )
+}
+
+/// Wet-ground darkening alpha (0..34). Local soil water and current rain both
+/// contribute; dry ground produces no tint.
+pub fn weather_wet_alpha(soil_ratio: f32, rain: f32) -> u8 {
+    let wet = ((finite01(soil_ratio) - 0.45) / 0.55).clamp(0.0, 1.0);
+    let rain = finite01(rain * 0.75);
+    ((wet * 0.70 + rain * 0.30) * 34.0).round() as u8
+}
+
+/// Snow-cover alpha (0..92). Cold, moist ground accumulates a visible cover.
+pub fn weather_snow_alpha(temp: f32, moisture: f32) -> u8 {
+    if !temp.is_finite() || temp >= 1.5 {
+        return 0;
+    }
+    let cold = ((1.5 - temp) / 16.0).clamp(0.18, 1.0);
+    let feed = (0.20 + 0.80 * finite01(moisture)).clamp(0.0, 1.0);
+    ((cold * feed * 92.0).round() as u8).min(92)
+}
+
+/// Drought tint alpha (0..44) from local deficit and the regional pressure.
+pub fn weather_drought_alpha(soil_ratio: f32, pressure: f32) -> u8 {
+    let deficit = ((0.42 - finite01(soil_ratio)) / 0.42).clamp(0.0, 1.0);
+    let pressure = finite01(pressure);
+    ((deficit * 0.65 + pressure * 0.35) * 44.0).round() as u8
+}
+
+/// Flood-glint alpha (0..112) from local standing water.
+pub fn weather_flood_alpha(water: f32) -> u8 {
+    let water = finite01(water);
+    (((water - 0.10) / 0.90).max(0.0) * 112.0).round() as u8
+}
+
+/// Fog density (0..1) from wet ground, storm strength and a mild temperature
+/// band. Very cold or very hot air stays clear.
+pub fn weather_fog_density(soil_ratio: f32, storm: f32, temp: f32) -> f32 {
+    if !temp.is_finite() || !(-8.0..=32.0).contains(&temp) {
+        return 0.0;
+    }
+    let wet = ((finite01(soil_ratio) - 0.55) / 0.45).clamp(0.0, 1.0);
+    (wet * 0.55 + finite01(storm) * 0.75).clamp(0.0, 1.0)
+}
+
+/// Thin quad used for a rain streak (cheaper than one textured shape each).
+fn push_streak(mesh: &mut egui::Mesh, from: Pos2, to: Pos2, width: f32, color: Color32) {
+    let d = to - from;
+    let len = d.length();
+    if !len.is_finite() || len <= 0.01 {
+        return;
+    }
+    let n = Vec2::new(-d.y, d.x) / len * (width * 0.5).max(0.25);
+    let v0 = push_vert(mesh, from + n, color);
+    let v1 = push_vert(mesh, from - n, color);
+    let v2 = push_vert(mesh, to - n, color);
+    let v3 = push_vert(mesh, to + n, color);
+    mesh.add_triangle(v0, v1, v2);
+    mesh.add_triangle(v0, v2, v3);
+}
+
+/// Ground response pass. Call before trees/structures/actors so weather tints
+/// the land, not the sprites standing on it.
+pub fn draw_weather_ground_overlay(
+    painter: &egui::Painter,
+    weather: &WeatherSystem,
+    planet: &Planet,
+    map_rect: Rect,
+    view_rect: Rect,
+    zoom: f32,
+) {
+    let sample = view_rect.intersect(map_rect);
+    if sample.width() <= 1.0 || sample.height() <= 1.0 || !zoom.is_finite() || zoom <= 0.02 {
+        return;
+    }
+    let (cols, rows) = weather_ground_grid(zoom);
+    let cw = sample.width() / cols as f32;
+    let ch = sample.height() / rows as f32;
+
+    for gy in 0..rows {
+        for gx in 0..cols {
+            let sx = sample.left() + (gx as f32 + 0.5) * cw;
+            let sy = sample.top() + (gy as f32 + 0.5) * ch;
+            let wx = ((sx - map_rect.left()) / zoom).rem_euclid(GRID_W as f32);
+            let wy = ((sy - map_rect.top()) / zoom).clamp(0.0, (GRID_H - 1) as f32);
+            let idx = planet.idx_at(wx, wy);
+            let b = planet.biome[idx];
+            if b.is_water() {
+                continue;
+            }
+            let rain = planet.rainfall[idx].clamp(0.0, 1.0);
+            let temp = planet.temp[idx];
+            let water = planet.standing_water[idx].clamp(0.0, 1.0);
+            let cap = soil_capacity(b, planet.river[idx]).max(0.05);
+            let soil_ratio = (planet.soil_moisture[idx] / cap).clamp(0.0, 1.0);
+            let cell = Rect::from_min_size(
+                Pos2::new(sample.left() + gx as f32 * cw, sample.top() + gy as f32 * ch),
+                Vec2::new(cw + 0.6, ch + 0.6),
+            );
+
+            if temp < 1.5 {
+                let a = weather_snow_alpha(temp, rain.max(soil_ratio));
+                if a > 3 {
+                    painter.rect_filled(
+                        cell,
+                        0.0,
+                        Color32::from_rgba_unmultiplied(236, 244, 252, a),
+                    );
+                }
+            } else {
+                let wet = weather_wet_alpha(soil_ratio, rain);
+                if wet > 2 {
+                    painter.rect_filled(
+                        cell,
+                        0.0,
+                        Color32::from_rgba_unmultiplied(28, 62, 96, wet),
+                    );
+                }
+                let pressure = weather.pressure_at(wx, wy);
+                let dry = weather_drought_alpha(soil_ratio, pressure.drought);
+                if dry > 2 {
+                    painter.rect_filled(
+                        cell,
+                        0.0,
+                        Color32::from_rgba_unmultiplied(176, 132, 52, dry),
+                    );
+                }
+            }
+
+            if water > 0.10 {
+                let a = weather_flood_alpha(water);
+                if a > 0 {
+                    let h = weather_hash01(idx as u64 ^ WEATHER_HASH_SALT);
+                    let h2 = weather_hash01(
+                        (idx as u64).wrapping_mul(0x9E37_79B9) ^ WEATHER_HASH_SALT,
+                    );
+                    let center = Pos2::new(
+                        sx + (h - 0.5) * cw * 0.34,
+                        sy + (h2 - 0.5) * ch * 0.34,
+                    );
+                    let size = (cw.min(ch) * (0.34 + 0.90 * water)).clamp(2.0, 16.0);
+                    painter.rect_filled(
+                        Rect::from_center_size(center, Vec2::new(size * 1.35, size)),
+                        1.0,
+                        Color32::from_rgba_unmultiplied(66, 142, 214, a),
+                    );
+                    if water > 0.35 {
+                        let w = size * 0.42;
+                        painter.line_segment(
+                            [
+                                Pos2::new(center.x - w, center.y - size * 0.12),
+                                Pos2::new(center.x + w, center.y - size * 0.12),
+                            ],
+                            Stroke::new(
+                                0.8,
+                                Color32::from_rgba_unmultiplied(190, 226, 255, a / 2),
+                            ),
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Weather particle + fire pass. Reads real rainfall, temperature and front
+/// strength; never invents weather. Particle counts are hard-capped and far
+/// zoom uses a smaller budget.
 pub fn draw_weather_overlay(
     painter: &egui::Painter,
     weather: &WeatherSystem,
@@ -8228,80 +8518,146 @@ pub fn draw_weather_overlay(
     zoom: f32,
     anim_time: f32,
 ) {
-    // Only sample the part of the viewport that actually shows the map, so
-    // weather dots never spill into the black margins outside the world.
     let sample = view_rect.intersect(map_rect);
-    if sample.width() <= 1.0 || sample.height() <= 1.0 {
-        return;
-    }
-    let cols = 34;
-    let rows = 20;
-    for gy in 0..rows {
-        for gx in 0..cols {
-            let sx = sample.left() + (gx as f32 + 0.5) / cols as f32 * sample.width();
-            let sy = sample.top() + (gy as f32 + 0.5) / rows as f32 * sample.height();
-            let wx = ((sx - map_rect.left()) / zoom).rem_euclid(GRID_W as f32);
-            let wy = ((sy - map_rect.top()) / zoom).clamp(0.0, (GRID_H - 1) as f32);
-            let idx = planet.idx_at(wx, wy);
-
-            let rain = planet.rainfall[idx];
-            if rain > 0.52 {
-                let a = ((rain - 0.52) * 220.0).clamp(0.0, 150.0) as u8;
-                let jitter = (gx as f32 * 1.7 + gy as f32 * 0.9).sin() * 2.0;
-                painter.line_segment(
-                    [
-                        Pos2::new(sx + jitter, sy),
-                        Pos2::new(sx - 2.0 + jitter, sy + 6.0),
-                    ],
-                    Stroke::new(1.0, Color32::from_rgba_unmultiplied(160, 200, 255, a)),
-                );
-            }
-
-            // Cold-season snow at the same cheap sample grid. This uses the
-            // real per-tile temperature field, not a hard-coded calendar.
-            if planet.temp[idx] < 0.5 {
-                let cold = ((0.5 - planet.temp[idx]) / 14.0).clamp(0.12, 1.0);
-                let jitter = (gx as f32 * 2.1 + gy as f32 * 1.3).sin() * 2.4;
-                painter.circle_filled(
-                    Pos2::new(sx + jitter, sy + (gx % 3) as f32),
-                    (0.7 + cold * 1.4).max(0.7),
-                    Color32::from_rgba_unmultiplied(240, 246, 255, (45.0 + cold * 105.0) as u8),
-                );
-                if gx % 5 == 0 && gy % 3 == 0 {
-                    painter.line_segment(
-                        [
-                            Pos2::new(sx + jitter, sy - 3.0),
-                            Pos2::new(sx + jitter - 1.5, sy + 2.0),
-                        ],
-                        Stroke::new(1.0, Color32::from_rgba_unmultiplied(230, 240, 255, 135)),
-                    );
+    if sample.width() > 1.0 && sample.height() > 1.0 && zoom.is_finite() && zoom > 0.02 {
+        // Small sample grid: enough to follow fronts without touching every
+        // tile on the 1280x640 field.
+        let cols = 20usize;
+        let rows = 12usize;
+        let cw = sample.width() / cols as f32;
+        let ch = sample.height() / rows as f32;
+        let mut rain_sum = 0.0_f32;
+        let mut snow_sum = 0.0_f32;
+        let mut fog_sum = 0.0_f32;
+        let mut rain_peak = 0.0_f32;
+        let mut snow_peak = 0.0_f32;
+        for gy in 0..rows {
+            for gx in 0..cols {
+                let sx = sample.left() + (gx as f32 + 0.5) * cw;
+                let sy = sample.top() + (gy as f32 + 0.5) * ch;
+                let wx = ((sx - map_rect.left()) / zoom).rem_euclid(GRID_W as f32);
+                let wy = ((sy - map_rect.top()) / zoom).clamp(0.0, (GRID_H - 1) as f32);
+                let idx = planet.idx_at(wx, wy);
+                let rain = planet.rainfall[idx].clamp(0.0, 1.0);
+                let temp = planet.temp[idx];
+                let cap = soil_capacity(planet.biome[idx], planet.river[idx]).max(0.05);
+                let soil_ratio = if planet.biome[idx].is_water() {
+                    0.5
+                } else {
+                    (planet.soil_moisture[idx] / cap).clamp(0.0, 1.0)
+                };
+                let (storm, _) = weather.front_strength_at(wx, wy);
+                let fog = weather_fog_density(soil_ratio, storm, temp);
+                if temp <= 1.5 {
+                    snow_sum += rain;
+                    snow_peak = snow_peak.max(rain);
+                } else {
+                    rain_sum += rain;
+                    rain_peak = rain_peak.max(rain);
                 }
-            }
-
-            let water = planet.standing_water[idx];
-            if water > 0.18 {
-                let a = ((water - 0.18) * 150.0).clamp(0.0, 95.0) as u8;
-                painter.rect_filled(
-                    Rect::from_center_size(Pos2::new(sx, sy), Vec2::splat(4.0)),
-                    0.0,
-                    Color32::from_rgba_unmultiplied(70, 145, 225, a),
-                );
+                fog_sum += fog;
             }
         }
+        let inv = 1.0 / (cols * rows) as f32;
+        let rain_signal = (rain_sum * inv * 0.60 + rain_peak * 0.40).clamp(0.0, 1.0);
+        let snow_signal = (snow_sum * inv * 0.60 + snow_peak * 0.40).clamp(0.0, 1.0);
+        let fog_signal = (fog_sum * inv).clamp(0.0, 1.0);
+        let budget = weather_particle_budget(zoom);
+        let (rain_n, snow_n, fog_n) =
+            weather_particle_counts(budget, rain_signal, snow_signal, fog_signal);
+        let time = if anim_time.is_finite() { anim_time } else { 0.0 };
+        let wind_x = if weather.wind_x.is_finite() {
+            weather.wind_x.clamp(-1.0, 1.0)
+        } else {
+            0.0
+        };
+
+        let mut mesh = egui::Mesh::default();
+        mesh.vertices
+            .reserve((rain_n + snow_n) * 4 + fog_n * 8);
+        mesh.indices
+            .reserve((rain_n + snow_n) * 6 + fog_n * 42);
+
+        for i in 0..rain_n {
+            let p = weather_particle_pos(i, WEATHER_RAIN_SEED, time, sample, 0.85);
+            let wx = ((p.x - map_rect.left()) / zoom).rem_euclid(GRID_W as f32);
+            let wy = ((p.y - map_rect.top()) / zoom).clamp(0.0, (GRID_H - 1) as f32);
+            let idx = planet.idx_at(wx, wy);
+            if planet.temp[idx] <= 1.5 {
+                continue;
+            }
+            let rain = planet.rainfall[idx].clamp(0.0, 1.0);
+            if rain <= 0.20 {
+                continue;
+            }
+            let len = (ch * 0.34).clamp(4.0, 12.0) * (0.72 + 0.35 * rain);
+            let slant = 3.0 + wind_x * 1.6;
+            let alpha = (52.0 + 120.0 * rain) as u8;
+            push_streak(
+                &mut mesh,
+                Pos2::new(p.x + slant, p.y),
+                Pos2::new(p.x, p.y + len),
+                0.9,
+                Color32::from_rgba_unmultiplied(158, 202, 246, alpha),
+            );
+        }
+
+        for i in 0..snow_n {
+            let p = weather_particle_pos(i, WEATHER_SNOW_SEED, time, sample, 0.20);
+            let wx = ((p.x - map_rect.left()) / zoom).rem_euclid(GRID_W as f32);
+            let wy = ((p.y - map_rect.top()) / zoom).clamp(0.0, (GRID_H - 1) as f32);
+            let idx = planet.idx_at(wx, wy);
+            if planet.temp[idx] > 1.5 {
+                continue;
+            }
+            let rain = planet.rainfall[idx].clamp(0.0, 1.0);
+            if rain <= 0.08 {
+                continue;
+            }
+            let drift = ((time * 0.75 + i as f32 * 0.91).sin()) * 3.0;
+            let r = (0.8 + rain * 1.2).clamp(0.8, 2.2);
+            let alpha = (92.0 + 118.0 * rain) as u8;
+            push_dot(
+                &mut mesh,
+                Pos2::new(p.x + drift, p.y),
+                r,
+                Color32::from_rgba_unmultiplied(238, 246, 255, alpha),
+            );
+        }
+
+        for i in 0..fog_n {
+            let p = weather_particle_pos(i, WEATHER_FOG_SEED, time * 0.18, sample, 0.05);
+            let wx = ((p.x - map_rect.left()) / zoom).rem_euclid(GRID_W as f32);
+            let wy = ((p.y - map_rect.top()) / zoom).clamp(0.0, (GRID_H - 1) as f32);
+            let idx = planet.idx_at(wx, wy);
+            let cap = soil_capacity(planet.biome[idx], planet.river[idx]).max(0.05);
+            let soil_ratio = if planet.biome[idx].is_water() {
+                0.6
+            } else {
+                (planet.soil_moisture[idx] / cap).clamp(0.0, 1.0)
+            };
+            let (storm, _) = weather.front_strength_at(wx, wy);
+            let fog = weather_fog_density(soil_ratio, storm, planet.temp[idx]);
+            if fog <= 0.10 {
+                continue;
+            }
+            let h = weather_hash01(
+                WEATHER_FOG_SEED ^ (i as u64 + 1).wrapping_mul(0x27D4_EB2F),
+            );
+            let radius = (cw * (1.2 + 1.3 * h) + fog * cw * 0.8).clamp(10.0, 64.0);
+            push_glow(
+                &mut mesh,
+                p,
+                radius,
+                (208, 222, 230),
+                4.0 + fog * 11.0,
+                6,
+            );
+        }
+        painter.add(egui::Shape::mesh(mesh));
     }
 
-    if weather.mean_soil_moisture < 0.30 {
-        let dry = ((0.30 - weather.mean_soil_moisture) / 0.30).clamp(0.0, 1.0);
-        painter.rect_filled(
-            view_rect,
-            0.0,
-            Color32::from_rgba_unmultiplied(200, 150, 70, (dry * 26.0) as u8),
-        );
-    }
-
-    // Fire is drawn last so the dry haze can never wash the flames out and the
-    // glow always sits on top of rain/snow/water. Rain and snow keep working
-    // unchanged above; burning tiles are handled by the dedicated fire pass.
+    // Fire is drawn last so rain, snow and fog can never wash the flames out.
     draw_fire_overlay(
         painter,
         weather,
@@ -9458,6 +9814,94 @@ mod tests {
         assert!(FIRE_EMBER_CAP < FIRE_TILE_CAP);
         assert!(FIRE_SMOKE_CAP < FIRE_TILE_CAP);
         assert!(FIRE_SHIMMER_TILE_CAP < FIRE_TILE_CAP);
+    }
+
+    #[test]
+    fn weather_particle_budget_is_capped_and_drops_at_far_zoom() {
+        assert_eq!(weather_particle_budget(f32::NAN), 0);
+        assert_eq!(weather_particle_budget(0.05), 0);
+        assert_eq!(weather_particle_budget(WEATHER_MIN_PARTICLE_ZOOM), 0);
+        let far = weather_particle_budget(0.4);
+        let mid = weather_particle_budget(1.2);
+        let near = weather_particle_budget(4.0);
+        assert!(far > 0 && far < mid && mid <= near);
+        assert_eq!(near, WEATHER_PARTICLE_CAP);
+        for z in [0.13, 0.2, 0.75, 2.5, 10.0, 1_000.0] {
+            assert!(weather_particle_budget(z) <= WEATHER_PARTICLE_CAP);
+        }
+        // Ground response also has a hard area cap and uses fewer cells far out.
+        let (fc, fr) = weather_ground_grid(0.3);
+        let (nc, nr) = weather_ground_grid(5.0);
+        assert!(fc * fr <= WEATHER_GROUND_CELL_CAP);
+        assert!(nc * nr <= WEATHER_GROUND_CELL_CAP);
+        assert!(fc * fr < nc * nr);
+    }
+
+    #[test]
+    fn weather_particle_plan_and_positions_are_capped_and_deterministic() {
+        // Hostile intensities must never exceed the hard frame budget.
+        for (rain, snow, fog) in [
+            (1.0, 1.0, 1.0),
+            (9.0, 9.0, 9.0),
+            (f32::NAN, f32::INFINITY, -1.0),
+            (0.0, 0.0, 0.0),
+        ] {
+            let (r, s, f) = weather_particle_counts(WEATHER_PARTICLE_CAP, rain, snow, fog);
+            assert!(
+                r + s + f <= WEATHER_PARTICLE_CAP,
+                "plan over cap: {} + {} + {}",
+                r,
+                s,
+                f
+            );
+        }
+        let (r, s, f) = weather_particle_counts(
+            WEATHER_PARTICLE_CAP,
+            1.0,
+            1.0,
+            1.0,
+        );
+        assert_eq!(r + s + f, WEATHER_PARTICLE_CAP);
+        assert_eq!(r, s, "rain and snow split evenly at equal intensity");
+
+        let rect = Rect::from_min_size(Pos2::new(10.0, 20.0), Vec2::new(400.0, 200.0));
+        let p = weather_particle_pos(17, WEATHER_RAIN_SEED, 3.25, rect, 0.85);
+        let q = weather_particle_pos(17, WEATHER_RAIN_SEED, 3.25, rect, 0.85);
+        assert_eq!(p, q, "same inputs must produce the same particle");
+        let other = weather_particle_pos(17, WEATHER_SNOW_SEED, 3.25, rect, 0.85);
+        assert_ne!(p, other, "different layers must not overlap exactly");
+        assert!(rect.contains(p) && rect.contains(other));
+        let nan = weather_particle_pos(3, WEATHER_FOG_SEED, f32::NAN, rect, f32::NAN);
+        assert!(nan.x.is_finite() && nan.y.is_finite());
+        assert!(rect.contains(nan));
+    }
+
+    #[test]
+    fn weather_ground_response_is_bounded_and_finite() {
+        for (soil, rain) in [(0.0, 0.0), (0.5, 0.4), (1.0, 1.0), (f32::NAN, 2.0)] {
+            assert!(weather_wet_alpha(soil, rain) <= 34);
+        }
+        for temp in [-40.0, -5.0, 0.0, 1.5, 20.0, f32::NAN] {
+            assert!(weather_snow_alpha(temp, 1.0) <= 92);
+        }
+        for (soil, pressure) in [(0.0, 0.0), (0.2, 0.8), (1.0, 1.0), (f32::NAN, f32::NAN)] {
+            assert!(weather_drought_alpha(soil, pressure) <= 44);
+        }
+        for water in [-1.0, 0.0, 0.2, 1.0, f32::NAN] {
+            assert!(weather_flood_alpha(water) <= 112);
+        }
+        for (soil, storm, temp) in [
+            (0.0, 0.0, 12.0),
+            (1.0, 1.0, 12.0),
+            (1.0, 1.0, -30.0),
+            (f32::NAN, f32::NAN, f32::NAN),
+        ] {
+            let fog = weather_fog_density(soil, storm, temp);
+            assert!((0.0..=1.0).contains(&fog) && fog.is_finite());
+        }
+        assert_eq!(weather_wet_alpha(f32::NAN, f32::NAN), 0);
+        assert_eq!(weather_flood_alpha(f32::NAN), 0);
+        assert_eq!(weather_fog_density(1.0, 1.0, f32::NAN), 0.0);
     }
 
     #[test]

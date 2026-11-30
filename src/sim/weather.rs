@@ -48,6 +48,9 @@ pub const MAX_WEATHER_STEPS_PER_ADVANCE: usize = 1;
 const MAX_BURNING_CELLS: usize = 12_000;
 /// Bounded fire-front work per weather update.
 const FIRE_CELLS_PER_UPDATE: usize = 2_048;
+/// Active fronts older/extra are dropped so rendering and anomaly work stay
+/// bounded even if a legacy save carries a long episode list.
+pub const MAX_ACTIVE_EPISODES: usize = 24;
 
 #[derive(Clone, Debug)]
 pub struct WeatherEvent {
@@ -68,6 +71,14 @@ impl EpisodeKind {
             EpisodeKind::Storm => "storm system",
         }
     }
+
+    /// Short English label for the compact weather card.
+    pub fn front_name(self) -> &'static str {
+        match self {
+            EpisodeKind::Drought => "Drought front",
+            EpisodeKind::Storm => "Storm front",
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -78,6 +89,47 @@ pub struct WeatherEpisode {
     pub radius: f32,
     pub intensity: f32,
     pub remaining_days: f32,
+}
+
+/// Derived, read-only snapshot of the strongest active front. This is computed
+/// on demand from [`WeatherSystem::episodes`]; it is never serialized, so saves
+/// keep their existing layout.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct WeatherFront {
+    pub kind: EpisodeKind,
+    pub x: f32,
+    pub y: f32,
+    pub radius: f32,
+    /// Bounded 0..1.
+    pub intensity: f32,
+    /// Remaining simulated days, at least 0.
+    pub remaining_days: f32,
+    /// Number of 40x40-tile regions whose centre lies inside the front.
+    pub affected_regions: usize,
+}
+
+#[inline]
+fn finite_or(value: f32, fallback: f32) -> f32 {
+    if value.is_finite() {
+        value
+    } else {
+        fallback
+    }
+}
+
+#[inline]
+fn bounded(value: f32, min: f32, max: f32, fallback: f32) -> f32 {
+    finite_or(value, fallback).clamp(min, max)
+}
+
+#[inline]
+fn wrap_world_x(x: f32) -> f32 {
+    finite_or(x, 0.0).rem_euclid(GRID_W as f32)
+}
+
+#[inline]
+fn clamp_world_y(y: f32) -> f32 {
+    finite_or(y, 0.0).clamp(0.0, (GRID_H - 1) as f32)
 }
 
 /// Read-only habitability/migration view for one 40x40-tile region.
@@ -239,6 +291,10 @@ impl WeatherSystem {
             e.remaining_days -= 1.0;
             e.remaining_days > 0.0
         });
+        if self.episodes.len() > MAX_ACTIVE_EPISODES {
+            let drop = self.episodes.len() - MAX_ACTIVE_EPISODES;
+            self.episodes.drain(0..drop);
+        }
 
         self.update_rainfall(planet, year, season_factor);
         self.apply_episode_anomalies(planet);
@@ -321,10 +377,14 @@ impl WeatherSystem {
                 EpisodeKind::Storm => 1.0,
                 EpisodeKind::Drought => -1.0,
             };
-            let r = ep.radius.max(1.0);
+            let r = bounded(ep.radius, 1.0, 220.0, 80.0);
+            let intensity = bounded(ep.intensity, 0.0, 1.0, 0.0);
+            if intensity <= 0.0 {
+                continue;
+            }
             let r_i = r.ceil() as i32;
-            let cx = ep.x as i32;
-            let cy = ep.y as i32;
+            let cx = wrap_world_x(ep.x) as i32;
+            let cy = clamp_world_y(ep.y) as i32;
             for oy in -r_i..=r_i {
                 let ty = cy + oy;
                 if ty < 0 || ty >= GRID_H as i32 {
@@ -338,7 +398,7 @@ impl WeatherSystem {
                     let falloff = 1.0 - (d2.sqrt() / r);
                     let tx = (cx + ox).rem_euclid(GRID_W as i32) as usize;
                     let idx = ty as usize * GRID_W + tx;
-                    let delta = sign * ep.intensity * falloff * 0.85;
+                    let delta = sign * intensity * falloff * 0.85;
                     planet.rainfall[idx] = (planet.rainfall[idx] + delta).clamp(0.0, 1.40);
                 }
             }
@@ -594,17 +654,19 @@ impl WeatherSystem {
         days: f32,
         year: f64,
     ) {
+        let wx = wrap_world_x(x);
+        let wy = clamp_world_y(y);
         self.episodes.push(WeatherEpisode {
             kind: EpisodeKind::Drought,
-            x: x.rem_euclid(GRID_W as f32),
-            y: y.clamp(0.0, (GRID_H - 1) as f32),
-            radius: radius.clamp(20.0, 220.0),
-            intensity: intensity.clamp(0.1, 1.0),
-            remaining_days: days.max(1.0),
+            x: wx,
+            y: wy,
+            radius: bounded(radius, 20.0, 220.0, 90.0),
+            intensity: bounded(intensity, 0.1, 1.0, 0.5),
+            remaining_days: bounded(days, 1.0, 10_000.0, 30.0),
         });
         self.push_log(
             year,
-            format!("A regional drought began near ({:.0}, {:.0})", x, y),
+            format!("A regional drought began near ({:.0}, {:.0})", wx, wy),
         );
     }
 
@@ -617,18 +679,82 @@ impl WeatherSystem {
         days: f32,
         year: f64,
     ) {
+        let wx = wrap_world_x(x);
+        let wy = clamp_world_y(y);
         self.episodes.push(WeatherEpisode {
             kind: EpisodeKind::Storm,
-            x: x.rem_euclid(GRID_W as f32),
-            y: y.clamp(0.0, (GRID_H - 1) as f32),
-            radius: radius.clamp(20.0, 220.0),
-            intensity: intensity.clamp(0.1, 1.0),
-            remaining_days: days.max(1.0),
+            x: wx,
+            y: wy,
+            radius: bounded(radius, 20.0, 220.0, 80.0),
+            intensity: bounded(intensity, 0.1, 1.0, 0.5),
+            remaining_days: bounded(days, 1.0, 10_000.0, 20.0),
         });
         self.push_log(
             year,
-            format!("A storm system gathered near ({:.0}, {:.0})", x, y),
+            format!("A storm system gathered near ({:.0}, {:.0})", wx, wy),
         );
+    }
+
+    /// Strongest active front, used by the renderer and the compact UI card.
+    /// Derived on demand; never stored, so the save format is unchanged.
+    pub fn dominant_front(&self) -> Option<WeatherFront> {
+        let mut best: Option<(f32, WeatherFront)> = None;
+        for ep in &self.episodes {
+            let front = front_snapshot(ep);
+            if front.intensity <= 0.0 || front.remaining_days <= 0.0 {
+                continue;
+            }
+            // Prefer strong, long-lived, large fronts. The bonus terms are
+            // deliberately small so intensity remains the primary signal.
+            let score = front.intensity
+                * (1.0 + 0.12 * (front.remaining_days / 240.0).min(1.0))
+                * (0.85 + 0.15 * (front.radius / 220.0).clamp(0.0, 1.0));
+            if best.map_or(true, |(s, _)| score > s) {
+                best = Some((score, front));
+            }
+        }
+        best.map(|(_, front)| front)
+    }
+
+    /// Number of migration regions whose centre is covered by a front.
+    pub fn affected_regions(&self, x: f32, y: f32, radius: f32) -> usize {
+        affected_region_count(x, y, radius)
+    }
+
+    /// Local 0..1 storm and drought strength at a world tile. Used for fog,
+    /// haze and other derived visuals; it reads only existing episode state.
+    pub fn front_strength_at(&self, x: f32, y: f32) -> (f32, f32) {
+        let cx = wrap_world_x(x);
+        let cy = clamp_world_y(y);
+        let mut storm = 0.0_f32;
+        let mut drought = 0.0_f32;
+        // Rendering calls this per sample cell. Newer episodes are the ones
+        // `update_day` keeps, and the take() bounds a paused legacy save that
+        // still carries a long list.
+        for ep in self
+            .episodes
+            .iter()
+            .rev()
+            .take(MAX_ACTIVE_EPISODES)
+        {
+            let r = bounded(ep.radius, 1.0, 400.0, 1.0);
+            let ex = wrap_world_x(ep.x);
+            let ey = clamp_world_y(ep.y);
+            let mut dx = (ex - cx).abs();
+            dx = dx.min(GRID_W as f32 - dx);
+            let dy = ey - cy;
+            let d2 = dx * dx + dy * dy;
+            if d2 >= r * r {
+                continue;
+            }
+            let strength =
+                bounded(ep.intensity, 0.0, 1.0, 0.0) * (1.0 - d2.sqrt() / r).clamp(0.0, 1.0);
+            match ep.kind {
+                EpisodeKind::Storm => storm = storm.max(strength),
+                EpisodeKind::Drought => drought = drought.max(strength),
+            }
+        }
+        (storm.clamp(0.0, 1.0), drought.clamp(0.0, 1.0))
     }
 
     fn maybe_spawn_natural_episodes(&mut self, planet: &Planet, year: f64) {
@@ -759,6 +885,42 @@ pub fn region_index(x: f32, y: f32) -> usize {
     let rx = ((x.max(0.0) as usize) / REGION_TILE_W).min(REGION_W - 1);
     let ry = ((y.max(0.0) as usize) / REGION_TILE_H).min(REGION_H - 1);
     ry * REGION_W + rx
+}
+
+fn front_snapshot(ep: &WeatherEpisode) -> WeatherFront {
+    let radius = bounded(ep.radius, 20.0, 220.0, 80.0);
+    let x = wrap_world_x(ep.x);
+    let y = clamp_world_y(ep.y);
+    WeatherFront {
+        kind: ep.kind,
+        x,
+        y,
+        radius,
+        intensity: bounded(ep.intensity, 0.0, 1.0, 0.0),
+        remaining_days: finite_or(ep.remaining_days, 0.0).max(0.0),
+        affected_regions: affected_region_count(x, y, radius),
+    }
+}
+
+fn affected_region_count(x: f32, y: f32, radius: f32) -> usize {
+    let r = bounded(radius, 0.0, GRID_W as f32, 0.0);
+    if r <= 0.0 {
+        return 0;
+    }
+    let cx = wrap_world_x(x);
+    let cy = clamp_world_y(y);
+    let r2 = r * r;
+    let mut count = 0usize;
+    for idx in 0..REGIONS {
+        let (rx, ry) = region_center(idx);
+        let mut dx = (rx - cx).abs();
+        dx = dx.min(GRID_W as f32 - dx);
+        let dy = ry - cy;
+        if dx * dx + dy * dy <= r2 {
+            count += 1;
+        }
+    }
+    count
 }
 
 pub fn region_center(idx: usize) -> (f32, f32) {
@@ -940,6 +1102,107 @@ mod tests {
                 .any(|e| e.message.to_lowercase().contains("fire")),
             "fire should be logged"
         );
+    }
+
+    #[test]
+    fn weather_active_fronts_stay_capped() {
+        let mut planet = Planet::generate(31);
+        let mut weather = WeatherSystem::new(31, &planet);
+        for i in 0..(MAX_ACTIVE_EPISODES * 3) {
+            weather.spawn_storm(
+                (i as f32 * 17.0) % GRID_W as f32,
+                (i as f32 * 11.0) % GRID_H as f32,
+                30.0,
+                0.5,
+                4_000.0,
+                0.0,
+            );
+        }
+        assert!(weather.episodes.len() > MAX_ACTIVE_EPISODES);
+        weather.step(&mut planet, 1.0, 0.0, 0.0);
+        assert!(weather.episodes.len() <= MAX_ACTIVE_EPISODES);
+        assert!(weather.dominant_front().is_some());
+        assert!(weather
+            .episodes
+            .iter()
+            .all(|e| e.intensity >= 0.1 && e.intensity <= 1.0));
+    }
+
+    #[test]
+    fn weather_fronts_are_bounded_and_report_regions() {
+        let planet = Planet::generate(19);
+        let mut weather = WeatherSystem::new(19, &planet);
+        // Deliberately hostile inputs: NaN, infinity and out-of-range values.
+        weather.spawn_storm(f32::NAN, f32::INFINITY, f32::NAN, 7.0, f32::NAN, 0.0);
+        weather.spawn_drought(5_000.0, -50.0, 9_999.0, -3.0, -10.0, 0.0);
+
+        for ep in &weather.episodes {
+            assert!(ep.x.is_finite() && ep.x >= 0.0 && ep.x < GRID_W as f32);
+            assert!(ep.y.is_finite() && ep.y >= 0.0);
+            assert!(ep.radius >= 20.0 && ep.radius <= 220.0);
+            assert!(ep.intensity >= 0.1 && ep.intensity <= 1.0);
+            assert!(ep.remaining_days.is_finite() && ep.remaining_days >= 1.0);
+        }
+
+        let front = weather.dominant_front().expect("front");
+        assert!(front.intensity <= 1.0);
+        assert!(front.radius <= 220.0);
+        assert!(front.remaining_days > 0.0);
+        assert!(front.affected_regions > 0 && front.affected_regions <= REGIONS);
+        assert_eq!(
+            front.affected_regions,
+            weather.affected_regions(front.x, front.y, front.radius)
+        );
+
+        let (storm, drought) = weather.front_strength_at(front.x, front.y);
+        assert!(storm.is_finite() && (0.0..=1.0).contains(&storm));
+        assert!(drought.is_finite() && (0.0..=1.0).contains(&drought));
+        let (nan_storm, nan_drought) = weather.front_strength_at(f32::NAN, f32::INFINITY);
+        assert!(nan_storm.is_finite() && (0.0..=1.0).contains(&nan_storm));
+        assert!(nan_drought.is_finite() && (0.0..=1.0).contains(&nan_drought));
+    }
+
+    #[test]
+    fn weather_front_selection_is_deterministic() {
+        let planet = Planet::generate(23);
+        let mut a = WeatherSystem::new(23, &planet);
+        let mut b = WeatherSystem::new(23, &planet);
+        for weather in [&mut a, &mut b] {
+            weather.spawn_storm(300.0, 200.0, 90.0, 0.7, 30.0, 0.0);
+            weather.spawn_drought(800.0, 400.0, 150.0, 0.9, 60.0, 0.0);
+        }
+        let fa = a.dominant_front().expect("a front");
+        let fb = b.dominant_front().expect("b front");
+        assert_eq!(fa, fb);
+        assert_eq!(fa.kind, EpisodeKind::Drought);
+        assert!(fa.intensity > 0.8);
+    }
+
+    #[test]
+    fn weather_flood_recedes_without_rain() {
+        let mut planet = Planet::generate(29);
+        let mut weather = WeatherSystem::new(29, &planet);
+        planet.rainfall.fill(0.0);
+        planet.standing_water.fill(0.0);
+        let (_x, _y, idx) = land_tile_with_biomass(&planet, 0.0);
+        planet.standing_water[idx] = 0.9;
+        let total_before: f64 = planet.standing_water.iter().map(|&v| v as f64).sum();
+
+        let mut prev = 0.9_f32;
+        for _ in 0..40 {
+            weather.update_soil(&mut planet);
+            let w = planet.standing_water[idx];
+            assert!(w.is_finite() && (0.0..=1.0).contains(&w));
+            assert!(w <= prev + 1e-6, "flood water rose without rain");
+            if w > 0.0 {
+                assert!(w < prev, "flood must recede monotonically");
+            }
+            prev = w;
+        }
+        let total_after: f64 = planet.standing_water.iter().map(|&v| v as f64).sum();
+        assert!(prev < 0.001);
+        assert!(total_after < total_before);
+        assert!(total_after >= 0.0);
     }
 
     #[test]

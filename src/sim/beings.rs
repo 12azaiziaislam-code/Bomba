@@ -3443,6 +3443,13 @@ impl BeingsWorld {
                 if shocks[i] > 0.62 {
                     speed *= (1.0 - (shocks[i] - 0.62) * 2.6).clamp(0.0, 1.0);
                 }
+                // Flooded ground is a real, bounded movement cost. It is read
+                // from the existing standing-water field, so no save data or
+                // new simulation state is introduced.
+                let flood = planet_ref.standing_water[planet_ref.idx_at(qx, qy)];
+                if flood.is_finite() && flood > 0.10 {
+                    speed *= 1.0 - ((flood - 0.10) * 0.55).clamp(0.0, 0.42);
+                }
 
                 // The long-horizon plan decides home, school and work goals.
                 // How tightly the body follows that plan is the learned weight

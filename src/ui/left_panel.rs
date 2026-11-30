@@ -357,6 +357,68 @@ fn world(ui: &mut egui::Ui, app: &mut GenesisApp) {
         theme::caption(ui, format!("Yr {:.1} · {}", event.year, event.message));
     }
 
+    // Compact weather card: current front, intensity, duration and reach.
+    // All values are read from the simulated front list; nothing is invented.
+    let flood_pressure = weather
+        .pressures
+        .iter()
+        .map(|p| p.flood)
+        .sum::<f32>()
+        / weather.pressures.len().max(1) as f32;
+    theme::card(ui, theme::CYAN, "Weather front", |ui| {
+        match weather.dominant_front() {
+            Some(front) => {
+                let accent = match front.kind {
+                    crate::sim::weather::EpisodeKind::Storm => theme::BLUE,
+                    crate::sim::weather::EpisodeKind::Drought => theme::AMBER,
+                };
+                theme::stat_row(ui, "Front", front.kind.front_name(), accent);
+                theme::stat_row(
+                    ui,
+                    "Intensity",
+                    &format!("{:.0}%", front.intensity * 100.0),
+                    accent,
+                );
+                theme::stat_row(
+                    ui,
+                    "Remaining",
+                    &format!("{:.0} d", front.remaining_days),
+                    theme::TEXT,
+                );
+                theme::stat_row(
+                    ui,
+                    "Regions",
+                    &format!("{}", front.affected_regions),
+                    theme::TEXT_DIM,
+                );
+                theme::caption(
+                    ui,
+                    format!(
+                        "Near ({:.0}, {:.0}) · {} active front{}",
+                        front.x,
+                        front.y,
+                        weather.episodes.len(),
+                        if weather.episodes.len() == 1 { "" } else { "s" }
+                    ),
+                );
+            }
+            None => {
+                theme::stat_row(ui, "Front", "None", theme::TEXT_DIM);
+                theme::caption(ui, "No regional storm or drought is active.");
+            }
+        }
+        theme::stat_row(
+            ui,
+            "Ground",
+            &format!(
+                "soil {:.0}% · flood {:.0}%",
+                weather.mean_soil_moisture * 100.0,
+                flood_pressure * 100.0
+            ),
+            theme::TEXT_DIM,
+        );
+    });
+
     theme::subheading(ui, "World rules", theme::TEXT_FAINT);
     check_row(
         ui,

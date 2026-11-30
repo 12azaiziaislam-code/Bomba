@@ -2372,6 +2372,14 @@ impl FaunaWorld {
                 FaunaState::Hunting | FaunaState::Fleeing
             );
             let speed = sp.speed(pressed) * (0.55 + 0.45 * hp_frac);
+            // Standing flood water slows land animals; aquatic species are
+            // unaffected because their normal habitat is already water.
+            let flood = planet.standing_water[planet.idx_at(self.x[i], self.y[i])];
+            let speed = if !sp.is_aquatic() && flood.is_finite() && flood > 0.10 {
+                speed * (1.0 - ((flood - 0.10) * 0.55).clamp(0.0, 0.42))
+            } else {
+                speed
+            };
 
             // Turn the stored heading toward the desired direction at a
             // bounded rate.  The old code derived velocity straight from the
