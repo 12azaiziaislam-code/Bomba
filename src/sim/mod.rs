@@ -46,6 +46,7 @@ pub mod social;
 pub mod society;
 pub mod solar_system;
 pub mod space;
+pub mod space_events;
 pub mod tech;
 pub mod trace;
 pub mod transport_tech;
