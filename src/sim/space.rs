@@ -76,6 +76,225 @@ pub struct BodyEnvironment {
     pub solar_factor: f32,
 }
 
+// ---------------------------------------------------------------------------
+// Terraforming
+// ---------------------------------------------------------------------------
+
+/// Daily progress per unit of working industrial capacity for each stage.
+/// A single well-funded outpost therefore needs centuries, not a single tick.
+pub const TERRAFORM_ATMOSPHERE_RATE: f32 = 0.0026;
+pub const TERRAFORM_WARMING_RATE: f32 = 0.0032;
+pub const TERRAFORM_WATER_RATE: f32 = 0.0022;
+pub const TERRAFORM_BIOMASS_RATE: f32 = 0.0009;
+/// Power (fuel units) drawn per day by one unit of terraforming capacity.
+pub const TERRAFORM_POWER_PER_OPS_DAY: f32 = 0.02;
+/// Volatile units consumed per unit of stage progress.
+pub const TERRAFORM_ATMOSPHERE_VOLATILES: f32 = 1.6;
+pub const TERRAFORM_WARMING_VOLATILES: f32 = 0.9;
+pub const TERRAFORM_WATER_VOLATILES: f32 = 2.5;
+pub const TERRAFORM_BIOMASS_VOLATILES: f32 = 0.35;
+/// Ice mining converts colony water into volatile gas. These are deliberately
+/// small so terraforming is a long-term drain, not a life-support threat.
+pub const TERRAFORM_VOLATILE_BASE: f32 = 0.010;
+pub const TERRAFORM_VOLATILE_PER_WATER: f32 = 0.080;
+pub const TERRAFORM_WATER_PER_VOLATILE: f32 = 0.25;
+pub const TERRAFORM_VOLATILE_CAP: f32 = 400.0;
+
+/// Stage label derived from measured planetary values, never from a counter.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TerraformStage {
+    Barren,
+    Atmosphere,
+    Warming,
+    Hydrosphere,
+    Biosphere,
+    Habitable,
+}
+
+impl TerraformStage {
+    pub fn name(self) -> &'static str {
+        match self {
+            TerraformStage::Barren => "Barren",
+            TerraformStage::Atmosphere => "Atmosphere",
+            TerraformStage::Warming => "Warming",
+            TerraformStage::Hydrosphere => "Hydrosphere",
+            TerraformStage::Biosphere => "Biosphere",
+            TerraformStage::Habitable => "Habitable",
+        }
+    }
+}
+
+/// Persistent terraforming state for one body. All progress values are 0..1
+/// measured quantities; the stage label is derived from them.
+#[derive(Clone, Debug)]
+pub struct BodyTerraform {
+    pub body_idx: usize,
+    pub can_terraform: bool,
+    /// Habitability and temperature the body had before any terraforming.
+    pub base_habitability: f32,
+    pub base_mean_temp_c: f32,
+    pub target_mean_temp_c: f32,
+    /// 0..1 progress of each physical stage.
+    pub atmosphere: f32,
+    pub temperature: f32,
+    pub water: f32,
+    pub biomass: f32,
+    /// Stock of volatile gas/ice feedstock available for the stages.
+    pub volatiles: f32,
+    /// Derived side effects of the current atmosphere.
+    pub dust: f32,
+    pub radiation: f32,
+    /// Per-year change of each value, for the UI trend line.
+    pub trend_atmosphere: f32,
+    pub trend_temperature: f32,
+    pub trend_water: f32,
+    pub trend_biomass: f32,
+    pub trend_volatiles: f32,
+}
+
+impl BodyTerraform {
+    pub fn new(body_idx: usize, body: &CelestialBody) -> Self {
+        let mut state = Self {
+            body_idx,
+            can_terraform: body_can_terraform(body),
+            base_habitability: body.habitability.clamp(0.0, 1.0),
+            base_mean_temp_c: body.mean_temp_c,
+            target_mean_temp_c: 15.0,
+            atmosphere: 0.0,
+            temperature: 0.0,
+            water: 0.0,
+            biomass: 0.0,
+            volatiles: 0.0,
+            dust: 0.0,
+            radiation: 1.0,
+            trend_atmosphere: 0.0,
+            trend_temperature: 0.0,
+            trend_water: 0.0,
+            trend_biomass: 0.0,
+            trend_volatiles: 0.0,
+        };
+        state.recompute_side_effects();
+        state
+    }
+
+    /// Weighted physical completion of all four stages.
+    pub fn progress(&self) -> f32 {
+        (self.atmosphere * 0.30
+            + self.temperature * 0.15
+            + self.water * 0.30
+            + self.biomass * 0.25)
+            .clamp(0.0, 1.0)
+    }
+
+    pub fn stage(&self) -> TerraformStage {
+        if self.biomass >= 0.85
+            && self.water >= 0.80
+            && self.temperature >= 0.80
+            && self.atmosphere >= 0.80
+        {
+            TerraformStage::Habitable
+        } else if self.biomass > 0.001 {
+            TerraformStage::Biosphere
+        } else if self.water > 0.001 {
+            TerraformStage::Hydrosphere
+        } else if self.temperature > 0.001 {
+            TerraformStage::Warming
+        } else if self.atmosphere > 0.001 {
+            TerraformStage::Atmosphere
+        } else {
+            TerraformStage::Barren
+        }
+    }
+
+    /// First physical threshold that still blocks the next stage.
+    pub fn next_threshold(&self) -> &'static str {
+        if !self.can_terraform {
+            return "Body cannot be terraformed";
+        }
+        if self.atmosphere < 0.15 {
+            return "Atmosphere 15% to retain heat";
+        }
+        if self.temperature < 0.20 {
+            return "Warming 20% for surface water";
+        }
+        if self.atmosphere < 0.20 {
+            return "Atmosphere 20% for surface water";
+        }
+        if self.water < 0.30 {
+            return "Surface water 30% for biosphere";
+        }
+        if self.biomass < 0.85 {
+            return "Biomass 85% for full habitability";
+        }
+        if self.atmosphere < 1.0
+            || self.temperature < 1.0
+            || self.water < 1.0
+            || self.biomass < 1.0
+        {
+            return "Finish all stages to 100%";
+        }
+        "Fully habitable"
+    }
+
+    pub fn recompute_side_effects(&mut self) {
+        let dust = (self.atmosphere * 0.55 + self.temperature * 0.30)
+            * (1.0 - self.biomass * 0.85);
+        self.dust = dust.clamp(0.0, 1.0);
+        self.radiation = (1.0 - self.atmosphere * 0.90).clamp(0.02, 1.0);
+    }
+
+    pub fn sanitize(&mut self) {
+        self.atmosphere = self.atmosphere.clamp(0.0, 1.0);
+        self.temperature = self.temperature.clamp(0.0, 1.0);
+        self.water = self.water.clamp(0.0, 1.0);
+        self.biomass = self.biomass.clamp(0.0, 1.0);
+        self.volatiles = self.volatiles.clamp(0.0, TERRAFORM_VOLATILE_CAP);
+        self.dust = self.dust.clamp(0.0, 1.0);
+        self.radiation = self.radiation.clamp(0.0, 1.0);
+        self.base_habitability = self.base_habitability.clamp(0.0, 1.0);
+        self.trend_atmosphere = self.trend_atmosphere.clamp(-1.0, 1.0);
+        self.trend_temperature = self.trend_temperature.clamp(-1.0, 1.0);
+        self.trend_water = self.trend_water.clamp(-1.0, 1.0);
+        self.trend_biomass = self.trend_biomass.clamp(-1.0, 1.0);
+        self.trend_volatiles = self.trend_volatiles.clamp(-100.0, 100.0);
+    }
+
+    /// Habitability the body should have at its current physical progress.
+    pub fn habitability_target(&self) -> f32 {
+        let completion = self.progress();
+        (self.base_habitability + (1.0 - self.base_habitability) * completion * 0.90)
+            .clamp(0.0, 0.98)
+    }
+
+    /// Multiplier applied to the body's measured surface hazard. It is exactly
+    /// 1.0 before terraforming starts, so untouched worlds are unaffected.
+    pub fn hazard_factor(&self) -> f32 {
+        let activity = self.progress().clamp(0.0, 1.0);
+        (1.0 + (self.dust * 0.25 + self.radiation * 0.18 - self.biomass * 0.20) * activity)
+            .clamp(0.25, 1.5)
+    }
+
+    /// Extra landing risk in the same 0..1 units as `TravelPlan::risk`.
+    pub fn landing_risk_delta(&self) -> f32 {
+        let activity = self.progress().clamp(0.0, 1.0);
+        (self.dust * 0.10 + self.radiation * 0.08) * activity
+    }
+
+    /// Temperature the body should have at the current warming progress.
+    pub fn temperature_target_c(&self) -> f32 {
+        self.base_mean_temp_c
+            + (self.target_mean_temp_c - self.base_mean_temp_c) * self.temperature
+    }
+}
+
+/// Only solid worlds already reachable by a surface colony can be terraformed.
+pub fn body_can_terraform(body: &CelestialBody) -> bool {
+    !matches!(
+        body.kind,
+        BodyKind::Star | BodyKind::GasGiant | BodyKind::AsteroidBelt
+    ) && body.name != "Earth"
+}
+
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MissionKind {
@@ -525,6 +744,8 @@ pub struct SpaceProgram {
     pub surface_buildings: Vec<OffworldBuilding>,
     pub surface_colonists: Vec<OffworldColonist>,
     pub total_launches: u64,
+    /// Per-body terraforming state. Indexed by solar-system body index.
+    pub terraform: Vec<BodyTerraform>,
     /// World seed used to lazily regenerate deterministic surface maps.
     seed: u64,
     /// Most recent simulated year, used for readable launch logs.
@@ -543,6 +764,12 @@ impl SpaceProgram {
         let surface_maps = (0..solar.bodies.len())
             .map(|_| OnceCell::new())
             .collect();
+        let terraform = solar
+            .bodies
+            .iter()
+            .enumerate()
+            .map(|(idx, body)| BodyTerraform::new(idx, body))
+            .collect();
 
         Self {
             active_liftoffs: Vec::new(),
@@ -556,6 +783,7 @@ impl SpaceProgram {
             surface_buildings: Vec::new(),
             surface_colonists: Vec::new(),
             total_launches: 0,
+            terraform,
             seed,
             current_year: 0.0,
             automated_launches: true,
@@ -702,11 +930,17 @@ impl SpaceProgram {
             .map(|h| h.kind)
             .collect::<Vec<_>>();
         let best_site_quality = map.best_landing_site().map(|s| s.quality).unwrap_or(0.5);
+        let mut hazard_risk = summary.mean_hazard.clamp(0.0, 1.0);
+        if let Some(tf) = self.terraform.get(body_idx).filter(|t| t.can_terraform) {
+            // Dust storms raise surface risk; thickening air shields the ground
+            // from radiation, and mature biomass stabilises the soil.
+            hazard_risk = (hazard_risk * tf.hazard_factor()).clamp(0.0, 1.0);
+        }
 
         Some(BodyEnvironment {
             body_idx,
             body_name: body.name,
-            hazard_risk: summary.mean_hazard.clamp(0.0, 1.0),
+            hazard_risk: hazard_risk.clamp(0.0, 1.0),
             dominant_hazards,
             landing_site_count: map.landing_sites.len(),
             best_site_quality,
@@ -765,11 +999,22 @@ impl SpaceProgram {
     }
 
     pub fn body_terraforming(&self, body_idx: usize) -> f32 {
+        if let Some(tf) = self.terraform.get(body_idx) {
+            if tf.can_terraform {
+                return tf.progress();
+            }
+        }
         self.colonies
             .iter()
             .filter(|c| c.body_idx == body_idx)
             .map(|c| c.terraforming)
             .fold(0.0_f32, f32::max)
+    }
+
+    /// Persistent multi-stage terraforming state for a body, if it can be
+    /// terraformed at all.
+    pub fn terraform_state(&self, body_idx: usize) -> Option<&BodyTerraform> {
+        self.terraform.get(body_idx).filter(|t| t.can_terraform)
     }
 
     pub fn moon_terraforming(&self) -> f32 {
@@ -905,13 +1150,19 @@ impl SpaceProgram {
             MissionKind::SupplyRun => -0.006,
             _ => 0.0,
         };
+        let terraform_risk = self
+            .terraform
+            .get(target_idx)
+            .map(|t| t.landing_risk_delta())
+            .unwrap_or(0.0);
         let risk = (0.02
             + (1.0 - body.habitability).clamp(0.0, 1.0) * 0.16
             + site_hazard * 0.22
             - site_quality * 0.07
             + (duration_days as f32 / 2_500.0) * 0.05
             + (delta_v / 60.0) * 0.08
-            + kind_risk)
+            + kind_risk
+            + terraform_risk)
             .clamp(0.02, 0.62);
 
         let mut tech_mask = Discovery::Rocketry as u16;
@@ -1826,6 +2077,11 @@ impl SpaceProgram {
                 }
             }
         }
+        let terra_progress: Vec<f32> = self
+            .terraform
+            .iter()
+            .map(|t| if t.can_terraform { t.progress() } else { 0.0 })
+            .collect();
 
         for col in &mut self.colonies {
             if col.status == ColonyStatus::Abandoned || col.population <= 0.0 {
@@ -1860,6 +2116,14 @@ impl SpaceProgram {
             let Some(env) = envs.get(col.body_idx).and_then(|e| e.clone()) else {
                 continue;
             };
+            // Hazard is a live planetary value: dust, radiation and biomass
+            // from terraforming feed back into colony consumption and wear.
+            col.hazard_risk = env.hazard_risk.clamp(0.0, 1.0);
+            let terra = terra_progress
+                .get(col.body_idx)
+                .copied()
+                .unwrap_or(0.0)
+                .clamp(0.0, 1.0);
             let site_factor = (0.70 + col.landing_quality * 0.55).clamp(0.65, 1.25);
             let access_factor = (0.55 + col.resource_access * 0.55).clamp(0.55, 1.0);
             let access = |value: f32| (value * access_factor * site_factor).clamp(0.0, 1.0);
@@ -1885,7 +2149,8 @@ impl SpaceProgram {
                 * site_factor
                 * powered
                 * maintained)
-                .clamp(0.0, 2.0);
+                .clamp(0.0, 2.0)
+                * (1.0 + terra * 0.30);
 
             // Local production is real: it needs local ice/atmosphere/metals,
             // working parts and (for most processes) fuel. Cold, dry or
@@ -1980,7 +2245,7 @@ impl SpaceProgram {
                             .unwrap_or("Unknown")
                     ));
                 }
-                let cap = col.population_cap().max(1.0);
+                let cap = (col.population_cap() * (1.0 + terra as f64 * 0.25)).max(1.0);
                 if col.population < cap {
                     let growth = col.population
                         * 0.0016
@@ -2053,30 +2318,204 @@ impl SpaceProgram {
                 * (if life_short { 0.55 } else { 1.0 });
             col.knowledge =
                 (col.knowledge + col.science_output * 0.00001 * dt_days).clamp(0.0, 1.0);
+        }
+        self.update_terraform(solar, dt_days, year, &envs);
+        for msg in logs {
+            self.push_log(year, msg);
+        }
+    }
 
-            let terraform_ready = !life_short && !fuel_short && !parts_short;
-            if let Some(body) = solar.bodies.get_mut(col.body_idx) {
-                if body.kind != BodyKind::GasGiant
-                    && terraform_ready
-                    && col.knowledge > 0.35
-                    && col.industry > 0.20
-                    && col.supplies > MIN_COLONY_SUPPLIES
-                    && col.terraforming < 1.0
+    /// Multi-stage terraforming engine. Progress is produced only by working
+    /// colonies on the body, consumes real volatile stock and fuel power, and
+    /// is gated by the previous physical stage.
+    fn update_terraform(
+        &mut self,
+        solar: &mut SolarSystem,
+        dt_days: f32,
+        _year: f64,
+        envs: &[Option<BodyEnvironment>],
+    ) {
+        if dt_days <= 0.0 {
+            return;
+        }
+        let body_count = self.terraform.len().min(self.body_templates.len());
+        for idx in 0..body_count {
+            if !self.terraform[idx].can_terraform {
+                continue;
+            }
+
+            // Working capacity comes from every active colony on the body.
+            // Fuel and parts are required: no maintenance, no atmosphere.
+            let mut ops = 0.0_f32;
+            let mut fuel_pool = 0.0_f32;
+            let mut water_pool = 0.0_f32;
+            for col in &self.colonies {
+                if col.body_idx != idx
+                    || !col.status.is_active()
+                    || col.population <= 0.0
+                    || col.fuel <= COLONY_STOCK_EPSILON
+                    || col.parts <= COLONY_STOCK_EPSILON
                 {
-                    col.terraforming = (col.terraforming
-                        + 0.00002 * dt_days * col.domes as f32 * col.industry)
-                        .min(1.0);
-                    body.habitability = (body.habitability + 0.00002 * dt_days * col.industry)
-                        .min(0.95);
-                    if body.name == "Mars" && body.mean_temp_c < 14.0 {
-                        body.mean_temp_c =
-                            (body.mean_temp_c + 0.0005 * dt_days * col.industry).min(14.0);
+                    continue;
+                }
+                ops += (col.industry
+                    * (0.40 + col.knowledge * 0.60)
+                    * (0.55 + col.domes as f32 * 0.10))
+                    .max(0.0);
+                fuel_pool += col.fuel.max(0.0);
+                water_pool += col.water.max(0.0);
+            }
+            ops = ops.min(6.0);
+            if ops <= 1e-6 {
+                let state = &mut self.terraform[idx];
+                state.trend_atmosphere = 0.0;
+                state.trend_temperature = 0.0;
+                state.trend_water = 0.0;
+                state.trend_biomass = 0.0;
+                state.trend_volatiles = 0.0;
+                state.recompute_side_effects();
+                continue;
+            }
+
+            let power_demand = ops * TERRAFORM_POWER_PER_OPS_DAY * dt_days;
+            let power_used = power_demand.min(fuel_pool).max(0.0);
+            let power_frac = if power_demand > 1e-6 {
+                (power_used / power_demand).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            if power_used > 0.0 && fuel_pool > 0.0 {
+                for col in &mut self.colonies {
+                    if col.body_idx == idx && col.fuel > 0.0 {
+                        let share = col.fuel / fuel_pool;
+                        col.fuel = (col.fuel - power_used * share).max(0.0);
                     }
                 }
             }
+
+            // Ice mining turns a little colony water into volatile feedstock.
+            // With no water stock there is no new gas and stages eventually
+            // stall, which is what makes the input test meaningful.
+            let water_access = envs
+                .get(idx)
+                .and_then(|e| e.as_ref())
+                .map(|e| e.water_access)
+                .unwrap_or(0.0);
+            let vol_prod = if water_pool > COLONY_STOCK_EPSILON && water_access > 0.01 {
+                ops * (TERRAFORM_VOLATILE_BASE + water_access * TERRAFORM_VOLATILE_PER_WATER)
+                    * dt_days
+                    * power_frac
+            } else {
+                0.0
+            };
+            let water_cost = (vol_prod * TERRAFORM_WATER_PER_VOLATILE).min(water_pool);
+            if water_cost > 0.0 && water_pool > 0.0 {
+                for col in &mut self.colonies {
+                    if col.body_idx == idx && col.water > 0.0 {
+                        let share = col.water / water_pool;
+                        col.water = (col.water - water_cost * share).max(0.0);
+                    }
+                }
+            }
+
+            let state = &mut self.terraform[idx];
+            let vol_before = state.volatiles;
+            state.volatiles = (state.volatiles + vol_prod).min(TERRAFORM_VOLATILE_CAP);
+
+            let active = ops > 0.0 && power_frac > 0.0;
+            let warm_gate = ((state.atmosphere - 0.15) / 0.25).clamp(0.0, 1.0);
+            let water_gate = ((state.atmosphere - 0.20) / 0.30)
+                .min((state.temperature - 0.20) / 0.30)
+                .clamp(0.0, 1.0);
+            let bio_gate = ((state.atmosphere - 0.45) / 0.25)
+                .min((state.temperature - 0.35) / 0.25)
+                .min((state.water - 0.30) / 0.25)
+                .clamp(0.0, 1.0);
+
+            let mut delta_atm = 0.0_f32;
+            let mut delta_temp = 0.0_f32;
+            let mut delta_water = 0.0_f32;
+            let mut delta_bio = 0.0_f32;
+
+            if active {
+                // Stage 1: thicken the atmosphere from volatile stock.
+                let desired = ops * TERRAFORM_ATMOSPHERE_RATE * dt_days * power_frac;
+                let max_input = state.volatiles / TERRAFORM_ATMOSPHERE_VOLATILES;
+                delta_atm = desired
+                    .min(max_input)
+                    .min(1.0 - state.atmosphere)
+                    .max(0.0);
+                state.atmosphere += delta_atm;
+                state.volatiles -= delta_atm * TERRAFORM_ATMOSPHERE_VOLATILES;
+            }
+            if active && warm_gate > 0.0 {
+                // Stage 2: greenhouse warming, still consuming volatiles.
+                let desired =
+                    ops * TERRAFORM_WARMING_RATE * dt_days * power_frac * warm_gate;
+                let max_input = state.volatiles / TERRAFORM_WARMING_VOLATILES;
+                delta_temp = desired
+                    .min(max_input)
+                    .min(1.0 - state.temperature)
+                    .max(0.0);
+                state.temperature += delta_temp;
+                state.volatiles -= delta_temp * TERRAFORM_WARMING_VOLATILES;
+            }
+            if active && water_gate > 0.0 {
+                // Stage 3: import/melt water once pressure and temperature hold.
+                let desired = ops * TERRAFORM_WATER_RATE * dt_days * power_frac * water_gate;
+                let max_input = state.volatiles / TERRAFORM_WATER_VOLATILES;
+                delta_water = desired
+                    .min(max_input)
+                    .min(1.0 - state.water)
+                    .max(0.0);
+                state.water += delta_water;
+                state.volatiles -= delta_water * TERRAFORM_WATER_VOLATILES;
+            }
+            if active && bio_gate > 0.0 {
+                // Stage 4: biomass grows out of the new hydrosphere and needs
+                // both nutrients (volatiles) and standing water.
+                let desired = ops * TERRAFORM_BIOMASS_RATE * dt_days * power_frac * bio_gate;
+                let max_vol = state.volatiles / TERRAFORM_BIOMASS_VOLATILES;
+                let max_water = ((state.water - 0.30).max(0.0)) / 0.25;
+                delta_bio = desired
+                    .min(max_vol)
+                    .min(max_water)
+                    .min(1.0 - state.biomass)
+                    .max(0.0);
+                state.biomass += delta_bio;
+                state.volatiles -= delta_bio * TERRAFORM_BIOMASS_VOLATILES;
+                state.water = (state.water - delta_bio * 0.25).max(0.30);
+            }
+
+            let inv_year = 365.0 / dt_days;
+            state.trend_atmosphere = delta_atm * inv_year;
+            state.trend_temperature = delta_temp * inv_year;
+            state.trend_water = delta_water * inv_year;
+            state.trend_biomass = delta_bio * inv_year;
+            state.trend_volatiles = (state.volatiles - vol_before) * inv_year;
+            state.sanitize();
+            state.recompute_side_effects();
         }
-        for msg in logs {
-            self.push_log(year, msg);
+
+        // Publish the measured planetary state back onto the bodies and mirror
+        // the body-wide progress onto each colony for the UI and old saves.
+        for idx in 0..body_count {
+            let Some(state) = self.terraform.get(idx) else {
+                continue;
+            };
+            if !state.can_terraform {
+                continue;
+            }
+            let habitability = state.habitability_target();
+            let mean_temp_c = state.temperature_target_c();
+            let progress = state.progress();
+            if let Some(body) = solar.bodies.get_mut(idx) {
+                body.habitability = habitability;
+                body.mean_temp_c = mean_temp_c;
+            }
+            for col in self.colonies.iter_mut().filter(|c| c.body_idx == idx) {
+                col.terraforming = progress;
+            }
         }
     }
 
@@ -2214,6 +2653,57 @@ impl SpaceProgram {
             if col.landing_quality <= 0.0 {
                 col.landing_quality = (0.30 + col.resource_access * 0.45).clamp(0.2, 0.9);
             }
+        }
+    }
+
+    /// Ensure one terraforming record exists for every solar body, and repair
+    /// invariants after a load or a seed change.
+    pub fn normalize_terraform_states(&mut self) {
+        let body_count = self.body_templates.len();
+        if self.terraform.len() < body_count {
+            for idx in self.terraform.len()..body_count {
+                let body = self.body_templates[idx].clone();
+                self.terraform.push(BodyTerraform::new(idx, &body));
+            }
+        }
+        self.terraform.truncate(body_count);
+        for (idx, state) in self.terraform.iter_mut().enumerate() {
+            state.body_idx = idx;
+            state.can_terraform = body_can_terraform(&self.body_templates[idx]);
+            if state.target_mean_temp_c <= 0.0 {
+                state.target_mean_temp_c = 15.0;
+            }
+            state.sanitize();
+            state.recompute_side_effects();
+        }
+    }
+
+    /// v16 and earlier stored a single `terraforming` fraction per colony.
+    /// Convert the best per-body value into the four measured stage values so
+    /// old worlds keep their progress instead of restarting from zero.
+    pub fn migrate_legacy_terraforming(&mut self) {
+        for idx in 0..self.terraform.len() {
+            if !self.terraform[idx].can_terraform {
+                continue;
+            }
+            let legacy = self
+                .colonies
+                .iter()
+                .filter(|c| c.body_idx == idx)
+                .map(|c| c.terraforming)
+                .fold(0.0_f32, f32::max)
+                .clamp(0.0, 1.0);
+            if legacy <= 0.0 {
+                continue;
+            }
+            let state = &mut self.terraform[idx];
+            state.atmosphere = legacy;
+            state.temperature = (legacy * 0.80).clamp(0.0, 1.0);
+            state.water = (legacy * 0.60).clamp(0.0, 1.0);
+            state.biomass = (legacy * 0.40).clamp(0.0, 1.0);
+            state.volatiles = 0.0;
+            state.sanitize();
+            state.recompute_side_effects();
         }
     }
 }
@@ -3111,6 +3601,216 @@ mod tests {
         space.step(&mut solar, &mut civ, &ConflictSystem::new(1), 1.0, 0.2);
         let later = space.inbound_resupply_days(id).expect("still inbound");
         assert!(later < eta, "ETA must count down: {eta} -> {later}");
+    }
+
+    fn terraform_colony(body_idx: usize) -> SpaceColony {
+        SpaceColony {
+            id: 99,
+            name: "Terraform Station".to_string(),
+            founder_tribe: "Auria".to_string(),
+            culture: CultureStyle::Timberland,
+            color: [90, 140, 200],
+            body_idx,
+            founded_year: 0.0,
+            surface_x: 0.5,
+            surface_y: 0.5,
+            population: 20.0,
+            domes: 2,
+            terraforming: 0.0,
+            science_output: 0.0,
+            supplies: 20_000.0,
+            oxygen: 8_000.0,
+            water: 20_000.0,
+            food: 8_000.0,
+            fuel: 5_000.0,
+            parts: 500.0,
+            equipment: 80.0,
+            industry: 0.8,
+            knowledge: 0.8,
+            status: ColonyStatus::Stable,
+            last_resupply_year: 0.0,
+            resource_access: 0.7,
+            hazard_risk: 0.2,
+            landing_quality: 0.7,
+            kind: ColonyKind::Surface,
+            mining_yield: 0.0,
+            mined_units: 0.0,
+        }
+    }
+
+    #[test]
+    fn terraforming_needs_facilities_and_never_progresses_for_free() {
+        let (mut solar, mut space) = setup();
+        let mut civ = civ_with(&test_tribe());
+        let before = space.terraform[5].progress();
+        for _ in 0..50 {
+            space.step(&mut solar, &mut civ, &ConflictSystem::new(1), 10.0, 0.1);
+        }
+        let state = &space.terraform[5];
+        assert_eq!(before, 0.0);
+        assert_eq!(state.progress(), 0.0, "no colony means no terraforming");
+        assert_eq!(state.stage(), TerraformStage::Barren);
+        assert_eq!(space.body_terraforming(5), 0.0);
+    }
+
+    #[test]
+    fn terraforming_stages_progress_in_order_from_real_facilities() {
+        let (mut solar, mut space) = setup();
+        let mut civ = civ_with(&test_tribe());
+        space.colonies.push(terraform_colony(5));
+        let base_temp = solar.bodies[5].mean_temp_c;
+        let base_habit = solar.bodies[5].habitability;
+
+        // Early ticks: atmosphere first, before warming/water/biomass.
+        for _ in 0..8 {
+            space.step(&mut solar, &mut civ, &ConflictSystem::new(1), 10.0, 0.2);
+        }
+        let early = space.terraform[5].clone();
+        assert!(early.atmosphere > 0.0, "atmosphere must rise first");
+        assert_eq!(early.temperature, 0.0, "warming is gated by atmosphere");
+        assert_eq!(early.water, 0.0);
+        assert_eq!(early.biomass, 0.0);
+        assert_eq!(early.stage(), TerraformStage::Atmosphere);
+
+        // Long run: later stages unlock and body values move with them.
+        let mut last = early.clone();
+        for i in 0..400 {
+            space.step(&mut solar, &mut civ, &ConflictSystem::new(1), 10.0, 1.0 + i as f64);
+            let now = space.terraform[5].clone();
+            assert!(
+                now.progress() + 1e-5 >= last.progress(),
+                "progress must not go backwards"
+            );
+            assert!(now.atmosphere + 1e-5 >= last.atmosphere);
+            assert!(now.temperature + 1e-5 >= last.temperature);
+            if now.biomass <= 0.0 {
+                assert!(
+                    now.water + 1e-5 >= last.water,
+                    "water grows until the biosphere starts drawing it down"
+                );
+            }
+            assert!(now.biomass + 1e-5 >= last.biomass);
+            last = now;
+        }
+        let state = &space.terraform[5];
+        assert!(state.atmosphere > 0.95);
+        assert!(state.temperature > 0.95);
+        assert!(state.water > 0.90);
+        assert!(state.biomass > 0.85);
+        assert_eq!(state.stage(), TerraformStage::Habitable);
+        assert!(state.dust > 0.0 && state.radiation < 0.20);
+        assert!(solar.bodies[5].mean_temp_c > base_temp);
+        assert!(solar.bodies[5].habitability > base_habit);
+        assert!((space.colonies[0].terraforming - state.progress()).abs() < 1e-6);
+    }
+
+    #[test]
+    fn terraforming_stalls_when_volatile_inputs_are_depleted() {
+        let (mut solar, mut space) = setup();
+        space.colonies.push(terraform_colony(5));
+        space.terraform[5].volatiles = 0.05;
+
+        // A body with no local ice cannot replenish volatile feedstock.
+        let mut envs = vec![None; space.body_templates.len()];
+        envs[5] = Some(BodyEnvironment {
+            body_idx: 5,
+            body_name: "Mars",
+            hazard_risk: 0.25,
+            dominant_hazards: vec![HazardKind::DustStorms],
+            landing_site_count: 4,
+            best_site_quality: 0.6,
+            oxygen_access: 0.4,
+            water_access: 0.0,
+            food_access: 0.1,
+            fuel_access: 0.4,
+            parts_access: 0.5,
+            solar_factor: 0.5,
+        });
+
+        for _ in 0..50 {
+            space.update_terraform(&mut solar, 2.0, 0.1, &envs);
+        }
+        let after = space.terraform[5].clone();
+        assert!(after.atmosphere > 0.0);
+        assert!(after.atmosphere <= 0.05 / TERRAFORM_ATMOSPHERE_VOLATILES + 1e-4);
+        assert!(after.volatiles < 1e-4, "volatile stock must be spent");
+
+        let frozen = after.atmosphere;
+        for _ in 0..200 {
+            space.update_terraform(&mut solar, 2.0, 0.5, &envs);
+        }
+        let later = &space.terraform[5];
+        assert!(
+            (later.atmosphere - frozen).abs() < 1e-6,
+            "no volatiles means no free atmosphere progress"
+        );
+        assert_eq!(later.temperature, 0.0);
+        assert_eq!(later.water, 0.0);
+        assert_eq!(later.biomass, 0.0);
+    }
+
+    #[test]
+    fn terraforming_raises_habitability_lowers_hazard_and_landing_risk() {
+        let (mut solar, mut space) = setup();
+        let tribe = test_tribe();
+        let barren_env = space.body_environment(5).expect("mars env");
+        let barren_risk = space.travel_plan(&solar, 5, 12).expect("mars plan").risk;
+        let base_habit = solar.bodies[5].habitability;
+
+        {
+            let state = &mut space.terraform[5];
+            state.atmosphere = 1.0;
+            state.temperature = 1.0;
+            state.water = 1.0;
+            state.biomass = 1.0;
+            state.recompute_side_effects();
+        }
+        // Apply measured state to the body through one short tick.
+        let mut colony = terraform_colony(5);
+        colony.water = 0.0;
+        space.colonies.push(colony);
+        space.step(
+            &mut solar,
+            &mut civ_with(&tribe),
+            &ConflictSystem::new(1),
+            1.0,
+            0.1,
+        );
+        let green_env = space.body_environment(5).expect("mars env");
+        let green_risk = space.travel_plan(&solar, 5, 12).expect("mars plan").risk;
+
+        assert!(solar.bodies[5].habitability > base_habit);
+        assert!(green_env.hazard_risk < barren_env.hazard_risk);
+        assert!(green_risk < barren_risk, "habitability must reduce landing risk");
+        assert!(space.terraform[5].dust < 0.2);
+        assert!(space.terraform[5].radiation < 0.2);
+    }
+
+    #[test]
+    fn terraforming_is_deterministic_for_the_same_seed_and_actions() {
+        fn run() -> BodyTerraform {
+            let (mut solar, mut space) = setup();
+            let mut civ = civ_with(&test_tribe());
+            space.colonies.push(terraform_colony(5));
+            for i in 0..60 {
+                space.step(
+                    &mut solar,
+                    &mut civ,
+                    &ConflictSystem::new(1),
+                    5.0,
+                    i as f64 * 0.1,
+                );
+            }
+            space.terraform[5].clone()
+        }
+        let a = run();
+        let b = run();
+        assert_eq!(a.atmosphere, b.atmosphere);
+        assert_eq!(a.temperature, b.temperature);
+        assert_eq!(a.water, b.water);
+        assert_eq!(a.biomass, b.biomass);
+        assert_eq!(a.volatiles, b.volatiles);
+        assert_eq!(a.stage(), b.stage());
     }
 
     fn civ_with(tribe: &Tribe) -> CivilizationSystem {
