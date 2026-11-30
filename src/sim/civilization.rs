@@ -27,6 +27,7 @@ use crate::sim::prerequisites::{
     CivProfile, CivRequirements, CivRequirementsState, GovernmentChange, GovernmentTier, Structure,
 };
 use crate::sim::remnants::{RemnantCause, RemnantsSystem};
+use crate::sim::schools::{classroom_capacity, teacher_quality, Curriculum, SchoolRecord};
 use crate::sim::social::{
     act_term, concept_term, social_standing_weight, Concept, SocialStats, SpeechAct, TribeLanguage,
     TribeRelation, Utterance, NUM_POLICY_FEATURES,
@@ -2520,15 +2521,11 @@ impl CivilizationSystem {
                         beings.home_y[m_idx],
                     ),
                 };
-                if let Some((sid, ax, ay)) = school_pick {
-                    beings.has_school_target[m_idx] = true;
-                    beings.school_building_id[m_idx] = Some(sid);
+                if let Some((_sid, ax, ay)) = school_pick {
                     beings.school_x[m_idx] = ax;
                     beings.school_y[m_idx] = ay;
                     beings.school_archive_mask[m_idx] = t.archived_discoveries;
                 } else {
-                    beings.has_school_target[m_idx] = false;
-                    beings.school_building_id[m_idx] = None;
                     beings.school_archive_mask[m_idx] = 0;
                 }
 
@@ -2685,6 +2682,266 @@ impl CivilizationSystem {
                 }
             }
 
+            // Real school admission. Capacity comes from the physical Academy,
+            // teachers from educated living Scholars, and students are chosen
+            // deterministically. A citizen who cannot get a seat is not
+            // enrolled, and a student who stops attending eventually drops out.
+            let books = self.knowledge.volumes(t.id) as u32;
+            let has_workshop = !workshop_buildings.is_empty();
+            let has_clinic = !clinic_buildings.is_empty();
+            let mut school_capacity: HashMap<u32, usize> = HashMap::new();
+            let mut school_teachers: HashMap<u32, Vec<usize>> = HashMap::new();
+            let mut school_students: HashMap<u32, Vec<usize>> = HashMap::new();
+            let mut school_waiting: HashMap<u32, usize> = HashMap::new();
+            for (sid, _, _) in &school_buildings {
+                let cap = t
+                    .buildings
+                    .iter()
+                    .find(|b| b.id == *sid)
+                    .map(|b| classroom_capacity(&b.rooms, b.condition))
+                    .unwrap_or(1);
+                school_capacity.insert(*sid, cap);
+                school_teachers.insert(*sid, Vec::new());
+                school_students.insert(*sid, Vec::new());
+                school_waiting.insert(*sid, 0);
+            }
+
+            let teacher_quality_for = |m: usize, ratio: f32| -> f32 {
+                teacher_quality(
+                    beings.education_level[m],
+                    (beings.live_culture.best_for(m) / 100.0).clamp(0.0, 1.0),
+                    beings.school_teaching_days[m],
+                    ratio,
+                )
+            };
+
+            let mut teacher_candidates: Vec<usize> = members
+                .iter()
+                .copied()
+                .filter(|&m| {
+                    beings.role[m] == CitizenRole::Scholar
+                        && beings.age_days[m] >= 16.0 * 365.25
+                        && beings.education_level[m] >= 0.20
+                        && !beings.school_dropped_out[m]
+                })
+                .collect();
+            teacher_candidates.sort_by(|&a, &b| {
+                teacher_quality_for(b, 1.0)
+                    .total_cmp(&teacher_quality_for(a, 1.0))
+                    .then_with(|| beings.ids[a].cmp(&beings.ids[b]))
+            });
+            for m in teacher_candidates {
+                let mut best: Option<(u32, f32)> = None;
+                for (sid, sx, sy) in &school_buildings {
+                    let cap = *school_capacity.get(sid).unwrap_or(&1);
+                    let slots = (cap / 6).max(1);
+                    let list = school_teachers.get(sid).map(|v| v.len()).unwrap_or(0);
+                    if list >= slots {
+                        continue;
+                    }
+                    let dx = SpatialGrid::wrapped_dx(beings.x[m], *sx);
+                    let dy = beings.y[m] - *sy;
+                    let d2 = dx * dx + dy * dy;
+                    if best.map(|(_, bd)| d2 < bd).unwrap_or(true) {
+                        best = Some((*sid, d2));
+                    }
+                }
+                if let Some((sid, _)) = best {
+                    school_teachers.entry(sid).or_default().push(m);
+                }
+            }
+
+            // Clear last tick's admission before re-selecting. Remember who
+            // already had a seat so returning students keep their priority.
+            let previous_seats: HashMap<usize, u32> = members
+                .iter()
+                .filter_map(|&m| {
+                    if beings.has_school_target[m] {
+                        beings.school_building_id[m].map(|sid| (m, sid))
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            for &m in &members {
+                beings.has_school_target[m] = false;
+                beings.school_building_id[m] = None;
+                beings.school_teacher_id[m] = None;
+                beings.school_teacher_quality[m] = 0.0;
+            }
+
+            #[derive(Clone, Copy)]
+            struct StudentCandidate {
+                priority: u8,
+                school_id: u32,
+                member: usize,
+                distance2: f32,
+                quality: f32,
+            }
+            let mut candidates: Vec<StudentCandidate> = Vec::new();
+            for &m in &members {
+                if beings.school_dropped_out[m] {
+                    continue;
+                }
+                let pick = match beings.home_id[m] {
+                    Some(hid) => *school_pick_cache.entry(hid).or_insert_with(|| {
+                        pick_near(&school_buildings, beings.home_x[m], beings.home_y[m])
+                    }),
+                    None => pick_near(&school_buildings, beings.x[m], beings.y[m]),
+                };
+                let Some((sid, sx, sy)) = pick else {
+                    continue;
+                };
+                if school_teachers.get(&sid).map_or(false, |t| t.contains(&m)) {
+                    continue;
+                }
+                let age_years = beings.age_days[m] / 365.25;
+                if age_years < 6.0 {
+                    continue;
+                }
+                let had_seat = previous_seats.get(&m) == Some(&sid);
+                let archive_gap =
+                    (beings.school_archive_mask[m] & !beings.discoveries[m]) != 0;
+                let priority = if age_years < 18.0 {
+                    5
+                } else if had_seat {
+                    4
+                } else if beings.role[m] == CitizenRole::Scholar {
+                    3
+                } else if archive_gap {
+                    2
+                } else {
+                    0
+                };
+                if priority == 0 {
+                    continue;
+                }
+                let teacher_count = school_teachers.get(&sid).map(|v| v.len()).unwrap_or(0);
+                let cap = *school_capacity.get(&sid).unwrap_or(&1);
+                let ratio = if teacher_count == 0 {
+                    cap as f32
+                } else {
+                    cap as f32 / teacher_count as f32
+                };
+                let quality = school_teachers
+                    .get(&sid)
+                    .and_then(|list| {
+                        list.iter()
+                            .map(|&t| teacher_quality_for(t, ratio))
+                            .fold(None, |acc: Option<f32>, q| {
+                                Some(acc.map_or(q, |a| a.max(q)))
+                            })
+                    })
+                    .unwrap_or(0.0);
+                let dx = SpatialGrid::wrapped_dx(beings.home_x[m], sx);
+                let dy = beings.home_y[m] - sy;
+                candidates.push(StudentCandidate {
+                    priority,
+                    school_id: sid,
+                    member: m,
+                    distance2: dx * dx + dy * dy,
+                    quality,
+                });
+            }
+            candidates.sort_by(|a, b| {
+                b.priority
+                    .cmp(&a.priority)
+                    .then_with(|| a.distance2.total_cmp(&b.distance2))
+                    .then_with(|| beings.ids[a.member].cmp(&beings.ids[b.member]))
+            });
+            for candidate in candidates {
+                let sid = candidate.school_id;
+                let cap = *school_capacity.get(&sid).unwrap_or(&1);
+                let enrolled = school_students.get(&sid).map(|v| v.len()).unwrap_or(0);
+                if enrolled >= cap {
+                    *school_waiting.entry(sid).or_insert(0) += 1;
+                    continue;
+                }
+                let m = candidate.member;
+                let (sx, sy) = t
+                    .buildings
+                    .iter()
+                    .find(|b| b.id == sid)
+                    .map(|b| b.entry_point())
+                    .unwrap_or((beings.school_x[m], beings.school_y[m]));
+                beings.has_school_target[m] = true;
+                beings.school_building_id[m] = Some(sid);
+                beings.school_x[m] = sx;
+                beings.school_y[m] = sy;
+                beings.school_archive_mask[m] = t.archived_discoveries;
+                beings.school_teacher_quality[m] = candidate.quality;
+                beings.school_teacher_id[m] = school_teachers
+                    .get(&sid)
+                    .and_then(|list| list.first())
+                    .map(|&teacher| beings.ids[teacher]);
+                school_students.entry(sid).or_default().push(m);
+            }
+
+            let mut records: Vec<SchoolRecord> = Vec::new();
+            for (sid, sx, sy) in &school_buildings {
+                let cap = *school_capacity.get(sid).unwrap_or(&1) as u32;
+                let teachers = school_teachers.get(sid).cloned().unwrap_or_default();
+                let students = school_students.get(sid).cloned().unwrap_or_default();
+                let enrolled = students.len() as u32;
+                let attending = students
+                    .iter()
+                    .filter(|&&m| beings.studying_at_school[m])
+                    .count() as u32;
+                let mut avg = [0.0f32; crate::sim::schools::SUBJECT_COUNT];
+                if !students.is_empty() {
+                    for &m in &students {
+                        for (slot, value) in avg.iter_mut().enumerate() {
+                            *value += beings.school_curriculum[m][slot];
+                        }
+                    }
+                    let inv = 1.0 / students.len() as f32;
+                    for value in &mut avg {
+                        *value *= inv;
+                    }
+                }
+                let teacher_count = teachers.len();
+                let ratio = if teacher_count == 0 {
+                    cap as f32
+                } else {
+                    cap as f32 / teacher_count as f32
+                };
+                let quality = teachers
+                    .iter()
+                    .map(|&m| teacher_quality_for(m, ratio))
+                    .fold(0.0f32, f32::max);
+                let mut record = SchoolRecord::new(*sid, t.id, *sx, *sy);
+                record.capacity = cap;
+                record.enrolled = enrolled;
+                record.attending = attending;
+                record.waiting = *school_waiting.get(sid).unwrap_or(&0) as u32;
+                record.teachers = teachers.iter().map(|&m| beings.ids[m]).collect();
+                record.students = students.iter().map(|&m| beings.ids[m]).collect();
+                record.teacher_quality = quality;
+                record.books = books;
+                record.avg_mastery = avg;
+                record.curriculum =
+                    Curriculum::for_school(books, has_workshop, has_clinic, quality, literacy);
+                records.push(record);
+            }
+            beings.schools.replace_tribe(t.id, records, literacy);
+            let school_effects = beings.schools.effects(t.id);
+
+            // Medicine taught in the classroom is practised in the village:
+            // graduates reduce recovery time and infection duration.
+            if school_effects.health > 0.0 {
+                let heal = 0.006 * school_effects.health * dt_days;
+                for &m in &members {
+                    if beings.health[m] < 1.0 {
+                        beings.health[m] = (beings.health[m] + heal).min(1.0);
+                    }
+                    if beings.infection_days[m] > 0.0 {
+                        beings.infection_days[m] =
+                            (beings.infection_days[m] - 0.35 * school_effects.health * dt_days)
+                                .max(0.0);
+                    }
+                }
+            }
+
             // Drop stale interior references, then refresh room occupancy.
             for &m_idx in &members {
                 if let Some(bid) = beings.inside_building[m_idx] {
@@ -2716,7 +2973,8 @@ impl CivilizationSystem {
             let build_power = ((0.12
                 + builders as f32 * 0.22
                 + (members.len() as f32 * 0.01).min(0.2))
-                * effects.construction)
+                * effects.construction
+                * (1.0 + 0.30 * school_effects.construction))
                 .min(2.8);
             let mut treasury = t.materials;
             for b in &mut t.buildings {
@@ -2733,7 +2991,17 @@ impl CivilizationSystem {
             }
             for b in &mut t.buildings {
                 if b.construction_left <= 0.0 && b.upgrade_to.is_none() {
-                    b.decay(dt_days);
+                    let upkeep = 1.0 - 0.45 * school_effects.administration;
+                    b.decay(dt_days * upkeep);
+                    // Literate administrators keep records, schedules and
+                    // maintenance gangs working; trained craftsmen repair
+                    // ordinary wear instead of replacing whole structures.
+                    if b.condition < 1.0 {
+                        b.condition = (b.condition
+                            + 0.0010 * school_effects.administration * dt_days
+                            + 0.0015 * school_effects.construction * dt_days)
+                            .min(1.0);
+                    }
                 }
             }
             t.materials = treasury.clamp(0.0, 4000.0);
@@ -3446,7 +3714,13 @@ impl CivilizationSystem {
                 + research_ctx.universities as f32 * 0.015
                 + research_ctx.workshops as f32 * 0.002)
                 * (0.45 + education.clamp(0.0, 1.0) * 0.55)
-                * (1.0 + (members.len() as f32 / 120.0).min(0.5));
+                * (1.0 + (members.len() as f32 / 120.0).min(0.5))
+                // Literate, numerate graduates make the same scholars and
+                // instruments go further. A school with no attending students
+                // contributes nothing here.
+                * (1.0
+                    + 0.60 * school_effects.research
+                    + 0.20 * school_effects.administration);
             if base_research_rate > 0.0 && dt_days > 0.0 {
                 if let Some(target) = t.tech.next_research(&research_ctx) {
                     let node = target.node();

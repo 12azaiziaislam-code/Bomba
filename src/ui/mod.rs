@@ -5264,6 +5264,95 @@ impl GenesisApp {
                     t.labs,
                     if t.has_launchpad { " [Launchpad]" } else { "" }
                 ));
+
+                let school_effects = self.sim.beings.schools.effects(t.id);
+                let school_records: Vec<_> = self.sim.beings.schools.records_for(t.id).collect();
+                if school_effects.has_school() || !school_records.is_empty() {
+                    ui.add_space(4.0);
+                    ui.label("Academies — real teachers, curriculum and literacy");
+                    let total_capacity: u32 = school_records.iter().map(|r| r.capacity).sum();
+                    ui.small(format!(
+                        "Teachers {} | Students {}/{} seats | Graduates {} | Dropouts {} | Literacy {:.0}% | Lessons {} | Attendance {:.0} student-days",
+                        school_effects.teachers,
+                        school_effects.students,
+                        total_capacity,
+                        school_effects.graduates,
+                        school_effects.dropouts,
+                        self.tribe_literacy(t.id) * 100.0,
+                        self.sim.beings.schools.total_lessons,
+                        self.sim.beings.schools.total_attendance_days
+                    ));
+                    let name_of = |id: u64| -> String {
+                        self.sim
+                            .beings
+                            .ids
+                            .iter()
+                            .position(|candidate| *candidate == id)
+                            .map(|idx| self.sim.beings.names[idx].clone())
+                            .unwrap_or_else(|| format!("#{id}"))
+                    };
+                    for record in school_records.iter().take(3) {
+                        ui.small(format!(
+                            "Academy #{} at ({:.0},{:.0}) — {}/{} seats, {} waiting | teacher quality {:.0}% | {:.0}% attending | books {}",
+                            record.building_id,
+                            record.x,
+                            record.y,
+                            record.enrolled,
+                            record.capacity,
+                            record.waiting,
+                            record.teacher_quality * 100.0,
+                            if record.enrolled > 0 {
+                                record.attending as f32 / record.enrolled as f32 * 100.0
+                            } else {
+                                0.0
+                            },
+                            record.books
+                        ));
+                        ui.small(format!("   Curriculum: {}", record.curriculum.summary()));
+                        let teachers: Vec<String> = record
+                            .teachers
+                            .iter()
+                            .take(4)
+                            .map(|id| name_of(*id))
+                            .collect();
+                        ui.small(format!(
+                            "   Teachers: {}",
+                            if teachers.is_empty() {
+                                "none (no lesson transfer)".to_string()
+                            } else {
+                                teachers.join(", ")
+                            }
+                        ));
+                        let students: Vec<String> = record
+                            .students
+                            .iter()
+                            .take(5)
+                            .map(|id| name_of(*id))
+                            .collect();
+                        ui.small(format!(
+                            "   Students: {}{}",
+                            if students.is_empty() {
+                                "none".to_string()
+                            } else {
+                                students.join(", ")
+                            },
+                            if record.students.len() > 5 {
+                                format!(" (+{} more)", record.students.len() - 5)
+                            } else {
+                                String::new()
+                            }
+                        ));
+                    }
+                    ui.small(format!(
+                        "School effects: research +{:.0}% | construction +{:.0}% | health +{:.0}% | administration +{:.0}% | literacy {:.0}%",
+                        school_effects.research * 100.0,
+                        school_effects.construction * 100.0,
+                        school_effects.health * 100.0,
+                        school_effects.administration * 100.0,
+                        school_effects.literacy * 100.0
+                    ));
+                }
+
                 let fields = self
                     .sim
                     .civ
