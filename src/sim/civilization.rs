@@ -12,6 +12,7 @@ use crate::sim::economy::{
 };
 use crate::sim::culture::{CultureEventKind, CultureSystem};
 use crate::sim::espionage::EspionageSystem;
+use crate::sim::faith::{FaithEventKind, FaithSystem};
 use crate::sim::fauna::SpatialGrid;
 use crate::sim::infrastructure::{InfraEffects, InfrastructureSystem};
 use crate::sim::institutions::{
@@ -1849,6 +1850,9 @@ pub struct CivilizationSystem {
     /// Beliefs, rites, festivals, art and sacred sites. Real environment and
     /// event pressures drive every belief; nothing is scripted.
     pub culture: CultureSystem,
+    /// Emergent religious and philosophical movements layered over culture:
+    /// doctrines, real adherents, conversion, schism and identity.
+    pub faith: FaithSystem,
     /// Classes, land and rent, migration, crime and social mobility.
     pub society: SocietySystem,
     /// Derived government ladder and last profile snapshot per tribe. Profiles
@@ -1904,6 +1908,7 @@ impl CivilizationSystem {
             event_log: VecDeque::with_capacity(48),
             media: MediaSystem::new(seed),
             culture: CultureSystem::new(seed ^ 0xC0DE_C01E),
+            faith: FaithSystem::new(seed ^ 0xFA17_2026),
             society: SocietySystem::new(seed ^ 0x5C1E_7A9B),
             civ_requirements: CivRequirementsState::default(),
             next_event_id: 1,
@@ -4040,6 +4045,32 @@ impl CivilizationSystem {
                 || event.kind == CultureEventKind::SiteCompleted
                 || event.kind == CultureEventKind::PriestOrdained
             {
+                self.push_event_log(year, event.message.clone());
+            }
+            self.push_log(year, event.message);
+        }
+
+        // 7. Faith movements: doctrines, adherents, conversion and schism.
+        // Runs after culture so it can read today's beliefs, priests and
+        // sacred sites, and can add festival art and construction work to the
+        // same culture state.
+        let faith_events = self.faith.step(
+            &mut self.tribes,
+            &mut self.culture,
+            &self.relations,
+            beings,
+            dt_days,
+            year,
+        );
+        for event in faith_events {
+            if matches!(
+                event.kind,
+                FaithEventKind::MovementFounded
+                    | FaithEventKind::Schism
+                    | FaithEventKind::Transmission
+                    | FaithEventKind::Festival
+                    | FaithEventKind::Tension
+            ) {
                 self.push_event_log(year, event.message.clone());
             }
             self.push_log(year, event.message);

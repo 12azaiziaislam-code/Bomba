@@ -166,6 +166,7 @@ pub enum ArtForm {
     Mural,
     Song,
     Epic,
+    Monument,
 }
 
 impl ArtForm {
@@ -174,6 +175,7 @@ impl ArtForm {
             ArtForm::Mural => 0,
             ArtForm::Song => 1,
             ArtForm::Epic => 2,
+            ArtForm::Monument => 3,
         }
     }
 
@@ -182,6 +184,7 @@ impl ArtForm {
             0 => Some(ArtForm::Mural),
             1 => Some(ArtForm::Song),
             2 => Some(ArtForm::Epic),
+            3 => Some(ArtForm::Monument),
             _ => None,
         }
     }
@@ -191,6 +194,7 @@ impl ArtForm {
             ArtForm::Mural => "Mural",
             ArtForm::Song => "Song",
             ArtForm::Epic => "Epic",
+            ArtForm::Monument => "Monument",
         }
     }
 }
@@ -206,6 +210,7 @@ pub enum ArtSubject {
     Victory,
     Mourning,
     Foundation,
+    Faith,
 }
 
 impl ArtSubject {
@@ -220,6 +225,7 @@ impl ArtSubject {
             ArtSubject::Victory => 6,
             ArtSubject::Mourning => 7,
             ArtSubject::Foundation => 8,
+            ArtSubject::Faith => 9,
         }
     }
 
@@ -234,6 +240,7 @@ impl ArtSubject {
             6 => Some(ArtSubject::Victory),
             7 => Some(ArtSubject::Mourning),
             8 => Some(ArtSubject::Foundation),
+            9 => Some(ArtSubject::Faith),
             _ => None,
         }
     }
@@ -249,6 +256,7 @@ impl ArtSubject {
             ArtSubject::Victory => "victory",
             ArtSubject::Mourning => "the dead",
             ArtSubject::Foundation => "the founding",
+            ArtSubject::Faith => "the faith",
         }
     }
 
