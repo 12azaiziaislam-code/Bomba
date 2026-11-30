@@ -4,8 +4,8 @@ use crate::sim::civilization::{
     IndoorActivity, PublicEventKind, Room, TechEra, Tribe,
 };
 use crate::sim::courtship::{
-    dance_lean, dance_orbit, heart_pulse, seed_unit, BirthFlash, CourtingPair, CourtshipSystem,
-    PairKind,
+    dance_lean, dance_orbit, heart_pulse, seed_unit, BirthFlash, CourtingPair, CourtshipPose,
+    CourtshipSystem, PairKind,
 };
 use crate::sim::espionage::SpyState;
 use crate::sim::family::PregnancyRegistry;
@@ -5515,6 +5515,25 @@ pub fn draw_humanoids(
     let mut face_rects: Vec<Rect> = Vec::with_capacity(visible_count.min(cap + 32));
     let word_focus = view_rect.center();
 
+    // One pose per courting participant for this frame. The old loop called
+    // `is_courting` and `pose_for` for every citizen, each scanning all pairs;
+    // the lookup turns that O(citizens * pairs) work into O(pairs).
+    let mut courtship_poses: HashMap<u64, CourtshipPose> =
+        HashMap::with_capacity(courtship.len().saturating_mul(2));
+    for pair in courtship.active() {
+        if !pair.kind.is_human() {
+            continue;
+        }
+        if let Some(pose) = courtship.pose_for_pair(pair, pair.a_id) {
+            courtship_poses.insert(pair.a_id, pose);
+        }
+        if pair.b_id != pair.a_id {
+            if let Some(pose) = courtship.pose_for_pair(pair, pair.b_id) {
+                courtship_poses.insert(pair.b_id, pose);
+            }
+        }
+    }
+
     for &i in order.iter() {
         // Citizens who have entered a building are drawn inside its cutaway
         // interior by `draw_villages_and_buildings`.
@@ -5538,7 +5557,7 @@ pub fn draw_humanoids(
         // A citizen in a recorded courtship is never subsampled or hidden by a
         // building: the couple is a focal point of the world and `draw_courtship`
         // draws its ring/hearts around these same live sprites.
-        let in_courtship = courtship.is_courting(beings.ids[i]);
+        let in_courtship = courtship_poses.contains_key(&beings.ids[i]);
         let courting = !is_selected && in_courtship;
         if !is_selected && !courting && stride > 1 && beings.ids[i] % stride as u64 != 0 {
             continue;
@@ -5546,11 +5565,7 @@ pub fn draw_humanoids(
         // The couple steps toward each other and faces the partner. The offset
         // is visual only; the simulation position, pathfinding and save file
         // are untouched.
-        let pose = if in_courtship {
-            courtship.pose_for(beings.ids[i])
-        } else {
-            None
-        };
+        let pose = courtship_poses.get(&beings.ids[i]).copied();
         let (sx, sy) = if let Some(p) = pose {
             (sx + p.toward_x * zoom, sy + p.toward_y * zoom)
         } else {

@@ -52,6 +52,10 @@ pub mod world_save;
 #[cfg(test)]
 mod balance_checks;
 #[cfg(test)]
+mod perf_2500;
+#[cfg(test)]
+mod perf_probe;
+#[cfg(test)]
 mod scenario_checks;
 
 use beings::BeingsWorld;
@@ -290,6 +294,8 @@ impl Simulation {
             return 0;
         }
         let frame_start = Instant::now();
+        #[cfg(test)]
+        let mut phase = frame_start;
         let mut target_days = (real_dt_sec.min(0.05) as f64) * self.time_scale;
         if target_days <= 0.0 {
             return 0;
@@ -336,6 +342,8 @@ impl Simulation {
         for (from, to, count, year) in self.cohorts.drain_migrations() {
             self.remnants.record_migration(from, to, count, year);
         }
+        #[cfg(test)]
+        crate::sim::perf_probe::lap("advance.cohorts", &mut phase);
 
         let year = self.years();
         self.solar.step(target_days);
@@ -356,6 +364,8 @@ impl Simulation {
             year,
             self.beings.len(),
         );
+        #[cfg(test)]
+        crate::sim::perf_probe::lap("advance.planet", &mut phase);
 
         let sub_steps = (target_days / 0.45).ceil().clamp(1.0, max_substeps as f64) as usize;
         let dt_day = target_days / (sub_steps as f64);
@@ -372,6 +382,8 @@ impl Simulation {
                 transition_budget,
                 &mut self.courtship,
             );
+            #[cfg(test)]
+            crate::sim::perf_probe::lap("advance.fauna", &mut phase);
             self.beings.step(
                 &mut self.planet,
                 &mut self.fauna,
@@ -383,11 +395,15 @@ impl Simulation {
                 &mut self.cohorts,
                 &mut self.courtship,
             );
+            #[cfg(test)]
+            crate::sim::perf_probe::lap("advance.beings", &mut phase);
             self.elapsed_days += dt_day;
             self.total_ticks += 1;
         }
         // Presentation only: expire courtships and birth flashes.
         self.courtship.step(target_days as f32);
+        #[cfg(test)]
+        crate::sim::perf_probe::lap("advance.courtship", &mut phase);
 
         // Deaths observed during the substeps leave graves/corpses/plague
         // markers at the exact place the body fell.
@@ -404,6 +420,8 @@ impl Simulation {
             year,
             &mut self.remnants,
         );
+        #[cfg(test)]
+        crate::sim::perf_probe::lap("advance.civ", &mut phase);
         self.conflict.step(
             &mut self.planet,
             &mut self.civ,
@@ -414,6 +432,8 @@ impl Simulation {
             target_days as f32,
             year,
         );
+        #[cfg(test)]
+        crate::sim::perf_probe::lap("advance.conflict", &mut phase);
         self.space.step(
             &mut self.solar,
             &mut self.civ,
@@ -421,6 +441,8 @@ impl Simulation {
             target_days as f32,
             year,
         );
+        #[cfg(test)]
+        crate::sim::perf_probe::lap("advance.space", &mut phase);
         // Overgrowth, corpse expiry and cohort arrival. Keeping this after all
         // world mutations means evidence recorded this frame is visible in
         // the renderer immediately, then starts aging next frame.
@@ -430,6 +452,8 @@ impl Simulation {
         // deaths reported by the beings layer, tribe falls from civilization,
         // surviving settlement sizes/food/war state and infection counts.
         self.record_aftermath();
+        #[cfg(test)]
+        crate::sim::perf_probe::lap("advance.aftermath", &mut phase);
 
         // Buildings are only observed for coarse off-camera telemetry; the
         // civilization itself remains the owner of construction/economy state.
@@ -449,6 +473,8 @@ impl Simulation {
         if self.elapsed_days - self.last_history_day >= 2.0 {
             self.record_history();
         }
+        #[cfg(test)]
+        crate::sim::perf_probe::lap("advance.tail", &mut phase);
         let elapsed_ms = frame_start.elapsed().as_secs_f32() * 1000.0;
         self.last_advance_ms = elapsed_ms;
         if elapsed_ms > 30.0 {

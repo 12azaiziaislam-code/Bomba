@@ -6,6 +6,7 @@
 //! UI translation aid only and is deliberately not used by this module.
 
 use rand::Rng;
+use rayon::prelude::*;
 
 use crate::sim::gpu;
 
@@ -659,8 +660,14 @@ pub fn grounding_hints(
     // Without an enabled accelerator, use the per-lexicon CPU scan directly:
     // zero flattening cost and bit-identical to `hear_from`.
     if !accel.is_enabled() {
-        for &i in &pending {
-            hints[i].same_meaning = lexicons[i].same_meaning_index(queries[i].unwrap());
+        // Each listener scans only its own lexicon, so this independent work
+        // parallelizes without changing the result or the RNG stream.
+        let matches: Vec<Option<(usize, f32)>> = pending
+            .par_iter()
+            .map(|&i| lexicons[i].same_meaning_index(queries[i].unwrap()))
+            .collect();
+        for (&i, meaning) in pending.iter().zip(matches) {
+            hints[i].same_meaning = meaning;
         }
         return hints;
     }

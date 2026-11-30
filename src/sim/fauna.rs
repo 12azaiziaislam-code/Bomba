@@ -39,7 +39,9 @@ const REST_WINDOW_DAYS: f32 = 3.0;
 /// Hard overlap resolution: minimum centre distance as a fraction of the
 /// species' personal-space radius, and the maximum correction per tick.
 const HARD_SEPARATION_FRACTION: f32 = 0.7;
-const PUSH_QUERY_RADIUS: f32 = 4.0;
+/// The largest body radius is `3.2 * 0.7 = 2.24`, so a 2.6-tile query covers
+/// every meaningful overlap while the 4-tile cell keeps the 3x3 walk small.
+const PUSH_QUERY_RADIUS: f32 = 2.6;
 const MAX_PUSH_PER_TICK: f32 = 1.6;
 
 /// Difference between two headings, wrapped into `[-PI, PI]`.
@@ -1115,6 +1117,10 @@ pub struct FaunaWorld {
     pub moving: Vec<bool>,
 
     pub spatial: SpatialGrid,
+    /// Fine separation grid. The main 16-tile grid is right for sight and
+    /// hunting, but a body-radius push only needs nearby rows; reusing the
+    /// coarse grid made every dense herd scan hundreds of distant animals.
+    separation: SpatialGrid,
     decisions: Vec<AgentDecision>,
 
     pub next_id: u64,
@@ -1180,6 +1186,7 @@ impl FaunaWorld {
             walk_phase: Vec::with_capacity(12000),
             moving: Vec::with_capacity(12000),
             spatial: SpatialGrid::new(GRID_W, GRID_H, 16.0),
+            separation: SpatialGrid::new(GRID_W, GRID_H, 4.0),
             decisions: Vec::with_capacity(12000),
             next_id: 1,
             next_herd_id: 1,
@@ -1744,6 +1751,8 @@ impl FaunaWorld {
     ) {
         self.ensure_lod_layout();
         let t0 = Instant::now();
+        #[cfg(test)]
+        let mut phase = t0;
         let n = self.active_len();
         if n == 0 {
             // No visible animals: clear their celebrations so no heart can
@@ -1776,6 +1785,8 @@ impl FaunaWorld {
         let ages = &self.age_days;
         let carcasses = &self.carcasses;
         let planet_ref: &Planet = planet;
+        #[cfg(test)]
+        crate::sim::perf_probe::lap("fauna.sync", &mut phase);
 
         self.decisions.clear();
         (0..n)
@@ -2092,6 +2103,8 @@ impl FaunaWorld {
                 }
             })
             .collect_into_vec(&mut self.decisions);
+        #[cfg(test)]
+        crate::sim::perf_probe::lap("fauna.decisions", &mut phase);
 
         let mut killed = vec![false; n];
         let mut newborns: Vec<(Species, f32, f32, f32, f32, f32, f32, u32, u8, u32)> =
@@ -2408,6 +2421,8 @@ impl FaunaWorld {
             }
         }
 
+        #[cfg(test)]
+        crate::sim::perf_probe::lap("fauna.apply", &mut phase);
         // Scavengers get first claim on fresh carrion before rows are removed.
         self.feed_scavengers(sim_dt, &killed, n);
 
@@ -2437,6 +2452,8 @@ impl FaunaWorld {
         // two animals may never occupy the same point.
         let active_now = self.active_len();
         self.resolve_overlaps(active_now, planet);
+        #[cfg(test)]
+        crate::sim::perf_probe::lap("fauna.separation", &mut phase);
 
         self.recount();
         if self.founder_rescue {
@@ -2455,6 +2472,8 @@ impl FaunaWorld {
             }
         }
 
+        #[cfg(test)]
+        crate::sim::perf_probe::lap("fauna.tail", &mut phase);
         self.last_step_ms = t0.elapsed().as_secs_f32() * 1000.0;
     }
 
@@ -2526,11 +2545,11 @@ impl FaunaWorld {
         if n < 2 {
             return;
         }
-        self.spatial.rebuild(&self.x[..n], &self.y[..n]);
+        self.separation.rebuild(&self.x[..n], &self.y[..n]);
         let mut push_x = vec![0.0f32; n];
         let mut push_y = vec![0.0f32; n];
         {
-            let spatial = &self.spatial;
+            let spatial = &self.separation;
             let xs = &self.x;
             let ys = &self.y;
             let ids = &self.ids;
