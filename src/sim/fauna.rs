@@ -1330,6 +1330,10 @@ pub struct FaunaWorld {
     pub cohort_births: u64,
     pub cohort_deaths: u64,
     pub cohort_lod_enabled: bool,
+    /// Hard ceiling on fully simulated animals. `0` means unlimited (the
+    /// historical camera-only LOD). A live large world can keep both kingdoms
+    /// inside a bounded cognition budget regardless of zoom.
+    pub max_active_cognition: usize,
 }
 
 impl FaunaWorld {
@@ -1388,6 +1392,7 @@ impl FaunaWorld {
             cohort_births: 0,
             cohort_deaths: 0,
             cohort_lod_enabled: true,
+            max_active_cognition: 0,
         };
 
         // Herd sizes differ per species; keep the mix broad but bounded.
@@ -1674,6 +1679,11 @@ impl FaunaWorld {
         }
         let (fx, fy, radius) = focus;
         let budget = budget.max(1);
+        let cap = if self.max_active_cognition == 0 {
+            usize::MAX
+        } else {
+            self.max_active_cognition.max(1)
+        };
         let mut converted = 0usize;
 
         let far_radius = (radius.max(0.0) + 160.0).max(48.0);
@@ -1692,6 +1702,35 @@ impl FaunaWorld {
             }
         }
 
+        // Hard cognition cap: park the farthest animals first. This keeps a
+        // 10k world's fauna simulation bounded when the whole map is visible.
+        if self.active_len() > cap {
+            let active = self.active_len();
+            let park = active - cap;
+            let mut ranked: Vec<(f32, usize)> = (0..active)
+                .map(|i| {
+                    let dx = SpatialGrid::wrapped_dx(self.x[i], fx);
+                    let dy = self.y[i] - fy;
+                    (dx * dx + dy * dy, i)
+                })
+                .collect();
+            ranked.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+            let mut retire = vec![false; active];
+            for &(_, i) in ranked.iter().take(park) {
+                retire[i] = true;
+            }
+            let mut i = 0usize;
+            while i < self.active_len() {
+                if retire[i] {
+                    self.retire_agent(i, cohorts);
+                    retire[i] = retire[self.active_len()];
+                    converted += 1;
+                } else {
+                    i += 1;
+                }
+            }
+        }
+
         let near_radius = if radius <= 0.0 {
             0.0
         } else {
@@ -1699,24 +1738,32 @@ impl FaunaWorld {
         };
         let near_r2 = near_radius * near_radius;
         let wake_all = radius >= 100_000.0;
-        let mut i = self.active_len();
-        while i < self.ids.len() && converted < budget {
-            let region = self.cohort_region[i] as usize;
-            if region >= COHORT_REGIONS {
-                self.activate_agent(i, planet, cohorts);
-                converted += 1;
-                i = i.max(self.active_len());
-                continue;
+        let mut near_region = [false; COHORT_REGIONS];
+        if !wake_all {
+            for (region, near) in near_region.iter_mut().enumerate() {
+                let (rx, ry) = cohort_region_center(region);
+                let dx = SpatialGrid::wrapped_dx(rx, fx);
+                let dy = ry - fy;
+                *near = dx * dx + dy * dy <= near_r2;
             }
-            let (rx, ry) = cohort_region_center(region);
-            let dx = SpatialGrid::wrapped_dx(rx, fx);
-            let dy = ry - fy;
-            if wake_all || dx * dx + dy * dy <= near_r2 {
+        }
+        if self.active_len() < cap {
+            let mut i = self.active_len();
+            while i < self.ids.len() && converted < budget && self.active_len() < cap {
+                let region = self.cohort_region[i] as usize;
+                if region >= COHORT_REGIONS {
+                    self.activate_agent(i, planet, cohorts);
+                    converted += 1;
+                    i = i.max(self.active_len());
+                    continue;
+                }
+                if !wake_all && !near_region[region] {
+                    i += 1;
+                    continue;
+                }
                 self.activate_agent(i, planet, cohorts);
                 converted += 1;
                 i = i.max(self.active_len());
-            } else {
-                i += 1;
             }
         }
         converted
