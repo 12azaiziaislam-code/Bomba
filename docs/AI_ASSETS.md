@@ -3,7 +3,9 @@
 This document is the contract for importing outside pixel art into the design
 manifest (`design/atlas_manifest.json`) without touching the packed sprite
 atlas. The pipeline lives in `tools/import_assets.py`; it validates source
-PNGs and writes a machine-readable report under `assets/ai/`.
+PNGs and writes a machine-readable report under `assets/ai/`. A deterministic
+bulk generator for all 5,954 manifest entries lives in
+`src/bin/export_ai_assets.rs`; see section 6.
 
 The short version:
 
@@ -266,3 +268,92 @@ Rust budget tests updated together, as described in `design/README.md`.
 - Tests: `python tools/test_import_assets.py` (30 cases covering size, alpha,
   opacity, oversized/downscale, padding, palette/quantise, watermark
   metadata, duplicates, bad manifests and determinism).
+
+## 6. Bulk pack for all 5,954 manifest entries
+
+`src/bin/export_ai_assets.rs` is a deterministic generator, not a fixture
+loader. It reads `design/atlas_manifest.json` and writes one genuine RGBA PNG
+per entry at `<out>/<id>.png`, using the entry's exact `size` and `frames`
+(one horizontal strip for multi-frame entries). Every category gets its own
+silhouettes: humanoids and layered heads/hair/garments, tools and vehicles,
+hats, species-shaped animals, 2.5D buildings, construction stages, ruins and
+remnants, flames/embers/smoke, terrain details/tiles/walls, 16-mask road
+autotiles, bridges, UI glyphs, planets/rockets/offworld surfaces, and weather,
+disaster and selection effects. No entry is a solid square or a placeholder.
+
+The game's own `src/ui/pixel_sprites.rs` generators are private, egui-texture
+owned and not callable from a headless binary, so the exporter is a faithful
+standalone renderer rather than a direct call into those functions. It uses
+no RNG state or timestamps; reruns are byte-identical.
+
+Build and import the pack with:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts\build_bulk_assets.ps1
+```
+
+```bash
+python tools/build_bulk_assets.py
+```
+
+The wrapper runs the exporter, then
+`tools/import_assets.py --quantize --max-colours 16`, and writes
+`assets/ai/bulk/<id>.png`, `assets/ai/bulk/imported.json` and
+`assets/ai/bulk/checksums.json`. The committed repository contains the
+generator, the checksum manifest and the automated test, but not the PNG pack:
+the imported pack is 30,293,019 bytes (about 28.9 MiB) across 5,954 files, so
+shipping it as a second copy is not justified.
+
+Measured result of the full run:
+
+| Measure | Value |
+|---|---:|
+| Manifest entries rendered | 5,954 |
+| PNG files written by the importer | 5,954 |
+| Imported PNG bytes | 30,293,019 |
+| Importer `ok` / `warn` / rejected | 5,954 / 0 / 0 |
+| Categories | 14 |
+
+All 5,954 files pass without warnings: every sprite stays inside the
+importer's 16-colour target, keeps a transparent background and has more than
+one visible colour. The `--quantize` flag remains in the build command so a
+future richer sprite is reduced rather than rejected, but the current pack
+needs no quantisation. The three
+`missing` manifest slots (`hat/stone_and_fire/{forager,builder,scholar}`) are
+rendered too, but the manifest status stays `missing` because an external
+override does not rewrite the design inventory.
+
+Verify a checkout without writing the pack:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts\build_bulk_assets.ps1 -Check
+```
+
+`--check` rebuilds in a temporary directory and compares every SHA-256,
+dimension, frame count, colour count, status and the total pack byte count with
+`assets/ai/bulk/checksums.json`.
+
+The automated test is:
+
+```bash
+cargo test --release assets -- --test-threads=1
+```
+
+It checks the committed checksum manifest, re-exports the pack twice to prove
+byte-identical reruns, validates every PNG (RGBA, non-empty alpha, more than
+one visible colour, exact strip dimensions), proves ids are unique, runs the
+real importer, and compares the importer report and total pack size with the
+committed checksums.
+
+The optional runtime loader contract in section 4 is unchanged: the default
+game still uses procedural/packed art, and a built pack can be wired in later
+as an override source. Building the pack does not edit `design/`, `src/` or
+the shipped atlas.
+
+Known non-bulk issue: the top-level sample fixture
+`tools/fixtures/ai_sample/animal__deer.png` is still a 36x16 (2-frame) image,
+while the current manifest expects 72x16 (4 gait frames). Re-importing only
+the sample drop rejects that one file (`wrong size`); the bulk pack renders
+and accepts the 4-frame deer. The committed `assets/ai/imported.json` is left
+unchanged because it is a historical fixture report, not a claim about the
+bulk pack.

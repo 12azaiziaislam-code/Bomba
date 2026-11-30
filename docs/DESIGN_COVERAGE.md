@@ -70,7 +70,9 @@ In addition, these are drawn at runtime as individual textures, primitives, shad
 - 22 weather, disaster and selection effects through geometry.
 - 32 offworld terraform surfaces through `redraw_overlay`.
 
-No production external PNG import exists for the 5,000+ plan. `assets/ai/imported.json` records 3 sample override(s) (3 PNG file(s) on disk); these are importer fixtures/overrides, not production art, and they do not change the manifest.
+`assets/ai/imported.json` records 3 sample override(s) (3 PNG file(s) on disk); these are importer fixtures/overrides, not production art, and they do not change the manifest.
+
+A real bulk pipeline now exists: `src/bin/export_ai_assets.rs` renders every manifest id as a category-specific PNG and `tools/import_assets.py` validates and ingests the whole pack. The generated pack is not committed because it is about 30 MiB; `assets/ai/bulk/checksums.json` pins 5954 entries, 30293019 PNG bytes and 0 accepted warning(s) (0 rejected). Build or verify it with `scripts/build_bulk_assets.ps1` (or `python tools/build_bulk_assets.py --check`). The default game build still prefers its procedural/packed art until the optional loader is pointed at a built pack.
 
 Imported override ids: `animal/deer`, `building/hearth/hide/timberland/humble`, `ui/view/solar_system`.
 
@@ -110,6 +112,6 @@ The audit checks: unique ids; known categories and sources; known sheets and cel
 
 - The audit proves a generator and slot budget exist; it does not judge whether a sprite reads well at 8-14 px.
 - `exists` is a packed-sheet claim. Non-alias `atlas_index` values are verified against the packed runtime grids; the 0 `missing` entries remain reserved design slots.
-- The 0 missing entries are honest reservations. The report does not invent art or count the 3 sample importer PNGs as completion.
-- No production external PNG import has happened; the procedural atlases remain the only shipped sprite source.
+- The 0 missing entries are honest reservations. The report does not invent art or count the 3 sample importer PNGs or the on-demand bulk pack as packed-atlas completion.
+- No bulk PNG pack is committed to git; the procedural atlases remain the only default shipped sprite source. `scripts/build_bulk_assets.ps1` renders and imports all 5954 external PNGs on demand, and `assets/ai/bulk/checksums.json` pins the result.
 

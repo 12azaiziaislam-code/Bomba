@@ -105,7 +105,7 @@ Missing breakdown: **none**. The three Stone & Fire hat slots landed as packed f
 | 18 space/colony/mission/body icons | **Runtime-drawn, not a packed atlas.** `space_icons::draw_icon` draws 18 20×20 icons; offworld buildings still reuse Earth frames. |
 | 3 stone-age hats | **Present.** `hat/stone_and_fire/{forager,builder,scholar}` now alias packed styles 13/12/14. They are not `None` plus hair. |
 | Manifest `atlas_index` | **Aligned.** `humanoid_parts` is 64x16 / 966 used and wildlife 14x4 / 56 used, matching the runtime sheets. 0 stale humanoid and 0 stale wildlife entries. |
-| External PNG import | **3 sample files** in `assets/ai/imported.json` (`animal/deer`, one hearth, `ui/view/solar_system`). Not 5,000 production images. |
+| External PNG import | **Deterministic bulk pipeline, built on demand.** The top-level `assets/ai/imported.json` records three sample overrides; separately, `src/bin/export_ai_assets.rs` renders and imports every manifest id with 0 rejects. The pack is not committed; see `docs/AI_ASSETS.md` section 6 and `assets/ai/bulk/checksums.json`. |
 
 ## P0 — live learning
 

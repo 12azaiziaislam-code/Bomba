@@ -729,6 +729,10 @@
       "animal/deer",
       "building/hearth/hide/timberland/humble",
       "ui/view/solar_system"
-    ]
+    ],
+    "bulk_pack_present": true,
+    "bulk_pack_entries": 5954,
+    "bulk_pack_bytes": 30293019,
+    "bulk_pack_warn": 0
   }
 }

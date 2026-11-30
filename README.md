@@ -373,10 +373,14 @@ benchmarks. The GPU nightly is schedule/manual only and requires a self-hosted `
 - **No recorded audio assets.** Sound is synthesized at runtime through `cpal`; there is no
   positional mixer or per-tribe music, and a machine with no output device stays silent. The audio
   unit tests prove the bus and mixer, not what a physical speaker sounds like.
-- **External PNG import is a sample, not a production pipeline.** `assets/ai/imported.json`
-  records three importer fixtures/overrides (`animal/deer`, one hearth and
-  `ui/view/solar_system`). It is not a 5,000-image production import and does not change the
-  manifest.
+- **External PNG import is real but built on demand.** `assets/ai/imported.json` still records
+  three importer fixtures/overrides (`animal/deer`, one hearth and
+  `ui/view/solar_system`). Separately, `src/bin/export_ai_assets.rs` deterministically renders
+  every manifest id as category-specific PNGs, and the normal importer accepts all of them. The
+  generated pack is not committed; run `python tools/build_bulk_assets.py` to build it, or
+  `python tools/build_bulk_assets.py --check` to verify `assets/ai/bulk/checksums.json`. The
+  optional runtime override loader is still not wired to a built pack, so the default game
+  continues to draw its procedural/packed art.
 - **GPU compute only accelerates language grounding.** The live tick does not route batched mind
   inference, evolution or perception through the GPU; those are lab/benchmark paths. The 100k GPU
   numbers are not end-to-end simulation tick times.
