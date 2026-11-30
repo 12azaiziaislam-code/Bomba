@@ -321,12 +321,15 @@ HAT_STYLES = [
 SHEETS = {
     "humanoid_parts": {
         "cell": [20, 24],
-        "cols": 51,
+        "cols": 64,
         "rows": 16,
         "status": "exists",
         "texture": "packed_humanoid_parts",
-        "expected_used": 499,
-        "note": "Body/outfit 384 + heads 12 + hair 8 + tools 64 + hats 8 + outfit tail 23.",
+        "expected_used": 963,
+        "note": (
+            "Body/outfit 0..768 (192 outfits x 4 walk frames), heads 768..788, "
+            "hair 788..800, tools 800..928, hats 928..940, age/garment/disaster 940..963."
+        ),
     },
     "building_variants": {
         "cell": [32, 32],
@@ -375,12 +378,12 @@ SHEETS = {
     },
     "wildlife": {
         "cell": [18, 16],
-        "cols": 8,
+        "cols": 14,
         "rows": 4,
-        "status": "unpacked",
-        "texture": "w_{species}_{frame}",
-        "expected_used": 28,
-        "note": "Logical sheet. One 18x16 texture per species/frame today; packing is a future optimisation.",
+        "status": "exists",
+        "texture": "packed_wildlife_gait",
+        "expected_used": 56,
+        "note": "Packed 14 x 4 gait sheet: 14 species x 4 frames; cell = species_index * 4 + frame.",
     },
     "livestock_planned": {
         "cell": [18, 16],
@@ -577,27 +580,33 @@ class Manifest:
 # Character / tool / hat inventory
 # ---------------------------------------------------------------------------
 
-HUMAN_BODY_FRAMES = 4 * 4 * 4 * 3 * 2  # 384
-HUMAN_HEAD_BASE = HUMAN_BODY_FRAMES  # 384
-HUMAN_HEAD_FRAMES = 12
-HUMAN_HAIR_BASE = HUMAN_HEAD_BASE + HUMAN_HEAD_FRAMES  # 396
-HUMAN_HAIR_FRAMES = 8
-HUMAN_TOOL_BASE = HUMAN_HAIR_BASE + HUMAN_HAIR_FRAMES  # 404
-HUMAN_TOOL_FRAMES = 4 * 4 * 2 * 2  # 64
-HUMAN_HAT_BASE = HUMAN_TOOL_BASE + HUMAN_TOOL_FRAMES  # 468
-HUMAN_HAT_FRAMES = 8
-HUMAN_AGE_BASE = HUMAN_HAT_BASE + HUMAN_HAT_FRAMES  # 476
-HUMAN_GARMENT_BASE = HUMAN_AGE_BASE + 3  # 479
-HUMAN_DISASTER_BASE = HUMAN_GARMENT_BASE + 16  # 495
-HUMAN_SHEET_FRAMES = HUMAN_DISASTER_BASE + 4  # 499
+HUMAN_WALK_FRAMES = 4
+HUMAN_BODY_FRAMES = 4 * 4 * 4 * 3 * HUMAN_WALK_FRAMES  # 768
+HUMAN_HEAD_BASE = HUMAN_BODY_FRAMES  # 768
+HUMAN_HEAD_FRAMES = 5 * 4  # 20 runtime cells
+HUMAN_HAIR_BASE = HUMAN_HEAD_BASE + HUMAN_HEAD_FRAMES  # 788
+HUMAN_HAIR_FRAMES = 12
+HUMAN_TOOL_BASE = HUMAN_HAIR_BASE + HUMAN_HAIR_FRAMES  # 800
+HUMAN_TOOL_FRAMES = 4 * 4 * 2 * HUMAN_WALK_FRAMES  # 128
+HUMAN_HAT_BASE = HUMAN_TOOL_BASE + HUMAN_TOOL_FRAMES  # 928
+HUMAN_HAT_FRAMES = 12
+HUMAN_AGE_BASE = HUMAN_HAT_BASE + HUMAN_HAT_FRAMES  # 940
+HUMAN_GARMENT_BASE = HUMAN_AGE_BASE + 3  # 943
+HUMAN_DISASTER_BASE = HUMAN_GARMENT_BASE + 16  # 959
+HUMAN_SHEET_FRAMES = HUMAN_DISASTER_BASE + 4  # 963
 
 
 def body_frame_index(tier: int, culture: int, role: int, wealth: int) -> int:
-    return (((tier * 4 + culture) * 4 + role) * 3 + wealth) * 2
+    return (((tier * 4 + culture) * 4 + role) * 3 + wealth) * HUMAN_WALK_FRAMES
+
+
+def tool_frame_index(tier: int, role: int) -> int:
+    """Mirror `humanoid_tool_index` for the carried state and frame 0."""
+    return ((tier * 4 + role) * 2 + 1) * HUMAN_WALK_FRAMES
 
 
 def add_characters(m: Manifest) -> None:
-    # 192 outfits, two walk frames each.
+    # 192 outfits, four walk frames each.
     for tier, (era_slug, era_note) in enumerate(ERA_TIERS):
         for culture in CULTURES:
             for role in ROLES:
@@ -609,22 +618,24 @@ def add_characters(m: Manifest) -> None:
                         entry_id=f"character/outfit/{era_slug}/{culture}/{role}/{wealth}",
                         category="character",
                         size=(16, 22),
-                        frames=2,
+                        frames=HUMAN_WALK_FRAMES,
                         sheet="humanoid_parts",
                         atlas_index=idx,
                         status="exists",
                         source="src/ui/pixel_sprites.rs::humanoid_body",
                         notes=(
-                            f"era_tier={tier} ({era_note}); walk frames 0..1; "
-                            "outfit_index=" + str(idx // 2)
+                            f"era_tier={tier} ({era_note}); walk frames 0..3; "
+                            "outfit_index=" + str(idx // HUMAN_WALK_FRAMES)
                         ),
                     )
 
-    # 12 heads = 4 face shapes x 3 facial-hair levels.
+    # 12 heads = 4 face shapes x 3 facial-hair levels.  The runtime block has
+    # five shapes x four beard levels (20 cells); these designs address the
+    # first three beard levels of shapes 0..3.
     facial_hair = ["clean", "moustache", "full_beard"]
     for face in range(4):
         for fh_i, fh in enumerate(facial_hair):
-            style = face * 3 + fh_i
+            style = face * 4 + fh_i
             m.add(
                 entry_id=f"character/head/face_{face}/{fh}",
                 category="character",
@@ -706,20 +717,23 @@ def add_characters(m: Manifest) -> None:
 
 
 def add_tools(m: Manifest) -> None:
-    # 4 era tiers x 4 roles = 16 tool sets, each with 2 carried states x 2 frames.
+    # 4 era tiers x 4 roles = 16 tool sets, each with 2 carried states x 4 walk
+    # frames.  Design entries address the carried state, matching
+    # `humanoid_tool_slot(era, role, true)`; the unused-weapon half of each
+    # 8-cell pair is runtime-only.
     for tier, (era_slug, _) in enumerate(ERA_TIERS):
         for role_i, role in enumerate(ROLES):
-            idx = HUMAN_TOOL_BASE + ((tier * 4 + role_i) * 2 * 2)
+            idx = HUMAN_TOOL_BASE + tool_frame_index(tier, role_i)
             m.add(
                 entry_id=f"tool/{era_slug}/{role}",
                 category="tool",
                 size=(16, 22),
-                frames=4,
+                frames=HUMAN_WALK_FRAMES,
                 sheet="humanoid_parts",
                 atlas_index=idx,
                 status="exists",
                 source="src/ui/pixel_sprites.rs::humanoid_tool",
-                notes="2 carried/empty states x 2 walk frames; tier=" + str(tier),
+                notes="carried state x 4 walk frames; tier=" + str(tier),
             )
 
     # Trade vehicles that are not carts.
@@ -830,12 +844,12 @@ def add_animals(m: Manifest) -> None:
             entry_id=f"animal/{species}",
             category="animal",
             size=(18, 16),
-            frames=2,
+            frames=4,
             sheet="wildlife",
-            atlas_index=i * 2,
+            atlas_index=i * 4,
             status="procedural",
             source="src/ui/pixel_sprites.rs::wildlife_tex",
-            notes=f"Species::{species}; frame 0/1 walk or flap cycle; 18x16 texture",
+            notes=f"Species::{species}; 4-frame walk/flap gait; cell = species_index * 4",
         )
     for i, kind in enumerate(LIVESTOCK):
         m.planned(

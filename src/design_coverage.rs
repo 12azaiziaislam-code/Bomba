@@ -48,7 +48,7 @@ pub const REPORT_MD_REL: &str = "docs/DESIGN_COVERAGE.md";
 pub const GENERATED_BY: &str = "src/design_coverage.rs";
 
 /// Minimum share of manifest design slots that must have a packed or
-/// procedural implementation. The current manifest sits at 98.47%; 98.00%
+/// procedural implementation. The current manifest sits at 98.57%; 98.00%
 /// leaves room for one small planned category to land while still failing on a
 /// regression that removes real art.
 pub const COVERAGE_MINIMUM_PERCENT: f64 = 98.0;
@@ -836,17 +836,58 @@ fn validate_manifest(manifest: &Manifest) -> Validation {
         }
     }
 
+    let runtime = runtime_sheets();
     for sheet in &manifest.sheets {
         let owned = owned_cells
             .get(sheet.name.as_str())
             .map(|set| set.len())
             .unwrap_or(0);
-        if owned != sheet.used {
-            summary_mismatch_count += 1;
-            errors.push(format!(
-                "sheet {}: used {} but entries own {} cells",
-                sheet.name, sheet.used, owned
-            ));
+        match runtime.iter().find(|runtime| runtime.name == sheet.name) {
+            Some(runtime) => {
+                // Runtime-packed sheets may reserve cells that have no separate
+                // design id (e.g. the no-tool half of the humanoid tool block).
+                // The manifest's used count must equal what the renderer packs,
+                // and every design cell must fall inside that used range.
+                if sheet.cols != runtime.cols
+                    || sheet.rows != runtime.rows
+                    || sheet.capacity != runtime.capacity
+                {
+                    summary_mismatch_count += 1;
+                    errors.push(format!(
+                        "sheet {}: grid {}x{} ({} capacity) != runtime {}x{} ({} capacity)",
+                        sheet.name,
+                        sheet.cols,
+                        sheet.rows,
+                        sheet.capacity,
+                        runtime.cols,
+                        runtime.rows,
+                        runtime.capacity
+                    ));
+                }
+                if sheet.used != runtime.used {
+                    summary_mismatch_count += 1;
+                    errors.push(format!(
+                        "sheet {}: used {} != runtime used {}",
+                        sheet.name, sheet.used, runtime.used
+                    ));
+                }
+                if owned > sheet.used {
+                    summary_mismatch_count += 1;
+                    errors.push(format!(
+                        "sheet {}: entries own {} cells but sheet uses only {}",
+                        sheet.name, owned, sheet.used
+                    ));
+                }
+            }
+            None => {
+                if owned != sheet.used {
+                    summary_mismatch_count += 1;
+                    errors.push(format!(
+                        "sheet {}: used {} but entries own {} cells",
+                        sheet.name, sheet.used, owned
+                    ));
+                }
+            }
         }
     }
 
@@ -1039,6 +1080,10 @@ pub struct Totals {
     pub packed_delta: isize,
     pub stale_humanoid_entries: usize,
     pub stale_humanoid_start_indices: usize,
+    pub stale_wildlife_entries: usize,
+    pub stale_wildlife_start_indices: usize,
+    pub humanoid_grid_ok: bool,
+    pub wildlife_grid_ok: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -1258,9 +1303,126 @@ fn parse_tool(id: &str) -> Option<(TechEra, CitizenRole)> {
     Some((parse_era(parts[1])?, parse_role(parts[2])?))
 }
 
+/// Slug order used by `design/atlas_manifest.json`, matching `Species::ALL`.
+const WILDLIFE_SPECIES: [&str; 14] = [
+    "deer", "bison", "boar", "wolf", "bear", "eagle", "fish", "hare", "elk", "fox", "cougar",
+    "vulture", "seal", "crab",
+];
+
+fn head_style(id: &str) -> Option<usize> {
+    let parts: Vec<&str> = id.split('/').collect();
+    if parts.len() != 4 || parts[0] != "character" || parts[1] != "head" {
+        return None;
+    }
+    let face = parts[2].strip_prefix("face_")?.parse::<usize>().ok()?;
+    let beard = match parts[3] {
+        "clean" => 0,
+        "moustache" => 1,
+        "full_beard" => 2,
+        "long_beard" => 3,
+        _ => return None,
+    };
+    Some(face * 4 + beard)
+}
+
+fn hair_style(id: &str) -> Option<usize> {
+    let parts: Vec<&str> = id.split('/').collect();
+    if parts.len() != 3 || parts[0] != "character" || parts[1] != "hair" {
+        return None;
+    }
+    parts[2]
+        .strip_prefix("style_")?
+        .split('_')
+        .next()?
+        .parse()
+        .ok()
+}
+
+fn age_index(id: &str) -> Option<usize> {
+    match id {
+        "character/overlay/age/child" => Some(0),
+        "character/overlay/age/adult" => Some(1),
+        "character/overlay/age/elder" => Some(2),
+        _ => None,
+    }
+}
+
+fn garment_index(id: &str) -> Option<usize> {
+    let parts: Vec<&str> = id.split('/').collect();
+    if parts.len() != 4 || parts[0] != "character" || parts[1] != "overlay" || parts[2] != "garment"
+    {
+        return None;
+    }
+    let season = match parts[3].split('_').next()? {
+        "spring" => 0,
+        "summer" => 1,
+        "autumn" => 2,
+        "winter" => 3,
+        _ => return None,
+    };
+    let climate = match parts[3].rsplit('_').next()? {
+        "desert" => 0,
+        "temperate" => 1,
+        "cold" => 2,
+        "tropical" => 3,
+        _ => return None,
+    };
+    Some(season * 4 + climate)
+}
+
+fn disaster_index(id: &str) -> Option<usize> {
+    [
+        "character/overlay/disaster/soot_ash",
+        "character/overlay/disaster/flood_mud",
+        "character/overlay/disaster/fire_scorch",
+        "character/overlay/disaster/snowstorm_gear",
+    ]
+    .iter()
+    .position(|candidate| *candidate == id)
+}
+
+fn hat_style(id: &str, by_id: &BTreeMap<&str, &Entry>) -> Option<usize> {
+    if let Some(style) = id.strip_prefix("hat/style_") {
+        return style.split('_').next()?.parse().ok();
+    }
+    let target = by_id.get(id)?.alias_of.as_deref()?;
+    let style = by_id.get(target)?.id.strip_prefix("hat/style_")?;
+    style.split('_').next()?.parse().ok()
+}
+
+fn humanoid_expected_start(entry: &Entry, by_id: &BTreeMap<&str, &Entry>) -> Option<usize> {
+    if entry.id.starts_with("character/outfit/") {
+        parse_outfit(&entry.id).map(|(era, culture, role, wealth)| {
+            outfit_index(era, culture, role, wealth) * HUMAN_WALK_FRAMES
+        })
+    } else if entry.id.starts_with("character/head/") {
+        head_style(&entry.id).map(|style| HUMAN_HEAD_BASE + style)
+    } else if entry.id.starts_with("character/hair/") {
+        hair_style(&entry.id).map(|style| HUMAN_HAIR_BASE + style)
+    } else if entry.id.starts_with("character/overlay/age/") {
+        age_index(&entry.id).map(|index| HUMAN_AGE_BASE + index)
+    } else if entry.id.starts_with("character/overlay/garment/") {
+        garment_index(&entry.id).map(|index| HUMAN_GARMENT_BASE + index)
+    } else if entry.id.starts_with("character/overlay/disaster/") {
+        disaster_index(&entry.id).map(|index| HUMAN_DISASTER_BASE + index)
+    } else if entry.id.starts_with("tool/") {
+        parse_tool(&entry.id)
+            .map(|(era, role)| HUMAN_TOOL_BASE + humanoid_tool_slot(era, role, true))
+    } else if entry.id.starts_with("hat/") {
+        hat_style(&entry.id, by_id).map(|style| HUMAN_HAT_BASE + style)
+    } else {
+        None
+    }
+}
+
 /// Count humanoid-sheet entries whose manifest coordinates no longer address
 /// the current packed cell. Returns `(stale_entries, stale_start_indices)`.
 fn humanoid_drift(manifest: &Manifest) -> (usize, usize) {
+    let by_id: BTreeMap<&str, &Entry> = manifest
+        .entries
+        .iter()
+        .map(|entry| (entry.id.as_str(), entry))
+        .collect();
     let mut stale = 0usize;
     let mut starts = 0usize;
     for entry in manifest
@@ -1268,28 +1430,7 @@ fn humanoid_drift(manifest: &Manifest) -> (usize, usize) {
         .iter()
         .filter(|entry| entry.sheet == "humanoid_parts")
     {
-        let expected_start = if entry.id.starts_with("character/outfit/") {
-            parse_outfit(&entry.id).map(|(era, culture, role, wealth)| {
-                outfit_index(era, culture, role, wealth) * HUMAN_WALK_FRAMES
-            })
-        } else if entry.id.starts_with("character/head/") {
-            Some(HUMAN_HEAD_BASE)
-        } else if entry.id.starts_with("character/hair/") {
-            Some(HUMAN_HAIR_BASE)
-        } else if entry.id.starts_with("character/overlay/age/") {
-            Some(HUMAN_AGE_BASE)
-        } else if entry.id.starts_with("character/overlay/garment/") {
-            Some(HUMAN_GARMENT_BASE)
-        } else if entry.id.starts_with("character/overlay/disaster/") {
-            Some(HUMAN_DISASTER_BASE)
-        } else if entry.id.starts_with("tool/") {
-            parse_tool(&entry.id)
-                .map(|(era, role)| HUMAN_TOOL_BASE + humanoid_tool_slot(era, role, true))
-        } else if entry.id.starts_with("hat/") {
-            Some(HUMAN_HAT_BASE)
-        } else {
-            None
-        };
+        let expected_start = humanoid_expected_start(entry, &by_id);
 
         let expected_frames = if entry.id.starts_with("character/outfit/")
             || (entry.id.starts_with("tool/") && entry.sheet == "humanoid_parts")
@@ -1310,6 +1451,48 @@ fn humanoid_drift(manifest: &Manifest) -> (usize, usize) {
         }
     }
     (stale, starts)
+}
+
+/// Count wildlife entries whose atlas index is not `species_index * 4`.
+fn wildlife_drift(manifest: &Manifest) -> (usize, usize) {
+    let mut stale = 0usize;
+    let mut starts = 0usize;
+    for entry in manifest
+        .entries
+        .iter()
+        .filter(|entry| entry.sheet == "wildlife")
+    {
+        let expected = entry
+            .id
+            .strip_prefix("animal/")
+            .and_then(|slug| WILDLIFE_SPECIES.iter().position(|species| *species == slug))
+            .map(|index| index * WILDLIFE_WALK_FRAMES);
+        let start_mismatch = expected
+            .map(|start| start != entry.atlas_index)
+            .unwrap_or(true);
+        if start_mismatch {
+            starts += 1;
+        }
+        if start_mismatch || entry.frames != WILDLIFE_WALK_FRAMES {
+            stale += 1;
+        }
+    }
+    (stale, starts)
+}
+
+fn manifest_sheet<'a>(manifest: &'a Manifest, name: &str) -> Option<&'a Sheet> {
+    manifest.sheets.iter().find(|sheet| sheet.name == name)
+}
+
+fn sheet_grid_matches(sheet: Option<&Sheet>, cols: usize, rows: usize, used: usize) -> bool {
+    sheet
+        .map(|sheet| {
+            sheet.cols == cols
+                && sheet.rows == rows
+                && sheet.capacity == cols * rows
+                && sheet.used == used
+        })
+        .unwrap_or(false)
 }
 
 fn gap_reason(entry: &Entry) -> (String, Option<String>) {
@@ -1546,11 +1729,43 @@ fn build_report(root: &Path, manifest: &Manifest, validation: Validation) -> Cov
         .collect();
 
     let (stale_humanoid_entries, stale_humanoid_start_indices) = humanoid_drift(manifest);
+    let (stale_wildlife_entries, stale_wildlife_start_indices) = wildlife_drift(manifest);
+    let humanoid_sheet = manifest_sheet(manifest, "humanoid_parts");
+    let wildlife_sheet = manifest_sheet(manifest, "wildlife");
+    let humanoid_grid_ok = sheet_grid_matches(
+        humanoid_sheet,
+        HUMAN_SHEET_COLS,
+        HUMAN_SHEET_ROWS,
+        HUMAN_SHEET_FRAMES,
+    );
+    let wildlife_grid_ok = sheet_grid_matches(
+        wildlife_sheet,
+        WILDLIFE_SHEET_COLS,
+        WILDLIFE_SHEET_ROWS,
+        WILDLIFE_SHEET_FRAMES,
+    );
+    let humanoid_entry_count = manifest
+        .entries
+        .iter()
+        .filter(|entry| entry.sheet == "humanoid_parts" && entry.alias_of.is_none())
+        .count();
+    let humanoid_entry_slots: usize = manifest
+        .entries
+        .iter()
+        .filter(|entry| entry.sheet == "humanoid_parts" && entry.alias_of.is_none())
+        .map(|entry| entry.frames)
+        .sum();
+    let wildlife_entry_count = manifest
+        .entries
+        .iter()
+        .filter(|entry| entry.sheet == "wildlife" && entry.alias_of.is_none())
+        .count();
 
     let implemented_entries = exists_entries + procedural_entries;
     let implemented_slots = exists_slots + procedural_slots;
     let implemented_percent = percentage(implemented_slots, manifest.summary.slot_count);
 
+    let packed_delta = RUNTIME_PACKED_FRAMES as isize - manifest_packed_cells as isize;
     let totals = Totals {
         entries: manifest.summary.entry_count,
         slots: manifest.summary.slot_count,
@@ -1569,63 +1784,46 @@ fn build_report(root: &Path, manifest: &Manifest, validation: Validation) -> Cov
         missing_without_stand_in: missing_entries.saturating_sub(missing_with_stand_in),
         manifest_packed_cells,
         runtime_packed_frames: RUNTIME_PACKED_FRAMES,
-        packed_delta: RUNTIME_PACKED_FRAMES as isize - manifest_packed_cells as isize,
+        packed_delta,
         stale_humanoid_entries,
         stale_humanoid_start_indices,
+        stale_wildlife_entries,
+        stale_wildlife_start_indices,
+        humanoid_grid_ok,
+        wildlife_grid_ok,
     };
 
-    let findings = vec![
-        Finding {
+    let mut findings = Vec::new();
+    if !humanoid_grid_ok {
+        findings.push(Finding {
             id: "humanoid-sheet-grid",
             severity: "drift",
             summary: "humanoid_parts grid and used-cell count are stale",
             details: format!(
                 "Manifest says cells={}x{} ({} capacity, {} used); \
-                 pixel_sprites uses {}x{} ({} capacity, {} used). \
-                 The manifest counts two-frame strips while the renderer packs four-frame walk cycles \
-                 and the larger head/hair/hat/tool blocks.",
-                manifest
-                    .sheets
-                    .iter()
-                    .find(|sheet| sheet.name == "humanoid_parts")
-                    .map(|sheet| sheet.cols)
-                    .unwrap_or(0),
-                manifest
-                    .sheets
-                    .iter()
-                    .find(|sheet| sheet.name == "humanoid_parts")
-                    .map(|sheet| sheet.rows)
-                    .unwrap_or(0),
-                manifest
-                    .sheets
-                    .iter()
-                    .find(|sheet| sheet.name == "humanoid_parts")
-                    .map(|sheet| sheet.capacity)
-                    .unwrap_or(0),
-                manifest
-                    .sheets
-                    .iter()
-                    .find(|sheet| sheet.name == "humanoid_parts")
-                    .map(|sheet| sheet.used)
-                    .unwrap_or(0),
+                 pixel_sprites uses {}x{} ({} capacity, {} used).",
+                humanoid_sheet.map(|sheet| sheet.cols).unwrap_or(0),
+                humanoid_sheet.map(|sheet| sheet.rows).unwrap_or(0),
+                humanoid_sheet.map(|sheet| sheet.capacity).unwrap_or(0),
+                humanoid_sheet.map(|sheet| sheet.used).unwrap_or(0),
                 HUMAN_SHEET_COLS,
                 HUMAN_SHEET_ROWS,
                 HUMAN_SHEET_COLS * HUMAN_SHEET_ROWS,
                 HUMAN_SHEET_FRAMES
             ),
-            entries_affected: 272,
-            slots_affected: 499,
-        },
-        Finding {
+            entries_affected: stale_humanoid_entries,
+            slots_affected: humanoid_entry_slots,
+        });
+    }
+    if stale_humanoid_entries > 0 || stale_humanoid_start_indices > 0 {
+        findings.push(Finding {
             id: "humanoid-atlas-indices",
             severity: "drift",
-            summary: "packed humanoid/tool/hat atlas indices no longer address the current cells",
+            summary: "packed humanoid/tool/hat atlas indices do not address the current cells",
             details: format!(
                 "{} humanoid-sheet entries are stale ({} have a different start index). \
                  Current blocks: body {}..{}, heads {}..{}, hair {}..{}, tools {}..{}, hats {}..{}, \
-                 age {}..{}, garments {}..{}, disasters {}..{}. \
-                 Manifest blocks still use body step 2 (0, 2, 4...), head base 384, hair base 396, \
-                 tool base 404, hat base 468 and overlay base 476.",
+                 age {}..{}, garments {}..{}, disasters {}..{}.",
                 stale_humanoid_entries,
                 stale_humanoid_start_indices,
                 HUMAN_HEAD_BASE - HUMAN_BODY_FRAMES,
@@ -1646,62 +1844,92 @@ fn build_report(root: &Path, manifest: &Manifest, validation: Validation) -> Cov
                 HUMAN_DISASTER_BASE + HUMAN_DISASTER_FRAMES - 1
             ),
             entries_affected: stale_humanoid_entries,
-            slots_affected: 499,
-        },
-        Finding {
+            slots_affected: humanoid_entry_slots,
+        });
+    }
+    if !wildlife_grid_ok || stale_wildlife_entries > 0 {
+        findings.push(Finding {
             id: "wildlife-sheet-grid",
             severity: "drift",
-            summary: "wildlife sheet is a logical two-frame layout, not the runtime gait sheet",
+            summary: "wildlife sheet does not match the runtime gait layout",
             details: format!(
-                "Manifest says cells={}x{} ({} used) for 14 species x 2 frames; \
-                 pixel_sprites packs {}x{} ({} used) for 14 species x {} gait frames. \
-                 Species cell = species_index * {}, not species_index * 2. \
-                 The entries remain valid as procedural designs, but their atlas indices are not runtime cells.",
-                manifest
-                    .sheets
-                    .iter()
-                    .find(|sheet| sheet.name == "wildlife")
-                    .map(|sheet| sheet.cols)
-                    .unwrap_or(0),
-                manifest
-                    .sheets
-                    .iter()
-                    .find(|sheet| sheet.name == "wildlife")
-                    .map(|sheet| sheet.rows)
-                    .unwrap_or(0),
-                manifest
-                    .sheets
-                    .iter()
-                    .find(|sheet| sheet.name == "wildlife")
-                    .map(|sheet| sheet.used)
-                    .unwrap_or(0),
+                "Manifest says cells={}x{} ({} used); pixel_sprites packs {}x{} ({} used) \
+                 for 14 species x {} gait frames. {} wildlife entries are stale ({} start indices); \
+                 species cell = species_index * {} + frame.",
+                wildlife_sheet.map(|sheet| sheet.cols).unwrap_or(0),
+                wildlife_sheet.map(|sheet| sheet.rows).unwrap_or(0),
+                wildlife_sheet.map(|sheet| sheet.used).unwrap_or(0),
                 WILDLIFE_SHEET_COLS,
                 WILDLIFE_SHEET_ROWS,
                 WILDLIFE_SHEET_FRAMES,
                 WILDLIFE_WALK_FRAMES,
+                stale_wildlife_entries,
+                stale_wildlife_start_indices,
                 WILDLIFE_WALK_FRAMES
             ),
-            entries_affected: 14,
-            slots_affected: 28,
-        },
-        Finding {
+            entries_affected: stale_wildlife_entries,
+            slots_affected: stale_wildlife_entries * WILDLIFE_WALK_FRAMES,
+        });
+    }
+    if packed_delta != 0 {
+        findings.push(Finding {
             id: "packed-frame-undercount",
             severity: "info",
-            summary: "runtime packs more frames than the manifest inventories",
+            summary: "runtime packs a different frame count than the manifest inventories",
             details: format!(
                 "Manifest cells on runtime-packed sheets: {}; current runtime packed frames: {}; \
-                 difference: +{} (humanoid +{}, wildlife +{}). \
-                 The extra frames are head/hair/hat/tool walk variants and the four-frame wildlife gait.",
-                manifest_packed_cells,
-                RUNTIME_PACKED_FRAMES,
-                RUNTIME_PACKED_FRAMES as isize - manifest_packed_cells as isize,
-                HUMAN_SHEET_FRAMES as isize - 499,
-                WILDLIFE_SHEET_FRAMES as isize - 28
+                 difference: {:+}.",
+                manifest_packed_cells, RUNTIME_PACKED_FRAMES, packed_delta
             ),
             entries_affected: 0,
             slots_affected: manifest_packed_cells,
-        },
-    ];
+        });
+    }
+    if findings.is_empty() {
+        findings.push(Finding {
+            id: "atlas-alignment",
+            severity: "pass",
+            summary: "packed atlas coordinates match the runtime renderer",
+            details: format!(
+                "humanoid_parts is {}x{} ({} capacity, {} used): body {}..{}, heads {}..{}, \
+                 hair {}..{}, tools {}..{}, hats {}..{}, age {}..{}, garments {}..{}, \
+                 disasters {}..{}. wildlife is {}x{} ({} capacity, {} used), species cell = \
+                 species_index * {} + frame. {} non-alias humanoid-sheet entries ({} design slots) \
+                 and {} wildlife entries address valid runtime cells; 0 stale humanoid and 0 stale \
+                 wildlife entries.",
+                HUMAN_SHEET_COLS,
+                HUMAN_SHEET_ROWS,
+                HUMAN_SHEET_COLS * HUMAN_SHEET_ROWS,
+                HUMAN_SHEET_FRAMES,
+                HUMAN_HEAD_BASE - HUMAN_BODY_FRAMES,
+                HUMAN_HEAD_BASE - 1,
+                HUMAN_HEAD_BASE,
+                HUMAN_HAIR_BASE - 1,
+                HUMAN_HAIR_BASE,
+                HUMAN_TOOL_BASE - 1,
+                HUMAN_TOOL_BASE,
+                HUMAN_HAT_BASE - 1,
+                HUMAN_HAT_BASE,
+                HUMAN_AGE_BASE - 1,
+                HUMAN_AGE_BASE,
+                HUMAN_GARMENT_BASE - 1,
+                HUMAN_GARMENT_BASE,
+                HUMAN_DISASTER_BASE - 1,
+                HUMAN_DISASTER_BASE,
+                HUMAN_DISASTER_BASE + HUMAN_DISASTER_FRAMES - 1,
+                WILDLIFE_SHEET_COLS,
+                WILDLIFE_SHEET_ROWS,
+                WILDLIFE_SHEET_COLS * WILDLIFE_SHEET_ROWS,
+                WILDLIFE_SHEET_FRAMES,
+                WILDLIFE_WALK_FRAMES,
+                humanoid_entry_count,
+                humanoid_entry_slots,
+                wildlife_entry_count
+            ),
+            entries_affected: 0,
+            slots_affected: manifest_packed_cells,
+        });
+    }
 
     CoverageReport {
         schema_version: 1,
@@ -1862,10 +2090,32 @@ pub fn render_markdown(report: &CoverageReport) -> String {
         totals.runtime_packed_frames, totals.manifest_packed_cells, totals.packed_delta
     )
     .unwrap();
+    let aligned = totals.humanoid_grid_ok
+        && totals.wildlife_grid_ok
+        && totals.stale_humanoid_entries == 0
+        && totals.stale_wildlife_entries == 0;
     writeln!(
         out,
-        "| Packed atlas alignment | DRIFT: {} stale humanoid entries; `humanoid_parts` and `wildlife` grids differ |",
-        totals.stale_humanoid_entries
+        "| Packed atlas alignment | {} |",
+        if aligned {
+            "PASS: 0 stale humanoid and 0 stale wildlife entries; grids match runtime".to_string()
+        } else {
+            format!(
+                "DRIFT: {} stale humanoid / {} stale wildlife entries; grids {} / {}",
+                totals.stale_humanoid_entries,
+                totals.stale_wildlife_entries,
+                if totals.humanoid_grid_ok {
+                    "match"
+                } else {
+                    "differ"
+                },
+                if totals.wildlife_grid_ok {
+                    "match"
+                } else {
+                    "differ"
+                }
+            )
+        }
     )
     .unwrap();
     writeln!(out).unwrap();
@@ -2052,12 +2302,26 @@ pub fn render_markdown(report: &CoverageReport) -> String {
 
     writeln!(out, "## Packed atlas alignment").unwrap();
     writeln!(out).unwrap();
-    writeln!(
-        out,
-        "Schema validation passes for the manifest as written. The manifest's `atlas_index` values, \
-         however, describe an older humanoid/wildlife layout. This is documentation drift, not broken JSON:"
-    )
-    .unwrap();
+    let aligned = totals.humanoid_grid_ok
+        && totals.wildlife_grid_ok
+        && totals.stale_humanoid_entries == 0
+        && totals.stale_wildlife_entries == 0;
+    if aligned {
+        writeln!(
+            out,
+            "The manifest's `atlas_index` values are checked against the packed sheets the renderer \
+             builds from `src/ui/pixel_sprites.rs`. Every non-alias humanoid, tool, hat and wildlife \
+             cell now addresses a real runtime frame:"
+        )
+        .unwrap();
+    } else {
+        writeln!(
+            out,
+            "Schema validation passes for the manifest as written, but the manifest's packed \
+             `atlas_index` values do not fully match the current renderer layout:"
+        )
+        .unwrap();
+    }
     writeln!(out).unwrap();
     for finding in &report.findings {
         writeln!(out, "### `{}` ({})", finding.id, finding.severity).unwrap();
@@ -2139,12 +2403,23 @@ pub fn render_markdown(report: &CoverageReport) -> String {
         .unwrap();
         writeln!(out).unwrap();
     }
-    writeln!(
-        out,
-        "Only these two sheets drift. `building_variants` (32x36), `construction_stages` (48x46), \
-         `remnants` (32x67), `fire` (8x6) and `ground_details` (16x4) match the Rust constants exactly."
-    )
-    .unwrap();
+    if totals.humanoid_grid_ok && totals.wildlife_grid_ok {
+        writeln!(
+            out,
+            "The `humanoid_parts` and `wildlife` grids match the Rust constants exactly, as do \
+             `building_variants` (32x36), `construction_stages` (48x46), `remnants` (32x67), \
+             `fire` (8x6) and `ground_details` (16x4)."
+        )
+        .unwrap();
+    } else {
+        writeln!(
+            out,
+            "The rows above show the remaining grid drift. `building_variants` (32x36), \
+             `construction_stages` (48x46), `remnants` (32x67), `fire` (8x6) and \
+             `ground_details` (16x4) match the Rust constants exactly."
+        )
+        .unwrap();
+    }
     writeln!(out).unwrap();
 
     writeln!(out, "## Threshold and reproduction").unwrap();
@@ -2183,7 +2458,7 @@ pub fn render_markdown(report: &CoverageReport) -> String {
     writeln!(out, "## Known limitations").unwrap();
     writeln!(out).unwrap();
     writeln!(out, "- The audit proves a generator and slot budget exist; it does not judge whether a sprite reads well at 8-14 px.").unwrap();
-    writeln!(out, "- `exists` is a packed-sheet claim. The two humanoid/wildlife drifts above must be fixed before treating those `atlas_index` values as renderer coordinates.").unwrap();
+    writeln!(out, "- `exists` is a packed-sheet claim. Non-alias `atlas_index` values are verified against the packed runtime grids; the 91 `missing` entries remain reserved design slots.").unwrap();
     writeln!(out, "- The 91 missing entries are honest reservations. The report does not invent art, alias livestock to wildlife, or count the 3 sample importer PNGs as completion.").unwrap();
     writeln!(out, "- No production external PNG import has happened; the procedural atlases remain the only shipped sprite source.").unwrap();
     writeln!(out).unwrap();
@@ -2223,9 +2498,10 @@ mod tests {
         building_atlas_index, BuildingMaterial, BuildingStage, RemnantSprite, RuinCause,
         ALL_CULTURES, CHAR_OVERLAY_BASE, CONSTRUCTION_CULTURES, CONSTRUCTION_FAMILIES,
         CONSTRUCTION_KINDS, CONSTRUCTION_WEALTHS, CROWN_FIRE_BASE, EMBER_BASE, EMBER_BED_BASE,
-        FLAME_LARGE_BASE, FLAME_SMALL_BASE, GROUND_FIRE_BASE, HUMAN_HAIR_FRAMES, HUMAN_HAT_FRAMES,
-        HUMAN_HEAD_FRAMES, HUMAN_TOOL_FRAMES, REMNANT_BASE, RUIN_CAUSES, RUIN_CULTURE_TONES,
-        RUIN_DECAY_LEVELS, SMOKE_BASE,
+        FLAME_LARGE_BASE, FLAME_SMALL_BASE, GROUND_FIRE_BASE, HUMAN_AGE_FRAMES,
+        HUMAN_GARMENT_FRAMES, HUMAN_HAIR_FRAMES, HUMAN_HAT_FRAMES, HUMAN_HEAD_FRAMES,
+        HUMAN_TOOL_FRAMES, REMNANT_BASE, RUIN_CAUSES, RUIN_CULTURE_TONES, RUIN_DECAY_LEVELS,
+        SMOKE_BASE,
     };
     use std::sync::OnceLock;
 
@@ -2563,7 +2839,7 @@ mod tests {
         assert_eq!(report.totals.entries, manifest.entries.len());
         assert_eq!(report.totals.slots, manifest.summary.slot_count);
         assert_eq!(report.totals.entries, 5938);
-        assert_eq!(report.totals.slots, 6279);
+        assert_eq!(report.totals.slots, 6691);
         assert_eq!(report.totals.alias_entries, 13);
         assert_eq!(report.totals.categories, 14);
         assert_eq!(report.totals.sheets, 20);
@@ -2572,14 +2848,14 @@ mod tests {
             counts(manifest, "exists"),
             Counts {
                 entries: 5696,
-                slots: 5923
+                slots: 6307
             }
         );
         assert_eq!(
             counts(manifest, "procedural"),
             Counts {
                 entries: 151,
-                slots: 260
+                slots: 288
             }
         );
         assert_eq!(
@@ -2606,8 +2882,7 @@ mod tests {
         assert_eq!(RuinCause::ALL.len(), 4);
         assert_eq!(RemnantSprite::ALL.len(), 13);
 
-        // Current humanoid block. The manifest is intentionally behind this,
-        // and the report records the drift instead of pretending it matches.
+        // Current humanoid block. The manifest now mirrors these constants.
         assert_eq!(HUMAN_BODY_FRAMES, 768);
         assert_eq!(HUMAN_HEAD_FRAMES, 20);
         assert_eq!(HUMAN_HAIR_FRAMES, 12);
@@ -2616,11 +2891,202 @@ mod tests {
         assert_eq!(HUMAN_SHEET_FRAMES, 963);
         assert_eq!(HUMAN_SHEET_COLS * HUMAN_SHEET_ROWS, 1024);
 
-        assert_eq!(report.totals.manifest_packed_cells, 5951);
+        assert_eq!(report.totals.manifest_packed_cells, 6443);
         assert_eq!(report.totals.runtime_packed_frames, 6443);
-        assert_eq!(report.totals.packed_delta, 492);
-        assert_eq!(report.totals.stale_humanoid_entries, 272);
-        assert_eq!(report.totals.stale_humanoid_start_indices, 271);
+        assert_eq!(report.totals.packed_delta, 0);
+        assert_eq!(report.totals.stale_humanoid_entries, 0);
+        assert_eq!(report.totals.stale_humanoid_start_indices, 0);
+        assert_eq!(report.totals.stale_wildlife_entries, 0);
+        assert_eq!(report.totals.stale_wildlife_start_indices, 0);
+        assert!(report.totals.humanoid_grid_ok);
+        assert!(report.totals.wildlife_grid_ok);
+    }
+
+    #[test]
+    fn design_coverage_manifest_cells_are_in_range_and_do_not_overlap() {
+        let audit = audit();
+        assert_eq!(audit.report.validation.out_of_range_count, 0);
+        assert_eq!(audit.report.validation.overlap_count, 0);
+        assert!(audit.report.validation.errors.is_empty());
+
+        let mut occupied: BTreeMap<(&str, usize), &str> = BTreeMap::new();
+        for entry in &audit.manifest.entries {
+            let sheet = audit
+                .manifest
+                .sheets
+                .iter()
+                .find(|sheet| sheet.name == entry.sheet)
+                .unwrap_or_else(|| panic!("{} references unknown sheet {}", entry.id, entry.sheet));
+            let end = entry
+                .atlas_index
+                .checked_add(entry.frames)
+                .unwrap_or_else(|| panic!("{} has an overflowing atlas range", entry.id));
+            assert!(
+                end <= sheet.capacity,
+                "{}: cells {}..{} exceed {} capacity {}",
+                entry.id,
+                entry.atlas_index,
+                end,
+                sheet.name,
+                sheet.capacity
+            );
+            if entry.alias_of.is_some() {
+                continue;
+            }
+            for cell in entry.atlas_index..end {
+                if let Some(owner) = occupied.insert((entry.sheet.as_str(), cell), &entry.id) {
+                    panic!(
+                        "{} and {} both own {}[{}]",
+                        owner, entry.id, entry.sheet, cell
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn design_coverage_humanoid_indices_match_runtime_blocks() {
+        let audit = audit();
+        let sheet = manifest_sheet(&audit.manifest, "humanoid_parts").expect("humanoid sheet");
+        assert_eq!(sheet.cols, HUMAN_SHEET_COLS);
+        assert_eq!(sheet.rows, HUMAN_SHEET_ROWS);
+        assert_eq!(sheet.capacity, HUMAN_SHEET_COLS * HUMAN_SHEET_ROWS);
+        assert_eq!(sheet.used, HUMAN_SHEET_FRAMES);
+        assert_eq!(sheet.free, sheet.capacity - sheet.used);
+
+        let by_id: BTreeMap<&str, &Entry> = audit
+            .manifest
+            .entries
+            .iter()
+            .map(|entry| (entry.id.as_str(), entry))
+            .collect();
+        let mut checked = 0usize;
+        for entry in audit
+            .manifest
+            .entries
+            .iter()
+            .filter(|entry| entry.sheet == "humanoid_parts")
+        {
+            let expected = humanoid_expected_start(entry, &by_id)
+                .unwrap_or_else(|| panic!("{} has no runtime cell mapping", entry.id));
+            assert_eq!(
+                entry.atlas_index, expected,
+                "{} does not address its runtime humanoid cell",
+                entry.id
+            );
+            let (base, len) = if entry.id.starts_with("character/outfit/") {
+                (0, HUMAN_BODY_FRAMES)
+            } else if entry.id.starts_with("character/head/") {
+                (HUMAN_HEAD_BASE, HUMAN_HEAD_FRAMES)
+            } else if entry.id.starts_with("character/hair/") {
+                (HUMAN_HAIR_BASE, HUMAN_HAIR_FRAMES)
+            } else if entry.id.starts_with("tool/") {
+                (HUMAN_TOOL_BASE, HUMAN_TOOL_FRAMES)
+            } else if entry.id.starts_with("hat/") {
+                (HUMAN_HAT_BASE, HUMAN_HAT_FRAMES)
+            } else if entry.id.starts_with("character/overlay/age/") {
+                (HUMAN_AGE_BASE, HUMAN_AGE_FRAMES)
+            } else if entry.id.starts_with("character/overlay/garment/") {
+                (HUMAN_GARMENT_BASE, HUMAN_GARMENT_FRAMES)
+            } else if entry.id.starts_with("character/overlay/disaster/") {
+                (HUMAN_DISASTER_BASE, HUMAN_DISASTER_FRAMES)
+            } else {
+                panic!("{} has an unknown humanoid block", entry.id)
+            };
+            assert!(
+                entry.atlas_index >= base && entry.atlas_index + entry.frames <= base + len,
+                "{} spans {}..{} outside block {}..{}",
+                entry.id,
+                entry.atlas_index,
+                entry.atlas_index + entry.frames,
+                base,
+                base + len
+            );
+            assert_eq!(
+                entry.frames,
+                if entry.id.starts_with("character/outfit/") || entry.id.starts_with("tool/") {
+                    HUMAN_WALK_FRAMES
+                } else {
+                    1
+                }
+            );
+            checked += 1;
+        }
+        assert_eq!(checked, 272);
+        assert_eq!(audit.report.totals.stale_humanoid_entries, 0);
+        assert_eq!(audit.report.totals.stale_humanoid_start_indices, 0);
+    }
+
+    #[test]
+    fn design_coverage_wildlife_indices_match_runtime_gait_sheet() {
+        let audit = audit();
+        let sheet = manifest_sheet(&audit.manifest, "wildlife").expect("wildlife sheet");
+        assert_eq!(sheet.cols, WILDLIFE_SHEET_COLS);
+        assert_eq!(sheet.rows, WILDLIFE_SHEET_ROWS);
+        assert_eq!(sheet.capacity, WILDLIFE_SHEET_COLS * WILDLIFE_SHEET_ROWS);
+        assert_eq!(sheet.used, WILDLIFE_SHEET_FRAMES);
+        assert_eq!(sheet.texture, "packed_wildlife_gait");
+        assert_eq!(WILDLIFE_SHEET_COLS, Species::ALL.len());
+        assert_eq!(WILDLIFE_SHEET_ROWS, WILDLIFE_WALK_FRAMES);
+
+        let species: Vec<String> = Species::ALL
+            .iter()
+            .map(|species| species.short_name().to_ascii_lowercase())
+            .collect();
+        assert_eq!(
+            species,
+            WILDLIFE_SPECIES
+                .iter()
+                .map(|slug| slug.to_string())
+                .collect::<Vec<_>>()
+        );
+
+        let mut checked = 0usize;
+        for (expected, entry) in audit
+            .manifest
+            .entries
+            .iter()
+            .filter(|entry| entry.sheet == "wildlife" && entry.alias_of.is_none())
+            .enumerate()
+        {
+            let slug = entry.id.strip_prefix("animal/").unwrap();
+            assert_eq!(slug, WILDLIFE_SPECIES[expected]);
+            assert_eq!(entry.atlas_index, expected * WILDLIFE_WALK_FRAMES);
+            assert_eq!(entry.frames, WILDLIFE_WALK_FRAMES);
+            assert!(entry.atlas_index + entry.frames <= WILDLIFE_SHEET_FRAMES);
+            checked += 1;
+        }
+        assert_eq!(checked, Species::ALL.len());
+        assert_eq!(audit.report.totals.stale_wildlife_entries, 0);
+        assert_eq!(audit.report.totals.stale_wildlife_start_indices, 0);
+    }
+
+    #[test]
+    fn design_coverage_reports_no_atlas_drift() {
+        let audit = audit();
+        assert!(
+            audit
+                .report
+                .findings
+                .iter()
+                .all(|finding| finding.severity != "drift"),
+            "unexpected drift findings: {:?}",
+            audit
+                .report
+                .findings
+                .iter()
+                .filter(|finding| finding.severity == "drift")
+                .map(|finding| finding.id)
+                .collect::<Vec<_>>()
+        );
+        assert!(audit.report.totals.humanoid_grid_ok);
+        assert!(audit.report.totals.wildlife_grid_ok);
+        assert_eq!(audit.report.totals.packed_delta, 0);
+        assert!(audit
+            .report
+            .findings
+            .iter()
+            .any(|finding| finding.id == "atlas-alignment" && finding.severity == "pass"));
     }
 
     #[test]
@@ -2628,9 +3094,9 @@ mod tests {
         let audit = audit();
         let report = &audit.report;
         assert_eq!(report.threshold.minimum_percent, 98.0);
-        assert_eq!(report.totals.implemented_slots, 6183);
+        assert_eq!(report.totals.implemented_slots, 6595);
         assert_eq!(report.totals.implemented_entries, 5847);
-        assert_eq!(report.threshold.implemented_percent, 98.47);
+        assert_eq!(report.threshold.implemented_percent, 98.57);
         assert!(
             report.threshold.passed,
             "coverage fell below the 98.00% floor"
