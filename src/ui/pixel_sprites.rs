@@ -1052,6 +1052,163 @@ pub const HUMAN_CELL_H: usize = 24;
 pub const HUMAN_SHEET_COLS: usize = 64;
 pub const HUMAN_SHEET_ROWS: usize = 16;
 
+// --- Authored view/pose sheet ----------------------------------------------
+// The original 64 x 16 sheet keeps its exact front-facing walk layout. The
+// north and side views plus the non-walk poses live in one additional packed
+// sheet so a quarter turn never samples the front face:
+//   192 outfits x 4 back walk frames            = 768
+//   192 outfits x 4 side walk frames            = 768
+//   192 outfits x 8 authored front poses        = 1536
+//   5 back skulls, 20 side skulls (5 x 4 beards) = 25
+//   12 back hair styles, 12 side hair styles    = 24
+//   4 tiers x 4 roles x 2 tool states x 4 frames = 128
+// plus one shared carry crate. 3250 used cells in a 64 x 51 grid (3264 cells).
+pub const HUMAN_VIEW_BACK_BASE: usize = 0;
+pub const HUMAN_VIEW_BACK_FRAMES: usize = OUTFIT_VARIANTS * HUMAN_WALK_FRAMES;
+pub const HUMAN_VIEW_SIDE_BASE: usize = HUMAN_VIEW_BACK_BASE + HUMAN_VIEW_BACK_FRAMES;
+pub const HUMAN_VIEW_SIDE_FRAMES: usize = OUTFIT_VARIANTS * HUMAN_WALK_FRAMES;
+pub const HUMAN_FRONT_POSES: usize = 8;
+pub const HUMAN_VIEW_POSE_BASE: usize = HUMAN_VIEW_SIDE_BASE + HUMAN_VIEW_SIDE_FRAMES;
+pub const HUMAN_VIEW_POSE_FRAMES: usize = OUTFIT_VARIANTS * HUMAN_FRONT_POSES;
+pub const HUMAN_VIEW_BACK_HEAD_BASE: usize = HUMAN_VIEW_POSE_BASE + HUMAN_VIEW_POSE_FRAMES;
+pub const HUMAN_VIEW_BACK_HEAD_FRAMES: usize = HUMAN_HEAD_SHAPES;
+pub const HUMAN_VIEW_SIDE_HEAD_BASE: usize =
+    HUMAN_VIEW_BACK_HEAD_BASE + HUMAN_VIEW_BACK_HEAD_FRAMES;
+pub const HUMAN_VIEW_SIDE_HEAD_FRAMES: usize = HUMAN_HEAD_FRAMES;
+pub const HUMAN_VIEW_BACK_HAIR_BASE: usize =
+    HUMAN_VIEW_SIDE_HEAD_BASE + HUMAN_VIEW_SIDE_HEAD_FRAMES;
+pub const HUMAN_VIEW_BACK_HAIR_FRAMES: usize = HUMAN_HAIR_FRAMES;
+pub const HUMAN_VIEW_SIDE_HAIR_BASE: usize =
+    HUMAN_VIEW_BACK_HAIR_BASE + HUMAN_VIEW_BACK_HAIR_FRAMES;
+pub const HUMAN_VIEW_SIDE_HAIR_FRAMES: usize = HUMAN_HAIR_FRAMES;
+pub const HUMAN_VIEW_SIDE_TOOL_BASE: usize =
+    HUMAN_VIEW_SIDE_HAIR_BASE + HUMAN_VIEW_SIDE_HAIR_FRAMES;
+pub const HUMAN_VIEW_SIDE_TOOL_FRAMES: usize = 4 * 4 * 2 * HUMAN_WALK_FRAMES;
+pub const HUMAN_VIEW_CARRY_PROP: usize =
+    HUMAN_VIEW_SIDE_TOOL_BASE + HUMAN_VIEW_SIDE_TOOL_FRAMES;
+pub const HUMAN_VIEW_USED_FRAMES: usize = HUMAN_VIEW_CARRY_PROP + 1;
+pub const HUMAN_VIEW_COLS: usize = 64;
+pub const HUMAN_VIEW_ROWS: usize = 51;
+pub const HUMAN_VIEW_SHEET_FRAMES: usize = HUMAN_VIEW_COLS * HUMAN_VIEW_ROWS;
+
+/// Authored front poses that do not fit the four-cell walk cycle.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FrontPose {
+    /// Feet planted, arms relaxed, chest breathing in.
+    IdleA,
+    /// Weight on the other foot, one shoulder dipped.
+    IdleB,
+    /// First carry contact: crate hugged against the chest.
+    CarryA,
+    /// Second carry contact: opposite leg forward, crate tilted.
+    CarryB,
+    /// Tool raised for a work/build/farm strike.
+    WorkUp,
+    /// Tool driven down on the work contact.
+    WorkDown,
+    /// Both arms curled around a swaddled newborn.
+    Cradle,
+    /// Kneeling collapse; the head layer drops to meet the shoulders.
+    Slump,
+}
+
+impl FrontPose {
+    pub const ALL: [FrontPose; HUMAN_FRONT_POSES] = [
+        FrontPose::IdleA,
+        FrontPose::IdleB,
+        FrontPose::CarryA,
+        FrontPose::CarryB,
+        FrontPose::WorkUp,
+        FrontPose::WorkDown,
+        FrontPose::Cradle,
+        FrontPose::Slump,
+    ];
+
+    #[inline]
+    pub fn index(self) -> usize {
+        match self {
+            FrontPose::IdleA => 0,
+            FrontPose::IdleB => 1,
+            FrontPose::CarryA => 2,
+            FrontPose::CarryB => 3,
+            FrontPose::WorkUp => 4,
+            FrontPose::WorkDown => 5,
+            FrontPose::Cradle => 6,
+            FrontPose::Slump => 7,
+        }
+    }
+
+    /// Gait cell used as the leg base for the authored pose. Carry and the
+    /// work contacts reuse the two planted contacts, so feet stay grounded.
+    #[inline]
+    pub fn walk_frame(self) -> usize {
+        match self {
+            // IdleB changes the shoulders, not the stance: a lifted walk knee
+            // would read as marching in place.
+            FrontPose::CarryB | FrontPose::WorkDown => 2,
+            _ => 0,
+        }
+    }
+}
+
+/// Authored view of a citizen. `Front` is the legacy walk sheet.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BodyView {
+    Front,
+    Back,
+    Side,
+}
+
+#[inline]
+fn humanoid_outfit_index(
+    tier: usize,
+    cult: CultureStyle,
+    role: CitizenRole,
+    wealth: WealthTier,
+) -> usize {
+    ((tier.min(3) * 4 + culture_index(cult)) * 4 + role_index(role)) * 3 + wealth.index()
+}
+
+#[inline]
+fn humanoid_view_body_index(view: BodyView, outfit: usize, frame: usize) -> usize {
+    let base = match view {
+        BodyView::Back => HUMAN_VIEW_BACK_BASE,
+        BodyView::Side => HUMAN_VIEW_SIDE_BASE,
+        BodyView::Front => HUMAN_VIEW_BACK_BASE,
+    };
+    base + outfit * HUMAN_WALK_FRAMES + frame % HUMAN_WALK_FRAMES
+}
+
+#[inline]
+fn humanoid_view_pose_index(outfit: usize, pose: FrontPose) -> usize {
+    HUMAN_VIEW_POSE_BASE + outfit * HUMAN_FRONT_POSES + pose.index()
+}
+
+#[inline]
+fn humanoid_side_tool_index(tier: usize, role: CitizenRole, has_tool: bool, frame: usize) -> usize {
+    (((tier.min(3) * 4 + role_index(role)) * 2 + usize::from(has_tool)) * HUMAN_WALK_FRAMES)
+        + (frame % HUMAN_WALK_FRAMES)
+}
+
+/// Atlas-slot lookup for tests and previews.
+#[inline]
+pub fn humanoid_view_slot(view: BodyView, era: TechEra, cult: CultureStyle, role: CitizenRole, wealth: WealthTier, frame: usize) -> usize {
+    humanoid_view_body_index(
+        view,
+        humanoid_outfit_index(era_visual_tier(era), cult, role, wealth),
+        frame,
+    )
+}
+
+/// Atlas-slot lookup for one authored front pose.
+#[inline]
+pub fn humanoid_pose_slot(era: TechEra, cult: CultureStyle, role: CitizenRole, wealth: WealthTier, pose: FrontPose) -> usize {
+    humanoid_view_pose_index(
+        humanoid_outfit_index(era_visual_tier(era), cult, role, wealth),
+        pose,
+    )
+}
+
 // --- Wildlife gait sheet ----------------------------------------------------
 // Every species gets a four-frame walk/idle cycle instead of the old two-frame
 // flip. All fourteen species share one packed 14 x 4 sheet of 18 x 16 cells:
@@ -1776,6 +1933,10 @@ pub struct SpriteAtlas {
     pub building_variants: SpriteSheet,
     pub construction_stages: SpriteSheet,
     pub humanoid_parts: SpriteSheet,
+    /// Authored back/side bodies, back/side skulls and hair, non-walk front
+    /// poses and the side tool set. Kept out of the legacy 64 x 16 sheet so
+    /// that contract and the existing goldens stay intact.
+    pub humanoid_views: SpriteSheet,
     pub ground_details: SpriteSheet,
     /// Dedicated combustion sheet: flames, crown/ground fire, embers, smoke,
     /// ember beds and burnt-ground overlays (see the budget comment above).
@@ -1814,6 +1975,10 @@ impl SpriteAtlas {
             "construction stage sheet lost its headroom"
         );
         debug_assert!(HUMAN_SHEET_FRAMES <= HUMAN_SHEET_COLS * HUMAN_SHEET_ROWS);
+        debug_assert!(HUMAN_VIEW_USED_FRAMES <= HUMAN_VIEW_SHEET_FRAMES);
+        debug_assert_eq!(HUMAN_VIEW_COLS, 64);
+        debug_assert_eq!(HUMAN_VIEW_ROWS, 51);
+        debug_assert_eq!(HUMAN_VIEW_USED_FRAMES, 3250);
         debug_assert_eq!(
             HUMAN_OUTFIT_TAIL_FRAMES,
             crate::ui::outfit_variants::OUTFIT_ATLAS_FRAMES
@@ -1955,6 +2120,7 @@ impl SpriteAtlas {
         let building_variants = build_building_variant_sheet(ctx, outline);
         let construction_stages = build_construction_stage_sheet(ctx, outline);
         let humanoid_parts = build_humanoid_part_sheet(ctx, creature_outline);
+        let humanoid_views = build_humanoid_view_sheet(ctx, creature_outline);
         let ground_details = build_ground_detail_sheet(ctx, outline);
         let fire = build_fire_sheet(ctx);
 
@@ -1976,6 +2142,7 @@ impl SpriteAtlas {
             building_variants,
             construction_stages,
             humanoid_parts,
+            humanoid_views,
             ground_details,
             fire,
             remnants,
@@ -2187,6 +2354,89 @@ impl SpriteAtlas {
             self.humanoid_parts
                 .frame(HUMAN_DISASTER_BASE + slot.min(HUMAN_DISASTER_FRAMES - 1))
         })
+    }
+
+    /// Authored back body (north view) for the same outfit and walk frame.
+    pub fn humanoid_back_body(
+        &self,
+        era: TechEra,
+        cult: CultureStyle,
+        role: CitizenRole,
+        wealth: WealthTier,
+        frame: usize,
+    ) -> SpriteFrame<'_> {
+        let outfit = humanoid_outfit_index(era_visual_tier(era), cult, role, wealth);
+        self.humanoid_views
+            .frame(humanoid_view_body_index(BodyView::Back, outfit, frame))
+    }
+
+    /// Authored east-facing profile body. West flips this cell.
+    pub fn humanoid_side_body(
+        &self,
+        era: TechEra,
+        cult: CultureStyle,
+        role: CitizenRole,
+        wealth: WealthTier,
+        frame: usize,
+    ) -> SpriteFrame<'_> {
+        let outfit = humanoid_outfit_index(era_visual_tier(era), cult, role, wealth);
+        self.humanoid_views
+            .frame(humanoid_view_body_index(BodyView::Side, outfit, frame))
+    }
+
+    /// One authored non-walk front pose (idle, carry, work, cradle, slump).
+    pub fn humanoid_front_pose(
+        &self,
+        era: TechEra,
+        cult: CultureStyle,
+        role: CitizenRole,
+        wealth: WealthTier,
+        pose: FrontPose,
+    ) -> SpriteFrame<'_> {
+        let outfit = humanoid_outfit_index(era_visual_tier(era), cult, role, wealth);
+        self.humanoid_views
+            .frame(humanoid_view_pose_index(outfit, pose))
+    }
+
+    /// Back of the skull: no eyes, nose or mouth, tinted with the skin tone.
+    pub fn humanoid_back_head(&self, style: usize) -> SpriteFrame<'_> {
+        self.humanoid_views
+            .frame(HUMAN_VIEW_BACK_HEAD_BASE + style % HUMAN_HEAD_SHAPES)
+    }
+
+    /// East-facing profile skull with one eye and an authorial nose.
+    pub fn humanoid_side_head(&self, style: usize) -> SpriteFrame<'_> {
+        self.humanoid_views
+            .frame(HUMAN_VIEW_SIDE_HEAD_BASE + style % HUMAN_HEAD_FRAMES)
+    }
+
+    pub fn humanoid_back_hair(&self, style: usize) -> SpriteFrame<'_> {
+        self.humanoid_views
+            .frame(HUMAN_VIEW_BACK_HAIR_BASE + style % HUMAN_HAIR_FRAMES)
+    }
+
+    pub fn humanoid_side_hair(&self, style: usize) -> SpriteFrame<'_> {
+        self.humanoid_views
+            .frame(HUMAN_VIEW_SIDE_HAIR_BASE + style % HUMAN_HAIR_FRAMES)
+    }
+
+    /// Tool drawn in the near hand of the east-facing profile.
+    pub fn humanoid_side_tool(
+        &self,
+        era: TechEra,
+        role: CitizenRole,
+        has_tool: bool,
+        frame: usize,
+    ) -> SpriteFrame<'_> {
+        self.humanoid_views.frame(
+            HUMAN_VIEW_SIDE_TOOL_BASE
+                + humanoid_side_tool_index(era_visual_tier(era), role, has_tool, frame),
+        )
+    }
+
+    /// Shared wooden crate held in front of a profile carry pose.
+    pub fn humanoid_carry_prop(&self) -> SpriteFrame<'_> {
+        self.humanoid_views.frame(HUMAN_VIEW_CARRY_PROP)
     }
 
     /// Resolve every outfit layer for a deterministic [`OutfitVariant`].
@@ -4310,6 +4560,168 @@ fn build_humanoid_part_sheet(ctx: &egui::Context, outline: [u8; 4]) -> SpriteShe
         HUMAN_CELL_H,
         HUMAN_SHEET_COLS,
         HUMAN_SHEET_ROWS,
+    )
+}
+
+fn build_humanoid_view_data(outline: [u8; 4]) -> (Vec<u8>, usize, usize) {
+    let width = HUMAN_VIEW_COLS * HUMAN_CELL_W;
+    let height = HUMAN_VIEW_ROWS * HUMAN_CELL_H;
+    let mut data = vec![0_u8; width * height * 4];
+
+    for tier in 0..4 {
+        for &cult in &ALL_CULTURES {
+            for role in [
+                CitizenRole::Forager,
+                CitizenRole::Builder,
+                CitizenRole::Scholar,
+                CitizenRole::Healer,
+            ] {
+                for &wealth in &WealthTier::ALL {
+                    let outfit = humanoid_outfit_index(tier, cult, role, wealth);
+                    for frame in 0..HUMAN_WALK_FRAMES {
+                        let back = make_humanoid_back_body_layer(
+                            tier, cult, role, wealth, frame, outline,
+                        );
+                        blit_cell(
+                            &mut data,
+                            width,
+                            height,
+                            humanoid_view_body_index(BodyView::Back, outfit, frame),
+                            HUMAN_CELL_W,
+                            HUMAN_CELL_H,
+                            &back,
+                        );
+                        let side = make_humanoid_side_body_layer(
+                            tier, cult, role, wealth, frame, outline,
+                        );
+                        blit_cell(
+                            &mut data,
+                            width,
+                            height,
+                            humanoid_view_body_index(BodyView::Side, outfit, frame),
+                            HUMAN_CELL_W,
+                            HUMAN_CELL_H,
+                            &side,
+                        );
+                    }
+                    for pose in FrontPose::ALL {
+                        let body = make_humanoid_pose_body_layer(
+                            tier, cult, role, wealth, pose, outline,
+                        );
+                        blit_cell(
+                            &mut data,
+                            width,
+                            height,
+                            humanoid_view_pose_index(outfit, pose),
+                            HUMAN_CELL_W,
+                            HUMAN_CELL_H,
+                            &body,
+                        );
+                    }
+                }
+            }
+        }
+    }
+    for style in 0..HUMAN_VIEW_BACK_HEAD_FRAMES {
+        let head = make_humanoid_back_head_layer(style, outline);
+        blit_cell(
+            &mut data,
+            width,
+            height,
+            HUMAN_VIEW_BACK_HEAD_BASE + style,
+            HUMAN_CELL_W,
+            HUMAN_CELL_H,
+            &head,
+        );
+    }
+    for style in 0..HUMAN_VIEW_SIDE_HEAD_FRAMES {
+        let head = make_humanoid_side_head_layer(style, outline);
+        blit_cell(
+            &mut data,
+            width,
+            height,
+            HUMAN_VIEW_SIDE_HEAD_BASE + style,
+            HUMAN_CELL_W,
+            HUMAN_CELL_H,
+            &head,
+        );
+    }
+    for style in 0..HUMAN_VIEW_BACK_HAIR_FRAMES {
+        let hair = make_humanoid_back_hair_layer(style);
+        blit_cell(
+            &mut data,
+            width,
+            height,
+            HUMAN_VIEW_BACK_HAIR_BASE + style,
+            HUMAN_CELL_W,
+            HUMAN_CELL_H,
+            &hair,
+        );
+    }
+    for style in 0..HUMAN_VIEW_SIDE_HAIR_FRAMES {
+        let hair = make_humanoid_side_hair_layer(style);
+        blit_cell(
+            &mut data,
+            width,
+            height,
+            HUMAN_VIEW_SIDE_HAIR_BASE + style,
+            HUMAN_CELL_W,
+            HUMAN_CELL_H,
+            &hair,
+        );
+    }
+    for tier in 0..4 {
+        for role in [
+            CitizenRole::Forager,
+            CitizenRole::Builder,
+            CitizenRole::Scholar,
+            CitizenRole::Healer,
+        ] {
+            for has_tool in [false, true] {
+                for frame in 0..HUMAN_WALK_FRAMES {
+                    let tool = make_humanoid_side_tool_layer(
+                        tier, role, has_tool, frame, outline,
+                    );
+                    blit_cell(
+                        &mut data,
+                        width,
+                        height,
+                        HUMAN_VIEW_SIDE_TOOL_BASE
+                            + humanoid_side_tool_index(tier, role, has_tool, frame),
+                        HUMAN_CELL_W,
+                        HUMAN_CELL_H,
+                        &tool,
+                    );
+                }
+            }
+        }
+    }
+    let crate_canvas = make_humanoid_carry_prop_layer(outline);
+    blit_cell(
+        &mut data,
+        width,
+        height,
+        HUMAN_VIEW_CARRY_PROP,
+        HUMAN_CELL_W,
+        HUMAN_CELL_H,
+        &crate_canvas,
+    );
+    (data, width, height)
+}
+
+fn build_humanoid_view_sheet(ctx: &egui::Context, outline: [u8; 4]) -> SpriteSheet {
+    let (data, width, height) = build_humanoid_view_data(outline);
+    let texture = ctx.load_texture(
+        "packed_humanoid_views",
+        ColorImage::from_rgba_unmultiplied([width, height], &data),
+        TextureOptions::NEAREST,
+    );
+    SpriteSheet::new(
+        texture,
+        HUMAN_CELL_W,
+        HUMAN_CELL_H,
+        HUMAN_VIEW_COLS,
+        HUMAN_VIEW_ROWS,
     )
 }
 
@@ -9907,6 +10319,21 @@ fn make_humanoid_body_layer(
     frame: usize,
     outline: [u8; 4],
 ) -> PixelCanvas {
+    make_humanoid_body_with_pose(tier, cult, role, wealth, frame, None, outline)
+}
+
+/// Shared body assembly. `front_pose` replaces the natural arm swing with an
+/// authored gesture and (for carry/work/cradle) a prop held by those hands.
+/// The walk path passes `None` and stays pixel-identical to the legacy sheet.
+fn make_humanoid_body_with_pose(
+    tier: usize,
+    cult: CultureStyle,
+    role: CitizenRole,
+    wealth: WealthTier,
+    frame: usize,
+    front_pose: Option<FrontPose>,
+    outline: [u8; 4],
+) -> PixelCanvas {
     let mut c = PixelCanvas::new(16, 22);
     let spec = outfit_spec(tier, cult, role, wealth);
     let pose = WalkPose::for_frame(frame, cult);
@@ -10025,21 +10452,23 @@ fn make_humanoid_body_layer(
     // Sleeves and hands. Long sleeves reach the wrist; short sleeves leave a
     // visible skin forearm so the profession read stays clear.
     let sleeve_len = if spec.long_sleeve { 5 } else { 3 };
-    let left_arm_y = 10 + pose.left_arm_dy;
-    let right_arm_y = 10 + pose.right_arm_dy;
-    c.fill_rect(2, left_arm_y, 2, sleeve_len, base);
-    c.fill_rect(12, right_arm_y, 2, sleeve_len, base);
-    c.set(2, left_arm_y, light);
-    c.set(13, right_arm_y, light);
-    let left_hand_y = left_arm_y + sleeve_len - 1;
-    let right_hand_y = right_arm_y + sleeve_len - 1;
-    c.set(2, left_hand_y, skin);
-    c.set(3, left_hand_y, skin);
-    c.set(12, right_hand_y, skin);
-    c.set(13, right_hand_y, skin);
-    // Cuffs sit immediately above each hand and travel with the swing.
-    c.set(2, left_hand_y - 1, trim);
-    c.set(13, right_hand_y - 1, trim);
+    if front_pose.is_none() {
+        let left_arm_y = 10 + pose.left_arm_dy;
+        let right_arm_y = 10 + pose.right_arm_dy;
+        c.fill_rect(2, left_arm_y, 2, sleeve_len, base);
+        c.fill_rect(12, right_arm_y, 2, sleeve_len, base);
+        c.set(2, left_arm_y, light);
+        c.set(13, right_arm_y, light);
+        let left_hand_y = left_arm_y + sleeve_len - 1;
+        let right_hand_y = right_arm_y + sleeve_len - 1;
+        c.set(2, left_hand_y, skin);
+        c.set(3, left_hand_y, skin);
+        c.set(12, right_hand_y, skin);
+        c.set(13, right_hand_y, skin);
+        // Cuffs sit immediately above each hand and travel with the swing.
+        c.set(2, left_hand_y - 1, trim);
+        c.set(13, right_hand_y - 1, trim);
+    }
 
     // Culture details layered on the torso.
     match cult {
@@ -10152,8 +10581,182 @@ fn make_humanoid_body_layer(
         c.set(9, 13, shade(accent, 0.8));
     }
 
+    if let Some(front_pose) = front_pose {
+        draw_front_pose_arms(&mut c, front_pose, &spec, sleeve_len, tier, role);
+    }
+
     c.apply_outline(outline);
     c
+}
+
+/// Authored arm/prop gestures for the non-walk front poses. Every prop is held
+/// by the drawn hands, so nothing floats when the citizen changes pose.
+fn draw_front_pose_arms(
+    c: &mut PixelCanvas,
+    pose: FrontPose,
+    spec: &OutfitSpec,
+    sleeve_len: i32,
+    tier: usize,
+    role: CitizenRole,
+) {
+    let base = spec.base;
+    let trim = spec.trim;
+    let skin = spec.skin;
+    let light = mix(base, rgba(255, 255, 255), 0.18);
+    let wood = rgba(146, 100, 58);
+    let wood_dark = rgba(94, 62, 36);
+    let wood_hi = rgba(188, 142, 86);
+    let metal = match tier {
+        0 => rgba(122, 112, 94),
+        1 => rgba(194, 146, 76),
+        2 => rgba(170, 182, 194),
+        _ => rgba(206, 224, 236),
+    };
+    let sleeve = |c: &mut PixelCanvas, x: i32, y: i32, len: i32| {
+        c.fill_rect(x, y, 2, len, base);
+        c.set(x, y, light);
+        c.set(x + 1, y + len - 1, trim);
+        c.set(x, y + len - 1, skin);
+        c.set(x + 1, y + len - 1, skin);
+    };
+    match pose {
+        FrontPose::IdleA => {
+            sleeve(c, 2, 10, sleeve_len);
+            sleeve(c, 12, 10, sleeve_len);
+        }
+        FrontPose::IdleB => {
+            sleeve(c, 2, 11, sleeve_len);
+            sleeve(c, 12, 10, sleeve_len - 1);
+            // Weight-bearing hip and a relaxed elbow.
+            c.set(13, 14, light);
+        }
+        FrontPose::CarryA | FrontPose::CarryB => {
+            // Upper arms angle in; forearms vanish behind the crate.
+            c.fill_rect(2, 10, 2, 2, base);
+            c.fill_rect(4, 12, 2, 2, base);
+            c.fill_rect(12, 10, 2, 2, base);
+            c.fill_rect(10, 12, 2, 2, base);
+            c.set(2, 10, light);
+            c.set(13, 10, light);
+            c.set(4, 13, skin);
+            c.set(5, 13, skin);
+            c.set(10, 13, skin);
+            c.set(11, 13, skin);
+            let (cx, cy) = if pose == FrontPose::CarryA {
+                (5, 8)
+            } else {
+                (5, 9)
+            };
+            c.fill_rect(cx, cy, 6, 5, wood);
+            c.fill_rect(cx, cy, 6, 1, wood_hi);
+            c.fill_rect(cx, cy + 4, 6, 1, wood_dark);
+            c.fill_rect(cx + 2, cy, 1, 5, wood_dark);
+            c.fill_rect(cx + 4, cy, 1, 5, shade(wood, 0.84));
+            c.set(cx + 1, cy + 2, wood_hi);
+            c.set(cx + 3, cy + 3, wood_dark);
+        }
+        FrontPose::WorkUp => {
+            sleeve(c, 2, 12, sleeve_len - 1);
+            // Raised arm: shoulder, elbow, fist overhead.
+            c.fill_rect(12, 10, 2, 3, base);
+            c.fill_rect(11, 7, 2, 3, base);
+            c.set(13, 10, light);
+            c.set(12, 6, skin);
+            c.set(11, 6, skin);
+            c.set(11, 8, trim);
+            draw_work_head(c, role, 10, 2, metal, wood, wood_dark, true);
+        }
+        FrontPose::WorkDown => {
+            sleeve(c, 2, 10, sleeve_len - 1);
+            c.fill_rect(12, 10, 2, 2, base);
+            c.fill_rect(13, 12, 1, 2, base);
+            c.set(13, 10, light);
+            c.set(13, 14, skin);
+            c.set(14, 13, skin);
+            c.set(12, 11, trim);
+            draw_work_head(c, role, 10, 11, metal, wood, wood_dark, false);
+        }
+        FrontPose::Cradle => {
+            // Both forearms curl in under the swaddled newborn.
+            c.fill_rect(2, 10, 2, 2, base);
+            c.fill_rect(4, 12, 2, 2, base);
+            c.fill_rect(12, 10, 2, 2, base);
+            c.fill_rect(10, 12, 2, 2, base);
+            c.set(2, 10, light);
+            c.set(13, 10, light);
+            c.set(5, 13, skin);
+            c.set(6, 13, skin);
+            c.set(9, 13, skin);
+            c.set(10, 13, skin);
+            // Swaddle bundle with a tiny sleeping face.
+            let cloth = rgba(244, 238, 224);
+            let cloth_shade = rgba(206, 198, 184);
+            c.fill_rect(5, 11, 6, 4, cloth);
+            c.fill_rect(5, 14, 6, 1, cloth_shade);
+            c.fill_rect(7, 11, 2, 1, skin);
+            c.set(7, 12, rgba(112, 76, 70));
+            c.set(8, 12, rgba(112, 76, 70));
+            c.set(5, 12, cloth_shade);
+            c.set(10, 12, cloth_shade);
+        }
+        FrontPose::Slump => {
+            // Handled by `make_humanoid_slump_layer`; keep the arms limp here
+            // for any caller that assembles the pose directly.
+            c.fill_rect(2, 12, 2, 5, base);
+            c.fill_rect(12, 12, 2, 5, base);
+            c.set(3, 17, skin);
+            c.set(12, 17, skin);
+        }
+    }
+}
+
+/// Tool head for the two work contacts. The shank stays in the drawn fist.
+fn draw_work_head(
+    c: &mut PixelCanvas,
+    role: CitizenRole,
+    x: i32,
+    y: i32,
+    metal: [u8; 4],
+    wood: [u8; 4],
+    wood_dark: [u8; 4],
+    raised: bool,
+) {
+    match role {
+        CitizenRole::Builder => {
+            // Sledge head across the shank.
+            c.fill_rect(x - 1, y + 1, 5, 2, metal);
+            c.set(x - 1, y + 1, shade(metal, 1.18));
+            c.set(x + 3, y + 2, shade(metal, 0.78));
+        }
+        CitizenRole::Forager => {
+            // Sickle/hoe blade sweeping from the handle.
+            c.fill_rect(x, y + 3, 1, 3, wood_dark);
+            c.fill_rect(x + 1, y + 2, 4, 1, metal);
+            c.set(x + 4, y + 3, shade(metal, 1.16));
+            c.set(x + 1, y + 2, shade(metal, 1.12));
+        }
+        CitizenRole::Scholar => {
+            // Tablet and stylus rather than a weapon.
+            c.fill_rect(x, y + 2, 4, 3, rgba(236, 224, 186));
+            c.fill_rect(x, y + 2, 4, 1, wood);
+            c.set(x + 1, y + 3, wood_dark);
+            c.set(x + 2, y + 4, wood_dark);
+            if raised {
+                c.fill_rect(x + 4, y + 1, 1, 3, metal);
+            }
+        }
+        CitizenRole::Healer => {
+            // Herb bundle / pestle.
+            c.fill_rect(x + 1, y + 2, 2, 3, rgba(236, 240, 234));
+            c.set(x + 2, y + 2, rgba(208, 62, 74));
+            c.set(x + 1, y + 4, rgba(88, 156, 82));
+            c.set(x + 3, y + 4, rgba(88, 156, 82));
+        }
+    }
+    // Visible handle segment so the head never reads as a floating prop.
+    if matches!(role, CitizenRole::Builder | CitizenRole::Forager) {
+        c.fill_rect(x + 1, y + 3, 1, 3, wood);
+    }
 }
 
 fn make_humanoid_head_layer(style: usize, outline: [u8; 4]) -> PixelCanvas {
@@ -10511,6 +11114,803 @@ fn make_humanoid_hair_layer(style: usize) -> PixelCanvas {
             c.set(6, 9, dark);
         }
     }
+    c
+}
+
+/// North-facing body: the walk silhouette and palette are reused, but the
+/// chest panel, apron front and collar are erased and replaced with authored
+/// back art (yoke, spine seam, belt, cape, culture mantle and role gear).
+/// This is a real back, not a tint of the front.
+fn make_humanoid_back_body_layer(
+    tier: usize,
+    cult: CultureStyle,
+    role: CitizenRole,
+    wealth: WealthTier,
+    frame: usize,
+    outline: [u8; 4],
+) -> PixelCanvas {
+    let mut c = make_humanoid_body_layer(tier, cult, role, wealth, frame, [0; 4]);
+    let spec = outfit_spec(tier, cult, role, wealth);
+    let base = spec.base;
+    let accent = spec.accent;
+    let trim = spec.trim;
+    let leather = rgba(132, 92, 56);
+    let light = mix(base, rgba(255, 255, 255), 0.16);
+    let dark = shade(base, 0.76);
+
+    // Remove the whole front torso and the apron/coat-tail top. Legs, arms and
+    // boots keep their exact walk cells so the feet and stride are unchanged.
+    let clear_to = spec.hem.max(15) + 1;
+    c.fill_rect(4, 9, 8, (clear_to - 9).max(1), [0, 0, 0, 0]);
+
+    let (tx, tw) = match spec.garment {
+        GarmentKind::Coat | GarmentKind::Robe => (3, 10),
+        _ => (4, 8),
+    };
+    // Back panel.
+    c.fill_rect(tx, 9, tw, 7, base);
+    c.fill_rect(tx + 1, 9, tw - 2, 1, light);
+    c.fill_rect(tx, 10, 1, 2, light);
+    c.fill_rect(tx + tw - 1, 10, 1, 2, dark);
+    // Yoke across the shoulder blades.
+    c.fill_rect(tx, 9, tw, 1, trim);
+    c.set(tx, 10, trim);
+    c.set(tx + tw - 1, 10, trim);
+    // Spine seam and belt.
+    c.fill_rect(8, 10, 1, 3, dark);
+    c.set(7, 10, shade(base, 0.9));
+    c.set(7, 12, shade(base, 0.9));
+    c.fill_rect(tx, 13, tw, 1, spec.lower);
+    c.fill_rect(7, 13, 2, 1, trim);
+    c.set(7, 14, shade(trim, 0.82));
+    c.set(tx, 14, shade(base, 0.82));
+    c.set(tx + tw - 1, 14, shade(base, 0.82));
+
+    // Back skirt / coat tails. The apron reads as a plain tunic from behind.
+    match spec.garment {
+        GarmentKind::Pelt => {
+            c.fill_rect(4, 12, 8, 3, shade(base, 0.9));
+            for x in [4, 6, 8, 10, 11] {
+                c.set(x, 14, dark);
+            }
+        }
+        GarmentKind::Tunic | GarmentKind::Apron => {
+            c.fill_rect(4, 12, 8, 4, shade(base, 0.9));
+            c.fill_rect(4, 15, 8, 1, trim);
+            c.set(4, 16, trim);
+            c.set(11, 16, trim);
+            if spec.garment == GarmentKind::Apron {
+                // Crossed apron ties on the back.
+                for (x, y) in [(5, 11), (6, 12), (9, 12), (10, 11)] {
+                    c.set(x, y, shade(leather, 0.9));
+                }
+                c.set(7, 13, shade(leather, 1.12));
+            }
+        }
+        GarmentKind::Coat => {
+            c.fill_rect(3, 12, 4, 5, shade(base, 0.9));
+            c.fill_rect(9, 12, 4, 5, shade(base, 0.9));
+            c.set(3, 17, trim);
+            c.set(12, 17, trim);
+            c.fill_rect(5, 16, 1, 1, shade(base, 0.7));
+            c.fill_rect(10, 16, 1, 1, shade(base, 0.7));
+        }
+        GarmentKind::Robe => {
+            for y in 12..=spec.hem {
+                let flare = if y >= 16 { 1 } else { 0 };
+                c.fill_rect(4 - flare, y, 8 + flare * 2, 1, shade(base, 0.9));
+            }
+            c.fill_rect(3, spec.hem, 10, 1, trim);
+            c.set(4, spec.hem - 1, accent);
+            c.set(11, spec.hem - 1, accent);
+        }
+    }
+
+    // Culture read from behind.
+    match cult {
+        CultureStyle::Timberland => {
+            for i in 0..5 {
+                c.set(5 + i, 9 + i, shade(leather, 0.82));
+            }
+            c.set(5, 12, shade(leather, 1.1));
+        }
+        CultureStyle::Sunstone => {
+            for i in 0..4 {
+                c.set(10 - i, 9 + i, accent);
+                c.set(9 - i, 9 + i, shade(accent, 1.12));
+            }
+        }
+        CultureStyle::Verdant => {
+            c.set(5, 10, rgba(218, 196, 76));
+            c.set(6, 10, rgba(92, 152, 76));
+            c.set(10, 12, rgba(92, 152, 76));
+        }
+        CultureStyle::Highland => {
+            c.fill_rect(4, 9, 8, 1, rgba(226, 220, 208));
+            c.set(5, 10, rgba(206, 200, 190));
+            c.set(10, 10, rgba(206, 200, 190));
+            c.set(7, 9, rgba(240, 236, 228));
+        }
+    }
+
+    // Role-specific back gear, always attached to the body.
+    match role {
+        CitizenRole::Forager => {
+            // Woven gathering basket slung across the back.
+            c.fill_rect(4, 10, 3, 3, shade(leather, 1.04));
+            c.fill_rect(4, 10, 3, 1, shade(leather, 0.78));
+            c.set(4, 12, shade(leather, 0.86));
+            c.set(6, 12, shade(leather, 0.86));
+            c.set(4, 9, rgba(102, 174, 84));
+            c.set(6, 9, rgba(212, 176, 82));
+        }
+        CitizenRole::Builder => {
+            // Tool belt and a hanging mallet head.
+            c.fill_rect(9, 12, 2, 1, trim);
+            c.fill_rect(10, 13, 1, 3, leather);
+            c.set(9, 15, shade(leather, 1.18));
+            c.set(11, 15, shade(leather, 1.18));
+        }
+        CitizenRole::Scholar => {
+            // Satchel and a strapped book.
+            c.fill_rect(5, 10, 3, 3, shade(base, 0.74));
+            c.set(5, 10, accent);
+            c.set(7, 12, trim);
+            for y in 9..13 {
+                c.set(9, y, shade(leather, 0.84));
+            }
+        }
+        CitizenRole::Healer => {
+            // Herb pouch with a pale cross.
+            c.fill_rect(4, 11, 3, 3, rgba(232, 238, 232));
+            c.set(5, 12, rgba(208, 62, 74));
+            c.set(4, 10, rgba(88, 156, 82));
+        }
+    }
+    if wealth == WealthTier::Wealthy {
+        c.set(3, 10, trim);
+        c.set(12, 10, trim);
+    }
+    c.apply_outline(outline);
+    c
+}
+
+/// East-facing profile body. The far leg and far arm are darker and one pixel
+/// behind the near side; the head layer supplies the nose and one eye. Every
+/// frame keeps both boots on rows 20-21.
+fn make_humanoid_side_body_layer(
+    tier: usize,
+    cult: CultureStyle,
+    role: CitizenRole,
+    wealth: WealthTier,
+    frame: usize,
+    outline: [u8; 4],
+) -> PixelCanvas {
+    let mut c = PixelCanvas::new(16, 22);
+    let spec = outfit_spec(tier, cult, role, wealth);
+    let base = spec.base;
+    let accent = spec.accent;
+    let trim = spec.trim;
+    let lower = spec.lower;
+    let boots = spec.boots;
+    let leather = rgba(132, 92, 56);
+    let light = mix(base, rgba(255, 255, 255), 0.18);
+    let dark = shade(base, 0.72);
+    let (near_dx, far_dx, near_lift, far_lift) = match frame % HUMAN_WALK_FRAMES {
+        0 => (2, -2, 0, 0),
+        1 => (1, 0, 0, 1),
+        2 => (-2, 2, 0, 0),
+        _ => (0, 1, 1, 0),
+    };
+    let near_x = 9 + near_dx;
+    let far_x = 6 + far_dx;
+    let near_boot = 20 - near_lift;
+    let far_boot = 20 - far_lift;
+
+    if spec.cape {
+        let cape = shade(accent, 0.62);
+        c.fill_rect(2, 9, 3, 8, cape);
+        c.fill_rect(2, 9, 1, 8, shade(cape, 1.17));
+        c.set(2, 16, trim);
+    }
+
+    // Far leg first, then the near leg overlapping it.
+    c.fill_rect(far_x, 15, 2, 5 - far_lift, shade(lower, 0.72));
+    c.fill_rect(far_x, far_boot, 2, 2, shade(boots, 0.7));
+    c.fill_rect(near_x, 15, 2, 5 - near_lift, lower);
+    c.fill_rect(near_x, near_boot, 2, 2, boots);
+    c.set(near_x, 16, shade(lower, 1.22));
+    c.set(near_x, near_boot + 1, shade(boots, 0.74));
+
+    // Profile garment. The front edge is a little wider than the back.
+    match spec.garment {
+        GarmentKind::Pelt => {
+            c.fill_rect(4, 11, 8, 3, shade(base, 0.9));
+            for x in [4, 6, 8, 10] {
+                c.set(x, 13, dark);
+            }
+        }
+        GarmentKind::Tunic => {
+            c.fill_rect(4, 12, 8, 4, shade(base, 0.9));
+            c.fill_rect(4, 15, 8, 1, trim);
+            c.set(10, 16, trim);
+        }
+        GarmentKind::Apron => {
+            c.fill_rect(4, 12, 8, 4, shade(base, 0.9));
+            c.fill_rect(9, 11, 3, 5, shade(leather, 1.02));
+            c.fill_rect(9, 11, 3, 1, shade(leather, 1.2));
+            c.set(10, 14, trim);
+            c.fill_rect(4, 15, 8, 1, trim);
+        }
+        GarmentKind::Coat => {
+            c.fill_rect(4, 12, 8, 5, shade(base, 0.9));
+            c.set(4, 17, trim);
+            c.set(11, 17, trim);
+            c.fill_rect(11, 15, 1, 2, shade(base, 0.7));
+        }
+        GarmentKind::Robe => {
+            for y in 12..=spec.hem {
+                let flare = if y >= 16 { 1 } else { 0 };
+                c.fill_rect(4 - flare, y, 8 + flare * 2, 1, shade(base, 0.9));
+            }
+            c.fill_rect(3, spec.hem, 9, 1, trim);
+            c.set(10, spec.hem - 1, accent);
+        }
+    }
+
+    // Narrow profile torso.
+    c.fill_rect(5, 9, 6, 6, base);
+    c.fill_rect(5, 9, 6, 1, light);
+    c.fill_rect(10, 10, 1, 3, mix(base, accent, 0.28));
+    c.fill_rect(5, 13, 6, 1, lower);
+    c.fill_rect(5, 12, 6, 1, trim);
+    c.set(5, 10, light);
+    c.set(6, 14, shade(base, 0.8));
+    // Belt pouch and role kit on the near hip.
+    match role {
+        CitizenRole::Forager => {
+            c.fill_rect(10, 12, 2, 3, shade(leather, 1.02));
+            c.set(10, 12, shade(leather, 0.78));
+            c.set(11, 14, rgba(102, 174, 84));
+        }
+        CitizenRole::Builder => {
+            c.fill_rect(10, 12, 1, 3, leather);
+            c.set(11, 13, trim);
+        }
+        CitizenRole::Scholar => {
+            c.fill_rect(5, 11, 2, 3, accent);
+            c.set(5, 13, trim);
+        }
+        CitizenRole::Healer => {
+            c.fill_rect(9, 12, 2, 3, rgba(238, 242, 238));
+            c.set(10, 13, rgba(208, 62, 74));
+        }
+    }
+    if spec.satchel {
+        for y in 10..15 {
+            c.set(6, y, shade(leather, 0.82));
+        }
+    }
+    if spec.high_collar {
+        c.fill_rect(6, 9, 4, 1, trim);
+        c.set(9, 10, trim);
+    }
+
+    // Far arm is a muted sliver behind the torso; near arm swings with the
+    // gait so the profile never looks like a cardboard cut-out.
+    let arm_swing = match frame % HUMAN_WALK_FRAMES {
+        0 => 1,
+        2 => -1,
+        _ => 0,
+    };
+    c.fill_rect(5, 10 + arm_swing, 1, 3, shade(base, 0.7));
+    let near_arm_y = 10 - arm_swing;
+    let sleeve_len = if spec.long_sleeve { 5 } else { 3 };
+    c.fill_rect(11, near_arm_y, 2, sleeve_len, base);
+    c.set(12, near_arm_y, light);
+    let hand_y = near_arm_y + sleeve_len - 1;
+    c.set(11, hand_y, spec.skin);
+    c.set(12, hand_y, spec.skin);
+    c.set(12, hand_y - 1, trim);
+    // Neck between the collar and the profile skull.
+    c.fill_rect(8, 8, 2, 1, spec.skin);
+
+    if tier == 0 {
+        c.set(6, 11, rgba(238, 230, 206));
+        c.set(9, 11, rgba(238, 230, 206));
+    }
+    c.apply_outline(outline);
+    c
+}
+
+fn make_humanoid_pose_body_layer(
+    tier: usize,
+    cult: CultureStyle,
+    role: CitizenRole,
+    wealth: WealthTier,
+    pose: FrontPose,
+    outline: [u8; 4],
+) -> PixelCanvas {
+    if pose == FrontPose::Slump {
+        return make_humanoid_slump_layer(tier, cult, role, wealth, outline);
+    }
+    make_humanoid_body_with_pose(
+        tier,
+        cult,
+        role,
+        wealth,
+        pose.walk_frame(),
+        Some(pose),
+        outline,
+    )
+}
+
+/// Kneeling collapse used by the death pose. Boots stay on the ground row, the
+/// torso drops onto the heels and both hands reach the soil.
+fn make_humanoid_slump_layer(
+    tier: usize,
+    cult: CultureStyle,
+    role: CitizenRole,
+    wealth: WealthTier,
+    outline: [u8; 4],
+) -> PixelCanvas {
+    let mut c = PixelCanvas::new(16, 22);
+    let spec = outfit_spec(tier, cult, role, wealth);
+    let base = spec.base;
+    let trim = spec.trim;
+    let lower = spec.lower;
+    let boots = spec.boots;
+    let light = mix(base, rgba(255, 255, 255), 0.16);
+    let dark = shade(base, 0.7);
+    // Folded legs and boots on the same ground rect as every other pose.
+    c.fill_rect(4, 18, 8, 2, lower);
+    c.fill_rect(4, 17, 3, 2, shade(lower, 1.12));
+    c.fill_rect(9, 17, 3, 2, shade(lower, 0.82));
+    c.fill_rect(3, 20, 3, 2, boots);
+    c.fill_rect(10, 20, 3, 2, boots);
+    c.set(4, 21, shade(boots, 0.7));
+    c.set(12, 21, shade(boots, 0.7));
+    // Crumpled torso.
+    c.fill_rect(4, 12, 8, 6, base);
+    c.fill_rect(4, 12, 8, 1, light);
+    c.fill_rect(4, 14, 8, 1, trim);
+    c.fill_rect(5, 16, 6, 1, lower);
+    c.set(4, 17, dark);
+    c.set(11, 17, dark);
+    // Arms braced on the ground.
+    c.fill_rect(2, 13, 2, 6, base);
+    c.fill_rect(12, 13, 2, 6, base);
+    c.fill_rect(2, 19, 2, 2, spec.skin);
+    c.fill_rect(12, 19, 2, 2, spec.skin);
+    c.set(2, 13, light);
+    c.set(13, 13, light);
+    c.set(3, 15, trim);
+    c.set(12, 15, trim);
+    // Torn hem / scuff marks keep the silhouette readable on the ground.
+    for x in [4, 6, 9, 11] {
+        c.set(x, 17, dark);
+    }
+    if tier == 0 {
+        c.set(7, 14, rgba(238, 230, 206));
+    }
+    c.apply_outline(outline);
+    c
+}
+
+/// Back of the skull. Grayscale for skin tint; deliberately no facial marks.
+fn make_humanoid_back_head_layer(style: usize, outline: [u8; 4]) -> PixelCanvas {
+    let mut c = PixelCanvas::new(16, 22);
+    let base = rgba(255, 255, 255);
+    let shade_col = rgba(205, 197, 190);
+    let dark = rgba(142, 132, 124);
+    let shape = style % HUMAN_HEAD_SHAPES;
+    match shape {
+        0 => {
+            c.fill_rect(5, 2, 6, 5, base);
+            c.fill_rect(6, 7, 4, 1, base);
+            c.fill_rect(7, 8, 2, 1, base);
+            c.set(4, 4, shade_col);
+            c.set(11, 4, shade_col);
+        }
+        1 => {
+            c.fill_rect(5, 2, 6, 6, base);
+            c.fill_rect(5, 8, 6, 1, base);
+            c.set(4, 4, shade_col);
+            c.set(11, 4, shade_col);
+        }
+        2 => {
+            c.fill_rect(6, 1, 4, 7, base);
+            c.fill_rect(6, 8, 4, 1, base);
+            c.set(5, 3, shade_col);
+            c.set(10, 3, shade_col);
+            c.set(5, 6, shade_col);
+            c.set(10, 6, shade_col);
+        }
+        3 => {
+            c.fill_rect(5, 2, 6, 4, base);
+            c.fill_rect(4, 4, 8, 2, base);
+            c.fill_rect(5, 6, 6, 2, base);
+            c.fill_rect(6, 8, 4, 1, base);
+            c.set(4, 3, shade_col);
+            c.set(11, 3, shade_col);
+        }
+        _ => {
+            c.fill_rect(5, 2, 6, 3, base);
+            c.fill_rect(4, 4, 8, 2, base);
+            c.fill_rect(5, 6, 6, 1, base);
+            c.fill_rect(6, 7, 4, 1, base);
+            c.fill_rect(7, 8, 2, 1, base);
+            c.set(4, 4, shade_col);
+            c.set(11, 4, shade_col);
+        }
+    }
+    // Ears and the shadowed nape.
+    c.set(4, 5, shade_col);
+    c.set(11, 5, shade_col);
+    c.set(4, 6, dark);
+    c.set(11, 6, dark);
+    c.fill_rect(6, 3, 4, 1, shade_col);
+    c.set(7, 4, shade_col);
+    c.set(8, 4, dark);
+    c.set(7, 6, shade_col);
+    c.set(8, 6, shade_col);
+    c.set(7, 8, shade_col);
+    c.set(8, 8, shade_col);
+    c.apply_outline(outline);
+    c
+}
+
+/// East-facing profile skull: forehead, nose, one eye, ear and an optional
+/// beard. The nose is the readable anchor when the body stands in profile.
+fn make_humanoid_side_head_layer(style: usize, outline: [u8; 4]) -> PixelCanvas {
+    let mut c = PixelCanvas::new(16, 22);
+    let base = rgba(255, 255, 255);
+    let shade_col = rgba(205, 197, 190);
+    let cheek = rgba(222, 212, 202);
+    let nose = rgba(188, 176, 166);
+    let dark = rgba(142, 132, 124);
+    let shape = style % HUMAN_HEAD_SHAPES;
+    let facial = (style / HUMAN_HEAD_SHAPES).min(HUMAN_BEARD_STYLES - 1);
+    match shape {
+        0 => {
+            c.fill_rect(5, 2, 5, 5, base);
+            c.fill_rect(6, 7, 3, 1, base);
+            c.fill_rect(7, 8, 2, 1, base);
+            c.set(4, 4, shade_col);
+            c.set(9, 2, shade_col);
+        }
+        1 => {
+            c.fill_rect(5, 2, 5, 6, base);
+            c.fill_rect(5, 8, 4, 1, base);
+            c.set(4, 5, shade_col);
+            c.set(9, 3, shade_col);
+        }
+        2 => {
+            c.fill_rect(6, 1, 4, 7, base);
+            c.fill_rect(6, 8, 3, 1, base);
+            c.set(5, 3, shade_col);
+            c.set(9, 2, shade_col);
+            c.set(5, 6, shade_col);
+        }
+        3 => {
+            c.fill_rect(5, 2, 5, 4, base);
+            c.fill_rect(5, 4, 4, 2, base);
+            c.fill_rect(6, 6, 3, 2, base);
+            c.fill_rect(6, 8, 2, 1, base);
+            c.set(4, 3, cheek);
+            c.set(4, 5, shade_col);
+        }
+        _ => {
+            c.fill_rect(5, 2, 5, 3, base);
+            c.fill_rect(5, 4, 4, 2, base);
+            c.fill_rect(6, 6, 3, 1, base);
+            c.fill_rect(7, 7, 2, 1, base);
+            c.fill_rect(8, 8, 1, 1, base);
+            c.set(4, 4, shade_col);
+            c.set(9, 3, shade_col);
+        }
+    }
+    // Ear.
+    c.set(5, 5, shade_col);
+    c.set(5, 6, dark);
+    // Nose bridge and tip at the front (east) edge.
+    c.set(9, 4, cheek);
+    c.set(10, 5, nose);
+    c.set(10, 6, nose);
+    c.set(9, 6, shade_col);
+    // One eye, brow and the near cheek.
+    c.set(8, 3, rgba(76, 62, 52));
+    c.set(8, 4, rgba(28, 24, 22));
+    c.set(7, 5, cheek);
+    c.set(8, 5, cheek);
+    c.set(8, 6, shade_col);
+    // Mouth at the profile edge.
+    c.set(9, 7, rgba(112, 76, 70));
+    // Beards.
+    match facial {
+        0 => {}
+        1 => {
+            let stubble = rgba(150, 138, 128);
+            c.set(6, 7, stubble);
+            c.set(7, 7, stubble);
+            c.set(8, 7, stubble);
+            c.set(9, 8, stubble);
+            c.set(6, 8, stubble);
+            c.set(7, 8, stubble);
+        }
+        2 => {
+            let beard = rgba(88, 72, 56);
+            let beard_hi = rgba(122, 102, 82);
+            c.fill_rect(6, 6, 3, 1, beard);
+            c.fill_rect(6, 7, 4, 1, beard);
+            c.fill_rect(6, 8, 3, 1, beard);
+            c.set(6, 6, beard_hi);
+            c.set(9, 7, beard_hi);
+            c.set(8, 8, shade(beard, 0.8));
+        }
+        _ => {
+            let beard = rgba(84, 68, 54);
+            let beard_hi = rgba(128, 108, 88);
+            c.fill_rect(5, 5, 1, 2, beard);
+            c.fill_rect(6, 6, 3, 1, beard);
+            c.fill_rect(5, 7, 5, 1, beard);
+            c.fill_rect(6, 8, 4, 1, beard);
+            c.set(6, 6, beard_hi);
+            c.set(9, 7, beard_hi);
+            c.set(6, 8, shade(beard, 0.8));
+        }
+    }
+    c.apply_outline(outline);
+    c
+}
+
+/// Back hair: the full silhouette reads as a crown and fall of hair, with no
+/// parting or fringe on the (invisible) face side.
+fn make_humanoid_back_hair_layer(style: usize) -> PixelCanvas {
+    let mut c = PixelCanvas::new(16, 22);
+    let base = rgba(238, 238, 238);
+    let hi = rgba(255, 255, 255);
+    let dark = rgba(194, 194, 194);
+    let style = style % HUMAN_HAIR_FRAMES;
+    // `cap` is how far the hair covers the back of the skull; `fall` is how far
+    // the side locks reach. From behind the crown must be fully covered or the
+    // skin patch reads as a face, so the cap is drawn across the whole skull.
+    let (cap, fall) = match style {
+        0 => (3, 4),
+        1 => (6, 8),
+        2 => (4, 4),
+        3 => (2, 3),
+        4 => (2, 3),
+        5 => (7, 9),
+        6 => (5, 5),
+        7 => (5, 6),
+        8 => (2, 3),
+        9 => (7, 8),
+        10 => (4, 7),
+        _ => (8, 10),
+    };
+    // Rounded crown: narrow at the top, widest at the temples.
+    c.fill_rect(6, 0, 4, 1, base);
+    c.fill_rect(5, 1, 6, 1, base);
+    c.fill_rect(4, 2, 8, 1, base);
+    // Back mass with a honest nape window so the head never becomes a solid
+    // hair brick and the neck stays readable against the shoulders.
+    for y in 3..=cap {
+        let inset = usize::from(y >= 5);
+        for x in (4 + inset)..(12 - inset) {
+            if y >= 7 && (x == 7 || x == 8) {
+                continue;
+            }
+            c.set(x as i32, y as i32, base);
+        }
+    }
+    // Side locks. Long styles fall over the shoulders; short styles stop at
+    // the jaw line.
+    for y in 2..=fall {
+        c.set(4, y as i32, base);
+        c.set(11, y as i32, base);
+    }
+    if fall >= 7 {
+        c.set(3, 6, shade(base, 0.92));
+        c.set(3, 7, base);
+        c.set(12, 6, shade(base, 0.92));
+        c.set(12, 7, base);
+    }
+    // Crown volume and a lit top ridge.
+    c.set(6, 1, hi);
+    c.set(9, 1, dark);
+    c.set(5, 2, hi);
+    c.set(10, 2, dark);
+    c.set(4, fall, dark);
+    c.set(11, fall, dark);
+    // Strand breaks keep the back mass from reading as a solid helmet.
+    c.set(6, cap.min(5), shade(base, 0.9));
+    c.set(9, cap.min(5), shade(base, 0.88));
+    // Style accents.
+    match style {
+        2 => {
+            c.fill_circle(8, 0, 2, base);
+            c.set(7, 0, hi);
+        }
+        3 => {
+            // Braided crest running down the centre of the back.
+            c.fill_rect(7, 0, 2, 4, base);
+            c.set(8, 0, hi);
+            c.set(7, 4, dark);
+        }
+        6 => {
+            for &(x, y) in &[(3, 4), (4, 3), (12, 3), (12, 5)] {
+                c.set(x, y, base);
+            }
+        }
+        7 => {
+            c.fill_rect(12, 3, 2, 1, base);
+            c.fill_rect(13, 4, 2, 1, base);
+            c.set(14, 5, dark);
+        }
+        10 => {
+            c.fill_rect(2, 3, 1, 5, base);
+            c.fill_rect(13, 3, 1, 5, base);
+            c.set(2, 6, dark);
+            c.set(13, 6, dark);
+        }
+        _ => {}
+    }
+    c
+}
+
+/// Feathered profile hair: volume at the back of the skull, a short fringe at
+/// the brow, and the same twelve style accents as the front sheet.
+fn make_humanoid_side_hair_layer(style: usize) -> PixelCanvas {
+    let mut c = PixelCanvas::new(16, 22);
+    let base = rgba(238, 238, 238);
+    let hi = rgba(255, 255, 255);
+    let dark = rgba(194, 194, 194);
+    let style = style % HUMAN_HAIR_FRAMES;
+    let (back_len, crown, fringe) = match style {
+        0 => (4, 2, 1),
+        1 => (8, 2, 1),
+        2 => (4, 3, 1),
+        3 => (3, 3, 0),
+        4 => (2, 1, 0),
+        5 => (9, 2, 2),
+        6 => (5, 3, 2),
+        7 => (6, 2, 1),
+        8 => (3, 2, 0),
+        9 => (8, 3, 2),
+        10 => (7, 2, 1),
+        _ => (10, 2, 2),
+    };
+    c.fill_rect(4, 1, 6, crown, base);
+    c.fill_rect(3, 2, 2, back_len, base);
+    c.fill_rect(4, 2, 1, back_len.saturating_sub(1).max(2), base);
+    // Nape fall.
+    if back_len >= 6 {
+        c.fill_rect(4, 6, 2, 1, base);
+    }
+    if back_len >= 8 {
+        c.fill_rect(4, 8, 2, 1, base);
+    }
+    // Fringe over the brow.
+    if fringe >= 1 {
+        c.fill_rect(9, 1, 1, 2, base);
+        c.set(9, 2, dark);
+    }
+    if fringe >= 2 {
+        c.set(8, 2, base);
+        c.set(8, 3, dark);
+    }
+    c.fill_rect(6, 0, 3, 1, base);
+    c.set(6, 1, hi);
+    c.set(9, 1, dark);
+    c.set(3, back_len, dark);
+    match style {
+        2 => {
+            c.fill_circle(6, 0, 2, base);
+            c.set(5, 0, hi);
+        }
+        3 => {
+            c.fill_rect(6, 0, 1, 3, base);
+            c.set(6, 0, hi);
+        }
+        6 => {
+            c.set(2, 4, base);
+            c.set(3, 3, base);
+            c.set(2, 6, base);
+        }
+        7 => {
+            c.fill_rect(2, 3, 2, 1, base);
+            c.fill_rect(1, 4, 2, 1, base);
+            c.set(1, 5, dark);
+        }
+        10 => {
+            c.fill_rect(2, 3, 1, 5, base);
+            c.set(2, 6, dark);
+            c.set(2, 8, dark);
+        }
+        _ => {}
+    }
+    c
+}
+
+/// Tool drawn in the near profile hand. Mirrors the role silhouette of the
+/// front tool but sits at x=9..13 so the hand at the profile edge holds it.
+fn make_humanoid_side_tool_layer(
+    tier: usize,
+    role: CitizenRole,
+    has_tool: bool,
+    frame: usize,
+    outline: [u8; 4],
+) -> PixelCanvas {
+    let mut c = PixelCanvas::new(16, 22);
+    let wood = rgba(146, 100, 58);
+    let wood_dark = rgba(94, 62, 36);
+    let metal = match tier {
+        0 => rgba(122, 112, 94),
+        1 => rgba(194, 146, 76),
+        2 => rgba(170, 182, 194),
+        _ => rgba(206, 224, 236),
+    };
+    let swing = match frame % HUMAN_WALK_FRAMES {
+        0 => 1,
+        2 => -1,
+        _ => 0,
+    };
+    match role {
+        CitizenRole::Forager => {
+            if has_tool {
+                c.fill_rect(11, 10 + swing, 1, 8, wood);
+                c.set(11, 18 + swing, metal);
+                c.set(10, 17 + swing, metal);
+                c.set(12, 16 + swing, wood_dark);
+            } else {
+                c.fill_rect(10, 13 + swing, 4, 4, shade(wood, 0.94));
+                c.fill_rect(10, 13 + swing, 4, 1, wood_dark);
+                c.set(11, 12 + swing, rgba(96, 168, 78));
+                c.set(13, 12 + swing, rgba(212, 176, 82));
+            }
+        }
+        CitizenRole::Builder => {
+            c.fill_rect(11, 10 + swing, 2, 6, wood);
+            c.fill_rect(9, 9 + swing, 5, 2, if has_tool { metal } else { rgba(118, 108, 94) });
+            c.set(10, 10 + swing, shade(metal, 0.76));
+            c.set(12, 8 + swing, shade(metal, 1.16));
+        }
+        CitizenRole::Scholar => {
+            c.fill_rect(10, 11 + swing, 3, 4, shade(wood, 0.92));
+            c.set(11, 12 + swing, wood_dark);
+            c.set(11, 14 + swing, wood_dark);
+            if has_tool {
+                c.fill_rect(13, 10 + swing, 1, 3, rgba(218, 184, 88));
+            }
+        }
+        CitizenRole::Healer => {
+            c.fill_rect(10, 11 + swing, 3, 4, rgba(238, 242, 238));
+            c.fill_rect(11, 12 + swing, 1, 2, rgba(208, 62, 74));
+            c.set(10, 11 + swing, metal);
+            if has_tool {
+                c.set(13, 10 + swing, rgba(88, 156, 82));
+            }
+        }
+    }
+    c.apply_outline(outline);
+    c
+}
+
+/// Shared wooden crate for profile carry poses. The hands drawn by the side
+/// body sit at its left and right edges.
+fn make_humanoid_carry_prop_layer(outline: [u8; 4]) -> PixelCanvas {
+    let mut c = PixelCanvas::new(16, 22);
+    let wood = rgba(146, 100, 58);
+    let wood_dark = rgba(94, 62, 36);
+    let wood_hi = rgba(188, 142, 86);
+    c.fill_rect(8, 11, 5, 4, wood);
+    c.fill_rect(8, 11, 5, 1, wood_hi);
+    c.fill_rect(8, 14, 5, 1, wood_dark);
+    c.fill_rect(10, 11, 1, 4, wood_dark);
+    c.set(9, 12, wood_hi);
+    c.set(12, 13, wood_dark);
+    c.apply_outline(outline);
     c
 }
 
@@ -12546,6 +13946,57 @@ mod tests {
             "humanoid sheet lost its documented spare cells"
         );
         assert_eq!(HUMAN_DISASTER_FRAMES, DisasterOverlay::ACTIVE.len());
+        // Authored view/pose sheet: separate from the legacy 64 x 16 contract.
+        assert_eq!(HUMAN_VIEW_BACK_FRAMES, 768);
+        assert_eq!(HUMAN_VIEW_SIDE_FRAMES, 768);
+        assert_eq!(HUMAN_VIEW_POSE_FRAMES, 192 * HUMAN_FRONT_POSES);
+        assert_eq!(HUMAN_FRONT_POSES, 8);
+        assert_eq!(HUMAN_VIEW_SIDE_TOOL_FRAMES, 128);
+        assert_eq!(HUMAN_VIEW_USED_FRAMES, 3250);
+        assert_eq!(HUMAN_VIEW_COLS, 64);
+        assert_eq!(HUMAN_VIEW_ROWS, 51);
+        assert!(HUMAN_VIEW_USED_FRAMES <= HUMAN_VIEW_SHEET_FRAMES);
+        assert_eq!(
+            HUMAN_VIEW_SHEET_FRAMES - HUMAN_VIEW_USED_FRAMES,
+            14,
+            "view sheet lost its documented spare cells"
+        );
+        // Every front-pose cell index is distinct and inside the pose block.
+        let mut pose_cells = std::collections::HashSet::new();
+        for tier in 0..4 {
+            for &cult in &ALL_CULTURES {
+                for role in [
+                    CitizenRole::Forager,
+                    CitizenRole::Builder,
+                    CitizenRole::Scholar,
+                    CitizenRole::Healer,
+                ] {
+                    for &wealth in &WealthTier::ALL {
+                        for pose in FrontPose::ALL {
+                            let idx = humanoid_pose_slot(
+                                [
+                                    TechEra::StoneAndFire,
+                                    TechEra::Agriculture,
+                                    TechEra::Metallurgy,
+                                    TechEra::Engineering,
+                                ][tier],
+                                cult,
+                                role,
+                                wealth,
+                                pose,
+                            );
+                            assert!(
+                                (HUMAN_VIEW_POSE_BASE
+                                    ..HUMAN_VIEW_POSE_BASE + HUMAN_VIEW_POSE_FRAMES)
+                                    .contains(&idx)
+                            );
+                            assert!(pose_cells.insert(idx), "two poses share a cell");
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(pose_cells.len(), HUMAN_VIEW_POSE_FRAMES);
     }
 
     #[test]
@@ -14214,6 +15665,172 @@ mod tests {
         assert!(canvas_diff(&forager, &scholar) > 30);
     }
 
+    #[test]
+    fn authored_back_side_and_pose_art_is_not_a_front_recolour() {
+        let outline = [18, 16, 22, 255];
+        let front = make_humanoid_body_layer(
+            2,
+            CultureStyle::Timberland,
+            CitizenRole::Builder,
+            WealthTier::Comfortable,
+            0,
+            outline,
+        );
+        let back = make_humanoid_back_body_layer(
+            2,
+            CultureStyle::Timberland,
+            CitizenRole::Builder,
+            WealthTier::Comfortable,
+            0,
+            outline,
+        );
+        let side = make_humanoid_side_body_layer(
+            2,
+            CultureStyle::Timberland,
+            CitizenRole::Builder,
+            WealthTier::Comfortable,
+            0,
+            outline,
+        );
+        assert!(canvas_diff(&front, &back) > 120, "back body is a front clone");
+        assert!(canvas_diff(&front, &side) > 160, "side body is a front clone");
+        assert!(canvas_diff(&back, &side) > 160, "back and side share a body");
+        assert!(back.opaque_count() > 60);
+        assert!(side.opaque_count() > 60);
+
+        let front_head = make_humanoid_head_layer(0, outline);
+        let back_head = make_humanoid_back_head_layer(0, outline);
+        let side_head = make_humanoid_side_head_layer(0, outline);
+        assert!(canvas_diff(&front_head, &back_head) > 20, "back skull has a face");
+        assert!(canvas_diff(&front_head, &side_head) > 30, "side skull has no nose");
+        assert!(back_head.opaque_count() > 20);
+        assert!(side_head.opaque_count() > 20);
+        // The front eye is a dark pixel; the back of the same skull is skin.
+        let eye = |c: &PixelCanvas| c.data[((4 * 16) + 6) * 4];
+        assert!(eye(&front_head) < 80, "front eye missing from the test fixture");
+        assert!(eye(&back_head) > 180, "back skull still has a face pixel");
+
+        for style in 0..HUMAN_HAIR_FRAMES {
+            assert!(make_humanoid_back_hair_layer(style).opaque_count() > 8);
+            assert!(make_humanoid_side_hair_layer(style).opaque_count() > 6);
+        }
+        for tier in 0..4 {
+            for role in [
+                CitizenRole::Forager,
+                CitizenRole::Builder,
+                CitizenRole::Scholar,
+                CitizenRole::Healer,
+            ] {
+                for has_tool in [false, true] {
+                    for frame in 0..HUMAN_WALK_FRAMES {
+                        assert!(
+                            make_humanoid_side_tool_layer(tier, role, has_tool, frame, outline)
+                                .opaque_count()
+                                > 3
+                        );
+                    }
+                }
+            }
+        }
+        assert!(make_humanoid_carry_prop_layer(outline).opaque_count() > 12);
+    }
+
+    #[test]
+    fn view_sheet_cells_are_filled_padded_and_the_tail_is_empty() {
+        let outline = [18, 16, 22, 255];
+        let (data, width, _height) = build_humanoid_view_data(outline);
+        for index in 0..HUMAN_VIEW_USED_FRAMES {
+            let bbox = sheet_cell_bbox(&data, width, index, HUMAN_CELL_W, HUMAN_CELL_H)
+                .unwrap_or_else(|| panic!("view cell {index} is empty"));
+            assert!(bbox[0] >= 1, "view cell {index} touches the left edge");
+            assert!(bbox[1] >= 1, "view cell {index} touches the top edge");
+            assert!(
+                bbox[2] + 1 < HUMAN_CELL_W,
+                "view cell {index} touches the right edge"
+            );
+            assert!(
+                bbox[3] + 1 < HUMAN_CELL_H,
+                "view cell {index} touches the bottom edge"
+            );
+        }
+        for index in HUMAN_VIEW_USED_FRAMES..HUMAN_VIEW_SHEET_FRAMES {
+            assert!(
+                sheet_cell_bbox(&data, width, index, HUMAN_CELL_W, HUMAN_CELL_H).is_none(),
+                "unused view cell {index} contains art"
+            );
+        }
+    }
+
+    #[test]
+    fn every_view_and_pose_keeps_the_feet_on_the_same_ground_row() {
+        let outline = [18, 16, 22, 255];
+        let ground_row = 21usize;
+        let mut frame_cells: std::collections::HashSet<Vec<u8>> =
+            std::collections::HashSet::new();
+        let mut pose_cells: std::collections::HashSet<Vec<u8>> =
+            std::collections::HashSet::new();
+        for tier in 0..4 {
+            for (ri, role) in [
+                CitizenRole::Forager,
+                CitizenRole::Builder,
+                CitizenRole::Scholar,
+                CitizenRole::Healer,
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let cult = ALL_CULTURES[(tier + ri) % ALL_CULTURES.len()];
+                let wealth = WealthTier::ALL[(tier + ri) % WealthTier::ALL.len()];
+                for frame in 0..HUMAN_WALK_FRAMES {
+                    for canvas in [
+                        make_humanoid_back_body_layer(
+                            tier, cult, role, wealth, frame, outline,
+                        ),
+                        make_humanoid_side_body_layer(
+                            tier, cult, role, wealth, frame, outline,
+                        ),
+                    ] {
+                        let (_, _, _, max_y) =
+                            canvas.content_bounds().expect("empty walk view");
+                        assert_eq!(
+                            max_y, ground_row,
+                            "{tier}/{role:?}/{frame} left the ground row"
+                        );
+                        frame_cells.insert(canvas.data);
+                    }
+                }
+                for pose in FrontPose::ALL {
+                    let canvas = make_humanoid_pose_body_layer(
+                        tier, cult, role, wealth, pose, outline,
+                    );
+                    let (_, _, _, max_y) =
+                        canvas.content_bounds().expect("empty front pose");
+                    assert_eq!(
+                        max_y, ground_row,
+                        "{tier}/{role:?}/{pose:?} left the ground row"
+                    );
+                    assert!(
+                        canvas.opaque_count() > 60,
+                        "{tier}/{role:?}/{pose:?} lost its silhouette"
+                    );
+                    assert!(pose_cells.insert(canvas.data), "{pose:?} is a duplicate");
+                }
+                // The authored poses are distinct from the walk contact too.
+                let walk = make_humanoid_body_layer(tier, cult, role, wealth, 0, outline);
+                for pose in [FrontPose::IdleA, FrontPose::CarryA, FrontPose::WorkUp] {
+                    let posed =
+                        make_humanoid_pose_body_layer(tier, cult, role, wealth, pose, outline);
+                    assert!(
+                        canvas_diff(&walk, &posed) > 30,
+                        "{pose:?} matches the walk body"
+                    );
+                }
+            }
+        }
+        assert_eq!(frame_cells.len(), 4 * 4 * 4 * 2, "view frames are reused");
+        assert_eq!(pose_cells.len(), 4 * 4 * HUMAN_FRONT_POSES);
+    }
+
     fn sheet_cell_pixel(
         data: &[u8],
         sheet_w: usize,
@@ -14937,6 +16554,41 @@ mod tests {
             HUMAN_SHEET_COLS * HUMAN_SHEET_ROWS
         );
         assert_eq!(
+            atlas.humanoid_views.capacity(),
+            HUMAN_VIEW_SHEET_FRAMES
+        );
+        for frame in [
+            atlas.humanoid_back_body(
+                TechEra::Metallurgy,
+                CultureStyle::Verdant,
+                CitizenRole::Healer,
+                WealthTier::Comfortable,
+                2,
+            ),
+            atlas.humanoid_side_body(
+                TechEra::Metallurgy,
+                CultureStyle::Verdant,
+                CitizenRole::Healer,
+                WealthTier::Comfortable,
+                1,
+            ),
+            atlas.humanoid_front_pose(
+                TechEra::Metallurgy,
+                CultureStyle::Verdant,
+                CitizenRole::Healer,
+                WealthTier::Comfortable,
+                FrontPose::Cradle,
+            ),
+            atlas.humanoid_side_head(4),
+            atlas.humanoid_back_hair(7),
+            atlas.humanoid_carry_prop(),
+        ] {
+            assert!(frame.uv.width() > 0.0 && frame.uv.height() > 0.0);
+            assert!(frame.uv.min.x.is_finite() && frame.uv.max.y.is_finite());
+            assert!(frame.uv.min.x >= 0.0 && frame.uv.max.x <= 1.0);
+            assert!(frame.uv.min.y >= 0.0 && frame.uv.max.y <= 1.0);
+        }
+        assert_eq!(
             atlas.ground_details.capacity(),
             DETAIL_SHEET_COLS * DETAIL_SHEET_ROWS
         );
@@ -15260,6 +16912,134 @@ mod tests {
         let path = std::env::temp_dir().join("genesis_humanoids_preview.ppm");
         write_ppm(&path, w, hh, &hbuf);
         println!("wrote {}", path.display());
+
+        // Authored view/pose preview: front walk, back walk, side walk and the
+        // eight poses composed with the matching skull and hair.
+        let vscale = 4;
+        let vcell_w = 20 * vscale;
+        let vcell_h = 24 * vscale;
+        let vcols = 8;
+        let vrows = 3;
+        let vw = vcols * vcell_w;
+        let vh = vrows * vcell_h;
+        let mut vbuf = vec![24u8; vw * vh * 3];
+        let v_tier = 1;
+        let v_cult = CultureStyle::Verdant;
+        let v_role = CitizenRole::Forager;
+        let v_wealth = WealthTier::Comfortable;
+        let skin = [214, 168, 132];
+        let hair_col = [70, 44, 28];
+        macro_rules! place {
+            ($col:expr, $row:expr, $canvas:expr, $tint:expr) => {
+                blit_canvas(
+                    &mut vbuf,
+                    vw,
+                    vh,
+                    ($col * vcell_w + 2 * vscale) as i32,
+                    ($row * vcell_h + 1 * vscale) as i32,
+                    $canvas,
+                    $tint,
+                    vscale,
+                )
+            };
+        }
+        for frame in 0..HUMAN_WALK_FRAMES {
+            let body = make_humanoid_body_layer(
+                v_tier, v_cult, v_role, v_wealth, frame, [0; 4],
+            );
+            place!(frame, 0, &body, [255; 3]);
+            let head = make_humanoid_head_layer(0, [0; 4]);
+            place!(frame, 0, &head, skin);
+            let hair = make_humanoid_hair_layer(1);
+            place!(frame, 0, &hair, hair_col);
+            let tool = make_humanoid_tool_layer(v_tier, v_role, true, frame, [0; 4]);
+            place!(frame, 0, &tool, [255; 3]);
+
+            let back = make_humanoid_back_body_layer(
+                v_tier, v_cult, v_role, v_wealth, frame, [0; 4],
+            );
+            place!(4 + frame, 0, &back, [255; 3]);
+            let back_head = make_humanoid_back_head_layer(0, [0; 4]);
+            place!(4 + frame, 0, &back_head, skin);
+            let back_hair = make_humanoid_back_hair_layer(1);
+            place!(4 + frame, 0, &back_hair, hair_col);
+            place!(4 + frame, 0, &tool, [255; 3]);
+
+            let side = make_humanoid_side_body_layer(
+                v_tier, v_cult, v_role, v_wealth, frame, [0; 4],
+            );
+            place!(frame, 1, &side, [255; 3]);
+            let side_head = make_humanoid_side_head_layer(0, [0; 4]);
+            place!(frame, 1, &side_head, skin);
+            let side_hair = make_humanoid_side_hair_layer(1);
+            place!(frame, 1, &side_hair, hair_col);
+            let side_tool = make_humanoid_side_tool_layer(v_tier, v_role, true, frame, [0; 4]);
+            place!(frame, 1, &side_tool, [255; 3]);
+        }
+        for (i, pose) in [
+            FrontPose::CarryA,
+            FrontPose::WorkUp,
+            FrontPose::WorkDown,
+            FrontPose::Cradle,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let body = make_humanoid_pose_body_layer(
+                v_tier, v_cult, v_role, v_wealth, pose, [0; 4],
+            );
+            place!(4 + i, 1, &body, [255; 3]);
+            let head = make_humanoid_head_layer(0, [0; 4]);
+            place!(4 + i, 1, &head, skin);
+            let hair = make_humanoid_hair_layer(1);
+            place!(4 + i, 1, &hair, hair_col);
+        }
+        for (i, pose) in [
+            FrontPose::Slump,
+            FrontPose::IdleA,
+            FrontPose::IdleB,
+            FrontPose::CarryB,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let body = make_humanoid_pose_body_layer(
+                v_tier, v_cult, v_role, v_wealth, pose, [0; 4],
+            );
+            place!(i, 2, &body, [255; 3]);
+            let head_y = if pose == FrontPose::Slump { 4 } else { 0 };
+            let head = make_humanoid_head_layer(0, [0; 4]);
+            let hair = make_humanoid_hair_layer(1);
+            blit_canvas(
+                &mut vbuf,
+                vw,
+                vh,
+                (i * vcell_w + 2 * vscale) as i32,
+                ((2 * vcell_h) as i32) + (1 + head_y) * vscale as i32,
+                &head,
+                skin,
+                vscale,
+            );
+            blit_canvas(
+                &mut vbuf,
+                vw,
+                vh,
+                (i * vcell_w + 2 * vscale) as i32,
+                ((2 * vcell_h) as i32) + (1 + head_y) * vscale as i32,
+                &hair,
+                hair_col,
+                vscale,
+            );
+        }
+        for i in 0..4 {
+            let back_head = make_humanoid_back_head_layer(i, [0; 4]);
+            place!(4 + i, 2, &back_head, skin);
+            let back_hair = make_humanoid_back_hair_layer(i);
+            place!(4 + i, 2, &back_hair, hair_col);
+        }
+        let vpath = std::env::temp_dir().join("genesis_humanoid_views_preview.ppm");
+        write_ppm(&vpath, vw, vh, &vbuf);
+        println!("wrote {}", vpath.display());
 
         // Per-kind construction matrix: Plot..Roof across, every building kind
         // down, with the finished frame in the last column for a side-by-side

@@ -198,6 +198,73 @@ fn render_humanoids() -> ContactSheet {
     sheet
 }
 
+/// Authored north/side bodies, the front pose set and the back/side heads and
+/// hair. This sheet is the golden guard for the view/pose atlas: a front
+/// recolour slipping into the north cell changes its hash.
+fn render_humanoid_views() -> ContactSheet {
+    const SCALE: usize = 3;
+    const COLS: usize = 8;
+    const CELL_W: usize = 16 * SCALE;
+    const CELL_H: usize = 22 * SCALE;
+    let outline = [18, 16, 22, 255];
+    let tier = 2;
+    let cult = CultureStyle::Timberland;
+    let role = CitizenRole::Builder;
+    let wealth = WealthTier::Comfortable;
+    let skin = [222, 178, 144];
+    let hair_col = [78, 48, 30];
+
+    let mut canvases: Vec<(PixelCanvas, [u8; 3])> = Vec::new();
+    for frame in 0..HUMAN_WALK_FRAMES {
+        canvases.push((
+            make_humanoid_back_body_layer(tier, cult, role, wealth, frame, outline),
+            [255; 3],
+        ));
+    }
+    for frame in 0..HUMAN_WALK_FRAMES {
+        canvases.push((
+            make_humanoid_side_body_layer(tier, cult, role, wealth, frame, outline),
+            [255; 3],
+        ));
+    }
+    for pose in FrontPose::ALL {
+        canvases.push((
+            make_humanoid_pose_body_layer(tier, cult, role, wealth, pose, outline),
+            [255; 3],
+        ));
+    }
+    for style in 0..5 {
+        canvases.push((make_humanoid_back_head_layer(style, outline), skin));
+    }
+    for style in 0..5 {
+        canvases.push((make_humanoid_side_head_layer(style, outline), skin));
+    }
+    for style in 0..4 {
+        canvases.push((make_humanoid_back_hair_layer(style), hair_col));
+    }
+    for style in 0..4 {
+        canvases.push((make_humanoid_side_hair_layer(style), hair_col));
+    }
+    for role in [
+        CitizenRole::Forager,
+        CitizenRole::Builder,
+        CitizenRole::Scholar,
+        CitizenRole::Healer,
+    ] {
+        canvases.push((
+            make_humanoid_side_tool_layer(tier, role, true, 0, outline),
+            [255; 3],
+        ));
+    }
+
+    let rows = canvases.len().div_ceil(COLS);
+    let mut sheet = ContactSheet::new("humanoid_views", COLS, rows, CELL_W, CELL_H, SHEET_BG);
+    for (i, (canvas, tint)) in canvases.iter().enumerate() {
+        sheet.blit(i % COLS, i / COLS, canvas, *tint, SCALE);
+    }
+    sheet
+}
+
 fn render_animals() -> ContactSheet {
     const SCALE: usize = 3;
     const COLS: usize = 14;
@@ -374,6 +441,7 @@ fn render_terrain() -> ContactSheet {
 fn all_sheets() -> Vec<ContactSheet> {
     vec![
         render_humanoids(),
+        render_humanoid_views(),
         render_animals(),
         render_buildings(),
         render_construction(),
