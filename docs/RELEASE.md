@@ -90,3 +90,23 @@ Get-Content .\Genesis2D-<version>-win64.zip.sha256
   push and pull request.
 - `fast-ci.yml` runs the CPU-only checks and benchmark compile on Linux.
 - `gpu-nightly.yml` runs opt-in GPU benchmarks on a self-hosted runner.
+
+## Token scope for the release workflow
+
+GitHub rejects pushes that add or change files under `.github/workflows/`
+unless the credential has the `workflow` scope. This checkout's token does not,
+so the tag-release workflow is kept as a template at `docs/ci/release.yml`
+instead of an active file.
+
+To enable it, copy the template into place and push with a workflow-scoped
+token (or add the file through the GitHub web UI):
+
+```powershell
+Copy-Item docs\ci\release.yml .github\workflows\release.yml
+git add .github/workflows/release.yml
+git commit -m "CI: enable tag release workflow"
+git push origin main
+```
+
+All other release steps (local packaging, checksums, installer) work without
+that token scope.
