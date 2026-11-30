@@ -211,7 +211,8 @@ The 6 ms draw budget in those benchmarks is an assumption, not a measured render
 
 | Input | Action |
 | --- | --- |
-| `Enter` | Start a new world with the current seed (does not load saved brains). |
+| `Enter` | Start **Free Play**: a fresh world with the current seed (does not load saved brains). |
+| `T` | Start the guided **Tutorial** on a fresh world at 1000× speed or the chosen speed, whichever is higher. |
 | `C` | Continue the existing checkpoint or learned state (when present). |
 | `L` | Open/close the save archive. |
 | `S` | Open/close world settings. |
@@ -258,8 +259,10 @@ Files:
 
 The learning checkpoint is saved every 60 seconds while playing. The full world is saved when you
 press **MENU**, when you use the top-bar save/load buttons, and when the application exits
-normally. **Continue** loads `world.bin` when it exists; **New World** starts a clean world without
-inheriting saved brains. The save archive (`saves\`) holds named slots that can be created,
+normally. **Continue** loads `world.bin` when it exists; **Free Play** starts a clean world without
+inheriting saved brains. **Tutorial** starts the same fresh world with a guided objective card; its
+steps are checked against live simulation state and only the final completion flag is written to
+`settings.ini`. The save archive (`saves\`) holds named slots that can be created,
 overwritten, loaded and deleted independently of the rolling checkpoint.
 
 ### Save compatibility (v1 to v18)
@@ -392,7 +395,8 @@ benchmarks. The GPU nightly is schedule/manual only and requires a self-hosted `
   advance, so at extreme warp the climate layer lags the calendar. This is documented bounded work,
   not hidden.
 
-For the full gameplay and progression reference, see [`docs/GAMEPLAY.md`](docs/GAMEPLAY.md).
+For the full gameplay and progression reference, see [`docs/GAMEPLAY.md`](docs/GAMEPLAY.md). The
+guided tutorial is documented there under **Starting a world > Guided tutorial**.
 
 Tag pushes matching `v*` (and manual runs of the Release workflow) build, test
 and package a Windows zip with a SHA-256 checksum. See

@@ -26,6 +26,28 @@ project version remains `0.1.0` and has no release tag yet.
 - Remaining limits are documented honestly: all cues are synthesized (no recorded or licensed
   assets), the game stays silent when no output device opens, and the audio unit tests exercise
   the mixer/bus without a speaker. There is no per-tribe music or positional audio mixer.
+## Batch 20 - guided tutorial (2026-11-30)
+
+### Tutorial and free play
+
+- The main menu now offers **Free Play** (`Enter`) and **Tutorial** (`T`). Tutorial launches a fresh
+  world at 1000x speed or the configured starting speed, whichever is higher.
+- A compact, collapsible English tutorial card shows six ordered objectives, the exact live values
+  behind each one, and the next action: inspect a living citizen's needs, read carried food and
+  nearby natural water, wait for an operational home, complete a first technology node, wait for an
+  operational farm, and keep a village with residents, food and shelter for 10 simulated days.
+- Every objective is a predicate over real simulation state (`BeingsWorld` incl. autonomy needs and
+  inventory, `Planet` water tiles, `Tribe::operational_buildings`, `TechState`, village population
+  and food). Skip and restart never complete an objective, and the tutorial never mutates the
+  simulation to fake progress.
+- Progress is in memory and re-derived from the live world. Only `tutorial_done = true` is written
+  to the existing `settings.ini`; the world save format is unchanged. Restart clears the flag, skip
+  leaves it unchanged, and completion is idempotent.
+- Top-bar **GUIDE** toggles the card; it can also be collapsed, so the telemetry rail and inspector
+  are not permanently covered.
+- Headless coverage: constructed-world ordering, unrelated-state rejection (Hearth vs home, planned
+  vs operational farm, legacy discovery bits vs completed tech), idempotent completion, restart
+  reset, free-play no-op, and a bounded real-world reachability run.
 
 ## Batch 18 - space, terraforming and shipyards (2026-11-30)
 
