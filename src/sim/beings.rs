@@ -1552,7 +1552,12 @@ impl BeingsWorld {
         let frac = (0.30 + 0.55 * cell.energy).clamp(0.30, 0.90);
         self.energy[active] =
             (self.max_energy[active] * frac).max(self.energy[active].min(self.max_energy[active]));
-        self.age_days[active] = self.age_days[active].max(cell.age).min(600.0);
+        // Keep the individual's own age. `cell.age` is the regional mean on the
+        // calendar clock; active beings age on the compressed biological clock
+        // (`step` caps its dt), so copying the mean would wake a young adult as
+        // an elder and kill it of old age on the next tick. The cohort's
+        // statistical deaths already account for off-camera mortality.
+        self.age_days[active] = self.age_days[active].max(0.0).min(600.0);
         self.speaking[active] = false;
         self.inside_home[active] = false;
         self.studying_at_school[active] = false;
@@ -1638,6 +1643,9 @@ impl BeingsWorld {
     /// create parked rows, deaths remove them; migration simply moves the
     /// target between regions.  Because every dormant row belongs to exactly
     /// one cohort cell, active + dormant population is always conserved.
+    /// When the configured total budget is below the number of rows already
+    /// alive, surplus dormant rows are retired first; active citizens are
+    /// never deleted.
     pub fn reconcile_cohorts(
         &mut self,
         planet: &Planet,
@@ -1645,8 +1653,32 @@ impl BeingsWorld {
         max_beings: usize,
     ) -> (usize, usize) {
         self.ensure_lod_layout();
+
+        // Hard total budget: if the configured citizen budget is below the
+        // population the world was born with, shed dormant (off-camera) rows
+        // rather than freezing every conception forever. Active citizens are
+        // never removed; the surplus leaves the regional statistical layer and
+        // the targets are aligned so `reconcile_cohorts` cannot respawn it.
+        let mut trimmed = 0usize;
+        if self.ids.len() > max_beings {
+            let mut excess = self.ids.len() - max_beings;
+            let mut trim_at = self.active_len();
+            while trim_at < self.ids.len() && excess > 0 {
+                let region = self.cohort_region[trim_at] as usize;
+                if region < COHORT_REGIONS {
+                    self.remove_dormant_being(trim_at);
+                    let left = cohorts.beings.cells[region].population.saturating_sub(1);
+                    cohorts.beings.align_population(region, left);
+                    excess -= 1;
+                    trimmed += 1;
+                } else {
+                    trim_at += 1;
+                }
+            }
+        }
+
         if cohorts.beings.demography_revision == self.cohort_revision_seen {
-            return (0, 0);
+            return (0, trimmed);
         }
 
         let mut actual = [0u32; COHORT_REGIONS];
@@ -1702,7 +1734,7 @@ impl BeingsWorld {
                         cohorts.beings.align_population(region, actual[region]);
                         break;
                     }
-                    if self.spawn_cohort_newborn(planet, region, cohorts) {
+                    if self.spawn_cohort_newborn(planet, region) {
                         actual[region] += 1;
                         spawned += 1;
                         ops += 1;
@@ -1729,12 +1761,7 @@ impl BeingsWorld {
 
     /// Create one dormant newborn in a region without calling `admit` (the
     /// cohort target already contains this birth).
-    fn spawn_cohort_newborn(
-        &mut self,
-        planet: &Planet,
-        region: usize,
-        cohorts: &CohortSystem,
-    ) -> bool {
+    fn spawn_cohort_newborn(&mut self, planet: &Planet, region: usize) -> bool {
         let Some((px, py)) = spawn_position_in_region(planet, region, &mut self.rng) else {
             return false;
         };
@@ -1778,8 +1805,10 @@ impl BeingsWorld {
         let idx = self.active_len() - 1;
         self.cohort_region[idx] = region as u16;
         self.active_count = idx;
-        let cell = &cohorts.beings.cells[region];
-        self.age_days[idx] = cell.age.max(0.0);
+        // A statistical birth is a newborn, not an elder. The cell's mean age
+        // belongs to the whole regional cohort; inheriting it would make every
+        // cohort-born child immediately old enough to die of old age.
+        self.age_days[idx] = 0.0;
         self.speaking[idx] = false;
         self.inside_home[idx] = false;
         self.studying_at_school[idx] = false;
