@@ -39,7 +39,7 @@ Left to right:
 - **PAUSE / RESUME** (`Space`) and **MENU**. MENU saves the world and learning checkpoint, then
   returns to the main menu.
 - **TIME**: year, day within the year and total simulation ticks.
-- **VIEW**: `SOLAR`, `EARTH`, `SURFACES`.
+- **VIEW**: `SOLAR`, `EARTH`, `COLONIES`, `MAP`, `TECH`, `RESEARCH`, plus the `SURFACES` dropdown.
 - **LAYERS**: colour overlay and visible simulation layers.
 - **WARP**: simulation-speed presets.
 
@@ -83,6 +83,9 @@ The viewport uses the same interaction in every mode:
 | Mouse wheel | Zoom toward the cursor |
 | Left-click | Select a citizen, animal, building, village or tile |
 | `Space` | Pause/resume |
+| `F1` | Open/close display, accessibility and keybinding settings |
+
+See [`CONTROLS.md`](CONTROLS.md) for the full, source-verified control reference.
 
 ### Orbital view
 
@@ -141,12 +144,13 @@ ore is concentrated.
 
 ## Inspector tabs
 
-The right-hand **SCIENTIFIC INSPECTOR** has five tabs.
+The right-hand **SCIENTIFIC INSPECTOR** has eight tabs: `CITIZEN`, `LEXICON`, `SOCIETY`, `TECH`,
+`SPACE`, `EVENTS`, `CHRONICLE` and `SYSTEMS`.
 
 ### CITIZEN
 
-The selection priority is building, then citizen, then animal. The tab also always shows the
-currently selected tile below the dossier.
+The selection priority is citizen, then building, then village, then animal. A click always updates
+the selected tile, which is shown below the dossier.
 
 A citizen dossier covers identity, age, generation, personality, needs, energy, health, skills,
 role, goals, relationships, biography and, where relevant, neural and language details. An animal
@@ -197,14 +201,21 @@ requirement is printed directly, for example "needs 1 lab/university" or "needs 
 ### SPACE
 
 Shows total launches, colony count, off-world population, ships in transit with destination,
-progress and crew, all colonies with body/status/population/supplies, and the space chronicle. If
-nothing has launched, it explains the gate: complete the Rocketry/Aerospace chain and build an
-operational launchpad.
+progress and crew, all colonies with body/status/population/supplies, and the space chronicle. The
+same screen is available from the top-bar `COLONIES` tab and includes the shipyard, body browser,
+travel plans, launch actions, supply actions and terraforming readouts. If nothing has launched, it
+explains the gate: complete the Rocketry/Aerospace chain and build an operational launchpad.
 
 ### EVENTS
 
 The world event log, including civilisation, hazard, weather, political and space events. Use it to
 reconstruct why a war started, when a library burned, or which tribe first reached an era.
+
+### TECH, CHRONICLE and SYSTEMS
+
+`TECH` exposes the 22-node institutional DAG and research targeting. `CHRONICLE` is the narrative
+history view. `SYSTEMS` holds the economy, institutions/law, conflict/diplomacy, health, media and
+espionage system screens.
 
 ## Time and speed
 
@@ -371,9 +382,10 @@ A launch succeeds only when every one of these is true:
 8. **Equipment**: enough uncommitted materials to pay the equipment units for the colony.
 
 The inspector's orbital body dossier prints the travel plan (duration, launch mass, fuel, supplies,
-equipment, risk) and a launch assessment with explicit blockers. There is no manual "launch"
-button: the space programme is simulation-driven. It launches automatically once a tribe passes the
-checks, then flies the mission, founds a colony and begins supply runs.
+equipment, risk) and a launch assessment with explicit blockers. The space programme is still
+simulation-driven, but the `COLONIES` / `SPACE` screen also exposes the player-facing actions:
+**Plan mission**, **Found colony**, **Launch built hull** or **Reinforce colony** when a ready hull
+and a valid plan exist. Automatic launches still occur when a tribe passes every check.
 
 Mission kinds are **Lunar Outpost**, **Mars Colony**, **Belt Mining Rig**, **Orbital Habitat**,
 **Surface Expedition** and **Supply Run**. Colonies begin as outposts and progress through growing,

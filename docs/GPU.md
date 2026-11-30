@@ -1,13 +1,15 @@
 # GPU acceleration and benchmarks
 
-Genesis 2D is a CPU-first simulation. The GPU feature is optional, opt-in at
-runtime, and never required to build, test, or play the game.
+Genesis 2D is a CPU-first simulation. The GPU compute feature is optional at the Cargo level and
+never required to build, test, or play the game. The shipped default feature set includes it, and
+the UI enables it at startup when an adapter opens; without an adapter the same code runs on the
+CPU. The left rail's **PERFORMANCE > GPU TELEMETRY** section has the runtime toggle.
 
 ```text
-cargo check --release                     # default build, no wgpu
-cargo check --release --features gpu      # compiles the optional backend
-cargo test --release                      # full suite, no GPU needed
-cargo test --release --features gpu gpu_  # GPU parity tests, skips if no adapter
+cargo check --release                          # default build (wgpu + GPU compute)
+cargo check --release --no-default-features    # CPU/OpenGL-only build
+cargo test --release                           # full suite, no GPU required
+cargo test --release gpu_                      # GPU parity tests, skips if no adapter
 ```
 
 ## What the GPU actually accelerates
@@ -24,12 +26,12 @@ The exact operation order mirrors the CPU reference (`ContextVec::distance`):
 scale each axis by `1/1000`, square, sum in axis order, `sqrt`, then a strict
 `<` comparison so ties keep the lowest entry index.
 
-Bounded buffers keep the worst case small (single-digit MiB):
+Bounded buffers keep the worst case modest (roughly ten MiB at the query and entry caps):
 
 | Limit | Value |
 | --- | --- |
 | Queries per dispatch | `MAX_GPU_QUERIES` = 65,536 |
-| Entries per dispatch | `MAX_GPU_ENTRIES` = 4,096 |
+| Entries per dispatch | `MAX_GPU_ENTRIES` = 262,144 |
 | Workgroup size | 64 invocations |
 | Parity tolerance | `PARITY_TOLERANCE` = 1e-3 |
 
@@ -84,12 +86,12 @@ the production `gpu.rs` / `proto_language.rs` sources through
 `benches/sim/mod.rs`, so it measures the real kernels rather than a copy.
 
 ```bash
-cargo bench                                          # CPU only, GPU column = skip
-cargo bench --features gpu                           # CPU vs GPU
-cargo bench --features gpu -- --quick                # just 4096 x 96
-cargo bench --features gpu -- --queries 16384 --entries 512
-cargo bench --features gpu -- --repeat 9 --output target/gpu-bench.txt
-cargo bench --features gpu -- --require-gpu          # exit 2 if no adapter
+cargo bench --no-default-features                    # CPU only, GPU column = skip
+cargo bench                                          # default: CPU vs GPU
+cargo bench -- --quick                               # just 4096 x 96
+cargo bench -- --queries 16384 --entries 512
+cargo bench -- --repeat 9 --output target/gpu-bench.txt
+cargo bench -- --require-gpu                         # exit 2 if no adapter
 ```
 
 Default cases:

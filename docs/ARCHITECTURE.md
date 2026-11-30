@@ -249,8 +249,7 @@ and the 2.5D relief path is optional from the layer menu.
 
 ### `world.bin` — full-world checkpoint
 
-- Magic: `GENWRLD1`; current version: **8**; minimum readable version: **1**; end marker `ENDW`.
-  A separate save-health wave bumps this to **9**; this checkout stays on v8.
+- Magic: `GENWRLD1`; current version: **18**; minimum readable version: **1**; end marker `ENDW`.
 - Static terrain, solar-body definitions and off-world maps are **not serialised**. They are
   regenerated deterministically from the saved seed, which keeps the file compact and self-contained
   for a running civilisation.
@@ -272,6 +271,22 @@ Version history:
 | 6 | Planetary surface maps, generic per-body structures, ship cargo and colony equipment/knowledge. |
 | 7 | Climate episodes and the physical library/book knowledge layer. |
 | 8 | Per-tile road surface class, autonomy minds, infrastructure graph, agriculture and underground mining. |
+| 9 | Per-being health/injuries, bridge/ford crossings, persisted grammar evidence, citizen belief books, kinship, culture, society/classes, formal law, deeper wildlife ecology and colony anchor kinds. |
+| 10 | Remnant ledger, aftermath chronicle and active courtship pairs. |
+| 11 | Optional deep recurrent (RNN) brain per citizen. |
+| 12 | Heritable mutation-rate gene. |
+| 13 | Per-colony oxygen/water/food/fuel/parts stocks and surveyed landing quality. |
+| 14 | Mint/source auditing, market depth, firm bottlenecks, trade-route risk, war formations/fronts/sieges/peace terms and faith movements. |
+| 15 | Lossless packed planet layers (Paeth bit-delta varints, repeated-word RLE and PackBits); v1-v14 raw layers remain readable. |
+| 16 | Persisted semantic roles, role order, case markers and listener parse counters. |
+| 17 | Per-body multi-stage terraforming state (atmosphere, warming, water, biomass, volatiles). |
+| 18 | Ship blueprints, physical hulls, build orders and per-ship design links; combined terraforming + shipyard tail. |
+
+Older files load with the missing systems empty or re-derived: v1-v8 roads come from wear strength,
+v1-v9 files have no v10 remnants/aftermath/courtship; v1-v11 files use the neutral mutation rate;
+v1-v17 files start with an empty shipyard; v1-v16 files have no terraforming stages. v15 is a
+strict superset of v14 for the planet block: the packed rows reconstruct the original `f32` bits and
+`u8` values exactly.
 
 Loading is migration-aware rather than a raw struct copy:
 
@@ -291,9 +306,10 @@ loading.
 
 ### `learning.bin` — learning checkpoint
 
-- Magic: `GENLRN02`; current version: **3**; minimum readable version: **2**.
+- Magic: `GENLRN02`; current version: **4**; minimum readable version: **2**.
 - Stores learned citizen state only: id, age, energy, discoveries, neural topology and weights,
-  plasticity, social policy weights, social word maps, proto-lexicon entries and last sound/context.
+  plasticity, social policy weights, social word maps, proto-lexicon entries, last sound/context and
+  the optional recurrent brain export.
 - On load, records are applied only to living citizens with matching ids. Missing ids are ignored.
 - Version 2 files are readable; their citizens start with empty proto-lexicons.
 - `Simulation::new` loads the checkpoint unless compiled as a test or explicitly built with
