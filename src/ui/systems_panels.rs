@@ -27,17 +27,19 @@ pub enum SystemsTab {
     Health,
     Media,
     Espionage,
+    Faith,
     WorldMap,
 }
 
 impl SystemsTab {
-    pub const ALL: [SystemsTab; 7] = [
+    pub const ALL: [SystemsTab; 8] = [
         SystemsTab::Economy,
         SystemsTab::Institutions,
         SystemsTab::Conflict,
         SystemsTab::Health,
         SystemsTab::Media,
         SystemsTab::Espionage,
+        SystemsTab::Faith,
         SystemsTab::WorldMap,
     ];
 
@@ -49,6 +51,7 @@ impl SystemsTab {
             SystemsTab::Health => "HEALTH",
             SystemsTab::Media => "MEDIA",
             SystemsTab::Espionage => "ESPIONAGE",
+            SystemsTab::Faith => "FAITH",
             SystemsTab::WorldMap => "WORLD MAP",
         }
     }
@@ -61,6 +64,7 @@ impl SystemsTab {
             SystemsTab::Health => "Public Health",
             SystemsTab::Media => "Media & Opinion",
             SystemsTab::Espionage => "Espionage",
+            SystemsTab::Faith => "Faith, Ritual & Identity",
             SystemsTab::WorldMap => "World Map",
         }
     }
@@ -74,7 +78,8 @@ impl SystemsTab {
             SystemsTab::Health => 3,
             SystemsTab::Media => 4,
             SystemsTab::Espionage => 5,
-            SystemsTab::WorldMap => 6,
+            SystemsTab::Faith => 6,
+            SystemsTab::WorldMap => 7,
         }
     }
 
@@ -363,6 +368,7 @@ pub fn show(
         SystemsTab::Health => draw_health(ui, sim, state),
         SystemsTab::Media => draw_media(ui, sim, state),
         SystemsTab::Espionage => draw_espionage(ui, sim, state),
+        SystemsTab::Faith => draw_faith(ui, sim, state),
         SystemsTab::WorldMap => draw_world_map(ui, sim, state, overlay),
     }
 }
@@ -2352,6 +2358,247 @@ fn draw_espionage(ui: &mut egui::Ui, sim: &mut Simulation, state: &mut SystemsSt
     }
 }
 
+fn draw_faith(ui: &mut egui::Ui, sim: &mut Simulation, state: &mut SystemsState) {
+    let Some(tid) = state.selected_tribe else {
+        theme::empty_state(
+            ui,
+            "✧",
+            "NO VILLAGE",
+            "Faith movements appear when a settlement faces real pressures.",
+        );
+        return;
+    };
+    let Some(tribe) = sim.civ.tribes.iter().find(|t| t.id == tid) else {
+        return;
+    };
+    let Some(faith) = sim.civ.faith.tribe(tid) else {
+        theme::empty_state(
+            ui,
+            "✧",
+            "NO FAITH YET",
+            "Movements are born from famine, war, plague, loss or prosperity. No belief is scripted.",
+        );
+        return;
+    };
+    let movements: Vec<&crate::sim::faith::Movement> =
+        sim.civ.faith.movements_for(tid).collect();
+    let community = tribe.member_count.max(1);
+    let adherents: usize = movements.iter().map(|m| m.adherents.len()).sum();
+
+    theme::content_heading(ui, format!("{}: faith and identity", tribe.name));
+    inspector_panels::card(ui, theme::CYAN, "Shared identity", |ui| {
+        theme::stat_row(
+            ui,
+            "Tribe / culture",
+            &format!("{} / {}", tribe.name, tribe.culture.name()),
+            theme::TEXT,
+        );
+        theme::stat_row(
+            ui,
+            "Faith identity",
+            &format!("{:.0}%", faith.identity * 100.0),
+            theme::CYAN,
+        );
+        theme::stat_row(
+            ui,
+            "Adherents",
+            &format!("{} / {} citizens", adherents, community),
+            theme::GOLD,
+        );
+        theme::stat_row(
+            ui,
+            "Tolerance / tension",
+            &format!(
+                "{:.0}% / {:.0}%",
+                faith.tolerance * 100.0,
+                faith.tension * 100.0
+            ),
+            if faith.tension > 0.5 {
+                theme::RED
+            } else {
+                theme::TEXT_DIM
+            },
+        );
+        theme::stat_row(
+            ui,
+            "Conversions / festivals",
+            &format!("{} / {}", faith.conversions, faith.festivals),
+            theme::TEXT_DIM,
+        );
+        if let Some(dominant) = faith
+            .dominant
+            .and_then(|id| sim.civ.faith.movement(id))
+        {
+            theme::stat_row(ui, "Dominant movement", &dominant.name, theme::GOLD);
+        }
+    });
+
+    if movements.is_empty() {
+        ui.add_space(4.0);
+        theme::empty_state(
+            ui,
+            "✧",
+            "NO MOVEMENTS",
+            "This settlement has not yet turned a real hardship or good harvest into a shared doctrine.",
+        );
+        return;
+    }
+
+    for movement in movements {
+        ui.add_space(4.0);
+        let belief = movement.belief.name();
+        let doctrine = movement.doctrine;
+        let share = movement.adherents.len() as f32 / community as f32;
+        inspector_panels::card(ui, theme::GOLD, &movement.name, |ui| {
+            theme::stat_row(
+                ui,
+                "Doctrine",
+                &format!(
+                    "{} | austerity {:.0}% | charity {:.0}% | militancy {:.0}%",
+                    doctrine.name(),
+                    doctrine.austerity * 100.0,
+                    doctrine.charity * 100.0,
+                    doctrine.militancy * 100.0
+                ),
+                theme::TEXT,
+            );
+            theme::stat_row(
+                ui,
+                "Belief / origin",
+                &format!("{} / {}", belief, movement.origin.name()),
+                theme::TEXT_DIM,
+            );
+            theme::stat_row(
+                ui,
+                "Adherents",
+                &format!(
+                    "{} ({:.0}% of village) | zeal {:.0}% | tension {:.0}%",
+                    movement.adherents.len(),
+                    share * 100.0,
+                    movement.zeal * 100.0,
+                    movement.tension * 100.0
+                ),
+                theme::GOLD,
+            );
+            theme::stat_row(
+                ui,
+                "Founder / priest",
+                &format!(
+                    "{} / {}",
+                    movement.founder_name,
+                    if movement.priest_name.is_empty() {
+                        "none"
+                    } else {
+                        movement.priest_name.as_str()
+                    }
+                ),
+                theme::TEXT_DIM,
+            );
+            theme::stat_row(
+                ui,
+                "Conversions",
+                &format!(
+                    "{} total | teaching {} | trade {} | war {}",
+                    movement.conversions,
+                    movement.teaching_conversions,
+                    movement.trade_conversions,
+                    movement.war_conversions
+                ),
+                theme::TEXT_DIM,
+            );
+            let next_kind = doctrine.festival_for(movement.festivals_held);
+            let days = (movement.next_festival_day() - sim.elapsed_days).max(0.0);
+            theme::stat_row(
+                ui,
+                "Festivals",
+                &format!(
+                    "{} held | next {} in {:.0} days | tolerance {:.0}%",
+                    movement.festivals_held,
+                    next_kind.name(),
+                    days,
+                    movement.tolerance() * 100.0
+                ),
+                theme::TEXT_DIM,
+            );
+            if movement.has_monument {
+                theme::caption(ui, "A monument of this movement stands in the settlement.");
+            }
+            if let Some(parent) = movement.parent {
+                let parent_name = sim
+                    .civ
+                    .faith
+                    .movement(parent)
+                    .map(|m| m.name.as_str())
+                    .unwrap_or("an older movement");
+                theme::caption(ui, &format!("Lineage: descended from {}.", parent_name));
+            }
+        });
+    }
+
+    if faith.tension > 0.35 {
+        ui.add_space(5.0);
+        inspector_panels::card(ui, theme::RED, "Tensions", |ui| {
+            for movement in sim
+                .civ
+                .faith
+                .movements_for(tid)
+                .filter(|m| m.tension >= 0.30)
+            {
+                theme::caption(
+                    ui,
+                    &format!(
+                        "{}: tension {:.0}%, tolerance {:.0}%",
+                        movement.name,
+                        movement.tension * 100.0,
+                        movement.tolerance() * 100.0
+                    ),
+                );
+            }
+            if faith.tension > 0.60 {
+                theme::caption(
+                    ui,
+                    "Open rivalry: the movements disagree on doctrine and the village feels it.",
+                );
+            }
+        });
+    }
+
+    let recent: Vec<&crate::sim::faith::FaithFestival> = sim
+        .civ
+        .faith
+        .festivals
+        .iter()
+        .rev()
+        .filter(|f| f.tribe_id == tid)
+        .take(5)
+        .collect();
+    if !recent.is_empty() {
+        ui.add_space(5.0);
+        inspector_panels::card(ui, theme::GREEN, "Recent festivals", |ui| {
+            for festival in recent {
+                let name = sim
+                    .civ
+                    .faith
+                    .movement(festival.movement_id)
+                    .map(|m| m.name.as_str())
+                    .unwrap_or("a movement");
+                let description: String = festival.description.chars().take(150).collect();
+                theme::caption(
+                    ui,
+                    &format!(
+                        "{} — {} of {} | {} attendees | {}",
+                        format_year(festival.year),
+                        festival.kind.name(),
+                        name,
+                        festival.attendance,
+                        description
+                    ),
+                );
+            }
+        });
+    }
+}
+
 fn draw_world_map(
     ui: &mut egui::Ui,
     sim: &mut Simulation,
@@ -2468,13 +2715,16 @@ mod tests {
 
     #[test]
     fn tab_labels_and_order_are_stable() {
-        assert_eq!(SystemsTab::ALL.len(), 7);
+        assert_eq!(SystemsTab::ALL.len(), 8);
         assert_eq!(SystemsTab::Economy.index(), 0);
-        assert_eq!(SystemsTab::WorldMap.index(), 6);
+        assert_eq!(SystemsTab::Faith.index(), 6);
+        assert_eq!(SystemsTab::WorldMap.index(), 7);
         assert_eq!(SystemsTab::Economy.label(), "ECONOMY");
         assert_eq!(SystemsTab::Institutions.label(), "LAWS");
+        assert_eq!(SystemsTab::Faith.label(), "FAITH");
         assert_eq!(SystemsTab::WorldMap.label(), "WORLD MAP");
         assert_eq!(SystemsTab::Economy.next(), SystemsTab::Institutions);
+        assert_eq!(SystemsTab::Faith.next(), SystemsTab::WorldMap);
         assert_eq!(SystemsTab::WorldMap.next(), SystemsTab::Economy);
     }
 

@@ -15,6 +15,7 @@ pub mod conflict;
 pub mod culture;
 pub mod economy;
 pub mod espionage;
+pub mod faith;
 pub mod family;
 pub mod fauna;
 /// Optional GPU compute for batched language/neural workloads. CPU fallback is

@@ -12,7 +12,8 @@
 //!   hazards | weather | knowledge | economy | institutions | autonomy |
 //!   infrastructure | agriculture | underground | innovation (v9+) |
 //!   beliefs (v9+) | family (v9+) | culture (v9+) | society (v9+) |
-//!   remnants (v10+) | aftermath (v10+) | courtship (v10+) | "ENDW"
+//!   remnants (v10+) | aftermath (v10+) | courtship (v10+) |
+//!   faith movements (v14+) | "ENDW"
 //! (v4-v6 omit the weather/knowledge tail; v1-v7 omit the v8 systems tail;
 //! v1-v8 omit every v9 tail block; v1-v9 omit the v10 persistence tail.)
 //!
@@ -71,6 +72,10 @@ use crate::sim::conflict::{
 use crate::sim::culture::{
     ArtForm, ArtSubject, Artwork, Belief, BeliefKind, BeliefOrigin, CultureSystem, FestivalKind,
     FestivalRecord, Priest, Rite, SacredSite, SacredSiteKind, TribeCulture,
+};
+use crate::sim::faith::{
+    Doctrine, FaithFestival, FaithSystem, Movement, MovementFestival, MovementOrigin, TribeFaith,
+    MAX_ADHERENTS as MAX_FAITH_ADHERENTS, MAX_FAITH_FESTIVALS, MAX_FAITH_TRIBES, MAX_MOVEMENTS,
 };
 use crate::sim::economy::{
     AccountId, CreditMarket, Economy, EconomyStats, Firm, FirmKind, FirmOwner, Inventory, ItemId,
@@ -183,7 +188,9 @@ pub const WORLD_MAGIC: &[u8; 8] = b"GENWRLD1";
 /// files derive them from the aggregate supplies/equipment fields. v14 adds
 /// mint-source auditing, basket inflation, market shortage/glut readings,
 /// firm input bottlenecks/losses, route risk/tariffs/margins, war formations,
-/// fronts, sieges and peace terms, and the emergent-faith tail.
+/// fronts, sieges and peace terms, and appends emergent faith movements with
+/// their real adherents after the courtship tail. Older files start with no
+/// movements and no invented believers.
 pub const WORLD_VERSION: u16 = 14;
 const MIN_WORLD_VERSION: u16 = 1;
 /// First version whose fauna rows carry separate health, hunger, sex, herd,
@@ -256,6 +263,8 @@ const MUTATION_GENE_VERSION: u16 = 12;
 const REMNANTS_VERSION: u16 = V10_VERSION;
 const AFTERMATH_VERSION: u16 = V10_VERSION;
 const COURTSHIP_VERSION: u16 = V10_VERSION;
+/// First version with emergent faith movements, doctrines and adherents.
+const FAITH_VERSION: u16 = 14;
 const END_MAGIC: &[u8; 4] = b"ENDW";
 
 const MAX_BEINGS: usize = 200_000;
@@ -638,6 +647,9 @@ fn write_world(path: impl AsRef<Path>, sim: &Simulation, version: u16) -> std::i
     if version >= COURTSHIP_VERSION {
         write_courtship(&mut e, &sim.courtship)?;
     }
+    if version >= FAITH_VERSION {
+        write_faith(&mut e, &sim.civ.faith)?;
+    }
     e.bytes(END_MAGIC)?;
     e.w.flush()
 }
@@ -728,6 +740,11 @@ pub fn load_world(path: impl AsRef<Path>, sim: &mut Simulation) -> std::io::Resu
     if version >= COURTSHIP_VERSION {
         read_courtship(&mut d, sim)?;
     }
+    if version >= FAITH_VERSION {
+        read_faith(&mut d, sim)?;
+    }
+    // Older saves intentionally leave the faith layer empty: no movement and
+    // no adherent is invented for citizens whose beliefs were never recorded.
 
     let mut end = [0u8; 4];
     d.r.read_exact(&mut end)?;
@@ -8684,6 +8701,260 @@ fn read_culture<R: Read>(d: &mut Dec<R>, sim: &mut Simulation) -> std::io::Resul
 }
 
 // ---------------------------------------------------------------------------
+// v14: emergent faith movements
+// ---------------------------------------------------------------------------
+
+fn write_faith<W: Write>(e: &mut Enc<W>, f: &FaithSystem) -> std::io::Result<()> {
+    let tribe_n = f.tribes.len().min(MAX_FAITH_TRIBES);
+    e.u32(tribe_n as u32)?;
+    for t in f.tribes.iter().take(MAX_FAITH_TRIBES) {
+        e.u32(t.tribe_id)?;
+        e.f32(t.identity)?;
+        e.f32(t.tension)?;
+        match t.dominant {
+            Some(id) => {
+                e.u8(1)?;
+                e.u32(id)?;
+            }
+            None => e.u8(0)?,
+        }
+        e.f32(t.tolerance)?;
+        e.u32(t.conversions)?;
+        e.u32(t.festivals)?;
+        e.f64(t.last_emergence_day)?;
+        e.f64(t.last_tension_day)?;
+        e.u32(t.last_member_count.min(u32::MAX as usize) as u32)?;
+    }
+
+    let movement_n = f.movements.len().min(MAX_MOVEMENTS);
+    e.u32(movement_n as u32)?;
+    for m in f.movements.iter().take(MAX_MOVEMENTS) {
+        e.u32(m.id)?;
+        e.u32(m.tribe_id)?;
+        e.str(&m.name)?;
+        e.u8(m.belief.code())?;
+        let d = m.doctrine;
+        e.f32(d.austerity)?;
+        e.f32(d.militancy)?;
+        e.f32(d.charity)?;
+        e.f32(d.ritual)?;
+        e.f32(d.vitality)?;
+        e.f32(d.commerce)?;
+        e.u8(m.origin.code())?;
+        e.u8(culture_to_u8(m.culture))?;
+        e.f64(m.founded_year)?;
+        e.f64(m.founded_day)?;
+        e.u64(m.founder_id)?;
+        e.str(&m.founder_name)?;
+        match m.priest_id {
+            Some(id) => {
+                e.u8(1)?;
+                e.u64(id)?;
+                e.str(&m.priest_name)?;
+            }
+            None => e.u8(0)?,
+        }
+        e.f64(m.ordination_day)?;
+        let adherent_n = m.adherents.len().min(MAX_FAITH_ADHERENTS);
+        e.u32(adherent_n as u32)?;
+        for id in m.adherents.iter().take(MAX_FAITH_ADHERENTS) {
+            e.u64(*id)?;
+        }
+        e.f32(m.zeal)?;
+        e.f32(m.tension)?;
+        e.f32(m.conversion_accum)?;
+        e.u32(m.conversions)?;
+        e.u32(m.teaching_conversions)?;
+        e.u32(m.trade_conversions)?;
+        e.u32(m.war_conversions)?;
+        e.u32(m.festivals_held)?;
+        e.f64(m.last_festival_day)?;
+        e.f64(m.last_schism_day)?;
+        e.f64(m.last_tension_day)?;
+        match m.parent {
+            Some(id) => {
+                e.u8(1)?;
+                e.u32(id)?;
+            }
+            None => e.u8(0)?,
+        }
+        e.bool(m.has_monument)?;
+    }
+
+    let festival_n = f.festivals.len().min(MAX_FAITH_FESTIVALS);
+    e.u32(festival_n as u32)?;
+    for festival in f.festivals.iter().take(MAX_FAITH_FESTIVALS) {
+        e.u32(festival.movement_id)?;
+        e.u32(festival.tribe_id)?;
+        e.u8(festival.kind.code())?;
+        e.f64(festival.year)?;
+        e.f64(festival.day)?;
+        e.u32(festival.attendance)?;
+        e.str(&festival.description)?;
+    }
+
+    e.u32(f.next_movement_id)?;
+    write_log(e, &f.chronicle)?;
+    e.u64(f.total_movements)?;
+    e.u64(f.total_conversions)?;
+    e.u64(f.total_schisms)?;
+    e.u64(f.total_festivals)?;
+    Ok(())
+}
+
+fn read_faith<R: Read>(d: &mut Dec<R>, sim: &mut Simulation) -> std::io::Result<()> {
+    let tribe_n = d.count(MAX_FAITH_TRIBES)?;
+    let mut tribes = Vec::with_capacity(tribe_n);
+    for _ in 0..tribe_n {
+        let tribe_id = d.u32()?;
+        let identity = sanitize(d.f32()?, 0.0, 1.0);
+        let tension = sanitize(d.f32()?, 0.0, 1.0);
+        let dominant = match d.u8()? {
+            0 => None,
+            1 => Some(d.u32()?),
+            _ => return Err(invalid("invalid faith dominant tag")),
+        };
+        let tolerance = sanitize(d.f32()?, 0.0, 1.0);
+        let conversions = d.u32()?;
+        let festivals = d.u32()?;
+        let last_emergence_day = sanitize(d.f64()? as f32, -MAX_DAYS, MAX_DAYS) as f64;
+        let last_tension_day = sanitize(d.f64()? as f32, -MAX_DAYS, MAX_DAYS) as f64;
+        let last_member_count = d.u32()? as usize;
+        tribes.push(TribeFaith {
+            tribe_id,
+            identity,
+            tension,
+            dominant,
+            tolerance,
+            conversions,
+            festivals,
+            last_emergence_day,
+            last_tension_day,
+            last_member_count,
+        });
+    }
+
+    let movement_n = d.count(MAX_MOVEMENTS)?;
+    let mut movements = Vec::with_capacity(movement_n);
+    for _ in 0..movement_n {
+        let id = d.u32()?;
+        let tribe_id = d.u32()?;
+        let name = d.str()?;
+        let belief = BeliefKind::from_code(d.u8()?)
+            .ok_or_else(|| invalid("invalid faith belief"))?;
+        let doctrine = Doctrine::new(
+            d.f32()?,
+            d.f32()?,
+            d.f32()?,
+            d.f32()?,
+            d.f32()?,
+            d.f32()?,
+        );
+        let origin = MovementOrigin::from_code(d.u8()?)
+            .ok_or_else(|| invalid("invalid faith origin"))?;
+        let culture = culture_from_u8(d.u8()?)?;
+        let founded_year = sanitize(d.f64()? as f32, -MAX_DAYS, MAX_DAYS) as f64;
+        let founded_day = sanitize(d.f64()? as f32, -MAX_DAYS, MAX_DAYS) as f64;
+        let founder_id = d.u64()?;
+        let founder_name = d.str()?;
+        let (priest_id, priest_name) = match d.u8()? {
+            0 => (None, String::new()),
+            1 => (Some(d.u64()?), d.str()?),
+            _ => return Err(invalid("invalid faith priest tag")),
+        };
+        let ordination_day = sanitize(d.f64()? as f32, -MAX_DAYS, MAX_DAYS) as f64;
+        let adherent_n = d.count(MAX_FAITH_ADHERENTS)?;
+        let mut adherents: Vec<u64> = Vec::with_capacity(adherent_n);
+        for _ in 0..adherent_n {
+            let being_id = d.u64()?;
+            if being_id != 0 && !adherents.contains(&being_id) {
+                adherents.push(being_id);
+            }
+        }
+        let zeal = sanitize(d.f32()?, 0.0, 1.0);
+        let tension = sanitize(d.f32()?, 0.0, 1.0);
+        let conversion_accum = sanitize(d.f32()?, 0.0, 2.0);
+        let conversions = d.u32()?;
+        let teaching_conversions = d.u32()?;
+        let trade_conversions = d.u32()?;
+        let war_conversions = d.u32()?;
+        let festivals_held = d.u32()?;
+        let last_festival_day = sanitize(d.f64()? as f32, -MAX_DAYS, MAX_DAYS) as f64;
+        let last_schism_day = sanitize(d.f64()? as f32, -MAX_DAYS, MAX_DAYS) as f64;
+        let last_tension_day = sanitize(d.f64()? as f32, -MAX_DAYS, MAX_DAYS) as f64;
+        let parent = match d.u8()? {
+            0 => None,
+            1 => Some(d.u32()?),
+            _ => return Err(invalid("invalid faith parent tag")),
+        };
+        let has_monument = d.bool()?;
+        movements.push(Movement {
+            id,
+            tribe_id,
+            name,
+            belief,
+            doctrine,
+            origin,
+            culture,
+            founded_year,
+            founded_day,
+            founder_id,
+            founder_name,
+            priest_id,
+            priest_name,
+            ordination_day,
+            adherents,
+            zeal,
+            tension,
+            conversion_accum,
+            conversions,
+            teaching_conversions,
+            trade_conversions,
+            war_conversions,
+            festivals_held,
+            last_festival_day,
+            last_schism_day,
+            last_tension_day,
+            parent,
+            has_monument,
+        });
+    }
+
+    let festival_n = d.count(MAX_FAITH_FESTIVALS)?;
+    let mut festivals = Vec::with_capacity(festival_n);
+    for _ in 0..festival_n {
+        festivals.push(FaithFestival {
+            movement_id: d.u32()?,
+            tribe_id: d.u32()?,
+            kind: MovementFestival::from_code(d.u8()?)
+                .ok_or_else(|| invalid("invalid faith festival kind"))?,
+            year: sanitize(d.f64()? as f32, -MAX_DAYS, MAX_DAYS) as f64,
+            day: sanitize(d.f64()? as f32, -MAX_DAYS, MAX_DAYS) as f64,
+            attendance: d.u32()?,
+            description: d.str()?,
+        });
+    }
+
+    let next_movement_id = d.u32()?;
+    let chronicle = read_log(d)?;
+    let total_movements = d.u64()?;
+    let total_conversions = d.u64()?;
+    let total_schisms = d.u64()?;
+    let total_festivals = d.u64()?;
+    let f = &mut sim.civ.faith;
+    f.tribes = tribes;
+    f.movements = movements;
+    f.festivals = festivals;
+    f.next_movement_id = next_movement_id.max(1);
+    f.chronicle = chronicle;
+    f.total_movements = total_movements;
+    f.total_conversions = total_conversions;
+    f.total_schisms = total_schisms;
+    f.total_festivals = total_festivals;
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
 
@@ -10675,6 +10946,63 @@ mod tests {
         assert_eq!(te.market.book(ItemId(0)).unwrap().shortage, 0.0);
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_file(&legacy_path);
+    }
+
+    /// Faith is a v14 tail. A current save must round-trip it, while a genuine
+    /// v13 file written by the same state must still load and start with no
+    /// invented movements or adherents.
+    #[test]
+    fn culture_faith_tail_round_trips_and_v13_still_loads() {
+        let path = temp_path("faith_roundtrip");
+        let old_path = temp_path("faith_v13");
+        let mut sim = sample_sim();
+        let mut tribe = test_tribe();
+        tribe.food_stock = 0.4;
+        sim.civ.tribes.push(tribe);
+        for i in 0..10 {
+            sim.beings.tribe_id[i] = Some(7);
+            sim.beings.age_days[i] = 22.0 * 365.25;
+            sim.beings.health[i] = 1.0;
+            sim.beings.morale[i] = 0.55;
+        }
+        {
+            let crate::sim::civilization::CivilizationSystem {
+                faith,
+                tribes,
+                culture,
+                ..
+            } = &mut sim.civ;
+            let events = faith.step(tribes, culture, &[], &mut sim.beings, 1.0, 1.0);
+            assert!(!events.is_empty(), "famine must found a movement");
+        }
+        assert!(!sim.civ.faith.movements.is_empty());
+        let expected_name = sim.civ.faith.movements[0].name.clone();
+        let expected_adherents = sim.civ.faith.movements[0].adherents.clone();
+        assert!(!expected_adherents.is_empty());
+
+        save_world(&path, &sim).expect("save v14 faith");
+        let mut loaded = Simulation::new_fresh(sim.seed);
+        load_world(&path, &mut loaded).expect("load v14 faith");
+        let movement = loaded
+            .civ
+            .faith
+            .movements
+            .iter()
+            .find(|m| m.name == expected_name)
+            .expect("restored movement");
+        assert_eq!(movement.adherents, expected_adherents);
+        assert!(loaded.civ.faith.tribe(7).is_some());
+
+        // A real v13 file (same world, previous format) omits the faith tail.
+        write_world(&old_path, &sim, 13).expect("write v13 without faith");
+        let mut old_loaded = Simulation::new_fresh(sim.seed);
+        load_world(&old_path, &mut old_loaded).expect("v13 must still load");
+        assert!(old_loaded.civ.faith.movements.is_empty());
+        assert!(old_loaded.civ.faith.tribes.is_empty());
+        assert!(old_loaded.civ.tribes.iter().any(|t| t.id == 7));
+
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(&old_path);
     }
 
     /// The merged feature waves all contributed to the same v9 stream. Touch
