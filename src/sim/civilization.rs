@@ -2059,6 +2059,15 @@ impl CivilizationSystem {
             return;
         }
         self.last_year = year;
+        // Physical schools and books are the live culture layer's archive.
+        // The union of the tribes' archived discoveries is the only source of
+        // preserved skills, so a carrier's death really can be a loss when no
+        // institution holds a copy.
+        let archive_mask = self
+            .tribes
+            .iter()
+            .fold(0u16, |mask, tribe| mask | tribe.archived_discoveries);
+        beings.sync_cultural_archive(archive_mask);
 
         // 1. Scan for clusters to found organic Villages
         self.check_cooldown_days -= dt_days;
@@ -2746,7 +2755,9 @@ impl CivilizationSystem {
                                 && beings.energy[m_idx] > beings.max_energy[m_idx] * 0.16
                             {
                                 active_miners += 1;
-                                let tool = if beings.has_tool[m_idx] { 1.6 } else { 1.0 };
+                                // A broken tool cannot dig. Working condition
+                                // and learned tool skill decide the real rate.
+                                let tool = 1.0 + 0.65 * beings.tool_power_at(m_idx);
                                 let shift = dt_days.clamp(0.05, 1.5);
                                 if let Some(out) =
                                     underground.dig_from_entrance(id, 1.35 * tool * shift)
@@ -3006,7 +3017,7 @@ impl CivilizationSystem {
                     // in the common store instead of taking a tool.
                     if beings.adopts_tools(m_idx) {
                         t.materials -= 4.0;
-                        beings.has_tool[m_idx] = true;
+                        beings.craft_tool(m_idx);
                         t.tools_crafted += 1;
                         self.total_tools_crafted += 1;
                     }
