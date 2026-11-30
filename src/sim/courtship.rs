@@ -273,6 +273,16 @@ impl CourtshipSystem {
             .pairs
             .iter()
             .find(|p| p.kind.is_human() && (p.a_id == id || p.b_id == id))?;
+        self.pose_for_pair(pair, id)
+    }
+
+    /// Pose for one participant of a pair the caller already selected. The
+    /// renderer builds a per-frame id -> pose lookup once instead of scanning
+    /// the pair list for every citizen.
+    pub fn pose_for_pair(&self, pair: &CourtingPair, id: u64) -> Option<CourtshipPose> {
+        if !pair.kind.is_human() || (pair.a_id != id && pair.b_id != id) {
+            return None;
+        }
         let is_a = pair.a_id == id;
         let (sx, sy, px, py) = if is_a {
             (pair.ax, pair.ay, pair.bx, pair.by)

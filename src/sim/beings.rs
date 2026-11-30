@@ -1,4 +1,4 @@
-﻿use crate::sim::aftermath::{DeathPulse, MAX_DEATH_PULSES};
+use crate::sim::aftermath::{DeathPulse, MAX_DEATH_PULSES};
 use crate::sim::autonomy::{
     Action as AutonomyAction, AutonomySystem, Intent as AutonomyIntent, MindSeed, Outcome,
     Situation,
@@ -834,17 +834,22 @@ where
     if n < 2 {
         return 0;
     }
-    let mut buckets: HashMap<(i32, i32), Vec<usize>> = HashMap::with_capacity(n);
+    // A sorted (cell, row) list is cheaper than a HashMap of per-cell Vecs in
+    // a dense crowd: one allocation, one sort, and binary-searched cell ranges.
+    let cell_key = |x: f32, y: f32| -> u64 {
+        let cx = (x / SEPARATION_CELL).floor() as i32 as u32;
+        let cy = (y / SEPARATION_CELL).floor() as i32 as u32;
+        ((cy as u64) << 32) | cx as u64
+    };
+    let mut cells: Vec<(u64, usize)> = Vec::with_capacity(n);
     for (i, a) in active.iter().enumerate().take(n) {
-        if !*a {
-            continue;
+        if *a {
+            cells.push((cell_key(xs[i], ys[i]), i));
         }
-        let key = (
-            (xs[i] / SEPARATION_CELL).floor() as i32,
-            (ys[i] / SEPARATION_CELL).floor() as i32,
-        );
-        buckets.entry(key).or_default().push(i);
     }
+    // Stable sort preserves row order inside a cell, exactly like the old
+    // HashMap bucket order, so the floating-point push sums stay identical.
+    cells.sort_by_key(|row| row.0);
 
     let mut moved = 0usize;
     for i in 0..n {
@@ -861,11 +866,12 @@ where
 
         'cells: for oy in -1..=1 {
             for ox in -1..=1 {
-                let key = (cx + ox, cy + oy);
-                let Some(list) = buckets.get(&key) else {
-                    continue;
-                };
-                for &j in list {
+                let key = (((cy + oy) as u32 as u64) << 32) | ((cx + ox) as u32 as u64);
+                let start = cells.partition_point(|row| row.0 < key);
+                for &(cell, j) in &cells[start..] {
+                    if cell != key {
+                        break;
+                    }
                     if j == i {
                         continue;
                     }
@@ -2582,6 +2588,8 @@ impl BeingsWorld {
         courtship: &mut CourtshipSystem,
     ) {
         let t0 = Instant::now();
+        #[cfg(test)]
+        let mut phase = t0;
         self.step_count = self.step_count.wrapping_add(1);
         self.full_think_count = 0;
         self.skipped_think_count = 0;
@@ -2641,12 +2649,28 @@ impl BeingsWorld {
         // pre-empt the older scripted home/school/work priorities below.
         let autonomy_day = year * 365.25;
         self.innovation.expire_demos(autonomy_day as f32);
+        #[cfg(test)]
+        crate::sim::perf_probe::lap("beings.sync", &mut phase);
         // Real partnerships form from mutual remembered bonds, then every
         // planner sees the resulting partner/children/kin geography. One
         // id->row map serves both passes instead of rebuilding it twice.
+        #[cfg(test)]
+        let mut plan_at = Instant::now();
         let idx_of = self.id_index_map();
+        #[cfg(test)]
+        crate::sim::perf_probe::add("beings.idmap", plan_at);
+        #[cfg(test)]
+        let mut plan_at = Instant::now();
         self.update_partnerships(year, autonomy_day, &idx_of);
+        #[cfg(test)]
+        crate::sim::perf_probe::add("beings.partnerships", plan_at);
+        #[cfg(test)]
+        let mut plan_at = Instant::now();
         let kin_proximity = self.real_kin_proximity(&idx_of);
+        #[cfg(test)]
+        crate::sim::perf_probe::add("beings.kin", plan_at);
+        #[cfg(test)]
+        let mut plan_at = Instant::now();
         let autonomy_intents = self.compute_autonomy_intents(
             planet,
             hazards,
@@ -2655,6 +2679,10 @@ impl BeingsWorld {
             autonomy_day,
             &kin_proximity,
         );
+        #[cfg(test)]
+        crate::sim::perf_probe::add("beings.intents", plan_at);
+        #[cfg(test)]
+        crate::sim::perf_probe::lap("beings.autonomy", &mut phase);
 
         for strain in &mut hazards.strains {
             if strain.total_cases == 0 && n > 0 {
@@ -2747,6 +2775,8 @@ impl BeingsWorld {
         }
         let belief_food_bias = belief_food_bias;
         let belief_danger = belief_danger;
+        #[cfg(test)]
+        crate::sim::perf_probe::lap("beings.beliefs", &mut phase);
 
         let mut decisions: Vec<BeingDecision> = Vec::with_capacity(n);
         self.brains[..n]
@@ -3228,6 +3258,8 @@ impl BeingsWorld {
                 }
             })
             .collect_into_vec(&mut decisions);
+        #[cfg(test)]
+        crate::sim::perf_probe::lap("beings.decisions", &mut phase);
 
         // Open-ended speech is generated sequentially after the parallel brain
         // pass because inventing/strengthening a word mutates the speaker's
@@ -3244,6 +3276,8 @@ impl BeingsWorld {
                 tick_sound_contexts[i] = Some(ctx);
             }
         }
+        #[cfg(test)]
+        crate::sim::perf_probe::lap("beings.speech", &mut phase);
 
         // Batched grounding prepass. Every listener that will hear a speaker
         // this tick is resolved in one batch: the optional GPU accelerator runs
@@ -3268,8 +3302,11 @@ impl BeingsWorld {
             &hearing_queries,
             &mut self.gpu,
         );
+        #[cfg(test)]
+        crate::sim::perf_probe::lap("beings.language", &mut phase);
 
         let mut dead = vec![false; n];
+        let mut rewarded = vec![0.0f32; n];
         let mut prey_killed = Vec::new();
         let mut newborns: Vec<(
             String,
@@ -3481,7 +3518,6 @@ impl BeingsWorld {
                     }
                 }
             }
-
             let mut reward = 0.0_f32;
             let inside_now = self.inside_building[i].is_some();
             if inside_now {
@@ -3625,7 +3661,6 @@ impl BeingsWorld {
             let sprint_tax = if dec.sprint { 2.2 } else { 0.0 };
             let home_discount = if self.inside_home[i] { 0.5 } else { 1.0 };
             self.energy[i] -= (2.6 + brain_tax + sprint_tax) * home_discount * sim_dt;
-
             // Smart Visual Reactions!
             if (dec.pred_spotted || dec.hazard_here > 0.25) && self.emote[i] == ReactionEmote::None
             {
@@ -3697,10 +3732,10 @@ impl BeingsWorld {
                 // Watching a live demonstration is the only way to acquire a
                 // skill that someone else discovered. No demonstration, no
                 // spread: knowledge never teleports.
-                if let Some(bit) = self
-                    .innovation
-                    .observe(x, y, autonomy_day as f32, self.discoveries[i], sim_dt)
-                {
+                let observed_skill =
+                    self.innovation
+                        .observe(x, y, autonomy_day as f32, self.discoveries[i], sim_dt);
+                if let Some(bit) = observed_skill {
                     self.discoveries[i] |= bit as u16;
                     reward += 0.25;
                     self.emote[i] = ReactionEmote::Discovery;
@@ -4007,7 +4042,6 @@ impl BeingsWorld {
                     }
                 }
             }
-
             if dec.hazard_here > 0.05 {
                 let home_shield = if self.inside_home[i] { 0.35 } else { 1.0 };
                 let dmg = dec.hazard_here * 24.0 * home_shield * sim_dt;
@@ -4082,7 +4116,6 @@ impl BeingsWorld {
                     }
                 }
             }
-
             if dec.eat_hunt > -0.15 {
                 let tool_mult = if self.has_tool[i] { 1.25 } else { 1.0 };
                 if dec.eat_hunt > 0.35
@@ -4177,7 +4210,6 @@ impl BeingsWorld {
                     }
                 }
             }
-
             if !self.inside_home[i] && dec.pred_near_d2 < 5.5 {
                 let (_, _, nearby_kin, _) = self.spatial.nearest_kin(
                     i,
@@ -4272,19 +4304,23 @@ impl BeingsWorld {
             // Morale recovers slowly in normal life; distress and massacres
             // reset it downward through `process_distress_events`.
             self.morale[i] = (self.morale[i] + 0.004 * sim_dt).min(1.0);
-
             // Curiosity: reward for genuinely improving the being's own model
             // of the world. Small and capped, so it never outweighs survival.
             let intrinsic = self.brains[i].take_intrinsic();
             let applied_reward = reward + intrinsic;
-            self.brains[i].apply_reward(applied_reward);
+            // Brain updates are independent per row. Collect the reward here
+            // and apply all brains in parallel after the sequential pass; this
+            // keeps exactly the same per-brain result and tick order.
+            rewarded[i] = applied_reward;
             if dec.trace.is_some() {
                 if let Some(trace) = self.traces.get_mut(i) {
                     trace.set_last_reward(applied_reward);
                 }
             }
-
             let mut reproduction_reward = 0.0_f32;
+            // A due birth must be handled even if the parent has lost its
+            // partner, so take it before the conception gate.
+            let due_birth = self.take_due_birth(i, autonomy_day);
             // Reproduction is a learned family decision, not a reflex timer.
             // The body enforces biological bounds; the mind decides whether
             // this person wants a child given Family goal, culture, belonging,
@@ -4294,25 +4330,51 @@ impl BeingsWorld {
             //   * conception needs a real partner, a home, food, health,
             //     safety, cultural pronatalism and population headroom;
             //   * the child only appears after a real gestation interval.
-            let food_security = (self.food_inv[i] / 8.0).clamp(0.0, 1.0);
-            let partner_bond = self.real_partner_bond(i);
-            let living_children = self.family.living_children_count(self.ids[i]) as u32;
-            let pronatalism = self.autonomy.pronatalism(i, self.culture[i]).unwrap_or(0.0);
-            let family_desire = self
-                .autonomy
-                .family_desire_with_partner(
+            //
+            // Hoist the cheap body/shelter gates before the autonomy memory
+            // lookups. `conception_candidate` repeats them; this only avoids
+            // paying for a decision that is already known to be `None`.
+            let body_ready = self.energy[i] >= self.max_energy[i] * 0.55
+                && self.health[i] >= 0.50
+                && self.food_inv[i] >= 1.0
+                && self.morale[i] >= 0.25
+                && self.shock[i] <= 0.30;
+            let sheltered = self.home_id[i].is_some()
+                || self.inside_home[i]
+                || (self.tribe_id[i].is_some() && self.morale[i] > 0.45);
+            // `conception_candidate` also accepts a strong remembered bond when
+            // no formal partnership exists yet. Check that cheap prerequisite
+            // before paying for the autonomy/family desire lookups.
+            let has_bond_candidate = self.family.live_partner(self.ids[i]).is_some()
+                || self
+                    .autonomy
+                    .mind(i)
+                    .map(|mind| mind.memory.people.iter().any(|p| p.affinity >= 0.45))
+                    .unwrap_or(false);
+            if body_ready && sheltered && has_bond_candidate {
+                let food_security = (self.food_inv[i] / 8.0).clamp(0.0, 1.0);
+                let partner_bond = self.real_partner_bond(i);
+                let living_children = self.family.living_children_count(self.ids[i]) as u32;
+                let pronatalism = self.autonomy.pronatalism(i, self.culture[i]).unwrap_or(0.0);
+                let family_desire = self
+                    .autonomy
+                    .family_desire_with_partner(
+                        i,
+                        (self.energy[i] / self.max_energy[i]).clamp(0.0, 1.0),
+                        food_security,
+                        partner_bond,
+                        living_children,
+                    )
+                    .unwrap_or(0.0)
+                    + pronatalism;
+                let conception_candidate = self.conception_candidate(
                     i,
-                    (self.energy[i] / self.max_energy[i]).clamp(0.0, 1.0),
-                    food_security,
-                    partner_bond,
-                    living_children,
-                )
-                .unwrap_or(0.0)
-                + pronatalism;
-
-            if let Some(partner) =
-                self.conception_candidate(i, autonomy_day, max_beings, newborns.len(), family_desire)
-            {
+                    autonomy_day,
+                    max_beings,
+                    newborns.len(),
+                    family_desire,
+                );
+                if let Some(partner) = conception_candidate {
                 // Culture and desire raise the chance, but there is no fixed
                 // per-frame birth: conception is a low-probability event on a
                 // real tick and still needs days of courtship before the due
@@ -4398,11 +4460,12 @@ impl BeingsWorld {
                     );
                 }
             }
+            }
 
             // A child is only created when a real pregnancy reaches its due
             // day. Starvation, homelessness or collapse delays the birth
             // instead of producing a child out of nothing.
-            if let Some(preg) = self.take_due_birth(i, autonomy_day) {
+            if let Some(preg) = due_birth {
                 self.energy[i] *= 0.62;
                 self.offspring_count[i] += 1;
                 // Reproduction is a real, costly outcome and closes the
@@ -4529,9 +4592,8 @@ impl BeingsWorld {
                     self.genome[i].lineage_id,
                 ));
             }
-
             if reproduction_reward > 0.0 {
-                self.brains[i].apply_reward(reproduction_reward);
+                rewarded[i] += reproduction_reward;
                 if dec.trace.is_some() {
                     if let Some(trace) = self.traces.get_mut(i) {
                         trace.add_last_reward(reproduction_reward);
@@ -4559,9 +4621,24 @@ impl BeingsWorld {
             }
         }
 
+        #[cfg(test)]
+        crate::sim::perf_probe::lap("beings.apply", &mut phase);
+        // Apply the collected rewards in parallel. Each row only touches its
+        // own brain; the visible behaviour is bit-identical to the old
+        // in-loop `apply_reward` calls.
+        #[cfg(test)]
+        let mut reward_phase = Instant::now();
+        self.brains[..n]
+            .par_iter_mut()
+            .zip(rewarded.par_iter())
+            .for_each(|(brain, &reward)| brain.apply_reward(reward));
+        #[cfg(test)]
+        crate::sim::perf_probe::lap("beings.reward", &mut reward_phase);
         // Personal space: resolve body overlaps left by movement and shared
         // destinations. Bounded per tick; never pushes into water/footprints.
         self.apply_personal_space(planet);
+        #[cfg(test)]
+        crate::sim::perf_probe::lap("beings.separation", &mut phase);
 
         if !prey_killed.is_empty() {
             prey_killed.sort_unstable();
@@ -4724,6 +4801,8 @@ impl BeingsWorld {
 
         self.dictionary = self.language_tracker.decay_and_summarize();
         self.recompute_stats();
+        #[cfg(test)]
+        crate::sim::perf_probe::lap("beings.tail", &mut phase);
         self.last_step_ms = t0.elapsed().as_secs_f32() * 1000.0;
     }
 
@@ -4870,7 +4949,7 @@ impl BeingsWorld {
         if self.social_conf[idx][term] > 0 {
             crate::sim::social::word_text(self.social_words[idx][term])
         } else {
-            "â€”".to_string()
+            "—".to_string()
         }
     }
 

@@ -21,6 +21,7 @@
 //! yields the same inventors.
 
 use crate::sim::brain::Discovery;
+use std::collections::HashMap;
 
 /// How many distinct physical activities can be practised.
 pub const N_ACTIVITIES: usize = 7;
@@ -405,6 +406,15 @@ struct Demo {
     expires: f32,
 }
 
+/// Demo cells are much larger than `DEMO_RADIUS`, so a 3x3 neighborhood always
+/// covers every visible demonstration.
+const DEMO_CELL: f32 = 16.0;
+
+#[inline]
+fn demo_cell(x: f32, y: f32) -> (i32, i32) {
+    ((x / DEMO_CELL).floor() as i32, (y / DEMO_CELL).floor() as i32)
+}
+
 /// Owns one [`ExperimentalMind`] per living being plus the bounded buffer of
 /// demonstrations currently visible in the world.
 #[derive(Clone, Debug)]
@@ -412,6 +422,9 @@ pub struct InnovationSystem {
     ids: Vec<u64>,
     minds: Vec<ExperimentalMind>,
     demos: Vec<Demo>,
+    /// Coarse per-tick index of demos so `observe` does not scan all
+    /// `MAX_DEMOS` records for every citizen.
+    demo_grid: HashMap<(i32, i32), Vec<u16>>,
     rng: u64,
     seed: u64,
     pub total_attempts: u64,
@@ -430,6 +443,7 @@ impl InnovationSystem {
             ids: Vec::new(),
             minds: Vec::new(),
             demos: Vec::new(),
+            demo_grid: HashMap::new(),
             rng: seed ^ 0xD1B5_4A32_D192_ED03,
             seed,
             total_attempts: 0,
@@ -655,17 +669,38 @@ impl InnovationSystem {
         {
             return false;
         }
-        if self.demos.len() >= MAX_DEMOS {
+        let evicted = self.demos.len() >= MAX_DEMOS;
+        if evicted {
             self.demos.remove(0);
         }
+        let index = self.demos.len() as u16;
         self.demos.push(Demo {
             x,
             y,
             bit,
             expires: day + DEMO_DAYS,
         });
+        if evicted {
+            // Removing the oldest row shifts every index.
+            self.rebuild_demo_grid();
+        } else {
+            self.demo_grid
+                .entry(demo_cell(x, y))
+                .or_default()
+                .push(index);
+        }
         self.total_demonstrations = self.total_demonstrations.saturating_add(1);
         true
+    }
+
+    fn rebuild_demo_grid(&mut self) {
+        self.demo_grid.clear();
+        for (index, demo) in self.demos.iter().enumerate() {
+            self.demo_grid
+                .entry(demo_cell(demo.x, demo.y))
+                .or_default()
+                .push(index as u16);
+        }
     }
 
     /// An observer at `(x, y)` may copy a demonstrated skill. Nothing spreads
@@ -683,31 +718,45 @@ impl InnovationSystem {
         if self.demos.is_empty() {
             return None;
         }
-        self.demos.retain(|d| d.expires > day);
         let dt = dt_days.clamp(0.0, 1.0);
         if dt <= 0.0 {
             return None;
         }
         let r2 = DEMO_RADIUS * DEMO_RADIUS;
         let mut candidate: Option<(f32, Discovery)> = None;
-        for demo in &self.demos {
-            if (knowledge & demo.bit) != 0 {
-                continue;
-            }
-            let Some(disc) = discovery_from_bit(demo.bit) else {
-                continue;
-            };
-            if (knowledge & disc.prereq_mask()) != disc.prereq_mask() {
-                continue;
-            }
-            let dx = demo.x - x;
-            let dy = demo.y - y;
-            let d2 = dx * dx + dy * dy;
-            if d2 > r2 {
-                continue;
-            }
-            if candidate.map(|(best, _)| d2 < best).unwrap_or(true) {
-                candidate = Some((d2, disc));
+        let (cx, cy) = demo_cell(x, y);
+        for oy in -1..=1 {
+            for ox in -1..=1 {
+                let Some(bucket) = self.demo_grid.get(&(cx + ox, cy + oy)) else {
+                    continue;
+                };
+                for &index in bucket {
+                    let Some(demo) = self.demos.get(index as usize) else {
+                        continue;
+                    };
+                    // `expire_demos` rebuilds the grid once per tick. A demo
+                    // can still expire inside a long tick, so keep the cheap
+                    // guard here instead of retaining the whole buffer for
+                    // every observer.
+                    if demo.expires <= day || (knowledge & demo.bit) != 0 {
+                        continue;
+                    }
+                    let Some(disc) = discovery_from_bit(demo.bit) else {
+                        continue;
+                    };
+                    if (knowledge & disc.prereq_mask()) != disc.prereq_mask() {
+                        continue;
+                    }
+                    let dx = demo.x - x;
+                    let dy = demo.y - y;
+                    let d2 = dx * dx + dy * dy;
+                    if d2 > r2 {
+                        continue;
+                    }
+                    if candidate.map(|(best, _)| d2 < best).unwrap_or(true) {
+                        candidate = Some((d2, disc));
+                    }
+                }
             }
         }
         let (d2, disc) = candidate?;
@@ -724,6 +773,7 @@ impl InnovationSystem {
     /// per step so the buffer cannot grow during a pause.
     pub fn expire_demos(&mut self, day: f32) {
         self.demos.retain(|d| d.expires > day);
+        self.rebuild_demo_grid();
     }
 
     pub fn active_demos(&self) -> usize {
