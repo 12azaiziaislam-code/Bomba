@@ -46,6 +46,7 @@ pub mod tech;
 pub mod trace;
 pub mod transport_tech;
 pub mod terrain_25d;
+pub mod terrain_autotile;
 pub mod underground;
 pub mod weather;
 pub mod world_map;

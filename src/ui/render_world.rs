@@ -13,13 +13,16 @@ use crate::sim::family::PregnancyRegistry;
 use crate::sim::fauna::{FaunaState, FaunaWorld, Species};
 use crate::sim::hazards::HazardsSystem;
 use crate::sim::language::CommContext;
-use crate::sim::planet::{Biome, BridgeSpan, CrossingKind, Planet, GRID_H, GRID_W};
+use crate::sim::planet::{
+    Biome, BridgeSpan, CrossingKind, Planet, RoadSurface, GRID_H, GRID_W,
+};
 use crate::sim::Simulation;
 use crate::sim::space::{OffworldBldKind, SpaceProgram};
 use crate::sim::terrain_25d::{
     column_exposes_wall, plan_columns, sample_column, DepthKey, SunLight, TerrainColumn,
     TerrainLod, TileView, WallDir, WorldKind,
 };
+use crate::sim::terrain_autotile::WallTrim;
 use crate::sim::weather::WeatherSystem;
 use crate::ui::livestock_sprites::{plan_livestock, LivestockAge, LivestockSite};
 use crate::ui::outfit_variants::{
@@ -908,7 +911,9 @@ fn repaint_world_in_front(
                 let col = sample_column(planet, tx, ty, sun);
                 for dir in [WallDir::South, WallDir::East] {
                     if crate::sim::terrain_25d::wall_key(&col, dir) > behind {
-                        paint_column_wall(&clipped, planet, &col, dir, map_rect, zoom);
+                        let trim =
+                            crate::sim::terrain_autotile::wall_trim(planet, col.x, col.y, dir);
+                        paint_column_wall(&clipped, planet, &col, dir, map_rect, zoom, trim);
                     }
                 }
             }
@@ -1146,6 +1151,29 @@ pub struct BridgeGeometry {
     pub rail_right: [Pos2; 2],
     pub piers: Vec<Pos2>,
     pub length_tiles: f32,
+    /// Flared road aprons that carry the deck surface onto the near/far bank.
+    /// They overlap the last land tiles, so no water-coloured seam is left
+    /// between the bridge and the road on either side.
+    pub approach_a: [Pos2; 4],
+    pub approach_b: [Pos2; 4],
+    pub approach_len_px: f32,
+}
+
+/// Trapezoid road apron from a bank endpoint outward along `outward`.
+fn bank_apron(
+    end: Pos2,
+    outward: Vec2,
+    perp: Vec2,
+    half_width: f32,
+    length: f32,
+    flare: f32,
+) -> [Pos2; 4] {
+    [
+        end + perp * half_width,
+        end + outward * length + perp * (half_width + flare),
+        end + outward * length - perp * (half_width + flare),
+        end - perp * half_width,
+    ]
 }
 
 /// Pure, deterministic bridge geometry for a given span, map rectangle and
@@ -1217,6 +1245,29 @@ fn bridge_screen_geometry_shifted(
         piers.push(a + delta * t);
     }
 
+    // Bank aprons: the deck surface continues ~0.7..2.6 tiles onto land so
+    // the bridge/ford joins the road brush instead of stopping at a hard
+    // waterline. Length and flare are bounded and scale with zoom.
+    let approach_tiles = (width_tiles * 0.55).clamp(0.7, 2.6);
+    let approach_len_px = approach_tiles * zoom;
+    let flare = (half_width * 0.28).max(zoom * 0.05);
+    let approach_a = bank_apron(
+        a,
+        -dir,
+        perp,
+        half_width,
+        approach_len_px,
+        flare,
+    );
+    let approach_b = bank_apron(
+        b,
+        dir,
+        perp,
+        half_width,
+        approach_len_px,
+        flare,
+    );
+
     BridgeGeometry {
         a,
         b,
@@ -1228,6 +1279,9 @@ fn bridge_screen_geometry_shifted(
         rail_right,
         piers,
         length_tiles: interior,
+        approach_a,
+        approach_b,
+        approach_len_px,
     }
 }
 
@@ -1263,7 +1317,8 @@ pub fn draw_bridges(
         // intersects the view emits geometry, so seam bridges stay seamless.
         for &shift in &[0.0f32, -map_w_px, map_w_px] {
             let g = bridge_screen_geometry_shifted(span, map_rect, zoom, shift);
-            let bounds = Rect::from_two_pos(g.a, g.b).expand(g.half_width + 4.0);
+            let bounds = Rect::from_two_pos(g.a, g.b)
+                .expand(g.half_width + g.approach_len_px + 4.0);
             if !view.intersects(bounds) {
                 continue;
             }
@@ -1280,6 +1335,25 @@ fn draw_bridge_geometry(
 ) {
     let edge_w = (zoom * 0.09).clamp(0.7, 2.0);
     let rail_w = (zoom * 0.075).clamp(0.7, 2.0);
+
+    // Bank approaches: the same material as the road carried by the span.
+    // They overlap the last land tiles on both banks and meet the deck edge
+    // exactly, which is the visual half of the bridge/road join.
+    let (road_body, road_lit, _) = span.surface_kind().palette();
+    let apron_fill = if span.kind == CrossingKind::Ford {
+        Color32::from_rgba_unmultiplied(road_body[0], road_body[1], road_body[2], 168)
+    } else {
+        Color32::from_rgb(road_body[0], road_body[1], road_body[2])
+    };
+    let apron_edge =
+        Color32::from_rgba_unmultiplied(road_lit[0], road_lit[1], road_lit[2], 110);
+    for apron in [&g.approach_a, &g.approach_b] {
+        painter.add(egui::Shape::convex_polygon(
+            apron.to_vec(),
+            apron_fill,
+            Stroke::new(edge_w * 0.55, apron_edge),
+        ));
+    }
 
     if span.kind == CrossingKind::Ford {
         // A translucent wet band plus exposed stepping stones. The terrain
@@ -1537,7 +1611,10 @@ fn paint_column_walls(
 ) -> usize {
     let mut walls = 0usize;
     for dir in [WallDir::South, WallDir::East] {
-        if paint_column_wall(painter, planet, col, dir, map_rect, tile_px) {
+        // The wall autotile is derived from the eight neighbours once per
+        // column: end caps and the extra corner border are visual only.
+        let trim = crate::sim::terrain_autotile::wall_trim(planet, col.x, col.y, dir);
+        if paint_column_wall(painter, planet, col, dir, map_rect, tile_px, trim) {
             walls += 1;
         }
     }
@@ -1545,6 +1622,11 @@ fn paint_column_walls(
 }
 
 /// Paint one wall of a column; `false` when that side is not exposed.
+///
+/// The rectangle is the wall's body; the autotile trim adds darker end caps
+/// where the run stops and a thin border lip at a cliff corner. One column can
+/// therefore read as a wall segment, a corner or a complete end instead of a
+/// uniform hard box.
 fn paint_column_wall(
     painter: &egui::Painter,
     planet: &Planet,
@@ -1552,10 +1634,67 @@ fn paint_column_wall(
     dir: WallDir,
     map_rect: Rect,
     tile_px: f32,
+    trim: WallTrim,
 ) -> bool {
     match wall_rect(col, dir, map_rect, tile_px) {
         Some(rect) => {
             painter.rect_filled(rect, 0.0, wall_colour(planet, col, dir));
+            let cap = (tile_px * 0.07).clamp(0.6, 2.8);
+            let cap_col = Color32::from_rgba_unmultiplied(18, 16, 14, 92);
+            match dir {
+                WallDir::South => {
+                    if trim.start_cap {
+                        painter.rect_filled(
+                            Rect::from_min_size(rect.min, Vec2::new(cap, rect.height())),
+                            0.0,
+                            cap_col,
+                        );
+                    }
+                    if trim.end_cap {
+                        painter.rect_filled(
+                            Rect::from_min_size(
+                                Pos2::new(rect.right() - cap, rect.top()),
+                                Vec2::new(cap, rect.height()),
+                            ),
+                            0.0,
+                            cap_col,
+                        );
+                    }
+                    if trim.extra_border {
+                        painter.rect_filled(
+                            Rect::from_min_size(rect.min, Vec2::new(rect.width(), cap * 0.6)),
+                            0.0,
+                            Color32::from_rgba_unmultiplied(255, 238, 210, 34),
+                        );
+                    }
+                }
+                WallDir::East => {
+                    if trim.start_cap {
+                        painter.rect_filled(
+                            Rect::from_min_size(rect.min, Vec2::new(rect.width(), cap)),
+                            0.0,
+                            cap_col,
+                        );
+                    }
+                    if trim.end_cap {
+                        painter.rect_filled(
+                            Rect::from_min_size(
+                                Pos2::new(rect.left(), rect.bottom() - cap),
+                                Vec2::new(rect.width(), cap),
+                            ),
+                            0.0,
+                            cap_col,
+                        );
+                    }
+                    if trim.extra_border {
+                        painter.rect_filled(
+                            Rect::from_min_size(rect.min, Vec2::new(cap * 0.6, rect.height())),
+                            0.0,
+                            Color32::from_rgba_unmultiplied(255, 238, 210, 28),
+                        );
+                    }
+                }
+            }
             true
         }
         None => false,
@@ -8185,6 +8324,77 @@ mod tests {
         };
         let g = bridge_screen_geometry(&seam, map, 2.0);
         assert!(g.length_tiles < 6.0, "seam span length {}", g.length_tiles);
+    }
+
+    #[test]
+    fn bridge_approaches_join_roads_on_both_banks() {
+        use crate::sim::planet::{BridgeSpan, CrossingKind, RoadSurface, GRID_H, GRID_W};
+        let map = Rect::from_min_size(
+            Pos2::ZERO,
+            Vec2::new(GRID_W as f32 * 2.0, GRID_H as f32 * 2.0),
+        );
+        for surface in RoadSurface::ALL {
+            for kind in [
+                CrossingKind::Ford,
+                CrossingKind::LogBridge,
+                CrossingKind::StoneBridge,
+                CrossingKind::SteelBridge,
+            ] {
+                let span = BridgeSpan {
+                    ax: 100.0,
+                    ay: 80.0,
+                    bx: 108.0,
+                    by: 80.0,
+                    kind,
+                    surface: surface as u8,
+                };
+                let g = bridge_screen_geometry(&span, map, 2.0);
+                assert_eq!(g.approach_a.len(), 4);
+                assert_eq!(g.approach_b.len(), 4);
+                assert!(g.approach_len_px > 0.0);
+                // The near edge of each apron is exactly the matching deck
+                // edge: no gap, no overlap flicker.
+                assert!((g.approach_a[0] - g.deck[0]).length() < 1e-5);
+                assert!((g.approach_a[3] - g.deck[1]).length() < 1e-5);
+                assert!((g.approach_b[0] - g.deck[3]).length() < 1e-5);
+                assert!((g.approach_b[3] - g.deck[2]).length() < 1e-5);
+
+                // A-side extends away from the span, B-side toward the far
+                // bank. Both are finite and inside a sane local bound.
+                let ca = g.approach_a[1] + (g.approach_a[2] - g.approach_a[1]) * 0.5;
+                let cb = g.approach_b[1] + (g.approach_b[2] - g.approach_b[1]) * 0.5;
+                assert!((ca - g.a).dot(g.dir) < -0.1);
+                assert!((cb - g.b).dot(g.dir) > 0.1);
+                assert!(g
+                    .approach_a
+                    .iter()
+                    .chain(g.approach_b.iter())
+                    .all(|p| p.x.is_finite()
+                        && p.y.is_finite()
+                        && (p.x - g.a.x).abs() < 200.0
+                        && (p.y - g.a.y).abs() < 200.0));
+
+                // Flare keeps the apron at least as wide as the deck and
+                // comfortably narrower than a whole road corridor.
+                let near = (g.approach_a[0] - g.approach_a[3]).length();
+                let far = (g.approach_a[1] - g.approach_a[2]).length();
+                assert!(far >= near);
+                assert!(far <= near * 2.0);
+            }
+        }
+
+        // Aprons scale with zoom just like the deck.
+        let span = BridgeSpan {
+            ax: 100.0,
+            ay: 80.0,
+            bx: 108.0,
+            by: 80.0,
+            kind: CrossingKind::StoneBridge,
+            surface: RoadSurface::Paved as u8,
+        };
+        let base = bridge_screen_geometry(&span, map, 2.0);
+        let zoomed = bridge_screen_geometry(&span, map, 4.0);
+        assert!((zoomed.approach_len_px - base.approach_len_px * 2.0).abs() < 1e-3);
     }
 
     #[test]

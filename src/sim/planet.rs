@@ -179,6 +179,21 @@ impl RoadSurface {
             RoadSurface::Railway => 0.080,
         }
     }
+
+    /// Base material palette used by the baked road texture and by the
+    /// bridge/approach pass: `(body, lit grain, shadow grain)`. Keeping it in
+    /// one place is what makes a bridge deck and the road on both banks read
+    /// as the same material.
+    pub const fn palette(self) -> ([u8; 3], [u8; 3], [u8; 3]) {
+        match self {
+            RoadSurface::Trail => ([126, 105, 72], [150, 128, 90], [96, 82, 58]),
+            RoadSurface::Dirt => ([139, 112, 76], [162, 136, 96], [108, 88, 62]),
+            RoadSurface::Cart => ([130, 113, 86], [156, 140, 110], [96, 84, 66]),
+            RoadSurface::Paved => ([126, 124, 116], [154, 152, 144], [92, 92, 88]),
+            RoadSurface::Asphalt => ([72, 74, 80], [96, 98, 104], [52, 54, 60]),
+            RoadSurface::Railway => ([104, 100, 92], [132, 126, 114], [74, 72, 68]),
+        }
+    }
 }
 
 /// Maximum number of bridge/ford spans retained per planet. A span is a
@@ -1612,11 +1627,6 @@ impl Planet {
         ]
     }
 
-    #[inline]
-    fn road_is_paved_at(&self, x: usize, y: usize) -> bool {
-        self.road[y * GRID_W + x] >= ROAD_TILE_MIN
-    }
-
     /// One sub-pixel of road surface. `terrain` is the already-shaded biome
     /// colour underneath, so the road is composited into the terrain instead
     /// of replacing it with a flat brown stripe.
@@ -1631,6 +1641,7 @@ impl Planet {
         sx: usize,
         sy: usize,
         terrain: [u8; 3],
+        art: crate::sim::terrain_autotile::RoadTile,
     ) -> [u8; 3] {
         let val = self.road[idx];
         let surface = RoadSurface::from_u8(self.road_surface[idx]);
@@ -1642,23 +1653,31 @@ impl Planet {
         let h = hash3(x as i32 * 2 + sx as i32, y as i32 * 2 + sy as i32, surface as i32, seed);
         let h2 = hash3(x as i32, y as i32, surface as i32 * 3 + 1, seed ^ 0xA53);
 
-        let up = y > 0 && self.road_is_paved_at(x, y - 1);
-        let down = y + 1 < GRID_H && self.road_is_paved_at(x, y + 1);
-        let left = self.road_is_paved_at(Self::wrap_x(x as i32 - 1), y);
-        let right = self.road_is_paved_at(Self::wrap_x(x as i32 + 1), y);
+        // Derived road autotile, sampled once per tile by the caller so the
+        // four sub-pixels share one lookup. Crossings count as road arms, so
+        // the last land tile on each bank opens toward its bridge/ford instead
+        // of closing into a dead end. The 15-mask lookup also supplies the
+        // corner pieces that round turns, T-junctions and crossroads.
+        let up = art.connects(crate::sim::terrain_autotile::SIDE_N);
+        let down = art.connects(crate::sim::terrain_autotile::SIDE_S);
+        let left = art.connects(crate::sim::terrain_autotile::SIDE_W);
+        let right = art.connects(crate::sim::terrain_autotile::SIDE_E);
         let interior = up && down && left && right;
         let vert = up || down;
         let horiz = left || right;
+        // One sub-pixel corner of the tile. NE/SE/SW/NW match the screen
+        // sub-pixel order (sx east, sy south).
+        let corner = match (sx, sy) {
+            (1, 0) => crate::sim::terrain_autotile::CORNER_NE,
+            (1, 1) => crate::sim::terrain_autotile::CORNER_SE,
+            (0, 1) => crate::sim::terrain_autotile::CORNER_SW,
+            _ => crate::sim::terrain_autotile::CORNER_NW,
+        };
+        let corner_fill = art.has_corner(corner);
+        let corner_round = art.has_outer(corner);
 
         // Base material palettes: (body, lit grain, shadow grain).
-        let (body, lit, shadow): ([u8; 3], [u8; 3], [u8; 3]) = match surface {
-            RoadSurface::Trail => ([126, 105, 72], [150, 128, 90], [96, 82, 58]),
-            RoadSurface::Dirt => ([139, 112, 76], [162, 136, 96], [108, 88, 62]),
-            RoadSurface::Cart => ([130, 113, 86], [156, 140, 110], [96, 84, 66]),
-            RoadSurface::Paved => ([126, 124, 116], [154, 152, 144], [92, 92, 88]),
-            RoadSurface::Asphalt => ([72, 74, 80], [96, 98, 104], [52, 54, 60]),
-            RoadSurface::Railway => ([104, 100, 92], [132, 126, 114], [74, 72, 68]),
-        };
+        let (body, lit, shadow): ([u8; 3], [u8; 3], [u8; 3]) = surface.palette();
 
         let mut rgb = body;
         let mut mix = match surface {
@@ -1671,6 +1690,17 @@ impl Planet {
         };
         // Firmer, older roads cover more of the underlying terrain.
         mix = (mix * (0.78 + 0.22 * firm)).clamp(0.0, 1.0);
+
+        // Corner pieces. A connection corner (two arms meeting at a missing
+        // diagonal) fills the elbow with material; an outside corner rounds
+        // the tile into the verge. Together they remove the rectangular
+        // "plus sign" silhouette at every turn, T-junction and crossroads.
+        if corner_fill {
+            mix = (mix + 0.14 + 0.10 * firm).min(1.0);
+        }
+        if corner_round {
+            mix *= 0.56 + 0.14 * h;
+        }
 
         // Ragged edge: blend harder into the terrain and let grass tufts
         // survive at the verge so the path does not end on a ruler line.
@@ -1868,10 +1898,21 @@ impl Planet {
                     let is_ford = crossing.is_ford();
                     let is_bridge_tile = crossing.is_bridge();
 
-                    let left_land = x > 0 && !self.biome[idx - 1].is_water();
-                    let right_land = x + 1 < GRID_W && !self.biome[idx + 1].is_water();
-                    let top_land = y > 0 && !self.biome[idx - GRID_W].is_water();
-                    let bot_land = y + 1 < GRID_H && !self.biome[idx + GRID_W].is_water();
+                    // Shore/coast autotile: connection, border and corner
+                    // mapping derived from the eight neighbours. On water it
+                    // marks the land-facing rim; on land it marks the damp
+                    // water-facing lip. No state is stored. Only the biome
+                    // overlay draws shore art, so other overlays skip it.
+                    let shore = if overlay == MapOverlay::Biome {
+                        crate::sim::terrain_autotile::coast_border(self, x, y)
+                    } else {
+                        crate::sim::terrain_autotile::BorderTile::NONE
+                    };
+                    use crate::sim::terrain_autotile::{SIDE_E, SIDE_N, SIDE_S, SIDE_W};
+                    let left_land = shore.is_border(SIDE_W);
+                    let right_land = shore.is_border(SIDE_E);
+                    let top_land = shore.is_border(SIDE_N);
+                    let bot_land = shore.is_border(SIDE_S);
 
                     let base_rgb = match overlay {
                         MapOverlay::Biome => {
@@ -2038,6 +2079,13 @@ impl Planet {
                         0.0
                     };
 
+                    // One autotile lookup per road tile (not per texel).
+                    let road_art = if is_road && overlay == MapOverlay::Biome {
+                        crate::sim::terrain_autotile::road_tile_at(self, x, y)
+                    } else {
+                        crate::sim::terrain_autotile::RoadTile::ISOLATED
+                    };
+
                     // Paint 2x2 sub-tile pixel art for sharp zoomed-in terrain detail!
                     for sy in 0..2_usize {
                         let dst_row = if sy == 0 { &mut *row0 } else { &mut *row1 };
@@ -2045,6 +2093,29 @@ impl Planet {
                         for sx in 0..2_usize {
                             let px = x * 2 + sx;
                             let mut rgb = base_rgb;
+                            // The sub-pixel that faces an autotiled coast
+                            // corner gets the same foam/lip treatment as a
+                            // cardinal shore edge, so headlands round off.
+                            let facing_corner = (sx == 1
+                                && sy == 0
+                                && shore.has_corner(
+                                    crate::sim::terrain_autotile::CORNER_NE,
+                                ))
+                                || (sx == 1
+                                    && sy == 1
+                                    && shore.has_corner(
+                                        crate::sim::terrain_autotile::CORNER_SE,
+                                    ))
+                                || (sx == 0
+                                    && sy == 1
+                                    && shore.has_corner(
+                                        crate::sim::terrain_autotile::CORNER_SW,
+                                    ))
+                                || (sx == 0
+                                    && sy == 0
+                                    && shore.has_corner(
+                                        crate::sim::terrain_autotile::CORNER_NW,
+                                    ));
 
                             if overlay == MapOverlay::Biome {
                                 let sh = ((px.wrapping_mul(37) + py.wrapping_mul(17))
@@ -2071,15 +2142,34 @@ impl Planet {
                                             || (sy == 1 && bot_land);
                                         let swell = smooth_tile_noise(x, y, 4, 0x0F0A_57);
                                         if b == Biome::ShallowWater
-                                            && facing_land
+                                            && (facing_land || facing_corner)
                                             && swell > 0.34
                                         {
                                             let t = ((swell - 0.34) * 1.2 + 0.22)
                                                 .clamp(0.0, 0.72);
-                                            rgb[0] = lerp_u8(rgb[0], 168, t * 0.85);
-                                            rgb[1] = lerp_u8(rgb[1], 214, t * 0.85);
-                                            rgb[2] = lerp_u8(rgb[2], 232, t * 0.85);
-                                        } else if b == Biome::ShallowWater && facing_land {
+                                            let corner_lift = if facing_corner {
+                                                0.18
+                                            } else {
+                                                0.0
+                                            };
+                                            rgb[0] = lerp_u8(
+                                                rgb[0],
+                                                168,
+                                                (t * 0.85 + corner_lift).min(0.88),
+                                            );
+                                            rgb[1] = lerp_u8(
+                                                rgb[1],
+                                                214,
+                                                (t * 0.85 + corner_lift).min(0.88),
+                                            );
+                                            rgb[2] = lerp_u8(
+                                                rgb[2],
+                                                232,
+                                                (t * 0.85 + corner_lift).min(0.88),
+                                            );
+                                        } else if b == Biome::ShallowWater
+                                            && (facing_land || facing_corner)
+                                        {
                                             // Wet-sand lip behind the foam keeps
                                             // the shoreline readable without a
                                             // hard colour step.
@@ -2092,7 +2182,7 @@ impl Planet {
                                         }
                                     }
                                 } else if is_road {
-                                    rgb = self.road_pixel(idx, x, y, sx, sy, rgb);
+                                    rgb = self.road_pixel(idx, x, y, sx, sy, rgb, road_art);
                                 } else if is_river {
                                     if is_ford {
                                         if sh < 9 {
@@ -2207,6 +2297,22 @@ impl Planet {
                                             }
                                         }
                                         _ => {}
+                                    }
+                                    // Damp the beach sub-pixel that faces the
+                                    // water, including autotiled headland
+                                    // corners. This is the land half of the
+                                    // shore border mapping.
+                                    if b == Biome::Beach
+                                        && shore.border != 0
+                                        && ((sx == 0 && left_land)
+                                            || (sx == 1 && right_land)
+                                            || (sy == 0 && top_land)
+                                            || (sy == 1 && bot_land)
+                                            || facing_corner)
+                                    {
+                                        rgb[0] = lerp_u8(rgb[0], 92, 0.18);
+                                        rgb[1] = lerp_u8(rgb[1], 118, 0.12);
+                                        rgb[2] = lerp_u8(rgb[2], 136, 0.10);
                                     }
                                 }
                             }
