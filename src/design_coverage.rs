@@ -1191,6 +1191,24 @@ pub struct ExternalImports {
     pub report_error: usize,
     pub report_warn: usize,
     pub asset_ids: Vec<String>,
+    pub bulk_pack_present: bool,
+    pub bulk_pack_entries: usize,
+    pub bulk_pack_bytes: u64,
+    pub bulk_pack_warn: usize,
+}
+
+fn bulk_pack_summary(root: &Path) -> (bool, usize, u64, usize) {
+    let path = root.join("assets/ai/bulk/checksums.json");
+    let Ok(text) = std::fs::read_to_string(&path) else {
+        return (false, 0, 0, 0);
+    };
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) else {
+        return (false, 0, 0, 0);
+    };
+    let entries = value["counts"]["total"].as_u64().unwrap_or(0) as usize;
+    let bytes = value["pack"]["png_bytes"].as_u64().unwrap_or(0);
+    let warn = value["counts"]["warn"].as_u64().unwrap_or(0) as usize;
+    (entries > 0 && bytes > 0, entries, bytes, warn)
 }
 
 #[derive(Debug)]
@@ -1589,6 +1607,11 @@ fn count_pngs(root: &Path) -> usize {
         for entry in entries.flatten() {
             let path = entry.path();
             if path.is_dir() {
+                // The bulk pack is built on demand; its PNGs are summarized by
+                // assets/ai/bulk/checksums.json and must not drift this count.
+                if path.ends_with(Path::new("assets/ai/bulk")) {
+                    continue;
+                }
                 walk(&path, count);
             } else if path
                 .extension()
@@ -1607,6 +1630,8 @@ fn count_pngs(root: &Path) -> usize {
 fn external_imports(root: &Path) -> ExternalImports {
     let path = root.join("assets/ai/imported.json");
     let png_files = count_pngs(root);
+    let (bulk_pack_present, bulk_pack_entries, bulk_pack_bytes, bulk_pack_warn) =
+        bulk_pack_summary(root);
     match std::fs::read_to_string(&path)
         .ok()
         .and_then(|raw| serde_json::from_str::<ImportReport>(&raw).ok())
@@ -1619,6 +1644,10 @@ fn external_imports(root: &Path) -> ExternalImports {
             report_error: report.counts.error,
             report_warn: report.counts.warn,
             asset_ids: report.assets.into_keys().collect(),
+            bulk_pack_present,
+            bulk_pack_entries,
+            bulk_pack_bytes,
+            bulk_pack_warn,
         },
         None => ExternalImports {
             imported_json_present: false,
@@ -1628,6 +1657,10 @@ fn external_imports(root: &Path) -> ExternalImports {
             report_error: 0,
             report_warn: 0,
             asset_ids: Vec::new(),
+            bulk_pack_present,
+            bulk_pack_entries,
+            bulk_pack_bytes,
+            bulk_pack_warn,
         },
     }
 }
@@ -2266,12 +2299,28 @@ pub fn render_markdown(report: &CoverageReport) -> String {
     writeln!(out).unwrap();
     writeln!(
         out,
-        "No production external PNG import exists for the 5,000+ plan. `assets/ai/imported.json` records {} \
-         sample override(s) ({} PNG file(s) on disk); these are importer fixtures/overrides, not production \
-         art, and they do not change the manifest.",
+        "`assets/ai/imported.json` records {} sample override(s) ({} PNG file(s) on disk); these are importer \
+         fixtures/overrides, not production art, and they do not change the manifest.",
         report.external_imports.report_total, report.external_imports.png_files
     )
     .unwrap();
+    if report.external_imports.bulk_pack_present {
+        writeln!(out).unwrap();
+        writeln!(
+            out,
+            "A real bulk pipeline now exists: `src/bin/export_ai_assets.rs` renders every manifest id as a \
+             category-specific PNG and `tools/import_assets.py` validates and ingests the whole pack. The \
+             generated pack is not committed because it is about 30 MiB; `assets/ai/bulk/checksums.json` pins \
+             {} entries, {} PNG bytes and {} accepted warning(s) (0 rejected). Build or verify it with \
+             `scripts/build_bulk_assets.ps1` (or `python tools/build_bulk_assets.py --check`). The default \
+             game build still prefers its procedural/packed art until the optional loader is pointed at a \
+             built pack.",
+            report.external_imports.bulk_pack_entries,
+            report.external_imports.bulk_pack_bytes,
+            report.external_imports.bulk_pack_warn
+        )
+        .unwrap();
+    }
     if !report.external_imports.asset_ids.is_empty() {
         writeln!(out).unwrap();
         writeln!(
@@ -2459,11 +2508,17 @@ pub fn render_markdown(report: &CoverageReport) -> String {
     writeln!(
         out,
         "- The {} missing entries are honest reservations. The report does not invent art or \
-         count the 3 sample importer PNGs as completion.",
+         count the 3 sample importer PNGs or the on-demand bulk pack as packed-atlas completion.",
         totals.missing_entries
     )
     .unwrap();
-    writeln!(out, "- No production external PNG import has happened; the procedural atlases remain the only shipped sprite source.").unwrap();
+    writeln!(
+        out,
+        "- No bulk PNG pack is committed to git; the procedural atlases remain the only default \
+         shipped sprite source. `scripts/build_bulk_assets.ps1` renders and imports all 5,947 \
+         external PNGs on demand, and `assets/ai/bulk/checksums.json` pins the result."
+    )
+    .unwrap();
     writeln!(out).unwrap();
 
     out

@@ -91,7 +91,7 @@ Missing breakdown: **65 UI, 18 space, 5 livestock, 3 hat**. 15 of the 91 have a 
 | 18 space/colony/mission/body icons | **Absent** as dedicated art. Four building kinds reuse finished Earth frames. |
 | 3 stone-age hats | `humanoid_hat` returns `None`; hair is drawn. Documented as deliberate, still counted missing. |
 | Manifest `atlas_index` | **Drift, not a renderer coordinate.** `humanoid_parts` manifest 51×16 / 499 used vs runtime **64×16 / 963**. Wildlife manifest 8×4 / 28 vs runtime **14×4 / 56**. **272** stale humanoid-sheet entries. |
-| External PNG import | **3 sample files** in `assets/ai/imported.json` (`animal/deer`, one hearth, `ui/view/solar_system`). Not 5,000 production images. |
+| External PNG import | The top-level `assets/ai/imported.json` still records **3 sample files** (`animal/deer`, one hearth, `ui/view/solar_system`). A deterministic bulk generator now renders and imports all **5,947** manifest ids (30,282,533 PNG bytes, 0 rejected), but the ~29 MiB pack is built on demand and not committed; see `docs/AI_ASSETS.md` section 6. |
 
 ## P0 — live learning
 

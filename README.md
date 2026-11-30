@@ -367,10 +367,14 @@ benchmarks. The GPU nightly is schedule/manual only and requires a self-hosted `
 - **Three design slots have no dedicated art.** The three Stone & Fire hat slots are deliberately
   bare-headed: `humanoid_hat` returns `None` and the renderer draws hair. Coverage is 99.97%, not
   100%.
-- **External PNG import is a sample, not a production pipeline.** `assets/ai/imported.json`
-  records three importer fixtures/overrides (`animal/deer`, one hearth and
-  `ui/view/solar_system`). It is not a 5,000-image production import and does not change the
-  manifest.
+- **External PNG import is real but built on demand.** `assets/ai/imported.json` still records
+  three importer fixtures/overrides (`animal/deer`, one hearth and `ui/view/solar_system`).
+  Separately, `src/bin/export_ai_assets.rs` deterministically renders all 5,947 manifest ids as
+  category-specific PNGs, and the normal importer accepts all of them (30,282,533 bytes,
+  5,947 `ok`, 0 `warn`, 0 rejected). The ~29 MiB pack is not committed; run
+  `python tools/build_bulk_assets.py` to build it, or `python tools/build_bulk_assets.py --check`
+  to verify `assets/ai/bulk/checksums.json`. The optional runtime override loader is still not
+  wired to a built pack, so the default game continues to draw its procedural/packed art.
 - **GPU compute only accelerates language grounding.** The live tick does not route batched mind
   inference, evolution or perception through the GPU; those are lab/benchmark paths. The 100k GPU
   numbers are not end-to-end simulation tick times.

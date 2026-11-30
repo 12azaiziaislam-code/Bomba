@@ -34,6 +34,7 @@ cpal = "0.18"
 eframe = "0.31"
 egui = "0.31"
 glam = "0.29"
+png = "0.18"
 rand = "0.8"
 rayon = "1.10"
 serde = { version = "1", features = ["derive"] }

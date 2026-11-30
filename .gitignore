@@ -18,6 +18,12 @@ __pycache__/
 # Generated lab sweep outputs.
 /lab_out/
 
+# Bulk pixel-art pack output. The deterministic generator and checksums are
+# committed; the ~30 MiB of importer-normalised PNGs are built on demand.
+/assets/ai/bulk/**/*.png
+/assets/ai/bulk/imported.json
+/assets/ai/bulk_src/
+
 # Local checkpoints and saves. The default user-data directory is outside the
 # repository; these catch the current-directory fallback and manual copies.
 /world.bin
