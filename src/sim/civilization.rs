@@ -2096,6 +2096,26 @@ impl CivilizationSystem {
         }
 
         let n = beings.len();
+        // Stable lookups for the membership pass. Both maps are built once
+        // from the current tribe/building lists instead of rescanning them for
+        // every citizen; the matched rows and iteration order are unchanged.
+        let tribe_index: std::collections::HashMap<u32, usize> = self
+            .tribes
+            .iter()
+            .enumerate()
+            .map(|(index, t)| (t.id, index))
+            .collect();
+        let building_index: std::collections::HashMap<(u32, u32), (usize, usize)> = self
+            .tribes
+            .iter()
+            .enumerate()
+            .flat_map(|(ti, t)| {
+                t.buildings
+                    .iter()
+                    .enumerate()
+                    .map(move |(bi, b)| ((t.id, b.id), (ti, bi)))
+            })
+            .collect();
         for i in 0..n {
             // Remember where this person came from so joining a new tribe can
             // leave a visible migration trail instead of a silent teleport.
@@ -2107,7 +2127,7 @@ impl CivilizationSystem {
                     .map(|t| (t.center_x, t.center_y))
             });
             if let Some(tid) = beings.tribe_id[i] {
-                if let Some(t_idx) = self.tribes.iter().position(|t| t.id == tid) {
+                if let Some(&t_idx) = tribe_index.get(&tid) {
                     let dx = SpatialGrid::wrapped_dx(beings.x[i], self.tribes[t_idx].center_x);
                     let dy = beings.y[i] - self.tribes[t_idx].center_y;
                     if dx * dx + dy * dy <= (self.tribes[t_idx].territory_radius * 2.2).powi(2) {
@@ -2154,19 +2174,21 @@ impl CivilizationSystem {
             }
 
             if let Some(tid) = beings.tribe_id[i] {
-                if let Some(t) = self.tribes.iter_mut().find(|tr| tr.id == tid) {
+                if let Some(t) =
+                    tribe_index.get(&tid).and_then(|&ti| self.tribes.get_mut(ti))
+                {
                     let mut valid_home = false;
                     if let Some(hid) = beings.home_id[i] {
-                        if let Some(b) = t
-                            .buildings
-                            .iter_mut()
-                            .find(|bld| bld.id == hid && bld.kind.is_home() && bld.is_operational())
-                        {
-                            b.residents += 1;
-                            valid_home = true;
-                            let (hx, hy) = b.entry_point();
-                            beings.home_x[i] = hx;
-                            beings.home_y[i] = hy;
+                        if let Some(&(_, bi)) = building_index.get(&(tid, hid)) {
+                            if let Some(b) = t.buildings.get_mut(bi) {
+                                if b.kind.is_home() && b.is_operational() {
+                                    b.residents += 1;
+                                    valid_home = true;
+                                    let (hx, hy) = b.entry_point();
+                                    beings.home_x[i] = hx;
+                                    beings.home_y[i] = hy;
+                                }
+                            }
                         }
                     }
                     if !valid_home {
@@ -2393,6 +2415,40 @@ impl CivilizationSystem {
                     da.total_cmp(&db).then_with(|| a.0.cmp(&b.0))
                 })
             };
+            let pick_work =
+                |role: CitizenRole, hx: f32, hy: f32| -> Option<(u32, f32, f32)> {
+                    match role {
+                        CitizenRole::Scholar => pick_near(&school_buildings, hx, hy),
+                        CitizenRole::Healer => pick_near(&clinic_buildings, hx, hy)
+                            .or_else(|| pick_near(&farm_buildings, hx, hy)),
+                        CitizenRole::Builder => pick_near(&workshop_buildings, hx, hy)
+                            .or_else(|| pick_near(&launch_buildings, hx, hy))
+                            .or_else(|| pick_near(&farm_buildings, hx, hy))
+                            .or_else(|| pick_near(&market_buildings, hx, hy)),
+                        CitizenRole::Forager => pick_near(&farm_buildings, hx, hy)
+                            .or_else(|| pick_near(&market_buildings, hx, hy))
+                            .or_else(|| pick_near(&workshop_buildings, hx, hy)),
+                    }
+                };
+            // Homes are shared by families: the nearest school and the role's
+            // workplace depend only on the home entrance, so resolving them
+            // once per (home, role) serves every resident. Keys are real
+            // building ids, so the cached rows are exactly the rows the old
+            // per-citizen scan would have chosen.
+            let mut school_pick_cache: std::collections::HashMap<u32, Option<(u32, f32, f32)>> =
+                std::collections::HashMap::new();
+            let mut work_pick_cache: std::collections::HashMap<
+                (u32, u8),
+                Option<(u32, f32, f32)>,
+            > = std::collections::HashMap::new();
+            let role_key = |role: CitizenRole| -> u8 {
+                match role {
+                    CitizenRole::Forager => 0,
+                    CitizenRole::Builder => 1,
+                    CitizenRole::Scholar => 2,
+                    CitizenRole::Healer => 3,
+                }
+            };
 
             let hunger_ratio = hungry_in_tribe as f32 / members.len() as f32;
             let sick_ratio = sick_in_tribe as f32 / members.len() as f32;
@@ -2428,9 +2484,21 @@ impl CivilizationSystem {
                 // School is an opportunity, chosen by proximity, not a
                 // round-robin index. Attendance still comes from the being's
                 // own autonomy plan.
-                if let Some((sid, ax, ay)) =
-                    pick_near(&school_buildings, beings.home_x[m_idx], beings.home_y[m_idx])
-                {
+                let school_pick = match beings.home_id[m_idx] {
+                    Some(hid) => *school_pick_cache.entry(hid).or_insert_with(|| {
+                        pick_near(
+                            &school_buildings,
+                            beings.home_x[m_idx],
+                            beings.home_y[m_idx],
+                        )
+                    }),
+                    None => pick_near(
+                        &school_buildings,
+                        beings.home_x[m_idx],
+                        beings.home_y[m_idx],
+                    ),
+                };
+                if let Some((sid, ax, ay)) = school_pick {
                     beings.has_school_target[m_idx] = true;
                     beings.school_building_id[m_idx] = Some(sid);
                     beings.school_x[m_idx] = ax;
@@ -2509,17 +2577,11 @@ impl CivilizationSystem {
                 } else {
                     let hx = beings.home_x[m_idx];
                     let hy = beings.home_y[m_idx];
-                    match best_role {
-                        CitizenRole::Scholar => pick_near(&school_buildings, hx, hy),
-                        CitizenRole::Healer => pick_near(&clinic_buildings, hx, hy)
-                            .or_else(|| pick_near(&farm_buildings, hx, hy)),
-                        CitizenRole::Builder => pick_near(&workshop_buildings, hx, hy)
-                            .or_else(|| pick_near(&launch_buildings, hx, hy))
-                            .or_else(|| pick_near(&farm_buildings, hx, hy))
-                            .or_else(|| pick_near(&market_buildings, hx, hy)),
-                        CitizenRole::Forager => pick_near(&farm_buildings, hx, hy)
-                            .or_else(|| pick_near(&market_buildings, hx, hy))
-                            .or_else(|| pick_near(&workshop_buildings, hx, hy)),
+                    match beings.home_id[m_idx] {
+                        Some(hid) => *work_pick_cache
+                            .entry((hid, role_key(best_role)))
+                            .or_insert_with(|| pick_work(best_role, hx, hy)),
+                        None => pick_work(best_role, hx, hy),
                     }
                 };
                 if let Some((wid, wx, wy)) = work {

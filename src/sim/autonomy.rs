@@ -19,6 +19,7 @@
 
 use crate::sim::beings::Personality;
 use crate::sim::civilization::{CitizenRole, CultureStyle};
+use rayon::prelude::*;
 use std::f32::consts::TAU;
 
 pub const GOAL_COUNT: usize = 6;
@@ -1743,6 +1744,43 @@ impl AutonomySystem {
     /// their mind refreshes less often.
     pub fn cached_intent(&self, idx: usize) -> Option<Intent> {
         self.minds.get(idx).map(|m| m.last_intent)
+    }
+
+    /// Plan every due mind in parallel.
+    ///
+    /// Each [`BeingMind`] owns its bounded memory and its own private RNG
+    /// stream, so `tick` touches no shared state. Applying those ticks in
+    /// parallel is therefore bit-identical to the sequential loop; `None`
+    /// rows keep their cached plan, exactly like `cached_intent`.
+    pub fn plan_minds(
+        &mut self,
+        situations: &[Option<Situation>],
+        dt_days: f32,
+        day: f64,
+    ) -> Vec<Intent> {
+        let n = situations.len().min(self.minds.len());
+        let mut out: Vec<Intent> = Vec::with_capacity(situations.len());
+        out.par_extend(
+            self.minds[..n]
+                .par_iter_mut()
+                .zip(situations[..n].par_iter())
+                .map(|(mind, situation)| match situation {
+                    Some(situation) => mind.tick(situation, dt_days, day),
+                    None => mind.last_intent,
+                }),
+        );
+        // Rows without a synced mind are unreachable in normal play (the
+        // caller runs `ensure_synced` first); keep the old fallback anyway.
+        for _ in n..situations.len() {
+            out.push(Intent {
+                goal: Goal::Survive,
+                action: Action::Forage,
+                target: None,
+                urgency: 0.25,
+                aspiration: Aspiration::Steward,
+            });
+        }
+        out
     }
 
     pub fn record(&mut self, idx: usize, outcome: Outcome, day: f64, strength: f32) {

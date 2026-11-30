@@ -1899,7 +1899,12 @@ impl FaunaWorld {
                     }
                 }
 
-                // Stored-herd leader-follow and breeding partner search.
+                // Stored-herd leader-follow, breeding partner search and
+                // ground separation share one neighbor pass below. The herd
+                // radius (18-30 tiles) is a superset of the 12-tile
+                // separation radius, and the callback visits cells in the
+                // same order the two separate passes used, so every sum and
+                // tie-break stays identical.
                 let mate_ready = sp.is_herbivore_prey()
                     || sp.is_predator()
                     || sp == Species::Eagle;
@@ -1907,68 +1912,146 @@ impl FaunaWorld {
                     && energies[i] > max_energies[i] * 0.72
                     && ages[i] > sp.mature_age() * 0.5
                     && hp_frac > 0.55;
-                if (sp.forms_herd() && herd_ids[i] != 0) || wants_mate {
-                    let herd_r = if sp.is_aquatic() {
-                        18.0
-                    } else if sp.is_aerial() {
-                        30.0
-                    } else {
-                        28.0
-                    };
-                    let nb = spatial.query_herd_neighbors(
+                let herd_requested = (sp.forms_herd() && herd_ids[i] != 0) || wants_mate;
+                let herd_r = if sp.is_aquatic() {
+                    18.0
+                } else if sp.is_aerial() {
+                    30.0
+                } else {
+                    28.0
+                };
+                let ground = ground_living(sp);
+                let personal = sp.personal_space();
+                let personal2 = personal * personal;
+                let herd_r2 = herd_r * herd_r;
+                let self_herd = herd_ids[i];
+                let self_sex = sexes[i];
+                let mut sep_x = 0.0f32;
+                let mut sep_y = 0.0f32;
+                let mut coh_x = 0.0f32;
+                let mut coh_y = 0.0f32;
+                let mut crowding = false;
+                let mut nb_nearest: Option<Neighbor> = None;
+                let mut nb_leader: Option<Neighbor> = None;
+                let mut nb_mate: Option<Neighbor> = None;
+                let mut best_near = herd_r2;
+                let mut best_leader = herd_r2;
+                let mut best_mate = herd_r2;
+                if ground || herd_requested {
+                    let radius = if herd_requested { herd_r } else { HERD_RADIUS };
+                    spatial.for_each_neighbor(
                         i,
                         qx,
                         qy,
-                        herd_r,
+                        radius,
                         xs,
                         ys,
-                        sps,
-                        ids,
-                        herd_ids,
-                        sexes,
-                        sp,
-                        herd_ids[i],
-                        sexes[i],
+                        |j, ndx, ndy, nd2| {
+                            if ground && ground_living(sps[j]) && nd2 <= HERD_RADIUS * HERD_RADIUS
+                            {
+                                let d = nd2.sqrt().max(1e-3);
+                                let ux = ndx / d;
+                                let uy = ndy / d;
+                                if nd2 < personal2 {
+                                    let w = 1.0 - d / personal;
+                                    sep_x -= ux * w;
+                                    sep_y -= uy * w;
+                                    crowding = true;
+                                }
+                                if sps[j] == sp && !sp.is_predator() {
+                                    // Pull toward same-species herd mates, with
+                                    // distance weighting so close animals are
+                                    // held apart by separation, not stacked.
+                                    let w = (d / HERD_RADIUS).clamp(0.0, 1.0);
+                                    coh_x += ux * w;
+                                    coh_y += uy * w;
+                                }
+                            }
+                            if herd_requested && sps[j] == sp && nd2 <= herd_r2 {
+                                if self_herd != 0 && herd_ids[j] == self_herd {
+                                    if nd2 < best_near {
+                                        best_near = nd2;
+                                        nb_nearest = Some(Neighbor {
+                                            idx: j,
+                                            dx: ndx,
+                                            dy: ndy,
+                                            d2: nd2,
+                                        });
+                                    }
+                                    if ids[j] < ids[i] && nd2 < best_leader {
+                                        best_leader = nd2;
+                                        nb_leader = Some(Neighbor {
+                                            idx: j,
+                                            dx: ndx,
+                                            dy: ndy,
+                                            d2: nd2,
+                                        });
+                                    }
+                                }
+                                if sexes[j] != self_sex && nd2 < best_mate {
+                                    best_mate = nd2;
+                                    nb_mate = Some(Neighbor {
+                                        idx: j,
+                                        dx: ndx,
+                                        dy: ndy,
+                                        d2: nd2,
+                                    });
+                                }
+                            }
+                        },
                     );
-                    mate_target = nb.mate.map(|m| m.idx);
-                    if sp.forms_herd() && herd_ids[i] != 0 {
-                        if let Some(lead) = nb.leader {
-                            let len = lead.d2.sqrt().max(0.001);
-                            let (lx, ly) = (lead.dx / len, lead.dy / len);
-                            let w = if state == FaunaState::Fleeing {
-                                0.18
-                            } else if state == FaunaState::Hunting {
-                                0.22
-                            } else {
-                                0.45
-                            };
-                            dvx = dvx * (1.0 - w) + lx * w;
-                            dvy = dvy * (1.0 - w) + ly * w;
+                }
+                if ground {
+                    let sl = (sep_x * sep_x + sep_y * sep_y).sqrt();
+                    if sl > 1e-3 {
+                        sep_x /= sl;
+                        sep_y /= sl;
+                    }
+                    let cl = (coh_x * coh_x + coh_y * coh_y).sqrt();
+                    if cl > 1e-3 {
+                        coh_x /= cl;
+                        coh_y /= cl;
+                    }
+                }
+
+                mate_target = nb_mate.map(|m| m.idx);
+                if sp.forms_herd() && herd_ids[i] != 0 {
+                    if let Some(lead) = nb_leader {
+                        let len = lead.d2.sqrt().max(0.001);
+                        let (lx, ly) = (lead.dx / len, lead.dy / len);
+                        let w = if state == FaunaState::Fleeing {
+                            0.18
+                        } else if state == FaunaState::Hunting {
+                            0.22
+                        } else {
+                            0.45
+                        };
+                        dvx = dvx * (1.0 - w) + lx * w;
+                        dvy = dvy * (1.0 - w) + ly * w;
+                        packed = true;
+                        if base_state == FaunaState::Wandering
+                            && state == FaunaState::Wandering
+                        {
+                            state = FaunaState::Herding;
+                        }
+                    } else if let Some(near) = nb_nearest {
+                        let dist = near.d2.sqrt();
+                        if dist > 10.0 {
+                            let len = dist.max(0.001);
+                            let (nx, ny) = (near.dx / len, near.dy / len);
+                            dvx = dvx * 0.55 + nx * 0.45;
+                            dvy = dvy * 0.55 + ny * 0.45;
                             packed = true;
                             if base_state == FaunaState::Wandering
                                 && state == FaunaState::Wandering
                             {
                                 state = FaunaState::Herding;
                             }
-                        } else if let Some(near) = nb.nearest {
-                            let dist = near.d2.sqrt();
-                            if dist > 10.0 {
-                                let len = dist.max(0.001);
-                                let (nx, ny) = (near.dx / len, near.dy / len);
-                                dvx = dvx * 0.55 + nx * 0.45;
-                                dvy = dvy * 0.55 + ny * 0.45;
-                                packed = true;
-                                if base_state == FaunaState::Wandering
-                                    && state == FaunaState::Wandering
-                                {
-                                    state = FaunaState::Herding;
-                                }
-                            } else if dist < 2.5 && dist > 0.001 {
-                                // Separation keeps the herd from collapsing
-                                // into a single point.
-                                dvx -= near.dx / dist * 0.35;
-                                dvy -= near.dy / dist * 0.35;
-                            }
+                        } else if dist < 2.5 && dist > 0.001 {
+                            // Separation keeps the herd from collapsing
+                            // into a single point.
+                            dvx -= near.dx / dist * 0.35;
+                            dvy -= near.dy / dist * 0.35;
                         }
                     }
                 }
@@ -2020,59 +2103,8 @@ impl FaunaWorld {
                     }
                 }
 
-                // Personal space / herd steering from the spatial grid.  The
-                // sums are normalised so cost and influence stay bounded even
-                // inside a dense herd.
-                let mut sep_x = 0.0f32;
-                let mut sep_y = 0.0f32;
-                let mut coh_x = 0.0f32;
-                let mut coh_y = 0.0f32;
-                let mut crowding = false;
-                if ground_living(sp) {
-                    let personal = sp.personal_space();
-                    let personal2 = personal * personal;
-                    spatial.for_each_neighbor(
-                        i,
-                        qx,
-                        qy,
-                        HERD_RADIUS,
-                        xs,
-                        ys,
-                        |j, ndx, ndy, nd2| {
-                            if !ground_living(sps[j]) {
-                                return;
-                            }
-                            let d = nd2.sqrt().max(1e-3);
-                            let ux = ndx / d;
-                            let uy = ndy / d;
-                            if nd2 < personal2 {
-                                let w = 1.0 - d / personal;
-                                sep_x -= ux * w;
-                                sep_y -= uy * w;
-                                crowding = true;
-                            }
-                            if sps[j] == sp && !sp.is_predator() {
-                                // Pull toward same-species herd mates, with
-                                // distance weighting so close animals are held
-                                // apart by separation instead of stacking.
-                                let w = (d / HERD_RADIUS).clamp(0.0, 1.0);
-                                coh_x += ux * w;
-                                coh_y += uy * w;
-                            }
-                        },
-                    );
-                    let sl = (sep_x * sep_x + sep_y * sep_y).sqrt();
-                    if sl > 1e-3 {
-                        sep_x /= sl;
-                        sep_y /= sl;
-                    }
-                    let cl = (coh_x * coh_x + coh_y * coh_y).sqrt();
-                    if cl > 1e-3 {
-                        coh_x /= cl;
-                        coh_y /= cl;
-                    }
-                }
-
+                // Personal-space and cohesion sums were accumulated in the
+                // single neighbor pass above; they are normalised there too.
                 let jlen = (rx * rx + ry * ry).sqrt().max(0.001);
                 let mut steer_x = rx / jlen + sep_x * SEPARATION_WEIGHT + coh_x * COHESION_WEIGHT;
                 let mut steer_y = ry / jlen + sep_y * SEPARATION_WEIGHT + coh_y * COHESION_WEIGHT;
@@ -2546,52 +2578,60 @@ impl FaunaWorld {
             return;
         }
         self.separation.rebuild(&self.x[..n], &self.y[..n]);
-        let mut push_x = vec![0.0f32; n];
-        let mut push_y = vec![0.0f32; n];
-        {
+        // Push vectors are accumulated per animal from one frozen snapshot and
+        // then applied in row order. Each animal's neighbours are independent,
+        // so the scans run in parallel while the floating-point result stays
+        // deterministic.
+        let pushes: Vec<(f32, f32)> = {
             let spatial = &self.separation;
             let xs = &self.x;
             let ys = &self.y;
             let ids = &self.ids;
             let sps = &self.species;
-            for i in 0..n {
-                let min_i = sps[i].personal_space() * HARD_SEPARATION_FRACTION;
-                spatial.for_each_neighbor(
-                    i,
-                    xs[i],
-                    ys[i],
-                    PUSH_QUERY_RADIUS,
-                    xs,
-                    ys,
-                    |j, dx, dy, d2| {
-                        if j <= i || !share_domain(sps[i], sps[j]) {
-                            return;
-                        }
-                        let min_sep =
-                            (min_i + sps[j].personal_space() * HARD_SEPARATION_FRACTION) * 0.5;
-                        if d2 >= min_sep * min_sep {
-                            return;
-                        }
-                        let d = d2.sqrt();
-                        let (ux, uy) = if d > 1e-3 {
-                            (dx / d, dy / d)
-                        } else {
-                            // Identical points: deterministic pair direction.
-                            let a = pair_angle(ids[i], ids[j]);
-                            (a.cos(), a.sin())
-                        };
-                        let half = (min_sep - d).max(0.0) * 0.5;
-                        push_x[i] -= ux * half;
-                        push_y[i] -= uy * half;
-                        push_x[j] += ux * half;
-                        push_y[j] += uy * half;
-                    },
-                );
-            }
-        }
+            (0..n)
+                .into_par_iter()
+                .map(|i| {
+                    let min_i = sps[i].personal_space() * HARD_SEPARATION_FRACTION;
+                    let mut px = 0.0f32;
+                    let mut py = 0.0f32;
+                    spatial.for_each_neighbor(
+                        i,
+                        xs[i],
+                        ys[i],
+                        PUSH_QUERY_RADIUS,
+                        xs,
+                        ys,
+                        |j, dx, dy, d2| {
+                            if j == i || !share_domain(sps[i], sps[j]) {
+                                return;
+                            }
+                            let min_sep =
+                                (min_i + sps[j].personal_space() * HARD_SEPARATION_FRACTION) * 0.5;
+                            if d2 >= min_sep * min_sep {
+                                return;
+                            }
+                            let d = d2.sqrt();
+                            let (ux, uy) = if d > 1e-3 {
+                                (dx / d, dy / d)
+                            } else if j > i {
+                                // Identical points: deterministic pair direction.
+                                let a = pair_angle(ids[i], ids[j]);
+                                (a.cos(), a.sin())
+                            } else {
+                                let a = pair_angle(ids[j], ids[i]);
+                                (-a.cos(), -a.sin())
+                            };
+                            let half = (min_sep - d).max(0.0) * 0.5;
+                            px -= ux * half;
+                            py -= uy * half;
+                        },
+                    );
+                    (px, py)
+                })
+                .collect()
+        };
         for i in 0..n {
-            let px = push_x[i];
-            let py = push_y[i];
+            let (px, py) = pushes[i];
             if px.abs() < 1e-5 && py.abs() < 1e-5 {
                 continue;
             }
