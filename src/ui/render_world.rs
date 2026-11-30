@@ -1,6 +1,8 @@
 use crate::sim::beings::{walk_frame_from_phase, BeingsWorld};
 use crate::ui::actor_anim::{
-    citizen_view, CitizenAnimInput, CitizenPose, Facing4, PoseStabilizer, PoseView,
+    citizen_view, herd_render_offset, wildlife_age_scale, wildlife_desired_pose,
+    wildlife_pose_frame, CitizenAnimInput, CitizenPose, Facing4, PoseStabilizer, PoseView,
+    WildlifeAnimInput, WildlifePose, WildlifePoseStabilizer,
 };
 use crate::sim::civilization::{
     Building, BuildingKind, CitizenRole, CivilizationSystem, CultureStyle, FurnitureKind,
@@ -5576,6 +5578,21 @@ pub fn animal_pose_frame(prev: u8, moving: bool, phase: f32, state: FaunaState) 
     }
 }
 
+/// Pick the sheet cell for a resolved wildlife pose. Travel keeps the authored
+/// four-cell gait; every planted or non-travel pose comes from the pose sheet.
+fn wildlife_sprite<'a>(
+    atlas: &'a SpriteAtlas,
+    sp: Species,
+    pose: WildlifePose,
+    frame: u8,
+) -> SpriteFrame<'a> {
+    if pose.uses_gait_sheet() && frame > 0 {
+        atlas.wildlife_frame(sp, frame as usize)
+    } else {
+        atlas.wildlife_pose(sp, pose, frame as usize)
+    }
+}
+
 pub fn draw_wildlife(
     painter: &egui::Painter,
     atlas: &SpriteAtlas,
@@ -5585,6 +5602,7 @@ pub fn draw_wildlife(
     view_rect: Rect,
     zoom: f32,
     anim_time: f32,
+    poses: &mut WildlifePoseStabilizer,
 ) {
     let lod = AgentLod::from_zoom(zoom);
     // Creatures switch to full sprites a little earlier than humanoids; the
@@ -5609,6 +5627,12 @@ pub fn draw_wildlife(
         v
     };
 
+    // Render-only herd spacing memory. The simulation already resolves body
+    // overlaps; this only keeps two visible sprites at the same sub-tile spot
+    // from stacking into one silhouette.
+    let mut placed_herds: Vec<(u32, u64, f32, f32)> =
+        Vec::with_capacity(cap.min(fauna.active_len()));
+
     for i in order {
         let is_selected = selected_fauna_id == Some(fauna.ids[i]);
         // Far zoom draws no individual fauna; the settlement cluster markers
@@ -5625,21 +5649,33 @@ pub fn draw_wildlife(
         {
             continue;
         }
-        let pos = Pos2::new(sx, sy);
         let sp = fauna.species[i];
+        let (herd_dx, herd_dy) = herd_render_offset(
+            fauna.ids[i],
+            fauna.herd_id[i],
+            sp,
+            fauna.x[i],
+            fauna.y[i],
+            &placed_herds,
+        );
+        let pos = Pos2::new(sx + herd_dx * zoom, sy + herd_dy * zoom);
         if lod == AgentLod::Aggregate {
             // Selected fauna stay findable when zoomed all the way out.
             painter.circle_filled(pos, 3.0, Color32::from_rgb(255, 238, 170));
             painter.circle_stroke(pos, 5.0, Stroke::new(1.5, Color32::WHITE));
             continue;
         }
-        // Juveniles read as visibly smaller without a second sprite set. A
-        // newborn also scales/fades in over its first ~0.9 days, so it emerges
-        // from the nest instead of popping into the world at full opacity.
-        let growth = (fauna.age_days[i] / 24.0).clamp(0.0, 1.0);
-        let birth_t = (fauna.age_days[i] / 0.9).clamp(0.0, 1.0);
-        let spawn_scale = 0.22 + 0.78 * birth_t;
-        let age_scale = (0.62 + 0.38 * growth) * spawn_scale;
+        // Juveniles read as visibly smaller without a second sprite set. The
+        // growth window is the species' real mature age, so a young hare is
+        // adult-sized long before a young bear. A newborn also fades in over
+        // its first ~0.9 days instead of popping into the world.
+        let age = if fauna.age_days[i].is_finite() {
+            fauna.age_days[i].max(0.0)
+        } else {
+            0.0
+        };
+        let birth_t = (age / 0.9).clamp(0.0, 1.0);
+        let age_scale = wildlife_age_scale(sp, age);
         let birth_alpha = (255.0 * (0.28 + 0.72 * birth_t)) as u8;
         let draw_sz = sz * age_scale;
         let draw_tiles = sprite_tiles::WILDLIFE * age_scale;
@@ -5651,21 +5687,25 @@ pub fn draw_wildlife(
             let r = (radius_tiles * zoom).max(MIN_MARKER_PX);
             painter.circle_filled(pos, r * age_scale, col);
         } else {
-            // Gait phase is simulation-owned and only advances with actual
-            // displacement, so a standing animal holds a neutral pose instead
-            // of marching in place. The previous frame is cached in egui memory
-            // to give the four-frame cycle hysteresis at phase boundaries.
+            // Pose comes from real simulation state; the stabilizer adds a
+            // short hold/cross-fade so alert<->graze and walk<->run cannot
+            // flicker when state changes for a single tick.
             let moving = fauna.moving[i];
-            let gait_id = egui::Id::new(("fauna_gait", fauna.ids[i]));
-            let prev = painter
-                .ctx()
-                .data(|d| d.get_temp::<u8>(gait_id))
-                .unwrap_or(0);
-            let frame = animal_pose_frame(prev, moving, fauna.walk_phase[i], fauna.state[i]);
-            if frame != prev {
-                painter.ctx().data_mut(|d| d.insert_temp(gait_id, frame));
-            }
-            let sprite = atlas.wildlife_frame(sp, frame as usize);
+            let input = WildlifeAnimInput {
+                species: sp,
+                state: fauna.state[i],
+                moving,
+                age_days: age,
+                walk_phase: fauna.walk_phase[i],
+                anim_time,
+                resting: crate::sim::fauna::resting_now(age, fauna.ids[i]),
+                herd_id: fauna.herd_id[i],
+                seed: fauna.ids[i],
+            };
+            let desired = wildlife_desired_pose(&input);
+            let (pose, ghost) = poses.resolve(fauna.ids[i], desired, anim_time);
+            let frame = wildlife_pose_frame(&input, pose);
+            let sprite = wildlife_sprite(atlas, sp, pose, frame);
             // Facing comes from the simulation's smoothed heading with
             // hysteresis, never from a per-frame velocity sign test.
             let uv = oriented_sheet_uv(sprite.uv, fauna.facing[i] < 0);
@@ -5683,6 +5723,22 @@ pub fn draw_wildlife(
             let shadow_r = (draw_tiles.x * zoom * 0.36).max(MIN_MARKER_PX);
             painter.circle_filled(pos, shadow_r, Color32::from_black_alpha(22));
             contact_shadow(painter, pos, draw_tiles, zoom, 52);
+            if let Some((ghost_pose, alpha)) = ghost {
+                let ghost_frame = wildlife_pose_frame(&input, ghost_pose);
+                let ghost_sprite = wildlife_sprite(atlas, sp, ghost_pose, ghost_frame);
+                let ghost_uv = oriented_sheet_uv(ghost_sprite.uv, fauna.facing[i] < 0);
+                painter.image(
+                    ghost_sprite.texture.id(),
+                    rect,
+                    ghost_uv,
+                    Color32::from_rgba_unmultiplied(
+                        255,
+                        255,
+                        255,
+                        (birth_alpha as f32 * alpha * 0.8) as u8,
+                    ),
+                );
+            }
             painter.image(
                 sprite.texture.id(),
                 rect.expand(zoom * 0.04),
@@ -5708,6 +5764,10 @@ pub fn draw_wildlife(
                     Color32::WHITE,
                 );
             }
+        }
+
+        if fauna.herd_id[i] != 0 {
+            placed_herds.push((fauna.herd_id[i], fauna.ids[i], fauna.x[i], fauna.y[i]));
         }
 
         if selected_fauna_id == Some(fauna.ids[i]) {
@@ -10498,6 +10558,69 @@ mod tests {
             animal_pose_frame(0, true, 0.2, FaunaState::Wandering),
             animal_walk_frame(0, true, 0.2)
         );
+    }
+
+    #[test]
+    fn wildlife_pose_matrix_has_finite_uvs_and_grounded_feet() {
+        use crate::ui::pixel_sprites::{
+            wildlife_pose_frame_index, WILDLIFE_POSE_FRAMES, WILDLIFE_POSE_SHEET_FRAMES,
+        };
+        let ctx = egui::Context::default();
+        let atlas = SpriteAtlas::build(&ctx);
+        let ground = Pos2::new(640.0, 360.0);
+        let zoom = 7.5;
+        for &sp in &Species::ALL {
+            for pose in WildlifePose::ALL {
+                for frame in 0..WILDLIFE_POSE_FRAMES {
+                    assert!(
+                        wildlife_pose_frame_index(sp, pose, frame) < WILDLIFE_POSE_SHEET_FRAMES
+                    );
+                    let sprite = atlas.wildlife_pose(sp, pose, frame);
+                    assert_eq!(
+                        sprite.uv,
+                        atlas.wildlife_pose(sp, pose, frame).uv,
+                        "{sp:?}/{pose:?} UV is not deterministic"
+                    );
+                    for value in [
+                        sprite.uv.left(),
+                        sprite.uv.top(),
+                        sprite.uv.right(),
+                        sprite.uv.bottom(),
+                    ] {
+                        assert!(
+                            value.is_finite() && (0.0..=1.0).contains(&value),
+                            "{sp:?}/{pose:?} UV left the sheet: {value}"
+                        );
+                    }
+                    for flip in [false, true] {
+                        let uv = oriented_sheet_uv(sprite.uv, flip);
+                        assert!(uv.left().is_finite() && uv.right().is_finite());
+                        assert!(uv.left() >= 0.0 && uv.right() <= 1.0);
+                    }
+                    // The same bottom-centre ground rect is used for every
+                    // pose, so feet never leave their tile between states.
+                    let rect = ground_anchored_rect(
+                        ground,
+                        sprite_tiles::WILDLIFE,
+                        0.0,
+                        zoom,
+                    );
+                    assert!((rect.bottom() - ground.y).abs() < 1e-4);
+                    assert!((rect.center().x - ground.x).abs() < 1e-4);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn wildlife_draw_budget_stays_bounded_with_pose_sheet() {
+        use crate::ui::pixel_sprites::WILDLIFE_POSE_SHEET_FRAMES;
+        assert!(WILDLIFE_POSE_SHEET_FRAMES <= 256);
+        assert_eq!(agent_draw_cap(3.0, true), FAUNA_DOT_CAP);
+        assert_eq!(agent_draw_cap(8.0, true), FAUNA_HARD_CAP);
+        assert!(agent_visible_count(10_000, 3.0, true) <= FAUNA_DOT_CAP);
+        assert!(agent_visible_count(10_000, 8.0, true) <= FAUNA_HARD_CAP);
+        assert!(FAUNA_HARD_CAP <= 160);
     }
 
     #[test]

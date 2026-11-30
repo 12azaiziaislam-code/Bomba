@@ -14,7 +14,7 @@ use std::collections::HashMap;
 
 use crate::sim::beings::walk_frame_from_phase;
 use crate::sim::civilization::CitizenRole;
-use crate::sim::fauna::FaunaState;
+use crate::sim::fauna::{FaunaState, Species};
 use crate::ui::pixel_sprites::ReactionEmote;
 
 const TAU: f32 = std::f32::consts::TAU;
@@ -62,6 +62,379 @@ pub fn facing4(angle: f32) -> Facing4 {
         Facing4::South
     } else {
         Facing4::North
+    }
+}
+
+/// One authored wildlife pose. Silhouettes stay species-specific because every
+/// pose is generated from that species' own body rig, not a shared blob.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum WildlifePose {
+    /// Head down, planted feet: grass, browse, carrion or riverbed.
+    Graze,
+    /// Head and ears up, weight still: a threat was heard or smelled.
+    Alert,
+    /// Pursuit/flee at speed with a stretched gait.
+    Run,
+    /// Low, slow approach with the head forward and the body compressed.
+    Stalk,
+    /// Wings out / body gliding; also the swim glide for aquatic species.
+    Soar,
+    /// Body on the ground, legs tucked, slow breathing.
+    Rest,
+    /// Herd travel. Juveniles use this pose while trailing an adult.
+    Follow,
+}
+
+impl WildlifePose {
+    pub const ALL: [WildlifePose; 7] = [
+        WildlifePose::Graze,
+        WildlifePose::Alert,
+        WildlifePose::Run,
+        WildlifePose::Stalk,
+        WildlifePose::Soar,
+        WildlifePose::Rest,
+        WildlifePose::Follow,
+    ];
+
+    #[inline]
+    pub fn index(self) -> usize {
+        match self {
+            WildlifePose::Graze => 0,
+            WildlifePose::Alert => 1,
+            WildlifePose::Run => 2,
+            WildlifePose::Stalk => 3,
+            WildlifePose::Soar => 4,
+            WildlifePose::Rest => 5,
+            WildlifePose::Follow => 6,
+        }
+    }
+
+    #[inline]
+    pub fn name(self) -> &'static str {
+        match self {
+            WildlifePose::Graze => "grazing",
+            WildlifePose::Alert => "alert",
+            WildlifePose::Run => "running",
+            WildlifePose::Stalk => "stalking",
+            WildlifePose::Soar => "soaring",
+            WildlifePose::Rest => "resting",
+            WildlifePose::Follow => "following",
+        }
+    }
+
+    /// Travel keeps the authored four-cell gait sheet; every other pose owns
+    /// two cells (contact + secondary) in the packed pose sheet.
+    #[inline]
+    pub fn uses_gait_sheet(self) -> bool {
+        matches!(self, WildlifePose::Follow)
+    }
+
+    #[inline]
+    pub fn art_frames(self) -> u8 {
+        if self.uses_gait_sheet() {
+            4
+        } else {
+            2
+        }
+    }
+}
+
+/// Everything the render pass knows about one animal. Nothing here mutates the
+/// simulation: state, displacement and age are read straight from `FaunaWorld`.
+#[derive(Clone, Copy, Debug)]
+pub struct WildlifeAnimInput {
+    pub species: Species,
+    pub state: FaunaState,
+    /// The simulation only sets this when the animal actually displaced.
+    pub moving: bool,
+    /// Simulation age in days, used to size juveniles and select follow poses.
+    pub age_days: f32,
+    /// Simulation-owned gait phase; only advances with real displacement.
+    pub walk_phase: f32,
+    /// UI clock, drives breathing/chewing/wing beats for planted poses only.
+    pub anim_time: f32,
+    /// Deterministic rest window exposed by `fauna::resting_now`.
+    pub resting: bool,
+    /// 0 for solitary animals.
+    pub herd_id: u32,
+    /// Stable animal id; gives each animal its own scan/breath offset.
+    pub seed: u64,
+}
+
+impl WildlifeAnimInput {
+    #[inline]
+    pub fn juvenile(&self) -> bool {
+        self.age_days.is_finite() && self.age_days < self.species.mature_age()
+    }
+}
+
+/// State-to-pose table. Aerial species stay on the wing for hunting and flight;
+/// aquatic species glide/swim; ground animals separate walk from run and hold
+/// planted graze/alert/rest poses the moment displacement stops.
+pub fn wildlife_desired_pose(input: &WildlifeAnimInput) -> WildlifePose {
+    let sp = input.species;
+    match input.state {
+        FaunaState::Fleeing => {
+            if sp.is_aerial() {
+                WildlifePose::Soar
+            } else if input.moving {
+                WildlifePose::Run
+            } else {
+                WildlifePose::Alert
+            }
+        }
+        FaunaState::Hunting => {
+            if sp.is_aerial() {
+                WildlifePose::Soar
+            } else if input.moving {
+                WildlifePose::Run
+            } else {
+                WildlifePose::Stalk
+            }
+        }
+        FaunaState::Soaring => WildlifePose::Soar,
+        FaunaState::Swimming => {
+            if input.moving {
+                WildlifePose::Run
+            } else {
+                WildlifePose::Rest
+            }
+        }
+        FaunaState::Foraging => {
+            if input.moving {
+                WildlifePose::Follow
+            } else if input.resting {
+                WildlifePose::Rest
+            } else {
+                WildlifePose::Graze
+            }
+        }
+        FaunaState::Wandering | FaunaState::Herding => {
+            if input.moving {
+                WildlifePose::Follow
+            } else if input.resting || sp.is_aquatic() {
+                WildlifePose::Rest
+            } else if sp.is_predator() {
+                // A stopped hunter is listening, not grazing.
+                WildlifePose::Alert
+            } else {
+                WildlifePose::Graze
+            }
+        }
+    }
+}
+
+/// Deterministic per-animal phase offset in radians.
+fn wildlife_seed_phase(seed: u64) -> f32 {
+    ((seed.wrapping_mul(0x9E37_79B1) >> 9) & 0xFFFF) as f32 / 65_536.0 * TAU
+}
+
+/// Two-cell pose frame. Planted poses hold frame 0; only displacement (or a
+/// slow breathing/scan clock for standing poses) advances the secondary cell.
+pub fn wildlife_pose_frame(input: &WildlifeAnimInput, pose: WildlifePose) -> u8 {
+    match pose {
+        WildlifePose::Follow => {
+            if !input.moving || !input.walk_phase.is_finite() {
+                0
+            } else {
+                walk_frame_from_phase(input.walk_phase)
+            }
+        }
+        WildlifePose::Run | WildlifePose::Stalk => {
+            if !input.moving || !input.walk_phase.is_finite() {
+                0
+            } else {
+                walk_frame_from_phase(input.walk_phase) & 1
+            }
+        }
+        WildlifePose::Soar => {
+            if !input.moving || !input.anim_time.is_finite() {
+                0
+            } else {
+                ((input.anim_time * 2.35 + wildlife_seed_phase(input.seed)).sin() >= 0.0) as u8
+            }
+        }
+        WildlifePose::Graze | WildlifePose::Alert | WildlifePose::Rest => {
+            if !input.anim_time.is_finite() || input.anim_time <= 0.0 {
+                0
+            } else {
+                let speed = match pose {
+                    WildlifePose::Graze => 1.15,
+                    WildlifePose::Alert => 0.55,
+                    _ => 0.62,
+                };
+                ((input.anim_time * speed + wildlife_seed_phase(input.seed)).sin() > 0.0) as u8
+            }
+        }
+    }
+}
+
+/// Real-age juvenile scale. Growth is relative to the species' mature age, not
+/// a single 24-day window, so a hare and a bear both reach adult size on time.
+pub fn wildlife_age_scale(species: Species, age_days: f32) -> f32 {
+    let age = if age_days.is_finite() {
+        age_days.max(0.0)
+    } else {
+        0.0
+    };
+    let maturity = species.mature_age().max(1.0);
+    let growth = (age / maturity).clamp(0.0, 1.0);
+    let birth = (age / 0.9).clamp(0.0, 1.0);
+    let spawn_scale = 0.22 + 0.78 * birth;
+    ((0.58 + 0.42 * growth) * spawn_scale).clamp(0.12, 1.0)
+}
+
+fn herd_pair_angle(a: u64, b: u64) -> f32 {
+    let h = a
+        .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+        .rotate_left(21)
+        ^ b.wrapping_mul(0xC2B2_AE3D_27D4_EB4F);
+    ((h >> 9) & 0xFFFF) as f32 / 65_536.0 * TAU
+}
+
+/// Render-only herd spacing. The simulation already does hard separation, but
+/// two sprites at the same sub-tile ground point still read as one animal.
+/// Push a visible herd member away from already-placed members by at most half
+/// a tile; this never writes back to `FaunaWorld`.
+pub fn herd_render_offset(
+    id: u64,
+    herd_id: u32,
+    species: Species,
+    x: f32,
+    y: f32,
+    placed: &[(u32, u64, f32, f32)],
+) -> (f32, f32) {
+    if herd_id == 0
+        || !x.is_finite()
+        || !y.is_finite()
+        || placed.is_empty()
+    {
+        return (0.0, 0.0);
+    }
+    let min_dist = (species.personal_space() * 0.62).clamp(0.45, 1.55);
+    let mut ox = 0.0f32;
+    let mut oy = 0.0f32;
+    for &(other_herd, other_id, other_x, other_y) in placed {
+        if other_herd != herd_id || other_id == id || !other_x.is_finite() || !other_y.is_finite()
+        {
+            continue;
+        }
+        let dx = x + ox - other_x;
+        let dy = y + oy - other_y;
+        let d2 = dx * dx + dy * dy;
+        if d2 >= min_dist * min_dist {
+            continue;
+        }
+        let d = d2.sqrt();
+        let (nx, ny) = if d > 1e-3 {
+            (dx / d, dy / d)
+        } else {
+            let a = herd_pair_angle(id, other_id);
+            (a.cos(), a.sin())
+        };
+        let push = (min_dist - d).min(0.5);
+        ox += nx * push;
+        oy += ny * push;
+    }
+    // Keep the correction small enough that a sprite never appears to abandon
+    // its simulation tile.
+    let cap = 0.55;
+    (ox.clamp(-cap, cap), oy.clamp(-cap, cap))
+}
+
+/// Hysteresis + cross-fade for wildlife state changes. Walk <-> run and
+/// alert <-> graze use a longer hold than an actual escape or strike, so a
+/// one-tick state wobble cannot make the sprite flicker between poses.
+pub const WILDLIFE_BLEND_SECONDS: f32 = 0.13;
+const WILDLIFE_SWITCH_EPSILON: f32 = 0.001;
+
+#[derive(Clone, Copy, Debug)]
+struct WildlifeHold {
+    pose: WildlifePose,
+    pending: Option<(WildlifePose, f32)>,
+    ghost: Option<(WildlifePose, f32)>,
+    last_seen: f32,
+}
+
+fn wildlife_hold_seconds(from: WildlifePose, to: WildlifePose) -> f32 {
+    match (from, to) {
+        (WildlifePose::Graze, WildlifePose::Alert)
+        | (WildlifePose::Alert, WildlifePose::Graze) => 0.42,
+        (WildlifePose::Follow, WildlifePose::Run)
+        | (WildlifePose::Run, WildlifePose::Follow) => 0.20,
+        (_, WildlifePose::Rest) | (WildlifePose::Rest, _) => 0.55,
+        (_, WildlifePose::Alert) => 0.24,
+        _ => 0.28,
+    }
+}
+
+/// Per-animal pose memory with a bounded, deterministic lifetime.
+#[derive(Debug, Default)]
+pub struct WildlifePoseStabilizer {
+    states: HashMap<u64, WildlifeHold>,
+}
+
+impl WildlifePoseStabilizer {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Resolve the pose to draw. The optional ghost is the outgoing pose and
+    /// its fade weight in `0..1`; it is drawn under the current pose.
+    pub fn resolve(
+        &mut self,
+        id: u64,
+        desired: WildlifePose,
+        now: f32,
+    ) -> (WildlifePose, Option<(WildlifePose, f32)>) {
+        if !now.is_finite() {
+            return (desired, None);
+        }
+        let state = self.states.entry(id).or_insert(WildlifeHold {
+            pose: desired,
+            pending: None,
+            ghost: None,
+            last_seen: now,
+        });
+        state.last_seen = now;
+
+        if desired != state.pose {
+            let same_pending = matches!(state.pending, Some((p, _)) if p == desired);
+            if !same_pending {
+                state.pending = Some((desired, now));
+            }
+            if let Some((_, since)) = state.pending {
+                if now >= since && now - since >= wildlife_hold_seconds(state.pose, desired) {
+                    if now - since > WILDLIFE_SWITCH_EPSILON {
+                        state.ghost = Some((state.pose, now));
+                    }
+                    state.pose = desired;
+                    state.pending = None;
+                }
+            }
+        } else {
+            state.pending = None;
+        }
+
+        let ghost = state.ghost.and_then(|(pose, since)| {
+            if now < since {
+                return None;
+            }
+            let t = ((now - since) / WILDLIFE_BLEND_SECONDS).clamp(0.0, 1.0);
+            (t < 1.0).then_some((pose, 1.0 - t))
+        });
+        if ghost.is_none() {
+            state.ghost = None;
+        }
+        (state.pose, ghost)
+    }
+
+    pub fn prune(&mut self, now: f32, max_idle_seconds: f32) {
+        if !now.is_finite() || !max_idle_seconds.is_finite() {
+            return;
+        }
+        self.states
+            .retain(|_, st| now - st.last_seen <= max_idle_seconds);
     }
 }
 
@@ -634,5 +1007,177 @@ mod tests {
         stab.resolve(2, front, 0.0);
         let (_, ghost) = stab.resolve(2, back, 1.0);
         assert!(ghost.is_some(), "a quarter turn must cross-fade");
+    }
+
+    fn wildlife_input(
+        species: Species,
+        state: FaunaState,
+        moving: bool,
+        age_days: f32,
+    ) -> WildlifeAnimInput {
+        WildlifeAnimInput {
+            species,
+            state,
+            moving,
+            age_days,
+            walk_phase: 0.0,
+            anim_time: 0.0,
+            resting: false,
+            herd_id: 0,
+            seed: 11,
+        }
+    }
+
+    #[test]
+    fn wildlife_pose_matrix_covers_all_species_states_and_ages() {
+        for &sp in &Species::ALL {
+            for state in [
+                FaunaState::Wandering,
+                FaunaState::Foraging,
+                FaunaState::Hunting,
+                FaunaState::Fleeing,
+                FaunaState::Soaring,
+                FaunaState::Swimming,
+                FaunaState::Herding,
+            ] {
+                for moving in [false, true] {
+                    for age in [0.2, sp.mature_age() * 0.5, sp.mature_age() * 2.0] {
+                        for resting in [false, true] {
+                            let mut input = wildlife_input(sp, state, moving, age);
+                            input.resting = resting;
+                            let pose = wildlife_desired_pose(&input);
+                            assert!(
+                                WildlifePose::ALL.contains(&pose),
+                                "{sp:?}/{state:?} produced an unknown pose"
+                            );
+                            assert!(pose.index() < WildlifePose::ALL.len());
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn wildlife_frames_are_finite_deterministic_and_in_range() {
+        use crate::ui::pixel_sprites::WILDLIFE_POSE_SHEET_FRAMES;
+        for &sp in &Species::ALL {
+            for pose in WildlifePose::ALL {
+                for moving in [false, true] {
+                    for phase in [0.0, 0.2, TAU * 0.26, TAU * 0.74, TAU * 3.0, f32::NAN] {
+                        for clock in [0.0, 0.31, 2.7, f32::NAN] {
+                            let mut input = wildlife_input(sp, FaunaState::Wandering, moving, 9.0);
+                            input.walk_phase = phase;
+                            input.anim_time = clock;
+                            let frame = wildlife_pose_frame(&input, pose);
+                            assert_eq!(frame, wildlife_pose_frame(&input, pose));
+                            let limit = if pose.uses_gait_sheet() && moving {
+                                pose.art_frames()
+                            } else {
+                                pose.art_frames().min(2)
+                            };
+                            assert!(
+                                frame < limit,
+                                "{sp:?}/{pose:?} frame {frame} escaped limit {limit}"
+                            );
+                            let idx = crate::ui::pixel_sprites::wildlife_pose_frame_index(
+                                sp,
+                                pose,
+                                frame as usize,
+                            );
+                            assert!(idx < WILDLIFE_POSE_SHEET_FRAMES);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn stopping_plants_the_pose_and_resting_is_deterministic() {
+        let deer = wildlife_input(Species::Deer, FaunaState::Foraging, false, 40.0);
+        assert_eq!(wildlife_desired_pose(&deer), WildlifePose::Graze);
+        assert_eq!(wildlife_pose_frame(&deer, WildlifePose::Graze), 0);
+
+        let mut resting = deer;
+        resting.resting = true;
+        assert_eq!(wildlife_desired_pose(&resting), WildlifePose::Rest);
+        assert_eq!(wildlife_pose_frame(&resting, WildlifePose::Rest), 0);
+
+        let hunting = wildlife_input(Species::Wolf, FaunaState::Hunting, false, 40.0);
+        assert_eq!(wildlife_desired_pose(&hunting), WildlifePose::Stalk);
+        assert_eq!(wildlife_pose_frame(&hunting, WildlifePose::Stalk), 0);
+
+        let fleeing = wildlife_input(Species::Hare, FaunaState::Fleeing, false, 10.0);
+        assert_eq!(wildlife_desired_pose(&fleeing), WildlifePose::Alert);
+
+        let aerial = wildlife_input(Species::Eagle, FaunaState::Hunting, true, 40.0);
+        assert_eq!(wildlife_desired_pose(&aerial), WildlifePose::Soar);
+
+        let young_follow = wildlife_input(Species::Deer, FaunaState::Herding, true, 6.0);
+        assert!(young_follow.juvenile());
+        assert_eq!(wildlife_desired_pose(&young_follow), WildlifePose::Follow);
+    }
+
+    #[test]
+    fn wildlife_stabilizer_holds_alert_graze_and_walk_run_transitions() {
+        let mut stab = WildlifePoseStabilizer::new();
+        let (pose, ghost) = stab.resolve(7, WildlifePose::Graze, 0.0);
+        assert_eq!(pose, WildlifePose::Graze);
+        assert!(ghost.is_none());
+
+        // A single-tick alert blip must not switch the pose.
+        assert_eq!(stab.resolve(7, WildlifePose::Alert, 0.10).0, WildlifePose::Graze);
+        assert_eq!(stab.resolve(7, WildlifePose::Graze, 0.16).0, WildlifePose::Graze);
+
+        // A sustained alert switches after the hold, with a cross-fade ghost.
+        assert_eq!(stab.resolve(7, WildlifePose::Alert, 0.60).0, WildlifePose::Graze);
+        let (pose, ghost) = stab.resolve(7, WildlifePose::Alert, 1.03);
+        assert_eq!(pose, WildlifePose::Alert);
+        let (old, alpha) = ghost.expect("alert switch must cross-fade");
+        assert_eq!(old, WildlifePose::Graze);
+        assert!(alpha > 0.0 && alpha <= 1.0);
+        assert_eq!(stab.resolve(7, WildlifePose::Alert, 1.2), (WildlifePose::Alert, None));
+
+        // Walk <-> run uses its own shorter hold, never a one-frame flicker.
+        let mut run = WildlifePoseStabilizer::new();
+        assert_eq!(run.resolve(9, WildlifePose::Follow, 0.0).0, WildlifePose::Follow);
+        assert_eq!(run.resolve(9, WildlifePose::Run, 0.08).0, WildlifePose::Follow);
+        assert_eq!(run.resolve(9, WildlifePose::Run, 0.29).0, WildlifePose::Run);
+        assert_eq!(run.resolve(9, WildlifePose::Follow, 0.30).0, WildlifePose::Run);
+        assert_eq!(run.resolve(9, WildlifePose::Follow, 0.55).0, WildlifePose::Follow);
+    }
+
+    #[test]
+    fn young_scale_uses_species_maturity_not_a_fixed_window() {
+        let hare_young = wildlife_age_scale(Species::Hare, 4.0);
+        let bear_young = wildlife_age_scale(Species::Bear, 4.0);
+        assert!(
+            hare_young > bear_young,
+            "a 4-day hare must be closer to adult than a 4-day bear"
+        );
+        assert!(wildlife_age_scale(Species::Bear, 0.0) < 0.2);
+        assert!((wildlife_age_scale(Species::Deer, 40.0) - 1.0).abs() < 1e-4);
+        assert_eq!(
+            wildlife_age_scale(Species::Deer, f32::NAN),
+            wildlife_age_scale(Species::Deer, 0.0)
+        );
+    }
+
+    #[test]
+    fn herd_render_spacing_is_deterministic_and_bounded() {
+        let placed = [(42u32, 1u64, 10.0f32, 10.0f32)];
+        let a = herd_render_offset(2, 42, Species::Deer, 10.0, 10.0, &placed);
+        let b = herd_render_offset(2, 42, Species::Deer, 10.0, 10.0, &placed);
+        assert_eq!(a, b);
+        assert!(a.0.hypot(a.1) > 0.2, "stacked herd members must separate");
+        assert!(a.0.abs() <= 0.55 && a.1.abs() <= 0.55);
+
+        let other_herd = herd_render_offset(2, 43, Species::Deer, 10.0, 10.0, &placed);
+        assert_eq!(other_herd, (0.0, 0.0));
+        let solitary = herd_render_offset(2, 0, Species::Deer, 10.0, 10.0, &placed);
+        assert_eq!(solitary, (0.0, 0.0));
+        let far = herd_render_offset(2, 42, Species::Deer, 40.0, 10.0, &placed);
+        assert_eq!(far, (0.0, 0.0));
     }
 }
