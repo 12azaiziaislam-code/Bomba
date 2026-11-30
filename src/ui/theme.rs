@@ -381,6 +381,228 @@ pub fn panel_frame() -> egui::Frame {
         .inner_margin(Margin::symmetric(12, 10))
 }
 
+// ---------------------------------------------------------------------------
+// Nine-slice panel frame
+// ---------------------------------------------------------------------------
+//
+// A 3x3 procedural texture: four 4 px corners, four stretchable edges and a
+// transparent centre. Panels keep their cheap flat fill, then this frame is
+// painted over the outer 4 px with a 1 px highlight/dark bevel. Corners are
+// never scaled, so the frame stays crisp from a 190 px inspector rail to a
+// 1280 px dashboard. If the texture cannot be created (a headless context or a
+// future renderer without texture support), callers fall back to the original
+// flat Frame with its 1 px stroke.
+
+pub const NINE_SLICE_CELL_PX: usize = 4;
+pub const NINE_SLICE_TEXTURE_PX: usize = NINE_SLICE_CELL_PX * 3;
+pub const NINE_SLICE_BORDER: f32 = NINE_SLICE_CELL_PX as f32;
+
+fn nine_slice_texture_id() -> egui::Id {
+    egui::Id::new("genesis_theme_nine_slice_frame_v1")
+}
+
+fn nine_slice_image() -> egui::ColorImage {
+    let n = NINE_SLICE_TEXTURE_PX;
+    let mut pixels = vec![0u8; n * n * 4];
+    let mut put = |x: usize, y: usize, c: Color32| {
+        let i = (y * n + x) * 4;
+        pixels[i] = c.r();
+        pixels[i + 1] = c.g();
+        pixels[i + 2] = c.b();
+        pixels[i + 3] = c.a();
+    };
+
+    // Outer bevel: lit top/left, dark bottom/right. The second pixel carries a
+    // quieter inner line so the frame still reads on very dark panels.
+    for i in 0..n {
+        put(i, 0, STROKE_HI);
+        put(0, i, STROKE);
+        put(i, n - 1, BG_INSET);
+        put(n - 1, i, BG_INSET);
+    }
+    for i in 1..4 {
+        put(i, 1, BG_CARD_HI);
+        put(1, i, BG_CARD_HI);
+        put(i, n - 2, STROKE_DIM);
+        put(n - 2, i, STROKE_DIM);
+    }
+    // Tiny corner brackets make the 4 px corners read as deliberate pixel art
+    // instead of a generic rounded rectangle.
+    put(1, 1, STROKE_HI);
+    put(NINE_SLICE_CELL_PX + 1, 1, STROKE);
+    put(1, NINE_SLICE_CELL_PX + 1, STROKE);
+    put(n - 2, n - 2, BG_INSET);
+
+    egui::ColorImage::from_rgba_unmultiplied([n, n], &pixels)
+}
+
+/// Cached 12x12 frame texture. `None` means the caller must use the flat
+/// fallback; this keeps card drawing safe on contexts where texture upload is
+/// unavailable.
+pub fn nine_slice_texture(ctx: &egui::Context) -> Option<TextureHandle> {
+    let id = nine_slice_texture_id();
+    if let Some(handle) = ctx.data_mut(|d| d.get_temp::<TextureHandle>(id)) {
+        return Some(handle);
+    }
+    let handle = ctx.load_texture(
+        "theme_nine_slice_frame",
+        nine_slice_image(),
+        egui::TextureOptions::NEAREST,
+    );
+    ctx.data_mut(|d| d.insert_temp(id, handle.clone()));
+    Some(handle)
+}
+
+/// UV rectangles for the nine source cells, row-major. A quarter-texel inset
+/// prevents NEAREST sampling from bleeding a neighbouring cell at high DPI.
+pub fn nine_slice_uv_cells(cell_px: usize, texture_px: usize) -> [[egui::Rect; 3]; 3] {
+    let cell = cell_px.max(1) as f32;
+    let tex = texture_px.max(cell_px.max(1) * 3) as f32;
+    let inset = 0.25_f32.min(cell * 0.10);
+    let mut cells = [[egui::Rect::NOTHING; 3]; 3];
+    for row in 0..3 {
+        for col in 0..3 {
+            let x0 = col as f32 * cell;
+            let y0 = row as f32 * cell;
+            cells[row][col] = egui::Rect::from_min_max(
+                egui::pos2((x0 + inset) / tex, (y0 + inset) / tex),
+                egui::pos2((x0 + cell - inset) / tex, (y0 + cell - inset) / tex),
+            );
+        }
+    }
+    cells
+}
+
+/// Destination rectangles for a panel `rect`. The border is clamped to half the
+/// shorter side so degenerate or very small panels never produce overlapping
+/// quads or negative-size rectangles.
+pub fn nine_slice_dest_cells(rect: egui::Rect, border: f32) -> [[egui::Rect; 3]; 3] {
+    let w = rect.width().max(0.0);
+    let h = rect.height().max(0.0);
+    let b = if border.is_finite() {
+        border.max(0.0).min(w * 0.5).min(h * 0.5)
+    } else {
+        0.0
+    };
+    let xs = [rect.left(), rect.left() + b, rect.right() - b, rect.right()];
+    let ys = [rect.top(), rect.top() + b, rect.bottom() - b, rect.bottom()];
+    let mut cells = [[egui::Rect::NOTHING; 3]; 3];
+    for row in 0..3 {
+        for col in 0..3 {
+            cells[row][col] = egui::Rect::from_min_max(
+                egui::pos2(xs[col], ys[row]),
+                egui::pos2(xs[col + 1], ys[row + 1]),
+            );
+        }
+    }
+    cells
+}
+
+fn nine_slice_mesh(
+    rect: egui::Rect,
+    border: f32,
+    texture: &TextureHandle,
+    tint: Color32,
+) -> egui::Mesh {
+    let uvs = nine_slice_uv_cells(NINE_SLICE_CELL_PX, NINE_SLICE_TEXTURE_PX);
+    let dst = nine_slice_dest_cells(rect, border);
+    let mut mesh = egui::Mesh::default();
+    mesh.texture_id = texture.id();
+    for row in 0..3 {
+        for col in 0..3 {
+            let cell = dst[row][col];
+            if cell.width() > 0.0 && cell.height() > 0.0 {
+                mesh.add_rect_with_uv(cell, uvs[row][col], tint);
+            }
+        }
+    }
+    mesh
+}
+
+/// Paint the cached 9-slice over an already-filled panel. Returns `false` when
+/// no texture is available, which is the explicit flat-frame fallback signal.
+pub fn paint_nine_slice(
+    painter: &egui::Painter,
+    rect: egui::Rect,
+    border: f32,
+    texture: Option<&TextureHandle>,
+    tint: Color32,
+) -> bool {
+    let Some(texture) = texture else {
+        return false;
+    };
+    let mesh = nine_slice_mesh(rect, border, texture, tint);
+    if mesh.is_empty() {
+        return false;
+    }
+    painter.add(egui::Shape::mesh(mesh));
+    true
+}
+
+/// Shared framed-surface implementation for cards and key panels. The body is
+/// filled and laid out exactly like the old flat Frame; when the procedural
+/// frame texture is ready, its bevel is painted over the outer 4 px afterwards
+/// (inside the regular 7-12 px content margin, so text is never covered).
+fn framed_surface<R>(
+    ui: &mut Ui,
+    fill: Color32,
+    accent: Option<Color32>,
+    margin: Margin,
+    add: impl FnOnce(&mut Ui) -> R,
+) -> egui::InnerResponse<R> {
+    let texture = nine_slice_texture(ui.ctx());
+    let mut frame = egui::Frame::NONE
+        .fill(fill)
+        .corner_radius(egui::CornerRadius::same(RADIUS_LG))
+        .inner_margin(margin);
+    if texture.is_none() {
+        // The pre-9-slice frame, kept bit-for-bit as the fallback.
+        frame = frame.stroke(Stroke::new(1.0, STROKE_DIM));
+    }
+    let response = frame.show(ui, add);
+    if let Some(texture) = texture.as_ref() {
+        let rect = response.response.rect;
+        paint_nine_slice(ui.painter(), rect, NINE_SLICE_BORDER, Some(texture), Color32::WHITE);
+        if let Some(accent) = accent {
+            // Per-accent corner ticks: the shared texture stays neutral, while
+            // every card keeps its semantic colour without a texture per hue.
+            let p = ui.painter();
+            p.line_segment(
+                [
+                    rect.left_top() + Vec2::new(2.0, 1.5),
+                    rect.left_top() + Vec2::new(10.0, 1.5),
+                ],
+                Stroke::new(1.0, accent.gamma_multiply(0.85)),
+            );
+            p.line_segment(
+                [
+                    rect.left_top() + Vec2::new(1.5, 2.0),
+                    rect.left_top() + Vec2::new(1.5, 9.0),
+                ],
+                Stroke::new(1.0, accent.gamma_multiply(0.70)),
+            );
+        }
+    }
+    response
+}
+
+/// A section card with an accent header, uniform 4 px-grid padding and the
+/// shared 9-slice bevel. This is the canonical panel used by inspectors and
+/// dashboards; `section_card` remains as the heading-style variant.
+pub fn card<R>(
+    ui: &mut Ui,
+    accent: Color32,
+    title: &str,
+    add: impl FnOnce(&mut Ui) -> R,
+) -> R {
+    framed_surface(ui, BG_CARD, Some(accent), Margin::symmetric(10, 7), |ui| {
+        ui.set_width(ui.available_width());
+        section_header_accent(ui, title, accent);
+        add(ui)
+    })
+    .inner
+}
+
 /// A pixel-art dashboard section label: accent notch, tracked capitals and a
 /// fading rule. It is painted (rather than assembled from labels) so every
 /// header has identical height even at different DPI scales.
@@ -564,12 +786,12 @@ pub fn section_card<R>(
     accent: Color32,
     add_contents: impl FnOnce(&mut Ui) -> R,
 ) -> egui::InnerResponse<R> {
-    egui::Frame::NONE
-        .fill(BG_CARD)
-        .stroke(Stroke::new(1.0, STROKE_DIM))
-        .corner_radius(egui::CornerRadius::same(RADIUS_LG))
-        .inner_margin(Margin::same(SPACE_3 as i8))
-        .show(ui, |ui| {
+    framed_surface(
+        ui,
+        BG_CARD,
+        Some(accent),
+        Margin::same(SPACE_3 as i8),
+        |ui| {
             ui.set_width(ui.available_width());
             let (rule, _) =
                 ui.allocate_exact_size(Vec2::new(ui.available_width(), 2.0), Sense::hover());
@@ -595,7 +817,8 @@ pub fn section_card<R>(
             });
             ui.add_space(SPACE_1);
             add_contents(ui)
-        })
+        },
+    )
 }
 
 /// Pill-shaped metadata chip. Same visual language as `badge` but with roomier
@@ -1056,6 +1279,128 @@ mod tests {
                 + 0.7152 * color.g() as f32
                 + 0.0722 * color.b() as f32;
             assert!(lum > 90.0, "clade colour too dark for the HUD: {color:?}");
+        }
+    }
+
+    #[test]
+    fn nine_slice_uv_cells_are_ordered_and_do_not_bleed() {
+        let cells = nine_slice_uv_cells(NINE_SLICE_CELL_PX, NINE_SLICE_TEXTURE_PX);
+        let px = NINE_SLICE_TEXTURE_PX as f32;
+        for row in 0..3 {
+            for col in 0..3 {
+                let uv = cells[row][col];
+                let x0 = col as f32 * NINE_SLICE_CELL_PX as f32;
+                let y0 = row as f32 * NINE_SLICE_CELL_PX as f32;
+                assert!(uv.min.x * px >= x0);
+                assert!(uv.min.y * px >= y0);
+                assert!(uv.max.x * px <= x0 + NINE_SLICE_CELL_PX as f32);
+                assert!(uv.max.y * px <= y0 + NINE_SLICE_CELL_PX as f32);
+                assert!(uv.width() > 0.0 && uv.height() > 0.0);
+                if col < 2 {
+                    assert!(uv.max.x <= cells[row][col + 1].min.x);
+                }
+                if row < 2 {
+                    assert!(uv.max.y <= cells[row + 1][col].min.y);
+                }
+            }
+        }
+        // The four corners address the four texture corners, not the centre.
+        assert!(cells[0][0].min.x < 0.25 && cells[0][0].min.y < 0.25);
+        assert!(cells[2][2].max.x > 0.75 && cells[2][2].max.y > 0.75);
+
+        // The stretchable centre cell is fully transparent: the frame is a
+        // border overlay and must never tint text or content.
+        let image = nine_slice_image();
+        let n = NINE_SLICE_TEXTURE_PX;
+        for y in NINE_SLICE_CELL_PX..NINE_SLICE_CELL_PX * 2 {
+            for x in NINE_SLICE_CELL_PX..NINE_SLICE_CELL_PX * 2 {
+                assert_eq!(image.pixels[y * n + x].a(), 0, "centre pixel ({x},{y}) is opaque");
+            }
+        }
+        assert!(image.pixels[0].a() > 0);
+        assert!(image.pixels[(n - 1) * n + (n - 1)].a() > 0);
+    }
+
+    #[test]
+    fn nine_slice_destination_keeps_corners_and_fits_1024_1280() {
+        for width in [190.0_f32, 1024.0, 1280.0] {
+            for height in [48.0_f32, 240.0, 720.0] {
+                let rect = egui::Rect::from_min_size(egui::pos2(13.0, 7.0), Vec2::new(width, height));
+                let cells = nine_slice_dest_cells(rect, NINE_SLICE_BORDER);
+                for row in 0..3 {
+                    for col in 0..3 {
+                        let c = cells[row][col];
+                        assert!(rect.contains_rect(c), "cell {row}/{col} escapes {rect:?}");
+                        if col < 2 {
+                            assert!((c.right() - cells[row][col + 1].left()).abs() < 1e-4);
+                        }
+                        if row < 2 {
+                            assert!((c.bottom() - cells[row + 1][col].top()).abs() < 1e-4);
+                        }
+                    }
+                }
+                assert!((cells[0][0].width() - NINE_SLICE_BORDER).abs() < 1e-4);
+                assert!((cells[2][2].height() - NINE_SLICE_BORDER).abs() < 1e-4);
+                // The stretchable middle is never negative, even on a tiny chip.
+                assert!(cells[1][1].width() >= 0.0 && cells[1][1].height() >= 0.0);
+            }
+        }
+
+        // Degenerate panels clamp the border instead of folding rectangles.
+        let tiny = egui::Rect::from_min_size(egui::Pos2::ZERO, Vec2::splat(3.0));
+        let cells = nine_slice_dest_cells(tiny, NINE_SLICE_BORDER);
+        assert!(cells[1][1].width() == 0.0);
+        assert!(!cells[0][0].width().is_nan());
+        let nan = nine_slice_dest_cells(tiny, f32::NAN);
+        assert_eq!(nan[0][0].width(), 0.0);
+        assert!(nan[2][2].right().is_finite());
+    }
+
+    #[test]
+    fn nine_slice_frame_falls_back_to_flat_when_texture_is_missing() {
+        egui::__run_test_ui(|ui| {
+            let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(320.0, 90.0));
+            assert!(!paint_nine_slice(ui.painter(), rect, NINE_SLICE_BORDER, None, Color32::WHITE));
+            // A real context uploads the cached texture; painting then succeeds.
+            let texture = nine_slice_texture(ui.ctx()).expect("test context supports textures");
+            assert!(paint_nine_slice(
+                ui.painter(),
+                rect,
+                NINE_SLICE_BORDER,
+                Some(&texture),
+                Color32::WHITE
+            ));
+            assert!(nine_slice_texture(ui.ctx()).is_some());
+        });
+    }
+
+    #[test]
+    fn framed_card_layout_never_overflows_1024_or_1280() {
+        for width in [1024.0_f32, 1280.0] {
+            egui::__run_test_ui(|ui| {
+                ui.allocate_ui_with_layout(
+                    Vec2::new(width, 320.0),
+                    egui::Layout::top_down(Align::Min),
+                    |ui| {
+                        ui.set_width(width);
+                        let response = framed_surface(
+                            ui,
+                            BG_CARD,
+                            Some(CYAN),
+                            Margin::symmetric(10, 7),
+                            |ui| {
+                                ui.set_width(ui.available_width());
+                                ui.label(RichText::new("responsive card").size(FONT_BODY));
+                            },
+                        );
+                        assert!(response.response.rect.width() <= width + 0.5);
+                        assert!(response.response.rect.height() > 0.0);
+                        // 4 px bevel + 10 px inner margin always leaves real
+                        // content width; the same holds at the 190 px rail.
+                        assert!(response.response.rect.width() > 2.0 * NINE_SLICE_BORDER);
+                    },
+                );
+            });
         }
     }
 

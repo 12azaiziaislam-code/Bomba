@@ -677,19 +677,10 @@ pub fn portrait_header(ui: &mut Ui, portrait: &Portrait<'_>, anim_time: f32) {
     );
 }
 
-/// A section card with an accent header and consistent inner spacing.
+/// A section card with an accent header and consistent inner spacing. Delegates
+/// to the shared 9-slice panel frame so inspectors and dashboards cannot drift.
 pub fn card<R>(ui: &mut Ui, accent: Color32, title: &str, add: impl FnOnce(&mut Ui) -> R) -> R {
-    egui::Frame::NONE
-        .fill(theme::BG_CARD)
-        .stroke(Stroke::new(1.0, theme::STROKE_DIM))
-        .corner_radius(CornerRadius::same(6))
-        .inner_margin(Margin::symmetric(10, 7))
-        .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            theme::section_header_accent(ui, title, accent);
-            add(ui)
-        })
-        .inner
+    theme::card(ui, accent, title, add)
 }
 
 /// Compact decision-trace card for the selected citizen.

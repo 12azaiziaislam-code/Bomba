@@ -2,7 +2,7 @@ use crate::sim::beings::{walk_frame_from_phase, BeingsWorld};
 use crate::ui::actor_anim::{citizen_pose, facing4, CitizenAnimInput};
 use crate::sim::civilization::{
     Building, BuildingKind, CitizenRole, CivilizationSystem, CultureStyle, FurnitureKind,
-    IndoorActivity, PublicEventKind, Room, TechEra, Tribe,
+    IndoorActivity, PublicEventKind, Room, RoomKind, TechEra, Tribe,
 };
 use crate::sim::courtship::{
     dance_lean, dance_orbit, heart_pulse, seed_unit, BirthFlash, CourtingPair, CourtshipPose,
@@ -29,8 +29,9 @@ use crate::ui::outfit_variants::{
     ClimateBand, DisasterOverlay, OutfitEnvironment, OutfitStabilizer, Season,
 };
 use crate::ui::pixel_sprites::{
-    variant_hash, BuildingMaterial, BuildingOverlay, BuildingStage, GroundDetail, ReactionEmote,
-    SpriteAtlas, SpriteFrame, WealthTier, HUMAN_HEAD_SHAPES, HUMAN_WALK_FRAMES,
+    ruin_variant_for_seed, variant_hash, BuildingMaterial, BuildingOverlay, BuildingStage,
+    GroundDetail, ReactionEmote, SpriteAtlas, SpriteFrame, WealthTier, HUMAN_HEAD_SHAPES,
+    HUMAN_WALK_FRAMES,
 };
 use crate::ui::space_icons::{SpaceIcon, SpaceIconAtlas};
 use eframe::egui::{self, Color32, Pos2, Rect, Stroke, Vec2};
@@ -60,7 +61,7 @@ const MAX_INTERIOR_OCCUPANTS: usize = 48;
 const BUILDING_ROOF_TEXTURE_ZOOM: f32 = 5.6;
 const BUILDING_CHIMNEY_ZOOM: f32 = 6.0;
 const BUILDING_WINDOW_ZOOM: f32 = 7.5;
-const MAX_BUILDING_OVERLAY_DRAWS: usize = 38;
+const MAX_BUILDING_OVERLAY_DRAWS: usize = 50;
 const VOLUME_BUILDING_KINDS: [BuildingKind; 8] = [
     BuildingKind::Hut,
     BuildingKind::House,
@@ -2338,6 +2339,375 @@ fn draw_interior_walls(
     );
 }
 
+/// Floor treatment per room. Pure drawing: planks, checker tiles, furrows or
+/// hazard grids make a sleeping room, kitchen, field and launch bay legible
+/// before the furniture is inspected. Geometry stays inside `rr` and scales
+/// with zoom; a handful of bounded lines per room keeps the cutaway cheap.
+fn draw_room_floor_detail(
+    painter: &egui::Painter,
+    rr: Rect,
+    kind: RoomKind,
+    zoom: f32,
+    seed: u32,
+) {
+    let line = Stroke::new(
+        (zoom * 0.010).clamp(0.5, 1.2),
+        Color32::from_rgba_unmultiplied(28, 24, 20, 70),
+    );
+    let bright = Stroke::new(
+        (zoom * 0.008).clamp(0.4, 0.9),
+        Color32::from_rgba_unmultiplied(250, 242, 218, 38),
+    );
+    let plank_rows = 5;
+    match kind {
+        RoomKind::Sleeping | RoomKind::Common | RoomKind::Meeting | RoomKind::HearthRoom => {
+            for k in 1..plank_rows {
+                let y = rr.top() + rr.height() * k as f32 / plank_rows as f32;
+                painter.line_segment(
+                    [Pos2::new(rr.left() + 1.0, y), Pos2::new(rr.right() - 1.0, y)],
+                    line,
+                );
+            }
+            // A soft rug anchors the social rooms.
+            if matches!(kind, RoomKind::Common | RoomKind::Meeting | RoomKind::HearthRoom) {
+                let rug = Rect::from_center_size(
+                    Pos2::new(rr.center().x, rr.top() + rr.height() * 0.66),
+                    Vec2::new(rr.width() * 0.40, rr.height() * 0.26),
+                );
+                painter.rect_filled(rug, 4.0, Color32::from_rgba_unmultiplied(154, 108, 92, 95));
+                painter.rect_stroke(
+                    rug,
+                    4.0,
+                    Stroke::new((zoom * 0.012).clamp(0.5, 1.0), Color32::from_rgba_unmultiplied(238, 210, 158, 100)),
+                    egui::StrokeKind::Inside,
+                );
+            }
+        }
+        RoomKind::Kitchen | RoomKind::Stall => {
+            let cells = 4;
+            for row in 0..cells {
+                for col in 0..cells {
+                    if (row + col) % 2 != 0 {
+                        continue;
+                    }
+                    let x = rr.left() + rr.width() * col as f32 / cells as f32;
+                    let y = rr.top() + rr.height() * row as f32 / cells as f32;
+                    painter.rect_filled(
+                        Rect::from_min_size(
+                            Pos2::new(x, y),
+                            Vec2::new(rr.width() / cells as f32, rr.height() / cells as f32),
+                        ),
+                        0.0,
+                        Color32::from_rgba_unmultiplied(248, 236, 206, 26),
+                    );
+                }
+            }
+            painter.line_segment(
+                [Pos2::new(rr.left() + 1.0, rr.center().y), Pos2::new(rr.right() - 1.0, rr.center().y)],
+                bright,
+            );
+        }
+        RoomKind::WorkshopFloor | RoomKind::Storage | RoomKind::LaunchPad => {
+            for k in 1..4 {
+                let x = rr.left() + rr.width() * k as f32 / 4.0;
+                painter.line_segment(
+                    [Pos2::new(x, rr.top() + 1.0), Pos2::new(x, rr.bottom() - 1.0)],
+                    line,
+                );
+            }
+            for k in 1..3 {
+                let y = rr.top() + rr.height() * k as f32 / 3.0;
+                painter.line_segment(
+                    [Pos2::new(rr.left() + 1.0, y), Pos2::new(rr.right() - 1.0, y)],
+                    line,
+                );
+            }
+        }
+        RoomKind::Ward | RoomKind::Apothecary | RoomKind::ControlRoom => {
+            for k in 1..5 {
+                let x = rr.left() + rr.width() * k as f32 / 5.0;
+                painter.line_segment(
+                    [Pos2::new(x, rr.top() + 1.0), Pos2::new(x, rr.bottom() - 1.0)],
+                    bright,
+                );
+            }
+            painter.line_segment(
+                [Pos2::new(rr.left() + 1.0, rr.center().y), Pos2::new(rr.right() - 1.0, rr.center().y)],
+                line,
+            );
+        }
+        RoomKind::Field => {
+            for k in 0..4 {
+                let y = rr.top() + rr.height() * (0.22 + k as f32 * 0.20);
+                painter.line_segment(
+                    [Pos2::new(rr.left() + 2.0, y), Pos2::new(rr.right() - 2.0, y)],
+                    Stroke::new((zoom * 0.012).clamp(0.5, 1.1), Color32::from_rgba_unmultiplied(64, 96, 48, 120)),
+                );
+            }
+            // Deterministic crop tufts avoid a striped-carpet read.
+            let h = variant_hash(seed as u64 | 1);
+            for k in 0..3 {
+                let x = rr.left() + rr.width() * (0.16 + 0.28 * k as f32);
+                let y = rr.top() + rr.height() * (0.30 + ((h >> (k * 4)) & 3) as f32 * 0.14);
+                painter.line_segment(
+                    [Pos2::new(x, y), Pos2::new(x, y - rr.height() * 0.08)],
+                    Stroke::new((zoom * 0.012).clamp(0.5, 1.0), Color32::from_rgba_unmultiplied(150, 196, 96, 150)),
+                );
+            }
+        }
+        RoomKind::Study | RoomKind::Classroom | RoomKind::Scriptorium => {
+            for k in 1..4 {
+                let y = rr.top() + rr.height() * k as f32 / 4.0;
+                painter.line_segment(
+                    [Pos2::new(rr.left() + 1.0, y), Pos2::new(rr.right() - 1.0, y)],
+                    line,
+                );
+            }
+            painter.line_segment(
+                [Pos2::new(rr.left() + 2.0, rr.top() + rr.height() * 0.18), Pos2::new(rr.right() - 2.0, rr.top() + rr.height() * 0.18)],
+                bright,
+            );
+        }
+    }
+}
+
+/// Wall-mounted fixtures that name a room at a glance without adding any
+/// simulation state: pots in a kitchen, book spines in a study, a pegboard on
+/// the workshop floor, crates in storage, screens in a control room, and so on.
+fn draw_room_fixture(
+    painter: &egui::Painter,
+    rr: Rect,
+    kind: RoomKind,
+    zoom: f32,
+    seed: u32,
+) -> usize {
+    let u = (zoom * 0.020).clamp(1.0, 5.0);
+    let anchor = Pos2::new(
+        rr.right() - rr.width() * 0.17,
+        rr.top() + rr.height() * 0.20,
+    );
+    let mut draws = 0usize;
+    match kind {
+        RoomKind::Kitchen => {
+            painter.line_segment(
+                [Pos2::new(anchor.x - u * 3.0, anchor.y), Pos2::new(anchor.x + u * 3.0, anchor.y)],
+                Stroke::new(u * 0.45, Color32::from_rgb(86, 62, 40)),
+            );
+            draws += 1;
+            for k in 0..2 {
+                painter.circle_filled(
+                    Pos2::new(anchor.x - u * 1.6 + k as f32 * u * 2.2, anchor.y + u * 1.1),
+                    u * 0.65,
+                    Color32::from_rgb(62, 58, 54),
+                );
+                draws += 1;
+            }
+        }
+        RoomKind::Study | RoomKind::Classroom | RoomKind::Scriptorium => {
+            let shelf = Rect::from_center_size(
+                anchor,
+                Vec2::new(u * 5.4, u * 2.4),
+            );
+            painter.rect_filled(shelf, 0.5, Color32::from_rgb(104, 72, 42));
+            draws += 1;
+            painter.line_segment(
+                [Pos2::new(shelf.left() + 0.5, shelf.center().y), Pos2::new(shelf.right() - 0.5, shelf.center().y)],
+                Stroke::new(u * 0.35, Color32::from_rgb(58, 40, 24)),
+            );
+            draws += 1;
+            for k in 0..4 {
+                let col = match k % 3 {
+                    0 => Color32::from_rgb(88, 138, 214),
+                    1 => Color32::from_rgb(214, 180, 98),
+                    _ => Color32::from_rgb(154, 96, 84),
+                };
+                painter.rect_filled(
+                    Rect::from_min_size(
+                        Pos2::new(shelf.left() + u * (0.6 + k as f32 * 1.2), shelf.top() + u * 0.4),
+                        Vec2::new(u * 0.65, u * 0.9),
+                    ),
+                    0.0,
+                    col,
+                );
+                draws += 1;
+            }
+        }
+        RoomKind::WorkshopFloor => {
+            let board = Rect::from_center_size(anchor, Vec2::new(u * 5.0, u * 2.2));
+            painter.rect_filled(board, 0.5, Color32::from_rgb(120, 94, 58));
+            draws += 1;
+            for k in 0..3 {
+                let x = board.left() + u * (1.0 + k as f32 * 1.4);
+                painter.line_segment(
+                    [Pos2::new(x, board.top() + u * 0.4), Pos2::new(x, board.bottom() - u * 0.4)],
+                    Stroke::new(u * 0.35, Color32::from_rgb(186, 192, 200)),
+                );
+                draws += 1;
+            }
+        }
+        RoomKind::Storage => {
+            for k in 0..2 {
+                let box_rect = Rect::from_min_size(
+                    Pos2::new(anchor.x - u * 2.8 + k as f32 * u * 1.7, anchor.y - u * (0.4 + k as f32 * 0.6)),
+                    Vec2::splat(u * 1.5),
+                );
+                painter.rect_filled(box_rect, 0.5, Color32::from_rgb(146, 112, 70));
+                draws += 1;
+                painter.rect_stroke(
+                    box_rect,
+                    0.5,
+                    Stroke::new(u * 0.25, Color32::from_rgb(82, 58, 34)),
+                    egui::StrokeKind::Inside,
+                );
+                draws += 1;
+            }
+        }
+        RoomKind::Ward | RoomKind::Apothecary => {
+            let cross = Pos2::new(anchor.x, anchor.y);
+            painter.line_segment(
+                [Pos2::new(cross.x - u * 1.4, cross.y), Pos2::new(cross.x + u * 1.4, cross.y)],
+                Stroke::new(u * 0.9, Color32::from_rgb(220, 84, 88)),
+            );
+            draws += 1;
+            painter.line_segment(
+                [Pos2::new(cross.x, cross.y - u * 1.4), Pos2::new(cross.x, cross.y + u * 1.4)],
+                Stroke::new(u * 0.9, Color32::from_rgb(220, 84, 88)),
+            );
+            draws += 1;
+            if kind == RoomKind::Apothecary {
+                for k in 0..3 {
+                    painter.circle_filled(
+                        Pos2::new(anchor.x - u * 3.2 + k as f32 * u * 1.2, anchor.y + u * 1.8),
+                        u * 0.45,
+                        Color32::from_rgb(112, 192, 112),
+                    );
+                    draws += 1;
+                }
+            }
+        }
+        RoomKind::Stall => {
+            for k in 0..4 {
+                let col = if k % 2 == 0 {
+                    Color32::from_rgb(226, 94, 72)
+                } else {
+                    Color32::from_rgb(242, 230, 186)
+                };
+                painter.rect_filled(
+                    Rect::from_min_size(
+                        Pos2::new(anchor.x - u * 3.2 + k as f32 * u * 1.6, anchor.y),
+                        Vec2::new(u * 1.55, u * 0.8),
+                    ),
+                    0.0,
+                    col,
+                );
+                draws += 1;
+            }
+        }
+        RoomKind::Meeting | RoomKind::Common | RoomKind::HearthRoom => {
+            let board = Rect::from_center_size(anchor, Vec2::new(u * 4.4, u * 2.2));
+            painter.rect_filled(board, 0.5, Color32::from_rgb(168, 136, 92));
+            draws += 1;
+            painter.rect_stroke(
+                board,
+                0.5,
+                Stroke::new(u * 0.3, Color32::from_rgb(94, 68, 40)),
+                egui::StrokeKind::Inside,
+            );
+            draws += 1;
+            painter.rect_filled(
+                Rect::from_min_size(
+                    Pos2::new(board.left() + u * 0.7, board.top() + u * 0.6),
+                    Vec2::new(u * 1.4, u * 0.8),
+                ),
+                0.0,
+                Color32::from_rgb(232, 220, 190),
+            );
+            draws += 1;
+        }
+        RoomKind::LaunchPad | RoomKind::ControlRoom => {
+            let screen = Rect::from_center_size(anchor, Vec2::new(u * 4.8, u * 2.2));
+            painter.rect_filled(screen, 0.5, Color32::from_rgb(38, 56, 66));
+            draws += 1;
+            painter.rect_stroke(
+                screen,
+                0.5,
+                Stroke::new(u * 0.3, Color32::from_rgb(128, 168, 184)),
+                egui::StrokeKind::Inside,
+            );
+            draws += 1;
+            for k in 0..3 {
+                let y = screen.top() + u * (0.55 + k as f32 * 0.55);
+                painter.line_segment(
+                    [Pos2::new(screen.left() + u * 0.6, y), Pos2::new(screen.right() - u * 0.8, y)],
+                    Stroke::new(u * 0.25, if k == 1 { Color32::from_rgb(240, 168, 88) } else { Color32::from_rgb(112, 220, 224) }),
+                );
+                draws += 1;
+            }
+        }
+        RoomKind::Field => {
+            painter.rect_filled(
+                Rect::from_center_size(anchor, Vec2::new(u * 2.4, u * 1.8)),
+                0.5,
+                Color32::from_rgb(154, 124, 78),
+            );
+            draws += 1;
+            painter.line_segment(
+                [Pos2::new(anchor.x - u * 0.8, anchor.y + u * 0.9), Pos2::new(anchor.x - u * 0.8, anchor.y - u * 0.7)],
+                Stroke::new(u * 0.3, Color32::from_rgb(96, 72, 44)),
+            );
+            draws += 1;
+            for k in 0..3 {
+                let x = anchor.x - u * 0.8 + (k as f32 - 1.0) * u * 0.5;
+                painter.line_segment(
+                    [Pos2::new(x, anchor.y - u * 0.7), Pos2::new(x + (k as f32 - 1.0) * u * 0.5, anchor.y - u * 1.3)],
+                    Stroke::new(u * 0.25, Color32::from_rgb(154, 198, 92)),
+                );
+                draws += 1;
+            }
+        }
+        RoomKind::Sleeping => {
+            painter.rect_filled(
+                Rect::from_center_size(anchor, Vec2::new(u * 3.2, u * 1.8)),
+                0.5,
+                Color32::from_rgb(88, 76, 118),
+            );
+            draws += 1;
+            painter.circle_filled(
+                Pos2::new(anchor.x + u * 0.9, anchor.y),
+                u * 0.5,
+                Color32::from_rgb(238, 212, 138),
+            );
+            draws += 1;
+            let _ = seed;
+        }
+    }
+    draws
+}
+
+/// A tiny room caption at deep zoom. Labels are skipped on cramped rooms so
+/// they can never overpaint furniture or leak outside the cutaway.
+fn draw_room_caption(painter: &egui::Painter, rr: Rect, kind: RoomKind, zoom: f32) {
+    if zoom < 64.0 || rr.width() < 58.0 || rr.height() < 34.0 {
+        return;
+    }
+    let mut name = kind.name();
+    if rr.width() < 78.0 {
+        name = match kind {
+            RoomKind::WorkshopFloor => "Workshop",
+            RoomKind::Scriptorium => "Library",
+            RoomKind::ControlRoom => "Control",
+            RoomKind::HearthRoom => "Hearth",
+            _ => name,
+        };
+    }
+    let font = egui::FontId::proportional(8.5);
+    let pos = rr.left_top() + Vec2::new(3.0, 2.0);
+    let galley = painter.layout_no_wrap(name.to_owned(), font, Color32::from_rgb(238, 230, 210));
+    let bg = Rect::from_min_size(pos - Vec2::new(1.5, 0.5), galley.size() + Vec2::new(3.0, 2.0));
+    painter.rect_filled(bg, 1.0, Color32::from_rgba_unmultiplied(24, 21, 20, 155));
+    painter.galley(pos, galley, Color32::from_rgb(238, 230, 210));
+}
+
 // --- 2.5D building volumes --------------------------------------------------
 // The packed sprite is still the silhouette/outline layer. These helpers add a
 // deterministic roof + south/east facade on top of it so a building reads as a
@@ -2372,6 +2742,45 @@ fn lerp_pos(a: Pos2, b: Pos2, t: f32) -> Pos2 {
 #[inline]
 fn building_has_volume(kind: BuildingKind) -> bool {
     VOLUME_BUILDING_KINDS.contains(&kind)
+}
+
+/// Service buildings whose frontage should be recognisable at normal zoom.
+/// The silhouettes are attached to the facade (or the footprint for
+/// barn/launchpad), never to a separate floating prop.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum FacadeIdentity {
+    Home,
+    Workshop,
+    Market,
+    Lab,
+    Barn,
+    Launchpad,
+}
+
+fn facade_identity(kind: BuildingKind) -> Option<FacadeIdentity> {
+    match kind {
+        BuildingKind::House => Some(FacadeIdentity::Home),
+        BuildingKind::Workshop => Some(FacadeIdentity::Workshop),
+        BuildingKind::Market => Some(FacadeIdentity::Market),
+        BuildingKind::Lab => Some(FacadeIdentity::Lab),
+        BuildingKind::Barn => Some(FacadeIdentity::Barn),
+        BuildingKind::Launchpad => Some(FacadeIdentity::Launchpad),
+        _ => None,
+    }
+}
+
+/// Exact number of painter primitives emitted by the identity kits. The
+/// `building_draw_budget` model uses this so the debug guard stays honest.
+fn facade_identity_draw_count(kind: BuildingKind) -> usize {
+    match facade_identity(kind) {
+        Some(FacadeIdentity::Home) => 8,
+        Some(FacadeIdentity::Workshop) => 8,
+        Some(FacadeIdentity::Market) => 9,
+        Some(FacadeIdentity::Lab) => 6,
+        Some(FacadeIdentity::Barn) => 7,
+        Some(FacadeIdentity::Launchpad) => 6,
+        None => 0,
+    }
 }
 
 /// Per-building visual size in pixels. This is derived from the authoritative
@@ -2914,7 +3323,7 @@ fn building_draw_budget(
             images: 1,
         };
     }
-    let mut finish = 5; // door (3) + faction banner (2)
+    let mut finish = 5 + facade_identity_draw_count(kind); // door (3) + banner (2) + frontage kit
     if zoom >= BUILDING_CHIMNEY_ZOOM && matches!(kind, BuildingKind::House | BuildingKind::Workshop)
     {
         finish += 2; // two smoke puffs
@@ -3180,6 +3589,353 @@ fn draw_chimney_smoke(
         );
     }
     2
+}
+
+/// Facade frontage kits for the service buildings. These are silhouette-first
+/// marks (porch, hoist, pennants, airlock, barn bracing, pad beacon) so the six
+/// kinds read apart before the roof/volume details resolve.
+fn draw_volume_facade_identity(
+    painter: &egui::Painter,
+    volume: &BuildingVolume,
+    b: &Building,
+    identity: FacadeIdentity,
+) -> usize {
+    let style = &volume.style;
+    let facade = volume.facade();
+    let door = volume.door_rect(b);
+    let fh = facade.height().max(1.0);
+    let fx = facade.left();
+    let fw = facade.width().max(1.0);
+    let mut draws = 0usize;
+    match identity {
+        FacadeIdentity::Home => {
+            let cw = (door.width() * 2.1).min(fw * 0.55).max(4.0);
+            let canopy_top = (door.top() - fh * 0.18).max(facade.top() + 1.0);
+            let canopy =
+                Rect::from_center_size(Pos2::new(door.center().x, canopy_top), Vec2::new(cw, fh * 0.09));
+            painter.rect_filled(canopy, 0.0, rgb_color(style.roof_light));
+            draws += 1;
+            painter.rect_filled(
+                Rect::from_min_max(
+                    Pos2::new(canopy.left(), canopy.bottom() - 1.0),
+                    Pos2::new(canopy.right(), canopy.bottom()),
+                ),
+                0.0,
+                rgb_color(style.roof_shadow),
+            );
+            draws += 1;
+            for x in [canopy.left() + 1.0, canopy.right() - 1.0] {
+                painter.line_segment(
+                    [
+                        Pos2::new(x, canopy.bottom()),
+                        Pos2::new(x, (canopy.bottom() + fh * 0.20).min(facade.bottom() - 1.0)),
+                    ],
+                    Stroke::new(1.0, rgb_color(style.door)),
+                );
+                draws += 1;
+            }
+            painter.circle_filled(
+                Pos2::new(canopy.left() - 1.0, canopy.bottom() + 1.0),
+                1.2,
+                rgb_color([240, 206, 118]),
+            );
+            draws += 1;
+            let plaque = Rect::from_center_size(
+                Pos2::new(door.center().x, (canopy_top - fh * 0.11).max(facade.top() + 2.0)),
+                Vec2::new(cw * 0.42, (fh * 0.10).max(2.0)),
+            );
+            painter.rect_filled(plaque, 0.0, rgb_color(style.trim));
+            draws += 1;
+            painter.line_segment(
+                [plaque.center_top(), plaque.center_bottom()],
+                Stroke::new(0.8, rgb_color(style.outline)),
+            );
+            draws += 1;
+            painter.line_segment(
+                [
+                    Pos2::new(door.left(), door.bottom() + 0.5),
+                    Pos2::new(door.right(), door.bottom() + 0.5),
+                ],
+                Stroke::new(1.2, rgb_color(style.wall_light)),
+            );
+            draws += 1;
+        }
+        FacadeIdentity::Workshop => {
+            let px = (facade.right() - fw * 0.16).max(door.right() + 2.0);
+            let top = (facade.top() + fh * 0.10).min(door.top() - 1.0);
+            painter.line_segment(
+                [Pos2::new(px, top), Pos2::new(px, (door.top() + fh * 0.16).min(facade.bottom()))],
+                Stroke::new(1.2, rgb_color(style.roof_shadow)),
+            );
+            draws += 1;
+            let arm_y = (door.top() + fh * 0.16).min(facade.bottom() - 1.0);
+            painter.line_segment(
+                [Pos2::new(px, arm_y), Pos2::new(door.right() + 1.0, arm_y)],
+                Stroke::new(1.0, rgb_color(style.roof_shadow)),
+            );
+            draws += 1;
+            painter.circle_filled(
+                Pos2::new(door.right() + 1.0, arm_y + 1.5),
+                1.1,
+                rgb_color(style.trim),
+            );
+            draws += 1;
+            let sign = Rect::from_center_size(
+                Pos2::new(px, (top + fh * 0.17).min(facade.center().y)),
+                Vec2::new((fw * 0.13).max(4.0), (fh * 0.16).max(3.0)),
+            );
+            painter.rect_filled(sign, 0.0, rgb_color(style.wall_side));
+            draws += 1;
+            painter.rect_stroke(
+                sign,
+                0.0,
+                Stroke::new(0.8, rgb_color(style.trim)),
+                egui::StrokeKind::Inside,
+            );
+            draws += 1;
+            painter.circle_filled(sign.center(), (sign.width() * 0.22).max(1.0), rgb_color(style.trim));
+            draws += 1;
+            painter.line_segment(
+                [
+                    Pos2::new(sign.center().x - sign.width() * 0.30, sign.center().y),
+                    Pos2::new(sign.center().x + sign.width() * 0.30, sign.center().y),
+                ],
+                Stroke::new(0.8, rgb_color(style.outline)),
+            );
+            draws += 1;
+            painter.line_segment(
+                [
+                    Pos2::new(sign.center().x, sign.center().y - sign.height() * 0.30),
+                    Pos2::new(sign.center().x, sign.center().y + sign.height() * 0.30),
+                ],
+                Stroke::new(0.8, rgb_color(style.outline)),
+            );
+            draws += 1;
+        }
+        FacadeIdentity::Market => {
+            let y = facade.top() + fh * 0.22;
+            painter.line_segment(
+                [Pos2::new(fx, y), Pos2::new(facade.right(), y)],
+                Stroke::new(0.9, rgb_color(style.door)),
+            );
+            draws += 1;
+            for k in 0..4 {
+                let cx = fx + fw * (0.20 + k as f32 * 0.20);
+                painter.add(egui::Shape::convex_polygon(
+                    vec![
+                        Pos2::new(cx - fw * 0.035, y),
+                        Pos2::new(cx + fw * 0.035, y),
+                        Pos2::new(cx, y + fh * 0.12),
+                    ],
+                    rgb_color(match k % 2 {
+                        0 => [226, 94, 72],
+                        _ => [244, 232, 185],
+                    }),
+                    Stroke::NONE,
+                ));
+                draws += 1;
+            }
+            for side in [0.0_f32, 1.0] {
+                let cw = (fw * 0.13).max(3.0);
+                let cx = if side == 0.0 {
+                    facade.left() + fw * 0.08
+                } else {
+                    facade.right() - fw * 0.08 - cw
+                };
+                painter.rect_filled(
+                    Rect::from_min_size(Pos2::new(cx, facade.bottom() - fh * 0.26), Vec2::new(cw, fh * 0.26)),
+                    0.0,
+                    rgb_color(style.door),
+                );
+                draws += 1;
+            }
+            for k in 0..2 {
+                painter.circle_filled(
+                    Pos2::new(fx + fw * (0.33 + k as f32 * 0.34), facade.bottom() - fh * 0.06),
+                    1.1,
+                    rgb_color(style.trim),
+                );
+                draws += 1;
+            }
+        }
+        FacadeIdentity::Lab => {
+            for x in [door.left() - 1.5, door.right() + 1.5] {
+                painter.line_segment(
+                    [Pos2::new(x, door.top() - 2.0), Pos2::new(x, door.bottom())],
+                    Stroke::new(1.0, rgb_color(style.trim)),
+                );
+                draws += 1;
+            }
+            painter.line_segment(
+                [
+                    Pos2::new(door.left() - 2.0, door.top() - 2.0),
+                    Pos2::new(door.right() + 2.0, door.top() - 2.0),
+                ],
+                Stroke::new(1.0, rgb_color(style.roof_light)),
+            );
+            draws += 1;
+            let porthole = Pos2::new(door.center().x, (door.top() - fh * 0.18).max(facade.top() + 3.0));
+            painter.circle_filled(porthole, (door.width() * 0.24).max(1.5), rgb_color(style.wall_side));
+            draws += 1;
+            painter.circle_filled(porthole, (door.width() * 0.14).max(1.0), rgb_color(style.glass_glint));
+            draws += 1;
+            painter.circle_filled(
+                Pos2::new(door.right() + 1.5, door.top() + 2.0),
+                0.9,
+                rgb_color([132, 228, 248]),
+            );
+            draws += 1;
+        }
+        FacadeIdentity::Barn | FacadeIdentity::Launchpad => {}
+    }
+    draws
+}
+
+/// Flat/mid-zoom frontage kits. Used before the 2.5D shell exists and for barn
+/// and launchpad, which are intentionally top-down silhouettes.
+fn draw_flat_facade_identity(
+    painter: &egui::Painter,
+    identity: FacadeIdentity,
+    b_rect: Rect,
+    ground: Rect,
+) -> usize {
+    let w = b_rect.width().max(2.0);
+    let h = b_rect.height().max(2.0);
+    let cx = b_rect.center().x;
+    let mut draws = 0usize;
+    match identity {
+        FacadeIdentity::Home => {
+            let gable = Rect::from_center_size(
+                Pos2::new(cx, b_rect.top() + h * 0.56),
+                Vec2::new(w * 0.30, h * 0.16),
+            );
+            painter.rect_filled(gable, 1.0, Color32::from_rgb(242, 232, 205));
+            draws += 1;
+            painter.line_segment([gable.left_top(), gable.center_top()], Stroke::new(1.0, Color32::from_rgb(126, 84, 50)));
+            draws += 1;
+            painter.line_segment([gable.center_top(), gable.right_top()], Stroke::new(1.0, Color32::from_rgb(126, 84, 50)));
+            draws += 1;
+            painter.circle_filled(
+                Pos2::new(gable.left() - 1.0, gable.bottom() + 1.0),
+                1.2,
+                Color32::from_rgb(250, 214, 126),
+            );
+            draws += 1;
+        }
+        FacadeIdentity::Workshop => {
+            let sign = Rect::from_center_size(
+                Pos2::new(cx, b_rect.top() + h * 0.58),
+                Vec2::splat((w * 0.16).max(4.0)),
+            );
+            painter.rect_filled(sign, 0.0, Color32::from_rgb(92, 72, 50));
+            draws += 1;
+            painter.circle_filled(sign.center(), (sign.width() * 0.30).max(1.2), Color32::from_rgb(212, 180, 112));
+            draws += 1;
+            painter.line_segment(
+                [Pos2::new(sign.center().x, sign.top()), Pos2::new(sign.center().x, sign.bottom())],
+                Stroke::new(0.8, Color32::from_rgb(46, 42, 38)),
+            );
+            draws += 1;
+            painter.line_segment(
+                [Pos2::new(sign.left(), sign.center().y), Pos2::new(sign.right(), sign.center().y)],
+                Stroke::new(0.8, Color32::from_rgb(46, 42, 38)),
+            );
+            draws += 1;
+        }
+        FacadeIdentity::Market => {
+            let y = b_rect.top() + h * 0.50;
+            painter.line_segment([Pos2::new(cx - w * 0.22, y), Pos2::new(cx + w * 0.22, y)], Stroke::new(0.9, Color32::from_rgb(92, 66, 40)));
+            draws += 1;
+            for k in 0..3 {
+                let x = cx + w * (-0.16 + k as f32 * 0.16);
+                painter.add(egui::Shape::convex_polygon(
+                    vec![
+                        Pos2::new(x - w * 0.045, y),
+                        Pos2::new(x + w * 0.045, y),
+                        Pos2::new(x, y + h * 0.12),
+                    ],
+                    if k % 2 == 0 {
+                        Color32::from_rgb(226, 94, 72)
+                    } else {
+                        Color32::from_rgb(244, 232, 185)
+                    },
+                    Stroke::NONE,
+                ));
+                draws += 1;
+            }
+        }
+        FacadeIdentity::Lab => {
+            let porthole = Pos2::new(cx, b_rect.top() + h * 0.55);
+            painter.circle_filled(porthole, (w * 0.08).max(2.0), Color32::from_rgb(92, 112, 130));
+            draws += 1;
+            painter.circle_filled(porthole, (w * 0.05).max(1.0), Color32::from_rgb(196, 230, 238));
+            draws += 1;
+            painter.line_segment(
+                [
+                    Pos2::new(porthole.x - w * 0.12, porthole.y + h * 0.08),
+                    Pos2::new(porthole.x + w * 0.12, porthole.y + h * 0.08),
+                ],
+                Stroke::new(1.0, Color32::from_rgb(120, 214, 236)),
+            );
+            draws += 1;
+        }
+        FacadeIdentity::Barn => {
+            let door = Rect::from_center_size(
+                Pos2::new(cx, ground.bottom() - ground.height() * 0.22),
+                Vec2::new(w * 0.20, h * 0.22),
+            );
+            painter.rect_filled(door, 0.0, Color32::from_rgb(62, 40, 24));
+            draws += 1;
+            painter.line_segment([door.left_top(), door.right_bottom()], Stroke::new(1.0, Color32::from_rgb(238, 232, 214)));
+            draws += 1;
+            painter.line_segment([door.left_bottom(), door.right_top()], Stroke::new(1.0, Color32::from_rgb(238, 232, 214)));
+            draws += 1;
+            let hay = Rect::from_min_size(
+                Pos2::new(door.left() - w * 0.13, door.bottom() - h * 0.08),
+                Vec2::new(w * 0.10, h * 0.08),
+            );
+            painter.rect_filled(hay, 0.0, Color32::from_rgb(212, 178, 96));
+            draws += 1;
+            painter.line_segment([hay.left_top(), hay.right_top()], Stroke::new(0.8, Color32::from_rgb(242, 218, 148)));
+            draws += 1;
+            let churn = Rect::from_min_size(
+                Pos2::new(door.right() + w * 0.04, door.bottom() - h * 0.10),
+                Vec2::new((w * 0.05).max(1.5), h * 0.10),
+            );
+            painter.rect_filled(churn, 0.0, Color32::from_rgb(176, 184, 190));
+            draws += 1;
+            painter.line_segment([churn.left_top(), churn.right_top()], Stroke::new(0.8, Color32::from_rgb(224, 230, 236)));
+            draws += 1;
+        }
+        FacadeIdentity::Launchpad => {
+            let base_y = ground.bottom() - ground.height() * 0.10;
+            for k in 0..3 {
+                let x = cx + w * (-0.18 + k as f32 * 0.18);
+                painter.line_segment(
+                    [Pos2::new(x - 3.0, base_y + 1.0), Pos2::new(x, base_y - 1.5)],
+                    Stroke::new(1.4, Color32::from_rgb(246, 206, 92)),
+                );
+                draws += 1;
+            }
+            painter.line_segment(
+                [Pos2::new(b_rect.right() - w * 0.10, b_rect.top() + h * 0.40), Pos2::new(b_rect.right() - w * 0.10, b_rect.top() + h * 0.20)],
+                Stroke::new(1.0, Color32::from_rgb(150, 160, 174)),
+            );
+            draws += 1;
+            painter.circle_filled(
+                Pos2::new(b_rect.right() - w * 0.10, b_rect.top() + h * 0.18),
+                1.2,
+                Color32::from_rgb(240, 76, 66),
+            );
+            draws += 1;
+            painter.line_segment(
+                [Pos2::new(cx - w * 0.24, base_y + 2.0), Pos2::new(cx + w * 0.24, base_y + 2.0)],
+                Stroke::new(0.9, Color32::from_rgb(196, 200, 206)),
+            );
+            draws += 1;
+        }
+    }
+    draws
 }
 
 /// How much of the finished silhouette is revealed from the ground up during
@@ -3657,7 +4413,22 @@ fn draw_building(
 
         if let Some(v) = volume.as_ref() {
             draw_volume_door(painter, v, b);
-        } else if !matches!(
+        }
+
+        // Distinct entrance/sign silhouette for the six service buildings.
+        // A facade kit is used when the 2.5D volume is present; barn and
+        // launchpad are top-down kinds and always use the footprint kit.
+        if let Some(identity) = facade_identity(b.kind) {
+            if zoom >= 3.4 {
+                if let Some(v) = volume.as_ref() {
+                    draw_volume_facade_identity(painter, v, b, identity);
+                } else {
+                    draw_flat_facade_identity(painter, identity, b_rect, ground);
+                }
+            }
+        }
+
+        if volume.is_none() && !matches!(
             b.kind,
             BuildingKind::Hearth | BuildingKind::FarmPlot | BuildingKind::Launchpad
         ) {
@@ -4141,6 +4912,11 @@ pub fn draw_building_interiors(
             ),
             egui::StrokeKind::Inside,
         );
+        // Purely decorative room legibility: a floor pattern and one wall
+        // fixture keyed by the simulation's RoomKind. No new sim state.
+        draw_room_floor_detail(painter, rr.shrink(1.0), room.kind, zoom, room.id as u32);
+        let _ = draw_room_fixture(painter, rr.shrink(2.0), room.kind, zoom, room.id as u32);
+        draw_room_caption(painter, rr, room.kind, zoom);
     }
 
     draw_interior_walls(painter, b, ground, floor, wall, zoom);
@@ -7484,42 +8260,21 @@ fn draw_ruin(
         Color32::from_rgba_unmultiplied(52, 44, 36, 92),
     );
 
-    // Collapsed mass: never the finished building sheet.
-    painter.rect_filled(
-        Rect::from_min_max(
-            base.left_top() + Vec2::new(size.x * 0.12, size.y * 0.50),
-            base.right_bottom() - Vec2::new(size.x * 0.10, size.y * 0.12),
-        ),
-        1.5,
-        Color32::from_rgb(84, 78, 68),
+    // Authored ruin sheet: kind x material x culture tone x cause x decay.
+    // Deriving the tuple from the remnant seed/age makes neighbouring ruins
+    // distinct while a reload reproduces exactly the same frame. The atlas art
+    // replaces the old procedural wall stubs, so decay now visibly progresses
+    // from standing shell to collapsed mass to foundation + growth.
+    let (kind, material, culture, decay, cause) =
+        ruin_variant_for_seed(r.seed, r.age_years);
+    let victim = atlas.ruin_frame(kind, material, culture, decay, cause);
+    let inset = Vec2::new(size.x * 0.035, size.y * 0.035);
+    painter.image(
+        victim.texture.id(),
+        Rect::from_min_max(base.left_top() + inset, base.right_bottom() - inset),
+        victim.uv,
+        Color32::WHITE,
     );
-
-    // Broken wall stubs around the footprint. Heights and gaps are seeded so
-    // the same ruin looks the same every frame and after a reload.
-    for k in 0..5u32 {
-        let u = remnant_unit(r.seed, k * 7 + 1);
-        let v = remnant_unit(r.seed, k * 7 + 2);
-        let w = size.x * (0.14 + 0.20 * u);
-        let h = size.y * (0.20 + 0.30 * v);
-        let left = base.left() + size.x * (0.10 + 0.62 * remnant_unit(r.seed, k * 7 + 3));
-        let top = base.top() + size.y * (0.16 + 0.34 * remnant_unit(r.seed, k * 7 + 4));
-        let stone = if k % 2 == 0 {
-            Color32::from_rgb(122, 114, 102)
-        } else {
-            Color32::from_rgb(98, 92, 82)
-        };
-        painter.rect_filled(Rect::from_min_size(Pos2::new(left, top), Vec2::new(w, h)), 0.5, stone);
-        // A notch in the top edge makes the silhouette read as broken rather
-        // than as a small building.
-        painter.rect_filled(
-            Rect::from_min_size(
-                Pos2::new(left + w * 0.32, top),
-                Vec2::new(w * 0.30, h * (0.18 + 0.22 * u)),
-            ),
-            0.0,
-            Color32::from_rgb(84, 78, 68),
-        );
-    }
 
     // Fallen roof beams.
     for k in 0..2u32 {
@@ -9213,6 +9968,117 @@ mod tests {
                         }
                     }
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn building_facade_identities_are_distinct_stable_and_budgeted() {
+        use std::collections::HashSet;
+        let kinds = [
+            BuildingKind::House,
+            BuildingKind::Workshop,
+            BuildingKind::Market,
+            BuildingKind::Lab,
+            BuildingKind::Barn,
+            BuildingKind::Launchpad,
+        ];
+        let identities: HashSet<_> = kinds.iter().filter_map(|k| facade_identity(*k)).collect();
+        assert_eq!(identities.len(), kinds.len(), "two service kinds share a frontage");
+        for kind in kinds {
+            let identity = facade_identity(kind).expect("service kind has an entrance kit");
+            assert_eq!(
+                identity,
+                facade_identity(kind).expect("stable lookup"),
+                "identity must be stable"
+            );
+            let count = facade_identity_draw_count(kind);
+            assert!((6..=9).contains(&count), "{kind:?} identity spends {count} draws");
+            let budget = building_draw_budget(kind, 20.0, false);
+            if building_has_volume(kind) {
+                assert!(
+                    budget.finish >= 5 + count,
+                    "{kind:?} budget forgot its entrance kit"
+                );
+                assert!(budget.total() <= MAX_BUILDING_OVERLAY_DRAWS);
+            } else {
+                // Barn and launchpad are top-down kinds; their flat kit is
+                // still drawn, but the volume-shell budget intentionally stays
+                // zero so the legacy draw model is unchanged.
+                assert_eq!(budget.total(), 0);
+            }
+        }
+        for kind in [
+            BuildingKind::Hearth,
+            BuildingKind::Hut,
+            BuildingKind::Estate,
+            BuildingKind::FarmPlot,
+            BuildingKind::Clinic,
+            BuildingKind::Academy,
+        ] {
+            assert!(facade_identity(kind).is_none());
+            assert_eq!(facade_identity_draw_count(kind), 0);
+        }
+    }
+
+    #[test]
+    fn building_ruin_variants_are_deterministic_and_decay_with_age() {
+        let a = ruin_variant_for_seed(4242, 0.2);
+        let b = ruin_variant_for_seed(4242, 0.2);
+        assert_eq!(a, b, "same remnant must always resolve the same frame");
+        assert_eq!(a.3, 0, "fresh ruin should use the standing-shell decay");
+        assert_eq!(ruin_variant_for_seed(4242, 3.0).3, 1);
+        assert_eq!(ruin_variant_for_seed(4242, 30.0).3, 2);
+        assert_eq!(ruin_variant_for_seed(4242, f32::NAN).3, 0);
+        // Seed still chooses architecture: not every ruin is the same house.
+        let mut kinds = [false; 11];
+        let mut materials = [false; 8];
+        let mut causes = [false; 4];
+        let mut cultures = [false; 4];
+        for seed in 0..512u32 {
+            let (kind, material, culture, _, cause) = ruin_variant_for_seed(seed, 10.0);
+            kinds[kind as usize % kinds.len()] = true;
+            materials[material.index()] = true;
+            causes[cause.index()] = true;
+            cultures[culture as usize % cultures.len()] = true;
+        }
+        assert!(kinds.iter().filter(|v| **v).count() >= 9);
+        assert!(materials.iter().all(|v| *v));
+        assert!(causes.iter().all(|v| *v));
+        assert!(cultures.iter().all(|v| *v));
+    }
+
+    #[test]
+    fn building_interior_rooms_stay_inside_1024_and_1280_viewports() {
+        for (vw, vh) in [(1024.0_f32, 640.0), (1280.0, 720.0)] {
+            let view = Rect::from_min_size(Pos2::ZERO, Vec2::new(vw, vh));
+            for (fx, fy) in [(1, 2), (5, 4)] {
+                let b = Building::completed(
+                    9,
+                    BuildingKind::House,
+                    TileRect::new(fx, fy, 3, 2),
+                    crate::sim::civilization::Orientation::South,
+                );
+                let ground = building_footprint_rect(view, 64.0, &b);
+                assert!(
+                    view.contains_rect(ground),
+                    "building footprint escapes {vw}x{vh}: {ground:?}"
+                );
+                let floor = interior_floor_rect(ground, 64.0);
+                assert!(ground.contains_rect(floor));
+                let room = Room {
+                    id: 1,
+                    kind: RoomKind::Sleeping,
+                    x: 0.0,
+                    y: 0.0,
+                    w: 1.0,
+                    h: 1.0,
+                };
+                let rr = interior_room_rect(floor, &room);
+                // Rect::contains_rect is exact; allow one float ulp at the
+                // shared normalized edge.
+                assert!(floor.expand(0.001).contains_rect(rr));
+                assert!(rr.width() > 0.0 && rr.height() > 0.0);
             }
         }
     }
