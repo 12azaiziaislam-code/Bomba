@@ -15,7 +15,8 @@ use crate::sim::espionage::EspionageSystem;
 use crate::sim::fauna::SpatialGrid;
 use crate::sim::infrastructure::{InfraEffects, InfrastructureSystem};
 use crate::sim::institutions::{
-    InstitutionEvent, Institutions, Polity, Regime, SocietyInputs, WealthSnapshot,
+    ElectionSnapshot, InstitutionEvent, Institutions, PartyContext, PartyId, PartyModel, Polity,
+    Regime, SocietyInputs, WealthSnapshot,
 };
 use crate::sim::knowledge::{KnowledgeWorld, LIBRARY_WORK_RADIUS, ORAL_TRADITION_MASK};
 use crate::sim::law::{CourtOutcome, CrimeKind, LegalReadout, Punishment};
@@ -2277,6 +2278,15 @@ impl CivilizationSystem {
             logs.push(format!("🌾 {}", event.message));
         }
 
+        // Political consequences are fixed for this tick and applied to real
+        // flows below: food entering the larder, tax collected, construction
+        // labour, approval and war mobilisation.
+        let policy_effects: HashMap<u32, crate::sim::institutions::PolicyEffects> = self
+            .tribes
+            .iter()
+            .map(|t| (t.id, self.institutions.policy_effects(t.id, t.policy)))
+            .collect();
+
         for t in &mut self.tribes {
             let pop = t.member_count as f32;
             t.territory_radius = (34.0 + pop.sqrt() * 3.6).clamp(34.0, 82.0);
@@ -2329,6 +2339,7 @@ impl CivilizationSystem {
             let avg_comp = sum_complexity / members.len() as f32;
             let avg_education = sum_education / members.len() as f32;
             let literacy = (0.15 + avg_education * 0.85).clamp(0.0, 1.0);
+            let effects = policy_effects.get(&t.id).copied().unwrap_or_default();
 
             // Real Cultural Knowledge: books are the long-term archive. An
             // Academy preserves only oral basics without physical copies.
@@ -2691,8 +2702,11 @@ impl CivilizationSystem {
                 .iter()
                 .filter(|&&m| beings.role[m] == CitizenRole::Builder)
                 .count();
-            let build_power =
-                (0.12 + builders as f32 * 0.22 + (members.len() as f32 * 0.01).min(0.2)).min(2.5);
+            let build_power = ((0.12
+                + builders as f32 * 0.22
+                + (members.len() as f32 * 0.01).min(0.2))
+                * effects.construction)
+                .min(2.8);
             let mut treasury = t.materials;
             for b in &mut t.buildings {
                 if b.construction_left > 0.0 {
@@ -2774,9 +2788,12 @@ impl CivilizationSystem {
                     agri_out.hides,
                 );
             }
-            t.food_stock = (t.food_stock + food_income * t.tax_rate - larder_feed)
-                .max(0.0)
-                .min(4000.0);
+            // A capable, clean polity loses less of the harvest to spoilage,
+            // diversion and failed distribution; a captured one loses more.
+            t.food_stock =
+                (t.food_stock + food_income * t.tax_rate * effects.food - larder_feed)
+                    .max(0.0)
+                    .min(4000.0);
 
             // Underground mines: real excavation by individual foragers,
             // finite ore veins, timber supports and a haul back to the
@@ -3532,8 +3549,9 @@ impl CivilizationSystem {
             // layer, not from a fixed government bonus.
             let culture_cohesion = self.culture.cohesion(t.id);
             let target_approval = (0.92 - hunger_ratio * 0.6 - sick_ratio * 0.5
-                + (culture_cohesion - 0.45) * 0.18)
-                .clamp(0.15, 0.98);
+                + (culture_cohesion - 0.45) * 0.18
+                - effects.unrest * 0.22)
+                .clamp(0.12, 0.98);
             t.approval = t.approval * 0.96 + target_approval * 0.04;
             for &m_idx in &members {
                 beings.autonomy.observe_society(
@@ -3631,52 +3649,80 @@ impl CivilizationSystem {
                     }
                 }
 
-                // The winning coalition chooses a policy from what the tribe
-                // actually needs and has learned to value. The office is
-                // descriptive; policy is not a hard-coded faction map.
-                let days_of_food = t.food_stock / members.len().max(1) as f32;
-                let food_need = (1.0 - days_of_food / 20.0).clamp(0.0, 1.0);
-                let health_need = sick_ratio.clamp(0.0, 1.0);
-                let education_need = (1.0 - avg_education).clamp(0.0, 1.0);
-                let food_policy_score = hunger_ratio * 1.30
-                    + food_need * 0.80
-                    + learned_survive_need * 0.30
-                    + learned_family_need * 0.25;
-                let health_policy_score = health_need * 1.40
-                    + learned_survive_need * 0.35
-                    + learned_family_need * 0.30;
-                let research_policy_score = learned_learn_need * 0.70
-                    + education_need * 0.55
-                    + if t.schools > 0 { 0.20 } else { 0.0 };
-                let industry_policy_score = learned_wealth_need * 0.65
-                    + learned_status_need * 0.45
-                    + if t.era >= TechEra::Engineering {
-                        0.25
-                    } else {
-                        0.0
-                    };
-
-                let (winner_idx, winner_arch) = if v_prot >= v_prov && v_prot >= v_schol {
-                    (best_protector.0, "Protector")
-                } else if v_prov >= v_schol {
-                    (best_provider.0, "Provider")
-                } else {
-                    (best_scholar.0, "Scholar")
+                // Project the blocs from real population, wealth and trust,
+                // then blend the citizens' own tally with that projection.
+                // The election is deterministic: the largest share takes
+                // office, with no coin flip and no authored winner.
+                let polity = self.institutions.polity(t.id).cloned();
+                let avg_wealth = members
+                    .iter()
+                    .map(|&m| beings.wealth[m].max(0.0))
+                    .sum::<f32>()
+                    / members.len().max(1) as f32;
+                let food_security =
+                    (t.food_stock / (members.len().max(1) as f32 * 3.0)).clamp(0.0, 1.0);
+                let election_at_war = self
+                    .relations
+                    .iter()
+                    .any(|r| r.at_war && (r.a == t.id || r.b == t.id));
+                let election = t.last_election.as_ref().map(|e| ElectionSnapshot {
+                    votes: [e.votes_provider, e.votes_protector, e.votes_scholar],
+                    turnout: e.turnout,
+                });
+                let ctx = PartyContext {
+                    population: members.len() as u32,
+                    hungry: hungry_in_tribe as u32,
+                    sick: sick_in_tribe as u32,
+                    homeless: homeless_count as u32,
+                    at_war: election_at_war,
+                    avg_wealth,
+                    inequality: polity.as_ref().map(|p| p.inequality).unwrap_or(0.0),
+                    trust: polity.as_ref().map(|p| p.legitimacy).unwrap_or(0.5),
+                    corruption: polity.as_ref().map(|p| p.corruption).unwrap_or(0.1),
+                    crime: polity.as_ref().map(|p| p.crime).unwrap_or(0.1),
+                    era: t.era as usize as f32,
+                    tax_rate: t.tax_rate,
+                    food_price: self.economy.price(t.id, ITEM_FOOD),
+                    food_security,
+                    election,
                 };
-                let new_policy = if food_policy_score >= health_policy_score
-                    && food_policy_score >= research_policy_score
-                    && food_policy_score >= industry_policy_score
-                {
-                    TribePolicy::FocusFoodAndFarms
-                } else if health_policy_score >= research_policy_score
-                    && health_policy_score >= industry_policy_score
-                {
-                    TribePolicy::FocusDefenseAndMedicine
-                } else if research_policy_score >= industry_policy_score {
-                    TribePolicy::FocusResearchAndSchools
-                } else {
-                    TribePolicy::FocusIndustryAndSpace
+                let projection = PartyModel::project(&ctx);
+                let tally_total = (v_prov + v_schol + v_prot).max(1) as f32;
+                let tally = [
+                    v_prov as f32 / tally_total,
+                    v_prot as f32 / tally_total,
+                    v_schol as f32 / tally_total,
+                ];
+                let mut blended = [0.0_f32; 3];
+                let mut blended_total = 0.0_f32;
+                for i in 0..3 {
+                    blended[i] = projection.standings[i].support * 0.58 + tally[i] * 0.42;
+                    blended_total += blended[i];
+                }
+                if blended_total > 0.0 {
+                    for share in &mut blended {
+                        *share /= blended_total;
+                    }
+                }
+                let winner_party = blended
+                    .iter()
+                    .enumerate()
+                    .max_by(|a, b| a.1.total_cmp(b.1))
+                    .map(|(i, _)| PartyId::ALL[i])
+                    .unwrap_or(PartyId::Provider);
+                let (winner_idx, winner_arch) = match winner_party {
+                    PartyId::Provider => (best_provider.0, PartyId::Provider.archetype()),
+                    PartyId::Protector => (best_protector.0, PartyId::Protector.archetype()),
+                    PartyId::Scholar => (best_scholar.0, PartyId::Scholar.archetype()),
                 };
+                let new_policy = match winner_party {
+                    PartyId::Provider => TribePolicy::FocusFoodAndFarms,
+                    PartyId::Protector => TribePolicy::FocusDefenseAndMedicine,
+                    PartyId::Scholar => TribePolicy::FocusResearchAndSchools,
+                };
+                v_prov = (blended[0] * 1000.0).round().max(0.0) as u32;
+                v_prot = (blended[1] * 1000.0).round().max(0.0) as u32;
+                v_schol = (blended[2] * 1000.0).round().max(0.0) as u32;
 
                 t.leader_id = Some(beings.ids[winner_idx]);
                 t.policy = new_policy;
@@ -3732,7 +3778,12 @@ impl CivilizationSystem {
             let productivity = self.institutions.law.productivity_multiplier(t.id);
             for &m_idx in &members {
                 let wealth = beings.wealth[m_idx].max(0.0);
-                let due = (wealth * t.tax_rate * 0.00035 * dt_days * productivity)
+                let due = (wealth
+                    * t.tax_rate
+                    * 0.00035
+                    * dt_days
+                    * productivity
+                    * effects.tax)
                     .min(wealth * 0.25);
                 if due > 0.0 {
                     beings.wealth[m_idx] -= due;
@@ -3822,6 +3873,11 @@ impl CivilizationSystem {
                 leader_ambition,
                 government_tier: self.civ_requirements.government_tier(t.id),
                 profile: profile.clone(),
+                policy: t.policy,
+                election: t.last_election.as_ref().map(|e| ElectionSnapshot {
+                    votes: [e.votes_provider, e.votes_protector, e.votes_scholar],
+                    turnout: e.turnout,
+                }),
             });
 
             econ_inputs.push(TribeEconomyInput {
@@ -4664,6 +4720,78 @@ impl CivilizationSystem {
                         beings.wealth[idx] += money_to_units(stolen);
                     }
                 }
+            }
+            InstitutionEvent::Scandal {
+                tribe_id,
+                amount,
+                ..
+            } => {
+                if let Some(t) = self.tribes.iter_mut().find(|t| t.id == tribe_id) {
+                    t.approval = (t.approval - (0.025 + (amount as f32 * 0.00001).min(0.04)))
+                        .max(0.02);
+                }
+                self.push_log(
+                    year,
+                    format!(
+                        "📰 A graft scandal shook {} ({:.2} wealth exposed)",
+                        self.tribe_name(tribe_id),
+                        money_to_units(amount)
+                    ),
+                );
+            }
+            InstitutionEvent::Audit {
+                tribe_id,
+                cost,
+                recovered,
+                caught,
+                ..
+            } => {
+                let _ = self.economy.spend_treasury(tribe_id, cost);
+                if recovered > 0 {
+                    self.economy.credit_treasury(tribe_id, recovered);
+                }
+                self.push_log(
+                    year,
+                    format!(
+                        "🧾 {} audited its offices: {} recovered{}",
+                        self.tribe_name(tribe_id),
+                        money_to_units(recovered),
+                        if caught { ", officials cautioned" } else { "" }
+                    ),
+                );
+            }
+            InstitutionEvent::Recall {
+                tribe_id,
+                old_leader,
+                new_leader,
+                reason,
+            } => {
+                if let Some(t) = self.tribes.iter_mut().find(|t| t.id == tribe_id) {
+                    t.leader_id = new_leader;
+                    t.approval = (t.approval + 0.05).min(0.99);
+                }
+                if let Some(id) = new_leader {
+                    if let Some(idx) = beings.index_of_id(id) {
+                        beings.autonomy.record(
+                            idx,
+                            Outcome::Promoted,
+                            year * 365.25,
+                            1.2,
+                        );
+                        beings.add_bio(idx, year, "Recalled the old leader".to_string());
+                    }
+                }
+                self.push_log(
+                    year,
+                    format!(
+                        "🗳 {} recalled leader {} ({})",
+                        self.tribe_name(tribe_id),
+                        old_leader
+                            .map(|id| format!("#{id}"))
+                            .unwrap_or_else(|| "vacant".to_string()),
+                        reason
+                    ),
+                );
             }
             InstitutionEvent::RegimeChanged {
                 tribe_id,

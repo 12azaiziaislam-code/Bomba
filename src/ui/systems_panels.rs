@@ -11,6 +11,7 @@ use crate::sim::civilization::TribePolicy;
 use crate::sim::conflict::{CasusBelli, EnvoyPurpose};
 use crate::sim::economy::{money_to_units, Money};
 use crate::sim::espionage::MAX_AGENTS_PER_TRIBE;
+use crate::sim::institutions::InstitutionEvent;
 use crate::sim::law::LawArea;
 use crate::sim::media::{Medium, StoryKind, StorySpec, MAX_MEDIA_LEVEL, NUM_MEDIA};
 use crate::sim::planet::MapOverlay;
@@ -723,6 +724,7 @@ fn draw_institutions(ui: &mut egui::Ui, sim: &mut Simulation, state: &mut System
     let year = sim.years();
     let tier = tribe.gov_type.tier();
     let polity = sim.civ.institutions.polity(tid).cloned();
+    let parties = sim.civ.institutions.parties(tid).cloned();
     let readout = sim.civ.institutions.law.readout(tid);
     let court = sim.civ.institutions.law.court(tid).cloned();
     let book = sim.civ.institutions.law.book(tid).cloned();
@@ -803,6 +805,105 @@ fn draw_institutions(ui: &mut egui::Ui, sim: &mut Simulation, state: &mut System
                 theme::AMBER,
             );
         }
+    });
+
+    let effects = polity
+        .as_ref()
+        .map(|p| p.policy_effects(tribe.policy))
+        .unwrap_or_default();
+    ui.add_space(5.0);
+    inspector_panels::card(ui, theme::CYAN, "Parties & Election", |ui| {
+        theme::stat_row(
+            ui,
+            "Next election",
+            &format!("{:.0} days", tribe.election_timer_days.max(0.0)),
+            theme::GOLD,
+        );
+        if let Some(snapshot) = &parties {
+            theme::stat_row(ui, "Projected winner", snapshot.winner.name(), theme::VIOLET);
+            theme::stat_row(
+                ui,
+                "Projected turnout",
+                &format_percent(snapshot.turnout),
+                theme::GREEN,
+            );
+            for standing in &snapshot.standings {
+                theme::stat_row(
+                    ui,
+                    standing.party.name(),
+                    &format!(
+                        "{} support",
+                        format_percent(standing.support)
+                    ),
+                    theme::CYAN,
+                );
+                theme::caption(
+                    ui,
+                    &format!(
+                        "{} · legitimacy {} · corruption {} · turnout {}",
+                        standing.party.interest(),
+                        format_percent(standing.legitimacy),
+                        format_percent(standing.corruption),
+                        format_percent(standing.turnout)
+                    ),
+                );
+            }
+            theme::caption(ui, format!("Mandate: {}", snapshot.winner.promise()));
+        } else if let Some(election) = &tribe.last_election {
+            let total = election.votes_provider
+                + election.votes_protector
+                + election.votes_scholar;
+            if total > 0 {
+                for (name, votes) in [
+                    ("Hearth & Harvest", election.votes_provider),
+                    ("Shield & Order", election.votes_protector),
+                    ("Quill & Forge", election.votes_scholar),
+                ] {
+                    theme::stat_row(
+                        ui,
+                        name,
+                        &format_percent(votes as f32 / total as f32),
+                        theme::CYAN,
+                    );
+                }
+            }
+            theme::caption(ui, format!("Last winner: {}", election.winner_archetype));
+        } else {
+            theme::caption(
+                ui,
+                "No election has been held yet. Bloc standings appear after the first vote.",
+            );
+        }
+    });
+
+    ui.add_space(5.0);
+    inspector_panels::card(ui, theme::GREEN, "Policy Consequences", |ui| {
+        theme::stat_row(ui, "Governing policy", tribe.policy.name(), theme::CYAN);
+        theme::stat_row(ui, "Food entering larder", &format!("{:.2}x", effects.food), theme::GREEN);
+        theme::stat_row(ui, "Tax collected", &format!("{:.2}x", effects.tax), theme::GOLD);
+        theme::stat_row(
+            ui,
+            "Crime pressure",
+            &format_signed_percent(effects.crime),
+            if effects.crime > 0.0 { theme::RED } else { theme::GREEN },
+        );
+        theme::stat_row(
+            ui,
+            "Daily unrest",
+            &format_signed_percent(effects.unrest),
+            if effects.unrest > 0.0 { theme::RED } else { theme::GREEN },
+        );
+        theme::stat_row(
+            ui,
+            "Construction labour",
+            &format!("{:.2}x", effects.construction),
+            theme::AMBER,
+        );
+        theme::stat_row(ui, "War mobilisation", &format!("{:.2}x", effects.war), theme::RED);
+        theme::caption(
+            ui,
+            "These are the multipliers the simulation applies to real food, tax, building and army flows this tick.",
+        );
     });
 
     ui.add_space(5.0);
@@ -929,6 +1030,93 @@ fn draw_institutions(ui: &mut egui::Ui, sim: &mut Simulation, state: &mut System
                 }
             }
         }
+        let recent: Vec<String> = sim
+            .civ
+            .institutions
+            .law
+            .outcomes
+            .iter()
+            .rev()
+            .filter(|o| o.tribe_id == tid)
+            .take(3)
+            .map(|o| o.describe())
+            .collect();
+        if !recent.is_empty() {
+            ui.add_space(3.0);
+            theme::caption(ui, "Recent verdicts");
+            for line in recent {
+                theme::caption(ui, format!("• {}", line));
+            }
+        }
+    });
+
+    let corruption_now = polity.as_ref().map(|p| p.corruption).unwrap_or(0.0);
+    let scandal_now = polity.as_ref().map(|p| p.scandal_pressure).unwrap_or(0.0);
+    let leader_wealth = polity.as_ref().map(|p| p.leader_wealth).unwrap_or(0.0);
+    let audit_treasury = sim.civ.economy.treasury(tid);
+    let audit_cost: Money = (90 + benches as Money * 45).clamp(90, 600);
+    ui.add_space(5.0);
+    inspector_panels::card(ui, theme::RED, "Oversight & Graft", |ui| {
+        theme::stat_row(ui, "Corruption", &format_percent(corruption_now), theme::RED);
+        theme::stat_row(
+            ui,
+            "Scandal pressure",
+            &format_percent(scandal_now),
+            theme::AMBER,
+        );
+        theme::stat_row(
+            ui,
+            "Leader wealth",
+            &format!("{:.1}", leader_wealth),
+            theme::GOLD,
+        );
+        theme::stat_row(
+            ui,
+            "Audit capacity",
+            &format!("{} benches", benches),
+            theme::CYAN,
+        );
+        let availability = if benches == 0 {
+            ControlAvailability::disabled("Build a courthouse before auditing the offices")
+        } else if corruption_now < 0.03 {
+            ControlAvailability::disabled("The administration is already clean")
+        } else if audit_treasury < audit_cost {
+            ControlAvailability::disabled(format!(
+                "The treasury needs {} for an audit",
+                format_money(audit_cost)
+            ))
+        } else {
+            ControlAvailability::enabled()
+        };
+        if control_button(ui, "Audit graft", &availability, theme::RED).clicked() {
+            if let Some(InstitutionEvent::Audit {
+                cost,
+                recovered,
+                caught,
+                ..
+            }) = sim.civ.institutions.audit_graft(tid, year)
+            {
+                let _ = sim.civ.economy.spend_treasury(tid, cost);
+                if recovered > 0 {
+                    sim.civ.economy.credit_treasury(tid, recovered);
+                }
+                state.note(
+                    true,
+                    format!(
+                        "Audit in {}: {} recovered{}",
+                        tribe_name(sim, tid),
+                        format_money(recovered),
+                        if caught { ", officials cautioned" } else { "" }
+                    ),
+                );
+            } else {
+                state.note(false, "No audit was possible");
+            }
+        }
+        theme::caption(
+            ui,
+            "Corruption rises with office and unequal wealth; funded courts and audits reduce it. Exposed graft can force a recall.",
+        );
     });
 }
 
