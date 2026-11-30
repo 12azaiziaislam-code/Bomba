@@ -608,12 +608,19 @@ impl ProtoLexicon {
     }
 
     fn prune(&mut self) {
-        if self.entries.len() <= MAX_ENTRIES {
-            return;
+        // Insertion happens once per heard word; a full sort of the lexicon on
+        // every overflow was the expensive part. Keeping the strongest
+        // `MAX_ENTRIES` only needs the weakest row, so remove that (the last
+        // minimum, matching the stable sort's tie-break) until the cap holds.
+        while self.entries.len() > MAX_ENTRIES {
+            let mut worst = 0usize;
+            for (index, entry) in self.entries.iter().enumerate() {
+                if entry.strength <= self.entries[worst].strength {
+                    worst = index;
+                }
+            }
+            self.entries.swap_remove(worst);
         }
-        self.entries
-            .sort_by(|a, b| b.strength.total_cmp(&a.strength));
-        self.entries.truncate(MAX_ENTRIES);
     }
 }
 
@@ -640,16 +647,23 @@ pub fn grounding_hints(
     let n = lexicons.len().min(sounds.len()).min(queries.len());
     let mut hints = vec![GroundingHint::default(); n];
 
-    // Sound lookups are cheap; do them first so listeners that already know the
-    // form never enter the distance batch.
+    // Sound lookups are cheap but independent per listener; do them in
+    // parallel, then keep the deterministic row order for the batch below.
+    let exact_scan: Vec<(Option<usize>, bool)> = (0..n)
+        .into_par_iter()
+        .map(|i| {
+            let (Some(sound), Some(_)) = (sounds[i], queries[i]) else {
+                return (None, false);
+            };
+            let exact = lexicons[i].exact_sound_index(sound);
+            let pending = exact.is_none() && !lexicons[i].entries.is_empty();
+            (exact, pending)
+        })
+        .collect();
     let mut pending: Vec<usize> = Vec::new();
-    for i in 0..n {
-        let (Some(sound), Some(_)) = (sounds[i], queries[i]) else {
-            continue;
-        };
-        let exact = lexicons[i].exact_sound_index(sound);
+    for (i, (exact, wants)) in exact_scan.into_iter().enumerate() {
         hints[i].exact = exact;
-        if exact.is_none() && !lexicons[i].entries.is_empty() {
+        if wants {
             pending.push(i);
         }
     }

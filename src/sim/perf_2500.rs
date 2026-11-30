@@ -274,6 +274,10 @@ mod tests {
         let (neat, recurrent) = sim.beings.architecture_census();
         assert_eq!(neat + recurrent, sim.beings.len());
         assert!(
+            neat > 0 && recurrent > 0,
+            "both RNN and NEAT brains must be present (neat={neat} rnn={recurrent})"
+        );
+        assert!(
             neat + recurrent >= TARGET_CITIZENS,
             "benchmark world only has {} citizens",
             neat + recurrent
@@ -346,6 +350,22 @@ mod tests {
                 run.samples.len()
             );
             assert!(run.samples.iter().all(|s| s.full_sim_ms.is_finite()));
+            // Feature census: both brain architectures must still be live in
+            // the measured mix, and real courtships/births must still occur.
+            assert!(
+                run.neat > 0 && run.recurrent > 0,
+                "seed {seed}: one brain architecture disappeared (neat={} rnn={})",
+                run.neat,
+                run.recurrent
+            );
+            assert!(
+                run.total_courtships > 0,
+                "seed {seed}: no courtships formed during the measured frames"
+            );
+            assert!(
+                run.total_birth_flashes > 0,
+                "seed {seed}: no real births occurred during the measured frames"
+            );
             run.print_summary();
             runs.push(run);
         }

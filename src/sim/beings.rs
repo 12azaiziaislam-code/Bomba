@@ -38,6 +38,22 @@ use std::time::Instant;
 /// Roughly one body width: enough that sprites, shadows and faces do not merge
 /// into a single clump at normal zoom.
 pub const CITIZEN_PERSONAL_SPACE: f32 = 0.72;
+
+/// Per-section timings reported by the 2,500-citizen benchmark. They are
+/// accumulated per citizen and added to the phase probe once per frame.
+#[cfg(all(test, feature = "perf-sections"))]
+const APPLY_SECTION_NAMES: [&str; 10] = [
+    "apply.state",
+    "apply.move",
+    "apply.work",
+    "apply.energy",
+    "apply.innovat",
+    "apply.trade",
+    "apply.combat",
+    "apply.injury",
+    "apply.repro",
+    "apply.death",
+];
 /// Hard cap on how far personal-space separation may move somebody per tick.
 const MAX_SEPARATION_STEP: f32 = 0.24;
 const SEPARATION_CELL: f32 = 1.25;
@@ -532,9 +548,6 @@ struct BeingDecision {
     rest_drive: f32,
     freshly_thought: bool,
     outputs: [f32; NUM_OUTPUTS],
-    /// Snapshot of this full-thought decision for the bounded trace ring.
-    /// `None` on cached LOD ticks, which reuse an older forward pass.
-    trace: Option<TraceEntry>,
 }
 
 /// Swap two complete being rows across every parallel array.  Keeping this in
@@ -828,7 +841,7 @@ pub fn resolve_personal_space<F>(
     blocked: F,
 ) -> usize
 where
-    F: Fn(f32, f32) -> bool,
+    F: Fn(f32, f32) -> bool + Sync,
 {
     let n = xs.len().min(ys.len()).min(ids.len()).min(active.len());
     if n < 2 {
@@ -851,60 +864,76 @@ where
     // HashMap bucket order, so the floating-point push sums stay identical.
     cells.sort_by_key(|row| row.0);
 
+    // Every push is derived from the same frozen snapshot. That makes the
+    // result independent of row order and lets the neighbor scans run in
+    // parallel; the displacement pass below stays sequential and bounded.
+    let pushes: Vec<(f32, f32)> = (0..n)
+        .into_par_iter()
+        .map(|i| {
+            if !active[i] {
+                return (0.0, 0.0);
+            }
+            let xi = xs[i];
+            let yi = ys[i];
+            let cx = (xi / SEPARATION_CELL).floor() as i32;
+            let cy = (yi / SEPARATION_CELL).floor() as i32;
+            let mut push_x = 0.0_f32;
+            let mut push_y = 0.0_f32;
+            let mut checks = 0usize;
+
+            'cells: for oy in -1..=1 {
+                for ox in -1..=1 {
+                    let key = (((cy + oy) as u32 as u64) << 32) | ((cx + ox) as u32 as u64);
+                    let start = cells.partition_point(|row| row.0 < key);
+                    for &(cell, j) in &cells[start..] {
+                        if cell != key {
+                            break;
+                        }
+                        if j == i {
+                            continue;
+                        }
+                        checks += 1;
+                        if checks > SEPARATION_NEIGHBOR_BUDGET {
+                            break 'cells;
+                        }
+                        let dx = SpatialGrid::wrapped_dx(xi, xs[j]);
+                        let dy = ys[j] - yi;
+                        let d2 = dx * dx + dy * dy;
+                        if d2 >= CITIZEN_PERSONAL_SPACE * CITIZEN_PERSONAL_SPACE {
+                            continue;
+                        }
+                        let d = d2.sqrt();
+                        if d > 1e-4 {
+                            let w =
+                                (CITIZEN_PERSONAL_SPACE - d) / CITIZEN_PERSONAL_SPACE * 0.55;
+                            push_x -= dx / d * w;
+                            push_y -= dy / d * w;
+                        } else {
+                            // Exact stack: each citizen takes a stable, id-derived
+                            // direction. Nobody is left on the same point.
+                            let (ux, uy) = crowd_direction(ids[i] ^ ids[j].rotate_left(17));
+                            push_x += ux * 0.60;
+                            push_y += uy * 0.60;
+                        }
+                    }
+                }
+            }
+            (push_x, push_y)
+        })
+        .collect();
+
     let mut moved = 0usize;
     for i in 0..n {
         if !active[i] {
             continue;
         }
-        let xi = xs[i];
-        let yi = ys[i];
-        let cx = (xi / SEPARATION_CELL).floor() as i32;
-        let cy = (yi / SEPARATION_CELL).floor() as i32;
-        let mut push_x = 0.0_f32;
-        let mut push_y = 0.0_f32;
-        let mut checks = 0usize;
-
-        'cells: for oy in -1..=1 {
-            for ox in -1..=1 {
-                let key = (((cy + oy) as u32 as u64) << 32) | ((cx + ox) as u32 as u64);
-                let start = cells.partition_point(|row| row.0 < key);
-                for &(cell, j) in &cells[start..] {
-                    if cell != key {
-                        break;
-                    }
-                    if j == i {
-                        continue;
-                    }
-                    checks += 1;
-                    if checks > SEPARATION_NEIGHBOR_BUDGET {
-                        break 'cells;
-                    }
-                    let dx = SpatialGrid::wrapped_dx(xi, xs[j]);
-                    let dy = ys[j] - yi;
-                    let d2 = dx * dx + dy * dy;
-                    if d2 >= CITIZEN_PERSONAL_SPACE * CITIZEN_PERSONAL_SPACE {
-                        continue;
-                    }
-                    let d = d2.sqrt();
-                    if d > 1e-4 {
-                        let w = (CITIZEN_PERSONAL_SPACE - d) / CITIZEN_PERSONAL_SPACE * 0.55;
-                        push_x -= dx / d * w;
-                        push_y -= dy / d * w;
-                    } else {
-                        // Exact stack: each citizen takes a stable, id-derived
-                        // direction. Nobody is left on the same point.
-                        let (ux, uy) = crowd_direction(ids[i] ^ ids[j].rotate_left(17));
-                        push_x += ux * 0.60;
-                        push_y += uy * 0.60;
-                    }
-                }
-            }
-        }
-
+        let (push_x, push_y) = pushes[i];
         let mag = (push_x * push_x + push_y * push_y).sqrt();
         if mag < 1e-5 {
             continue;
         }
+        let xi = xs[i];
+        let yi = ys[i];
         let scale = (MAX_SEPARATION_STEP / mag).min(1.0);
         let nx = (xi + push_x * scale).rem_euclid(GRID_W as f32);
         let ny = (yi + push_y * scale).clamp(10.0, (GRID_H - 11) as f32);
@@ -2436,9 +2465,8 @@ impl BeingsWorld {
         kin_proximity: &[KinProximity],
     ) -> Vec<AutonomyIntent> {
         let n = self.ids.len();
-        let mut out = Vec::with_capacity(n);
         if n == 0 {
-            return out;
+            return Vec::new();
         }
         let avg_wealth = (self.wealth.iter().sum::<f32>() / n as f32).max(8.0);
         let (focus_x, focus_y, focus_radius) = self.cognition_focus;
@@ -2456,123 +2484,121 @@ impl BeingsWorld {
         } else {
             1
         };
-        for i in 0..n {
-            // Autonomy uses the same cognition LOD as the reflex brain. A
-            // distant being keeps its last intention for a few ticks instead
-            // of paying planning cost on every substep.
-            let dxf = SpatialGrid::wrapped_dx(self.x[i], focus_x);
-            let dyf = self.y[i] - focus_y;
-            let d2f = dxf * dxf + dyf * dyf;
-            let interval = if d2f <= focus_r2 {
-                1
-            } else if d2f <= focus_r2 * 4.0 {
-                2
-            } else if d2f <= focus_r2 * 16.0 {
-                4
-            } else {
-                8
-            };
-            let interval = interval.max(global_stride);
-            let due = ((self.step_count as usize).wrapping_add(i) & (interval - 1)) == 0;
-            if !due {
-                out.push(self.autonomy.cached_intent(i).unwrap_or(AutonomyIntent {
-                    goal: crate::sim::autonomy::Goal::Survive,
-                    action: AutonomyAction::Forage,
-                    target: None,
-                    urgency: 0.25,
-                    aspiration: crate::sim::autonomy::Aspiration::Steward,
-                }));
-                continue;
-            }
-            let x = self.x[i];
-            let y = self.y[i];
-            let food = planet.biomass[planet.idx_at(x, y)];
-            let danger = hazards.hazard_at(x, y);
-            let health = if self.infection_strain[i].is_some() {
-                0.55
-            } else {
-                1.0
-            };
-            let home = self
-                .home_id[i]
-                .map(|_| (self.home_x[i], self.home_y[i]));
-            let school = if self.has_school_target[i] {
-                Some((self.school_x[i], self.school_y[i]))
-            } else {
-                None
-            };
-            let school_gap = school.is_some()
-                && (self.school_archive_mask[i] & !self.discoveries[i]) != 0;
-            let work = self.work_id[i].map(|_| (self.work_x[i], self.work_y[i]));
-            let tech = self.discoveries[i].count_ones() as f32 / 14.0;
-            let status =
-                (self.education_level[i] * 0.55 + tech * 0.30 + (self.wealth[i] / 200.0).min(0.15))
-                    .clamp(0.0, 1.0);
-            let lifespan = (280.0 * self.genome[i].longevity_gene).max(1.0);
-            let openness = self
-                .autonomy
-                .mind(i)
-                .map(|m| m.culture_openness)
-                .unwrap_or(0.5);
-            // A wild frontier is always visible, but a settled citizen still
-            // needs a strong learned Explore goal to choose it over work and
-            // family. Nomads get an extra pull because they have no home.
-            let frontier = {
-                let base = (self.ids[i] as f32 * 0.618_034
-                    + self.step_count as f32 * 0.071)
-                    .rem_euclid(TAU);
-                let dist = 70.0 + (self.ids[i] % 91) as f32;
-                let mut found = None;
-                for k in 0..4 {
-                    let a = base + k as f32 * TAU / 4.0;
-                    let cx = (x + a.cos() * dist).rem_euclid(GRID_W as f32);
-                    let cy = (y + a.sin() * dist).clamp(9.0, (GRID_H - 10) as f32);
-                    if !planet.is_water_at(cx, cy) {
-                        found = Some((cx, cy));
-                        break;
-                    }
+        let step_count = self.step_count;
+        // Building each `Situation` is read-only, and `plan_minds` below only
+        // touches the owning mind row. Both passes are therefore independent
+        // per citizen and run in parallel with identical results.
+        let situations: Vec<Option<Situation>> = (0..n)
+            .into_par_iter()
+            .map(|i| {
+                // Autonomy uses the same cognition LOD as the reflex brain. A
+                // distant being keeps its last intention for a few ticks
+                // instead of paying planning cost on every substep.
+                let dxf = SpatialGrid::wrapped_dx(self.x[i], focus_x);
+                let dyf = self.y[i] - focus_y;
+                let d2f = dxf * dxf + dyf * dyf;
+                let interval = if d2f <= focus_r2 {
+                    1
+                } else if d2f <= focus_r2 * 4.0 {
+                    2
+                } else if d2f <= focus_r2 * 16.0 {
+                    4
+                } else {
+                    8
+                };
+                let interval = interval.max(global_stride);
+                let due = ((step_count as usize).wrapping_add(i) & (interval - 1)) == 0;
+                if !due {
+                    return None;
                 }
-                found
-            };
-            let kin = kin_proximity.get(i).copied().unwrap_or_default();
-            let kin_target = kin
-                .nearest
-                .map(|(j, _)| (self.x[j], self.y[j]));
-            let situation = Situation {
-                day,
-                x,
-                y,
-                world_w: GRID_W as f32,
-                world_h: GRID_H as f32,
-                energy_frac: (self.energy[i] / self.max_energy[i]).clamp(0.0, 1.0),
-                local_food: food,
-                danger,
-                health,
-                social_need: self.social_need[i],
-                wealth: self.wealth[i],
-                peer_wealth: avg_wealth,
-                status,
-                age_frac: (self.age_days[i] / lifespan).clamp(0.0, 1.0),
-                offspring: kin.living_children as u32,
-                kin_nearby: kin.nearby,
-                has_partner: kin.has_partner,
-                partner_bond: kin.partner_bond,
-                kin_target,
-                home,
-                school,
-                work,
-                leader: None,
-                school_gap,
-                trade_available: work.is_some(),
-                frontier,
-                tribe_center: None,
-                grievance: 0.0,
-                culture_openness: openness,
-                day_phase,
-            };
-            out.push(self.autonomy.tick(i, &situation, dt_days, day));
-        }
-        out
+                let x = self.x[i];
+                let y = self.y[i];
+                let food = planet.biomass[planet.idx_at(x, y)];
+                let danger = hazards.hazard_at(x, y);
+                let health = if self.infection_strain[i].is_some() {
+                    0.55
+                } else {
+                    1.0
+                };
+                let home = self
+                    .home_id[i]
+                    .map(|_| (self.home_x[i], self.home_y[i]));
+                let school = if self.has_school_target[i] {
+                    Some((self.school_x[i], self.school_y[i]))
+                } else {
+                    None
+                };
+                let school_gap = school.is_some()
+                    && (self.school_archive_mask[i] & !self.discoveries[i]) != 0;
+                let work = self.work_id[i].map(|_| (self.work_x[i], self.work_y[i]));
+                let tech = self.discoveries[i].count_ones() as f32 / 14.0;
+                let status =
+                    (self.education_level[i] * 0.55 + tech * 0.30 + (self.wealth[i] / 200.0).min(0.15))
+                        .clamp(0.0, 1.0);
+                let lifespan = (280.0 * self.genome[i].longevity_gene).max(1.0);
+                let openness = self
+                    .autonomy
+                    .mind(i)
+                    .map(|m| m.culture_openness)
+                    .unwrap_or(0.5);
+                // A wild frontier is always visible, but a settled citizen still
+                // needs a strong learned Explore goal to choose it over work and
+                // family. Nomads get an extra pull because they have no home.
+                let frontier = {
+                    let base = (self.ids[i] as f32 * 0.618_034 + step_count as f32 * 0.071)
+                        .rem_euclid(TAU);
+                    let dist = 70.0 + (self.ids[i] % 91) as f32;
+                    let mut found = None;
+                    for k in 0..4 {
+                        let a = base + k as f32 * TAU / 4.0;
+                        let cx = (x + a.cos() * dist).rem_euclid(GRID_W as f32);
+                        let cy = (y + a.sin() * dist).clamp(9.0, (GRID_H - 10) as f32);
+                        if !planet.is_water_at(cx, cy) {
+                            found = Some((cx, cy));
+                            break;
+                        }
+                    }
+                    found
+                };
+                let kin = kin_proximity.get(i).copied().unwrap_or_default();
+                let kin_target = kin
+                    .nearest
+                    .map(|(j, _)| (self.x[j], self.y[j]));
+                Some(Situation {
+                    day,
+                    x,
+                    y,
+                    world_w: GRID_W as f32,
+                    world_h: GRID_H as f32,
+                    energy_frac: (self.energy[i] / self.max_energy[i]).clamp(0.0, 1.0),
+                    local_food: food,
+                    danger,
+                    health,
+                    social_need: self.social_need[i],
+                    wealth: self.wealth[i],
+                    peer_wealth: avg_wealth,
+                    status,
+                    age_frac: (self.age_days[i] / lifespan).clamp(0.0, 1.0),
+                    offspring: kin.living_children as u32,
+                    kin_nearby: kin.nearby,
+                    has_partner: kin.has_partner,
+                    partner_bond: kin.partner_bond,
+                    kin_target,
+                    home,
+                    school,
+                    work,
+                    leader: None,
+                    school_gap,
+                    trade_available: work.is_some(),
+                    frontier,
+                    tribe_center: None,
+                    grievance: 0.0,
+                    culture_openness: openness,
+                    day_phase,
+                })
+            })
+            .collect();
+        self.autonomy.plan_minds(&situations, dt_days, day)
     }
 
     pub fn step(
@@ -2661,7 +2687,13 @@ impl BeingsWorld {
         crate::sim::perf_probe::add("beings.idmap", plan_at);
         #[cfg(test)]
         let mut plan_at = Instant::now();
-        self.update_partnerships(year, autonomy_day, &idx_of);
+        // Bond formation is a slow social process, not a reflex. Rechecking it
+        // every tick is redundant; a short cadence only delays a new
+        // partnership by a few frames while everyone keeps their full
+        // remembered bonds in between.
+        if self.step_count % 4 == 0 {
+            self.update_partnerships(year, autonomy_day, &idx_of);
+        }
         #[cfg(test)]
         crate::sim::perf_probe::add("beings.partnerships", plan_at);
         #[cfg(test)]
@@ -2763,26 +2795,36 @@ impl BeingsWorld {
         // think they know: a believed-poisoned patch weakens the remembered
         // food pull, and believed danger is fed to the brain exactly like a
         // real hazard (without applying any real damage).
-        let mut belief_food_bias = Vec::with_capacity(n);
-        let mut belief_danger = Vec::with_capacity(n);
-        for i in 0..n {
-            belief_food_bias.push(self.beliefs.food_memory_bias(
-                i,
-                self.mem_food_x[i],
-                self.mem_food_y[i],
-            ));
-            belief_danger.push(self.beliefs.believed_danger(i, self.x[i], self.y[i]));
-        }
-        let belief_food_bias = belief_food_bias;
-        let belief_danger = belief_danger;
+        let (belief_food_bias, belief_danger): (Vec<f32>, Vec<f32>) = (0..n)
+            .into_par_iter()
+            .map(|i| {
+                (
+                    self.beliefs.food_memory_bias(
+                        i,
+                        self.mem_food_x[i],
+                        self.mem_food_y[i],
+                    ),
+                    self.beliefs.believed_danger(i, self.x[i], self.y[i]),
+                )
+            })
+            .unzip();
         #[cfg(test)]
         crate::sim::perf_probe::lap("beings.beliefs", &mut phase);
 
         let mut decisions: Vec<BeingDecision> = Vec::with_capacity(n);
+        // Full-thought traces are written straight into their own bounded ring
+        // from the parallel pass. Each row owns its trace, so this is the same
+        // push the sequential apply loop used to do, without copying the large
+        // `TraceEntry` through `BeingDecision` first.
+        if self.traces.len() < n {
+            self.traces.resize_with(n, BeingTrace::new);
+        }
+        let trace_rows: &mut [BeingTrace] = &mut self.traces[..n];
         self.brains[..n]
             .par_iter_mut()
+            .zip(trace_rows.par_iter_mut())
             .enumerate()
-            .map(|(i, brain)| {
+            .map(|(i, (brain, trace))| {
                 let qx = xs[i];
                 let qy = ys[i];
                 let ang = angles[i];
@@ -2885,7 +2927,6 @@ impl BeingsWorld {
                         rest_drive: out[15],
                         freshly_thought: false,
                         outputs: out,
-                        trace: None,
                     };
                 }
 
@@ -3084,7 +3125,7 @@ impl BeingsWorld {
 
                 let out = brain.forward(&inputs);
                 brain.observe_world(&inputs, &out);
-                let trace = TraceEntry {
+                trace.push(TraceEntry {
                     tick,
                     day: autonomy_day,
                     inputs,
@@ -3093,7 +3134,7 @@ impl BeingsWorld {
                     reward: 0.0,
                     energy: energies[i],
                     recurrent: brain.is_recurrent(),
-                };
+                });
                 let mut new_ang = wrap_angle(ang + out[0] * 2.8 * sim_dt);
                 let sprint = out[3] > 0.35 && energies[i] > 20.0;
                 let mut base_speed =
@@ -3254,7 +3295,6 @@ impl BeingsWorld {
                     rest_drive: out[15],
                     freshly_thought: true,
                     outputs: out,
-                    trace: Some(trace),
                 }
             })
             .collect_into_vec(&mut decisions);
@@ -3335,7 +3375,19 @@ impl BeingsWorld {
             u32,
         )> = Vec::new();
 
+        #[cfg(all(test, feature = "perf-sections"))]
+        let mut apply_sections = [0.0_f64; 10];
+        #[cfg(all(test, feature = "perf-sections"))]
+        macro_rules! lap_section {
+            ($idx:expr, $at:ident) => {{
+                let now = Instant::now();
+                apply_sections[$idx] += now.duration_since($at).as_secs_f64() * 1_000.0;
+                $at = now;
+            }};
+        }
         for i in 0..n {
+            #[cfg(test)]
+            let mut section_at = Instant::now();
             let dec = &decisions[i];
             self.angle[i] = dec.angle;
             self.speaking[i] = dec.speaking;
@@ -3344,11 +3396,6 @@ impl BeingsWorld {
             self.heard_word[i] = dec.heard_word;
             self.heard_meaning[i] = dec.heard_meaning;
             self.last_outputs[i] = dec.outputs;
-            if let Some(entry) = dec.trace {
-                if let Some(trace) = self.traces.get_mut(i) {
-                    trace.push(entry);
-                }
-            }
             self.build_intent[i] = false;
             if dec.freshly_thought {
                 self.full_think_count += 1;
@@ -3484,6 +3531,8 @@ impl BeingsWorld {
                 }
             }
             self.mem_food_str[i] = (self.mem_food_str[i] - 0.015 * sim_dt).max(0.0);
+            #[cfg(all(test, feature = "perf-sections"))]
+            lap_section!(0, section_at);
 
             // Interior state. A citizen that has entered a building stays
             // there while resting or during the work window, then exits
@@ -3583,6 +3632,8 @@ impl BeingsWorld {
                 }
             }
 
+            #[cfg(all(test, feature = "perf-sections"))]
+            lap_section!(1, section_at);
             // Real Physical Classroom Study at the Village Academy!
             self.studying_at_school[i] = false;
             if dec.going_to_school && self.has_school_target[i] {
@@ -3656,6 +3707,8 @@ impl BeingsWorld {
                 self.walk_phase[i] = settle_gait(self.walk_phase[i], sim_dt);
             }
 
+            #[cfg(all(test, feature = "perf-sections"))]
+            lap_section!(2, section_at);
             self.age_days[i] += sim_dt;
             let brain_tax = self.brains[i].energy_tax();
             let sprint_tax = if dec.sprint { 2.2 } else { 0.0 };
@@ -3717,6 +3770,8 @@ impl BeingsWorld {
                 self.build_intent[i] = true;
             }
 
+            #[cfg(all(test, feature = "perf-sections"))]
+            lap_section!(3, section_at);
             // Need-driven experimentation. An individual facing a real
             // problem (cold, hunger, injury, a predator, stubborn stone) tries
             // a related activity. Success and failure both teach, but failure
@@ -3899,6 +3954,8 @@ impl BeingsWorld {
                 }
             }
 
+            #[cfg(all(test, feature = "perf-sections"))]
+            lap_section!(4, section_at);
             // Genuine Peer-to-Peer Economic Trade Deals!
             if let Some((k_idx, dist)) = dec.nearest_kin_idx {
                 // A believed traitor is refused before any goods move, even
@@ -4042,6 +4099,8 @@ impl BeingsWorld {
                     }
                 }
             }
+            #[cfg(all(test, feature = "perf-sections"))]
+            lap_section!(5, section_at);
             if dec.hazard_here > 0.05 {
                 let home_shield = if self.inside_home[i] { 0.35 } else { 1.0 };
                 let dmg = dec.hazard_here * 24.0 * home_shield * sim_dt;
@@ -4252,6 +4311,8 @@ impl BeingsWorld {
                 }
             }
 
+            #[cfg(all(test, feature = "perf-sections"))]
+            lap_section!(6, section_at);
             // Detailed, bounded injury progression. The five injury types share
             // one normalized model: bleeding drains health, pain slows action
             // and pushes rest, shock can incapacitate, untreated wounds can
@@ -4309,14 +4370,12 @@ impl BeingsWorld {
             let intrinsic = self.brains[i].take_intrinsic();
             let applied_reward = reward + intrinsic;
             // Brain updates are independent per row. Collect the reward here
-            // and apply all brains in parallel after the sequential pass; this
-            // keeps exactly the same per-brain result and tick order.
+            // and apply all brains and trace rewards in parallel after the
+            // sequential pass; this keeps exactly the same per-brain result
+            // and tick order.
             rewarded[i] = applied_reward;
-            if dec.trace.is_some() {
-                if let Some(trace) = self.traces.get_mut(i) {
-                    trace.set_last_reward(applied_reward);
-                }
-            }
+            #[cfg(all(test, feature = "perf-sections"))]
+            lap_section!(7, section_at);
             let mut reproduction_reward = 0.0_f32;
             // A due birth must be handled even if the parent has lost its
             // partner, so take it before the conception gate.
@@ -4367,12 +4426,13 @@ impl BeingsWorld {
                     )
                     .unwrap_or(0.0)
                     + pronatalism;
-                let conception_candidate = self.conception_candidate(
+                let conception_candidate = self.conception_candidate_with_index(
                     i,
                     autonomy_day,
                     max_beings,
                     newborns.len(),
                     family_desire,
+                    &idx_of,
                 );
                 if let Some(partner) = conception_candidate {
                 // Culture and desire raise the chance, but there is no fixed
@@ -4434,7 +4494,12 @@ impl BeingsWorld {
                     }
                 }
             } else if self.allow_single_parent_births
-                && self.single_parent_candidate(i, autonomy_day, family_desire)
+                && self.single_parent_candidate_with_index(
+                    i,
+                    autonomy_day,
+                    family_desire,
+                    &idx_of,
+                )
             {
                 // Explicit, rare exception: a healthy, housed, exceptionally
                 // family-oriented adult with no possible partner. Never the
@@ -4594,13 +4659,10 @@ impl BeingsWorld {
             }
             if reproduction_reward > 0.0 {
                 rewarded[i] += reproduction_reward;
-                if dec.trace.is_some() {
-                    if let Some(trace) = self.traces.get_mut(i) {
-                        trace.add_last_reward(reproduction_reward);
-                    }
-                }
             }
 
+            #[cfg(all(test, feature = "perf-sections"))]
+            lap_section!(8, section_at);
             let old_age = self.age_days[i] > 280.0 * self.genome[i].longevity_gene;
             if self.health[i] <= 0.0 || self.energy[i] <= 0.0 || old_age {
                 if self.death_cause[i].is_none() {
@@ -4619,8 +4681,16 @@ impl BeingsWorld {
                 self.health[i] = self.health[i].max(0.0);
                 dead[i] = true;
             }
+            #[cfg(all(test, feature = "perf-sections"))]
+            lap_section!(9, section_at);
         }
 
+        #[cfg(all(test, feature = "perf-sections"))]
+        {
+            for (idx, ms) in apply_sections.iter().enumerate() {
+                crate::sim::perf_probe::add_ms(APPLY_SECTION_NAMES[idx], *ms);
+            }
+        }
         #[cfg(test)]
         crate::sim::perf_probe::lap("beings.apply", &mut phase);
         // Apply the collected rewards in parallel. Each row only touches its
@@ -4628,10 +4698,18 @@ impl BeingsWorld {
         // in-loop `apply_reward` calls.
         #[cfg(test)]
         let mut reward_phase = Instant::now();
+        let reward_traces: &mut [BeingTrace] = &mut self.traces[..n];
         self.brains[..n]
             .par_iter_mut()
             .zip(rewarded.par_iter())
-            .for_each(|(brain, &reward)| brain.apply_reward(reward));
+            .zip(reward_traces.par_iter_mut())
+            .zip(decisions.par_iter())
+            .for_each(|(((brain, &reward), trace), dec)| {
+                brain.apply_reward(reward);
+                if dec.freshly_thought {
+                    trace.set_last_reward(reward);
+                }
+            });
         #[cfg(test)]
         crate::sim::perf_probe::lap("beings.reward", &mut reward_phase);
         // Personal space: resolve body overlaps left by movement and shared
@@ -4800,7 +4878,12 @@ impl BeingsWorld {
         }
 
         self.dictionary = self.language_tracker.decay_and_summarize();
-        self.recompute_stats();
+        // These aggregates are presentation/save telemetry. Refreshing them a
+        // few times per second is indistinguishable in the UI, while the brain
+        // structure counters are the most expensive part of the tail pass.
+        if tick % 4 == 0 {
+            self.recompute_stats();
+        }
         #[cfg(test)]
         crate::sim::perf_probe::lap("beings.tail", &mut phase);
         self.last_step_ms = t0.elapsed().as_secs_f32() * 1000.0;
@@ -5030,6 +5113,15 @@ impl BeingsWorld {
     /// become the co-parent of this birth. Returns `None` rather than inventing
     /// a second parent.
     fn co_parent_for(&self, idx: usize) -> Option<u64> {
+        let idx_of = self.id_index_map();
+        self.co_parent_for_with_index(idx, &idx_of)
+    }
+
+    fn co_parent_for_with_index(
+        &self,
+        idx: usize,
+        idx_of: &HashMap<u64, usize>,
+    ) -> Option<u64> {
         let id = self.ids[idx];
         if let Some(partner) = self.family.live_partner(id) {
             return Some(partner);
@@ -5043,7 +5135,7 @@ impl BeingsWorld {
             if self.family.live_partner(person.id).is_some() {
                 continue;
             }
-            let Some(j) = self.index_of_id(person.id) else {
+            let Some(&j) = idx_of.get(&person.id) else {
                 continue;
             };
             if !self.is_adult(j) || j == idx {
@@ -5098,6 +5190,26 @@ impl BeingsWorld {
         pending_newborns: usize,
         family_desire: f32,
     ) -> Option<u64> {
+        let idx_of = self.id_index_map();
+        self.conception_candidate_with_index(
+            idx,
+            day,
+            max_beings,
+            pending_newborns,
+            family_desire,
+            &idx_of,
+        )
+    }
+
+    fn conception_candidate_with_index(
+        &self,
+        idx: usize,
+        day: f64,
+        max_beings: usize,
+        pending_newborns: usize,
+        family_desire: f32,
+        idx_of: &HashMap<u64, usize>,
+    ) -> Option<u64> {
         if idx >= self.ids.len() || !self.is_adult(idx) {
             return None;
         }
@@ -5144,9 +5256,9 @@ impl BeingsWorld {
                 }
                 partner
             }
-            None => self.co_parent_for(idx)?,
+            None => self.co_parent_for_with_index(idx, idx_of)?,
         };
-        let j = self.index_of_id(partner)?;
+        let j = *idx_of.get(&partner)?;
         if j == idx || !self.is_adult(j) {
             return None;
         }
@@ -5189,6 +5301,17 @@ impl BeingsWorld {
     /// [`Self::allow_single_parent_births`] is enabled, and still far rarer
     /// than a couple's conception.
     fn single_parent_candidate(&self, idx: usize, day: f64, family_desire: f32) -> bool {
+        let idx_of = self.id_index_map();
+        self.single_parent_candidate_with_index(idx, day, family_desire, &idx_of)
+    }
+
+    fn single_parent_candidate_with_index(
+        &self,
+        idx: usize,
+        day: f64,
+        family_desire: f32,
+        idx_of: &HashMap<u64, usize>,
+    ) -> bool {
         if !self.allow_single_parent_births || idx >= self.ids.len() || !self.is_adult(idx) {
             return false;
         }
@@ -5202,7 +5325,9 @@ impl BeingsWorld {
             return false;
         }
         let id = self.ids[idx];
-        if self.family.live_partner(id).is_some() || self.co_parent_for(idx).is_some() {
+        if self.family.live_partner(id).is_some()
+            || self.co_parent_for_with_index(idx, idx_of).is_some()
+        {
             return false;
         }
         self.pregnancies.can_conceive(id, None, day)
@@ -5242,8 +5367,11 @@ impl BeingsWorld {
             .filter(|p| p.kind.is_human())
             .map(|p| (p.a_id, p.b_id))
             .collect();
+        // One id -> row map serves every pair, instead of two linear scans of
+        // the whole population per couple.
+        let idx_of = self.id_index_map();
         for (a, b) in pairs {
-            let (Some(ia), Some(ib)) = (self.index_of_id(a), self.index_of_id(b)) else {
+            let (Some(ia), Some(ib)) = (idx_of.get(&a).copied(), idx_of.get(&b).copied()) else {
                 courtship.end_human(a, b);
                 continue;
             };
@@ -5294,25 +5422,24 @@ impl BeingsWorld {
         if n < 2 {
             return;
         }
+        let mut bonds: Vec<(u64, f32)> = Vec::with_capacity(crate::sim::autonomy::MAX_PEOPLE);
         for i in 0..n {
             let id = self.ids[i];
             if self.family.live_partner(id).is_some() || !self.is_adult(i) {
                 continue;
             }
-            let mut bonds: Vec<(u64, f32)> = self
-                .autonomy
-                .mind(i)
-                .map(|m| {
+            bonds.clear();
+            if let Some(m) = self.autonomy.mind(i) {
+                bonds.extend(
                     m.memory
                         .people
                         .iter()
                         .filter(|p| p.affinity >= 0.40)
-                        .map(|p| (p.id, p.affinity))
-                        .collect()
-                })
-                .unwrap_or_default();
+                        .map(|p| (p.id, p.affinity)),
+                );
+            }
             bonds.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-            for (partner_id, _) in bonds {
+            for &(partner_id, _) in &bonds {
                 let Some(&j) = idx_of.get(&partner_id) else {
                     continue;
                 };
@@ -5357,65 +5484,68 @@ impl BeingsWorld {
     /// One bounded pass over real partner/child/parent links for every row.
     fn real_kin_proximity(&self, idx_of: &HashMap<u64, usize>) -> Vec<KinProximity> {
         let n = self.ids.len();
-        let mut out = Vec::with_capacity(n);
-        for i in 0..n {
-            let mut prox = KinProximity::default();
-            let max_d = self.genome[i].sensor_range.clamp(8.0, 60.0);
-            let mut best_d2 = f32::INFINITY;
-            let mut kin = [usize::MAX; 12];
-            let mut k = 0usize;
-            if let Some(rec) = self.family.record(self.ids[i]) {
-                if let Some(partner_id) = rec.partner {
-                    if rec.partner_alive {
-                        prox.has_partner = true;
-                        prox.partner_bond = self
-                            .autonomy
-                            .bond_with(i, partner_id)
-                            .clamp(0.0, 1.0);
+        // Each row reads only its own family record and the read-only position
+        // arrays, so the pass can run in parallel with identical results.
+        (0..n)
+            .into_par_iter()
+            .map(|i| {
+                let mut prox = KinProximity::default();
+                let max_d = self.genome[i].sensor_range.clamp(8.0, 60.0);
+                let mut best_d2 = f32::INFINITY;
+                let mut kin = [usize::MAX; 12];
+                let mut k = 0usize;
+                if let Some(rec) = self.family.record(self.ids[i]) {
+                    if let Some(partner_id) = rec.partner {
+                        if rec.partner_alive {
+                            prox.has_partner = true;
+                            prox.partner_bond = self
+                                .autonomy
+                                .bond_with(i, partner_id)
+                                .clamp(0.0, 1.0);
+                        }
+                        if let Some(&j) = idx_of.get(&partner_id) {
+                            if k < kin.len() {
+                                kin[k] = j;
+                                k += 1;
+                            }
+                        }
                     }
-                    if let Some(&j) = idx_of.get(&partner_id) {
-                        if k < kin.len() {
-                            kin[k] = j;
-                            k += 1;
+                    for child in &rec.children {
+                        if let Some(&j) = idx_of.get(child) {
+                            prox.living_children = prox.living_children.saturating_add(1);
+                            if k < kin.len() {
+                                kin[k] = j;
+                                k += 1;
+                            }
+                        }
+                    }
+                    for parent in &rec.parents {
+                        if let Some(&j) = idx_of.get(parent) {
+                            if k < kin.len() {
+                                kin[k] = j;
+                                k += 1;
+                            }
                         }
                     }
                 }
-                for child in &rec.children {
-                    if let Some(&j) = idx_of.get(child) {
-                        prox.living_children = prox.living_children.saturating_add(1);
-                        if k < kin.len() {
-                            kin[k] = j;
-                            k += 1;
-                        }
+                for &j in &kin[..k] {
+                    if j == i {
+                        continue;
+                    }
+                    let dx = SpatialGrid::wrapped_dx(self.x[i], self.x[j]);
+                    let dy = self.y[j] - self.y[i];
+                    let d2 = dx * dx + dy * dy;
+                    if d2 <= 32.0 * 32.0 {
+                        prox.nearby = prox.nearby.saturating_add(1);
+                    }
+                    if d2 < best_d2 && d2 <= max_d * max_d {
+                        best_d2 = d2;
+                        prox.nearest = Some((j, best_d2.sqrt()));
                     }
                 }
-                for parent in &rec.parents {
-                    if let Some(&j) = idx_of.get(parent) {
-                        if k < kin.len() {
-                            kin[k] = j;
-                            k += 1;
-                        }
-                    }
-                }
-            }
-            for &j in &kin[..k] {
-                if j == i {
-                    continue;
-                }
-                let dx = SpatialGrid::wrapped_dx(self.x[i], self.x[j]);
-                let dy = self.y[j] - self.y[i];
-                let d2 = dx * dx + dy * dy;
-                if d2 <= 32.0 * 32.0 {
-                    prox.nearby = prox.nearby.saturating_add(1);
-                }
-                if d2 < best_d2 && d2 <= max_d * max_d {
-                    best_d2 = d2;
-                    prox.nearest = Some((j, best_d2.sqrt()));
-                }
-            }
-            out.push(prox);
-        }
-        out
+                prox
+            })
+            .collect()
     }
 
     /// A home already occupied by this being's partner or parent. Used by the

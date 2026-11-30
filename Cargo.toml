@@ -9,6 +9,9 @@ description = "2D Miniature Solar System, Emergent Neural Evolution & Civilizati
 # automatically at startup (CPU fallback still keeps the game running if no
 # adapter is available).
 default = ["gpu", "gpu-render"]
+# Per-section timings inside the 2,500-citizen apply loop. Off by default so
+# the benchmark's real frame times are never distorted by probe overhead.
+perf-sections = []
 # Optional GPU (wgpu) compute for batched language-grounding distances.
 # CPU fallback is always built and used unless this feature is enabled and the
 # caller explicitly opts in at runtime.

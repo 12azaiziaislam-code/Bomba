@@ -16,6 +16,12 @@ pub(crate) fn reset() {
 
 pub(crate) fn add(name: &'static str, start: Instant) {
     let ms = start.elapsed().as_secs_f64() * 1_000.0;
+    add_ms(name, ms);
+}
+
+/// Record an already-measured duration. Used by inner loops that accumulate
+/// many small sections into local buckets before one probe update per frame.
+pub(crate) fn add_ms(name: &'static str, ms: f64) {
     PHASES.with(|phases| {
         let mut phases = phases.borrow_mut();
         if let Some(row) = phases.iter_mut().find(|row| row.0 == name) {
