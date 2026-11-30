@@ -1142,6 +1142,9 @@ pub struct FaunaWorld {
     /// so a random extinction cannot wipe a niche permanently; controlled
     /// experiments turn it off to measure predation honestly.
     pub founder_rescue: bool,
+    /// Number of animals injected by the last-resort founder rescue. A
+    /// long-run report counts these so a green run cannot hide free spawn.
+    pub founder_rescues: u64,
 
     /// LOD state per agent: `ACTIVE_REGION` for a fully simulated row,
     /// otherwise the coarse region it is parked in.
@@ -1202,6 +1205,7 @@ impl FaunaWorld {
             total_disease_deaths: 0,
             last_step_ms: 0.0,
             founder_rescue: true,
+            founder_rescues: 0,
             cohort_region: Vec::with_capacity(12000),
             active_count: 0,
             cohort_transition_budget: 256,
@@ -2490,17 +2494,25 @@ impl FaunaWorld {
         self.recount();
         if self.founder_rescue {
             if self.herbivore_count < 160 && self.len() + 120 < max_population {
+                let before = self.len();
                 self.spawn_batch(planet, Species::Deer, 30);
                 self.spawn_batch(planet, Species::Hare, 30);
                 self.spawn_batch(planet, Species::Bison, 20);
                 self.spawn_batch(planet, Species::Elk, 10);
                 self.spawn_batch(planet, Species::Boar, 20);
+                self.founder_rescues = self
+                    .founder_rescues
+                    .saturating_add((self.len() - before) as u64);
             }
             // Last-resort founder pair(s): prevent a total predator extinction
             // before human hunting and prey cycles can shape the niche.
             if self.predator_count < 24 && self.len() + 6 < max_population {
+                let before = self.len();
                 self.spawn_batch(planet, Species::Wolf, 4);
                 self.spawn_batch(planet, Species::Fox, 2);
+                self.founder_rescues = self
+                    .founder_rescues
+                    .saturating_add((self.len() - before) as u64);
             }
         }
 

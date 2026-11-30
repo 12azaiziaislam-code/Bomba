@@ -814,6 +814,33 @@ mod tests {
     }
 
     #[test]
+    fn predator_cohort_does_not_collapse_without_a_founder_rescue() {
+        let _guard = test_guard();
+        let mut layer = CohortLayer::new(CohortKind::FaunaPredator);
+        layer.cells[0].population = 50;
+        layer.cells[0].energy = 0.85;
+        layer.cells[0].capacity = 1_000.0;
+        layer.cells[0].last_update_day = 0.0;
+        // Fifty years of low-density predator demography. There is no rescue
+        // spawn here: the rate itself must not guarantee extinction.
+        for _ in 0..(50 * 365) {
+            layer.cells[0].capacity = 1_000.0;
+            let _ = layer.advance_region_demography(0, 1.0, 10_000);
+            if layer.total_population() == 0 {
+                break;
+            }
+        }
+        assert!(
+            layer.total_population() > 0,
+            "predator cohorts went extinct in 50 years without a rescue spawn"
+        );
+        assert!(
+            layer.total_births > 0,
+            "predator cohorts produced no births in 50 years"
+        );
+    }
+
+    #[test]
     fn cohort_migration_only_moves_population() {
         let _guard = test_guard();
         let mut layer = CohortLayer::new(CohortKind::FaunaHerbivore);

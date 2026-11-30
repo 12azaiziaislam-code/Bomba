@@ -55,6 +55,8 @@ pub mod world_save;
 #[cfg(test)]
 mod balance_checks;
 #[cfg(test)]
+mod ecology_balance;
+#[cfg(test)]
 mod perf_2500;
 #[cfg(test)]
 mod perf_probe;

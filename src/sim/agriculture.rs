@@ -11,7 +11,7 @@
 //! and receives an [`AgriOutput`] per tribe. Agriculture mutates the planet
 //! directly for irrigation, soil depletion/recovery and grazing pressure.
 
-use crate::sim::planet::{soil_capacity, Biome, Planet};
+use crate::sim::planet::{soil_capacity, Biome, Planet, GRID_H, GRID_W};
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
 use std::collections::{BTreeMap, VecDeque};
@@ -636,6 +636,13 @@ impl Herd {
 // Barns / storage
 // ---------------------------------------------------------------------------
 
+/// Grain kept in the barn even when no herd is currently listed. This is the
+/// village's seed/feed buffer, not a spawned resource: it is grain that was
+/// harvested and deliberately not released to the larder. Without it every
+/// fast-forward frame emptied the barn and the first herd had no feed until
+/// the next harvest.
+const MIN_BARN_GRAIN: f32 = 45.0;
+
 #[derive(Clone, Debug)]
 pub struct Barn {
     pub tribe_id: u32,
@@ -698,6 +705,9 @@ pub struct AgriOutput {
     pub meat: f32,
     pub eggs: f32,
     pub feed_used: f32,
+    /// Food taken from the tribe larder to cover a pasture/stored-feed
+    /// deficit. This is real competition with the human larder, not a spawn.
+    pub feed_from_larder: f32,
     pub spoiled: f32,
     pub drought_loss: f32,
     pub fields_harvested: u32,
@@ -980,9 +990,15 @@ impl Agriculture {
             .or_insert_with(|| Barn::new(input.tribe_id));
         barn.capacity = capacity.max(120.0);
 
-        // Herds are created once a village practices agriculture. Additional
-        // breeds appear as the era advances.
-        if input.has_agriculture && !self.herds.iter().any(|h| h.tribe_id == input.tribe_id) {
+        // Herds are created once a village practices agriculture and has real
+        // farm land. Creating them on the strength of a technology alone put
+        // the first herd on bare village ground with no pasture or barn grain,
+        // and it starved before the first harvest. Additional breeds appear as
+        // the era advances.
+        if input.has_agriculture
+            && !input.farms.is_empty()
+            && !self.herds.iter().any(|h| h.tribe_id == input.tribe_id)
+        {
             let kinds: &[LivestockKind] = if input.era >= 3 {
                 &[
                     LivestockKind::Cattle,
@@ -999,12 +1015,13 @@ impl Agriculture {
             let breed_id = self.breed_for_kind(kind).unwrap_or(0);
             let id = self.next_herd_id;
             self.next_herd_id += 1;
+            let (hx, hy) = best_pasture_near(planet, input.center_x, input.center_y);
             self.herds.push(Herd {
                 id,
                 tribe_id: input.tribe_id,
                 breed_id,
-                x: input.center_x,
-                y: input.center_y,
+                x: hx,
+                y: hy,
                 adults: 8,
                 young: 2,
                 health: 0.8,
@@ -1068,6 +1085,13 @@ impl Agriculture {
         let sub_dt = dt / substeps as f32;
 
         let mut new_events: Vec<AgriEvent> = Vec::new();
+        // Per-tribe larder budget for this frame. Livestock may draw from it
+        // only after pasture and stored feed are exhausted; every unit taken
+        // is subtracted from the same food the people eat.
+        let mut larder_left: BTreeMap<u32, f32> = inputs
+            .iter()
+            .map(|i| (i.tribe_id, i.food_stock.max(0.0)))
+            .collect();
 
         for substep in 0..substeps {
             let day = year * 365.25 + (substep as f64 + 0.5) * sub_dt as f64;
@@ -1147,16 +1171,26 @@ impl Agriculture {
                 let barn = barns
                     .entry(herd.tribe_id)
                     .or_insert_with(|| Barn::new(herd.tribe_id));
-                let (products, feed, event) = step_herd(
+                let larder_available = larder_left
+                    .get(&herd.tribe_id)
+                    .copied()
+                    .unwrap_or(0.0);
+                let (products, feed, larder_feed, event) = step_herd(
                     herd,
                     breed,
                     barn,
                     planet,
                     sub_dt,
                     &mut self.rng,
+                    larder_available,
                     input.food_stock,
                     input.population,
                 );
+                if larder_feed > 0.0 {
+                    if let Some(left) = larder_left.get_mut(&herd.tribe_id) {
+                        *left = (*left - larder_feed).max(0.0);
+                    }
+                }
                 let out = outputs
                     .get_mut(&herd.tribe_id)
                     .expect("input exists for every herd");
@@ -1166,6 +1200,7 @@ impl Agriculture {
                 out.wool += products.wool;
                 out.hides += products.hides;
                 out.feed_used += feed;
+                out.feed_from_larder += larder_feed;
                 if let Some(kind) = event {
                     new_events.push(AgriEvent {
                         year,
@@ -1205,10 +1240,32 @@ impl Agriculture {
             // Daily release to the village larder (the tribe's `food_stock`
             // remains the household-level buffer; the barn is the farm buffer).
             // Scale by elapsed days: a 1-year fast-forward frame must release a
-            // year of stored grain, not one day's worth.
-            let release = barn
-                .grain
-                .min((input.population as f32 * 0.55 + 4.0) * dt);
+            // year of stored grain, not one day's worth. The larder target is
+            // this frame's draw plus a short buffer, so an already-fed village
+            // does not drain the barn that the herd needs.
+            let daily_draw = input.population as f32 * 0.55 + 4.0;
+            let larder_target = daily_draw * dt + input.population as f32 * 2.0 + 8.0;
+            let larder_room = (larder_target - input.food_stock).max(0.0);
+            // Keep a working feed reserve in the barn. Releasing every last
+            // grain unit to the larder at the end of a fast-forward frame is
+            // how a herd started the next season with an empty manger.
+            let feed_reserve: f32 = self
+                .herds
+                .iter()
+                .filter(|h| h.tribe_id == input.tribe_id)
+                .map(|h| {
+                    let per_day = self
+                        .breeds
+                        .get(h.breed_id as usize)
+                        .map(|b| b.feed_per_day)
+                        .unwrap_or(0.0);
+                    h.head() as f32 * per_day
+                })
+                .sum::<f32>()
+                * dt.min(120.0);
+            let releasable =
+                (barn.grain - feed_reserve.max(MIN_BARN_GRAIN)).max(0.0);
+            let release = releasable.min(daily_draw * dt).min(larder_room);
             barn.grain -= release;
             out.food += release;
 
@@ -1512,6 +1569,52 @@ fn recover_soil(field: &mut Field, planet: &mut Planet, idx: usize, cap: f32, dt
 // Herd simulation
 // ---------------------------------------------------------------------------
 
+/// Sum of biomass over the 3x3 grazing patch centred on `(cx, cy)`. Water
+/// contributes nothing; a herd needs a patch of grass, not one lucky tile.
+fn pasture_score(planet: &Planet, cx: f32, cy: f32) -> f32 {
+    let mut score = 0.0;
+    for oy in -1..=1 {
+        for ox in -1..=1 {
+            let x = (cx + ox as f32).rem_euclid(GRID_W as f32);
+            let y = (cy + oy as f32).clamp(0.0, (GRID_H - 1) as f32);
+            if !planet.is_water_at(x, y) {
+                score += planet.biomass[planet.idx_at(x, y)];
+            }
+        }
+    }
+    score
+}
+
+/// Best nearby pasture patch for a herd. This is placement, not a resource:
+/// the tile is ordinary planet biomass and the herd still consumes it through
+/// the normal grazing path. A village founded on bare ground would otherwise
+/// create its first herd on zero grass and starve it within days.
+fn best_pasture_near(planet: &Planet, cx: f32, cy: f32) -> (f32, f32) {
+    let mut best = (cx, cy, pasture_score(planet, cx, cy));
+    for radius in [6.0_f32, 14.0, 24.0, 36.0] {
+        for k in 0..8 {
+            let angle = k as f32 * std::f32::consts::TAU / 8.0;
+            let x = (cx + angle.cos() * radius).rem_euclid(GRID_W as f32);
+            let y = (cy + angle.sin() * radius).clamp(6.0, (GRID_H - 7) as f32);
+            if planet.is_water_at(x, y) {
+                continue;
+            }
+            let score = pasture_score(planet, x, y);
+            if score > best.2 {
+                best = (x, y, score);
+            }
+        }
+        if best.2 > 2.4 {
+            break;
+        }
+    }
+    if best.2 < 0.10 {
+        (cx.clamp(0.0, (GRID_W - 1) as f32), cy.clamp(6.0, (GRID_H - 7) as f32))
+    } else {
+        (best.0, best.1)
+    }
+}
+
 fn take_feed(barn: &mut Barn, amount: f32) -> f32 {
     let mut taken = barn.feed.min(amount).max(0.0);
     barn.feed -= taken;
@@ -1529,30 +1632,71 @@ fn step_herd(
     planet: &mut Planet,
     dt: f32,
     rng: &mut StdRng,
+    larder_available: f32,
     tribe_food: f32,
     population: u32,
-) -> (LivestockProducts, f32, Option<AgriEventKind>) {
+) -> (LivestockProducts, f32, f32, Option<AgriEventKind>) {
     let head = herd.head();
     let mut products = LivestockProducts::default();
     if head == 0 {
         herd.last_products = products;
-        return (products, 0.0, None);
+        return (products, 0.0, 0.0, None);
     }
     herd.age_days += dt;
 
     let feed_need = head as f32 * breed.feed_per_day * dt;
 
-    // Pasture first: graze a few nearby tiles. The planet's biomass and soil
-    // fertility respond to stocking pressure.
+    // Pasture first: a herd walks toward the best grass within a short radius
+    // instead of grazing one exhausted patch forever. The scan is deterministic
+    // and reads the same planet biomass field the rest of the ecology uses; no
+    // feed is created, the animals simply reach fresh growth. Movement is
+    // bounded to a slow walk so a herd cannot teleport across the map.
+    let current_bio = pasture_score(planet, herd.x, herd.y);
+    let mut best = (herd.x, herd.y, current_bio);
+    if current_bio < 2.4 {
+        let (bx, by) = best_pasture_near(planet, herd.x, herd.y);
+        let score = pasture_score(planet, bx, by);
+        if score > current_bio + 0.05 {
+            best = (bx, by, score);
+        }
+    }
+    if best.2 > current_bio + 0.05 {
+        let mut dx = best.0 - herd.x;
+        if dx > GRID_W as f32 * 0.5 {
+            dx -= GRID_W as f32;
+        } else if dx < -(GRID_W as f32) * 0.5 {
+            dx += GRID_W as f32;
+        }
+        let dy = best.1 - herd.y;
+        let dist = (dx * dx + dy * dy).sqrt().max(1e-3);
+        let step = (1.4 * dt).min(dist);
+        let nx = (herd.x + dx / dist * step).rem_euclid(GRID_W as f32);
+        let ny = (herd.y + dy / dist * step).clamp(6.0, (GRID_H - 7) as f32);
+        if !planet.is_water_at(nx, ny) {
+            herd.x = nx;
+            herd.y = ny;
+        }
+    }
+
     let mut eaten = 0.0;
     let bite = (head as f32 * 0.020 * dt).max(0.0);
-    for (dx, dy) in [(0.0, 0.0), (1.0, 0.0), (0.0, 1.0)] {
-        eaten += planet.graze_at(herd.x + dx, herd.y + dy, bite / 3.0);
+    for oy in -2..=2 {
+        for ox in -2..=2 {
+            let gx = (herd.x + ox as f32).rem_euclid(GRID_W as f32);
+            let gy = (herd.y + oy as f32).clamp(0.0, (GRID_H - 1) as f32);
+            eaten += planet.graze_at(gx, gy, bite / 25.0);
+        }
     }
     let pasture_feed = (eaten * 6.0).min(feed_need);
     let deficit = (feed_need - pasture_feed).max(0.0);
     let stored = take_feed(barn, deficit);
-    let supplied = pasture_feed + stored;
+    // The larder is a last resort. Take at most a tenth of what remains per
+    // day, so a well-fed village can carry its herd through a poor pasture
+    // season without eating the humans' entire reserve in one tick.
+    let larder_feed = (deficit - stored)
+        .max(0.0)
+        .min(larder_available.max(0.0) * 0.10 * dt);
+    let supplied = pasture_feed + stored + larder_feed;
     let satisfaction = if feed_need > 1e-4 {
         (supplied / feed_need).clamp(0.0, 1.0)
     } else {
@@ -1566,11 +1710,13 @@ fn step_herd(
         herd.hunger = (herd.hunger - 0.06 * dt).max(0.0);
     }
 
-    // Disease pressure rises with hunger and crowding; hardiness resists it.
+    // Disease pressure rises with hunger and true crowding; hardiness resists
+    // it. Crowding is quadratic around a herd-scale reference, not a raw
+    // head/5000 term: ten cattle on open pasture are not a crowded feedlot,
+    // and the old linear term gave every herd a death sentence within a year.
+    let crowding = (head as f32 / 200.0).powi(2) * 0.0012;
     herd.disease = (herd.disease
-        + dt
-            * (0.00025 + herd.hunger * 0.0020 + head as f32 / 5_000.0
-                - breed.hardiness * 0.0006))
+        + dt * (0.00025 + herd.hunger * 0.0020 + crowding - breed.hardiness * 0.0006))
         .clamp(0.0, 1.0);
     let mut event = None;
     if herd.disease > 0.55 && rng.gen::<f32>() < 0.015 * dt {
@@ -1646,7 +1792,7 @@ fn step_herd(
     }
 
     herd.last_products = products;
-    (products, feed_used, event)
+    (products, feed_used, larder_feed, event)
 }
 
 // ---------------------------------------------------------------------------
@@ -1727,6 +1873,7 @@ mod tests {
                     existing.meat += o.meat;
                     existing.eggs += o.eggs;
                     existing.feed_used += o.feed_used;
+                    existing.feed_from_larder += o.feed_from_larder;
                     existing.spoiled += o.spoiled;
                     existing.drought_loss += o.drought_loss;
                     existing.fields_harvested += o.fields_harvested;
@@ -1880,6 +2027,7 @@ mod tests {
         let mut agri = Agriculture::new(13);
         let mut tribe = input(vec![site(1, 20.0, 20.0), site(2, 24.0, 20.0)]);
         tribe.population = 0; // keep grain in the barn so spoilage is visible
+        tribe.food_stock = 0.0; // an empty larder makes the release observable
         tribe.barns = 0;
         synced_field(&mut agri, &mut planet, &tribe);
         let ids: Vec<u32> = agri.fields.iter().map(|f| f.id).collect();
@@ -1903,6 +2051,84 @@ mod tests {
         assert!(agri.stats.total_milk + report.outputs[0].milk > 0.0);
         let spoilage_since = agri.stats.total_spoiled - before;
         assert!(spoilage_since < 10.0, "barns should limit spoilage");
+    }
+
+    #[test]
+    fn grain_reserve_feeds_a_herd_when_pasture_is_gone() {
+        let mut planet = Planet::flat_test();
+        planet.biomass.fill(0.0);
+        planet.soil_moisture.fill(0.0);
+        let mut agri = Agriculture::new(17);
+        let tribe = input(Vec::new());
+        // Create the barn through the real sync path, then stock it with grain.
+        agri.step(&mut planet, 1.0, 0.01, std::slice::from_ref(&tribe));
+        agri.herds.clear();
+        agri.add_herd(1, LivestockKind::Cattle, 8, 40.0, 40.0)
+            .expect("cattle breed");
+        if let Some(barn) = agri.barns.get_mut(&1) {
+            barn.grain = 220.0;
+            barn.feed = 0.0;
+        }
+
+        let report = step_days(&mut agri, &mut planet, 90, &tribe);
+        let herd = &agri.herds[0];
+        let grain_left = agri.barns.get(&1).map(|b| b.grain).unwrap_or(0.0);
+        assert!(
+            grain_left < 200.0,
+            "stored grain must be consumed as feed when pasture is bare (left {grain_left:.1})"
+        );
+        assert!(
+            herd.head() >= 8,
+            "a fed herd must not lose animals on bare pasture: {} -> {}",
+            8,
+            herd.head()
+        );
+        assert!(
+            herd.hunger < 0.5,
+            "a grain-fed herd should not starve (hunger {:.2})",
+            herd.hunger
+        );
+        assert!(
+            herd.disease < 0.25,
+            "open pasture and feed should keep disease low, got {:.2}",
+            herd.disease
+        );
+        assert!(report.outputs[0].feed_used > 0.0);
+    }
+
+    #[test]
+    fn larder_feed_keeps_a_herd_alive_when_the_barn_is_empty() {
+        let mut planet = Planet::flat_test();
+        planet.biomass.fill(0.0);
+        planet.soil_moisture.fill(0.0);
+        let mut agri = Agriculture::new(19);
+        let mut tribe = input(Vec::new());
+        tribe.food_stock = 500.0;
+        agri.step(&mut planet, 1.0, 0.01, std::slice::from_ref(&tribe));
+        agri.herds.clear();
+        agri.add_herd(1, LivestockKind::Cattle, 8, 40.0, 40.0)
+            .expect("cattle breed");
+        if let Some(barn) = agri.barns.get_mut(&1) {
+            barn.grain = 0.0;
+            barn.feed = 0.0;
+        }
+
+        let report = step_days(&mut agri, &mut planet, 30, &tribe);
+        let herd = &agri.herds[0];
+        assert!(
+            herd.head() >= 8,
+            "a herd fed from the larder must not lose animals: {}",
+            herd.head()
+        );
+        assert!(
+            report.outputs[0].feed_from_larder > 0.0,
+            "the empty barn should have drawn from the tribe larder"
+        );
+        assert!(
+            herd.hunger < 0.5,
+            "larder-fed herd is still hungry ({:.2})",
+            herd.hunger
+        );
     }
 
     #[test]
