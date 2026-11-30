@@ -4615,6 +4615,7 @@ impl GenesisApp {
                     let kernel =
                         gpu_panel::kernel_time_text(self.sim.beings.gpu.last_kernel_ms);
                     let digest = inspector_panels::latest_lab_digest();
+                    let live_signal = self.sim.beings.live_signal_report();
 
                     inspector_panels::card(ui, theme::GOLD, "Research", |ui| {
                         ui.horizontal_wrapped(|ui| {
@@ -4664,6 +4665,30 @@ impl GenesisApp {
                                 "No sweep in lab_out — run scripts\\lab_experiment.ps1"
                                     .to_string()
                             });
+                        let signal_volume = format!(
+                            "{} recent · {} total · {} symbols in use",
+                            live_signal.recent.events,
+                            live_signal.cumulative.events,
+                            live_signal.cumulative.symbols_in_use
+                        );
+                        let signal_quality = format!(
+                            "MI {:.2} bits · decode {:.0}% (chance {:.0}%)",
+                            live_signal.recent.mi_bits,
+                            live_signal.recent.accuracy * 100.0,
+                            live_signal.recent.chance_accuracy * 100.0
+                        );
+                        let signal_tribes = format!(
+                            "{} speaking tribes · {:.0}% mean consensus",
+                            live_signal
+                                .tribe_consensus
+                                .iter()
+                                .filter(|t| t.events > 0)
+                                .count(),
+                            live_signal.mean_tribe_consensus() * 100.0
+                        );
+                        theme::stat_row_wide(ui, "Live signals", &signal_volume, theme::CYAN);
+                        theme::stat_row_wide(ui, "Signal code", &signal_quality, theme::TEAL);
+                        theme::stat_row_wide(ui, "Signal tribes", &signal_tribes, theme::BLUE);
                         theme::stat_row_wide(
                             ui,
                             "Last experiment",

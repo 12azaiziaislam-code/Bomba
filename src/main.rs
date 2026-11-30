@@ -647,6 +647,72 @@ mod tests {
     }
 
     #[test]
+    fn live_signal_world_measurement_improves_and_stays_bounded() {
+        let mut sim = Simulation::new(42);
+        sim.time_scale = 200.0;
+        let mut half_report = None;
+        for tick in 0..600 {
+            sim.advance(0.05);
+            if tick == 299 {
+                half_report = Some(sim.beings.live_signal_report());
+            }
+        }
+        let report = sim.beings.live_signal_report();
+        let half = half_report.expect("half-run report");
+        println!(
+            "LIVE SIGNAL world: citizens {} | events {} | early MI {:.3} acc {:.3} n {} | recent MI {:.3} acc {:.3} n {} | cumulative MI {:.3} acc {:.3} (chance {:.0}%) | half-run acc {:.3} | symbols {} | tribes {} mean consensus {:.3}",
+            sim.beings.len(),
+            report.cumulative.events,
+            report.early.mi_bits,
+            report.early.accuracy,
+            report.early.decode_trials,
+            report.recent.mi_bits,
+            report.recent.accuracy,
+            report.recent.decode_trials,
+            report.cumulative.mi_bits,
+            report.cumulative.accuracy,
+            report.cumulative.chance_accuracy * 100.0,
+            half.cumulative.accuracy,
+            report.cumulative.symbols_in_use,
+            report.tribe_consensus.len(),
+            report.mean_tribe_consensus(),
+        );
+        assert!(sim.beings.len() > 0, "live world went extinct");
+        assert!(
+            report.cumulative.events > 0,
+            "the live speech path must produce real signal events"
+        );
+        assert!(
+            report.cumulative.decode_trials > 0,
+            "listeners must actually decode live signals"
+        );
+        assert!(report.cumulative.mi_bits.is_finite());
+        assert!(report.cumulative.accuracy.is_finite());
+        for i in 0..sim.beings.len().min(32) {
+            assert!(
+                sim.beings.live_signal_codes[i].is_bounded(),
+                "live code {i} left its bounded table"
+            );
+        }
+        assert!(
+            report.has_comparison(),
+            "fixed run must provide an early and a recent window"
+        );
+        assert!(
+            report.recent.accuracy > report.early.accuracy,
+            "live decoding must improve: early {:.3} -> recent {:.3}",
+            report.early.accuracy,
+            report.recent.accuracy
+        );
+        assert!(
+            report.recent.mi_bits >= report.early.mi_bits,
+            "live MI must not fall as the code is learned: early {:.3} -> recent {:.3}",
+            report.early.mi_bits,
+            report.recent.mi_bits
+        );
+    }
+
+    #[test]
     fn emergent_language_hazards_and_beings_run_cleanly() {
         let mut rng = StdRng::seed_from_u64(99);
         let mut lex = Lexicon::new(&mut rng);
