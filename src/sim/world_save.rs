@@ -64,7 +64,9 @@ use crate::sim::civilization::{
     TradeCargo, Tribe, TribePolicy,
 };
 use crate::sim::conflict::{
-    CasusBelli, ConflictSystem, Envoy, EnvoyPurpose, Treaty, TreatyKind, TribeWarState, War,
+    Army, ArmyStance, BattleLogEntry, BattleOutcomeKind, CasusBelli, ConflictSystem, Envoy,
+    EnvoyPurpose, PeaceOffer, PeaceTermKind, PeaceTerms, Siege, TerritoryChange,
+    TerritoryChangeKind, Treaty, TreatyKind, TribeWarState, War, WarFront,
 };
 use crate::sim::culture::{
     ArtForm, ArtSubject, Artwork, Belief, BeliefKind, BeliefOrigin, CultureSystem, FestivalKind,
@@ -179,7 +181,7 @@ pub const WORLD_MAGIC: &[u8; 8] = b"GENWRLD1";
 /// tail; v1-v9 files load those systems empty. v13 adds per-colony oxygen,
 /// water, food, fuel and parts stocks plus surveyed landing quality; older
 /// files derive them from the aggregate supplies/equipment fields.
-pub const WORLD_VERSION: u16 = 13;
+pub const WORLD_VERSION: u16 = 14;
 const MIN_WORLD_VERSION: u16 = 1;
 /// First version whose fauna rows carry separate health, hunger, sex, herd,
 /// disease and the carrion tail.
@@ -237,6 +239,8 @@ const SOCIETY_VERSION: u16 = V9_VERSION;
 /// courtships. Appended after the v9 society block, never interleaved, so the
 /// v9 stream order is byte-identical.
 const V10_VERSION: u16 = 10;
+/// Armies, fronts, sieges, battle logs and peace offers.
+const WAR_DEPTH_VERSION: u16 = 14;
 /// v11 adds the optional deep recurrent brain (256 neurons, 512-gene genome)
 /// to every persisted citizen. v10 files load with NEAT brains only.
 const RECURRENT_BRAIN_VERSION: u16 = 11;
@@ -276,6 +280,12 @@ const MAX_LAW_COURTS: usize = 4_096;
 const MAX_LAW_STATS: usize = 4_096;
 const MAX_LAW_PENDING: usize = 256;
 const MAX_ENVOYS: usize = 20_000;
+const MAX_ARMIES: usize = 20_000;
+const MAX_FRONTS: usize = 100_000;
+const MAX_SIEGES: usize = 100_000;
+const MAX_PEACE_OFFERS: usize = 20_000;
+const MAX_TERRITORY_CHANGES: usize = 20_000;
+const MAX_BATTLE_LOG: usize = 4_096;
 const MAX_SHIPS: usize = 100_000;
 const MAX_COLONISTS: usize = 10_000;
 
@@ -2804,6 +2814,9 @@ fn write_world_extensions<W: Write>(
         write_law(e, &sim.civ.institutions.law)?;
         write_diplomacy_extras(e, conflict)?;
     }
+    if version >= WAR_DEPTH_VERSION {
+        write_war_depth(e, conflict)?;
+    }
     Ok(())
 }
 
@@ -3017,6 +3030,9 @@ fn read_world_extensions<R: Read>(
     if version >= LAW_DIPLOMACY_VERSION {
         read_law(d, &mut sim.civ.institutions.law)?;
         read_diplomacy_extras(d, conflict)?;
+    }
+    if version >= WAR_DEPTH_VERSION {
+        read_war_depth(d, conflict)?;
     }
     Ok(())
 }
@@ -3291,6 +3307,394 @@ fn read_diplomacy_extras<R: Read>(
     conflict.next_envoy_id = d.u32()?.max(1);
     conflict.envoy_cooldown_days = d.f32()?;
     Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// War depth (v14): companies, fronts, sieges, battle logs and peace offers
+// ---------------------------------------------------------------------------
+
+fn write_war_depth<W: Write>(e: &mut Enc<W>, conflict: &ConflictSystem) -> std::io::Result<()> {
+    let n = conflict.armies.len().min(MAX_ARMIES);
+    e.u32(n as u32)?;
+    for a in conflict.armies.iter().take(n) {
+        e.u32(a.id)?;
+        e.u32(a.tribe_id)?;
+        e.str(&a.name)?;
+        e.f32(a.strength)?;
+        e.f32(a.supply)?;
+        e.f32(a.morale)?;
+        e.f32(a.equipment)?;
+        e.f32(a.experience)?;
+        e.f32(a.x)?;
+        e.f32(a.y)?;
+        match a.front_id {
+            Some(id) => {
+                e.u8(1)?;
+                e.u32(id)?;
+            }
+            None => e.u8(0)?,
+        }
+        e.u8(army_stance_to_u8(a.stance))?;
+        e.bool(a.active)?;
+        e.u32(a.battles)?;
+        e.u64(a.casualties)?;
+    }
+
+    let n = conflict.fronts.len().min(MAX_FRONTS);
+    e.u32(n as u32)?;
+    for f in conflict.fronts.iter().take(n) {
+        e.u32(f.id)?;
+        e.u64(f.war_id)?;
+        e.u32(f.a)?;
+        e.u32(f.b)?;
+        e.f32(f.x)?;
+        e.f32(f.y)?;
+        e.f32(f.control_a)?;
+        e.f32(f.days)?;
+        e.u32(f.battles)?;
+        e.bool(f.active)?;
+    }
+
+    let n = conflict.sieges.len().min(MAX_SIEGES);
+    e.u32(n as u32)?;
+    for s in conflict.sieges.iter().take(n) {
+        e.u32(s.id)?;
+        e.u64(s.war_id)?;
+        e.u32(s.attacker)?;
+        e.u32(s.defender)?;
+        e.f32(s.x)?;
+        e.f32(s.y)?;
+        e.f32(s.progress)?;
+        e.f32(s.days)?;
+        e.bool(s.supply_cut)?;
+        e.bool(s.active)?;
+        e.bool(s.captured)?;
+        e.f64(s.started_year)?;
+        write_opt_f64(e, s.resolved_year)?;
+        match s.attacker_army {
+            Some(id) => {
+                e.u8(1)?;
+                e.u32(id)?;
+            }
+            None => e.u8(0)?,
+        }
+        e.f32(s.defender_garrison)?;
+    }
+
+    let n = conflict.peace_offers.len().min(MAX_PEACE_OFFERS);
+    e.u32(n as u32)?;
+    for p in conflict.peace_offers.iter().take(n) {
+        e.u32(p.id)?;
+        e.u64(p.war_id)?;
+        e.u32(p.from)?;
+        e.u32(p.to)?;
+        e.u8(peace_term_kind_to_u8(p.terms.kind))?;
+        e.f32(p.terms.reparations_share)?;
+        e.bool(p.terms.annex_sites)?;
+        e.bool(p.terms.disarmament)?;
+        e.f32(p.terms.truce_days)?;
+        e.bool(p.terms.proposer_concedes)?;
+        e.f32(p.chance)?;
+        e.f64(p.created_year)?;
+        e.f64(p.expires_year)?;
+        e.bool(p.accepted)?;
+        e.bool(p.resolved)?;
+    }
+
+    let n = conflict.battle_log.len().min(MAX_BATTLE_LOG);
+    e.u32(n as u32)?;
+    for b in conflict.battle_log.iter().take(n) {
+        e.u32(b.id)?;
+        e.u64(b.war_id)?;
+        e.f64(b.year)?;
+        e.u32(b.attacker)?;
+        e.u32(b.defender)?;
+        e.f32(b.x)?;
+        e.f32(b.y)?;
+        e.f32(b.attacker_strength)?;
+        e.f32(b.defender_strength)?;
+        e.u32(b.attacker_casualties)?;
+        e.u32(b.defender_casualties)?;
+        e.u32(b.killed)?;
+        e.f32(b.odds)?;
+        e.f32(b.terrain)?;
+        e.f32(b.attacker_supply)?;
+        e.f32(b.defender_supply)?;
+        e.f32(b.attacker_morale)?;
+        e.f32(b.defender_morale)?;
+        e.f32(b.attacker_leadership)?;
+        e.f32(b.defender_leadership)?;
+        e.u32(b.winner)?;
+        e.u8(battle_kind_to_u8(b.kind))?;
+    }
+
+    let n = conflict.territory_changes.len().min(MAX_TERRITORY_CHANGES);
+    e.u32(n as u32)?;
+    for t in conflict.territory_changes.iter().take(n) {
+        e.f64(t.year)?;
+        e.u64(t.war_id)?;
+        e.u32(t.winner)?;
+        e.u32(t.loser)?;
+        e.f32(t.x)?;
+        e.f32(t.y)?;
+        e.f32(t.radius)?;
+        e.u8(territory_kind_to_u8(t.kind))?;
+        e.u32(t.sites)?;
+    }
+
+    e.u64(conflict.total_mobilizations)?;
+    e.u64(conflict.total_army_deaths)?;
+    e.u64(conflict.total_sieges)?;
+    e.u64(conflict.total_settlements_captured)?;
+    e.u64(conflict.total_peace_offers)?;
+    e.u64(conflict.total_battles_resolved)?;
+    e.u32(conflict.next_army_id.max(1))?;
+    e.u32(conflict.next_front_id.max(1))?;
+    e.u32(conflict.next_siege_id.max(1))?;
+    e.u32(conflict.next_peace_id.max(1))?;
+    e.u32(conflict.next_battle_id.max(1))?;
+    Ok(())
+}
+
+fn read_war_depth<R: Read>(
+    d: &mut Dec<R>,
+    conflict: &mut ConflictSystem,
+) -> std::io::Result<()> {
+    let n = d.count(MAX_ARMIES)?;
+    let mut armies = Vec::with_capacity(n);
+    for _ in 0..n {
+        let id = d.u32()?;
+        let tribe_id = d.u32()?;
+        let name = d.str()?;
+        let strength = d.f32()?;
+        let supply = d.f32()?;
+        let morale = d.f32()?;
+        let equipment = d.f32()?;
+        let experience = d.f32()?;
+        let x = d.f32()?;
+        let y = d.f32()?;
+        let front_id = if d.u8()? == 1 { Some(d.u32()?) } else { None };
+        let stance = army_stance_from_u8(d.u8()?)?;
+        let active = d.bool()?;
+        let battles = d.u32()?;
+        let casualties = d.u64()?;
+        armies.push(Army {
+            id,
+            tribe_id,
+            name,
+            strength,
+            supply,
+            morale,
+            equipment,
+            experience,
+            x,
+            y,
+            front_id,
+            stance,
+            active,
+            battles,
+            casualties,
+        });
+    }
+
+    let n = d.count(MAX_FRONTS)?;
+    let mut fronts = Vec::with_capacity(n);
+    for _ in 0..n {
+        fronts.push(WarFront {
+            id: d.u32()?,
+            war_id: d.u64()?,
+            a: d.u32()?,
+            b: d.u32()?,
+            x: d.f32()?,
+            y: d.f32()?,
+            control_a: d.f32()?,
+            days: d.f32()?,
+            battles: d.u32()?,
+            active: d.bool()?,
+        });
+    }
+
+    let n = d.count(MAX_SIEGES)?;
+    let mut sieges = Vec::with_capacity(n);
+    for _ in 0..n {
+        sieges.push(Siege {
+            id: d.u32()?,
+            war_id: d.u64()?,
+            attacker: d.u32()?,
+            defender: d.u32()?,
+            x: d.f32()?,
+            y: d.f32()?,
+            progress: d.f32()?,
+            days: d.f32()?,
+            supply_cut: d.bool()?,
+            active: d.bool()?,
+            captured: d.bool()?,
+            started_year: d.f64()?,
+            resolved_year: read_opt_f64(d)?,
+            attacker_army: if d.u8()? == 1 { Some(d.u32()?) } else { None },
+            defender_garrison: d.f32()?,
+        });
+    }
+
+    let n = d.count(MAX_PEACE_OFFERS)?;
+    let mut peace_offers = Vec::with_capacity(n);
+    for _ in 0..n {
+        peace_offers.push(PeaceOffer {
+            id: d.u32()?,
+            war_id: d.u64()?,
+            from: d.u32()?,
+            to: d.u32()?,
+            terms: PeaceTerms {
+                kind: peace_term_kind_from_u8(d.u8()?)?,
+                reparations_share: d.f32()?,
+                annex_sites: d.bool()?,
+                disarmament: d.bool()?,
+                truce_days: d.f32()?,
+                proposer_concedes: d.bool()?,
+            },
+            chance: d.f32()?,
+            created_year: d.f64()?,
+            expires_year: d.f64()?,
+            accepted: d.bool()?,
+            resolved: d.bool()?,
+        });
+    }
+
+    let n = d.count(MAX_BATTLE_LOG)?;
+    let mut battle_log = VecDeque::with_capacity(n);
+    for _ in 0..n {
+        battle_log.push_back(BattleLogEntry {
+            id: d.u32()?,
+            war_id: d.u64()?,
+            year: d.f64()?,
+            attacker: d.u32()?,
+            defender: d.u32()?,
+            x: d.f32()?,
+            y: d.f32()?,
+            attacker_strength: d.f32()?,
+            defender_strength: d.f32()?,
+            attacker_casualties: d.u32()?,
+            defender_casualties: d.u32()?,
+            killed: d.u32()?,
+            odds: d.f32()?,
+            terrain: d.f32()?,
+            attacker_supply: d.f32()?,
+            defender_supply: d.f32()?,
+            attacker_morale: d.f32()?,
+            defender_morale: d.f32()?,
+            attacker_leadership: d.f32()?,
+            defender_leadership: d.f32()?,
+            winner: d.u32()?,
+            kind: battle_kind_from_u8(d.u8()?)?,
+        });
+    }
+
+    let n = d.count(MAX_TERRITORY_CHANGES)?;
+    let mut territory_changes = Vec::with_capacity(n);
+    for _ in 0..n {
+        territory_changes.push(TerritoryChange {
+            year: d.f64()?,
+            war_id: d.u64()?,
+            winner: d.u32()?,
+            loser: d.u32()?,
+            x: d.f32()?,
+            y: d.f32()?,
+            radius: d.f32()?,
+            kind: territory_kind_from_u8(d.u8()?)?,
+            sites: d.u32()?,
+        });
+    }
+
+    conflict.armies = armies;
+    conflict.fronts = fronts;
+    conflict.sieges = sieges;
+    conflict.peace_offers = peace_offers;
+    conflict.battle_log = battle_log;
+    conflict.territory_changes = territory_changes;
+    conflict.total_mobilizations = d.u64()?;
+    conflict.total_army_deaths = d.u64()?;
+    conflict.total_sieges = d.u64()?;
+    conflict.total_settlements_captured = d.u64()?;
+    conflict.total_peace_offers = d.u64()?;
+    conflict.total_battles_resolved = d.u64()?;
+    conflict.next_army_id = d.u32()?.max(1);
+    conflict.next_front_id = d.u32()?.max(1);
+    conflict.next_siege_id = d.u32()?.max(1);
+    conflict.next_peace_id = d.u32()?.max(1);
+    conflict.next_battle_id = d.u32()?.max(1);
+    Ok(())
+}
+
+fn army_stance_to_u8(v: ArmyStance) -> u8 {
+    match v {
+        ArmyStance::Reserve => 0,
+        ArmyStance::Front => 1,
+        ArmyStance::Siege => 2,
+    }
+}
+
+fn army_stance_from_u8(v: u8) -> std::io::Result<ArmyStance> {
+    Ok(match v {
+        0 => ArmyStance::Reserve,
+        1 => ArmyStance::Front,
+        2 => ArmyStance::Siege,
+        _ => return Err(invalid("invalid army stance")),
+    })
+}
+
+fn territory_kind_to_u8(v: TerritoryChangeKind) -> u8 {
+    match v {
+        TerritoryChangeKind::SiteCaptured => 0,
+        TerritoryChangeKind::SettlementBesieged => 1,
+        TerritoryChangeKind::SettlementCaptured => 2,
+        TerritoryChangeKind::PeaceAnnexation => 3,
+    }
+}
+
+fn territory_kind_from_u8(v: u8) -> std::io::Result<TerritoryChangeKind> {
+    Ok(match v {
+        0 => TerritoryChangeKind::SiteCaptured,
+        1 => TerritoryChangeKind::SettlementBesieged,
+        2 => TerritoryChangeKind::SettlementCaptured,
+        3 => TerritoryChangeKind::PeaceAnnexation,
+        _ => return Err(invalid("invalid territory change kind")),
+    })
+}
+
+fn peace_term_kind_to_u8(v: PeaceTermKind) -> u8 {
+    match v {
+        PeaceTermKind::WhitePeace => 0,
+        PeaceTermKind::Tribute => 1,
+        PeaceTermKind::Territory => 2,
+        PeaceTermKind::Disarmament => 3,
+    }
+}
+
+fn peace_term_kind_from_u8(v: u8) -> std::io::Result<PeaceTermKind> {
+    Ok(match v {
+        0 => PeaceTermKind::WhitePeace,
+        1 => PeaceTermKind::Tribute,
+        2 => PeaceTermKind::Territory,
+        3 => PeaceTermKind::Disarmament,
+        _ => return Err(invalid("invalid peace term kind")),
+    })
+}
+
+fn battle_kind_to_u8(v: BattleOutcomeKind) -> u8 {
+    match v {
+        BattleOutcomeKind::AttackerVictory => 0,
+        BattleOutcomeKind::DefenderVictory => 1,
+        BattleOutcomeKind::Stalemate => 2,
+    }
+}
+
+fn battle_kind_from_u8(v: u8) -> std::io::Result<BattleOutcomeKind> {
+    Ok(match v {
+        0 => BattleOutcomeKind::AttackerVictory,
+        1 => BattleOutcomeKind::DefenderVictory,
+        2 => BattleOutcomeKind::Stalemate,
+        _ => return Err(invalid("invalid battle outcome kind")),
+    })
 }
 
 fn envoy_purpose_to_u8(v: EnvoyPurpose) -> u8 {
@@ -11088,6 +11492,154 @@ mod tests {
     fn median(mut values: Vec<f64>) -> f64 {
         values.sort_by(|a, b| a.partial_cmp(b).expect("finite benchmark sample"));
         values[values.len() / 2]
+    }
+
+    #[test]
+    fn war_depth_survives_save_load_and_v13_files_still_load() {
+        let path = temp_path("war_depth");
+        let mut sim = sample_sim();
+        sim.conflict.armies.push(Army {
+            id: 1,
+            tribe_id: 7,
+            name: "Auria Company 1".to_string(),
+            strength: 38.0,
+            supply: 0.72,
+            morale: 0.61,
+            equipment: 0.44,
+            experience: 0.2,
+            x: 100.0,
+            y: 200.0,
+            front_id: Some(1),
+            stance: ArmyStance::Front,
+            active: true,
+            battles: 3,
+            casualties: 11,
+        });
+        sim.conflict.fronts.push(WarFront {
+            id: 1,
+            war_id: 77,
+            a: 7,
+            b: 9,
+            x: 150.0,
+            y: 200.0,
+            control_a: 0.63,
+            days: 40.0,
+            battles: 3,
+            active: true,
+        });
+        sim.conflict.sieges.push(Siege {
+            id: 1,
+            war_id: 77,
+            attacker: 7,
+            defender: 9,
+            x: 100.0,
+            y: 200.0,
+            progress: 0.45,
+            days: 20.0,
+            supply_cut: true,
+            active: true,
+            captured: false,
+            started_year: 3.0,
+            resolved_year: None,
+            attacker_army: Some(1),
+            defender_garrison: 12.0,
+        });
+        sim.conflict.peace_offers.push(PeaceOffer {
+            id: 1,
+            war_id: 77,
+            from: 7,
+            to: 9,
+            terms: PeaceTerms {
+                kind: PeaceTermKind::Tribute,
+                reparations_share: 0.12,
+                annex_sites: true,
+                disarmament: false,
+                truce_days: 260.0,
+                proposer_concedes: false,
+            },
+            chance: 0.4,
+            created_year: 3.5,
+            expires_year: 4.0,
+            accepted: false,
+            resolved: true,
+        });
+        sim.conflict.battle_log.push_back(BattleLogEntry {
+            id: 1,
+            war_id: 77,
+            year: 3.2,
+            attacker: 7,
+            defender: 9,
+            x: 120.0,
+            y: 210.0,
+            attacker_strength: 38.0,
+            defender_strength: 30.0,
+            attacker_casualties: 4,
+            defender_casualties: 7,
+            killed: 9,
+            odds: 0.61,
+            terrain: 1.1,
+            attacker_supply: 0.7,
+            defender_supply: 0.4,
+            attacker_morale: 0.6,
+            defender_morale: 0.3,
+            attacker_leadership: 0.55,
+            defender_leadership: 0.45,
+            winner: 7,
+            kind: BattleOutcomeKind::AttackerVictory,
+        });
+        sim.conflict.territory_changes.push(TerritoryChange {
+            year: 3.3,
+            war_id: 77,
+            winner: 7,
+            loser: 9,
+            x: 120.0,
+            y: 210.0,
+            radius: 40.0,
+            kind: TerritoryChangeKind::SettlementBesieged,
+            sites: 0,
+        });
+        sim.conflict.total_mobilizations = 2;
+        sim.conflict.total_army_deaths = 11;
+        sim.conflict.total_sieges = 1;
+        sim.conflict.total_settlements_captured = 0;
+        sim.conflict.total_peace_offers = 1;
+        sim.conflict.total_battles_resolved = 1;
+        sim.conflict.next_army_id = 2;
+        sim.conflict.next_front_id = 2;
+        sim.conflict.next_siege_id = 2;
+        sim.conflict.next_peace_id = 2;
+        sim.conflict.next_battle_id = 2;
+
+        save_world(&path, &sim).expect("save war depth world");
+        let loaded = Simulation::load_world(&path).expect("load war depth world");
+        assert_eq!(loaded.conflict.armies.len(), 1);
+        assert_eq!(loaded.conflict.armies[0].strength, 38.0);
+        assert_eq!(loaded.conflict.armies[0].stance, ArmyStance::Front);
+        assert_eq!(loaded.conflict.fronts[0].control_a, 0.63);
+        assert_eq!(loaded.conflict.sieges[0].progress, 0.45);
+        assert_eq!(
+            loaded.conflict.peace_offers[0].terms.kind,
+            PeaceTermKind::Tribute
+        );
+        assert_eq!(loaded.conflict.battle_log[0].killed, 9);
+        assert_eq!(
+            loaded.conflict.territory_changes[0].kind,
+            TerritoryChangeKind::SettlementBesieged
+        );
+        assert_eq!(loaded.conflict.total_mobilizations, 2);
+        assert_eq!(loaded.conflict.next_battle_id, 2);
+
+        // A v13 checkpoint has no war-depth tail. It must still load with the
+        // new formations empty instead of failing the version check.
+        let legacy = temp_path("war_depth_v13");
+        write_world(&legacy, &sim, 13).expect("save v13 world");
+        let old = Simulation::load_world(&legacy).expect("load v13 world");
+        assert!(old.conflict.armies.is_empty());
+        assert!(old.conflict.fronts.is_empty());
+        assert!(old.conflict.sieges.is_empty());
+        assert!(old.conflict.battle_log.is_empty());
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(&legacy);
     }
 
     #[test]

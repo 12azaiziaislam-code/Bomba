@@ -28,6 +28,17 @@ const WAR_THRESHOLD: f32 = 0.30;
 const DECISION_INTERVAL_DAYS: f32 = 6.0;
 const TREATY_INTERVAL_DAYS: f32 = 24.0;
 const RAID_INTERVAL_DAYS: f32 = 22.0;
+/// Target paper strength of one company. Companies are administrative
+/// slices of `TribeWarState::army`, never a second free army pool.
+pub const ARMY_COMPANY_SIZE: f32 = 40.0;
+pub const MAX_COMPANIES_PER_TRIBE: usize = 4;
+/// A company can only be raised when this many soldiers already exist in the
+/// recruited pool, and the settlement can pay the equipment/supply cost.
+const ARMY_MIN_COMPANY_STRENGTH: f32 = 12.0;
+const SIEGE_DAILY_PROGRESS: f32 = 0.010;
+const SIEGE_RELIEF_PROGRESS: f32 = -0.020;
+pub const MAX_BATTLE_LOG: usize = 96;
+const MAX_ARMY_DEATHS_PER_BATTLE: u32 = 400;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CasusBelli {
@@ -134,6 +145,466 @@ impl War {
         } else {
             None
         }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ArmyStance {
+    Reserve,
+    Front,
+    Siege,
+}
+
+impl ArmyStance {
+    pub fn name(self) -> &'static str {
+        match self {
+            ArmyStance::Reserve => "reserve",
+            ArmyStance::Front => "front",
+            ArmyStance::Siege => "besieging",
+        }
+    }
+}
+
+/// A real field formation. Its strength is a slice of the tribe's already
+/// recruited `army` pool, so raising or reinforcing a company never creates
+/// soldiers for free. Supply and equipment are drawn from the settlement each
+/// step; unsupplied companies lose morale and desert.
+#[derive(Clone, Debug)]
+pub struct Army {
+    pub id: u32,
+    pub tribe_id: u32,
+    pub name: String,
+    pub strength: f32,
+    pub supply: f32,
+    pub morale: f32,
+    pub equipment: f32,
+    pub experience: f32,
+    pub x: f32,
+    pub y: f32,
+    pub front_id: Option<u32>,
+    pub stance: ArmyStance,
+    pub active: bool,
+    pub battles: u32,
+    pub casualties: u64,
+}
+
+impl Army {
+    pub fn new(id: u32, tribe_id: u32, name: String, x: f32, y: f32) -> Self {
+        Self {
+            id,
+            tribe_id,
+            name,
+            strength: 0.0,
+            supply: 0.55,
+            morale: 0.55,
+            equipment: 0.35,
+            experience: 0.0,
+            x,
+            y,
+            front_id: None,
+            stance: ArmyStance::Reserve,
+            active: true,
+            battles: 0,
+            casualties: 0,
+        }
+    }
+
+    /// Deterministic battlefield power. Terrain is the defender's advantage
+    /// multiplier; attackers pass 1.0.
+    pub fn effective_power(&self, terrain: f32, leadership: f32) -> f32 {
+        self.strength.max(0.0)
+            * (0.35 + 0.65 * self.morale.clamp(0.0, 1.0))
+            * (0.45 + 0.55 * self.equipment.clamp(0.0, 1.0))
+            * (0.35 + 0.65 * self.supply.clamp(0.0, 1.0))
+            * (0.75 + 0.25 * leadership.clamp(0.0, 1.0))
+            * terrain.clamp(0.60, 1.60)
+    }
+
+    pub fn summary(&self) -> String {
+        format!(
+            "{} — {:.0} troops, supply {:.0}%, morale {:.0}%, equipment {:.0}% ({})",
+            self.name,
+            self.strength,
+            self.supply * 100.0,
+            self.morale * 100.0,
+            self.equipment * 100.0,
+            self.stance.name()
+        )
+    }
+}
+
+/// Inputs to a conventional battle. Every term is observable: committed
+/// strength, supply state, morale, equipment, leadership and terrain. There is
+/// no random damage roll; the outcome is a pure function of these values.
+#[derive(Clone, Copy, Debug)]
+pub struct BattleSetup {
+    pub attacker_strength: f32,
+    pub defender_strength: f32,
+    pub attacker_supply: f32,
+    pub defender_supply: f32,
+    pub attacker_morale: f32,
+    pub defender_morale: f32,
+    pub attacker_equipment: f32,
+    pub defender_equipment: f32,
+    pub attacker_leadership: f32,
+    pub defender_leadership: f32,
+    /// >1 favors the defender (high ground, fortified settlement).
+    pub terrain: f32,
+}
+
+impl Default for BattleSetup {
+    fn default() -> Self {
+        Self {
+            attacker_strength: 1.0,
+            defender_strength: 1.0,
+            attacker_supply: 0.7,
+            defender_supply: 0.7,
+            attacker_morale: 0.6,
+            defender_morale: 0.6,
+            attacker_equipment: 0.5,
+            defender_equipment: 0.5,
+            attacker_leadership: 0.5,
+            defender_leadership: 0.5,
+            terrain: 1.0,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BattleOutcomeKind {
+    AttackerVictory,
+    DefenderVictory,
+    Stalemate,
+}
+
+impl BattleOutcomeKind {
+    pub fn name(self) -> &'static str {
+        match self {
+            BattleOutcomeKind::AttackerVictory => "attacker victory",
+            BattleOutcomeKind::DefenderVictory => "defender victory",
+            BattleOutcomeKind::Stalemate => "indecisive",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct BattleOutcome {
+    pub attacker_power: f32,
+    pub defender_power: f32,
+    /// Attacker share of total effective power, 0..1.
+    pub odds: f32,
+    pub kind: BattleOutcomeKind,
+    pub attacker_won: bool,
+    pub attacker_loss_fraction: f32,
+    pub defender_loss_fraction: f32,
+    pub attacker_casualties: u32,
+    pub defender_casualties: u32,
+}
+
+/// Resolve a battle deterministically from real strength, supply, morale,
+/// equipment, leadership and terrain. The only stochastic choices in the war
+/// layer are diplomatic rolls and which asset a raid targets; winners are
+/// never scripted or rolled.
+pub fn resolve_battle(setup: BattleSetup) -> BattleOutcome {
+    let a_morale = setup.attacker_morale.clamp(0.0, 1.0);
+    let d_morale = setup.defender_morale.clamp(0.0, 1.0);
+    let a_supply = setup.attacker_supply.clamp(0.0, 1.0);
+    let d_supply = setup.defender_supply.clamp(0.0, 1.0);
+    let a_equip = setup.attacker_equipment.clamp(0.0, 1.0);
+    let d_equip = setup.defender_equipment.clamp(0.0, 1.0);
+    let a_lead = setup.attacker_leadership.clamp(0.0, 1.0);
+    let d_lead = setup.defender_leadership.clamp(0.0, 1.0);
+    let attacker_power = setup.attacker_strength.max(0.0)
+        * (0.35 + 0.65 * a_morale)
+        * (0.45 + 0.55 * a_equip)
+        * (0.35 + 0.65 * a_supply)
+        * (0.75 + 0.25 * a_lead);
+    let defender_power = setup.defender_strength.max(0.0)
+        * (0.35 + 0.65 * d_morale)
+        * (0.45 + 0.55 * d_equip)
+        * (0.35 + 0.65 * d_supply)
+        * (0.75 + 0.25 * d_lead)
+        * setup.terrain.clamp(0.60, 1.60);
+    let total = attacker_power + defender_power;
+    let odds = if total > 0.0 {
+        (attacker_power / total).clamp(0.0, 1.0)
+    } else {
+        0.5
+    };
+    let margin = (odds - 0.5).abs();
+    let kind = if margin < 0.035 {
+        BattleOutcomeKind::Stalemate
+    } else if odds >= 0.5 {
+        BattleOutcomeKind::AttackerVictory
+    } else {
+        BattleOutcomeKind::DefenderVictory
+    };
+    let attacker_won = odds >= 0.5;
+    let base = 0.045 + margin * 0.34;
+    let mut attacker_loss = base + (1.0 - odds) * 0.07 + (1.0 - a_supply) * 0.055;
+    let mut defender_loss = base + odds * 0.07 + (1.0 - d_supply) * 0.055;
+    if attacker_won {
+        attacker_loss *= 0.82;
+        defender_loss *= 1.18;
+    } else {
+        attacker_loss *= 1.18;
+        defender_loss *= 0.82;
+    }
+    let attacker_loss_fraction = attacker_loss.clamp(0.015, 0.55);
+    let defender_loss_fraction = defender_loss.clamp(0.015, 0.55);
+    let attacker_casualties =
+        (setup.attacker_strength.max(0.0) * attacker_loss_fraction).round() as u32;
+    let defender_casualties =
+        (setup.defender_strength.max(0.0) * defender_loss_fraction).round() as u32;
+    BattleOutcome {
+        attacker_power,
+        defender_power,
+        odds,
+        kind,
+        attacker_won,
+        attacker_loss_fraction,
+        defender_loss_fraction,
+        attacker_casualties: attacker_casualties.min(MAX_ARMY_DEATHS_PER_BATTLE),
+        defender_casualties: defender_casualties.min(MAX_ARMY_DEATHS_PER_BATTLE),
+    }
+}
+
+/// The geographic frontier between two warring tribes. `control_a` is the
+/// share of the front held by side A; it moves with real battle outcomes and
+/// decides when an army can push into a siege.
+#[derive(Clone, Debug)]
+pub struct WarFront {
+    pub id: u32,
+    pub war_id: u64,
+    pub a: u32,
+    pub b: u32,
+    pub x: f32,
+    pub y: f32,
+    pub control_a: f32,
+    pub days: f32,
+    pub battles: u32,
+    pub active: bool,
+}
+
+impl WarFront {
+    pub fn control_for(&self, tribe_id: u32) -> f32 {
+        if tribe_id == self.a {
+            self.control_a
+        } else if tribe_id == self.b {
+            1.0 - self.control_a
+        } else {
+            0.5
+        }
+    }
+
+    pub fn summary(&self) -> String {
+        format!(
+            "front {:.0},{} — {} holds {:.0}%, {} battles, {:.0} days",
+            self.x,
+            self.y,
+            self.a,
+            self.control_a * 100.0,
+            self.battles,
+            self.days
+        )
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TerritoryChangeKind {
+    SiteCaptured,
+    SettlementBesieged,
+    SettlementCaptured,
+    PeaceAnnexation,
+}
+
+impl TerritoryChangeKind {
+    pub fn name(self) -> &'static str {
+        match self {
+            TerritoryChangeKind::SiteCaptured => "site captured",
+            TerritoryChangeKind::SettlementBesieged => "settlement besieged",
+            TerritoryChangeKind::SettlementCaptured => "settlement captured",
+            TerritoryChangeKind::PeaceAnnexation => "annexed at peace",
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct TerritoryChange {
+    pub year: f64,
+    pub war_id: u64,
+    pub winner: u32,
+    pub loser: u32,
+    pub x: f32,
+    pub y: f32,
+    pub radius: f32,
+    pub kind: TerritoryChangeKind,
+    pub sites: u32,
+}
+
+/// A real siege of a settlement. Progress grows from the besieger's effective
+/// power against the garrison and fortifications; the defender's food is
+/// consumed, civilians starve, and capture transfers the settlement's sites to
+/// the occupier. A siege also closes the defender's space launch clearance.
+#[derive(Clone, Debug)]
+pub struct Siege {
+    pub id: u32,
+    pub war_id: u64,
+    pub attacker: u32,
+    pub defender: u32,
+    pub x: f32,
+    pub y: f32,
+    pub progress: f32,
+    pub days: f32,
+    pub supply_cut: bool,
+    pub active: bool,
+    pub captured: bool,
+    pub started_year: f64,
+    pub resolved_year: Option<f64>,
+    pub attacker_army: Option<u32>,
+    pub defender_garrison: f32,
+}
+
+impl Siege {
+    pub fn summary(&self) -> String {
+        format!(
+            "siege of {:.0},{} — {:.0}% invested, {:.0} days, supply {}",
+            self.x,
+            self.y,
+            self.progress * 100.0,
+            self.days,
+            if self.supply_cut { "cut" } else { "open" }
+        )
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PeaceTermKind {
+    WhitePeace,
+    Tribute,
+    Territory,
+    Disarmament,
+}
+
+impl PeaceTermKind {
+    pub fn name(self) -> &'static str {
+        match self {
+            PeaceTermKind::WhitePeace => "white peace",
+            PeaceTermKind::Tribute => "tribute",
+            PeaceTermKind::Territory => "territory",
+            PeaceTermKind::Disarmament => "disarmament",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct PeaceTerms {
+    pub kind: PeaceTermKind,
+    /// Share of the losing side's stocks paid as reparations.
+    pub reparations_share: f32,
+    pub annex_sites: bool,
+    pub disarmament: bool,
+    pub truce_days: f32,
+    /// True when the proposer is the side conceding material terms.
+    pub proposer_concedes: bool,
+}
+
+impl Default for PeaceTerms {
+    fn default() -> Self {
+        Self {
+            kind: PeaceTermKind::WhitePeace,
+            reparations_share: 0.0,
+            annex_sites: false,
+            disarmament: false,
+            truce_days: 220.0,
+            proposer_concedes: false,
+        }
+    }
+}
+
+impl PeaceTerms {
+    pub fn describe(&self, proposer: &str, enemy: &str) -> String {
+        let payer = if self.proposer_concedes {
+            proposer
+        } else {
+            enemy
+        };
+        match self.kind {
+            PeaceTermKind::WhitePeace => "white peace: no reparations, no territory".to_string(),
+            PeaceTermKind::Tribute => format!(
+                "{} pays {:.0}% of its stocks to {}",
+                payer,
+                self.reparations_share * 100.0,
+                if self.proposer_concedes { enemy } else { proposer }
+            ),
+            PeaceTermKind::Territory => format!(
+                "{} pays {:.0}% tribute and cedes occupied sites to {}",
+                payer,
+                self.reparations_share * 100.0,
+                if self.proposer_concedes { enemy } else { proposer }
+            ),
+            PeaceTermKind::Disarmament => format!(
+                "{} pays {:.0}% tribute and demobilizes part of its army",
+                payer,
+                self.reparations_share * 100.0
+            ),
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct PeaceOffer {
+    pub id: u32,
+    pub war_id: u64,
+    pub from: u32,
+    pub to: u32,
+    pub terms: PeaceTerms,
+    pub chance: f32,
+    pub created_year: f64,
+    pub expires_year: f64,
+    pub accepted: bool,
+    pub resolved: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct BattleLogEntry {
+    pub id: u32,
+    pub war_id: u64,
+    pub year: f64,
+    pub attacker: u32,
+    pub defender: u32,
+    pub x: f32,
+    pub y: f32,
+    pub attacker_strength: f32,
+    pub defender_strength: f32,
+    pub attacker_casualties: u32,
+    pub defender_casualties: u32,
+    pub killed: u32,
+    pub odds: f32,
+    pub terrain: f32,
+    pub attacker_supply: f32,
+    pub defender_supply: f32,
+    pub attacker_morale: f32,
+    pub defender_morale: f32,
+    pub attacker_leadership: f32,
+    pub defender_leadership: f32,
+    pub winner: u32,
+    pub kind: BattleOutcomeKind,
+}
+
+impl BattleLogEntry {
+    pub fn summary(&self, attacker: &str, defender: &str) -> String {
+        format!(
+            "{} vs {} — {} ({:.0}% odds), {:.0}/{:.0} troops, {} army losses, {} dead",
+            attacker,
+            defender,
+            self.kind.name(),
+            self.odds * 100.0,
+            self.attacker_strength,
+            self.defender_strength,
+            self.attacker_casualties + self.defender_casualties,
+            self.killed
+        )
     }
 }
 
@@ -364,6 +835,13 @@ pub struct ConflictSystem {
     pub reparations: Vec<Reparation>,
     pub betrayals: Vec<Betrayal>,
     pub envoys: Vec<Envoy>,
+    /// Field companies, fronts, sieges and negotiated peace offers.
+    pub armies: Vec<Army>,
+    pub fronts: Vec<WarFront>,
+    pub sieges: Vec<Siege>,
+    pub peace_offers: Vec<PeaceOffer>,
+    pub battle_log: VecDeque<BattleLogEntry>,
+    pub territory_changes: Vec<TerritoryChange>,
     pub event_log: VecDeque<String>,
     /// Presentation-only battle effects and recent-hit feed. Never serialized.
     pub vfx: CombatVfxWorld,
@@ -386,6 +864,12 @@ pub struct ConflictSystem {
     pub total_envoys: u64,
     pub total_envoys_succeeded: u64,
     pub total_alliances: u64,
+    pub total_mobilizations: u64,
+    pub total_army_deaths: u64,
+    pub total_sieges: u64,
+    pub total_settlements_captured: u64,
+    pub total_peace_offers: u64,
+    pub total_battles_resolved: u64,
     pub last_famine_pressure: f32,
     pub nuclear_winter: f32,
     pub global_fallout: f32,
@@ -395,6 +879,11 @@ pub struct ConflictSystem {
     pub(crate) next_site_id: u32,
     pub(crate) next_occupation_id: u32,
     pub(crate) next_envoy_id: u32,
+    pub(crate) next_army_id: u32,
+    pub(crate) next_front_id: u32,
+    pub(crate) next_siege_id: u32,
+    pub(crate) next_peace_id: u32,
+    pub(crate) next_battle_id: u32,
     pub(crate) decision_cooldown_days: f32,
     pub(crate) treaty_cooldown_days: f32,
     pub(crate) envoy_cooldown_days: f32,
@@ -414,6 +903,12 @@ impl ConflictSystem {
             reparations: Vec::new(),
             betrayals: Vec::new(),
             envoys: Vec::new(),
+            armies: Vec::new(),
+            fronts: Vec::new(),
+            sieges: Vec::new(),
+            peace_offers: Vec::new(),
+            battle_log: VecDeque::with_capacity(MAX_BATTLE_LOG),
+            territory_changes: Vec::new(),
             event_log: VecDeque::with_capacity(48),
             vfx: CombatVfxWorld::new(),
             total_wars_declared: 0,
@@ -435,6 +930,12 @@ impl ConflictSystem {
             total_envoys: 0,
             total_envoys_succeeded: 0,
             total_alliances: 0,
+            total_mobilizations: 0,
+            total_army_deaths: 0,
+            total_sieges: 0,
+            total_settlements_captured: 0,
+            total_peace_offers: 0,
+            total_battles_resolved: 0,
             last_famine_pressure: 0.0,
             nuclear_winter: 0.0,
             global_fallout: 0.0,
@@ -444,6 +945,11 @@ impl ConflictSystem {
             next_site_id: 1,
             next_occupation_id: 1,
             next_envoy_id: 1,
+            next_army_id: 1,
+            next_front_id: 1,
+            next_siege_id: 1,
+            next_peace_id: 1,
+            next_battle_id: 1,
             decision_cooldown_days: 4.0,
             treaty_cooldown_days: 8.0,
             envoy_cooldown_days: 10.0,
@@ -496,9 +1002,95 @@ impl ConflictSystem {
         self.wars.iter().filter(|w| w.active)
     }
 
-    /// Nuclear winter closes launch windows but conventional war alone does not.
-    pub fn space_launch_allowed(&self, _tribe_id: u32) -> bool {
-        self.nuclear_winter < 0.35
+    /// Nuclear winter, a siege of the home settlement, or total war
+    /// exhaustion closes the launch window. A distant war on its own does not:
+    /// the launchpad must still be physically held and staffed.
+    pub fn space_launch_allowed(&self, tribe_id: u32) -> bool {
+        if self.nuclear_winter >= 0.35 {
+            return false;
+        }
+        if self
+            .sieges
+            .iter()
+            .any(|s| s.active && s.defender == tribe_id)
+        {
+            return false;
+        }
+        if self
+            .state(tribe_id)
+            .map(|s| s.war_exhaustion >= 0.95)
+            .unwrap_or(false)
+        {
+            return false;
+        }
+        true
+    }
+
+    pub fn armies_of(&self, tribe_id: u32) -> impl Iterator<Item = &Army> {
+        self.armies
+            .iter()
+            .filter(move |a| a.active && a.tribe_id == tribe_id && a.strength > 0.5)
+    }
+
+    pub fn army_strength_of(&self, tribe_id: u32) -> f32 {
+        self.armies_of(tribe_id).map(|a| a.strength).sum()
+    }
+
+    pub fn fronts_of(&self, tribe_id: u32) -> impl Iterator<Item = &WarFront> {
+        self.fronts
+            .iter()
+            .filter(move |f| f.active && (f.a == tribe_id || f.b == tribe_id))
+    }
+
+    pub fn sieges_of(&self, tribe_id: u32) -> impl Iterator<Item = &Siege> {
+        self.sieges.iter().filter(move |s| {
+            s.active && (s.attacker == tribe_id || s.defender == tribe_id)
+        })
+    }
+
+    pub fn front_for_war(&self, war_id: u64) -> Option<&WarFront> {
+        self.fronts.iter().find(|f| f.active && f.war_id == war_id)
+    }
+
+    pub fn front_control_for(&self, war_id: u64, tribe_id: u32) -> f32 {
+        self.front_for_war(war_id)
+            .map(|f| f.control_for(tribe_id))
+            .unwrap_or(0.5)
+    }
+
+    pub fn leadership_of(civ: &CivilizationSystem, tribe_id: u32) -> f32 {
+        let Some(t) = civ.tribes.iter().find(|t| t.id == tribe_id) else {
+            return 0.4;
+        };
+        let (legitimacy, ambition) = civ
+            .institutions
+            .polity(tribe_id)
+            .map(|p| (p.legitimacy, p.leader_ambition))
+            .unwrap_or((0.55, 0.4));
+        (0.20 + t.approval * 0.35 + legitimacy * 0.30 + ambition * 0.15).clamp(0.0, 1.0)
+    }
+
+    /// Terrain multiplier for the defender. Hills and rough ground help a
+    /// garrison; a river/lake tile is a poor place to make a last stand.
+    pub fn terrain_defender_advantage(planet: &Planet, x: f32, y: f32) -> f32 {
+        let idx = planet.idx_at(x, y);
+        if planet.biome[idx].is_water() {
+            return 0.85;
+        }
+        let elev = planet.elevation[idx].clamp(0.0, 1.0);
+        let rough = ((elev - 0.42) * 1.6).clamp(-0.10, 0.42);
+        (1.0 + rough).clamp(0.85, 1.40)
+    }
+
+    fn food_ratio(civ: &CivilizationSystem, tribe_id: u32) -> f32 {
+        civ.tribes
+            .iter()
+            .find(|t| t.id == tribe_id)
+            .map(|t| {
+                let pop = t.member_count.max(1) as f32;
+                (t.food_stock / (pop * 2.5 + 6.0)).clamp(0.0, 1.0)
+            })
+            .unwrap_or(0.0)
     }
 
     pub fn industry_capacity(tribe: &Tribe) -> f32 {
@@ -1316,6 +1908,856 @@ impl ConflictSystem {
         }
     }
 
+    /// A declaration needs a real grievance, not just a label. Low trust, a
+    /// prior war, direct scarcity, or an alliance obligation all qualify.
+    /// Rich neighbours at high trust cannot be attacked "because war".
+    pub fn war_has_cause(
+        &self,
+        civ: &CivilizationSystem,
+        attacker: u32,
+        defender: u32,
+        cause: CasusBelli,
+    ) -> bool {
+        if cause == CasusBelli::Unknown {
+            return false;
+        }
+        if cause == CasusBelli::AllianceObligation {
+            return true;
+        }
+        let rel = civ.get_relation(attacker, defender);
+        if rel.wars > 0 || rel.trust < 0.45 {
+            return true;
+        }
+        let Some(ta) = civ.tribes.iter().find(|t| t.id == attacker) else {
+            return false;
+        };
+        let pop = ta.member_count.max(1) as f32;
+        let food_scarcity = (1.0 - ta.food_stock / (pop * 2.5 + 6.0)).clamp(0.0, 1.0);
+        let ore_scarcity = (1.0 - ta.ore_stock / (pop * 1.4 + 4.0)).clamp(0.0, 1.0);
+        let scarcity = food_scarcity.max(ore_scarcity * 0.8);
+        match cause {
+            CasusBelli::ResourceScarcity | CasusBelli::TradeDispute => scarcity > 0.25,
+            CasusBelli::Fear | CasusBelli::PoliticalAmbition => {
+                scarcity > 0.25 || ta.approval < 0.45
+            }
+            CasusBelli::Retaliation => rel.wars > 0,
+            CasusBelli::AllianceObligation => true,
+            CasusBelli::Unknown => false,
+        }
+    }
+
+    /// Maintain real field companies as administrative slices of the already
+    /// recruited army pool. New companies cost food, goods and arsenal
+    /// equipment; no company is ever created from an empty pool.
+    fn sync_armies(&mut self, civ: &mut CivilizationSystem, _year: f64) {
+        self.armies.retain(|a| {
+            a.active
+                && a.strength > 0.5
+                && civ.tribes.iter().any(|t| t.id == a.tribe_id)
+        });
+        let ids: Vec<u32> = civ.tribes.iter().map(|t| t.id).collect();
+        for tid in ids {
+            let state_army = self.state(tid).map(|s| s.army).unwrap_or(0.0);
+            let total = self.army_strength_of(tid);
+            if total > state_army + 0.01 {
+                let scale = if total > 0.0 {
+                    (state_army / total).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                for army in self
+                    .armies
+                    .iter_mut()
+                    .filter(|a| a.active && a.tribe_id == tid)
+                {
+                    army.strength *= scale;
+                    if army.strength <= 0.5 {
+                        army.active = false;
+                    }
+                }
+                continue;
+            }
+            if !self.is_tribe_at_war(tid) {
+                continue;
+            }
+            let count = self
+                .armies
+                .iter()
+                .filter(|a| a.active && a.tribe_id == tid)
+                .count();
+            let surplus = state_army - self.army_strength_of(tid);
+            if count < MAX_COMPANIES_PER_TRIBE
+                && surplus >= ARMY_MIN_COMPANY_STRENGTH
+                && self.state(tid).map(|s| s.arsenal >= 0.5).unwrap_or(false)
+            {
+                let can_raise = if let Some(t) = civ.tribes.iter_mut().find(|t| t.id == tid) {
+                    if t.member_count >= 16 && t.food_stock >= 4.0 && t.goods_stock >= 0.8 {
+                        t.food_stock -= 4.0;
+                        t.goods_stock -= 0.8;
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                };
+                if can_raise {
+                    if let Some(state) = self.states.iter_mut().find(|s| s.tribe_id == tid) {
+                        state.arsenal = (state.arsenal - 0.5).max(0.0);
+                    }
+                    let (x, y, name) = civ
+                        .tribes
+                        .iter()
+                        .find(|t| t.id == tid)
+                        .map(|t| {
+                            (
+                                t.center_x,
+                                t.center_y,
+                                format!("{} Company {}", t.name, count + 1),
+                            )
+                        })
+                        .unwrap_or((0.0, 0.0, format!("#{} Company", tid)));
+                    let id = self.next_army_id;
+                    self.next_army_id += 1;
+                    let mut army = Army::new(id, tid, name, x, y);
+                    army.strength = surplus.min(ARMY_COMPANY_SIZE);
+                    self.armies.push(army);
+                    self.total_mobilizations += 1;
+                }
+            }
+            // Reinforce from the same pool. These soldiers were already paid
+            // for by `run_economy`; this only organizes them into a company.
+            let mut remaining =
+                self.state(tid).map(|s| s.army).unwrap_or(0.0) - self.army_strength_of(tid);
+            if remaining <= 0.5 {
+                continue;
+            }
+            for army in self
+                .armies
+                .iter_mut()
+                .filter(|a| a.active && a.tribe_id == tid)
+            {
+                if remaining <= 0.5 {
+                    break;
+                }
+                let room = (ARMY_COMPANY_SIZE - army.strength).max(0.0);
+                let add = room.min(remaining);
+                army.strength += add;
+                remaining -= add;
+            }
+        }
+    }
+
+    /// Supply, pay and replace the field companies from real settlement
+    /// stocks. Unsupplied troops lose morale and desert; equipment comes from
+    /// the arsenal.
+    fn supply_armies(&mut self, civ: &mut CivilizationSystem, dt_days: f32) {
+        if dt_days <= 0.0 {
+            return;
+        }
+        let mut attrition: Vec<(u32, f32)> = Vec::new();
+        for i in 0..self.armies.len() {
+            if !self.armies[i].active {
+                continue;
+            }
+            let tid = self.armies[i].tribe_id;
+            let strength = self.armies[i].strength.max(0.0);
+            if strength <= 0.5 {
+                self.armies[i].active = false;
+                continue;
+            }
+            let need_food = (strength * 0.020 * dt_days).max(0.001);
+            let need_goods = (strength * 0.006 * dt_days).max(0.001);
+            let need_equipment = (strength * 0.002 * dt_days).max(0.001);
+            let (got_food, got_goods, approval, exhaustion) =
+                if let Some(t) = civ.tribes.iter_mut().find(|t| t.id == tid) {
+                    let food = t.food_stock.min(need_food);
+                    let goods = t.goods_stock.min(need_goods);
+                    t.food_stock -= food;
+                    t.goods_stock -= goods;
+                    (food, goods, t.approval, 0.0)
+                } else {
+                    continue;
+                };
+            let exhaustion = self
+                .state(tid)
+                .map(|s| s.war_exhaustion)
+                .unwrap_or(exhaustion);
+            let supplied = (got_food / need_food)
+                .min(got_goods / need_goods)
+                .clamp(0.0, 1.0);
+            let got_equipment = if let Some(s) = self.states.iter_mut().find(|s| s.tribe_id == tid)
+            {
+                let take = s.arsenal.min(need_equipment);
+                s.arsenal -= take;
+                take
+            } else {
+                0.0
+            };
+            let army = &mut self.armies[i];
+            army.supply = (army.supply * 0.90 + supplied * 0.10).clamp(0.0, 1.0);
+            army.equipment = if got_equipment > 0.0 {
+                (army.equipment + (got_equipment / need_equipment) * 0.035 * dt_days)
+                    .clamp(0.0, 1.0)
+            } else {
+                (army.equipment - 0.0015 * dt_days).clamp(0.0, 1.0)
+            };
+            let target_morale =
+                (approval * 0.50 + army.supply * 0.35 + 0.10 - exhaustion * 0.30)
+                    .clamp(0.0, 1.0);
+            if army.supply < 0.22 {
+                army.morale = (army.morale - 0.010 * dt_days).clamp(0.0, 1.0);
+                let deserters = (strength * 0.0012 * dt_days).min(strength * 0.02);
+                army.strength = (army.strength - deserters).max(0.0);
+                attrition.push((tid, deserters));
+            } else {
+                let drift = (target_morale - army.morale) * 0.04 * dt_days;
+                army.morale = (army.morale + drift).clamp(0.0, 1.0);
+            }
+            if army.strength <= 0.5 {
+                army.active = false;
+            }
+        }
+        for (tid, losses) in attrition {
+            if losses <= 0.0 {
+                continue;
+            }
+            if let Some(s) = self.states.iter_mut().find(|s| s.tribe_id == tid) {
+                s.army = (s.army - losses).max(0.0);
+            }
+            self.total_army_deaths += losses.round() as u64;
+        }
+    }
+
+    /// Create and maintain the geographic fronts of every active war. Front
+    /// position follows the two capitals and the current control share; armies
+    /// are stationed on their own front.
+    fn sync_fronts(&mut self, civ: &CivilizationSystem, dt_days: f32) {
+        let active_war_ids: Vec<u64> = self
+            .wars
+            .iter()
+            .filter(|w| w.active)
+            .map(|w| w.id)
+            .collect();
+        for front in &mut self.fronts {
+            if !front.active {
+                continue;
+            }
+            if !active_war_ids.contains(&front.war_id)
+                || !civ.tribes.iter().any(|t| t.id == front.a)
+                || !civ.tribes.iter().any(|t| t.id == front.b)
+            {
+                front.active = false;
+            } else {
+                front.days += dt_days;
+            }
+        }
+        let wars: Vec<(u64, u32, u32)> = self
+            .wars
+            .iter()
+            .filter(|w| w.active)
+            .map(|w| (w.id, w.attacker, w.defender))
+            .collect();
+        for (wid, a, b) in wars {
+            if self.fronts.iter().any(|f| f.active && f.war_id == wid) {
+                continue;
+            }
+            let Some(ta) = civ.tribes.iter().find(|t| t.id == a) else {
+                continue;
+            };
+            let Some(tb) = civ.tribes.iter().find(|t| t.id == b) else {
+                continue;
+            };
+            let dx = SpatialGrid::wrapped_dx(ta.center_x, tb.center_x);
+            let id = self.next_front_id;
+            self.next_front_id += 1;
+            self.fronts.push(WarFront {
+                id,
+                war_id: wid,
+                a,
+                b,
+                x: (ta.center_x + dx * 0.5).rem_euclid(GRID_W as f32),
+                y: (ta.center_y + (tb.center_y - ta.center_y) * 0.5)
+                    .clamp(3.0, (GRID_H - 4) as f32),
+                control_a: 0.5,
+                days: 0.0,
+                battles: 0,
+                active: true,
+            });
+        }
+        // Re-anchor each front and station armies on it.
+        for front in &mut self.fronts {
+            if !front.active {
+                continue;
+            }
+            let Some(ta) = civ.tribes.iter().find(|t| t.id == front.a) else {
+                continue;
+            };
+            let Some(tb) = civ.tribes.iter().find(|t| t.id == front.b) else {
+                continue;
+            };
+            let dx = SpatialGrid::wrapped_dx(ta.center_x, tb.center_x);
+            let dy = tb.center_y - ta.center_y;
+            let bias = (front.control_a - 0.5).clamp(-0.45, 0.45);
+            front.x = (ta.center_x + dx * (0.5 - bias * 0.22)).rem_euclid(GRID_W as f32);
+            front.y = (ta.center_y + dy * (0.5 - bias * 0.22))
+                .clamp(3.0, (GRID_H - 4) as f32);
+        }
+        let front_info: Vec<(u32, u64, f32, f32)> = self
+            .fronts
+            .iter()
+            .filter(|f| f.active)
+            .map(|f| (f.id, f.war_id, f.x, f.y))
+            .collect();
+        let war_sides: Vec<(u64, u32, u32)> = self
+            .wars
+            .iter()
+            .filter(|w| w.active)
+            .map(|w| (w.id, w.attacker, w.defender))
+            .collect();
+        let besieging: Vec<u32> = self
+            .sieges
+            .iter()
+            .filter(|s| s.active)
+            .map(|s| s.attacker)
+            .collect();
+        for army in &mut self.armies {
+            if !army.active {
+                continue;
+            }
+            let Some(&(fid, _wid, fx, fy)) = front_info.iter().find(|(_, wid, _, _)| {
+                war_sides.iter().any(|(w, a, b)| {
+                    w == wid && (*a == army.tribe_id || *b == army.tribe_id)
+                })
+            }) else {
+                army.front_id = None;
+                army.stance = ArmyStance::Reserve;
+                continue;
+            };
+            army.front_id = Some(fid);
+            army.x = fx;
+            army.y = fy;
+            army.stance = if besieging.contains(&army.tribe_id) {
+                ArmyStance::Siege
+            } else {
+                ArmyStance::Front
+            };
+        }
+    }
+
+    fn battle_force(
+        &self,
+        civ: &CivilizationSystem,
+        tribe_id: u32,
+    ) -> (f32, f32, f32, f32, Option<u32>) {
+        let companies: Vec<&Army> = self.armies_of(tribe_id).collect();
+        if !companies.is_empty() {
+            let total: f32 = companies.iter().map(|a| a.strength).sum::<f32>().max(0.1);
+            let supply = companies
+                .iter()
+                .map(|a| a.supply * a.strength)
+                .sum::<f32>()
+                / total;
+            let morale = companies
+                .iter()
+                .map(|a| a.morale * a.strength)
+                .sum::<f32>()
+                / total;
+            let equipment = companies
+                .iter()
+                .map(|a| a.equipment * a.strength)
+                .sum::<f32>()
+                / total;
+            let first = companies.iter().max_by(|a, b| {
+                a.strength
+                    .partial_cmp(&b.strength)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            });
+            // Any soldiers still in the pool are the regimental reserve. They
+            // are already recruited and paid for; include them so four
+            // companies do not truncate a large army's real strength.
+            let pool = self.state(tribe_id).map(|s| s.army).unwrap_or(total);
+            let strength = total.max(pool.min(total + 240.0));
+            return (
+                strength,
+                supply,
+                morale,
+                equipment,
+                first.map(|a| a.id),
+            );
+        }
+        let state = self.state(tribe_id);
+        let pop = civ
+            .tribes
+            .iter()
+            .find(|t| t.id == tribe_id)
+            .map(|t| t.member_count.max(1) as f32)
+            .unwrap_or(1.0);
+        let strength = state.map(|s| s.army).unwrap_or(0.0).max(pop * 0.02);
+        let morale = state.map(|s| s.morale).unwrap_or(0.5);
+        let supply = Self::food_ratio(civ, tribe_id).max(0.15);
+        let equipment = state
+            .map(|s| (s.arsenal / 30.0).clamp(0.10, 1.0))
+            .unwrap_or(0.15);
+        (strength, supply, morale, equipment, None)
+    }
+
+    fn apply_army_losses(&mut self, tribe_id: u32, losses: f32) {
+        if losses <= 0.0 {
+            return;
+        }
+        let total: f32 = self.army_strength_of(tribe_id);
+        if total > 0.1 {
+            let mut remaining = losses.min(total);
+            for army in self
+                .armies
+                .iter_mut()
+                .filter(|a| a.active && a.tribe_id == tribe_id)
+            {
+                if remaining <= 0.0 {
+                    break;
+                }
+                let share = (losses.min(total) * army.strength / total).min(remaining);
+                army.strength = (army.strength - share).max(0.0);
+                army.casualties += share.round() as u64;
+                remaining -= share;
+                if army.strength <= 0.5 {
+                    army.active = false;
+                }
+            }
+        }
+        if let Some(state) = self.states.iter_mut().find(|s| s.tribe_id == tribe_id) {
+            state.army = (state.army - losses).max(0.0);
+            state.morale = (state.morale - losses * 0.0015).clamp(0.0, 1.0);
+            state.war_exhaustion =
+                (state.war_exhaustion + losses * 0.0008).min(1.0);
+        }
+        self.total_army_deaths += losses.round() as u64;
+    }
+
+    fn apply_front_result(&mut self, war_id: u64, winner: u32, loser: u32, margin: f32) {
+        let Some(front) = self.fronts.iter_mut().find(|f| f.active && f.war_id == war_id) else {
+            return;
+        };
+        let shift = (0.035 + margin * 0.16).clamp(0.02, 0.20);
+        if winner == front.a {
+            front.control_a = (front.control_a + shift).clamp(0.03, 0.97);
+        } else if winner == front.b {
+            front.control_a = (front.control_a - shift).clamp(0.03, 0.97);
+        }
+        front.battles += 1;
+        let _ = loser;
+    }
+
+    /// Begin a siege of `defender`'s settlement. Requires an active war and a
+    /// real field force; one siege per attacker/defender pair.
+    pub fn start_siege(
+        &mut self,
+        civ: &CivilizationSystem,
+        war_id: u64,
+        attacker: u32,
+        defender: u32,
+        year: f64,
+    ) -> Option<u32> {
+        let war = self
+            .wars
+            .iter()
+            .find(|w| w.id == war_id && w.active && w.involves(attacker) && w.involves(defender))?;
+        let _ = war;
+        if self.sieges.iter().any(|s| {
+            s.active && s.attacker == attacker && s.defender == defender
+        }) {
+            return None;
+        }
+        if self.occupations.iter().any(|o| {
+            o.active && o.victim == defender && o.occupier == attacker
+        }) {
+            return None;
+        }
+        let t = civ.tribes.iter().find(|t| t.id == defender)?;
+        let field = self.army_strength_of(attacker);
+        let pool = self.state(attacker).map(|s| s.army).unwrap_or(0.0);
+        if field.max(pool) < 5.0 {
+            return None;
+        }
+        let garrison = self.state(defender).map(|s| s.army).unwrap_or(0.0)
+            + t.member_count as f32 * 0.03
+            + 2.0;
+        let attacker_name = civ
+            .tribes
+            .iter()
+            .find(|t| t.id == attacker)
+            .map(|t| t.name.clone())
+            .unwrap_or_else(|| format!("#{}", attacker));
+        let defender_name = t.name.clone();
+        let id = self.next_siege_id;
+        self.next_siege_id += 1;
+        self.sieges.push(Siege {
+            id,
+            war_id,
+            attacker,
+            defender,
+            x: t.center_x,
+            y: t.center_y,
+            progress: 0.0,
+            days: 0.0,
+            supply_cut: true,
+            active: true,
+            captured: false,
+            started_year: year,
+            resolved_year: None,
+            attacker_army: self
+                .armies_of(attacker)
+                .max_by(|a, b| {
+                    a.strength
+                        .partial_cmp(&b.strength)
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                })
+                .map(|a| a.id),
+            defender_garrison: garrison,
+        });
+        self.total_sieges += 1;
+        self.territory_changes.push(TerritoryChange {
+            year,
+            war_id,
+            winner: attacker,
+            loser: defender,
+            x: t.center_x,
+            y: t.center_y,
+            radius: t.territory_radius,
+            kind: TerritoryChangeKind::SettlementBesieged,
+            sites: 0,
+        });
+        self.push_log(
+            year,
+            format!("🏰 {} laid siege to {}", attacker_name, defender_name),
+        );
+        Some(id)
+    }
+
+    /// Advance every active siege. The defender eats through its stocks; if
+    /// the besieger's field power collapses the siege is lifted, otherwise a
+    /// fully invested settlement is captured and occupied.
+    fn step_sieges(
+        &mut self,
+        civ: &mut CivilizationSystem,
+        beings: &mut BeingsWorld,
+        dt_days: f32,
+        year: f64,
+    ) {
+        if dt_days <= 0.0 {
+            return;
+        }
+        for i in 0..self.sieges.len() {
+            if !self.sieges[i].active {
+                continue;
+            }
+            let (wid, attacker, defender, old_days) = {
+                let s = &self.sieges[i];
+                (s.war_id, s.attacker, s.defender, s.days)
+            };
+            let war_ok = self
+                .wars
+                .iter()
+                .any(|w| w.id == wid && w.active && w.involves(attacker) && w.involves(defender));
+            if !war_ok {
+                self.sieges[i].active = false;
+                self.sieges[i].resolved_year = Some(year);
+                continue;
+            }
+            let Some(td) = civ.tribes.iter().find(|t| t.id == defender) else {
+                self.sieges[i].active = false;
+                continue;
+            };
+            let (td_x, td_y, td_radius, td_name, td_pop, td_workshops) = (
+                td.center_x,
+                td.center_y,
+                td.territory_radius,
+                td.name.clone(),
+                td.member_count as f32,
+                td.workshops as f32,
+            );
+            let Some(ta) = civ.tribes.iter().find(|t| t.id == attacker) else {
+                self.sieges[i].active = false;
+                continue;
+            };
+            let ta_workshops = ta.workshops as f32;
+            let field = self.army_strength_of(attacker);
+            let pool = self.state(attacker).map(|s| s.army).unwrap_or(0.0);
+            let attacker_supply = self
+                .armies_of(attacker)
+                .map(|a| a.supply)
+                .fold(0.0_f32, f32::max)
+                .max(0.25);
+            let attacker_morale = self.state(attacker).map(|s| s.morale).unwrap_or(0.5);
+            let attacker_power = field.max(pool)
+                * (0.45 + 0.55 * attacker_supply)
+                * (0.55 + 0.45 * attacker_morale);
+            let fort = ta_workshops * 0.10
+                + self
+                    .sites
+                    .iter()
+                    .filter(|s| s.owner == defender && s.operational())
+                    .count() as f32
+                    * 0.35;
+            let defender_power = self.state(defender).map(|s| s.army).unwrap_or(0.0) * 0.65
+                + td_pop * 0.025
+                + fort
+                + 2.0;
+            let ratio = attacker_power / (defender_power + 1.0);
+            let days = old_days + dt_days;
+            let progress = if ratio < 0.45 {
+                (self.sieges[i].progress + SIEGE_RELIEF_PROGRESS * dt_days).clamp(-0.3, 1.0)
+            } else {
+                (self.sieges[i].progress
+                    + (SIEGE_DAILY_PROGRESS + ratio * 0.008).clamp(0.004, 0.030) * dt_days)
+                    .clamp(0.0, 1.0)
+            };
+            self.sieges[i].days = days;
+            self.sieges[i].progress = progress;
+            self.sieges[i].supply_cut = true;
+            if progress < -0.25 {
+                self.sieges[i].active = false;
+                self.sieges[i].resolved_year = Some(year);
+                self.push_log(
+                    year,
+                    format!("🏳 The siege of {} was lifted", td_name),
+                );
+                continue;
+            }
+            // The garrison and civilians eat the stored food. A long siege
+            // kills through the same population model as famine.
+            if let Some(t) = civ.tribes.iter_mut().find(|t| t.id == defender) {
+                let drain = (0.0045 * dt_days).clamp(0.0, 0.08);
+                t.food_stock *= 1.0 - drain;
+                t.approval = (t.approval - 0.0015 * dt_days).max(0.03);
+            }
+            let starvation_tick = (days / 18.0).floor() > (old_days / 18.0).floor();
+            if starvation_tick {
+                let report = beings.apply_area_damage(
+                    self.sieges[i].x,
+                    self.sieges[i].y,
+                    (td_radius * 0.8).clamp(10.0, 34.0),
+                    0.10,
+                    DeathCause::Starvation,
+                );
+                self.total_refugees += report.displaced as u64;
+                if report.killed > 0 {
+                    self.push_log(
+                        year,
+                        format!(
+                            "🍞 Siege starvation in {}: {} died, {} fled",
+                            td_name, report.killed, report.displaced
+                        ),
+                    );
+                }
+            }
+            if progress < 1.0 {
+                continue;
+            }
+            // Capture: transfer every operational site in the settlement's
+            // territory to the occupier and record the territorial change.
+            let (x, y, radius, defender_name) = (td_x, td_y, td_radius, td_name);
+            let sites = self.occupy_territory(civ, defender, attacker, year);
+            self.territory_changes.push(TerritoryChange {
+                year,
+                war_id: wid,
+                winner: attacker,
+                loser: defender,
+                x,
+                y,
+                radius,
+                kind: TerritoryChangeKind::SettlementCaptured,
+                sites,
+            });
+            self.total_settlements_captured += 1;
+            if let Some(t) = civ.tribes.iter_mut().find(|t| t.id == defender) {
+                t.approval = (t.approval - 0.12).max(0.02);
+                t.food_stock *= 0.70;
+            }
+            if let Some(s) = self.states.iter_mut().find(|s| s.tribe_id == defender) {
+                s.war_exhaustion = 1.0;
+                s.morale = 0.0;
+            }
+            if let Some(s) = self.states.iter_mut().find(|s| s.tribe_id == attacker) {
+                s.war_exhaustion = (s.war_exhaustion + 0.10).min(1.0);
+            }
+            self.sieges[i].active = false;
+            self.sieges[i].captured = true;
+            self.sieges[i].resolved_year = Some(year);
+            self.push_log(
+                year,
+                format!(
+                    "🚩 {} captured the settlement of {} ({} sites)",
+                    attacker, defender_name, sites
+                ),
+            );
+        }
+    }
+
+    /// Terms the proposer would demand or concede, derived from front control
+    /// and war exhaustion. The UI and `offer_peace_with_roll` share this.
+    pub fn peace_terms_for(
+        &self,
+        war_id: u64,
+        proposer: u32,
+        year: f64,
+    ) -> Option<PeaceTerms> {
+        let war = self
+            .wars
+            .iter()
+            .find(|w| w.id == war_id && w.active && w.involves(proposer))?;
+        let enemy = war.opponent(proposer)?;
+        let control = self.front_control_for(war_id, proposer);
+        let own_exh = self.state(proposer).map(|s| s.war_exhaustion).unwrap_or(0.0);
+        let enemy_exh = self.state(enemy).map(|s| s.war_exhaustion).unwrap_or(0.0);
+        let winning = control > 0.58 && (enemy_exh > 0.35 || year - war.started_year > 0.8);
+        let losing = control < 0.42 || (control < 0.5 && own_exh > enemy_exh + 0.25);
+        if winning {
+            let kind = if control > 0.72 {
+                PeaceTermKind::Territory
+            } else if control > 0.64 && enemy_exh > 0.7 {
+                PeaceTermKind::Disarmament
+            } else {
+                PeaceTermKind::Tribute
+            };
+            Some(PeaceTerms {
+                kind,
+                reparations_share: (0.06 + control * 0.14).clamp(0.06, 0.22),
+                annex_sites: control > 0.68,
+                disarmament: control > 0.84,
+                truce_days: 260.0,
+                proposer_concedes: false,
+            })
+        } else if losing {
+            Some(PeaceTerms {
+                kind: if control > 0.30 {
+                    PeaceTermKind::WhitePeace
+                } else {
+                    PeaceTermKind::Tribute
+                },
+                reparations_share: ((0.5 - control) * 0.18).clamp(0.02, 0.14),
+                annex_sites: false,
+                disarmament: false,
+                truce_days: 220.0,
+                proposer_concedes: true,
+            })
+        } else {
+            Some(PeaceTerms::default())
+        }
+    }
+
+    pub fn peace_offer_chance(&self, war_id: u64, from: u32, year: f64) -> f32 {
+        let Some(war) = self
+            .wars
+            .iter()
+            .find(|w| w.id == war_id && w.active && w.involves(from))
+        else {
+            return 0.0;
+        };
+        let Some(enemy) = war.opponent(from) else {
+            return 0.0;
+        };
+        let own = self.state(from).map(|s| s.war_exhaustion).unwrap_or(0.0);
+        let other = self.state(enemy).map(|s| s.war_exhaustion).unwrap_or(0.0);
+        let control = self.front_control_for(war_id, from);
+        let duration = (year - war.started_year).max(0.0);
+        let base = 0.05 + (own + other) * 0.32 + duration as f32 * 0.06;
+        let adjustment = if control < 0.42 {
+            0.18
+        } else if control > 0.68 && other < 0.40 {
+            -0.08
+        } else {
+            0.0
+        };
+        (base + adjustment).clamp(0.02, 0.95)
+    }
+
+    pub fn offer_peace(
+        &mut self,
+        civ: &mut CivilizationSystem,
+        war_id: u64,
+        from: u32,
+        year: f64,
+    ) -> bool {
+        let roll = self.rng.gen_range(0.0..1.0_f32);
+        self.offer_peace_with_roll(civ, war_id, from, year, roll)
+    }
+
+    /// Offer peace with an explicit roll so tests and scripted UI previews are
+    /// deterministic. Acceptance is still governed by exhaustion, front
+    /// control and the duration of the war.
+    pub fn offer_peace_with_roll(
+        &mut self,
+        civ: &mut CivilizationSystem,
+        war_id: u64,
+        from: u32,
+        year: f64,
+        roll: f32,
+    ) -> bool {
+        let Some(war) = self
+            .wars
+            .iter()
+            .find(|w| w.id == war_id && w.active && w.involves(from))
+        else {
+            return false;
+        };
+        let Some(to) = war.opponent(from) else {
+            return false;
+        };
+        let Some(terms) = self.peace_terms_for(war_id, from, year) else {
+            return false;
+        };
+        let chance = self.offer_peace_offer_chance_for_war(war_id, from, year);
+        let accepted = roll.clamp(0.0, 1.0) < chance;
+        let id = self.next_peace_id;
+        self.next_peace_id += 1;
+        self.peace_offers.push(PeaceOffer {
+            id,
+            war_id,
+            from,
+            to,
+            terms,
+            chance,
+            created_year: year,
+            expires_year: year + 0.5,
+            accepted,
+            resolved: true,
+        });
+        self.total_peace_offers += 1;
+        if accepted {
+            self.make_peace(civ, from, to, year);
+        }
+        let an = civ
+            .tribes
+            .iter()
+            .find(|t| t.id == from)
+            .map(|t| t.name.as_str())
+            .unwrap_or("the proposer");
+        let bn = civ
+            .tribes
+            .iter()
+            .find(|t| t.id == to)
+            .map(|t| t.name.as_str())
+            .unwrap_or("the enemy");
+        self.push_log(
+            year,
+            format!(
+                "📜 {} offered {} to {} — {} ({:.0}% chance)",
+                an,
+                terms.describe(an, bn),
+                bn,
+                if accepted { "accepted" } else { "refused" },
+                chance * 100.0
+            ),
+        );
+        accepted
+    }
+
+    fn offer_peace_offer_chance_for_war(&self, war_id: u64, from: u32, year: f64) -> f32 {
+        self.peace_offer_chance(war_id, from, year)
+    }
+
     fn evaluate_wars(&mut self, civ: &mut CivilizationSystem, hazards: &HazardsSystem, year: f64) {
         let ids: Vec<u32> = civ.tribes.iter().map(|t| t.id).collect();
         let mut best: Option<(f32, u32, u32, CasusBelli)> = None;
@@ -1465,6 +2907,9 @@ impl ConflictSystem {
         {
             return false;
         }
+        if !self.war_has_cause(civ, attacker, defender, cause) {
+            return false;
+        }
         let rel = civ.get_relation(attacker, defender);
         if rel.at_war || rel.truce_days > 0.0 {
             return false;
@@ -1545,6 +2990,11 @@ impl ConflictSystem {
             rel.truce_days = 220.0;
             rel.trust = (rel.trust + 0.15).min(1.0);
         }
+        for id in [a, b] {
+            if let Some(state) = self.states.iter_mut().find(|s| s.tribe_id == id) {
+                state.war_exhaustion *= 0.65;
+            }
+        }
         // The side with fewer battlefield deaths is treated as the victor;
         // exact parity falls back to relative power. The victor annexes any
         // sites it physically holds and extracts a bounded indemnity.
@@ -1581,6 +3031,22 @@ impl ConflictSystem {
             {
                 war.active = false;
                 war.ended_year = Some(year);
+            }
+        }
+        for siege in &mut self.sieges {
+            if siege.active
+                && ((siege.attacker == a && siege.defender == b)
+                    || (siege.attacker == b && siege.defender == a))
+            {
+                siege.active = false;
+                siege.resolved_year = Some(year);
+            }
+        }
+        for front in &mut self.fronts {
+            if front.active
+                && ((front.a == a && front.b == b) || (front.a == b && front.b == a))
+            {
+                front.active = false;
             }
         }
         self.add_treaty(a, b, TreatyKind::Ceasefire, year, 220.0);
@@ -1625,6 +3091,21 @@ impl ConflictSystem {
         for occ in &mut self.occupations {
             if occ.victim == loser && occ.occupier == winner {
                 occ.active = false;
+            }
+        }
+        if annexed > 0 {
+            if let Some(l) = civ.tribes.iter().find(|t| t.id == loser) {
+                self.territory_changes.push(TerritoryChange {
+                    year,
+                    war_id,
+                    winner,
+                    loser,
+                    x: l.center_x,
+                    y: l.center_y,
+                    radius: l.territory_radius,
+                    kind: TerritoryChangeKind::PeaceAnnexation,
+                    sites: annexed,
+                });
             }
         }
         let (food, ore, goods, materials) = if let Some(l) =
@@ -1990,7 +3471,17 @@ impl ConflictSystem {
                 + sb.map(|s| s.war_exhaustion).unwrap_or(0.0);
             let duration = year - war.started_year;
             let deaths = war.deaths_attacker + war.deaths_defender;
-            if exhausted > 1.10 || duration > 1.6 || deaths > 12 {
+            let a_broken = self.army_strength_of(war.attacker) < 1.0
+                && sa.map(|s| s.army < 1.0).unwrap_or(true);
+            let b_broken = self.army_strength_of(war.defender) < 1.0
+                && sb.map(|s| s.army < 1.0).unwrap_or(true);
+            // Peace is forced by exhaustion, casualties, collapse of the
+            // field armies, or a hard diplomatic horizon. No war runs forever.
+            if exhausted > 1.10
+                || duration > 1.6
+                || deaths > 12
+                || (a_broken && b_broken)
+            {
                 peace_pairs.push((war.attacker, war.defender));
             }
         }
@@ -2098,11 +3589,39 @@ impl ConflictSystem {
             }
             self.wars[wi].last_battle_day = now_day;
             self.wars[wi].battles += 1;
-            let pa = self.battle_power(civ, a);
-            let pb = self.battle_power(civ, b);
-            let (winner, loser) = if pa >= pb { (a, b) } else { (b, a) };
-            let imbalance = (pa - pb).abs() / (pa + pb + 1.0);
-            let severity = (0.10 + imbalance * 0.32).clamp(0.08, 0.42);
+            let (bx, by) = civ
+                .tribes
+                .iter()
+                .find(|t| t.id == b)
+                .map(|t| (t.center_x, t.center_y))
+                .unwrap_or((GRID_W as f32 * 0.5, GRID_H as f32 * 0.5));
+            let terrain = Self::terrain_defender_advantage(planet, bx, by);
+            let leadership_a = Self::leadership_of(civ, a);
+            let leadership_b = Self::leadership_of(civ, b);
+            let (a_strength, a_supply, a_morale, a_equip, _army_a) =
+                self.battle_force(civ, a);
+            let (b_strength, b_supply, b_morale, b_equip, _army_b) =
+                self.battle_force(civ, b);
+            let outcome = resolve_battle(BattleSetup {
+                attacker_strength: a_strength,
+                defender_strength: b_strength,
+                attacker_supply: a_supply,
+                defender_supply: b_supply,
+                attacker_morale: a_morale,
+                defender_morale: b_morale,
+                attacker_equipment: a_equip,
+                defender_equipment: b_equip,
+                attacker_leadership: leadership_a,
+                defender_leadership: leadership_b,
+                terrain,
+            });
+            let winner = if outcome.attacker_won { a } else { b };
+            let loser = if outcome.attacker_won { b } else { a };
+            let margin = (outcome.odds - 0.5).abs();
+            let severity = (0.06
+                + margin * 0.30
+                + (outcome.attacker_loss_fraction + outcome.defender_loss_fraction) * 0.25)
+                .clamp(0.06, 0.48);
 
             let (lx, ly, lname) = civ
                 .tribes
@@ -2206,12 +3725,52 @@ impl ConflictSystem {
                 self.wars[wi].deaths_defender += killed;
             }
 
+            self.apply_army_losses(a, outcome.attacker_casualties as f32);
+            self.apply_army_losses(b, outcome.defender_casualties as f32);
+            self.apply_front_result(wid, winner, loser, margin);
+            let log_id = self.next_battle_id;
+            self.next_battle_id += 1;
+            if self.battle_log.len() >= MAX_BATTLE_LOG {
+                self.battle_log.pop_front();
+            }
+            let battle_record = BattleLogEntry {
+                id: log_id,
+                war_id: wid,
+                year,
+                attacker: a,
+                defender: b,
+                x: lx,
+                y: ly,
+                attacker_strength: a_strength,
+                defender_strength: b_strength,
+                attacker_casualties: outcome.attacker_casualties,
+                defender_casualties: outcome.defender_casualties,
+                killed: report.killed,
+                odds: outcome.odds,
+                terrain,
+                attacker_supply: a_supply,
+                defender_supply: b_supply,
+                attacker_morale: a_morale,
+                defender_morale: b_morale,
+                attacker_leadership: leadership_a,
+                defender_leadership: leadership_b,
+                winner,
+                kind: outcome.kind,
+            };
+            self.battle_log.push_back(battle_record);
+            self.total_battles_resolved += 1;
+
+            // A decisive front victory can invest the loser's settlement.
+            let control = self.front_control_for(wid, winner);
+            if margin > 0.12 && control > 0.56 {
+                self.start_siege(civ, wid, winner, loser, year);
+            }
+
             // Armies, stockpiles, and infrastructure are consumed by the front.
             for (id, is_winner) in [(winner, true), (loser, false)] {
                 if let Some(state) = self.states.iter_mut().find(|s| s.tribe_id == id) {
                     state.battles += 1;
                     state.arsenal = (state.arsenal - if is_winner { 1.2 } else { 2.4 }).max(0.0);
-                    state.army = (state.army * if is_winner { 0.94 } else { 0.86 }).max(0.0);
                     state.war_exhaustion =
                         (state.war_exhaustion + if is_winner { 0.010 } else { 0.022 }).min(1.0);
                 }
@@ -2948,9 +4507,12 @@ impl ConflictSystem {
         civ.economy.set_blockades(war_pairs);
         self.raid_trade_routes(civ, year);
         self.run_economy(civ, dt_days, year, hazards);
+        self.sync_armies(civ, year);
+        self.supply_armies(civ, dt_days);
         self.apply_incident_casualties(civ, beings, hazards, dt_days, year);
         self.maybe_man_made_incidents(planet, civ, hazards, weather, dt_days, year);
         self.sync_war_records(civ, year);
+        self.sync_fronts(civ, dt_days);
         self.update_deterrence(civ);
         self.apply_institutional_stress(civ, dt_days);
         self.famine_cooldown_days -= dt_days;
@@ -2975,6 +4537,7 @@ impl ConflictSystem {
             self.manage_envoy_diplomacy(civ, year);
         }
         self.run_battles(planet, civ, beings, hazards, weather, dt_days, year);
+        self.step_sieges(civ, beings, dt_days, year);
         self.consider_nuclear_war(planet, civ, beings, hazards, space, year);
         self.update_deterrence(civ);
 
@@ -3572,6 +5135,193 @@ mod tests {
         let paid = reparation.food + reparation.ore + reparation.goods + reparation.materials;
         assert!(paid > 0.0 && paid < 120.0, "indemnity must be bounded");
         assert!(civ.tribes[1].ore_stock < 120.0);
+    }
+
+    #[test]
+    fn battle_odds_are_deterministic_and_stat_driven() {
+        let base = BattleSetup::default();
+        let a = resolve_battle(base);
+        let b = resolve_battle(base);
+        assert_eq!(a.odds.to_bits(), b.odds.to_bits());
+        assert_eq!(a.attacker_casualties, b.attacker_casualties);
+        assert_eq!(a.defender_casualties, b.defender_casualties);
+
+        let strong = BattleSetup {
+            attacker_supply: 1.0,
+            attacker_morale: 1.0,
+            attacker_equipment: 1.0,
+            attacker_leadership: 1.0,
+            ..base
+        };
+        let strong_out = resolve_battle(strong);
+        assert!(
+            strong_out.odds > a.odds,
+            "supply, morale, equipment and leadership must raise the odds"
+        );
+
+        let fortified = BattleSetup {
+            terrain: 1.4,
+            ..base
+        };
+        assert!(
+            resolve_battle(fortified).odds < a.odds,
+            "defender terrain must lower attacker odds"
+        );
+
+        let overwhelming = BattleSetup {
+            attacker_strength: 500.0,
+            defender_strength: 100.0,
+            ..base
+        };
+        let out = resolve_battle(overwhelming);
+        assert!(out.attacker_won);
+        assert!(out.odds > 0.8);
+        assert!(out.defender_casualties > 0);
+    }
+
+    #[test]
+    fn supply_and_morale_decide_battle_losses() {
+        let good = BattleSetup {
+            attacker_strength: 100.0,
+            defender_strength: 100.0,
+            attacker_supply: 0.95,
+            attacker_morale: 0.9,
+            defender_supply: 0.95,
+            defender_morale: 0.9,
+            ..Default::default()
+        };
+        let bad = BattleSetup {
+            attacker_supply: 0.10,
+            attacker_morale: 0.15,
+            ..good
+        };
+        let good_out = resolve_battle(good);
+        let bad_out = resolve_battle(bad);
+        assert!(bad_out.odds < good_out.odds);
+        assert!(
+            bad_out.attacker_loss_fraction > good_out.attacker_loss_fraction,
+            "an unsupplied attacker must lose a larger share"
+        );
+        assert!(good_out.attacker_casualties + good_out.defender_casualties > 0);
+    }
+
+    #[test]
+    fn armies_are_paid_for_and_never_free() {
+        let (mut civ, mut conflict) = two_tribe_setup(TechEra::Metallurgy, 0);
+        assert!(conflict.declare_war(&mut civ, 1, 2, CasusBelli::ResourceScarcity, 5.0));
+        conflict.state_mut(1).army = 0.0;
+        conflict.sync_armies(&mut civ, 5.0);
+        assert!(conflict.armies_of(1).count() == 0, "empty pool cannot field a company");
+
+        conflict.state_mut(1).army = 40.0;
+        conflict.state_mut(1).arsenal = 2.0;
+        civ.tribes[0].food_stock = 0.0;
+        civ.tribes[0].goods_stock = 0.0;
+        conflict.sync_armies(&mut civ, 5.0);
+        assert!(
+            conflict.armies_of(1).count() == 0,
+            "a company needs food and equipment, not a free army"
+        );
+
+        civ.tribes[0].food_stock = 20.0;
+        civ.tribes[0].goods_stock = 5.0;
+        conflict.sync_armies(&mut civ, 5.0);
+        let companies: Vec<_> = conflict.armies_of(1).collect();
+        assert_eq!(companies.len(), 1);
+        assert!(companies[0].strength <= 40.0);
+        assert!(civ.tribes[0].food_stock < 20.0, "raising a company consumes food");
+        assert!(conflict.state(1).unwrap().arsenal < 2.0);
+        assert_eq!(conflict.total_mobilizations, 1);
+    }
+
+    #[test]
+    fn siege_captures_a_settlement_and_blocks_launch_clearance() {
+        let (mut civ, mut conflict) = two_tribe_setup(TechEra::Metallurgy, 0);
+        let site = conflict.add_site(SiteKind::Mine, 400.0, 300.0, 2, 4.0);
+        assert!(conflict.declare_war(&mut civ, 1, 2, CasusBelli::ResourceScarcity, 1.0));
+        conflict.state_mut(1).army = 80.0;
+        conflict.state_mut(1).arsenal = 10.0;
+        let war_id = conflict.wars.last().unwrap().id;
+        let siege_id = conflict
+            .start_siege(&civ, war_id, 1, 2, 1.5)
+            .expect("real force can invest a settlement");
+        assert_eq!(conflict.total_sieges, 1);
+        assert!(
+            !conflict.space_launch_allowed(2),
+            "a besieged home settlement cannot clear a launch"
+        );
+        assert!(conflict.space_launch_allowed(1));
+
+        let planet = Planet::generate(7);
+        let mut beings = BeingsWorld::new(7, &planet, 80);
+        for i in 0..beings.len() {
+            beings.x[i] = 400.0;
+            beings.y[i] = 300.0;
+            beings.health[i] = 0.8;
+            beings.energy[i] = 40.0;
+        }
+        conflict.step_sieges(&mut civ, &mut beings, 60.0, 2.0);
+        let siege = conflict.sieges.iter().find(|s| s.id == siege_id).unwrap();
+        assert!(siege.captured);
+        assert!(siege.progress >= 1.0);
+        assert_eq!(conflict.total_settlements_captured, 1);
+        assert_eq!(conflict.site(site).unwrap().occupier, Some(1));
+        assert!(conflict
+            .territory_changes
+            .iter()
+            .any(|c| c.kind == TerritoryChangeKind::SettlementCaptured));
+
+        assert!(conflict.make_peace(&mut civ, 1, 2, 2.5));
+        assert!(
+            conflict.space_launch_allowed(2),
+            "peace must restore the launch window"
+        );
+    }
+
+    #[test]
+    fn peace_offer_uses_terms_and_ends_the_war() {
+        let (mut civ, mut conflict) = two_tribe_setup(TechEra::Metallurgy, 0);
+        assert!(conflict.declare_war(&mut civ, 1, 2, CasusBelli::ResourceScarcity, 1.0));
+        conflict.state_mut(1).war_exhaustion = 0.85;
+        conflict.state_mut(2).war_exhaustion = 0.85;
+        let war_id = conflict.wars.last().unwrap().id;
+        let terms = conflict.peace_terms_for(war_id, 1, 2.0).unwrap();
+        assert!(terms.reparations_share >= 0.0);
+        let chance = conflict.peace_offer_chance(war_id, 1, 2.0);
+        assert!(chance > 0.5, "exhausted enemies should accept peace");
+        assert!(conflict.offer_peace_with_roll(&mut civ, war_id, 1, 2.0, 0.0));
+        assert!(!civ.get_relation(1, 2).at_war);
+        assert_eq!(conflict.peace_offers.len(), 1);
+        assert!(conflict.peace_offers[0].accepted);
+        assert_eq!(conflict.total_peace_offers, 1);
+        assert_eq!(conflict.active_wars().count(), 0);
+    }
+
+    #[test]
+    fn no_war_without_cause_and_no_endless_war() {
+        let (mut civ, mut conflict) = two_tribe_setup(TechEra::Metallurgy, 0);
+        civ.relation_mut(1, 2).trust = 0.95;
+        civ.tribes[0].food_stock = 240.0;
+        civ.tribes[0].ore_stock = 240.0;
+        civ.tribes[1].food_stock = 240.0;
+        civ.tribes[1].ore_stock = 240.0;
+        assert!(
+            !conflict.war_has_cause(&civ, 1, 2, CasusBelli::PoliticalAmbition),
+            "rich, trusting neighbours have no casus belli"
+        );
+        assert!(!conflict.declare_war(&mut civ, 1, 2, CasusBelli::PoliticalAmbition, 5.0));
+        let hazards = HazardsSystem::new(7);
+        conflict.evaluate_wars(&mut civ, &hazards, 5.0);
+        assert_eq!(conflict.active_wars().count(), 0);
+
+        civ.relation_mut(1, 2).trust = 0.2;
+        assert!(conflict.declare_war(&mut civ, 1, 2, CasusBelli::PoliticalAmbition, 6.0));
+        conflict.manage_treaties(&mut civ, 8.0);
+        assert_eq!(
+            conflict.active_wars().count(),
+            0,
+            "a war older than the diplomatic horizon must not run forever"
+        );
     }
 
     #[test]
