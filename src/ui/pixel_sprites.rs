@@ -5999,9 +5999,52 @@ fn draw_window(
 fn draw_door(c: &mut PixelCanvas, x: i32, y: i32, w: i32, h: i32, pal: &BuildingPalette) {
     c.fill_rect(x - 1, y - 1, w + 2, h + 1, pal.wood_dark);
     c.fill_rect(x, y, w, h, shade(pal.wood, 0.9));
+    if w >= 4 && h >= 5 {
+        let panel = shade(pal.wood, 1.16);
+        let shadow = shade(pal.wood, 0.72);
+        c.fill_rect(x + 1, y + 1, (w / 2 - 1).max(1), (h / 2 - 1).max(1), panel);
+        c.fill_rect(x + w / 2 + 1, y + 1, (w - w / 2 - 2).max(1), (h / 2 - 1).max(1), panel);
+        c.fill_rect(x + 1, y + h / 2 + 1, (w - 2).max(1), (h - h / 2 - 2).max(1), shadow);
+    }
     c.fill_rect(x + w / 2, y, 1, h, pal.wood_dark);
+    c.fill_rect(x, y, w, 1, shade(pal.wood, 1.22));
     c.set(x + w - 2, y + h / 2, pal.trim);
     c.fill_rect(x - 1, y + h, w + 2, 1, shade(pal.stone, 0.82));
+}
+
+/// One-pixel light on the sky-facing edge and one-pixel shade on the ground
+/// edge. Finished buildings and construction stages share it, so a site does
+/// not pop to a flatter drawing when the roof goes on.
+fn emboss_structure(c: &mut PixelCanvas) {
+    let src = c.data.clone();
+    let w = c.w;
+    let h = c.h;
+    for y in 0..h {
+        for x in 0..w {
+            let i = (y * w + x) * 4;
+            if src[i + 3] < 200 {
+                continue;
+            }
+            let empty = |nx: i32, ny: i32| {
+                nx < 0
+                    || ny < 0
+                    || nx >= w as i32
+                    || ny >= h as i32
+                    || src[(ny as usize * w + nx as usize) * 4 + 3] < 128
+            };
+            let lit = empty(x as i32, y as i32 - 1) || empty(x as i32 - 1, y as i32);
+            let shaded = empty(x as i32, y as i32 + 1) || empty(x as i32 + 1, y as i32);
+            if lit && !shaded {
+                for k in 0..3 {
+                    c.data[i + k] = (src[i + k] as u16 + 26).min(255) as u8;
+                }
+            } else if shaded && !lit {
+                for k in 0..3 {
+                    c.data[i + k] = (src[i + k] as f32 * 0.68) as u8;
+                }
+            }
+        }
+    }
 }
 
 fn draw_banner(c: &mut PixelCanvas, x: i32, y: i32, pal: &BuildingPalette) {
@@ -7037,6 +7080,7 @@ fn make_building_variant(
     // plaster, glazing, chimneys or framed roofs into these frames.
     if material.is_primitive() {
         draw_primitive_building(&mut c, kind, &pal, material, wealth, seed);
+        emboss_structure(&mut c);
         c.apply_outline(outline);
         return c;
     }
@@ -7057,6 +7101,7 @@ fn make_building_variant(
     }
     add_finish_details(&mut c, kind, &pal, material, wealth, seed);
     add_entrance_identity(&mut c, kind, &pal, wealth);
+    emboss_structure(&mut c);
     c.apply_outline(outline);
     c
 }
@@ -7741,6 +7786,7 @@ fn make_construction_stage(
     // Wealth trim paints last so gold caps and planters always read on top of
     // the crew and material pallet.
     draw_wealth_trim(&mut c, stage, &profile, &pal, family, wealth, &sc);
+    emboss_structure(&mut c);
     c.apply_outline(outline);
     c
 }

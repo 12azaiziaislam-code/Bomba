@@ -55,7 +55,8 @@ use rand::Rng;
 use render_world::{
     context_color, draw_building_interiors, draw_caravans, draw_carcasses, draw_combat_vfx,
     draw_courtship, draw_disasters, draw_earth_liftoffs, draw_humanoids, draw_infiltration_agents,
-    draw_offworld_surface, draw_public_life, draw_terrain_25d, draw_trees, draw_water_shimmer,
+    draw_close_ground, draw_offworld_surface, draw_public_life, draw_terrain_25d, draw_trees,
+    draw_water_shimmer,
     draw_villages_and_buildings, draw_weather_ground_overlay, draw_weather_overlay, draw_wildlife,
 };
 
@@ -6895,6 +6896,14 @@ impl GenesisApp {
         );
 
         if let Some(at) = &self.atlas {
+            draw_close_ground(
+                &painter,
+                &self.sim.planet,
+                map_rect,
+                rect,
+                self.earth_zoom,
+                self.anim_time,
+            );
             draw_water_shimmer(
                 &painter,
                 &self.sim.planet,

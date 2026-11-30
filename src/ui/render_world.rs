@@ -993,6 +993,238 @@ pub fn draw_water_shimmer(
     }
 }
 
+/// Extra marks drawn only when the camera is close enough that a tile is many
+/// screen pixels. The baked map stays two texels per tile; these marks break
+/// that flat block into grass, sand, frost or a moving ripple.
+pub fn draw_close_ground(
+    painter: &egui::Painter,
+    planet: &Planet,
+    map_rect: Rect,
+    view_rect: Rect,
+    zoom: f32,
+    anim_time: f32,
+) {
+    if zoom < 9.0 || !zoom.is_finite() {
+        return;
+    }
+    let min_tx = (((view_rect.left() - map_rect.left()) / zoom).floor() as i32)
+        .clamp(0, GRID_W as i32 - 1) as usize;
+    let max_tx = (((view_rect.right() - map_rect.left()) / zoom).ceil() as i32)
+        .clamp(0, GRID_W as i32 - 1) as usize;
+    let min_ty = (((view_rect.top() - map_rect.top()) / zoom).floor() as i32)
+        .clamp(0, GRID_H as i32 - 1) as usize;
+    let max_ty = (((view_rect.bottom() - map_rect.top()) / zoom).ceil() as i32)
+        .clamp(0, GRID_H as i32 - 1) as usize;
+    let span = (max_tx + 1 - min_tx).saturating_mul(max_ty + 1 - min_ty);
+    let step = if span > 1_600 { 2 } else { 1 };
+    let mut drawn = 0usize;
+    for ty in (min_ty..=max_ty).step_by(step) {
+        for tx in (min_tx..=max_tx).step_by(step) {
+            let idx = ty * GRID_W + tx;
+            if planet.building_id[idx] != 0 || planet.road[idx] >= 20 {
+                continue;
+            }
+            let biome = planet.biome[idx];
+            let h = detail_hash(tx, ty);
+            let x0 = map_rect.left() + tx as f32 * zoom;
+            let y0 = map_rect.top() + ty as f32 * zoom;
+            if biome.is_water() {
+                let phase = (anim_time * 0.7 + (h % 13) as f32 * 0.15).fract();
+                let y = y0 + zoom * (0.25 + phase * 0.5);
+                let w = zoom * (0.28 + (h % 3) as f32 * 0.08);
+                painter.rect_filled(
+                    Rect::from_min_size(Pos2::new(x0 + zoom * 0.15, y), Vec2::new(w, (zoom * 0.06).max(1.0))),
+                    0.0,
+                    Color32::from_rgba_unmultiplied(176, 214, 232, 70),
+                );
+                painter.rect_filled(
+                    Rect::from_min_size(
+                        Pos2::new(x0 + zoom * 0.45, y + zoom * 0.18),
+                        Vec2::new(w * 0.45, (zoom * 0.05).max(1.0)),
+                    ),
+                    0.0,
+                    Color32::from_rgba_unmultiplied(120, 170, 210, 55),
+                );
+                let shore = (tx > 0 && !planet.biome[idx - 1].is_water())
+                    || (tx + 1 < GRID_W && !planet.biome[idx + 1].is_water());
+                if shore && phase < 0.35 {
+                    painter.rect_filled(
+                        Rect::from_min_size(
+                            Pos2::new(x0, y0 + zoom * 0.08),
+                            Vec2::new(zoom * 0.22, (zoom * 0.08).max(1.0)),
+                        ),
+                        0.0,
+                        Color32::from_rgba_unmultiplied(236, 244, 248, 90),
+                    );
+                }
+            } else {
+                paint_close_land(painter, biome, h, x0, y0, zoom, anim_time);
+            }
+            drawn += 1;
+            if drawn >= 1_400 {
+                return;
+            }
+        }
+    }
+}
+
+fn paint_close_land(
+    painter: &egui::Painter,
+    biome: Biome,
+    h: u64,
+    x0: f32,
+    y0: f32,
+    zoom: f32,
+    anim_time: f32,
+) {
+    let lean = if anim_time.is_finite() {
+        (anim_time * 1.5 + (h % 11) as f32 * 0.4).sin() * zoom * 0.05
+    } else {
+        0.0
+    };
+    let blade = Vec2::new((zoom * 0.07).max(1.0), (zoom * 0.24).max(1.6));
+    let ox = ((h % 5) as f32) * zoom * 0.15;
+    match biome {
+        Biome::Grassland | Biome::Savanna => {
+            let green = if biome == Biome::Savanna {
+                Color32::from_rgb(150, 132, 58)
+            } else {
+                Color32::from_rgb(48, 118, 46)
+            };
+            let hi = if biome == Biome::Savanna {
+                Color32::from_rgb(196, 176, 86)
+            } else {
+                Color32::from_rgb(96, 168, 64)
+            };
+            painter.rect_filled(
+                Rect::from_min_size(Pos2::new(x0 + ox + lean, y0 + zoom * 0.42), blade),
+                0.0,
+                green,
+            );
+            painter.rect_filled(
+                Rect::from_min_size(Pos2::new(x0 + zoom * 0.5 - lean, y0 + zoom * 0.5), Vec2::new(blade.x, blade.y * 0.75)),
+                0.0,
+                hi,
+            );
+            if h % 9 == 0 {
+                let petal = if h % 2 == 0 {
+                    Color32::from_rgb(220, 72, 78)
+                } else {
+                    Color32::from_rgb(236, 196, 72)
+                };
+                painter.rect_filled(
+                    Rect::from_center_size(
+                        Pos2::new(x0 + zoom * 0.35, y0 + zoom * 0.38),
+                        Vec2::splat((zoom * 0.1).max(1.2)),
+                    ),
+                    0.0,
+                    petal,
+                );
+            }
+        }
+        Biome::Forest | Biome::Taiga => {
+            let moss = Color32::from_rgb(28, 78, 36);
+            painter.rect_filled(
+                Rect::from_min_size(Pos2::new(x0 + ox, y0 + zoom * 0.55), Vec2::new(zoom * 0.35, zoom * 0.12)),
+                0.0,
+                moss,
+            );
+            if h % 7 == 0 {
+                painter.rect_filled(
+                    Rect::from_min_size(
+                        Pos2::new(x0 + zoom * 0.6, y0 + zoom * 0.48),
+                        Vec2::new(zoom * 0.16, zoom * 0.1),
+                    ),
+                    0.0,
+                    Color32::from_rgb(168, 64, 58),
+                );
+            }
+        }
+        Biome::Desert => {
+            painter.rect_filled(
+                Rect::from_min_size(
+                    Pos2::new(x0 + zoom * 0.1, y0 + zoom * 0.62),
+                    Vec2::new(zoom * 0.7, (zoom * 0.06).max(1.0)),
+                ),
+                0.0,
+                Color32::from_rgba_unmultiplied(210, 176, 110, 140),
+            );
+            painter.rect_filled(
+                Rect::from_center_size(
+                    Pos2::new(x0 + ox + zoom * 0.2, y0 + zoom * 0.4),
+                    Vec2::splat((zoom * 0.1).max(1.2)),
+                ),
+                0.0,
+                Color32::from_rgb(120, 92, 58),
+            );
+        }
+        Biome::Beach => {
+            painter.rect_filled(
+                Rect::from_min_size(
+                    Pos2::new(x0, y0 + zoom * 0.72),
+                    Vec2::new(zoom, (zoom * 0.08).max(1.0)),
+                ),
+                0.0,
+                Color32::from_rgba_unmultiplied(160, 140, 96, 90),
+            );
+            if h % 4 == 0 {
+                painter.rect_filled(
+                    Rect::from_center_size(
+                        Pos2::new(x0 + zoom * 0.4, y0 + zoom * 0.35),
+                        Vec2::new(zoom * 0.14, zoom * 0.08),
+                    ),
+                    0.0,
+                    Color32::from_rgb(236, 230, 214),
+                );
+            }
+        }
+        Biome::Tundra | Biome::SnowPeak => {
+            let twinkle = if anim_time.is_finite() {
+                (anim_time * 2.2 + (h % 17) as f32).sin()
+            } else {
+                0.0
+            };
+            if twinkle > 0.2 {
+                painter.rect_filled(
+                    Rect::from_center_size(
+                        Pos2::new(x0 + ox + zoom * 0.3, y0 + zoom * 0.35),
+                        Vec2::splat((zoom * 0.08).max(1.1)),
+                    ),
+                    0.0,
+                    Color32::from_rgba_unmultiplied(255, 255, 255, 180),
+                );
+            }
+            painter.rect_filled(
+                Rect::from_min_size(
+                    Pos2::new(x0 + zoom * 0.15, y0 + zoom * 0.6),
+                    Vec2::new(zoom * 0.5, (zoom * 0.05).max(1.0)),
+                ),
+                0.0,
+                Color32::from_rgba_unmultiplied(190, 206, 220, 80),
+            );
+        }
+        Biome::Mountain => {
+            painter.rect_filled(
+                Rect::from_min_size(
+                    Pos2::new(x0 + zoom * 0.2, y0 + zoom * 0.25),
+                    Vec2::new((zoom * 0.08).max(1.0), zoom * 0.45),
+                ),
+                0.0,
+                Color32::from_rgb(72, 70, 68),
+            );
+            painter.rect_filled(
+                Rect::from_min_size(
+                    Pos2::new(x0 + zoom * 0.45, y0 + zoom * 0.2),
+                    Vec2::new(zoom * 0.28, (zoom * 0.08).max(1.0)),
+                ),
+                0.0,
+                Color32::from_rgb(168, 166, 160),
+            );
+        }
+        Biome::DeepOcean | Biome::ShallowWater => {}
+    }
+}
+
 pub fn draw_trees(
     painter: &egui::Painter,
     atlas: &SpriteAtlas,
@@ -1197,8 +1429,8 @@ fn dense_detail_kind(b: Biome, h: u64) -> GroundDetail {
             1 => GroundDetail::GrassTuftA,
             _ => GroundDetail::RockSmall,
         },
-        Biome::Desert => match h % 5 {
-            0 => GroundDetail::DesertShrub,
+        Biome::Desert => match h % 4 {
+            0 | 1 | 2 => GroundDetail::DesertShrub,
             _ => GroundDetail::RockSmall,
         },
         Biome::Beach => GroundDetail::RockSmall,
@@ -1320,7 +1552,12 @@ fn draw_ground_details(
             }
             let b = planet.biome[idx];
             let h = detail_hash(tx, ty);
-            let count = ground_detail_count(tx, ty, dense);
+            let mut count = ground_detail_count(tx, ty, dense);
+            if dense && b == Biome::Desert {
+                // A rock every tile turns the desert into a gravel car park.
+                // Keep one deliberate detail every third tile instead.
+                count = usize::from(h % 3 == 0);
+            }
             if count == 0 {
                 continue;
             }
@@ -1971,13 +2208,19 @@ pub fn draw_terrain_25d(
     stats.skipped = plan.skipped;
     stats.stride = plan.stride;
     let tile_px = zoom.max(0.0001);
-    let draw_walls = lod.draws_side_walls() && tile_px >= 4.0;
+    // Sampled columns stand for a whole `stride` block. Painting only one tile
+    // per sample left the rest of the block untinted, which read as a bright
+    // checkboard grid over the terrain at Region/Settlement zoom.
+    let cell_px = tile_px * plan.stride.max(1) as f32;
+    // Extruded walls are only coherent per tile; at a coarse stride they would
+    // appear as isolated floating blocks instead of a continuous cliff line.
+    let draw_walls = lod.draws_side_walls() && tile_px >= 4.0 && plan.stride == 1;
 
     for &(tx, ty) in &plan.tiles {
         let col = sample_column(planet, tx, ty, sun);
         let x0 = map_rect.left() + tx as f32 * tile_px;
         let y0 = map_rect.top() + ty as f32 * tile_px;
-        let cell = Rect::from_min_size(Pos2::new(x0, y0), Vec2::splat(tile_px));
+        let cell = Rect::from_min_size(Pos2::new(x0, y0), Vec2::splat(cell_px));
 
         // Top surface: translucent black/white relief tint. The texture keeps
         // its pixel-art detail; the tint only communicates slope lighting and
@@ -3595,7 +3838,9 @@ fn draw_building_volume_shell(
     draws += 1;
 
     let facade = volume.facade();
-    painter.rect_filled(facade, 0.0, rgb_color(style.wall));
+    // The atlas front stays visible. A solid wall fill used to hide the
+    // pixel doors, courses and windows under one flat colour.
+    painter.rect_filled(facade, 0.0, rgba_color(style.wall, 28));
     painter.rect_stroke(facade, 0.0, outline, egui::StrokeKind::Inside);
     draws += 1;
 
@@ -3734,7 +3979,7 @@ fn draw_building_volume_shell(
         for side in [0.22_f32, 0.78_f32] {
             let cx = volume.left + volume.width() * side;
             let win = Rect::from_min_size(Pos2::new(cx - ww * 0.5, top), Vec2::new(ww, wh));
-            painter.rect_filled(win, 0.0, rgb_color(style.glass));
+            painter.rect_filled(win, 0.0, rgba_color(style.glass, 70));
             draws += 1;
             painter.line_segment(
                 [
@@ -3805,18 +4050,19 @@ fn draw_chimney_smoke(
     seed: u32,
 ) -> usize {
     let anchor = volume.chimney_top(seed);
-    for k in 0..2 {
-        let phase = (anim_time * 0.85 + b.id as f32 * 0.37 + k as f32 * 0.5).fract();
+    for k in 0..3 {
+        let phase = (anim_time * 0.55 + b.id as f32 * 0.17 + k as f32 * 0.33).fract();
+        let drift = (phase * 6.2 + k as f32).sin() * volume.width() * 0.04;
         let p = anchor
             + Vec2::new(
-                phase * 3.0 + k as f32 * 1.2,
-                -phase * volume.rect.height() * 0.32 - k as f32 * 2.0,
+                drift,
+                -phase * volume.rect.height() * 0.46 - k as f32 * 1.4,
             );
-        let a = ((1.0 - phase) * 105.0) as u8;
+        let a = ((1.0 - phase) * 120.0) as u8;
         painter.circle_filled(
             p,
-            (1.3 + phase * 2.0).min(4.0),
-            Color32::from_rgba_unmultiplied(215, 220, 230, a),
+            (1.4 + phase * 3.2).min(5.5),
+            Color32::from_rgba_unmultiplied(226, 228, 232, a),
         );
     }
     2
@@ -5845,15 +6091,14 @@ pub fn draw_wildlife(
             );
 
             if fauna.state[i] == FaunaState::Fleeing && zoom >= 8.0 {
-                let e_sz = sprite_px(sprite_tiles::EMOTE, zoom);
-                painter.image(
-                    atlas.emotes[0].id(),
-                    Rect::from_center_size(
-                        Pos2::new(rect.center().x, rect.top() - e_sz.y * 0.6),
-                        e_sz,
-                    ),
-                    UV_NORMAL,
-                    Color32::WHITE,
+                // Use the compact vector badge, not the old 10x10 white
+                // speech plate: a whole herd used to wear white squares.
+                let radius = (zoom * 0.13).clamp(3.0, 6.0);
+                draw_emote_badge(
+                    painter,
+                    Pos2::new(rect.center().x, rect.top() - radius - 1.0),
+                    ReactionEmote::Alert,
+                    radius,
                 );
             }
         }
@@ -6511,12 +6756,13 @@ fn draw_courtship_pair(
     let ring_r = 0.62 * zoom;
     let ry = ring_r * 0.42;
 
-    // Soft presence ring so the couple reads as a focal point.
-    let glow_alpha = 20.0 + progress * 26.0;
+    // Soft presence ring so the couple reads as a focal point, but a small
+    // one: the old halo became a screen-filling pink cloud at high zoom.
+    let glow_alpha = 12.0 + progress * 14.0;
     draw_soft_glow(
         painter,
         center,
-        ring_r * 0.95,
+        ring_r * 0.68,
         Color32::from_rgba_unmultiplied(255, 214, 224, glow_alpha as u8),
     );
     draw_ground_ring(
@@ -6799,8 +7045,8 @@ fn draw_birth_flash_full(
     draw_soft_glow(
         painter,
         center,
-        (0.55 + p * 0.8) * zoom,
-        Color32::from_rgba_unmultiplied(255, 236, 200, (90.0 * fade) as u8),
+        (0.38 + p * 0.52) * zoom,
+        Color32::from_rgba_unmultiplied(255, 236, 200, (55.0 * fade) as u8),
     );
     // Expanding bright rings.
     draw_ground_ring(
@@ -7138,23 +7384,25 @@ fn draw_selected_vision(
                 break;
             }
         }
-        let (dist, color) = hit.unwrap_or((max_tiles, Color32::from_gray(130)));
+        // Empty rays used to draw a faint 14-tile line across the map, which
+        // read as a stray laser. Only show a ray when it actually hits
+        // something the citizen can sense.
+        let Some((dist, color)) = hit else {
+            continue;
+        };
         let end = Pos2::new(origin.x + dx * dist * zoom, origin.y + dy * dist * zoom);
-        let alpha = if hit.is_some() { 165 } else { 55 };
         clipped.line_segment(
             [origin, end],
             Stroke::new(
                 1.0,
-                Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), alpha),
+                Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 165),
             ),
         );
-        if hit.is_some() {
-            clipped.circle_filled(
-                end,
-                (zoom * 0.055).clamp(1.4, 3.0),
-                Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 220),
-            );
-        }
+        clipped.circle_filled(
+            end,
+            (zoom * 0.055).clamp(1.4, 3.0),
+            Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 220),
+        );
     }
 }
 
@@ -8074,6 +8322,20 @@ fn push_vert(mesh: &mut egui::Mesh, pos: Pos2, color: Color32) -> u32 {
     i
 }
 
+/// Two triangles with one colour per corner: a gradient quad with no visible
+/// cell border. Fully transparent quads are skipped.
+fn push_weather_quad(mesh: &mut egui::Mesh, corners: [Pos2; 4], colors: [Color32; 4]) {
+    if colors.iter().all(|c| c.a() == 0) {
+        return;
+    }
+    let base = mesh.vertices.len() as u32;
+    for (pos, color) in corners.into_iter().zip(colors) {
+        push_vert(mesh, pos, color);
+    }
+    mesh.add_triangle(base, base + 1, base + 2);
+    mesh.add_triangle(base, base + 2, base + 3);
+}
+
 /// Additive-ish radial gradient: bright centre fading to a transparent rim.
 fn push_glow(
     mesh: &mut egui::Mesh,
@@ -8738,12 +9000,18 @@ pub fn draw_weather_ground_overlay(
     let cw = sample.width() / cols as f32;
     let ch = sample.height() / rows as f32;
 
-    for gy in 0..rows {
-        for gx in 0..cols {
-            let sx = sample.left() + (gx as f32 + 0.5) * cw;
-            let sy = sample.top() + (gy as f32 + 0.5) * ch;
-            let wx = ((sx - map_rect.left()) / zoom).rem_euclid(GRID_W as f32);
-            let wy = ((sy - map_rect.top()) / zoom).clamp(0.0, (GRID_H - 1) as f32);
+    // Sample the weather field at every grid *corner* and paint each cell as a
+    // gradient quad. The previous per-cell solid rectangles showed up as a
+    // quilt of hard-edged squares (especially snow) all over the landscape.
+    let stride = cols + 1;
+    let mut cool = vec![Color32::TRANSPARENT; stride * (rows + 1)];
+    let mut dry = vec![Color32::TRANSPARENT; stride * (rows + 1)];
+    for gy in 0..=rows {
+        for gx in 0..=cols {
+            let wx = ((sample.left() + gx as f32 * cw - map_rect.left()) / zoom)
+                .rem_euclid(GRID_W as f32);
+            let wy = ((sample.top() + gy as f32 * ch - map_rect.top()) / zoom)
+                .clamp(0.0, (GRID_H - 1) as f32);
             let idx = planet.idx_at(wx, wy);
             let b = planet.biome[idx];
             if b.is_water() {
@@ -8751,42 +9019,76 @@ pub fn draw_weather_ground_overlay(
             }
             let rain = planet.rainfall[idx].clamp(0.0, 1.0);
             let temp = planet.temp[idx];
-            let water = planet.standing_water[idx].clamp(0.0, 1.0);
             let cap = soil_capacity(b, planet.river[idx]).max(0.05);
             let soil_ratio = (planet.soil_moisture[idx] / cap).clamp(0.0, 1.0);
-            let cell = Rect::from_min_size(
-                Pos2::new(sample.left() + gx as f32 * cw, sample.top() + gy as f32 * ch),
-                Vec2::new(cw + 0.6, ch + 0.6),
-            );
-
+            let at = gy * stride + gx;
             if temp < 1.5 {
                 let a = weather_snow_alpha(temp, rain.max(soil_ratio));
                 if a > 3 {
-                    painter.rect_filled(
-                        cell,
-                        0.0,
-                        Color32::from_rgba_unmultiplied(236, 244, 252, a),
-                    );
+                    cool[at] = Color32::from_rgba_unmultiplied(236, 244, 252, a);
                 }
             } else {
                 let wet = weather_wet_alpha(soil_ratio, rain);
                 if wet > 2 {
-                    painter.rect_filled(
-                        cell,
-                        0.0,
-                        Color32::from_rgba_unmultiplied(28, 62, 96, wet),
-                    );
+                    cool[at] = Color32::from_rgba_unmultiplied(28, 62, 96, wet);
                 }
                 let pressure = weather.pressure_at(wx, wy);
-                let dry = weather_drought_alpha(soil_ratio, pressure.drought);
-                if dry > 2 {
-                    painter.rect_filled(
-                        cell,
-                        0.0,
-                        Color32::from_rgba_unmultiplied(176, 132, 52, dry),
-                    );
+                let a = weather_drought_alpha(soil_ratio, pressure.drought);
+                if a > 2 {
+                    dry[at] = Color32::from_rgba_unmultiplied(176, 132, 52, a);
                 }
             }
+        }
+    }
+
+    let mut cool_mesh = egui::Mesh::default();
+    let mut dry_mesh = egui::Mesh::default();
+    for gy in 0..rows {
+        for gx in 0..cols {
+            let x0 = sample.left() + gx as f32 * cw;
+            let y0 = sample.top() + gy as f32 * ch;
+            let x1 = x0 + cw;
+            let y1 = y0 + ch;
+            let i00 = gy * stride + gx;
+            let i10 = i00 + 1;
+            let i01 = i00 + stride;
+            let i11 = i01 + 1;
+            let corners = [
+                Pos2::new(x0, y0),
+                Pos2::new(x1, y0),
+                Pos2::new(x1, y1),
+                Pos2::new(x0, y1),
+            ];
+            push_weather_quad(
+                &mut cool_mesh,
+                corners,
+                [cool[i00], cool[i10], cool[i11], cool[i01]],
+            );
+            push_weather_quad(
+                &mut dry_mesh,
+                corners,
+                [dry[i00], dry[i10], dry[i11], dry[i01]],
+            );
+        }
+    }
+    if !cool_mesh.vertices.is_empty() {
+        painter.add(cool_mesh);
+    }
+    if !dry_mesh.vertices.is_empty() {
+        painter.add(dry_mesh);
+    }
+
+    for gy in 0..rows {
+        for gx in 0..cols {
+            let sx = sample.left() + (gx as f32 + 0.5) * cw;
+            let sy = sample.top() + (gy as f32 + 0.5) * ch;
+            let wx = ((sx - map_rect.left()) / zoom).rem_euclid(GRID_W as f32);
+            let wy = ((sy - map_rect.top()) / zoom).clamp(0.0, (GRID_H - 1) as f32);
+            let idx = planet.idx_at(wx, wy);
+            if planet.biome[idx].is_water() {
+                continue;
+            }
+            let water = planet.standing_water[idx].clamp(0.0, 1.0);
 
             if water > 0.10 {
                 let a = weather_flood_alpha(water);
