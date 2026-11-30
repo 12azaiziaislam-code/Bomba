@@ -9,7 +9,8 @@ listed here, it is not a documented game control rather than an intentionally hi
 
 | Input | Action | Notes |
 | --- | --- | --- |
-| `Enter` | New World | Starts from the current seed and does not load saved brains. |
+| `Enter` | Free Play | Starts a fresh, unguided world from the current seed and does not load saved brains. |
+| `T` | Tutorial | Starts the guided tutorial on a fresh world. It opens at 1000× speed or the chosen starting speed, whichever is higher. |
 | `C` | Continue | Loads the rolling `world.bin` checkpoint (or the learned checkpoint when no world exists). Only acts when a checkpoint, learning file or archive slot exists. |
 | `L` | Save archive | Opens or closes the named-save archive. |
 | `S` | Settings | Opens or closes the settings card. |
@@ -18,6 +19,23 @@ listed here, it is not a documented game control rather than an intentionally hi
 
 `C` resumes `world.bin`, not a named archive slot. To load a named slot, open the archive with
 `L` and use the slot's **LOAD** button.
+
+## Tutorial card
+
+The tutorial card is a floating window in the play screen. It can be moved, collapsed with its
+title-bar control, or hidden with the top-bar `GUIDE` button. `GUIDE` appears only while a tutorial
+run is active or its completion summary is available.
+
+| Control | Effect |
+| --- | --- |
+| `GUIDE` | Show or hide the tutorial card. |
+| **Restart** | Reset every objective and clear the saved `tutorial_done` flag. |
+| **Skip tutorial** | Close the card and continue this world without guidance. The completion flag is not changed. |
+| **Continue in Free Play** | Leave the completed tutorial summary. The world keeps running unchanged. |
+
+The objectives are read-only checks over the live simulation. Selecting a citizen, opening `TECH`,
+changing WARP and waiting for construction are the only actions that advance them; the card never
+issues build or research orders itself.
 
 ## In-game global controls
 
@@ -135,7 +153,7 @@ The right panel is the **SCIENTIFIC INSPECTOR**. It has eight tabs:
 
 | Tab | What it shows |
 | --- | --- |
-| `CITIZEN` | Selected building, citizen, animal and tile. Citizen dossiers include needs, personality, goals, skills, health, family and biography; building dossiers include construction, stockpiles, rooms and occupants; the tile card includes biome, temperature, ore, elevation, moisture, biomass and 2.5D relief. |
+| `CITIZEN` | Selected building, citizen, animal and tile. Citizen dossiers include needs, personality, goals, skills, health, family and biography; the **Vital Signs** card reports live food/hunger and is the source of the tutorial's food/water step. Building dossiers include construction, stockpiles, rooms and occupants; the tile card includes biome, temperature, ore, elevation, moisture, biomass and 2.5D relief. |
 | `LEXICON` | Proto-language size, invented versus learned sounds, silent lexicons, grammar evidence and the legacy 16-syllable dictionary. |
 | `SOCIETY` | Village list, era, government, policy, leader/approval, taxes, election timer, stocks, technologies, buildings, agriculture, media, libraries/books, public events, covert networks, diplomacy, war and language statistics. |
 | `TECH` | The selected/leading village's 22-node technology DAG, current research, missing requirements and research targeting. |

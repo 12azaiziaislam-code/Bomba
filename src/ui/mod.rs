@@ -38,6 +38,9 @@ use crate::sim::save_slots::{self, SaveSlot};
 use crate::sim::solar_system::BodyKind;
 use crate::sim::tech::{TechEra, TechId};
 use crate::sim::terrain_25d::{sample_column, SunLight};
+use crate::sim::tutorial::{
+    TutorialEvent, TutorialObjective, TutorialProbe, TutorialState,
+};
 use crate::sim::world_map::{ZoomTier, MAX_DEEP_ZOOM};
 use crate::sim::Simulation;
 use eframe::egui::{
@@ -137,6 +140,7 @@ enum AppScreen {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum MenuIcon {
     NewWorld,
+    Tutorial,
     Continue,
     SaveSlots,
     Settings,
@@ -147,6 +151,9 @@ impl MenuIcon {
     fn icon_id(self) -> &'static str {
         match self {
             MenuIcon::NewWorld => "ui/menu/new_world",
+            // Reuse the verified tech-flask glyph: the tutorial is a guided
+            // research/observation tour and the atlas has no dedicated slot.
+            MenuIcon::Tutorial => "ui/inspector/tech",
             MenuIcon::Continue => "ui/menu/continue",
             MenuIcon::SaveSlots => "ui/menu/save_slots",
             MenuIcon::Settings => "ui/menu/settings",
@@ -332,6 +339,9 @@ pub struct GenesisApp {
     tech_tree: tech_tree::TechTreeState,
     tech_notice: Option<String>,
     tech_notice_error: bool,
+    /// Guided tutorial progress. Inactive in free play; only the final
+    /// completion flag is persisted in `MenuSettings`.
+    tutorial: TutorialState,
     /// In-game RESEARCH view: background lab runs + latest `lab_out` summary.
     lab_view: lab_view::LabView,
     /// Layered pixel design studio opened from the main menu (D).
@@ -502,6 +512,7 @@ impl GenesisApp {
             tech_tree: tech_tree::TechTreeState::default(),
             tech_notice: None,
             tech_notice_error: false,
+            tutorial: TutorialState::default(),
             lab_view: lab_view::LabView::new(),
             design_editor: design_editor::DesignEditor::default(),
             systems: systems_panels::SystemsState::default(),
@@ -551,6 +562,7 @@ impl GenesisApp {
         self.systems = systems_panels::SystemsState::default();
         self.space_panel = space_panel::SpacePanelState::default();
         self.space_open = false;
+        self.tutorial = TutorialState::default();
         self.tex_dirty_timer = 1.0;
         self.mark_earth_surface_changed();
         self.offworld_dirty_timer = 1.0;
@@ -562,6 +574,182 @@ impl GenesisApp {
         // inherited from a previous session.
         self.audio.reset_events(sim_audio_counters(&self.sim));
         self.persist_menu_settings();
+    }
+
+    /// Start the guided tutorial on a fresh, unlearned world. The tutorial is
+    /// observational: it never issues build orders and never grants progress.
+    fn launch_tutorial(&mut self) {
+        self.launch_world(true);
+        self.tutorial = TutorialState::tutorial_run();
+        self.inspector_tab = InspectorTab::Entity;
+        self.selected_being_id = None;
+        // A guided run should reach its first village in tens of seconds, not
+        // hours. This only changes the tutorial session's playback speed; the
+        // user's saved initial speed is left alone.
+        self.sim.time_scale = self.menu_cfg.initial_speed.max(200.0);
+        self.sim.paused = false;
+    }
+
+    /// Read-only probe over the live world for the current tutorial objective.
+    fn tutorial_probe(&self) -> TutorialProbe {
+        let needs_open = self.view_mode == ViewMode::EarthSurface
+            && self.inspector_tab == InspectorTab::Entity
+            && self.selected_being_id.is_some();
+        TutorialProbe::from_sim(
+            &self.sim,
+            self.selected_being_id,
+            self.selected_tribe_id,
+            needs_open,
+        )
+    }
+
+    /// Advance the tutorial from real predicates only. This never writes to the
+    /// simulation; the one persistent write is the completion flag in the
+    /// settings INI.
+    fn observe_tutorial(&mut self) {
+        if !self.tutorial.active {
+            return;
+        }
+        let probe = self.tutorial_probe();
+        let event = self
+            .tutorial
+            .observe(&probe, &mut self.menu_cfg.tutorial_done);
+        if event == TutorialEvent::Completed {
+            self.persist_menu_settings();
+        }
+    }
+
+    fn draw_tutorial_panel(&mut self, ctx: &egui::Context) {
+        if !self.tutorial.panel_open
+            || (!self.tutorial.active && !self.tutorial.completed)
+        {
+            return;
+        }
+        let probe = self.tutorial_probe();
+        let total = TutorialState::total_objectives();
+        let mut open = self.tutorial.panel_open;
+        let mut restart = false;
+        let mut skip = false;
+        let mut free_play = false;
+        let width = tutorial_card_width(ctx.screen_rect().width());
+        let default_pos = Pos2::new(
+            (ctx.screen_rect().center().x - width * 0.5).max(10.0),
+            (ctx.screen_rect().bottom() - 300.0).max(72.0),
+        );
+
+        egui::Window::new("Tutorial")
+            .id(egui::Id::new("scenario_tutorial_card"))
+            .default_pos(default_pos)
+            .default_width(width)
+            .min_width(width)
+            .max_width(width)
+            .resizable(false)
+            .collapsible(true)
+            .open(&mut open)
+            .show(ctx, |ui| {
+                ui.set_max_width(width - 10.0);
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new("GUIDED TUTORIAL")
+                            .font(theme::pixel_soft_font(7.2))
+                            .color(theme::CYAN),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.label(
+                            RichText::new(format!(
+                                "{} / {}",
+                                (self.tutorial.objective_index + 1).min(total),
+                                total
+                            ))
+                            .font(egui::FontId::monospace(10.0))
+                            .color(theme::TEXT_DIM),
+                        );
+                    });
+                });
+                ui.add(
+                    egui::ProgressBar::new(self.tutorial.progress_fraction())
+                        .fill(theme::GREEN),
+                );
+                ui.add_space(4.0);
+
+                if self.tutorial.completed {
+                    ui.label(
+                        RichText::new("Tutorial complete")
+                            .size(14.0)
+                            .strong()
+                            .color(theme::GREEN),
+                    );
+                    theme::caption(
+                        ui,
+                        "Every objective was verified from the live simulation. You can keep playing this world in free play.",
+                    );
+                    ui.add_space(5.0);
+                    ui.horizontal_wrapped(|ui| {
+                        if theme::action_button(ui, "Continue in Free Play", theme::GREEN).clicked() {
+                            free_play = true;
+                        }
+                        if theme::action_button(ui, "Restart Tutorial", theme::AMBER).clicked() {
+                            restart = true;
+                        }
+                    });
+                } else if let Some(objective) = self.tutorial.current_objective() {
+                    ui.label(
+                        RichText::new(objective.title())
+                            .size(13.4)
+                            .strong()
+                            .color(theme::GOLD),
+                    );
+                    ui.label(
+                        RichText::new(objective.hint())
+                            .size(10.4)
+                            .color(theme::TEXT_DIM),
+                    );
+                    ui.add_space(3.0);
+                    theme::stat_row(
+                        ui,
+                        "Now",
+                        &probe.current_value(objective),
+                        if probe.objective_met(objective) {
+                            theme::GREEN
+                        } else {
+                            theme::AMBER
+                        },
+                    );
+                    theme::stat_row(ui, "Next", objective.next_action(), theme::CYAN);
+                    if objective == TutorialObjective::StablePopulation {
+                        theme::stat_row(
+                            ui,
+                            "Stable for",
+                            &format!(
+                                "{:.1} / {:.0} days",
+                                self.tutorial.stable_days,
+                                crate::sim::tutorial::STABLE_DAYS_REQUIRED
+                            ),
+                            theme::TEAL,
+                        );
+                    }
+                    ui.add_space(5.0);
+                    ui.horizontal_wrapped(|ui| {
+                        if theme::action_button(ui, "Restart", theme::AMBER).clicked() {
+                            restart = true;
+                        }
+                        if theme::action_button(ui, "Skip tutorial", theme::TEXT_DIM).clicked() {
+                            skip = true;
+                        }
+                    });
+                }
+            });
+
+        self.tutorial.panel_open = open;
+        if restart {
+            self.tutorial.restart(&mut self.menu_cfg.tutorial_done);
+            self.persist_menu_settings();
+        } else if skip {
+            self.tutorial.skip();
+        } else if free_play {
+            self.tutorial.active = false;
+            self.tutorial.panel_open = false;
+        }
     }
 
     fn apply_audio_settings(&mut self) {
@@ -691,6 +879,7 @@ impl GenesisApp {
                 self.systems = systems_panels::SystemsState::default();
                 self.space_panel = space_panel::SpacePanelState::default();
                 self.space_open = false;
+                self.tutorial = TutorialState::default();
                 self.tex_dirty_timer = 1.0;
                 self.mark_earth_surface_changed();
                 self.offworld_dirty_timer = 1.0;
@@ -1076,6 +1265,7 @@ impl eframe::App for GenesisApp {
         // Event-driven cues: at most one sound per category per frame, with
         // per-sound cooldowns so high warp speeds stay listenable.
         self.audio.observe(sim_audio_counters(&self.sim));
+        self.observe_tutorial();
         match self.view_mode {
             ViewMode::EarthSurface => {
                 if self.follow_selected_being {
@@ -1173,6 +1363,19 @@ impl eframe::App for GenesisApp {
                         .clicked()
                         {
                             self.sim.paused = !self.sim.paused;
+                            self.audio.play(SoundId::UiClick);
+                        }
+                        if theme::tab_icon(
+                            ui,
+                            self.tutorial.panel_open
+                                && (self.tutorial.active || self.tutorial.completed),
+                            "GUIDE",
+                            self.icon_atlas.icon_ref("ui/inspector/tech"),
+                        )
+                        .on_hover_text("Show or hide the guided tutorial card")
+                        .clicked()
+                        {
+                            self.tutorial.panel_open = !self.tutorial.panel_open;
                             self.audio.play(SoundId::UiClick);
                         }
                         if theme::tab_icon(
@@ -2190,6 +2393,7 @@ impl eframe::App for GenesisApp {
 
         // Frame budget for the PERFORMANCE section: simulation vs the rest of
         // the CPU frame (layout, world passes, surface texture refresh).
+        self.draw_tutorial_panel(ctx);
         let total_ms = frame_start.elapsed().as_secs_f32() * 1000.0;
         let draw_ms = (total_ms - sim_ms).max(0.0);
         self.frame_sim_ms = self.frame_sim_ms * 0.88 + sim_ms * 0.12;
@@ -2815,6 +3019,7 @@ impl GenesisApp {
             || !self.menu_save_slots.is_empty();
 
         let mut start_new_world = false;
+        let mut start_tutorial = false;
         let mut continue_world = false;
         let mut exit_app = false;
         let mut settings_open = self.menu_settings_open;
@@ -2826,19 +3031,23 @@ impl GenesisApp {
 
         // Keyboard-first access. No text fields are focused on this screen, so
         // plain key presses are safe and discoverable from the card badges.
-        let (enter, c_key, l_key, s_key, d_key, escape) = ctx.input(|i| {
+        let (enter, c_key, l_key, s_key, d_key, t_key, escape) = ctx.input(|i| {
             (
                 i.key_pressed(egui::Key::Enter),
                 i.key_pressed(egui::Key::C),
                 i.key_pressed(egui::Key::L),
                 i.key_pressed(egui::Key::S),
                 i.key_pressed(egui::Key::D),
+                i.key_pressed(egui::Key::T),
                 i.key_pressed(egui::Key::Escape),
             )
         });
         let typing = ctx.wants_keyboard_input();
         if enter && !settings_open && !saves_open && !typing && !editor_was_open {
             start_new_world = true;
+        }
+        if t_key && !settings_open && !saves_open && !typing && !editor_was_open {
+            start_tutorial = true;
         }
         if c_key && has_save && !settings_open && !saves_open && !typing && !editor_was_open {
             continue_world = true;
@@ -2922,6 +3131,7 @@ impl GenesisApp {
                                                         &mut settings_open,
                                                         &mut saves_open,
                                                         &mut start_new_world,
+                                                        &mut start_tutorial,
                                                         &mut continue_world,
                                                         &mut exit_app,
                                                         &menu_cfg,
@@ -2960,6 +3170,7 @@ impl GenesisApp {
                                                     &mut settings_open,
                                                     &mut saves_open,
                                                     &mut start_new_world,
+                                                    &mut start_tutorial,
                                                     &mut continue_world,
                                                     &mut exit_app,
                                                     &menu_cfg,
@@ -3009,6 +3220,7 @@ impl GenesisApp {
         }
         let menu_acted = settings_open != settings_was_open
             || start_new_world
+            || start_tutorial
             || continue_world
             || exit_app
             || design_open != editor_was_open;
@@ -3025,13 +3237,15 @@ impl GenesisApp {
         if exit_app {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
-        if start_new_world || continue_world || load_slot_request.is_some() {
+        if start_new_world || start_tutorial || continue_world || load_slot_request.is_some() {
             self.design_editor.close();
         }
         if let Some(id) = load_slot_request {
             self.load_save_slot(&id);
         } else if continue_world {
             self.launch_world(false);
+        } else if start_tutorial {
+            self.launch_tutorial();
         } else if start_new_world {
             self.launch_world(true);
         }
@@ -7994,6 +8208,7 @@ fn menu_nav_card(
     settings_open: &mut bool,
     saves_open: &mut bool,
     start_new: &mut bool,
+    start_tutorial: &mut bool,
     cont: &mut bool,
     exit_app: &mut bool,
     cfg: &MenuSettings,
@@ -8031,8 +8246,8 @@ fn menu_nav_card(
                 card_w,
                 card_h,
                 MenuIcon::NewWorld,
-                "New World",
-                "Boot a fresh timeline from a brand-new seed.",
+                "Free Play",
+                "Start an unguided sandbox world from a fresh seed.",
                 "ENTER",
                 theme::GOLD,
                 true,
@@ -8041,6 +8256,27 @@ fn menu_nav_card(
             .clicked()
             {
                 *start_new = true;
+            }
+
+            if menu_action_card(
+                ui,
+                card_w,
+                card_h,
+                MenuIcon::Tutorial,
+                if cfg.tutorial_done {
+                    "Tutorial (completed)"
+                } else {
+                    "Tutorial"
+                },
+                "Guided objectives checked against live state. Starts at 1000×.",
+                "T",
+                theme::GREEN,
+                true,
+                icons,
+            )
+            .clicked()
+            {
+                *start_tutorial = true;
             }
 
             if menu_action_card(
@@ -8451,6 +8687,61 @@ fn paint_menu_icon(p: &egui::Painter, rect: Rect, icon: MenuIcon, color: Color32
                 (5, 6),
             ];
         }
+        MenuIcon::Tutorial => {
+            // Checklist: a bordered sheet with three checked rows.
+            cells = &[
+                (1, 1),
+                (2, 1),
+                (3, 1),
+                (4, 1),
+                (5, 1),
+                (6, 1),
+                (1, 2),
+                (6, 2),
+                (1, 3),
+                (6, 3),
+                (1, 4),
+                (6, 4),
+                (1, 5),
+                (6, 5),
+                (1, 6),
+                (6, 6),
+                (1, 7),
+                (2, 7),
+                (3, 7),
+                (4, 7),
+                (5, 7),
+                (6, 7),
+            ];
+            p.line_segment(
+                [
+                    Pos2::new(origin.x + cell * 2.0, origin.y + cell * 2.6),
+                    Pos2::new(origin.x + cell * 2.8, origin.y + cell * 3.4),
+                ],
+                Stroke::new(1.2, color),
+            );
+            p.line_segment(
+                [
+                    Pos2::new(origin.x + cell * 2.8, origin.y + cell * 3.4),
+                    Pos2::new(origin.x + cell * 4.2, origin.y + cell * 1.8),
+                ],
+                Stroke::new(1.2, color),
+            );
+            p.line_segment(
+                [
+                    Pos2::new(origin.x + cell * 2.0, origin.y + cell * 4.8),
+                    Pos2::new(origin.x + cell * 2.8, origin.y + cell * 5.6),
+                ],
+                Stroke::new(1.2, color),
+            );
+            p.line_segment(
+                [
+                    Pos2::new(origin.x + cell * 2.8, origin.y + cell * 5.6),
+                    Pos2::new(origin.x + cell * 4.2, origin.y + cell * 4.0),
+                ],
+                Stroke::new(1.2, color),
+            );
+        }
         MenuIcon::Continue => {
             cells = &[
                 (2, 1),
@@ -8818,6 +9109,13 @@ fn menu_layout(avail_w: f32, avail_h: f32) -> MenuLayout {
     }
 }
 
+/// Width of the floating tutorial card. It stays compact on 1024x768 and
+/// 1280x720 and never grows wider than the window minus a small gutter.
+fn tutorial_card_width(screen_w: f32) -> f32 {
+    let preferred = (screen_w * 0.34).clamp(300.0, 380.0);
+    preferred.min((screen_w - 32.0).max(260.0))
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum StatusBarDetail {
     Full,
@@ -8902,6 +9200,17 @@ mod tests {
         assert_eq!(status_bar_detail(1440.0), StatusBarDetail::Full);
         assert_eq!(status_bar_detail(1024.0), StatusBarDetail::Compact);
         assert_eq!(status_bar_detail(768.0), StatusBarDetail::Minimal);
+    }
+
+    #[test]
+    fn tutorial_card_fits_1024_and_1280() {
+        for w in [768.0, 1024.0, 1280.0] {
+            let card = tutorial_card_width(w);
+            assert!(card >= 260.0, "card too narrow at {w}: {card}");
+            assert!(card <= w - 32.0 + 0.1, "card overflows at {w}: {card}");
+        }
+        assert!(tutorial_card_width(1280.0) >= tutorial_card_width(1024.0));
+        assert!(tutorial_card_width(1024.0) >= 300.0);
     }
 
     #[test]

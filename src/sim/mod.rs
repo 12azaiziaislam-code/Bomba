@@ -51,6 +51,7 @@ pub mod space_events;
 pub mod tech;
 pub mod trace;
 pub mod transport_tech;
+pub mod tutorial;
 pub mod terrain_25d;
 pub mod terrain_autotile;
 pub mod underground;

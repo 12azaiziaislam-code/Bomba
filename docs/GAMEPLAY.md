@@ -9,12 +9,14 @@ This guide describes the current UI and rules at version `0.1.0`.
 
 ## Starting a world
 
-The main menu offers four actions:
+The main menu offers these starting actions:
 
 | Input | Action | Notes |
 | --- | --- | --- |
-| `Enter` | New World | Starts a fresh world from the current seed and does not load saved brains. |
+| `Enter` | Free Play | Starts a fresh, unguided world from the current seed and does not load saved brains. |
+| `T` | Tutorial | Starts a guided world from the current seed at 1000× speed or your chosen speed, whichever is higher. |
 | `C` | Continue | Loads `world.bin` if it exists. |
+| `L` | Save archive | Opens the named-save archive. |
 | `S` | Settings | Edits the seed, population cap, starting speed and default layers. |
 | `Esc` | Close settings | Returns to the menu actions. |
 
@@ -29,6 +31,30 @@ push them back. The **Nursery (Prevent Extinction)** option in the left rail res
 population if citizens die out completely. It is enabled by default and can be switched off for a
 harsher world.
 
+### Guided tutorial
+
+The **Tutorial** menu entry starts the same simulation as free play but opens a compact tutorial
+card that walks through six ordered objectives:
+
+1. Select a living citizen and keep the `CITIZEN` tab open. The needs card must be visible.
+2. Read the citizen's carried food, hunger and the distance to the nearest real water tile.
+3. Wait for an operational `Hut`, `House` or `Estate` in the citizen's village.
+4. Complete a first technology node in the `TECH` DAG.
+5. Wait for an operational `Farm Plot` (it requires Agriculture and delivered materials).
+6. Keep a village with at least 10 residents, positive food stock and a finished home for 10
+   simulated days.
+
+Each step advances only when its predicate is true in the live simulation. Clicking **Restart** or
+**Skip tutorial** cannot complete an objective, and the tutorial never builds, researches, feeds or
+moves anything for the player. The objective card shows the exact current values (for example
+`Hut 1 operational`, `Fire 42%`, `24 / 10 residents · food 1622`) and the next action. Use the
+top-bar **GUIDE** button or the window collapse control to hide it; it never permanently covers the
+inspector or telemetry rail.
+
+Only the final completion flag is saved, in `settings.ini` as `tutorial_done = true`. Intermediate
+progress is re-derived from the live world, so a loaded or free-play world never inherits tutorial
+progress. **Restart** clears the flag; **Skip tutorial** leaves it unchanged.
+
 ## The screen
 
 ### Top bar
@@ -37,7 +63,7 @@ Left to right:
 
 - **GENESIS 2D** brand and a live **SIM LIVE / SIM PAUSED** badge.
 - **PAUSE / RESUME** (`Space`) and **MENU**. MENU saves the world and learning checkpoint, then
-  returns to the main menu.
+  returns to the main menu. In a tutorial run, **GUIDE** shows or hides the objective card.
 - **TIME**: year, day within the year and total simulation ticks.
 - **VIEW**: `SOLAR`, `EARTH`, `COLONIES`, `MAP`, `TECH`, `RESEARCH`, plus the `SURFACES` dropdown.
 - **LAYERS**: colour overlay and visible simulation layers.
@@ -153,10 +179,11 @@ The selection priority is citizen, then building, then village, then animal. A c
 the selected tile, which is shown below the dossier.
 
 A citizen dossier covers identity, age, generation, personality, needs, energy, health, skills,
-role, goals, relationships, biography and, where relevant, neural and language details. An animal
-dossier covers species, diet, age, energy, state, nearby threats/prey and its ecological role. A
-building dossier covers kind, construction progress, delivered materials, stockpile, rooms,
-interior occupants and whether it is operational.
+role, goals, relationships, biography and, where relevant, neural and language details. The **Vital
+Signs** card is the live source of the tutorial's food/water reading: it shows carried food, hunger,
+health, safety and morale. An animal dossier covers species, diet, age, energy, state, nearby
+threats/prey and its ecological role. A building dossier covers kind, construction progress,
+delivered materials, stockpile, rooms, interior occupants and whether it is operational.
 
 At interior zoom, a selected building is drawn as a cutaway: rooms, furniture and the citizens
 currently inside are visible.

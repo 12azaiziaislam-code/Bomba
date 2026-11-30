@@ -91,6 +91,9 @@ pub struct MenuSettings {
     pub reduce_motion: bool,
     /// Show the live FPS badge in the top bar.
     pub show_fps: bool,
+    /// True once the guided tutorial reached its final objective. Intermediate
+    /// progress is derived from the live world and is never stored here.
+    pub tutorial_done: bool,
 }
 
 impl Default for MenuSettings {
@@ -111,6 +114,7 @@ impl Default for MenuSettings {
             color_blind: ColorBlindPalette::Default,
             reduce_motion: false,
             show_fps: true,
+            tutorial_done: false,
         }
     }
 }
@@ -165,7 +169,9 @@ impl MenuSettings {
              high_contrast = {}\n\
              color_blind = {}\n\
              reduce_motion = {}\n\
-             show_fps = {}\n",
+             show_fps = {}\n\
+             [tutorial]\n\
+             tutorial_done = {}\n",
             s.day_night,
             s.signals,
             s.tribes,
@@ -180,7 +186,8 @@ impl MenuSettings {
             s.high_contrast,
             s.color_blind.id(),
             s.reduce_motion,
-            s.show_fps
+            s.show_fps,
+            s.tutorial_done
         )
     }
 
@@ -312,6 +319,11 @@ impl MenuSettings {
                     self.show_fps = v;
                 }
             }
+            "tutorial_done" | "tutorial_complete" | "tutorial" => {
+                if let Some(v) = parse_bool(raw) {
+                    self.tutorial_done = v;
+                }
+            }
             _ => {}
         }
     }
@@ -395,10 +407,27 @@ mod tests {
         s.color_blind = ColorBlindPalette::Protanopia;
         s.reduce_motion = true;
         s.show_fps = false;
+        s.tutorial_done = true;
         let text = s.to_ini_string();
         assert!(text.contains("color_blind = protanopia"));
+        assert!(text.contains("tutorial_done = true"));
         let back = MenuSettings::from_ini(&text);
         assert_eq!(back, s);
+    }
+
+    #[test]
+    fn tutorial_completion_flag_is_optional_and_hand_editable() {
+        let plain = MenuSettings::from_ini("[menu]\nseed = 7\n");
+        assert!(!plain.tutorial_done, "missing key must default to false");
+
+        let done = MenuSettings::from_ini("[tutorial]\ntutorial_done = yes\n");
+        assert!(done.tutorial_done);
+
+        let reset = MenuSettings::from_ini(&done.to_ini_string());
+        assert!(reset.tutorial_done);
+
+        let cleared = MenuSettings::from_ini("tutorial_done = 0\n");
+        assert!(!cleared.tutorial_done);
     }
 
     #[test]
