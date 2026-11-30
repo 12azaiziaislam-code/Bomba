@@ -17,9 +17,10 @@ use super::space_icons::{SpaceIcon, SpaceIconAtlas};
 use super::theme;
 use crate::sim::beings::BeingsWorld;
 use crate::sim::civilization::{CivilizationSystem, Tribe};
+use crate::sim::planetary_map::{LandingSite, SurfaceSummary};
 use crate::sim::solar_system::BodyKind;
 use crate::sim::space::{
-    ColonyStatus, LaunchAssessment, MissionKind, SpaceColony, TravelPlan,
+    BodyEnvironment, ColonyStatus, LaunchAssessment, MissionKind, SpaceColony, TravelPlan,
 };
 use crate::sim::tech::TechId;
 use crate::sim::Simulation;
@@ -108,14 +109,69 @@ pub fn readiness_line(can_launch: bool, blockers: &[String]) -> String {
     }
 }
 
-/// Compact colony stock read-out used by the colony card.
+/// Compact colony stock read-out used by the colony card. Every figure is a
+/// real stock; `supplies` is the sum of the first three.
 pub fn colony_stock_line(colony: &SpaceColony) -> String {
     format!(
-        "supplies {:.0} · equipment {:.0} · industry {:.0}%",
-        colony.supplies,
-        colony.equipment,
-        colony.industry * 100.0
+        "O2 {:.0} · water {:.0} · food {:.0} · fuel {:.0} · parts {:.0}",
+        colony.oxygen, colony.water, colony.food, colony.fuel, colony.parts
     )
+}
+
+/// Visible shortage line. Empty when every stock is above the epsilon.
+pub fn colony_shortage_line(colony: &SpaceColony) -> Option<String> {
+    let shortages = colony.shortages();
+    if shortages.is_empty() {
+        None
+    } else {
+        Some(format!("SHORTAGE: {}", shortages.join(", ")))
+    }
+}
+
+/// Inbound resupply line. `None` means the player must dispatch a ship.
+pub fn resupply_eta_line(days: Option<f64>) -> String {
+    match days {
+        Some(d) if d <= 0.5 => "Resupply: arriving now".to_string(),
+        Some(d) => format!("Resupply: inbound, {:.0} d", d),
+        None => "Resupply: none inbound".to_string(),
+    }
+}
+
+/// One surveyed landing site, including the quality that drives risk and yield.
+pub fn site_survey_line(site: &LandingSite) -> String {
+    format!(
+        "{} · {} · quality {:.0}% · hazard {:.0}% · richness {:.0}%",
+        site.name,
+        site.site_type.name(),
+        site.quality * 100.0,
+        site.hazard * 100.0,
+        site.resource_richness * 100.0
+    )
+}
+
+/// Per-body hazard read-out. Uses the map's measured coverage when a surface
+/// map exists and falls back to the deterministic environment profile.
+pub fn hazard_profile_line(env: &BodyEnvironment, summary: Option<&SurfaceSummary>) -> String {
+    if let Some(summary) = summary {
+        let hazards = summary
+            .hazards
+            .iter()
+            .take(3)
+            .map(|h| format!("{} {:.0}%", h.kind.name(), h.coverage * 100.0))
+            .collect::<Vec<_>>()
+            .join(" · ");
+        if !hazards.is_empty() {
+            return format!("{} · mean risk {:.0}%", hazards, env.hazard_risk * 100.0);
+        }
+    }
+    let hazards = env
+        .dominant_hazards
+        .iter()
+        .take(3)
+        .map(|h| h.name())
+        .collect::<Vec<_>>()
+        .join(" · ");
+    format!("{} · mean risk {:.0}%", hazards, env.hazard_risk * 100.0)
 }
 
 /// Supply horizon plus the real per-day consumption rate.
@@ -314,6 +370,21 @@ pub fn show(
     let selected_idx = state.selected_body;
     let selected = selected_idx.and_then(|idx| bodies.iter().find(|b| b.idx == idx));
     let focus_tribe = focus_idx.map(|idx| &sim.civ.tribes[idx]);
+    let selected_env = selected_idx.and_then(|idx| sim.space.body_environment(idx));
+    let selected_summary = selected_idx.and_then(|idx| sim.space.body_surface_summary(idx));
+    let selected_sites: Vec<LandingSite> = selected_idx
+        .map(|idx| sim.space.landing_sites(idx).to_vec())
+        .unwrap_or_default();
+    let selected_colonies: Vec<SpaceColony> = selected_idx
+        .map(|idx| {
+            sim.space
+                .colonies
+                .iter()
+                .filter(|c| c.body_idx == idx)
+                .cloned()
+                .collect()
+        })
+        .unwrap_or_default();
 
     let plan = selected_idx.and_then(|idx| {
         focus_tribe.and_then(|_| sim.space.travel_plan(&sim.solar, idx, state.crew))
@@ -334,8 +405,13 @@ pub fn show(
             .map(|b| b.name)
             .unwrap_or("Unknown");
         let colony_assessment = focus_tribe.map(|tribe| {
-            sim.space
-                .assess_launch(&sim.solar, tribe, colony.body_idx, state.crew.max(2))
+            sim.space.assess_launch_for(
+                &sim.solar,
+                tribe,
+                colony.body_idx,
+                state.crew.max(2),
+                MissionKind::SupplyRun,
+            )
         });
         colonies.push(ColonyRow {
             supply_state: supply_action(colony_assessment.as_ref()),
@@ -542,6 +618,61 @@ pub fn show(
             }
         });
         ui.add_space(3.0);
+
+        if let Some(env) = &selected_env {
+            theme::stat_row(
+                ui,
+                "Surface hazards",
+                &hazard_profile_line(env, selected_summary),
+                theme::RED,
+            );
+            if !selected_sites.is_empty() {
+                theme::stat_row(
+                    ui,
+                    "Landing survey",
+                    &format!(
+                        "{} sites · best quality {:.0}%",
+                        selected_sites.len(),
+                        env.best_site_quality * 100.0
+                    ),
+                    theme::CYAN,
+                );
+                for site in selected_sites.iter().take(3) {
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(site_survey_line(site))
+                                .size(10.0)
+                                .color(theme::TEXT_DIM),
+                        )
+                        .wrap(),
+                    );
+                }
+            } else {
+                theme::caption(
+                    ui,
+                    "Belt anchorage: no solid surface map; outposts anchor to major asteroids.",
+                );
+            }
+            if !selected_colonies.is_empty() {
+                ui.add_space(3.0);
+                theme::content_heading(ui, "Colony Logistics");
+                for colony in &selected_colonies {
+                    theme::stat_row(ui, &colony.name, &colony_stock_line(colony), theme::AMBER);
+                    if let Some(shortage) = colony_shortage_line(colony) {
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(shortage).size(10.2).color(theme::RED),
+                            )
+                            .wrap(),
+                        );
+                    }
+                    theme::caption(
+                        ui,
+                        &resupply_eta_line(sim.space.inbound_resupply_days(colony.id)),
+                    );
+                }
+            }
+        }
 
         if body.idx == sim.solar.earth_index {
             theme::caption(ui, "Earth is the origin of every expedition.");
@@ -752,6 +883,19 @@ pub fn show(
                         theme::stat_row(ui, "Packages", &mission_cargo_line(plan), theme::AMBER);
                         theme::stat_row(
                             ui,
+                            "Landing site",
+                            &format!(
+                                "site {} of {} · quality {:.0}% · hazard {:.0}% · richness {:.0}%",
+                                plan.landing_site + 1,
+                                plan_landing_site_count(sim, body.idx),
+                                plan.site_quality * 100.0,
+                                plan.site_hazard * 100.0,
+                                plan.site_richness * 100.0
+                            ),
+                            theme::CYAN,
+                        );
+                        theme::stat_row(
+                            ui,
                             "Arrival risk",
                             &format!(
                                 "{:.0}% · landing site {} of {}",
@@ -821,11 +965,39 @@ pub fn show(
                     theme::GREEN,
                 );
                 theme::stat_row(ui, "Stock", &colony_stock_line(c), theme::AMBER);
+                if let Some(shortage) = colony_shortage_line(c) {
+                    ui.add(
+                        egui::Label::new(RichText::new(shortage).size(10.2).color(theme::RED))
+                            .wrap(),
+                    );
+                }
                 theme::stat_row(
                     ui,
                     "Supply horizon",
                     &supply_horizon_line(c.supply_days_left(), c.consumption_per_day()),
                     supply_color(c.supply_days_left()),
+                );
+                theme::stat_row(
+                    ui,
+                    "Fuel / parts",
+                    &format!(
+                        "{:.0} d fuel · {:.0} d parts",
+                        c.fuel_days_left(),
+                        c.parts_days_left()
+                    ),
+                    if c.fuel <= crate::sim::space::COLONY_STOCK_EPSILON
+                        || c.parts <= crate::sim::space::COLONY_STOCK_EPSILON
+                    {
+                        theme::RED
+                    } else {
+                        theme::TEXT_DIM
+                    },
+                );
+                theme::stat_row(
+                    ui,
+                    "Next resupply",
+                    &resupply_eta_line(sim.space.inbound_resupply_days(c.id)),
+                    theme::CYAN,
                 );
                 if c.kind.is_mining() {
                     theme::stat_row(
@@ -1155,6 +1327,9 @@ mod tests {
             risk: 0.12,
             tech_mask: 0,
             landing_site: 0,
+            site_quality: 0.62,
+            site_hazard: 0.30,
+            site_richness: 0.55,
             phase_angle_deg: 44.0,
             required_phase_deg: 44.0,
             window_open,
@@ -1294,5 +1469,62 @@ mod tests {
         assert_eq!(supply_color(5.0), theme::RED);
         assert_eq!(supply_color(30.0), theme::AMBER);
         assert_eq!(supply_color(120.0), theme::GREEN);
+    }
+
+    #[test]
+    fn resupply_and_landing_lines_are_explicit() {
+        assert_eq!(
+            resupply_eta_line(None),
+            "Resupply: none inbound"
+        );
+        assert_eq!(
+            resupply_eta_line(Some(0.2)),
+            "Resupply: arriving now"
+        );
+        assert_eq!(
+            resupply_eta_line(Some(87.4)),
+            "Resupply: inbound, 87 d"
+        );
+
+        let site = LandingSite {
+            id: 1,
+            name: "Mars Beta".to_string(),
+            x: 10,
+            y: 20,
+            site_type: crate::sim::planetary_map::LandingSiteType::Ground,
+            quality: 0.72,
+            hazard: 0.31,
+            habitability: 0.20,
+            resource_richness: 0.48,
+            mean_temp_c: -60.0,
+            resources: vec![crate::sim::planetary_map::ResourceKind::Iron],
+        };
+        let line = site_survey_line(&site);
+        assert!(line.contains("Mars Beta"));
+        assert!(line.contains("Ground"));
+        assert!(line.contains("quality 72%"));
+        assert!(line.contains("hazard 31%"));
+        assert!(line.contains("richness 48%"));
+    }
+
+    #[test]
+    fn hazard_profile_line_names_measured_hazards() {
+        let env = BodyEnvironment {
+            body_idx: 5,
+            body_name: "Mars",
+            hazard_risk: 0.42,
+            dominant_hazards: vec![crate::sim::planetary_map::HazardKind::DustStorms],
+            landing_site_count: 5,
+            best_site_quality: 0.7,
+            oxygen_access: 0.1,
+            water_access: 0.2,
+            food_access: 0.2,
+            fuel_access: 0.3,
+            parts_access: 0.6,
+            solar_factor: 0.6,
+        };
+        let line = hazard_profile_line(&env, None);
+        assert!(line.contains("Dust Storms"), "{line}");
+        assert!(line.contains("mean risk 42%"), "{line}");
     }
 }
