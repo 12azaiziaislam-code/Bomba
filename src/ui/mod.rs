@@ -4731,6 +4731,8 @@ impl GenesisApp {
                     // Live citizens, not a lab cohort: levels, lessons,
                     // losses and real task outcomes.
                     let live = self.sim.beings.live_culture_report(self.sim.elapsed_days);
+                    // Real live novelty/MAP-Elites readings, not a lab cohort.
+                    let openended = self.sim.beings.openended_report();
 
                     inspector_panels::card(ui, theme::GOLD, "Research", |ui| {
                         ui.horizontal_wrapped(|ui| {
@@ -4821,6 +4823,36 @@ impl GenesisApp {
                                 live.best_trait
                             ),
                             theme::GREEN,
+                        );
+                        theme::stat_row_wide(
+                            ui,
+                            "Open-ended",
+                            &format!(
+                                "coverage {:.0}% ({}/{}) · QD {:.1} · novelty {:.2} mean / {:.2} peak · frontier {}",
+                                openended.coverage * 100.0,
+                                openended.filled,
+                                openended.capacity,
+                                openended.qd_score,
+                                openended.novelty_mean,
+                                openended.novelty_max,
+                                openended.frontier
+                            ),
+                            theme::VIOLET,
+                        );
+                        theme::stat_row_wide(
+                            ui,
+                            "Niche archive",
+                            &format!(
+                                "{} / {} (+{}, {} replaced) · {} lineages · {} samples · {} targets",
+                                openended.archive_size,
+                                openended.archive_capacity,
+                                openended.archive_growth,
+                                openended.archive_replacements,
+                                openended.lineages,
+                                openended.samples,
+                                openended.curriculum_targets
+                            ),
+                            theme::CYAN,
                         );
                         theme::stat_row_wide(
                             ui,
