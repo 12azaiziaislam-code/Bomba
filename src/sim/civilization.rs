@@ -8,7 +8,7 @@ use crate::sim::agriculture::{
 };
 use crate::sim::defs;
 use crate::sim::economy::{
-    money_from_units, money_to_units, Economy, TribeEconomyInput, ITEM_FOOD,
+    money_from_units, money_to_units, Economy, TribeEconomyInput, ITEM_FOOD, ITEM_GOODS, ITEM_ORE,
 };
 use crate::sim::culture::{CultureEventKind, CultureSystem};
 use crate::sim::espionage::EspionageSystem;
@@ -3906,6 +3906,8 @@ impl CivilizationSystem {
                 telecom_coverage: 0.0,
                 trade_multiplier: 1.0,
                 transport_cost: 1.0,
+                center_x: t.center_x,
+                center_y: t.center_y,
             });
         }
 
@@ -6698,6 +6700,13 @@ impl CivilizationSystem {
                 src.goods_stock = (src.goods_stock + payment_goods).min(4000.0);
             }
             self.total_caravan_trades += 1;
+            let item = match c.cargo {
+                TradeCargo::Food => ITEM_FOOD,
+                TradeCargo::Ore => ITEM_ORE,
+                TradeCargo::Goods => ITEM_GOODS,
+            };
+            self.economy
+                .record_caravan_flow(c.from_tribe, c.to_tribe, item, c.amount);
             self.push_trade_log(
                 year,
                 format!(

@@ -74,7 +74,7 @@ use crate::sim::culture::{
 };
 use crate::sim::economy::{
     AccountId, CreditMarket, Economy, EconomyStats, Firm, FirmKind, FirmOwner, Inventory, ItemId,
-    Ledger, Market, Money, PriceBook, RecipeId, TaxPolicy, TradeRoute, TribeEconomy,
+    Market, MintSource, Money, PriceBook, RecipeId, TaxPolicy, TradeRoute, TribeEconomy,
 };
 use crate::sim::aftermath::{
     AftermathEvent, AftermathLog, Cause as AftermathCause, EventKind as AftermathEventKind,
@@ -180,7 +180,10 @@ pub const WORLD_MAGIC: &[u8; 8] = b"GENWRLD1";
 /// remnant ledger, the aftermath chronicle and active courtships after the v9
 /// tail; v1-v9 files load those systems empty. v13 adds per-colony oxygen,
 /// water, food, fuel and parts stocks plus surveyed landing quality; older
-/// files derive them from the aggregate supplies/equipment fields.
+/// files derive them from the aggregate supplies/equipment fields. v14 adds
+/// mint-source auditing, basket inflation, market shortage/glut readings,
+/// firm input bottlenecks/losses, route risk/tariffs/margins, war formations,
+/// fronts, sieges and peace terms, and the emergent-faith tail.
 pub const WORLD_VERSION: u16 = 14;
 const MIN_WORLD_VERSION: u16 = 1;
 /// First version whose fauna rows carry separate health, hunger, sex, herd,
@@ -231,6 +234,9 @@ const FAMILY_VERSION: u16 = V9_VERSION;
 const CULTURE_VERSION: u16 = V9_VERSION;
 /// First version with firm capital/credit/tax depth.
 const ECONOMY_DEPTH_VERSION: u16 = V9_VERSION;
+/// First version with mint auditing, market inflation/shortage depth, firm
+/// bottlenecks and trade-route risk/tariffs.
+const ECONOMY_MARKET_DEPTH_VERSION: u16 = 14;
 /// First version with formal law codes, courts and envoys.
 const LAW_DIPLOMACY_VERSION: u16 = V9_VERSION;
 /// First version with social classes, land parcels, migration and crime state.
@@ -5286,6 +5292,60 @@ fn write_economy<W: Write>(e: &mut Enc<W>, eco: &Economy, version: u16) -> std::
         e.f32(eco.tax_policy.dividend_share)?;
         e.f32(eco.tax_policy.public_works_rate)?;
     }
+    if version >= ECONOMY_MARKET_DEPTH_VERSION {
+        // Mint-source audit. Every cent of issued supply names its origin.
+        let sn = eco.ledger.issued_by.len().min(MintSource::ALL.len());
+        e.u32(sn as u32)?;
+        for (source, total) in eco.ledger.issued_by.iter().take(sn) {
+            e.u8(source.to_u8())?;
+            e.i64(*total)?;
+        }
+        // Per-tribe market and real-economy depth.
+        e.u32(eco.tribes.len() as u32)?;
+        for (tribe_id, t) in &eco.tribes {
+            e.u32(*tribe_id)?;
+            e.f32(t.cpi)?;
+            e.f32(t.cpi_prev)?;
+            e.f32(t.inflation)?;
+            e.f32(t.wage_level)?;
+            e.f32(t.center_x)?;
+            e.f32(t.center_y)?;
+            e.f32(t.cargo_lost)?;
+            e.u32(t.market.books.len() as u32)?;
+            for (item, b) in &t.market.books {
+                e.u16(item.0)?;
+                e.f32(b.shortage)?;
+                e.f32(b.glut)?;
+                e.f32(b.unit_cost)?;
+                e.f32(b.inflation)?;
+            }
+        }
+        // Firm operational depth, matched by id on read.
+        e.u32(eco.firms.len() as u32)?;
+        for f in &eco.firms {
+            e.u32(f.id)?;
+            e.bool(f.input_short)?;
+            e.f32(f.capacity_used)?;
+            e.u16(f.loss_streak)?;
+            e.bool(f.bankrupt)?;
+            e.i64(f.revenue_last)?;
+            e.i64(f.cost_last)?;
+        }
+        // Route risk and duties, matched by id on read.
+        e.u32(eco.routes.len() as u32)?;
+        for r in &eco.routes {
+            e.u32(r.id)?;
+            e.f32(r.risk)?;
+            e.f32(r.tariff_rate)?;
+            e.i64(r.expected_margin)?;
+        }
+        e.u64(eco.stats.input_shortages)?;
+        e.u64(eco.stats.bankruptcies)?;
+        e.i64(eco.stats.tariffs)?;
+        e.f32(eco.stats.cargo_lost)?;
+        e.i64(eco.stats.route_margin)?;
+        e.i64(eco.stats.losses)?;
+    }
     Ok(())
 }
 
@@ -5309,6 +5369,12 @@ fn read_economy<R: Read>(d: &mut Dec<R>, sim: &mut Simulation, version: u16) -> 
     }
     if account_total != minted as i128 - burned as i128 {
         return Err(invalid("ledger does not balance"));
+    }
+    // Legacy files have no source table; attribute their whole supply to
+    // explicit issuance rather than inventing a hidden origin.
+    let mut issued_by = BTreeMap::new();
+    if minted > 0 {
+        issued_by.insert(MintSource::Issuance, minted);
     }
 
     let tn = d.count(MAX_ECON_TRIBES)?;
@@ -5349,6 +5415,13 @@ fn read_economy<R: Read>(d: &mut Dec<R>, sim: &mut Simulation, version: u16) -> 
                 tax_sales: 0,
                 tax_tariff: 0,
                 wages_paid: 0,
+                cpi: 1.0,
+                cpi_prev: 1.0,
+                inflation: 0.0,
+                wage_level: 0.0,
+                center_x: 0.0,
+                center_y: 0.0,
+                cargo_lost: 0.0,
                 last_price_move,
             },
         );
@@ -5396,6 +5469,9 @@ fn read_economy<R: Read>(d: &mut Dec<R>, sim: &mut Simulation, version: u16) -> 
             days_left: sanitize(d.f32()?, 0.0, MAX_DAYS),
             trips_left: d.u8()?,
             active: d.bool()?,
+            risk: 0.0,
+            tariff_rate: 0.0,
+            expected_margin: 0,
         });
     }
 
@@ -5475,12 +5551,82 @@ fn read_economy<R: Read>(d: &mut Dec<R>, sim: &mut Simulation, version: u16) -> 
         tax_policy.public_works_rate = sanitize(d.f32()?, 0.0, 1.0);
     }
 
+    if version >= ECONOMY_MARKET_DEPTH_VERSION {
+        let sn = d.count(MintSource::ALL.len())?;
+        let mut sources = BTreeMap::new();
+        for _ in 0..sn {
+            let source = MintSource::from_u8(d.u8()?)
+                .ok_or_else(|| invalid("invalid mint source"))?;
+            sources.insert(source, clamp_money(d.i64()?));
+        }
+        if sources.values().copied().sum::<Money>() == minted {
+            issued_by = sources;
+        }
+
+        let n = d.count(MAX_ECON_TRIBES)?;
+        for _ in 0..n {
+            let tribe_id = d.u32()?;
+            let Some(t) = tribes.get_mut(&tribe_id) else {
+                return Err(invalid("economy market depth references missing tribe"));
+            };
+            t.cpi = sanitize(d.f32()?, 0.0, 1.0e4);
+            t.cpi_prev = sanitize(d.f32()?, 0.0, 1.0e4);
+            t.inflation = sanitize(d.f32()?, -1.0, 100.0);
+            t.wage_level = sanitize(d.f32()?, 0.0, 1.0e6);
+            t.center_x = sanitize(d.f32()?, -1.0e6, 1.0e6);
+            t.center_y = sanitize(d.f32()?, -1.0e6, 1.0e6);
+            t.cargo_lost = sanitize(d.f32()?, 0.0, 1.0e12);
+            let bn = d.count(MAX_MARKET_BOOKS)?;
+            for _ in 0..bn {
+                let item = ItemId(d.u16()?);
+                let shortage = sanitize(d.f32()?, 0.0, 1.0);
+                let glut = sanitize(d.f32()?, 0.0, 1.0);
+                let unit_cost = sanitize(d.f32()?, 0.0, 1.0e6);
+                let inflation = sanitize(d.f32()?, -1.0, 100.0);
+                if let Some(b) = t.market.books.get_mut(&item) {
+                    b.shortage = shortage;
+                    b.glut = glut;
+                    b.unit_cost = unit_cost;
+                    b.inflation = inflation;
+                }
+            }
+        }
+
+        let n = d.count(MAX_FIRMS)?;
+        for _ in 0..n {
+            let id = d.u32()?;
+            let Some(f) = firms.iter_mut().find(|f| f.id == id) else {
+                return Err(invalid("economy firm depth references missing firm"));
+            };
+            f.input_short = d.bool()?;
+            f.capacity_used = sanitize(d.f32()?, 0.0, 1.0);
+            f.loss_streak = d.u16()?;
+            f.bankrupt = d.bool()?;
+            f.revenue_last = clamp_money(d.i64()?);
+            f.cost_last = clamp_money(d.i64()?);
+        }
+
+        let n = d.count(MAX_ROUTES)?;
+        for _ in 0..n {
+            let id = d.u32()?;
+            let Some(r) = routes.iter_mut().find(|r| r.id == id) else {
+                return Err(invalid("economy route depth references missing route"));
+            };
+            r.risk = sanitize(d.f32()?, 0.0, 1.0);
+            r.tariff_rate = sanitize(d.f32()?, 0.0, 1.0);
+            r.expected_margin = clamp_money(d.i64()?);
+        }
+
+        stats.input_shortages = d.u64()?;
+        stats.bankruptcies = d.u64()?;
+        stats.tariffs = clamp_money(d.i64()?);
+        stats.cargo_lost = sanitize(d.f32()?, 0.0, 1.0e12);
+        stats.route_margin = clamp_money(d.i64()?);
+        stats.losses = clamp_money(d.i64()?);
+    }
+
     let eco = &mut sim.civ.economy;
-    eco.ledger = Ledger {
-        accounts,
-        minted,
-        burned,
-    };
+    eco.ledger.restore(accounts, minted, burned, issued_by);
     eco.tribes = tribes;
     eco.firms = firms;
     eco.routes = routes;
@@ -5529,6 +5675,10 @@ fn read_market<R: Read>(d: &mut Dec<R>, tribe_id: u32) -> std::io::Result<Market
                 demand: sanitize(d.f32()?, 0.0, 1.0e9),
                 volume: sanitize(d.f32()?, 0.0, 1.0e12),
                 trades: d.u64()?,
+                shortage: 0.0,
+                glut: 0.0,
+                unit_cost: 0.0,
+                inflation: 0.0,
             },
         );
     }
@@ -9103,6 +9253,13 @@ mod tests {
             te.tax_income = 60;
             te.tax_profit = 45;
             te.wages_paid = 180;
+            te.cpi = 1.12;
+            te.cpi_prev = 1.08;
+            te.inflation = 0.09;
+            te.wage_level = 1.4;
+            te.center_x = 120.0;
+            te.center_y = 80.0;
+            te.cargo_lost = 2.5;
             te.market.sales_tax = 0.07;
             let b = te.market.book_mut(ItemId(0)).unwrap();
             b.price = 1.75;
@@ -9111,6 +9268,10 @@ mod tests {
             b.demand = 18.25;
             b.volume = 99.0;
             b.trades = 7;
+            b.shortage = 0.4;
+            b.glut = 0.1;
+            b.unit_cost = 0.9;
+            b.inflation = 0.02;
             te.market.stock.add(ItemId(0), 30.0);
             te.market.stock.add(ItemId(2), 5.5);
         }
@@ -9146,6 +9307,11 @@ mod tests {
             f.profit_last = 190;
             f.equity = 3_400;
             f.last_default = false;
+            f.revenue_last = 900;
+            f.cost_last = 710;
+            f.capacity_used = 0.75;
+            f.input_short = true;
+            f.loss_streak = 2;
             f.inventory.add(ItemId(1), 8.0);
         }
         sim.civ.economy.routes.push(TradeRoute {
@@ -9158,6 +9324,9 @@ mod tests {
             days_left: 5.5,
             trips_left: 2,
             active: true,
+            risk: 0.12,
+            tariff_rate: 0.08,
+            expected_margin: 45,
         });
         sim.civ.economy.next_firm_id = 50;
         sim.civ.economy.next_route_id = 60;
@@ -9177,6 +9346,12 @@ mod tests {
             public_investment: 120,
             income_tax: 40,
             profit_tax: 25,
+            losses: 15,
+            input_shortages: 3,
+            bankruptcies: 1,
+            tariffs: 12,
+            cargo_lost: 1.5,
+            route_margin: 30,
         };
         sim.civ.economy.tax_policy = TaxPolicy {
             income_rate: 0.12,
@@ -9241,6 +9416,12 @@ mod tests {
         assert_eq!(eco.ledger.minted(), sim.civ.economy.ledger.minted());
         assert_eq!(eco.ledger.burned(), 50);
         assert_eq!(eco.ledger.accounts().count(), sim.civ.economy.ledger.accounts().count());
+        assert!(eco.ledger.audit());
+        assert_eq!(eco.ledger.source_total(MintSource::Endowment), 4_000);
+        assert_eq!(
+            eco.ledger.source_total(MintSource::Issuance),
+            eco.ledger.minted() - 4_000
+        );
 
         let te = &eco.tribes[&7];
         assert_eq!(te.population, 42);
@@ -9249,6 +9430,13 @@ mod tests {
         assert_eq!(te.last_tax, 777);
         assert_eq!(te.route_cooldown, 4.5);
         assert_eq!(te.last_price_move, Some((ItemId(3), 2.5, 2.75)));
+        assert_eq!(te.cpi, 1.12);
+        assert_eq!(te.cpi_prev, 1.08);
+        assert_eq!(te.inflation, 0.09);
+        assert_eq!(te.wage_level, 1.4);
+        assert_eq!(te.center_x, 120.0);
+        assert_eq!(te.center_y, 80.0);
+        assert_eq!(te.cargo_lost, 2.5);
         assert_eq!(te.market.sales_tax, 0.07);
         let book = te.market.book(ItemId(0)).unwrap();
         assert_eq!(book.price, 1.75);
@@ -9257,6 +9445,10 @@ mod tests {
         assert_eq!(book.demand, 18.25);
         assert_eq!(book.volume, 99.0);
         assert_eq!(book.trades, 7);
+        assert_eq!(book.shortage, 0.4);
+        assert_eq!(book.glut, 0.1);
+        assert_eq!(book.unit_cost, 0.9);
+        assert_eq!(book.inflation, 0.02);
         assert_eq!(te.market.stock.amount(ItemId(0)), 30.0);
         assert_eq!(te.market.stock.amount(ItemId(2)), 5.5);
 
@@ -9279,6 +9471,12 @@ mod tests {
         assert_eq!(f.profit_last, 190);
         assert_eq!(f.equity, 3_400);
         assert!(!f.last_default);
+        assert_eq!(f.revenue_last, 900);
+        assert_eq!(f.cost_last, 710);
+        assert_eq!(f.capacity_used, 0.75);
+        assert!(f.input_short);
+        assert_eq!(f.loss_streak, 2);
+        assert!(!f.bankrupt);
         assert_eq!(te.credit.defaults, 2);
         assert_eq!(te.credit.credit_issued, 1_200);
         assert_eq!(te.public_capital, 3.5);
@@ -9295,6 +9493,9 @@ mod tests {
         assert_eq!(r.days_left, 5.5);
         assert_eq!(r.trips_left, 2);
         assert!(r.active);
+        assert_eq!(r.risk, 0.12);
+        assert_eq!(r.tariff_rate, 0.08);
+        assert_eq!(r.expected_margin, 45);
 
         assert_eq!(eco.log.back().unwrap(), "market boom");
         assert_eq!(eco.next_firm_id, 50);
@@ -10369,6 +10570,111 @@ mod tests {
         assert!(colony.fuel > 0.0);
         assert!(colony.parts > 0.0);
         assert!(colony.landing_quality > 0.0);
+    }
+
+    /// v14 adds mint-source auditing, basket inflation, market shortage/glut
+    /// readings, firm bottlenecks and route risk/tariffs. A v13 file has none
+    /// of them and must load with conservative defaults and explicit issuance.
+    #[test]
+    fn v14_economy_depth_round_trip_and_v13_migration() {
+        let path = temp_path("v14_economy_depth");
+        let mut sim = sample_sim();
+        sim.civ.tribes.push(test_tribe());
+        let tid = sim.civ.tribes.last().unwrap().id;
+        sim.civ.economy.ensure_tribe(tid, 0.2);
+        sim.civ.economy.credit_treasury(tid, 4_321);
+        let firm_id = sim
+            .civ
+            .economy
+            .found_firm(tid, FirmKind::Workshop, 2, 150, 1_000);
+        {
+            let te = sim.civ.economy.ensure_tribe(tid, 0.2);
+            te.cpi = 1.07;
+            te.cpi_prev = 1.03;
+            te.inflation = 0.08;
+            te.wage_level = 1.5;
+            te.center_x = 240.0;
+            te.center_y = 180.0;
+            te.cargo_lost = 3.5;
+            let b = te.market.book_mut(ItemId(0)).unwrap();
+            b.shortage = 0.6;
+            b.glut = 0.2;
+            b.unit_cost = 0.85;
+            b.inflation = 0.03;
+        }
+        {
+            let f = sim
+                .civ
+                .economy
+                .firms
+                .iter_mut()
+                .find(|f| f.id == firm_id)
+                .unwrap();
+            f.revenue_last = 700;
+            f.cost_last = 650;
+            f.capacity_used = 0.5;
+            f.input_short = true;
+            f.loss_streak = 3;
+        }
+        sim.civ.economy.routes.push(TradeRoute {
+            id: 11,
+            from_tribe: tid,
+            to_tribe: tid + 1,
+            item: ItemId(3),
+            quantity: 4.0,
+            unit_price: 2.5,
+            days_left: 6.0,
+            trips_left: 1,
+            active: true,
+            risk: 0.21,
+            tariff_rate: 0.06,
+            expected_margin: 55,
+        });
+        sim.civ.economy.stats.input_shortages = 4;
+        sim.civ.economy.stats.bankruptcies = 2;
+        sim.civ.economy.stats.tariffs = 19;
+        sim.civ.economy.stats.cargo_lost = 2.5;
+        sim.civ.economy.stats.route_margin = 44;
+        sim.civ.economy.stats.losses = 90;
+
+        save_world(&path, &sim).expect("save v14 economy");
+        let mut loaded = Simulation::new_fresh(sim.seed);
+        load_world(&path, &mut loaded).expect("load v14 economy");
+        let eco = &loaded.civ.economy;
+        assert!(eco.ledger.audit());
+        assert_eq!(eco.ledger.source_total(MintSource::Tax), 4_321);
+        let te = &eco.tribes[&tid];
+        assert_eq!(te.cpi, 1.07);
+        assert_eq!(te.inflation, 0.08);
+        assert_eq!(te.wage_level, 1.5);
+        assert_eq!(te.center_x, 240.0);
+        assert_eq!(te.cargo_lost, 3.5);
+        let b = te.market.book(ItemId(0)).unwrap();
+        assert_eq!(b.shortage, 0.6);
+        assert_eq!(b.glut, 0.2);
+        assert_eq!(b.unit_cost, 0.85);
+        let f = eco.firms.iter().find(|f| f.id == firm_id).unwrap();
+        assert!(f.input_short);
+        assert_eq!(f.loss_streak, 3);
+        assert_eq!(f.revenue_last, 700);
+        assert_eq!(eco.routes[0].risk, 0.21);
+        assert_eq!(eco.routes[0].expected_margin, 55);
+        assert_eq!(eco.stats.bankruptcies, 2);
+        assert_eq!(eco.stats.tariffs, 19);
+
+        let legacy_path = temp_path("v13_economy_migration");
+        write_world(&legacy_path, &sim, 13).expect("save v13 economy");
+        let mut legacy = Simulation::new_fresh(sim.seed);
+        load_world(&legacy_path, &mut legacy).expect("load v13 economy");
+        let eco = &legacy.civ.economy;
+        assert!(eco.ledger.audit());
+        assert_eq!(eco.ledger.source_total(MintSource::Issuance), eco.ledger.minted());
+        let te = &eco.tribes[&tid];
+        assert_eq!(te.cpi, 1.0);
+        assert_eq!(te.inflation, 0.0);
+        assert_eq!(te.market.book(ItemId(0)).unwrap().shortage, 0.0);
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(&legacy_path);
     }
 
     /// The merged feature waves all contributed to the same v9 stream. Touch

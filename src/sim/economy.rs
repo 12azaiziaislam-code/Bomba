@@ -310,13 +310,70 @@ pub enum AccountId {
     Bank(u32),
 }
 
+/// Where newly issued money came from. Every mint must name a source so the
+/// ledger can prove that no supply appeared without an accounting origin.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum MintSource {
+    /// Explicit external issuance (scenario setup, imports, legacy saves).
+    Issuance,
+    /// Commercial bank credit creation.
+    Credit,
+    /// Taxes credited into a treasury.
+    Tax,
+    /// Paid-in capital when a firm is founded.
+    Endowment,
+    /// Direct household grants (subsistence support, relief).
+    Household,
+    /// Treasury-funded public works or subsidies.
+    Public,
+}
+
+impl MintSource {
+    pub const ALL: [MintSource; 6] = [
+        MintSource::Issuance,
+        MintSource::Credit,
+        MintSource::Tax,
+        MintSource::Endowment,
+        MintSource::Household,
+        MintSource::Public,
+    ];
+
+    pub fn key(self) -> &'static str {
+        match self {
+            MintSource::Issuance => "issuance",
+            MintSource::Credit => "credit",
+            MintSource::Tax => "tax",
+            MintSource::Endowment => "endowment",
+            MintSource::Household => "household",
+            MintSource::Public => "public",
+        }
+    }
+
+    pub fn to_u8(self) -> u8 {
+        match self {
+            MintSource::Issuance => 0,
+            MintSource::Credit => 1,
+            MintSource::Tax => 2,
+            MintSource::Endowment => 3,
+            MintSource::Household => 4,
+            MintSource::Public => 5,
+        }
+    }
+
+    pub fn from_u8(tag: u8) -> Option<Self> {
+        Self::ALL.get(tag as usize).copied()
+    }
+}
+
 /// Double-entry-ish ledger. Transfers can never create money; only explicit
-/// mint/burn operations change the issued supply.
+/// mint/burn operations change the issued supply, and every mint records the
+/// source that authorised it.
 #[derive(Clone, Debug, Default)]
 pub struct Ledger {
     pub(crate) accounts: BTreeMap<AccountId, Money>,
     pub(crate) minted: Money,
     pub(crate) burned: Money,
+    pub(crate) issued_by: BTreeMap<MintSource, Money>,
 }
 
 impl Ledger {
@@ -328,7 +385,9 @@ impl Ledger {
         self.accounts.get(&account).copied().unwrap_or(0)
     }
 
-    pub fn mint(&mut self, account: AccountId, amount: Money) -> Money {
+    /// Issue money with an explicit source. Callers that cannot name a source
+    /// must use `MintSource::Issuance` and will show up in the audit.
+    pub fn mint_from(&mut self, account: AccountId, amount: Money, source: MintSource) -> Money {
         let amount = amount.max(0);
         if amount == 0 {
             return 0;
@@ -336,7 +395,12 @@ impl Ledger {
         self.open(account);
         *self.accounts.get_mut(&account).unwrap() += amount;
         self.minted += amount;
+        *self.issued_by.entry(source).or_insert(0) += amount;
         amount
+    }
+
+    pub fn mint(&mut self, account: AccountId, amount: Money) -> Money {
+        self.mint_from(account, amount, MintSource::Issuance)
     }
 
     pub fn burn(&mut self, account: AccountId, amount: Money) -> Money {
@@ -389,6 +453,23 @@ impl Ledger {
         self.total() == self.issued()
     }
 
+    /// Full audit: conservation plus proof that every minted cent is attributed
+    /// to a named source. This is the invariant the simulation asserts on every
+    /// step.
+    pub fn audit(&self) -> bool {
+        self.check()
+            && self.issued_by.values().copied().sum::<Money>() == self.minted
+            && self.issued_by.values().all(|v| *v >= 0)
+    }
+
+    pub fn source_total(&self, source: MintSource) -> Money {
+        self.issued_by.get(&source).copied().unwrap_or(0)
+    }
+
+    pub fn sources(&self) -> impl Iterator<Item = (MintSource, Money)> + '_ {
+        self.issued_by.iter().map(|(k, v)| (*k, *v))
+    }
+
     pub fn accounts(&self) -> impl Iterator<Item = (AccountId, Money)> + '_ {
         self.accounts.iter().map(|(k, v)| (*k, *v))
     }
@@ -399,11 +480,34 @@ impl Ledger {
         self.accounts.clear();
         self.minted = 0;
         self.burned = 0;
+        self.issued_by.clear();
         for &(account, balance) in balances {
             if balance > 0 {
                 self.mint(account, balance);
             } else {
                 self.open(account);
+            }
+        }
+    }
+
+    /// Restore a persisted ledger exactly, including mint sourcing.
+    pub(crate) fn restore(
+        &mut self,
+        accounts: BTreeMap<AccountId, Money>,
+        minted: Money,
+        burned: Money,
+        issued_by: BTreeMap<MintSource, Money>,
+    ) {
+        self.accounts = accounts;
+        self.minted = minted;
+        self.burned = burned;
+        self.issued_by = issued_by;
+        if self.issued_by.values().copied().sum::<Money>() != self.minted {
+            // A legacy or corrupt source table is collapsed into explicit
+            // issuance rather than inventing a hidden origin.
+            self.issued_by.clear();
+            if self.minted > 0 {
+                self.issued_by.insert(MintSource::Issuance, self.minted);
             }
         }
     }
@@ -425,6 +529,14 @@ pub struct PriceBook {
     pub demand: f32,
     pub volume: f32,
     pub trades: u64,
+    /// Smoothed unmet-demand pressure, 0 = cleared, 1 = severe shortage.
+    pub shortage: f32,
+    /// Smoothed unsold-supply pressure, 0 = cleared, 1 = severe glut.
+    pub glut: f32,
+    /// Last known cash cost of producing one unit (wages + inputs).
+    pub unit_cost: f32,
+    /// Per-day price change from the last pricing step.
+    pub inflation: f32,
 }
 
 impl PriceBook {
@@ -439,6 +551,10 @@ impl PriceBook {
             demand: 0.0,
             volume: 0.0,
             trades: 0,
+            shortage: 0.0,
+            glut: 0.0,
+            unit_cost: 0.0,
+            inflation: 0.0,
         }
     }
 
@@ -456,7 +572,14 @@ impl PriceBook {
 
     /// Excess demand raises the price; excess supply lowers it. Prices are
     /// sticky (at most 18% per day) and mean-revert when the market clears.
+    /// `unit_cost` is the real cash cost of one produced unit: when it is
+    /// known, the price is pulled toward a cost-recovering level, so wages and
+    /// input prices genuinely pass through into output prices.
     pub fn step(&mut self, dt_days: f32) -> f32 {
+        self.step_with_cost(dt_days, 0.0)
+    }
+
+    pub fn step_with_cost(&mut self, dt_days: f32, unit_cost: f32) -> f32 {
         let dt = dt_days.clamp(0.0, 4.0);
         if dt <= 0.0 {
             return self.price;
@@ -464,16 +587,46 @@ impl PriceBook {
         let old = self.price;
         let liquidity = self.supply + self.demand + 2.0;
         let imbalance = ((self.demand - self.supply) / liquidity).clamp(-1.0, 1.0);
-        let target = (self.base_price * (1.0 + imbalance * 1.6))
-            .clamp(self.base_price * 0.25, self.base_price * 5.0);
+        let mut target = self.base_price * (1.0 + imbalance * 1.6);
+        if unit_cost.is_finite() && unit_cost > 0.0 {
+            self.unit_cost = unit_cost;
+            // A producer needs a margin over cash cost; blend the market
+            // clearing level with a cost-recovering level.
+            let cost_target = (unit_cost * 1.12).min(self.base_price * 5.0);
+            target = target * 0.65 + cost_target * 0.35;
+        }
+        target = target.clamp(self.base_price * 0.25, self.base_price * 5.0);
         let mut next = old + (target - old) * (0.30 * dt).clamp(0.0, 1.0);
         if imbalance.abs() < 0.08 {
             next += (self.base_price - next) * (0.10 * dt).min(1.0);
         }
         let max_delta = old * 0.18 * dt;
         next = old + (next - old).clamp(-max_delta, max_delta);
+        // In a clearing market, prices cannot stay far below cash cost: that
+        // would make every producer insolvent. In a glut they can, which is
+        // exactly how losses and bankruptcy emerge.
+        if self.unit_cost > 0.0 && imbalance > -0.25 {
+            next = next.max(self.unit_cost * 1.02);
+        }
         self.price = next.max(0.05);
         self.last_price = old;
+        self.inflation = (self.price - old) / old.max(1e-4) / dt;
+
+        // Shortage/glut readings are smoothed so one noisy day does not flip
+        // a whole supply chain.
+        let short_target = if self.demand > self.supply * 1.25 {
+            (1.0 - self.supply / self.demand.max(1e-4)).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let glut_target = if self.supply > self.demand * 1.25 {
+            (1.0 - self.demand / self.supply.max(1e-4)).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let blend = (0.45 * dt).clamp(0.0, 1.0);
+        self.shortage += (short_target - self.shortage) * blend;
+        self.glut += (glut_target - self.glut) * blend;
 
         let decay = (1.0 - 0.85 * dt).max(0.0);
         self.supply *= decay;
@@ -543,10 +696,20 @@ impl Market {
     }
 
     pub fn step(&mut self, dt_days: f32) -> Vec<(ItemId, f32, f32)> {
+        self.step_with_costs(dt_days, &BTreeMap::new())
+    }
+
+    /// Move every price with both market clearing and known production costs.
+    pub fn step_with_costs(
+        &mut self,
+        dt_days: f32,
+        costs: &BTreeMap<ItemId, f32>,
+    ) -> Vec<(ItemId, f32, f32)> {
         let mut moved = Vec::new();
         for (item, book) in self.books.iter_mut() {
             let before = book.price;
-            book.step(dt_days);
+            let cost = costs.get(item).copied().unwrap_or(0.0);
+            book.step_with_cost(dt_days, cost);
             if (book.price - before).abs() > 1e-4 {
                 moved.push((*item, before, book.price));
             }
@@ -653,6 +816,18 @@ pub struct Firm {
     pub arrears: Money,
     /// Last settlement's operating profit (revenue - wages - inputs), cents.
     pub profit_last: Money,
+    /// Last settlement's cash revenue, cents.
+    pub revenue_last: Money,
+    /// Last settlement's cash operating cost (gross payroll + inputs), cents.
+    pub cost_last: Money,
+    /// Fraction of labor capacity actually used in the last settlement.
+    pub capacity_used: f32,
+    /// Inputs were the binding constraint on production last period.
+    pub input_short: bool,
+    /// Consecutive loss-making settlements.
+    pub loss_streak: u16,
+    /// Set when the firm has been liquidated and removed from the market.
+    pub bankrupt: bool,
     /// Owner equity: capital + retained cash - debt, in cents.
     pub equity: Money,
     /// Set when the last debt service triggered a write-off.
@@ -689,6 +864,12 @@ impl Firm {
             loan_days_left: 0.0,
             arrears: 0,
             profit_last: 0,
+            revenue_last: 0,
+            cost_last: 0,
+            capacity_used: 0.0,
+            input_short: false,
+            loss_streak: 0,
+            bankrupt: false,
             equity: 0,
             last_default: false,
         }
@@ -823,6 +1004,12 @@ pub struct FirmSettlement {
     pub dividend: Money,
     pub interest: Money,
     pub defaulted: bool,
+    /// Batches the workforce could have run with full inputs.
+    pub capacity: f32,
+    /// Batches actually run.
+    pub batches: f32,
+    /// Inputs limited production this period.
+    pub input_short: bool,
 }
 
 
@@ -841,6 +1028,12 @@ pub struct TradeRoute {
     pub days_left: f32,
     pub trips_left: u8,
     pub active: bool,
+    /// Probability that part of the cargo is lost in transit.
+    pub risk: f32,
+    /// Import duty withheld from the payment by the destination treasury.
+    pub tariff_rate: f32,
+    /// Expected cash margin when the route was planned.
+    pub expected_margin: Money,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -852,6 +1045,26 @@ pub struct RouteReport {
     pub quantity: f32,
     pub money: Money,
     pub completed: bool,
+    /// Import duty retained by the destination treasury.
+    pub tariff: Money,
+    /// Cargo destroyed in transit.
+    pub lost: f32,
+    /// Risk roll applied to this trip.
+    pub risk: f32,
+    /// Realised margin for the importing side, in cents.
+    pub margin: Money,
+}
+
+/// Outcome of liquidating an insolvent firm.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct BankruptcyReport {
+    pub firm_id: u32,
+    pub tribe_id: u32,
+    pub debt_written_off: Money,
+    pub cash_to_creditors: Money,
+    pub inventory_liquidated: f32,
+    pub inventory_lost: f32,
+    pub workers: u16,
 }
 
 // ---------------------------------------------------------------------------
@@ -887,6 +1100,9 @@ pub struct TribeEconomyInput {
     pub trade_multiplier: f32,
     /// Cost/time multiplier applied to trade routes (lower is better).
     pub transport_cost: f32,
+    /// Village centre on the world grid, used for real route distance/risk.
+    pub center_x: f32,
+    pub center_y: f32,
 }
 
 impl Default for TribeEconomyInput {
@@ -913,6 +1129,8 @@ impl Default for TribeEconomyInput {
             telecom_coverage: 0.0,
             trade_multiplier: 1.0,
             transport_cost: 1.0,
+            center_x: 0.0,
+            center_y: 0.0,
         }
     }
 }
@@ -939,6 +1157,18 @@ pub struct TribeEconomy {
     pub tax_sales: Money,
     pub tax_tariff: Money,
     pub wages_paid: Money,
+    /// Basket price index (1.0 = long-run reference prices).
+    pub cpi: f32,
+    pub cpi_prev: f32,
+    /// Smoothed annualised basket inflation.
+    pub inflation: f32,
+    /// Average daily wage per worker in wealth units.
+    pub wage_level: f32,
+    /// Last known centre on the world grid for trade distance.
+    pub center_x: f32,
+    pub center_y: f32,
+    /// Physical cargo lost on routes ending at this tribe.
+    pub cargo_lost: f32,
     pub(crate) last_price_move: Option<(ItemId, f32, f32)>,
 }
 
@@ -952,6 +1182,8 @@ pub struct EconomyStats {
     // -- firm sector depth ---------------------------------------------------
     pub wages_paid: Money,
     pub profits: Money,
+    /// Operating losses booked by firms, in cents.
+    pub losses: Money,
     pub interest_paid: Money,
     pub credit_issued: Money,
     pub loan_defaults: u64,
@@ -959,6 +1191,17 @@ pub struct EconomyStats {
     pub public_investment: Money,
     pub income_tax: Money,
     pub profit_tax: Money,
+    // -- price, bottleneck and trade depth ----------------------------------
+    /// Settlements in which missing inputs capped production.
+    pub input_shortages: u64,
+    /// Firms liquidated after sustained losses.
+    pub bankruptcies: u64,
+    /// Import duties retained by destination treasuries.
+    pub tariffs: Money,
+    /// Physical cargo destroyed by route risk.
+    pub cargo_lost: f32,
+    /// Realised margin on completed trade routes (revenue - cost).
+    pub route_margin: Money,
 }
 
 #[derive(Clone, Debug)]
@@ -1078,6 +1321,13 @@ impl Economy {
             tax_sales: 0,
             tax_tariff: 0,
             wages_paid: 0,
+            cpi: 1.0,
+            cpi_prev: 1.0,
+            inflation: 0.0,
+            wage_level: 0.0,
+            center_x: 0.0,
+            center_y: 0.0,
+            cargo_lost: 0.0,
             last_price_move: None,
         })
     }
@@ -1089,7 +1339,9 @@ impl Economy {
     /// Mint tax receipts into a tribe treasury. Integration uses this when the
     /// household sector (being wealth) pays tax.
     pub fn credit_treasury(&mut self, tribe_id: u32, amount: Money) {
-        let amount = self.ledger.mint(AccountId::Treasury(tribe_id), amount);
+        let amount = self
+            .ledger
+            .mint_from(AccountId::Treasury(tribe_id), amount, MintSource::Tax);
         self.stats.taxes_collected += amount;
         if let Some(t) = self.tribes.get_mut(&tribe_id) {
             t.last_tax = amount;
@@ -1103,7 +1355,8 @@ impl Economy {
     }
 
     pub fn mint_households(&mut self, tribe_id: u32, amount: Money) -> Money {
-        self.ledger.mint(AccountId::Household(tribe_id), amount)
+        self.ledger
+            .mint_from(AccountId::Household(tribe_id), amount, MintSource::Household)
     }
 
     pub fn collect_income_tax(&mut self, tribe_id: u32, rate: f32) -> Money {
@@ -1129,6 +1382,124 @@ impl Economy {
             .get(&tribe_id)
             .map(|t| t.market.books.values().map(|b| b.volume).sum::<f32>())
             .unwrap_or(0.0)
+    }
+
+    /// Average daily wage per worker in wealth units, from the firms that
+    /// actually operate in this tribe.
+    pub fn average_wage_units(&self, tribe_id: u32) -> f32 {
+        let mut wages = 0.0f64;
+        let mut workers = 0u64;
+        for f in self.firms.iter().filter(|f| f.tribe_id == tribe_id) {
+            wages += f.wage as f64 * f.workers as f64;
+            workers += f.workers as u64;
+        }
+        if workers == 0 {
+            0.0
+        } else {
+            (wages / workers as f64 / 100.0) as f32
+        }
+    }
+
+    /// Cash cost of one unit for every item that a known recipe can produce:
+    /// labour at the local wage plus inputs at local market prices.
+    pub fn unit_costs(&self, tribe_id: u32) -> BTreeMap<ItemId, f32> {
+        let wage = self.average_wage_units(tribe_id);
+        let mut out: BTreeMap<ItemId, f32> = BTreeMap::new();
+        for recipe in &self.recipes {
+            let output = recipe.output_qty.max(0.01);
+            let labor = recipe.labor_days.max(0.0) * wage;
+            let inputs: f32 = recipe
+                .inputs
+                .iter()
+                .map(|(item, qty)| self.price(tribe_id, *item) * *qty)
+                .sum();
+            let unit = (labor + inputs) / output;
+            if !unit.is_finite() || unit <= 0.0 {
+                continue;
+            }
+            let entry = out.entry(recipe.output).or_insert(unit);
+            if unit < *entry {
+                *entry = unit;
+            }
+        }
+        out
+    }
+
+    /// Value-weighted basket price index against long-run reference prices.
+    pub fn basket_index(&self, tribe_id: u32) -> f32 {
+        let Some(t) = self.tribes.get(&tribe_id) else {
+            return 1.0;
+        };
+        let mut value = 0.0f64;
+        let mut reference = 0.0f64;
+        for (item, book) in &t.market.books {
+            let base = self.registry.base_price(*item).max(0.01) as f64;
+            value += book.price as f64 * base;
+            reference += base * base;
+        }
+        if reference <= 0.0 {
+            1.0
+        } else {
+            (value / reference) as f32
+        }
+    }
+
+    pub fn inflation(&self, tribe_id: u32) -> f32 {
+        self.tribes
+            .get(&tribe_id)
+            .map(|t| t.inflation)
+            .unwrap_or(0.0)
+    }
+
+    /// Items whose current market is materially short of supply. Returns
+    /// (item, price, shortage, stock) sorted by shortage, worst first.
+    pub fn shortage_report(&self, tribe_id: u32) -> Vec<(ItemId, f32, f32, f32)> {
+        let Some(t) = self.tribes.get(&tribe_id) else {
+            return Vec::new();
+        };
+        let mut rows: Vec<(ItemId, f32, f32, f32)> = t
+            .market
+            .books
+            .values()
+            .filter(|b| b.shortage > 0.10)
+            .map(|b| {
+                (
+                    b.item,
+                    b.price,
+                    b.shortage,
+                    t.market.stock.amount(b.item),
+                )
+            })
+            .collect();
+        rows.sort_by(|a, b| b.2.partial_cmp(&a.2).unwrap_or(std::cmp::Ordering::Equal));
+        rows
+    }
+
+    /// Great-circle-free distance proxy on the wrapped world grid. The economy
+    /// stores village centres, so route risk is a real function of geography.
+    fn route_distance(&self, a: u32, b: u32) -> f32 {
+        const WORLD_W: f32 = 1280.0;
+        let (Some(ta), Some(tb)) = (self.tribes.get(&a), self.tribes.get(&b)) else {
+            return 0.0;
+        };
+        let mut dx = (ta.center_x - tb.center_x).abs();
+        if dx > WORLD_W * 0.5 {
+            dx = WORLD_W - dx;
+        }
+        let dy = ta.center_y - tb.center_y;
+        (dx * dx + dy * dy).sqrt()
+    }
+
+    /// Transit risk from distance and weak transport. Blockaded pairs never
+    /// plan a route at all, so war risk is handled before this point.
+    fn route_risk(&self, from: u32, to: u32) -> f32 {
+        let distance = self.route_distance(from, to).max(0.0);
+        let transport = self
+            .tribes
+            .get(&from)
+            .map(|t| t.transport_mult.clamp(0.5, 2.0))
+            .unwrap_or(1.0);
+        ((distance / 1280.0) * 0.45 + (transport - 1.0).max(0.0) * 0.12).clamp(0.0, 0.55)
     }
 
     /// Record physical agricultural deliveries in the local market. Unlike the
@@ -1160,6 +1531,27 @@ impl Economy {
         }
         self.stats.food_grown += food_recorded;
         self.stats.goods_crafted += goods_recorded;
+    }
+
+    /// Record physical goods delivered by an inter-village caravan so the
+    /// destination market sees real supply and the origin sees the lost stock
+    /// as demand. No money is created; the caravan already moved atoms.
+    pub fn record_caravan_flow(
+        &mut self,
+        from_tribe: u32,
+        to_tribe: u32,
+        item: ItemId,
+        qty: f32,
+    ) {
+        if !qty.is_finite() || qty <= 0.0 {
+            return;
+        }
+        self.ensure_tribe(to_tribe, 0.0)
+            .market
+            .record_supply(item, qty);
+        self.ensure_tribe(from_tribe, 0.0)
+            .market
+            .record_demand(item, qty);
     }
 
     /// How far a tribe's local market price has moved above the long-run
@@ -1294,9 +1686,22 @@ impl Economy {
         item: ItemId,
         qty: f32,
     ) -> f32 {
+        self.sell_to_market_ex(tribe_id, seller, inventory, item, qty).0
+    }
+
+    /// Sell to the market and return both the units sold and the exact cents
+    /// received, so firm profit is a cash figure rather than a re-estimate.
+    pub fn sell_to_market_ex(
+        &mut self,
+        tribe_id: u32,
+        seller: AccountId,
+        inventory: &mut Inventory,
+        item: ItemId,
+        qty: f32,
+    ) -> (f32, Money) {
         let price = self.price(tribe_id, item) * 0.96;
         if price <= 0.0 {
-            return 0.0;
+            return (0.0, 0);
         }
         let treasury = AccountId::Treasury(tribe_id);
         let affordable = (self.ledger.balance(treasury) as f32 / price).max(0.0);
@@ -1306,7 +1711,7 @@ impl Economy {
             inventory.add(item, offered - sold);
         }
         if sold <= 0.0 {
-            return 0.0;
+            return (0.0, 0);
         }
         let total = money_from_units(sold * price);
         let paid = self.ledger.transfer(treasury, seller, total);
@@ -1324,7 +1729,7 @@ impl Economy {
             self.ensure_tribe(tribe_id, 0.0)
                 .market
                 .record_supply(item, sold);
-            return sold;
+            return (sold, paid);
         }
         let market = &mut self.ensure_tribe(tribe_id, 0.0).market;
         market.stock.add(item, sold);
@@ -1334,7 +1739,7 @@ impl Economy {
             book.trades += 1;
         }
         self.stats.market_volume += sold;
-        sold
+        (sold, paid)
     }
 
     pub fn buy_from_market(
@@ -1345,9 +1750,22 @@ impl Economy {
         item: ItemId,
         qty: f32,
     ) -> f32 {
+        self.buy_from_market_ex(tribe_id, buyer, inventory, item, qty).0
+    }
+
+    /// Buy from the market and return the units received and the exact cents
+    /// paid.
+    pub fn buy_from_market_ex(
+        &mut self,
+        tribe_id: u32,
+        buyer: AccountId,
+        inventory: &mut Inventory,
+        item: ItemId,
+        qty: f32,
+    ) -> (f32, Money) {
         let price = self.price(tribe_id, item) * 1.04;
         if price <= 0.0 {
-            return 0.0;
+            return (0.0, 0);
         }
         let stock = self
             .tribes
@@ -1357,14 +1775,14 @@ impl Economy {
         let affordable = (self.ledger.balance(buyer) as f32 / price).max(0.0);
         let fill = stock.min(qty.max(0.0)).min(affordable);
         if fill <= 0.0 {
-            return 0.0;
+            return (0.0, 0);
         }
         let total = money_from_units(fill * price);
         let paid = self
             .ledger
             .transfer(buyer, AccountId::Treasury(tribe_id), total);
         if paid <= 0 {
-            return 0.0;
+            return (0.0, 0);
         }
         let units = (paid as f32 / 100.0 / price).min(fill);
         let taken = self
@@ -1380,7 +1798,7 @@ impl Economy {
             book.trades += 1;
         }
         self.stats.market_volume += taken;
-        taken
+        (taken, paid)
     }
 
     // -- firms --------------------------------------------------------------
@@ -1411,7 +1829,11 @@ impl Economy {
         let id = self.next_firm_id;
         self.next_firm_id += 1;
         let capital = capital.max(0);
-        self.ledger.mint(AccountId::Firm(id), capital);
+        self.ledger.mint_from(
+            AccountId::Firm(id),
+            capital,
+            MintSource::Endowment,
+        );
         let mut firm = Firm::with_recipe(id, tribe_id, kind, recipe, workers, wage);
         firm.capital = capital;
         firm.equity = capital;
@@ -1478,7 +1900,11 @@ impl Economy {
         if amount <= 0 {
             return None;
         }
-        self.ledger.mint(AccountId::Bank(tribe_id), amount);
+        self.ledger.mint_from(
+            AccountId::Bank(tribe_id),
+            amount,
+            MintSource::Credit,
+        );
         let paid = self
             .ledger
             .transfer(AccountId::Bank(tribe_id), AccountId::Firm(firm_id), amount);
@@ -1826,22 +2252,16 @@ impl Economy {
         let household = AccountId::Household(tribe_id);
         let treasury = AccountId::Treasury(tribe_id);
 
-        // An idle firm does not hire or borrow: production needs both a
-        // solvent buyer (treasury liquidity) and at least one batch of inputs
-        // either in stock or purchasable on the local market.
+        // A firm with no buyer for its output still owes wages. If the
+        // treasury is completely dry the whole local market is dormant, so the
+        // firm stands idle rather than borrowing against certain losses.
         let treasury_liquid = self.treasury(tribe_id) >= money_from_units(1.0);
-        let inputs_available = recipe.inputs.iter().all(|(item, per)| {
-            let owned = self.firms[idx].inventory.amount(*item);
-            let market = self
-                .tribes
-                .get(&tribe_id)
-                .map(|t| t.market.stock.amount(*item))
-                .unwrap_or(0.0);
-            owned + market >= *per
-        });
-        if !treasury_liquid || !inputs_available {
+        if !treasury_liquid {
             return Some(FirmSettlement {
                 firm_id,
+                capacity: 0.0,
+                batches: 0.0,
+                input_short: false,
                 ..FirmSettlement::default()
             });
         }
@@ -1861,9 +2281,12 @@ impl Economy {
             t.last_tax = t.last_tax.saturating_add(tax_paid);
         }
 
-        // 2. Buy missing inputs at the local market price.
+        // 2. Buy missing inputs at the local market price. Capacity is what
+        // the workforce could run with full inputs; actual batches are capped
+        // by whatever inputs are really available. A missing input is a
+        // supply-chain bottleneck, not a silent zero.
         let labor = workers as f32 * productivity * dt;
-        let capacity = labor / recipe.labor_days.max(0.01);
+        let capacity = (labor / recipe.labor_days.max(0.01)).max(0.0);
         let mut inventory = self.firms[idx].inventory.clone();
         let mut input_cost = 0;
         for (item, per_batch) in recipe.inputs.clone() {
@@ -1875,30 +2298,59 @@ impl Economy {
             let buy_price = self.price(tribe_id, item) * 1.04;
             let cash_needed = money_from_units(missing * buy_price);
             self.ensure_firm_liquidity(firm_id, cash_needed);
-            let got = self.buy_from_market(tribe_id, firm_acc, &mut inventory, item, missing);
-            input_cost += money_from_units(got * buy_price);
+            let (got, paid) =
+                self.buy_from_market_ex(tribe_id, firm_acc, &mut inventory, item, missing);
+            input_cost += paid;
+            if got <= 0.0 {
+                break;
+            }
         }
+        let batches = recipe.max_batches(&inventory, labor);
+        let input_short = batches + 1e-3 < capacity;
 
         // 3. Produce.
-        let batches = recipe.max_batches(&inventory, labor);
         let produced = recipe.execute(&mut inventory, batches);
 
-        // 4. Sell output; revenue comes from the market's cash buyer.
-        let sold = self.sell_to_market(tribe_id, firm_acc, &mut inventory, recipe.output, produced);
-        let revenue = money_from_units(sold * self.price(tribe_id, recipe.output) * 0.96);
+        // 4. Sell output; revenue comes from the market's cash buyer. The
+        // exact cents received are returned, not re-estimated from the price.
+        let (sold, revenue) =
+            self.sell_to_market_ex(tribe_id, firm_acc, &mut inventory, recipe.output, produced);
 
-        // 5. Book the operating result.
-        let gross_profit = revenue - input_cost - wages_paid.max(0);
+        // 5. Book the operating result. Gross payroll (net wages + withheld
+        // tax) is a real cost to the firm.
+        let payroll_paid = wages_paid.max(0).saturating_add(tax_paid.max(0));
+        let gross_profit = revenue - input_cost - payroll_paid;
         let cash = self.firm_cash(firm_id);
+        let utilization = if capacity > 1e-4 {
+            (batches / capacity).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
         {
             let f = &mut self.firms[idx];
             f.inventory = inventory;
             f.profit_last = gross_profit;
+            f.revenue_last = revenue;
+            f.cost_last = input_cost.saturating_add(payroll_paid);
+            f.capacity_used = utilization;
+            f.input_short = input_short;
+            if gross_profit < 0 {
+                f.loss_streak = f.loss_streak.saturating_add(1);
+            } else {
+                f.loss_streak = 0;
+            }
             f.output_sold += sold;
             f.equity = f.capital + cash - f.debt;
         }
         self.stats.wages_paid = self.stats.wages_paid.saturating_add(wages_paid.max(0));
-        self.stats.profits = self.stats.profits.saturating_add(gross_profit.max(0));
+        if gross_profit >= 0 {
+            self.stats.profits = self.stats.profits.saturating_add(gross_profit);
+        } else {
+            self.stats.losses = self.stats.losses.saturating_add(-gross_profit);
+        }
+        if input_short {
+            self.stats.input_shortages = self.stats.input_shortages.saturating_add(1);
+        }
         self.stats.chain_output += produced;
         self.stats.goods_crafted += produced;
         {
@@ -1926,7 +2378,101 @@ impl Economy {
             dividend,
             interest: debt.interest_paid,
             defaulted: debt.defaulted,
+            capacity,
+            batches,
+            input_short,
         })
+    }
+
+    /// Liquidate a firm that cannot pay its workers or service its debts.
+    /// Inventory is sold to the local market, cash goes to the bank up to the
+    /// outstanding principal, the rest is written off, and any residual cash
+    /// returns to the owner. Nothing is minted in the process.
+    pub fn bankrupt_firm(&mut self, firm_id: u32) -> Option<BankruptcyReport> {
+        let idx = self.firm_index(firm_id)?;
+        let tribe_id = self.firms[idx].tribe_id;
+        let firm_acc = AccountId::Firm(firm_id);
+        let bank = AccountId::Bank(tribe_id);
+        self.ledger.open(bank);
+
+        // 1. Realise inventory at the market's bid. Cargo the market cannot
+        // pay for is physically lost.
+        let mut inventory = self.firms[idx].inventory.clone();
+        let items: Vec<(ItemId, f32)> = inventory.iter().collect();
+        let mut liquidated = 0.0;
+        let mut lost = 0.0;
+        for (item, qty) in items {
+            let (sold, _) = self.sell_to_market_ex(tribe_id, firm_acc, &mut inventory, item, qty);
+            liquidated += sold;
+            lost += (qty - sold).max(0.0);
+        }
+
+        // 2. Creditors first.
+        let debt = self.firms[idx].debt.max(0);
+        let cash = self.firm_cash(firm_id).max(0);
+        let to_bank = cash.min(debt);
+        let paid = self.ledger.transfer(firm_acc, bank, to_bank);
+        let written = debt.saturating_sub(paid);
+
+        // 3. Residual equity returns to the owner; the firm account is closed
+        // at zero.
+        let residual = self.firm_cash(firm_id).max(0);
+        if residual > 0 {
+            let owner = self.firms[idx].owner.account();
+            self.ledger.transfer(firm_acc, owner, residual);
+        }
+
+        {
+            let f = &mut self.firms[idx];
+            f.debt = 0;
+            f.arrears = 0;
+            f.loan_days_left = 0.0;
+            f.bankrupt = true;
+            f.last_default = written > 0;
+            f.inventory = Inventory::new(f.inventory.capacity);
+            f.equity = 0;
+        }
+        if written > 0 {
+            let credit = &mut self.ensure_tribe(tribe_id, 0.0).credit;
+            credit.observe_default(written);
+            credit.lending_rate = (credit.lending_rate + 0.04).clamp(0.01, 0.75);
+            self.stats.loan_defaults = self.stats.loan_defaults.saturating_add(1);
+        }
+        self.stats.bankruptcies = self.stats.bankruptcies.saturating_add(1);
+        let workers = self.firms[idx].workers;
+        let report = BankruptcyReport {
+            firm_id,
+            tribe_id,
+            debt_written_off: written,
+            cash_to_creditors: paid,
+            inventory_liquidated: liquidated,
+            inventory_lost: lost,
+            workers,
+        };
+        self.firms.remove(idx);
+        Some(report)
+    }
+
+    /// Fail firms with sustained losses, no liquidity and no realistic path to
+    /// solvency. Called once per tribe after settlement.
+    pub fn process_bankruptcies(&mut self, tribe_id: u32) -> Vec<BankruptcyReport> {
+        let mut doomed: Vec<u32> = self
+            .firms
+            .iter()
+            .filter(|f| f.tribe_id == tribe_id && !f.bankrupt)
+            .filter(|f| {
+                let cash = self.ledger.balance(AccountId::Firm(f.id)).max(0);
+                let payroll = f.payroll(1.0);
+                (f.loss_streak >= 4 && f.equity < 0)
+                    || (f.loss_streak >= 8 && cash < payroll && f.equity < payroll)
+            })
+            .map(|f| f.id)
+            .collect();
+        doomed.sort_unstable();
+        doomed
+            .into_iter()
+            .filter_map(|id| self.bankrupt_firm(id))
+            .collect()
     }
 
     /// Settle every firm in a tribe, in id order.
@@ -2028,6 +2574,15 @@ impl Economy {
         }
         let quantity = available.min(8.0);
         let unit_price = (from_price + to_price) * 0.5;
+        let tariff_rate = self.tax_policy.tariff_rate.clamp(0.0, 0.5);
+        // The importing side buys at the mid price and can resell at the local
+        // bid after paying the duty; refuse routes whose margin is negative.
+        let expected_margin = money_from_units(
+            quantity * (to_price * 0.96 - unit_price) - quantity * unit_price * tariff_rate,
+        );
+        if expected_margin <= 0 {
+            return None;
+        }
         if self.treasury(to_tribe) < money_from_units(quantity * unit_price) {
             return None;
         }
@@ -2038,6 +2593,7 @@ impl Economy {
             .get(&from_tribe)
             .map(|t| t.transport_mult.clamp(0.5, 2.0))
             .unwrap_or(1.0);
+        let risk = self.route_risk(from_tribe, to_tribe);
         self.routes.push(TradeRoute {
             id,
             from_tribe,
@@ -2048,6 +2604,9 @@ impl Economy {
             days_left: 8.0 * transport,
             trips_left: 1,
             active: true,
+            risk,
+            tariff_rate,
+            expected_margin,
         });
         Some(id)
     }
@@ -2057,38 +2616,62 @@ impl Economy {
         if !route.active {
             return None;
         }
-        let cost = money_from_units(route.quantity * route.unit_price);
-        let treasury_to = AccountId::Treasury(route.to_tribe);
-        let treasury_from = AccountId::Treasury(route.from_tribe);
-        if self.ledger.balance(treasury_to) < cost {
-            return None;
-        }
+        // Risk is a real roll: a lost fraction of the cargo never arrives and
+        // is destroyed. No goods and no payment are invented to cover it.
+        let roll = self.rng.gen::<f32>();
+        let lost_fraction = if roll < route.risk {
+            0.35 + self.rng.gen::<f32>() * 0.50
+        } else {
+            0.0
+        };
         let available = self
             .tribes
             .get(&route.from_tribe)?
             .market
             .stock
             .amount(route.item);
-        let qty = available.min(route.quantity);
-        if qty <= 0.0 {
+        let loaded = available.min(route.quantity);
+        if loaded <= 0.0 {
             return None;
         }
-        let actual_cost = money_from_units(qty * route.unit_price);
-        if self
-            .ledger
-            .transfer(treasury_to, treasury_from, actual_cost)
-            != actual_cost
-        {
+        let delivered = loaded * (1.0 - lost_fraction);
+        let lost = loaded - delivered;
+        let gross = money_from_units(delivered * route.unit_price);
+        let tariff = ((gross as f64) * route.tariff_rate as f64).round() as Money;
+        let net = gross.saturating_sub(tariff);
+        let treasury_to = AccountId::Treasury(route.to_tribe);
+        let treasury_from = AccountId::Treasury(route.from_tribe);
+        if net > 0 && self.ledger.balance(treasury_to) < net {
             return None;
         }
+        if net > 0 && self.ledger.transfer(treasury_to, treasury_from, net) != net {
+            return None;
+        }
+
         let source_market = &mut self.ensure_tribe(route.from_tribe, 0.0).market;
-        source_market.stock.take(route.item, qty);
-        source_market.record_supply(route.item, qty);
+        source_market.stock.take(route.item, loaded);
+        source_market.record_demand(route.item, loaded);
         let dest_market = &mut self.ensure_tribe(route.to_tribe, 0.0).market;
-        dest_market.stock.add(route.item, qty);
-        dest_market.record_demand(route.item, qty);
+        if delivered > 0.0 {
+            dest_market.stock.add(route.item, delivered);
+            dest_market.record_supply(route.item, delivered);
+        }
+        if tariff > 0 {
+            let t = self.ensure_tribe(route.to_tribe, 0.0);
+            t.tax_tariff = t.tax_tariff.saturating_add(tariff);
+            t.last_tax = t.last_tax.saturating_add(tariff);
+            self.stats.taxes_collected = self.stats.taxes_collected.saturating_add(tariff);
+            self.stats.tariffs = self.stats.tariffs.saturating_add(tariff);
+        }
         self.stats.route_trades += 1;
-        self.stats.market_volume += qty;
+        self.stats.market_volume += delivered;
+        self.stats.cargo_lost += lost;
+        if lost > 0.0 {
+            self.ensure_tribe(route.to_tribe, 0.0).cargo_lost += lost;
+        }
+        let local_bid = self.price(route.to_tribe, route.item) * 0.96;
+        let margin = money_from_units(delivered * local_bid) - net;
+        self.stats.route_margin = self.stats.route_margin.saturating_add(margin);
 
         if let Some(r) = self.routes.get_mut(route_index) {
             r.trips_left = r.trips_left.saturating_sub(1);
@@ -2101,9 +2684,13 @@ impl Economy {
             from_tribe: route.from_tribe,
             to_tribe: route.to_tribe,
             item: route.item,
-            quantity: qty,
-            money: actual_cost,
+            quantity: delivered,
+            money: net,
             completed: true,
+            tariff,
+            lost,
+            risk: route.risk,
+            margin,
         })
     }
 
@@ -2157,6 +2744,8 @@ impl Economy {
                 input.food_stock / (input.population.max(1) as f32 * 0.07 * 30.0 + 1.0);
             t.food_security = t.food_security.clamp(0.0, 3.0);
             t.transport_mult = input.transport_cost.clamp(0.5, 2.0);
+            t.center_x = input.center_x;
+            t.center_y = input.center_y;
         }
 
         for input in inputs {
@@ -2245,9 +2834,13 @@ impl Economy {
             let settlements = self.settle_tribe_firms(input.tribe_id, dt);
             let mut defaulted = 0u32;
             let mut output = 0.0f32;
+            let mut blocked = 0u32;
             for s in &settlements {
                 if s.defaulted {
                     defaulted += 1;
+                }
+                if s.input_short {
+                    blocked += 1;
                 }
                 output += s.produced;
             }
@@ -2258,10 +2851,28 @@ impl Economy {
                     self.credit_report(input.tribe_id).defaults
                 ));
             }
+            if blocked > 0 {
+                events.push(format!(
+                    "{} firms ran short of inputs; production was capped",
+                    blocked
+                ));
+            }
             if output >= 25.0 {
                 events.push(format!(
                     "{} workshops processed {:.0} units through supply chains",
                     input.tribe_id, output
+                ));
+            }
+            // Sustained losses and no liquidity end in liquidation, not an
+            // ever-growing loan.
+            let failures = self.process_bankruptcies(input.tribe_id);
+            for b in failures {
+                events.push(format!(
+                    "Firm {} bankrupt: {:.0} units liquidated, {:.1} wealth written off, {} workers idle",
+                    b.firm_id,
+                    b.inventory_liquidated,
+                    money_to_units(b.debt_written_off),
+                    b.workers
                 ));
             }
         }
@@ -2269,13 +2880,51 @@ impl Economy {
             self.run_public_works(input.tribe_id, dt);
         }
 
+        // Wages observed by the market, and the resulting cost of one unit of
+        // each recipe output. Prices then respond to both supply/demand and
+        // real production costs.
+        for input in inputs {
+            let wage_level = self.average_wage_units(input.tribe_id);
+            if let Some(t) = self.tribes.get_mut(&input.tribe_id) {
+                t.wage_level = wage_level;
+            }
+        }
+        let costs: BTreeMap<u32, BTreeMap<ItemId, f32>> = inputs
+            .iter()
+            .map(|input| (input.tribe_id, self.unit_costs(input.tribe_id)))
+            .collect();
+
         for t in self.tribes.values_mut() {
-            let moved = t.market.step(dt);
+            let empty = BTreeMap::new();
+            let unit_costs = costs.get(&t.tribe_id).unwrap_or(&empty);
+            let moved = t.market.step_with_costs(dt, unit_costs);
             for (item, before, after) in moved {
                 if after > before * 1.12 || after < before * 0.88 {
                     t.last_price_move = Some((item, before, after));
                 }
             }
+            // Basket index and annualised inflation from the prices that were
+            // actually charged, not from an authored trend.
+            let cpi = {
+                let mut value = 0.0f64;
+                let mut reference = 0.0f64;
+                for (item, book) in &t.market.books {
+                    let base = self.registry.base_price(*item).max(0.01) as f64;
+                    value += book.price as f64 * base;
+                    reference += base * base;
+                }
+                if reference > 0.0 {
+                    (value / reference) as f32
+                } else {
+                    1.0
+                }
+            };
+            let prev = if t.cpi > 0.0 { t.cpi } else { 1.0 };
+            t.cpi_prev = prev;
+            t.cpi = cpi;
+            let instant = ((cpi / prev) - 1.0) * (365.0 / dt);
+            let damped = instant.clamp(-0.95, 9.0);
+            t.inflation = (t.inflation * 0.7 + damped * 0.3).clamp(-0.95, 9.0);
         }
         for t in self.tribes.values() {
             if let Some((item, before, after)) = t.last_price_move {
@@ -2298,13 +2947,22 @@ impl Economy {
 
         let reports = self.step_routes(dt);
         for r in reports {
+            if r.lost > 0.0 {
+                events.push(format!(
+                    "Caravan lost {:.0} {} in transit (risk {:.0}%)",
+                    r.lost,
+                    self.registry.get(r.item).name,
+                    r.risk * 100.0
+                ));
+            }
             events.push(format!(
-                "Trade route {} -> {}: {:.0} {} for {:.1} wealth",
+                "Trade route {} -> {}: {:.0} {} for {:.1} wealth, tariff {:.2}",
                 r.from_tribe,
                 r.to_tribe,
                 r.quantity,
                 self.registry.get(r.item).name,
-                money_to_units(r.money)
+                money_to_units(r.money),
+                money_to_units(r.tariff)
             ));
         }
 
@@ -2362,7 +3020,7 @@ impl Economy {
         for e in &events {
             self.push_log(year, e.clone());
         }
-        debug_assert!(self.ledger.check(), "economy ledger invariant broken");
+        debug_assert!(self.ledger.audit(), "economy ledger audit failed");
         events
     }
 }
@@ -2867,5 +3525,310 @@ mod tests {
         let credit = economy.credit_report(1);
         assert_eq!(credit.credit_issued, 500);
         assert!(credit.lending_rate >= credit.base_rate);
+    }
+
+    // -- dynamic prices, costs and inflation --------------------------------
+
+    #[test]
+    fn production_cost_is_passed_through_into_prices() {
+        let mut book = PriceBook::new(ITEM_GOODS, 2.6);
+        let start = book.price;
+        for _ in 0..12 {
+            book.record_supply(5.0);
+            book.record_demand(5.0);
+            book.step_with_cost(1.0, 3.8);
+        }
+        assert!(
+            book.price > start * 1.05,
+            "cost push should raise price: {} -> {}",
+            start,
+            book.price
+        );
+        assert_eq!(book.unit_cost, 3.8);
+        assert!(book.inflation > 0.0 || book.price > start);
+    }
+
+    #[test]
+    fn unit_costs_reflect_local_wages_and_input_prices() {
+        let mut economy = Economy::new(59);
+        economy.ensure_tribe(1, 0.1);
+        economy.found_firm(1, FirmKind::Workshop, 4, 200, 2_000);
+        let costs = economy.unit_costs(1);
+        let goods = costs.get(&ITEM_GOODS).copied().expect("goods cost");
+        // Craft goods: 1 labour day * 2.0 wage + 2 wood * 0.8 + 1 ore * 1.4,
+        // divided by 3 output units.
+        let expected = (1.0 * 2.0 + 2.0 * 0.8 + 1.4) / 3.0;
+        assert!(
+            (goods - expected).abs() < 0.05,
+            "expected {:.3}, got {:.3}",
+            expected,
+            goods
+        );
+        assert!(goods < economy.registry.base_price(ITEM_GOODS));
+    }
+
+    #[test]
+    fn shortages_raise_prices_and_the_basket_index() {
+        let mut economy = Economy::new(61);
+        let input = TribeEconomyInput {
+            tribe_id: 1,
+            population: 300,
+            era: 1,
+            markets: 0,
+            farms: 0,
+            food_stock: 0.0,
+            agri_food_supply: 0.0,
+            ..TribeEconomyInput::default()
+        };
+        let before = economy.tribes.get(&1).map(|t| t.cpi).unwrap_or(1.0);
+        for _ in 0..8 {
+            economy.step(std::slice::from_ref(&input), 2.0, 1.0);
+        }
+        let te = economy.tribes.get(&1).unwrap();
+        assert!(te.cpi > before, "basket must inflate: {} -> {}", before, te.cpi);
+        assert!(te.inflation > 0.0, "annualised inflation must be positive");
+        let food = te.market.book(ITEM_FOOD).unwrap();
+        assert!(food.price > food.base_price, "food must clear above reference");
+        let report = economy.shortage_report(1);
+        assert!(
+            report.iter().any(|(item, _, _, _)| *item == ITEM_FOOD),
+            "food shortage must be reported: {:?}",
+            report
+        );
+        assert!(economy.ledger.audit());
+    }
+
+    #[test]
+    fn full_economy_step_conserves_money_and_attributes_every_mint() {
+        let mut economy = Economy::new(67);
+        let inputs = vec![
+            TribeEconomyInput {
+                tribe_id: 1,
+                population: 140,
+                era: 2,
+                farms: 4,
+                workshops: 2,
+                markets: 1,
+                food_stock: 90.0,
+                wood_stock: 90.0,
+                ore_stock: 90.0,
+                goods_stock: 40.0,
+                center_x: 200.0,
+                center_y: 300.0,
+                ..TribeEconomyInput::default()
+            },
+            TribeEconomyInput {
+                tribe_id: 2,
+                population: 90,
+                era: 2,
+                workshops: 1,
+                markets: 1,
+                food_stock: 20.0,
+                wood_stock: 9.0,
+                ore_stock: 9.0,
+                goods_stock: 3.0,
+                center_x: 900.0,
+                center_y: 320.0,
+                ..TribeEconomyInput::default()
+            },
+        ];
+        for id in [1, 2] {
+            economy.ledger.mint_from(
+                AccountId::Treasury(id),
+                50_000,
+                MintSource::Tax,
+            );
+            economy.ensure_tribe(id, 0.15);
+            economy.ensure_tribe(id, 0.15).market.stock.add(ITEM_FOOD, 50.0);
+            economy.ensure_tribe(id, 0.15).market.stock.add(ITEM_GOODS, 25.0);
+            economy.ensure_tribe(id, 0.15).market.stock.add(ITEM_WOOD, 50.0);
+            economy.ensure_tribe(id, 0.15).market.stock.add(ITEM_ORE, 50.0);
+        }
+        for _ in 0..20 {
+            economy.step(&inputs, 2.0, 5.0);
+            assert!(economy.ledger.audit(), "ledger audit failed mid-run");
+            assert_eq!(economy.ledger.total(), economy.ledger.issued());
+            assert_eq!(
+                economy.ledger.sources().map(|(_, v)| v).sum::<Money>(),
+                economy.ledger.minted()
+            );
+        }
+        assert!(
+            economy.stats.chain_output > 0.0 || economy.stats.bankruptcies > 0,
+            "the production chain should actually run"
+        );
+    }
+
+    #[test]
+    fn insolvent_firm_bankrupts_and_inventory_is_liquidated() {
+        let mut economy = Economy::new(71);
+        economy.ensure_tribe(1, 0.1);
+        economy.ledger.mint_from(AccountId::Treasury(1), 100_000, MintSource::Tax);
+        let firm = economy.found_firm(1, FirmKind::Workshop, 3, 400, 200);
+        // No wood or ore reaches the market, so the workshop only pays wages.
+        for _ in 0..12 {
+            economy.settle_firm(firm, 1.0);
+            economy.process_bankruptcies(1);
+        }
+        assert!(
+            economy.firms.iter().all(|f| f.id != firm),
+            "insolvent firm must exit"
+        );
+        assert!(economy.stats.bankruptcies >= 1);
+        assert!(economy.stats.losses > 0);
+        assert!(economy.ledger.audit());
+        assert_eq!(economy.ledger.total(), economy.ledger.issued());
+    }
+
+    #[test]
+    fn missing_inputs_are_reported_as_a_supply_chain_bottleneck() {
+        let mut economy = Economy::new(73);
+        economy.ensure_tribe(1, 0.1);
+        economy.ledger.mint_from(AccountId::Treasury(1), 20_000, MintSource::Tax);
+        let firm = economy.found_firm(1, FirmKind::Workshop, 2, 100, 2_000);
+        let settlement = economy.settle_firm(firm, 1.0).expect("settles");
+        assert_eq!(settlement.produced, 0.0);
+        assert!(settlement.input_short);
+        assert!(settlement.capacity > 0.0);
+        assert_eq!(settlement.batches, 0.0);
+        assert!(economy.firms[0].input_short);
+        assert_eq!(economy.stats.input_shortages, 1);
+        assert!(economy.ledger.audit());
+    }
+
+    // -- route risk, tariffs and determinism --------------------------------
+
+    fn price_gap(economy: &mut Economy, cheap: u32, dear: u32) {
+        for _ in 0..5 {
+            let a = economy.ensure_tribe(cheap, 0.1);
+            a.market.record_supply(ITEM_GOODS, 40.0);
+            a.market.record_demand(ITEM_GOODS, 4.0);
+            a.market.step(1.0);
+            let b = economy.ensure_tribe(dear, 0.1);
+            b.market.record_supply(ITEM_GOODS, 2.0);
+            b.market.record_demand(ITEM_GOODS, 40.0);
+            b.market.step(1.0);
+        }
+        economy.ensure_tribe(cheap, 0.1).market.stock.add(ITEM_GOODS, 10.0);
+    }
+
+    #[test]
+    fn route_risk_destroys_cargo_but_never_creates_money() {
+        let mut economy = Economy::new(79);
+        economy.ensure_tribe(1, 0.1);
+        economy.ensure_tribe(2, 0.1);
+        economy.ledger.mint_from(AccountId::Treasury(1), 20_000, MintSource::Tax);
+        economy.ledger.mint_from(AccountId::Treasury(2), 20_000, MintSource::Tax);
+        economy.ensure_tribe(1, 0.1).center_x = 100.0;
+        economy.ensure_tribe(2, 0.1).center_x = 1_100.0;
+        price_gap(&mut economy, 1, 2);
+        let id = economy.plan_route(1, 2, ITEM_GOODS).expect("route");
+        let idx = economy.routes.iter().position(|r| r.id == id).unwrap();
+        assert!(economy.routes[idx].risk > 0.0, "distance must create risk");
+        economy.routes[idx].risk = 1.0;
+        let supply_before = economy.ledger.total();
+        let dest_before = economy.ensure_tribe(2, 0.1).market.stock.amount(ITEM_GOODS);
+        let report = economy.execute_route(idx).expect("route executes");
+        assert!(report.lost > 0.0, "risky trip must lose cargo");
+        assert!(report.quantity < 8.0);
+        let dest_after = economy.ensure_tribe(2, 0.1).market.stock.amount(ITEM_GOODS);
+        assert!((dest_after - dest_before - report.quantity).abs() < 1e-3);
+        assert_eq!(economy.ledger.total(), supply_before);
+        assert!(economy.ledger.audit());
+        assert!(economy.stats.cargo_lost > 0.0);
+    }
+
+    #[test]
+    fn route_tariff_is_collected_by_the_importing_treasury() {
+        let mut economy = Economy::new(83);
+        economy.ensure_tribe(1, 0.1);
+        economy.ensure_tribe(2, 0.1);
+        economy.ledger.mint_from(AccountId::Treasury(1), 20_000, MintSource::Tax);
+        economy.ledger.mint_from(AccountId::Treasury(2), 20_000, MintSource::Tax);
+        price_gap(&mut economy, 1, 2);
+        let id = economy.plan_route(1, 2, ITEM_GOODS).expect("route");
+        let idx = economy.routes.iter().position(|r| r.id == id).unwrap();
+        economy.routes[idx].risk = 0.0;
+        assert!(economy.routes[idx].expected_margin > 0);
+        let tariff_before = economy.tribes[&2].tax_tariff;
+        let report = economy.execute_route(idx).expect("route executes");
+        assert!(report.tariff > 0, "a positive tariff must be charged");
+        assert_eq!(report.lost, 0.0);
+        assert_eq!(
+            economy.tribes[&2].tax_tariff - tariff_before,
+            report.tariff
+        );
+        assert_eq!(economy.stats.tariffs, report.tariff);
+        assert_eq!(economy.ledger.total(), economy.ledger.issued());
+        assert!(economy.ledger.audit());
+    }
+
+    #[test]
+    fn economy_step_is_deterministic_for_the_same_seed_and_inputs() {
+        let inputs = vec![
+            TribeEconomyInput {
+                tribe_id: 1,
+                population: 120,
+                era: 2,
+                farms: 3,
+                workshops: 2,
+                markets: 1,
+                food_stock: 60.0,
+                wood_stock: 40.0,
+                ore_stock: 40.0,
+                goods_stock: 20.0,
+                center_x: 300.0,
+                center_y: 400.0,
+                ..TribeEconomyInput::default()
+            },
+            TribeEconomyInput {
+                tribe_id: 2,
+                population: 80,
+                era: 1,
+                workshops: 1,
+                markets: 1,
+                food_stock: 10.0,
+                wood_stock: 8.0,
+                ore_stock: 6.0,
+                goods_stock: 2.0,
+                center_x: 800.0,
+                center_y: 420.0,
+                ..TribeEconomyInput::default()
+            },
+        ];
+        let run = || {
+            let mut economy = Economy::new(97);
+            for id in [1, 2] {
+                economy.ledger.mint_from(
+                    AccountId::Treasury(id),
+                    30_000,
+                    MintSource::Tax,
+                );
+                economy.ensure_tribe(id, 0.1);
+                economy.ensure_tribe(id, 0.1).market.stock.add(ITEM_GOODS, 15.0);
+            }
+            for _ in 0..15 {
+                economy.step(&inputs, 2.0, 9.0);
+            }
+            let prices: Vec<f32> = economy
+                .tribes
+                .values()
+                .flat_map(|t| t.market.books.values().map(|b| b.price).collect::<Vec<_>>())
+                .collect();
+            (
+                prices,
+                economy.tribes[&1].cpi,
+                economy.ledger.total(),
+                economy.firms.len(),
+                economy.routes.len(),
+            )
+        };
+        let a = run();
+        let b = run();
+        assert_eq!(a.0, b.0, "prices must be deterministic");
+        assert_eq!(a.1, b.1);
+        assert_eq!(a.2, b.2);
+        assert_eq!(a.3, b.3);
+        assert_eq!(a.4, b.4);
     }
 }
