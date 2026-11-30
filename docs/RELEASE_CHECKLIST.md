@@ -1,8 +1,9 @@
 # Release checklist
 
-Pre-tag verification for Genesis 2D `0.1.0` on Windows. Run every item from the repository root in
-a clean worktree. This checklist is a gate, not a claim that the gate has already passed: the last
-published audit in `docs/CURRENT_GAPS.md` records a failing full-suite run on an earlier commit.
+Pre-tag verification for Genesis 2D `1.0.0` on Windows. Run every item from the repository root in
+a clean worktree. This checklist is a gate, not a claim that every item has already passed on every
+machine: record the machine and results you actually observe. The current honest gaps and their
+evidence are in [`CURRENT_GAPS.md`](CURRENT_GAPS.md).
 
 ## 1. Worktree and static checks
 
@@ -10,7 +11,7 @@ published audit in `docs/CURRENT_GAPS.md` records a failing full-suite run on an
 - [ ] Working tree is clean except for the intended documentation/release changes.
 - [ ] `cargo check --release --locked` succeeds.
 - [ ] `cargo fmt --all -- --check` is reviewed. Formatting is advisory in CI and does not block.
-- [ ] `Cargo.toml` version is the intended release version (`0.1.0` unless bumped deliberately).
+- [ ] `Cargo.toml` version is the intended release version (`1.0.0`).
 - [ ] `README.md`, `CHANGELOG.md`, `docs/CONTROLS.md` and this checklist describe the same version,
       save format and known gaps.
 
@@ -181,13 +182,16 @@ published audit in `docs/CURRENT_GAPS.md` records a failing full-suite run on an
 - [ ] Create the zip with a versioned name, for example:
 
   ```powershell
-  Compress-Archive -Path .\dist\genesis2d-0.1.0\* -DestinationPath .\dist\genesis2d-0.1.0-win64.zip
+  powershell -ExecutionPolicy Bypass -File scripts\package_windows.ps1
   ```
 
-- [ ] **Installer:** no installer script is present in this tree. The roadmap lists installer work,
-      and a parallel task may add it. If it has landed, build the installer from that script and
-      test install, launch, uninstall and save-directory creation. If it has not landed, ship the
-      zip and state that the installer is not part of this release.
+  The script writes `dist\Genesis2D-1.0.0-win64.zip`, and
+  `dist\Genesis2D-1.0.0-win64-setup.exe` plus `dist\SHA256SUMS.txt` when Inno Setup 6 is installed.
+  It reads the version from `Cargo.toml`.
+
+- [ ] **Installer:** `installer\genesis2d.iss` and `scripts\package_windows.ps1` are present.
+      Build the installer, then test install, launch, uninstall and save-directory creation. The
+      fallback version in the `.iss` file must match `Cargo.toml` (`1.0.0`).
 - [ ] Extract the zip to a clean directory on a machine without the repository and repeat the menu,
       new-world and save/load smoke tests.
 - [ ] Generate checksums for the zip/installer and publish them with the release notes.
@@ -196,16 +200,16 @@ published audit in `docs/CURRENT_GAPS.md` records a failing full-suite run on an
 
 - [ ] Update `CHANGELOG.md` with the final measured results and any last fixes.
 - [ ] Confirm the known-gaps section in `README.md` still matches reality (3 missing hats, sample
-      PNG import, no guaranteed 60 FPS, no installer in this tree unless one landed).
+      PNG import, no guaranteed 60 FPS, procedural-only audio, installer present and unsigned).
 - [ ] Create an annotated tag only after sections 1-7 pass:
 
   ```powershell
-  git tag -a v0.1.0 -m "Genesis 2D 0.1.0"
+  git tag -a v1.0.0 -m "Genesis 2D 1.0.0"
   ```
 
-- [ ] Release notes should summarize: Batch 17 language/schools/curiosity, Batch 18 space/
-      terraforming/shipyards, save format v18 (v17 terraforming, v15 packing), the 10k/2,500
-      performance results and the honest limitations.
+- [ ] Release notes live in `docs/RELEASE_NOTES_1.0.md`; confirm they summarize the headline
+      systems, install paths, save format v18 (reads v1-v18), the 10k/2,500 performance results and
+      the honest limitations (procedural-only audio, no 60 FPS guarantee, procedural/pack import).
 - [ ] Attach the zip/installer, checksums and any captured screenshots.
 - [ ] Push the branch and tag only after the release owner approves. This worktree is not pushed as
       part of documentation preparation.

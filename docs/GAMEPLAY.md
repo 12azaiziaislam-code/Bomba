@@ -5,7 +5,7 @@ seed, set a population ceiling and a warp speed, then watch a neural civilisatio
 from stone tools to orbit. Your tools are inspection, time control, map layers and a small set of
 sandbox interventions.
 
-This guide describes the current UI and rules at version `0.1.0`.
+This guide describes the current UI and rules at version `1.0.0`.
 
 ## Starting a world
 

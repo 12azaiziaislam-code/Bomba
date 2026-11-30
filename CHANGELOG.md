@@ -1,8 +1,28 @@
 # Changelog
 
 Reverse-chronological notes for the recent development batches. Entries describe what is present in
-this tree and cite measured values where they exist; they are not a promise of future work. The
-project version remains `0.1.0` and has no release tag yet.
+this tree and cite measured values where they exist; they are not a promise of future work.
+`1.0.0` is the first stable, versioned release.
+
+## 1.0.0 - first stable release (2026-11-30)
+
+- Version bumped from `0.1.0` to `1.0.0`. No gameplay rules or save-format bytes changed in this
+  release; the world writer remains **v18** and the reader accepts **v1-v18**.
+- Added [`docs/RELEASE_NOTES_1.0.md`](docs/RELEASE_NOTES_1.0.md): what the game is, headline
+  systems, portable-zip and installer instructions, save compatibility, measured performance,
+  known limitations, license and credits.
+- The packaging scripts read the version from `Cargo.toml` and pass it to Inno Setup; the installer
+  fallback is now `1.0.0` and the output name is `Genesis2D-1.0.0-win64-setup.exe`.
+- README and the release checklist now describe the 1.0 tree: installer present, save v18,
+  99.97% design coverage, and the measured 2,500-citizen and 10k-total performance figures.
+- Procedural audio is present and on by default: seven runtime-synthesised cues plus optional
+  ambient wind/birds, with volume/mute controls. No sound files are shipped and the game falls
+  back to silence when no output device exists.
+- [`docs/CURRENT_GAPS.md`](docs/CURRENT_GAPS.md) rewritten for 1.0 with current evidence: 60 FPS
+  not guaranteed, procedural/pack-based external import, minimal synthesized-only audio, and three
+  intentionally bare hat slots.
+- Verification for this release: `cargo check --release`, the release test subset and
+  `cargo build --release` all pass; the built executable reports version `1.0.0`.
 
 ## Batch 18 - space, terraforming and shipyards (2026-11-30)
 

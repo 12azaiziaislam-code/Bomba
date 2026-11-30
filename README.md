@@ -2,16 +2,26 @@
 
 **A living-world simulation of neural citizens, invented language and emergent civilisation.**
 
+[![Version](https://img.shields.io/badge/version-1.0.0-blue)](CHANGELOG.md)
+[![Save format](https://img.shields.io/badge/save%20format-v18-informational)](docs/RELEASE_NOTES_1.0.md#save-compatibility-v1-to-v18)
+[![License: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
+[![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20Linux-lightgrey)](docs/INSTALL.md)
+[![CI](https://github.com/12azaiziaislam-code/Bomba/actions/workflows/ci.yml/badge.svg)](https://github.com/12azaiziaislam-code/Bomba/actions/workflows/ci.yml)
+
 Genesis 2D is a native 2D simulation sandbox written in Rust with `egui`/`eframe`. It is not a
 scripted strategy campaign: a procedural Earth, its wildlife and a population of neural-network
 citizens are simulated continuously. Villages form, languages drift, institutions rise and fall,
 economies trade, wars break out, and, after a long technological climb, civilisations reach orbit
 and settle other worlds.
 
-The project is a research-grade sandbox at version `0.1.0`. Simulation rules and save formats are
-still evolving; back up interesting `world.bin` checkpoints before updating. This README describes
-the current release tree and prefers measured numbers over promises. Where a target is not met, it
-says so.
+The project is at version `1.0.0`, its first stable release. Save formats are versioned (the current
+world writer is v18 and reads v1-v18); back up interesting `world.bin` checkpoints before updating.
+This README describes the release tree and prefers measured numbers over promises. Where a target is
+not met, it says so.
+
+**Start here:** [1.0 release notes](docs/RELEASE_NOTES_1.0.md) for what shipped and how to run it,
+[install guide](docs/INSTALL.md) for the portable zip and installer, and
+[CHANGELOG.md](CHANGELOG.md) for the changes in this release.
 
 ## Screenshots
 
@@ -127,6 +137,8 @@ scheme live in [`docs/images/README.md`](docs/images/README.md). In short: `main
 - **Technology DAG screen**, in-game **RESEARCH** lab panel, and a pixel **design editor**.
 - Display and accessibility settings: UI scale, font size, high contrast, colour-blind palettes
   and reduced motion.
+- **Procedural audio**, synthesised at runtime: seven event cues plus optional wind/bird ambience,
+  with volume and mute controls. No music or voice.
 
 ## Build and run (Windows)
 
@@ -377,24 +389,30 @@ benchmarks. The GPU nightly is schedule/manual only and requires a self-hosted `
 - **The saved-world benchmark page is partly historical.** `docs/SAVE_BENCH.md` leads with v15
   packing numbers and keeps v12 as a baseline. `scripts\save_bench.ps1` still targets the v12
   ignored benchmark. Use the v15 command in that document for current save measurements.
-- **No installer is present in this tree.** The release roadmap lists packaging/installer work,
-  but this checkout has no installer script. A release candidate must package the executable and
-  data explicitly, or wait for the parallel installer work to land.
-- **The last published audit predates this tree.** [`docs/CURRENT_GAPS.md`](docs/CURRENT_GAPS.md)
-  records a full-suite run and coverage figures from an earlier commit. Some numbers there (save
-  v12, 98.47% design coverage, older tab counts) are superseded by this README and
-  [`docs/DESIGN_COVERAGE.md`](docs/DESIGN_COVERAGE.md). The release gate is
-  [`docs/RELEASE_CHECKLIST.md`](docs/RELEASE_CHECKLIST.md), not that historical snapshot.
+- **Audio is procedural and small.** All sound is synthesised at runtime: UI, build, discovery,
+  birth, death, raid and launch cues plus optional wind/bird ambience. No music, voice or sound
+  files are shipped, and the game stays silent when no output device is available. Volume and the
+  ambient toggle are in the menu settings.
+- **External design import is procedural/pack-based.** The 5,947-entry design inventory is
+  generated and packed from code; `assets/ai/imported.json` holds three sample importer
+  fixtures/overrides, not a production image import.
 - **Climate is deliberately capped.** Weather advances at most one simulated day per rendered
   advance, so at extreme warp the climate layer lags the calendar. This is documented bounded work,
   not hidden.
+- **Release packages are not code-signed.** Windows SmartScreen may warn on first launch; verify
+  the published SHA-256 before running. See [`docs/INSTALL.md`](docs/INSTALL.md).
+
+The release gate is [`docs/RELEASE_CHECKLIST.md`](docs/RELEASE_CHECKLIST.md); the remaining honest
+gaps and their evidence live in [`docs/CURRENT_GAPS.md`](docs/CURRENT_GAPS.md).
 
 For the full gameplay and progression reference, see [`docs/GAMEPLAY.md`](docs/GAMEPLAY.md).
 
-Tag pushes matching `v*` (and manual runs of the Release workflow) build, test
-and package a Windows zip with a SHA-256 checksum. See
-[`docs/RELEASE.md`](docs/RELEASE.md) for the release layout and
-`scripts/release_package.ps1` for the local equivalent.
+Tag pushes matching `v*` (and manual runs of the Release workflow) build, test and package the
+`Genesis2D-1.0.0-win64` zip with a SHA-256 checksum; `scripts/package_windows.ps1` also builds the
+optional Inno Setup installer (`Genesis2D-1.0.0-win64-setup.exe`) when ISCC is installed. See
+[`docs/RELEASE_NOTES_1.0.md`](docs/RELEASE_NOTES_1.0.md) for install and run instructions,
+[`docs/RELEASE.md`](docs/RELEASE.md) for the release layout and `scripts/release_package.ps1` for
+the local equivalent.
 
 ## Project structure
 

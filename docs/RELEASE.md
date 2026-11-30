@@ -1,15 +1,25 @@
 # Release packaging
 
 Genesis 2D ships as a Windows x64 zip containing the executable, runtime data and
-documentation. Packaging is handled by the same script locally and in CI.
+documentation. Packaging is handled by the same script locally and in CI. The
+current release is `1.0.0`; user-facing notes are in
+[`RELEASE_NOTES_1.0.md`](RELEASE_NOTES_1.0.md) and install steps in
+[`INSTALL.md`](INSTALL.md).
+
+`scripts/release_package.ps1` (used by CI) builds the portable zip and checksum.
+`scripts/package_windows.ps1` builds the same zip and, when Inno Setup 6 is
+installed, compiles `installer/genesis2d.iss` into
+`Genesis2D-<version>-win64-setup.exe` plus `SHA256SUMS.txt`. Both scripts read
+the version from `Cargo.toml`, so a version bump does not require editing either
+script.
 
 ## Tag release
 
 Push a tag that starts with `v`:
 
 ```powershell
-git tag v0.1.0
-git push origin v0.1.0
+git tag v1.0.0
+git push origin v1.0.0
 ```
 
 [`.github/workflows/release.yml`](../.github/workflows/release.yml) then:

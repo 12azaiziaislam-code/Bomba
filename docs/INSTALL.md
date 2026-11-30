@@ -57,10 +57,10 @@ Common command-line options (standard Inno Setup switches) include:
 
 ```powershell
 # Unattended install for a single user
-.\Genesis2D-0.1.0-win64-setup.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART
+.\Genesis2D-1.0.0-win64-setup.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART
 
 # Write an install log for troubleshooting
-.\Genesis2D-0.1.0-win64-setup.exe /LOG="$env:TEMP\genesis2d-install.log"
+.\Genesis2D-1.0.0-win64-setup.exe /LOG="$env:TEMP\genesis2d-install.log"
 ```
 
 Upgrading over an existing per-user install keeps the same install directory and uninstall entry.
@@ -121,7 +121,9 @@ If a file is locked, make sure no `genesis_sim.exe` process is still running in 
 
 ## Verifying downloads
 
-`SHA256SUMS.txt` is written next to the zip and installer:
+`scripts\package_windows.ps1` writes `SHA256SUMS.txt` next to the zip and installer. The CI release
+workflow (`scripts\release_package.ps1`) writes `Genesis2D-<version>-win64.zip.sha256` for the zip.
+Either form contains the same SHA-256 value:
 
 ```text
 <sha256>  Genesis2D-<version>-win64.zip
@@ -131,11 +133,12 @@ If a file is locked, make sure no `genesis_sim.exe` process is still running in 
 On Windows PowerShell:
 
 ```powershell
-Get-FileHash .\Genesis2D-0.1.0-win64.zip -Algorithm SHA256
-Get-FileHash .\Genesis2D-0.1.0-win64-setup.exe -Algorithm SHA256
+Get-FileHash .\Genesis2D-1.0.0-win64.zip -Algorithm SHA256
+Get-FileHash .\Genesis2D-1.0.0-win64-setup.exe -Algorithm SHA256
 ```
 
-Compare the output with `SHA256SUMS.txt`. Both hashes are generated after the files are written.
+Compare the output with `SHA256SUMS.txt` (or the CI `.sha256` file for the zip). Both hashes are
+generated after the files are written.
 
 ## Building the packages (maintainers)
 
@@ -181,8 +184,8 @@ To compile the installer manually:
 
 ```powershell
 & "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" `
-  /DMyAppVersion=0.1.0 `
-  /DStageDir="$PWD\dist\stage\Genesis2D-0.1.0-win64" `
+  /DMyAppVersion=1.0.0 `
+  /DStageDir="$PWD\dist\stage\Genesis2D-1.0.0-win64" `
   /DOutputDir="$PWD\dist" `
   installer\genesis2d.iss
 ```
