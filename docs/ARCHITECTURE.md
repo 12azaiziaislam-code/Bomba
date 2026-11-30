@@ -2,7 +2,8 @@
 
 This document describes how Genesis 2D is put together: the frame pipeline, ownership of
 simulation state, module boundaries, level-of-detail strategy and the two persistent file formats.
-It is based on the current source at version `0.1.0`.
+It is based on the 1.0.0 release source. No gameplay rules or save-format bytes changed in 1.0.0;
+the current world writer is **v18** and the reader accepts **v1-v18**.
 
 ## Runtime shape
 

@@ -3,14 +3,14 @@
 ; Build it through scripts/package_windows.ps1, which supplies the version,
 ; staging directory and output directory:
 ;
-;   iscc /DMyAppVersion=0.1.0 /DStageDir=C:\path\to\dist\stage\Genesis2D-0.1.0-win64 ^
+;   iscc /DMyAppVersion=1.0.0 /DStageDir=C:\path\to\dist\stage\Genesis2D-1.0.0-win64 ^
 ;        /DOutputDir=C:\path\to\dist installer\genesis2d.iss
 ;
 ; The defines below are fallbacks so the script also opens sensibly in the
 ; Inno Setup IDE. English is the only language offered.
 
 #ifndef MyAppVersion
-  #define MyAppVersion "0.1.0"
+  #define MyAppVersion "1.0.0"
 #endif
 
 #ifndef MyAppName
@@ -18,7 +18,7 @@
 #endif
 
 #ifndef StageDir
-  #define StageDir "..\dist\stage\Genesis2D-0.1.0-win64"
+  #define StageDir "..\dist\stage\Genesis2D-1.0.0-win64"
 #endif
 
 #ifndef OutputDir
