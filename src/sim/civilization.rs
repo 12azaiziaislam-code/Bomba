@@ -2751,6 +2751,7 @@ impl CivilizationSystem {
                 }
             }
 
+            let mut larder_feed = 0.0_f32;
             if t.farms > 0 {
                 // Farm buildings exist, but output comes from the fields and
                 // herds owned by `self.agri`, not from this counter.
@@ -2760,6 +2761,7 @@ impl CivilizationSystem {
                     .copied()
                     .unwrap_or_default();
                 food_income += agri_out.food;
+                larder_feed = agri_out.feed_from_larder;
                 let fibre = agri_out.fibre + agri_out.wool * 0.5 + agri_out.hides * 0.8;
                 if fibre > 0.0 {
                     t.goods_stock = (t.goods_stock + fibre).min(4000.0);
@@ -2772,7 +2774,9 @@ impl CivilizationSystem {
                     agri_out.hides,
                 );
             }
-            t.food_stock = (t.food_stock + food_income * t.tax_rate).min(4000.0);
+            t.food_stock = (t.food_stock + food_income * t.tax_rate - larder_feed)
+                .max(0.0)
+                .min(4000.0);
 
             // Underground mines: real excavation by individual foragers,
             // finite ore veins, timber supports and a haul back to the
