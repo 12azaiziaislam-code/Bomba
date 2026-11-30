@@ -13403,4 +13403,61 @@ mod tests {
             sizes[0]
         );
     }
+
+    #[test]
+    fn derived_surface_maps_rebuild_identically_after_save_load() {
+        let mut sim = sample_sim();
+        let idx = sim.solar.body_index("Titan").expect("Titan");
+        let (elevation, biome, sites, resources, hazards) = {
+            let map = sim.space.surface_map(idx).expect("Titan surface");
+            (
+                map.elevation.clone(),
+                map.biome.clone(),
+                map.landing_sites
+                    .iter()
+                    .map(|s| (s.name.clone(), s.x, s.y, s.quality, s.hazard))
+                    .collect::<Vec<_>>(),
+                map.resources()
+                    .iter()
+                    .map(|r| (r.kind, r.tiles, r.avg_richness))
+                    .collect::<Vec<_>>(),
+                map.hazards()
+                    .iter()
+                    .map(|h| (h.kind, h.coverage, h.mean_severity))
+                    .collect::<Vec<_>>(),
+            )
+        };
+
+        let path = temp_path("surface_derived");
+        save_world(&path, &sim).expect("save world");
+        let mut loaded = Simulation::new_fresh(sim.seed);
+        load_world(&path, &mut loaded).expect("load world");
+
+        // Surface maps are deliberately not serialized: they are deterministic
+        // derived state and must rebuild byte-for-byte from seed + body.
+        let map = loaded.space.surface_map(idx).expect("rebuilt Titan surface");
+        assert_eq!(map.elevation, elevation);
+        assert_eq!(map.biome, biome);
+        assert_eq!(
+            map.landing_sites
+                .iter()
+                .map(|s| (s.name.clone(), s.x, s.y, s.quality, s.hazard))
+                .collect::<Vec<_>>(),
+            sites
+        );
+        assert_eq!(
+            map.resources()
+                .iter()
+                .map(|r| (r.kind, r.tiles, r.avg_richness))
+                .collect::<Vec<_>>(),
+            resources
+        );
+        assert_eq!(
+            map.hazards()
+                .iter()
+                .map(|h| (h.kind, h.coverage, h.mean_severity))
+                .collect::<Vec<_>>(),
+            hazards
+        );
+    }
 }

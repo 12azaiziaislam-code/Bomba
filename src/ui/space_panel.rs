@@ -17,7 +17,9 @@ use super::space_icons::{SpaceIcon, SpaceIconAtlas};
 use super::theme;
 use crate::sim::beings::BeingsWorld;
 use crate::sim::civilization::{CivilizationSystem, Tribe};
-use crate::sim::planetary_map::{LandingSite, SurfaceSummary};
+use crate::sim::planetary_map::{
+    LandingSite, SurfaceOverlay, SurfaceSummary, PLANETARY_TEX_H, PLANETARY_TEX_W,
+};
 use crate::sim::solar_system::BodyKind;
 use crate::sim::space::{
     BodyEnvironment, ColonyStatus, LaunchAssessment, MissionKind, SpaceColony, TravelPlan,
@@ -258,13 +260,17 @@ pub fn research_action(complete: bool, can_target: bool, missing: &str) -> Actio
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct SpacePanelState {
     pub selected_body: Option<usize>,
     pub planned_body: Option<usize>,
     pub crew: usize,
     pub notice: Option<String>,
     pub notice_error: bool,
+    /// Selected map overlay for the inline body preview.
+    pub preview_overlay: SurfaceOverlay,
+    preview_key: Option<(usize, SurfaceOverlay, i32)>,
+    preview_texture: Option<egui::TextureHandle>,
 }
 
 impl Default for SpacePanelState {
@@ -275,6 +281,9 @@ impl Default for SpacePanelState {
             crew: 12,
             notice: None,
             notice_error: false,
+            preview_overlay: SurfaceOverlay::Terrain,
+            preview_key: None,
+            preview_texture: None,
         }
     }
 }
@@ -310,6 +319,84 @@ enum PendingAction {
     Supply { colony_id: u32 },
     Abandon { colony_id: u32 },
     Research(TechId),
+}
+
+/// Legend rows for the inline surface preview. Every row is measured from the
+/// selected body's real generated map; nothing is hard-coded per body.
+fn overlay_legend(
+    overlay: SurfaceOverlay,
+    summary: Option<&SurfaceSummary>,
+) -> Vec<(Color32, String)> {
+    let mut rows = Vec::new();
+    match overlay {
+        SurfaceOverlay::Terrain => {
+            rows.push((theme::TEXT_DIM, "Bright = high ground".to_string()));
+            rows.push((theme::TEXT_FAINT, "Dark = basins and mare".to_string()));
+            rows.push((Color32::from_rgb(150, 214, 244), "Pale blue = ice".to_string()));
+            if let Some(summary) = summary {
+                rows.push((
+                    theme::CYAN,
+                    format!("Water/ice coverage {:.0}%", summary.water_coverage * 100.0),
+                ));
+            }
+        }
+        SurfaceOverlay::Biome => {
+            if let Some(summary) = summary {
+                for biome in summary.biomes.iter().take(5) {
+                    let c = biome.kind.color();
+                    rows.push((
+                        Color32::from_rgb(c[0], c[1], c[2]),
+                        format!("{} {:.0}%", biome.kind.name(), biome.coverage * 100.0),
+                    ));
+                }
+            }
+        }
+        SurfaceOverlay::Resources => {
+            if let Some(summary) = summary {
+                for r in summary.resources.iter().take(5) {
+                    let c = r.kind.color();
+                    rows.push((
+                        Color32::from_rgb(c[0], c[1], c[2]),
+                        format!(
+                            "{} · {:.0}% avg · {} tiles",
+                            r.kind.name(),
+                            r.avg_richness * 100.0,
+                            r.tiles
+                        ),
+                    ));
+                }
+            }
+        }
+        SurfaceOverlay::Hazards => {
+            if let Some(summary) = summary {
+                for h in summary.hazards.iter().take(5) {
+                    let c = h.kind.color();
+                    rows.push((
+                        Color32::from_rgb(c[0], c[1], c[2]),
+                        format!(
+                            "{} · {:.0}% of surface",
+                            h.kind.name(),
+                            h.coverage * 100.0
+                        ),
+                    ));
+                }
+            }
+        }
+        SurfaceOverlay::Habitability => {
+            rows.push((theme::GREEN, "Green = survivable ground".to_string()));
+            rows.push((Color32::from_rgb(56, 154, 84), "Dark = marginal".to_string()));
+            if let Some(summary) = summary {
+                rows.push((
+                    theme::CYAN,
+                    format!(
+                        "Mean habitability {:.0}%",
+                        summary.mean_habitability * 100.0
+                    ),
+                ));
+            }
+        }
+    }
+    rows
 }
 
 /// Draw the full space and colony management screen.
@@ -385,6 +472,31 @@ pub fn show(
                 .collect()
         })
         .unwrap_or_default();
+
+    // Inline preview map. Rebuilt only when the body, overlay or terraforming
+    // level changes; the generated tile layer itself is never regenerated.
+    let preview_tex = if let Some(idx) = selected_idx {
+        let terra = sim.space.body_terraforming(idx);
+        let key = (idx, state.preview_overlay, (terra * 1000.0).round() as i32);
+        if state.preview_key != Some(key) {
+            if let Some(map) = sim.space.surface_map(idx) {
+                let rgba = map.render_overlay(state.preview_overlay, terra);
+                let img = egui::ColorImage::from_rgba_unmultiplied(
+                    [PLANETARY_TEX_W, PLANETARY_TEX_H],
+                    &rgba,
+                );
+                state.preview_texture = Some(ui.ctx().load_texture(
+                    format!("space_preview_{idx}"),
+                    img,
+                    egui::TextureOptions::NEAREST,
+                ));
+                state.preview_key = Some(key);
+            }
+        }
+        state.preview_texture.clone()
+    } else {
+        None
+    };
 
     let plan = selected_idx.and_then(|idx| {
         focus_tribe.and_then(|_| sim.space.travel_plan(&sim.solar, idx, state.crew))
@@ -619,6 +731,41 @@ pub fn show(
         });
         ui.add_space(3.0);
 
+        if preview_tex.is_some() {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new("Map").size(10.2).color(theme::TEXT_DIM));
+                for overlay in SurfaceOverlay::ALL {
+                    ui.selectable_value(
+                        &mut state.preview_overlay,
+                        overlay,
+                        RichText::new(overlay.name()).size(10.0),
+                    );
+                }
+            });
+            if let Some(tex) = &preview_tex {
+                let width = ui.available_width().clamp(220.0, 360.0);
+                ui.add(egui::Image::new((
+                    tex.id(),
+                    egui::vec2(width, width * 0.5),
+                )));
+            }
+            if let Some(summary) = selected_summary {
+                theme::caption(
+                    ui,
+                    &format!(
+                        "{} · mean hazard {:.0}% · mean habitability {:.0}% · water/ice {:.0}%",
+                        summary.class.name(),
+                        summary.mean_hazard * 100.0,
+                        summary.mean_habitability * 100.0,
+                        summary.water_coverage * 100.0
+                    ),
+                );
+            }
+            for (color, text) in overlay_legend(state.preview_overlay, selected_summary) {
+                ui.label(RichText::new(text).size(9.8).color(color));
+            }
+        }
+
         if let Some(env) = &selected_env {
             theme::stat_row(
                 ui,
@@ -637,21 +784,23 @@ pub fn show(
                     ),
                     theme::CYAN,
                 );
-                for site in selected_sites.iter().take(3) {
+                for site in &selected_sites {
                     ui.add(
                         egui::Label::new(
-                            RichText::new(site_survey_line(site))
-                                .size(10.0)
-                                .color(theme::TEXT_DIM),
+                            RichText::new(format!(
+                                "{} · ({}, {})",
+                                site_survey_line(site),
+                                site.x,
+                                site.y
+                            ))
+                            .size(10.0)
+                            .color(theme::TEXT_DIM),
                         )
                         .wrap(),
                     );
                 }
             } else {
-                theme::caption(
-                    ui,
-                    "Belt anchorage: no solid surface map; outposts anchor to major asteroids.",
-                );
+                theme::caption(ui, "No surveyed landing sites are exposed on this body.");
             }
             if !selected_colonies.is_empty() {
                 ui.add_space(3.0);
@@ -1532,5 +1681,19 @@ mod tests {
         let line = hazard_profile_line(&env, None);
         assert!(line.contains("Dust Storms"), "{line}");
         assert!(line.contains("mean risk 42%"), "{line}");
+    }
+
+    #[test]
+    fn preview_legend_uses_real_map_data() {
+        let solar = crate::sim::solar_system::SolarSystem::new(7);
+        let idx = solar.body_index("Mars").expect("Mars");
+        let map = crate::sim::planetary_map::PlanetaryMap::generate(7, idx, &solar.bodies[idx]);
+        let biomes = overlay_legend(SurfaceOverlay::Biome, Some(&map.summary));
+        assert!(!biomes.is_empty());
+        assert!(biomes.iter().any(|(_, text)| text.contains('%')));
+        let resources = overlay_legend(SurfaceOverlay::Resources, Some(&map.summary));
+        assert!(resources.iter().any(|(_, text)| text.contains("tiles")));
+        let hazards = overlay_legend(SurfaceOverlay::Hazards, Some(&map.summary));
+        assert!(hazards.iter().any(|(_, text)| text.contains("surface")));
     }
 }

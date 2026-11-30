@@ -15,6 +15,8 @@ pub const PLANETARY_W: usize = 320;
 pub const PLANETARY_H: usize = 160;
 pub const PLANETARY_TEX_W: usize = PLANETARY_W * 2;
 pub const PLANETARY_TEX_H: usize = PLANETARY_H * 2;
+/// Upper bound on surveyed pads per body. The UI and save format stay small.
+pub const MAX_LANDING_SITES: usize = 5;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ResourceKind {
@@ -254,6 +256,12 @@ pub struct HazardSummary {
 }
 
 #[derive(Clone, Debug)]
+pub struct BiomeSummary {
+    pub kind: BiomeKind,
+    pub coverage: f32,
+}
+
+#[derive(Clone, Debug)]
 pub struct SurfaceSummary {
     pub body_idx: usize,
     pub body_name: &'static str,
@@ -265,14 +273,150 @@ pub struct SurfaceSummary {
     pub total_resource_units: f64,
     pub resources: Vec<ResourceDepositSummary>,
     pub hazards: Vec<HazardSummary>,
+    pub biomes: Vec<BiomeSummary>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SurfaceOverlay {
     Terrain,
+    Biome,
     Resources,
     Hazards,
     Habitability,
+}
+
+impl SurfaceOverlay {
+    pub const ALL: [SurfaceOverlay; 5] = [
+        SurfaceOverlay::Terrain,
+        SurfaceOverlay::Biome,
+        SurfaceOverlay::Resources,
+        SurfaceOverlay::Hazards,
+        SurfaceOverlay::Habitability,
+    ];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            SurfaceOverlay::Terrain => "Terrain",
+            SurfaceOverlay::Biome => "Biomes",
+            SurfaceOverlay::Resources => "Resources",
+            SurfaceOverlay::Hazards => "Hazards",
+            SurfaceOverlay::Habitability => "Habitability",
+        }
+    }
+}
+
+/// Biome class derived from terrain, temperature, ice and the body's real
+/// surface chemistry. This is a presentation/legibility layer over the same
+/// generated tiles; it adds no independent simulation state.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BiomeKind {
+    Ocean,
+    Coast,
+    Grassland,
+    Desert,
+    Tundra,
+    IceCap,
+    Regolith,
+    Highland,
+    Basin,
+    Volcanic,
+    CryoPlain,
+    OrganicFlat,
+    CloudBand,
+    StormBand,
+    MetalField,
+    SulfurPlain,
+}
+
+impl BiomeKind {
+    pub const ALL: [BiomeKind; 16] = [
+        BiomeKind::Ocean,
+        BiomeKind::Coast,
+        BiomeKind::Grassland,
+        BiomeKind::Desert,
+        BiomeKind::Tundra,
+        BiomeKind::IceCap,
+        BiomeKind::Regolith,
+        BiomeKind::Highland,
+        BiomeKind::Basin,
+        BiomeKind::Volcanic,
+        BiomeKind::CryoPlain,
+        BiomeKind::OrganicFlat,
+        BiomeKind::CloudBand,
+        BiomeKind::StormBand,
+        BiomeKind::MetalField,
+        BiomeKind::SulfurPlain,
+    ];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            BiomeKind::Ocean => "Ocean",
+            BiomeKind::Coast => "Coast",
+            BiomeKind::Grassland => "Grassland",
+            BiomeKind::Desert => "Desert",
+            BiomeKind::Tundra => "Tundra",
+            BiomeKind::IceCap => "Polar Ice Cap",
+            BiomeKind::Regolith => "Regolith Plain",
+            BiomeKind::Highland => "Highland",
+            BiomeKind::Basin => "Basin",
+            BiomeKind::Volcanic => "Volcanic Terrain",
+            BiomeKind::CryoPlain => "Cryogenic Ice Plain",
+            BiomeKind::OrganicFlat => "Organic Flat",
+            BiomeKind::CloudBand => "Cloud Band",
+            BiomeKind::StormBand => "Storm Band",
+            BiomeKind::MetalField => "Metal-Rich Field",
+            BiomeKind::SulfurPlain => "Sulfur Plain",
+        }
+    }
+
+    pub fn color(self) -> [u8; 3] {
+        match self {
+            BiomeKind::Ocean => [28, 72, 128],
+            BiomeKind::Coast => [86, 148, 164],
+            BiomeKind::Grassland => [72, 132, 68],
+            BiomeKind::Desert => [196, 142, 82],
+            BiomeKind::Tundra => [132, 146, 132],
+            BiomeKind::IceCap => [224, 238, 248],
+            BiomeKind::Regolith => [136, 132, 126],
+            BiomeKind::Highland => [176, 170, 158],
+            BiomeKind::Basin => [82, 78, 76],
+            BiomeKind::Volcanic => [178, 72, 42],
+            BiomeKind::CryoPlain => [150, 196, 226],
+            BiomeKind::OrganicFlat => [122, 128, 68],
+            BiomeKind::CloudBand => [218, 196, 156],
+            BiomeKind::StormBand => [192, 132, 82],
+            BiomeKind::MetalField => [112, 120, 132],
+            BiomeKind::SulfurPlain => [214, 194, 82],
+        }
+    }
+
+    fn index(self) -> usize {
+        match self {
+            BiomeKind::Ocean => 0,
+            BiomeKind::Coast => 1,
+            BiomeKind::Grassland => 2,
+            BiomeKind::Desert => 3,
+            BiomeKind::Tundra => 4,
+            BiomeKind::IceCap => 5,
+            BiomeKind::Regolith => 6,
+            BiomeKind::Highland => 7,
+            BiomeKind::Basin => 8,
+            BiomeKind::Volcanic => 9,
+            BiomeKind::CryoPlain => 10,
+            BiomeKind::OrganicFlat => 11,
+            BiomeKind::CloudBand => 12,
+            BiomeKind::StormBand => 13,
+            BiomeKind::MetalField => 14,
+            BiomeKind::SulfurPlain => 15,
+        }
+    }
+
+    fn from_u8(v: u8) -> Self {
+        BiomeKind::ALL
+            .get(v as usize)
+            .copied()
+            .unwrap_or(BiomeKind::Regolith)
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -290,6 +434,7 @@ pub struct SurfaceTileInfo {
     pub secondary_resource: ResourceKind,
     pub resource_richness: f32,
     pub near_landing_site: Option<usize>,
+    pub biome: BiomeKind,
 }
 
 #[derive(Clone, Copy)]
@@ -686,6 +831,7 @@ pub struct PlanetaryMap {
     pub habitability: Vec<f32>,
     pub hazard: Vec<f32>,
     pub resource_richness: Vec<f32>,
+    pub biome: Vec<u8>,
     pub primary_resource: Vec<u8>,
     pub secondary_resource: Vec<u8>,
     pub hazard_kind: Vec<u8>,
@@ -708,6 +854,7 @@ impl PlanetaryMap {
         let mut habitability = vec![0.0_f32; len];
         let mut hazard = vec![0.0_f32; len];
         let mut resource_richness = vec![0.0_f32; len];
+        let mut biome = vec![0_u8; len];
         let mut primary_resource = vec![0_u8; len];
         let mut secondary_resource = vec![0_u8; len];
         let mut hazard_kind = vec![0_u8; len];
@@ -795,6 +942,17 @@ impl PlanetaryMap {
                     + hash3(x as i32, y as i32, 17, s ^ 0x4A2) * 0.30)
                     .clamp(0.0, 1.0);
                 hazard[idx] = h;
+                biome[idx] = biome_for_tile(
+                    body,
+                    profile.class,
+                    e,
+                    lat_abs,
+                    temp,
+                    ice_val,
+                    h,
+                    best_kind,
+                )
+                .index() as u8;
 
                 let temp_comfort = (1.0 - ((temp - 15.0).abs() / 125.0)).clamp(0.0, 1.0);
                 let hab = if profile.class == SurfaceClass::GasGiant {
@@ -854,6 +1012,7 @@ impl PlanetaryMap {
             habitability,
             hazard,
             resource_richness,
+            biome,
             primary_resource,
             secondary_resource,
             hazard_kind,
@@ -869,6 +1028,7 @@ impl PlanetaryMap {
                 total_resource_units: 0.0,
                 resources: Vec::new(),
                 hazards: Vec::new(),
+                biomes: Vec::new(),
             },
             band_frequency: profile.band_frequency,
             palette: profile.palette,
@@ -883,6 +1043,7 @@ impl PlanetaryMap {
         let mut res_max = [0.0_f32; 10];
         let mut haz_tiles = [0_u32; 10];
         let mut haz_sum = [0.0_f64; 10];
+        let mut biome_tiles = [0_u32; BiomeKind::ALL.len()];
         let mut hab_sum = 0.0_f64;
         let mut haz_all = 0.0_f64;
         let mut water = 0_usize;
@@ -903,6 +1064,10 @@ impl PlanetaryMap {
             let h = self.hazard[idx];
             haz_tiles[hk] += 1;
             haz_sum[hk] += h as f64;
+            let bk = self.biome[idx] as usize;
+            if let Some(slot) = biome_tiles.get_mut(bk) {
+                *slot += 1;
+            }
             hab_sum += self.habitability[idx] as f64;
             haz_all += h as f64;
             if self.ice[idx] > 0.2 {
@@ -947,6 +1112,23 @@ impl PlanetaryMap {
                 .unwrap_or(Ordering::Equal)
         });
 
+        let mut biomes = Vec::new();
+        let tile_count = self.elevation.len().max(1) as f32;
+        for (i, kind) in BiomeKind::ALL.iter().copied().enumerate() {
+            if biome_tiles[i] == 0 {
+                continue;
+            }
+            biomes.push(BiomeSummary {
+                kind,
+                coverage: biome_tiles[i] as f32 / tile_count,
+            });
+        }
+        biomes.sort_by(|a, b| {
+            b.coverage
+                .partial_cmp(&a.coverage)
+                .unwrap_or(Ordering::Equal)
+        });
+
         self.summary.mean_habitability = (hab_sum / len) as f32;
         self.summary.mean_hazard = (haz_all / len) as f32;
         self.summary.water_coverage = water as f32 / self.elevation.len().max(1) as f32;
@@ -954,6 +1136,7 @@ impl PlanetaryMap {
         self.summary.total_resource_units = resources.iter().map(|r| r.total_units).sum();
         self.summary.resources = resources;
         self.summary.hazards = hazards;
+        self.summary.biomes = biomes;
     }
 
     pub fn resources(&self) -> &[ResourceDepositSummary] {
@@ -1009,6 +1192,7 @@ impl PlanetaryMap {
             secondary_resource: ResourceKind::from_u8(self.secondary_resource[idx]),
             resource_richness: self.resource_richness[idx],
             near_landing_site: near,
+            biome: BiomeKind::from_u8(self.biome[idx]),
         })
     }
 
@@ -1024,6 +1208,13 @@ impl PlanetaryMap {
         ))
     }
 
+    pub fn biome_at(&self, x: usize, y: usize) -> Option<BiomeKind> {
+        if x >= PLANETARY_W || y >= PLANETARY_H {
+            return None;
+        }
+        Some(BiomeKind::from_u8(self.biome[y * PLANETARY_W + x]))
+    }
+
     pub fn redraw_overlay(&self, overlay: SurfaceOverlay, terraforming: f32) -> Vec<u8> {
         let mut out = vec![255_u8; PLANETARY_TEX_W * PLANETARY_TEX_H * 4];
         let tf = terraforming.clamp(0.0, 1.0);
@@ -1036,6 +1227,10 @@ impl PlanetaryMap {
                 let grain = (hash3(x as i32, y as i32, 9, 0x999) - 0.5) * 14.0;
                 let mut base = match overlay {
                     SurfaceOverlay::Terrain => self.terrain_color(idx, e, lat, tf),
+                    SurfaceOverlay::Biome => {
+                        let biome = BiomeKind::from_u8(self.biome[idx]).color();
+                        lerp_rgb(biome, [0, 0, 0], (1.0 - self.hillshade[idx]) * 0.18)
+                    }
                     SurfaceOverlay::Resources => {
                         let kind = ResourceKind::from_u8(self.primary_resource[idx]);
                         let rc = kind.color();
@@ -1164,6 +1359,133 @@ impl PlanetaryMap {
             }
         }
         base
+    }
+}
+
+fn biome_for_tile(
+    body: &CelestialBody,
+    class: SurfaceClass,
+    e: f32,
+    lat_abs: f32,
+    temp: f32,
+    ice: f32,
+    hazard: f32,
+    primary: ResourceKind,
+) -> BiomeKind {
+    match class {
+        SurfaceClass::GasGiant => {
+            if hazard > 0.68 {
+                BiomeKind::StormBand
+            } else {
+                BiomeKind::CloudBand
+            }
+        }
+        SurfaceClass::Ocean => {
+            if ice > 0.55 || lat_abs > 0.82 {
+                BiomeKind::IceCap
+            } else if e < 0.40 {
+                BiomeKind::Ocean
+            } else if e < 0.47 {
+                BiomeKind::Coast
+            } else if e > 0.72 {
+                BiomeKind::Highland
+            } else if temp < 0.0 {
+                BiomeKind::Tundra
+            } else {
+                BiomeKind::Grassland
+            }
+        }
+        SurfaceClass::Rocky => {
+            if ice > 0.55 {
+                return BiomeKind::IceCap;
+            }
+            if body.kind == BodyKind::AsteroidBelt {
+                return if matches!(
+                    primary,
+                    ResourceKind::Iron | ResourceKind::RareMetals | ResourceKind::Uranium
+                ) && e > 0.55
+                {
+                    BiomeKind::MetalField
+                } else {
+                    BiomeKind::Regolith
+                };
+            }
+            match body.name {
+                "Mars" => {
+                    if e < 0.30 {
+                        BiomeKind::Basin
+                    } else if e > 0.72 {
+                        BiomeKind::Highland
+                    } else {
+                        BiomeKind::Desert
+                    }
+                }
+                "Moon" => {
+                    if e < 0.35 {
+                        BiomeKind::Basin
+                    } else {
+                        BiomeKind::Regolith
+                    }
+                }
+                "Mercury" => {
+                    if e > 0.72 {
+                        BiomeKind::Highland
+                    } else {
+                        BiomeKind::Regolith
+                    }
+                }
+                "Venus" => {
+                    if e > 0.62 {
+                        BiomeKind::Volcanic
+                    } else {
+                        BiomeKind::Basin
+                    }
+                }
+                "Io" => {
+                    if e < 0.30 {
+                        BiomeKind::Volcanic
+                    } else {
+                        BiomeKind::SulfurPlain
+                    }
+                }
+                "Europa" | "Rhea" => {
+                    if e > 0.70 {
+                        BiomeKind::Highland
+                    } else {
+                        BiomeKind::CryoPlain
+                    }
+                }
+                "Ganymede" | "Callisto" => {
+                    if e < 0.30 {
+                        BiomeKind::Basin
+                    } else if e > 0.70 {
+                        BiomeKind::Highland
+                    } else {
+                        BiomeKind::Regolith
+                    }
+                }
+                "Titan" => {
+                    if e < 0.38 {
+                        BiomeKind::OrganicFlat
+                    } else if e > 0.76 {
+                        BiomeKind::Highland
+                    } else {
+                        BiomeKind::Tundra
+                    }
+                }
+                _ => {
+                    if e < 0.30 {
+                        BiomeKind::Basin
+                    } else if e > 0.72 {
+                        BiomeKind::Highland
+                    } else if temp < -40.0 {
+                        BiomeKind::CryoPlain
+                    } else {
+                        BiomeKind::Regolith
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -1393,7 +1715,7 @@ fn survey_landing_sites(
             continue;
         }
         chosen.push(*idx);
-        if chosen.len() >= 5 {
+        if chosen.len() >= MAX_LANDING_SITES {
             break;
         }
     }
@@ -1526,6 +1848,94 @@ mod tests {
     }
 
     #[test]
+    fn every_destination_has_a_distinct_real_surface_and_biome_map() {
+        let (solar, maps) = test_maps();
+        assert!(maps.len() >= 11);
+        for map in &maps {
+            assert_eq!(map.biome.len(), PLANETARY_W * PLANETARY_H);
+            assert!(map.biome.iter().all(|b| (*b as usize) < BiomeKind::ALL.len()));
+            let coverage: f32 = map.summary.biomes.iter().map(|b| b.coverage).sum();
+            assert!(
+                (coverage - 1.0).abs() < 0.01,
+                "{} biome coverage {coverage}",
+                map.body_name
+            );
+            assert!(!map.summary.biomes.is_empty());
+        }
+
+        // No two bodies may fall back to the same generated terrain.
+        for i in 0..maps.len() {
+            for j in (i + 1)..maps.len() {
+                assert_ne!(
+                    maps[i].elevation, maps[j].elevation,
+                    "{} and {} share terrain",
+                    maps[i].body_name, maps[j].body_name
+                );
+            }
+        }
+
+        // Biomes are body-specific, not one generic palette.
+        let mars = maps.iter().find(|m| m.body_name == "Mars").expect("Mars");
+        let moon = maps.iter().find(|m| m.body_name == "Moon").expect("Moon");
+        let io = maps.iter().find(|m| m.body_name == "Io").expect("Io");
+        assert!(mars.biome != moon.biome);
+        assert!(io.biome != moon.biome);
+        assert!(matches!(
+            solar.bodies[mars.body_idx].kind,
+            BodyKind::Terrestrial
+        ));
+    }
+
+    #[test]
+    fn terrain_palettes_are_body_specific() {
+        let (_, maps) = test_maps();
+        for i in 0..maps.len() {
+            for j in (i + 1)..maps.len() {
+                assert_ne!(
+                    maps[i].palette, maps[j].palette,
+                    "{} and {} share a terrain palette",
+                    maps[i].body_name, maps[j].body_name
+                );
+            }
+        }
+        let mars = maps.iter().find(|m| m.body_name == "Mars").expect("Mars");
+        assert!(
+            mars.palette[1][0] > mars.palette[1][2] + 80,
+            "Mars must read as rust, not a generic grey map"
+        );
+        let europa = maps.iter().find(|m| m.body_name == "Europa").expect("Europa");
+        assert!(
+            europa.palette[1][2] > europa.palette[1][0],
+            "Europa must read as an ice moon"
+        );
+    }
+
+    #[test]
+    fn landing_sites_are_tied_to_the_generated_tiles() {
+        let (_, maps) = test_maps();
+        for map in &maps {
+            assert!(!map.landing_sites.is_empty(), "{}", map.body_name);
+            assert!(map.landing_sites.len() <= MAX_LANDING_SITES);
+            for site in &map.landing_sites {
+                let idx = site.y * PLANETARY_W + site.x;
+                assert_eq!(site.hazard, map.hazard[idx]);
+                assert_eq!(site.habitability, map.habitability[idx]);
+                assert_eq!(site.resource_richness, map.resource_richness[idx]);
+                assert_eq!(site.mean_temp_c, map.temperature_c[idx]);
+                assert!((0.0..=1.0).contains(&site.quality));
+                assert_eq!(
+                    Some(site.resources[0]),
+                    Some(ResourceKind::from_u8(map.primary_resource[idx]))
+                );
+                assert_eq!(
+                    map.biome_at(site.x, site.y),
+                    Some(BiomeKind::from_u8(map.biome[idx]))
+                );
+            }
+        }
+    }
+
+    #[test]
     fn resource_overlay_and_tile_inspection_are_bounded() {
         let (_, maps) = test_maps();
         for map in &maps {
@@ -1536,6 +1946,9 @@ mod tests {
             assert_eq!(rgba.len(), PLANETARY_TEX_W * PLANETARY_TEX_H * 4);
             let hazardous = map.redraw_overlay(SurfaceOverlay::Hazards, 0.0);
             assert_eq!(hazardous.len(), rgba.len());
+            let biomes = map.redraw_overlay(SurfaceOverlay::Biome, 0.0);
+            assert_eq!(biomes.len(), rgba.len());
+            assert!(biomes.chunks_exact(4).all(|p| p[3] == 255));
         }
     }
 
