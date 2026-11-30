@@ -529,6 +529,7 @@ fn no_rocket_in_a_normal_world_for_fifty_years() {
     // uses at high speed; it does not change any technology or building rule.
     sim.max_beings = 260;
     sim.cpu_pressure = 0.0;
+    let trace = std::env::var_os("GENESIS_SURVIVAL_TRACE").is_some();
     let start = sim.elapsed_days;
     let target_days = YEARS * 365.25;
     let mut frames = 0usize;
@@ -547,7 +548,93 @@ fn no_rocket_in_a_normal_world_for_fifty_years() {
         }
         sim.advance(0.05);
         frames += 1;
+        if trace {
+            let year = (sim.elapsed_days - start) / 365.25;
+            let food: f32 = sim.civ.tribes.iter().map(|t| t.food_stock).sum();
+            let homes: usize = sim
+                .civ
+                .tribes
+                .iter()
+                .map(|t| {
+                    t.buildings
+                        .iter()
+                        .filter(|b| b.kind.is_home() && b.construction_left <= 0.0)
+                        .count()
+                })
+                .sum();
+            let farms: usize = sim
+                .civ
+                .tribes
+                .iter()
+                .map(|t| {
+                    t.buildings
+                        .iter()
+                        .filter(|b| b.kind == BuildingKind::FarmPlot && b.construction_left <= 0.0)
+                        .count()
+                })
+                .sum();
+            let d = sim.beings.death_counts;
+            eprintln!(
+                "yr {:>4.1} pop {:>3} act {:>3} tribes {:>2} food {:>6.0} homes {:>2} farms {:>2} \
+                 births {} (cohort {}) deaths {} (cohort {}) | old {} starv {} pred {} dis {} wound {} bleed {} inf {} shock {} disast {} combat {} unk {}",
+                year,
+                sim.beings.len(),
+                sim.beings.active_len(),
+                sim.civ.tribes.len(),
+                food,
+                homes,
+                farms,
+                sim.beings.total_births,
+                sim.beings.cohort_births,
+                sim.beings.total_deaths,
+                sim.beings.cohort_deaths,
+                d.old_age,
+                d.starvation,
+                d.predation,
+                d.disease,
+                d.wound,
+                d.bleeding,
+                d.infection,
+                d.shock,
+                d.disaster,
+                d.combat,
+                d.unknown,
+            );
+        }
         assert!(frames < 400, "simulation failed to advance {YEARS} years");
+    }
+
+    if trace {
+        eprintln!(
+            "end: year {:.1}, pop {}, active {}, tribes {}, births {}, deaths {}, extinction reboots {}",
+            (sim.elapsed_days - start) / 365.25,
+            sim.beings.len(),
+            sim.beings.active_len(),
+            sim.civ.tribes.len(),
+            sim.beings.total_births,
+            sim.beings.total_deaths,
+            sim.beings.extinction_reboots,
+        );
+        for t in &sim.civ.tribes {
+            let homes = t
+                .buildings
+                .iter()
+                .filter(|b| b.kind.is_home() && b.construction_left <= 0.0)
+                .count();
+            eprintln!(
+                "  tribe {} '{}': members {}, era {:?}, food {:.0}, buildings {}, homes {}, farms {}, barns {}, clinics {}",
+                t.id,
+                t.name,
+                t.member_count,
+                t.era,
+                t.food_stock,
+                t.buildings.len(),
+                homes,
+                t.operational_buildings(BuildingKind::FarmPlot),
+                t.operational_buildings(BuildingKind::Barn),
+                t.operational_buildings(BuildingKind::Clinic),
+            );
+        }
     }
 
     assert!(sim.elapsed_days - start >= target_days - 1.0);
@@ -556,6 +643,53 @@ fn no_rocket_in_a_normal_world_for_fifty_years() {
     assert!(
         !sim.civ.tribes.is_empty(),
         "no village survived {YEARS} years"
+    );
+    // A live row count alone is not enough: the world must not be an empty
+    // settlement kept alive by the extinction nursery, and the people must be
+    // reproducing rather than ageing out as a static band. These are the
+    // bounds the real simulation reached after the LOD/cohort ageing fix.
+    assert!(
+        sim.beings.len() >= 200,
+        "only {} people remained after {YEARS} years (population floor 200)",
+        sim.beings.len()
+    );
+    assert!(
+        sim.beings.active_len() >= 10,
+        "only {} citizens are fully simulated after {YEARS} years",
+        sim.beings.active_len()
+    );
+    assert_eq!(
+        sim.beings.extinction_reboots, 0,
+        "the world relied on the extinction nursery inside {YEARS} years"
+    );
+    assert!(
+        sim.beings.total_births > 0,
+        "no child was born in {YEARS} years: the village is not reproducing"
+    );
+    let real_settlements = sim
+        .civ
+        .tribes
+        .iter()
+        .filter(|t| {
+            t.member_count >= 10
+                && t.food_stock > 0.0
+                && t.buildings
+                    .iter()
+                    .any(|b| b.kind.is_home() && b.construction_left <= 0.0)
+        })
+        .count();
+    assert!(
+        real_settlements >= 1,
+        "no settlement with people, food and a completed home survived {YEARS} years"
+    );
+    let deaths = sim.beings.death_counts;
+    assert_eq!(
+        deaths.nuclear, 0,
+        "a normal world suffered nuclear deaths inside {YEARS} years"
+    );
+    assert_eq!(
+        deaths.unknown, 0,
+        "deaths with no physical cause were recorded inside {YEARS} years"
     );
     assert!(
         sim.civ.highest_era >= TechEra::Agriculture,

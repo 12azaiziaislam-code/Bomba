@@ -1032,7 +1032,7 @@ impl Agriculture {
         year: f64,
         inputs: &[TribeAgriInput],
     ) -> AgriReport {
-        let dt = dt_days.clamp(0.0, 12.0);
+        let dt = dt_days.clamp(0.0, 366.0);
         if dt <= 0.0 || inputs.is_empty() {
             return AgriReport::default();
         }
@@ -1061,13 +1061,16 @@ impl Agriculture {
         }
 
         // Substeps keep long frames stable without making each day expensive.
-        let substeps = (dt / 1.0).ceil().clamp(1.0, 8.0) as usize;
+        // A fast-forward frame can legitimately cover a whole year, so process
+        // every elapsed day (bounded by the clamp above) instead of silently
+        // advancing only the first 12 days of the frame.
+        let substeps = (dt / 1.0).ceil().clamp(1.0, 366.0) as usize;
         let sub_dt = dt / substeps as f32;
 
         let mut new_events: Vec<AgriEvent> = Vec::new();
 
-        for _ in 0..substeps {
-            let day = year * 365.25 + (dt as f64) * 0.5;
+        for substep in 0..substeps {
+            let day = year * 365.25 + (substep as f64 + 0.5) * sub_dt as f64;
             let season = Season::of_day(day);
 
             let fields = &mut self.fields;
@@ -1201,9 +1204,11 @@ impl Agriculture {
 
             // Daily release to the village larder (the tribe's `food_stock`
             // remains the household-level buffer; the barn is the farm buffer).
+            // Scale by elapsed days: a 1-year fast-forward frame must release a
+            // year of stored grain, not one day's worth.
             let release = barn
                 .grain
-                .min(input.population as f32 * 0.55 + 4.0);
+                .min((input.population as f32 * 0.55 + 4.0) * dt);
             barn.grain -= release;
             out.food += release;
 

@@ -2666,7 +2666,7 @@ impl CivilizationSystem {
                     t.materials = (t.materials + o_dep * 0.55).min(4000.0);
                     beings.wealth[m_idx] += o_dep * 0.45;
                 }
-                if beings.food_inv[m_idx] > 4.0 {
+                if beings.food_inv[m_idx] > 3.0 {
                     let f_dep = beings.food_inv[m_idx] * 0.50;
                     beings.food_inv[m_idx] -= f_dep;
                     food_income += f_dep;
@@ -2959,7 +2959,14 @@ impl CivilizationSystem {
 
             for &m_idx in &members {
                 if beings.energy[m_idx] < beings.max_energy[m_idx] * 0.48 && t.food_stock > 2.0 {
-                    let ration = (18.0 * dt_days).min(t.food_stock);
+                    // A ration is bounded by the energy this body can actually
+                    // absorb. At fast-forward the frame covers many days; the
+                    // old `18 * dt` draw could take hundreds of food units to
+                    // refill a 125-unit stomach, silently emptying the larder
+                    // at high speed while the being only metabolised a few days.
+                    let missing =
+                        ((beings.max_energy[m_idx] - beings.energy[m_idx]) / 1.15).max(0.0);
+                    let ration = (18.0 * dt_days).min(missing).min(t.food_stock);
                     t.food_stock -= ration;
                     beings.energy[m_idx] =
                         (beings.energy[m_idx] + ration * 1.15).min(beings.max_energy[m_idx]);
