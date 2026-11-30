@@ -1967,6 +1967,15 @@ impl Planet {
                                         as u8;
                                     c[2] = (c[2] as f32 * depth + grain * 0.45).clamp(0.0, 255.0)
                                         as u8;
+                                    if b == Biome::ShallowWater && !is_ford {
+                                        // Shelf water shifts toward turquoise so
+                                        // coasts separate from the deep blue.
+                                        let shelf = ((self.elevation[idx] - 0.34) / 0.14)
+                                            .clamp(0.0, 1.0);
+                                        c[0] = lerp_u8(c[0], 78, shelf * 0.42);
+                                        c[1] = lerp_u8(c[1], 188, shelf * 0.5);
+                                        c[2] = lerp_u8(c[2], 196, shelf * 0.28);
+                                    }
                                     if is_ford {
                                         // Shallow gravel bed instead of open
                                         // water, still clearly a crossing.
@@ -2004,6 +2013,12 @@ impl Planet {
                                         + grey * 1.08
                                         - wet * 3.0)
                                         .clamp(0.0, 255.0) as u8;
+                                    if b == Biome::Forest {
+                                        c[0] = (c[0] as f32 * 0.9).clamp(0.0, 255.0) as u8;
+                                        c[1] = (c[1] as f32 * 1.1).clamp(0.0, 255.0) as u8;
+                                    } else if b == Biome::Grassland {
+                                        c[1] = (c[1] as f32 * 1.06).clamp(0.0, 255.0) as u8;
+                                    }
                                 }
                                 c
                             }

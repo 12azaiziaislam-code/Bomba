@@ -103,6 +103,7 @@ thread_local! {
     /// hundreds of trees; reallocating the vector every frame is pure churn.
     static TREE_SCRATCH: RefCell<Vec<(DepthKey, Pos2, usize)>> =
         const { RefCell::new(Vec::new()) };
+    static TREE_WIND: Cell<f32> = const { Cell::new(0.0) };
     /// Reused visible-agent index list for the citizen pass.
     static AGENT_SCRATCH: RefCell<Vec<usize>> = const { RefCell::new(Vec::new()) };
 }
@@ -918,6 +919,7 @@ fn paint_tree(
     zoom: f32,
     trunk: Pos2,
     kind: usize,
+    anim_time: f32,
 ) {
     contact_shadow(
         painter,
@@ -926,12 +928,69 @@ fn paint_tree(
         zoom,
         46,
     );
-    painter.image(
-        atlas.trees[kind].id(),
-        tile_sprite_rect(map_rect, trunk, sprite_tiles::TREE, zoom),
-        UV_NORMAL,
-        Color32::WHITE,
-    );
+    // Wind moves the crown. Palms lean further, pines barely, oaks in between.
+    // The shadow stays on the trunk so the tree does not skate across the tile.
+    let sway_amp = match kind {
+        1 => 0.012,
+        2 => 0.045,
+        _ => 0.028,
+    };
+    let phase = trunk.x * 0.37 + trunk.y * 0.21;
+    let sway = (anim_time * 1.35 + phase).sin() * sway_amp * zoom;
+    let mut rect = tile_sprite_rect(map_rect, trunk, sprite_tiles::TREE, zoom);
+    rect.min.x += sway;
+    rect.max.x += sway;
+    painter.image(atlas.trees[kind].id(), rect, UV_NORMAL, Color32::WHITE);
+}
+
+/// Moving glints on open water. Each tile keeps its own phase so a lake does
+/// not flash all at once. The pass stops after a fixed number of marks.
+pub fn draw_water_shimmer(
+    painter: &egui::Painter,
+    planet: &Planet,
+    map_rect: Rect,
+    view_rect: Rect,
+    zoom: f32,
+    anim_time: f32,
+) {
+    if zoom < 5.0 || !anim_time.is_finite() {
+        return;
+    }
+    let min_tx = (((view_rect.left() - map_rect.left()) / zoom).floor() as i32)
+        .clamp(0, GRID_W as i32 - 1) as usize;
+    let max_tx = (((view_rect.right() - map_rect.left()) / zoom).ceil() as i32)
+        .clamp(0, GRID_W as i32 - 1) as usize;
+    let min_ty = (((view_rect.top() - map_rect.top()) / zoom).floor() as i32)
+        .clamp(0, GRID_H as i32 - 1) as usize;
+    let max_ty = (((view_rect.bottom() - map_rect.top()) / zoom).ceil() as i32)
+        .clamp(0, GRID_H as i32 - 1) as usize;
+    let mut drawn = 0usize;
+    for ty in min_ty..=max_ty {
+        for tx in (min_tx..=max_tx).step_by(2) {
+            let idx = ty * GRID_W + tx;
+            if !planet.biome[idx].is_water() || planet.river[idx] {
+                continue;
+            }
+            let phase = (anim_time * 0.85 + tx as f32 * 0.17 + ty as f32 * 0.11).fract();
+            if phase > 0.42 {
+                continue;
+            }
+            let x = map_rect.left() + (tx as f32 + 0.25 + phase) * zoom;
+            let y = map_rect.top() + (ty as f32 + 0.55) * zoom;
+            let w = (zoom * 0.35).clamp(2.0, 10.0);
+            let h = (zoom * 0.08).clamp(1.0, 3.0);
+            let alpha = (40.0 + (1.0 - phase / 0.42) * 90.0) as u8;
+            painter.rect_filled(
+                Rect::from_min_size(Pos2::new(x, y), Vec2::new(w, h)),
+                0.0,
+                Color32::from_rgba_unmultiplied(186, 220, 236, alpha),
+            );
+            drawn += 1;
+            if drawn >= 220 {
+                return;
+            }
+        }
+    }
 }
 
 pub fn draw_trees(
@@ -941,10 +1000,12 @@ pub fn draw_trees(
     map_rect: Rect,
     view_rect: Rect,
     zoom: f32,
+    anim_time: f32,
 ) {
     // Bridges/fords are map infrastructure, not village decoration: they are
     // visible at every zoom and are drawn before the tree pass so trees never
     // cover a deck.
+    TREE_WIND.with(|slot| slot.set(anim_time));
     draw_bridges(painter, planet, map_rect, view_rect, zoom);
     if zoom < 4.5 {
         return;
@@ -959,7 +1020,7 @@ pub fn draw_trees(
         .clamp(0, GRID_H as i32 - 1) as usize;
 
     draw_ground_details(
-        painter, atlas, planet, map_rect, zoom, min_tx, max_tx, min_ty, max_ty,
+        painter, atlas, planet, map_rect, zoom, min_tx, max_tx, min_ty, max_ty, anim_time,
     );
 
     // Trees share the unified depth key with walls, buildings and agents, so
@@ -978,7 +1039,7 @@ pub fn draw_trees(
         trees.sort_by(|a, b| a.0.cmp(&b.0));
 
         for &(key, trunk, kind) in trees.iter() {
-            paint_tree(painter, atlas, map_rect, zoom, trunk, kind);
+            paint_tree(painter, atlas, map_rect, zoom, trunk, kind, anim_time);
             // A terrain wall between this tree and the camera must cover its
             // trunk. The repair pass is bounded to the tree's own screen rect.
             let rect = tile_sprite_rect(map_rect, trunk, sprite_tiles::TREE, zoom);
@@ -1074,7 +1135,8 @@ fn repaint_world_in_front(
                 if let Some((trunk, kind)) = tree_on_tile(planet, tx, ty) {
                     let key = tree_depth_key(planet, tx, ty, trunk);
                     if key > behind {
-                        paint_tree(&clipped, atlas, map_rect, zoom, trunk, kind);
+                        let wind = TREE_WIND.with(|slot| slot.get());
+                        paint_tree(&clipped, atlas, map_rect, zoom, trunk, kind, wind);
                     }
                 }
             }
@@ -1232,6 +1294,7 @@ fn draw_ground_details(
     max_tx: usize,
     min_ty: usize,
     max_ty: usize,
+    anim_time: f32,
 ) {
     if zoom < 6.0 {
         return;
@@ -1283,7 +1346,23 @@ fn draw_ground_details(
                 let base_y = if dense { 0.58 } else { 0.72 };
                 let ground = Pos2::new(tx as f32 + 0.5 + ox, ty as f32 + base_y + oy);
                 let frame = atlas.ground_detail(detail);
-                let rect = tile_sprite_rect(map_rect, ground, detail_tiles, zoom);
+                let mut rect = tile_sprite_rect(map_rect, ground, detail_tiles, zoom);
+                // Grass and reeds lean with the same wind as the trees. Rocks stay put.
+                let bends = matches!(
+                    detail,
+                    GroundDetail::GrassTuftA
+                        | GroundDetail::GrassTuftB
+                        | GroundDetail::GrassDry
+                        | GroundDetail::GrassLush
+                        | GroundDetail::Reeds
+                        | GroundDetail::Wheat
+                        | GroundDetail::Corn
+                );
+                if bends {
+                    let lean = (anim_time * 1.8 + tx as f32 * 0.4 + k as f32).sin() * 0.03 * zoom;
+                    rect.min.x += lean;
+                    rect.max.x += lean;
+                }
                 painter.image(frame.texture.id(), rect, frame.uv, tint);
             }
         }

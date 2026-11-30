@@ -1175,7 +1175,24 @@ impl MapScreen {
             let pop = tribe.member_count.max(1) as f32;
             let r = (2.2 + pop.sqrt() * 0.26).clamp(2.6, 7.0);
             painter.circle_filled(pos, r + 1.4, Color32::from_rgba_unmultiplied(4, 7, 12, 210));
-            painter.circle_filled(pos, r, color);
+            if zoom >= 5.0 {
+                let roof = Rect::from_center_size(
+                    pos + Vec2::new(0.0, -r * 0.15),
+                    Vec2::new(r * 1.7, r * 0.7),
+                );
+                painter.rect_filled(roof, 1.0, color);
+                painter.rect_filled(
+                    Rect::from_center_size(pos + Vec2::new(0.0, r * 0.35), Vec2::new(r * 1.15, r * 0.7)),
+                    0.0,
+                    Color32::from_rgb(
+                        tribe.color[0].saturating_sub(30),
+                        tribe.color[1].saturating_sub(24),
+                        tribe.color[2].saturating_sub(18),
+                    ),
+                );
+            } else {
+                painter.circle_filled(pos, r, color);
+            }
             painter.circle_stroke(pos, r, Stroke::new(1.0, Color32::from_rgb(8, 13, 20)));
             if selected_tribe == Some(tribe.id) {
                 painter.circle_stroke(pos, r + 3.5, Stroke::new(1.8, theme::GOLD));

@@ -55,7 +55,7 @@ use rand::Rng;
 use render_world::{
     context_color, draw_building_interiors, draw_caravans, draw_carcasses, draw_combat_vfx,
     draw_courtship, draw_disasters, draw_earth_liftoffs, draw_humanoids, draw_infiltration_agents,
-    draw_offworld_surface, draw_public_life, draw_terrain_25d, draw_trees,
+    draw_offworld_surface, draw_public_life, draw_terrain_25d, draw_trees, draw_water_shimmer,
     draw_villages_and_buildings, draw_weather_ground_overlay, draw_weather_overlay, draw_wildlife,
 };
 
@@ -6409,10 +6409,19 @@ impl GenesisApp {
             let pos = DVec2::new(ast.angle.cos(), ast.angle.sin()) * ast.orbit_radius;
             let sp = world_to_screen(pos);
             if rect.expand(4.0).contains(sp) {
+                let s = ast.size.max(1.1);
+                let rock = Color32::from_rgba_unmultiplied(168, 156, 140, 210);
+                let shade = Color32::from_rgba_unmultiplied(96, 88, 78, 200);
+                painter.rect_filled(Rect::from_center_size(sp, Vec2::splat(s)), 0.0, rock);
                 painter.rect_filled(
-                    Rect::from_center_size(sp, Vec2::splat(ast.size * 1.4)),
+                    Rect::from_center_size(sp + Vec2::new(s * 0.7, -s * 0.35), Vec2::splat(s * 0.7)),
                     0.0,
-                    Color32::from_rgba_unmultiplied(155, 148, 138, 170),
+                    shade,
+                );
+                painter.rect_filled(
+                    Rect::from_center_size(sp + Vec2::new(-s * 0.55, s * 0.45), Vec2::new(s * 0.8, s * 0.55)),
+                    0.0,
+                    rock,
                 );
             }
         }
@@ -6441,7 +6450,9 @@ impl GenesisApp {
                 _ => 4.0,
             });
 
-            let sun_dir = {
+            let sun_dir = if body.kind == BodyKind::Star {
+                Vec2::ZERO
+            } else {
                 let d = sun_screen - sp;
                 if d.length_sq() > 1.0 {
                     d.normalized()
@@ -6474,38 +6485,29 @@ impl GenesisApp {
                 }
             }
 
-            // Saturn's rings: a squashed ellipse drawn behind the disc.
+            // Far half of the rings sits behind the disc. The near half is
+            // drawn after the planet so the ring crosses in front.
             if body.has_rings {
                 let tilt = body.axial_tilt_deg.to_radians();
                 let squash = (0.34 + 0.12 * tilt.sin().abs()).clamp(0.2, 0.6);
-                let mut ring_pts = Vec::with_capacity(65);
-                for k in 0..=64 {
-                    let a = k as f32 / 64.0 * std::f32::consts::TAU;
-                    ring_pts.push(
-                        sp + Vec2::new(a.cos() * radius_px * 2.15, a.sin() * radius_px * 2.15 * squash),
-                    );
-                }
-                painter.add(egui::Shape::line(
-                    ring_pts,
-                    Stroke::new(
-                        (radius_px * 0.16).max(1.6),
-                        Color32::from_rgba_unmultiplied(222, 202, 154, 150),
-                    ),
-                ));
-                let mut inner_pts = Vec::with_capacity(49);
-                for k in 0..=48 {
-                    let a = k as f32 / 48.0 * std::f32::consts::TAU;
-                    inner_pts.push(
-                        sp + Vec2::new(a.cos() * radius_px * 1.72, a.sin() * radius_px * 1.72 * squash),
-                    );
-                }
-                painter.add(egui::Shape::line(
-                    inner_pts,
-                    Stroke::new(
-                        (radius_px * 0.08).max(1.0),
-                        Color32::from_rgba_unmultiplied(180, 162, 124, 110),
-                    ),
-                ));
+                draw_ring_arc(
+                    &painter,
+                    sp,
+                    radius_px * 2.15,
+                    squash,
+                    (radius_px * 0.18).max(1.8),
+                    Color32::from_rgba_unmultiplied(232, 214, 168, 170),
+                    false,
+                );
+                draw_ring_arc(
+                    &painter,
+                    sp,
+                    radius_px * 1.72,
+                    squash,
+                    (radius_px * 0.07).max(1.0),
+                    Color32::from_rgba_unmultiplied(120, 98, 72, 160),
+                    false,
+                );
             }
 
             // The solar system has more bodies (moons, asteroid belt) than the
@@ -6523,6 +6525,29 @@ impl GenesisApp {
                 body.color,
                 Color32::WHITE,
             );
+
+            if body.has_rings {
+                let tilt = body.axial_tilt_deg.to_radians();
+                let squash = (0.34 + 0.12 * tilt.sin().abs()).clamp(0.2, 0.6);
+                draw_ring_arc(
+                    &painter,
+                    sp,
+                    radius_px * 2.15,
+                    squash,
+                    (radius_px * 0.18).max(1.8),
+                    Color32::from_rgba_unmultiplied(236, 220, 176, 200),
+                    true,
+                );
+                draw_ring_arc(
+                    &painter,
+                    sp,
+                    radius_px * 1.72,
+                    squash,
+                    (radius_px * 0.07).max(1.0),
+                    Color32::from_rgba_unmultiplied(96, 78, 58, 180),
+                    true,
+                );
+            }
 
             // Atmospheric rim light on the sunlit side for bodies that have one.
             if radius_px > 5.0 && body.kind != BodyKind::Star {
@@ -6870,6 +6895,14 @@ impl GenesisApp {
         );
 
         if let Some(at) = &self.atlas {
+            draw_water_shimmer(
+                &painter,
+                &self.sim.planet,
+                map_rect,
+                rect,
+                self.earth_zoom,
+                self.anim_time,
+            );
             draw_trees(
                 &painter,
                 at,
@@ -6877,6 +6910,7 @@ impl GenesisApp {
                 map_rect,
                 rect,
                 self.earth_zoom,
+                self.anim_time,
             );
             draw_disasters(&painter, &self.sim.hazards, map_rect, self.earth_zoom);
             if self.show_tribes {
@@ -7269,6 +7303,31 @@ impl GenesisApp {
 /// the sprite atlas; untextured bodies fall back to their albedo colour. The
 /// lighting model is a soft Lambert term with limb darkening, so the lit side
 /// always faces the Sun and the far side falls into shadow.
+/// One half of a tilted ring. `front` is the lower arc, drawn after the
+/// planet so it crosses in front of the disc.
+fn draw_ring_arc(
+    painter: &egui::Painter,
+    center: Pos2,
+    radius_x: f32,
+    squash: f32,
+    width: f32,
+    color: Color32,
+    front: bool,
+) {
+    let steps = 28;
+    let mut pts = Vec::with_capacity(steps + 1);
+    for k in 0..=steps {
+        let t = k as f32 / steps as f32;
+        let a = if front {
+            t * std::f32::consts::PI
+        } else {
+            std::f32::consts::PI + t * std::f32::consts::PI
+        };
+        pts.push(center + Vec2::new(a.cos() * radius_x, a.sin() * radius_x * squash));
+    }
+    painter.add(egui::Shape::line(pts, Stroke::new(width, color)));
+}
+
 fn solar_shaded_disc(
     painter: &egui::Painter,
     texture: Option<egui::TextureId>,
@@ -7284,9 +7343,10 @@ fn solar_shaded_disc(
 
     // Light direction in view space, biased toward the camera so the disc keeps
     // a believable lit hemisphere rather than a flat sticker.
-    let sun3 = {
-        let v = Vec3::new(sun_dir.x, sun_dir.y, 0.55).normalize();
-        v
+    let sun3 = if sun_dir.length_sq() < 1.0e-4 {
+        Vec3::new(0.0, 0.0, 1.0)
+    } else {
+        Vec3::new(sun_dir.x, sun_dir.y, 0.55).normalize()
     };
     let ambient = 0.16f32;
     let diffuse = 0.92f32;

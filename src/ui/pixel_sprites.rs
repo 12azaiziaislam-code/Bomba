@@ -4494,28 +4494,89 @@ fn add_architecture_details(c: &mut PixelCanvas, kind: BuildingKind, wall: [u8; 
 
 fn make_tree_sprite(kind: usize, outline: [u8; 4]) -> PixelCanvas {
     let mut c = PixelCanvas::new(16, 20);
-    let trunk = [92, 58, 34, 255];
     match kind {
         0 => {
-            // Lush Oak
-            c.fill_rect(7, 12, 2, 6, trunk);
-            c.fill_circle(8, 8, 5, [34, 114, 44, 255]);
-            c.fill_circle(6, 7, 3, [76, 162, 68, 255]);
+            // Oak: rounded crown, lit leaves, shaded underside, barked trunk.
+            let leaf = [28, 108, 42, 255];
+            let lit = [92, 176, 72, 255];
+            let shade_l = [18, 72, 32, 255];
+            let bark = [102, 64, 36, 255];
+            let bark_hi = [148, 96, 52, 255];
+            let bark_dk = [62, 38, 22, 255];
+            for (y, x0, w) in [
+                (2, 6, 4),
+                (3, 4, 8),
+                (4, 3, 10),
+                (5, 2, 12),
+                (6, 2, 12),
+                (7, 2, 12),
+                (8, 3, 10),
+                (9, 3, 10),
+                (10, 4, 8),
+            ] {
+                c.fill_rect(x0, y, w, 1, if y < 6 { lit } else if y > 8 { shade_l } else { leaf });
+            }
+            c.set(5, 4, lit);
+            c.set(6, 3, [186, 214, 96, 255]);
+            c.set(8, 4, [170, 206, 88, 255]);
+            c.set(4, 8, shade_l);
+            c.set(11, 9, shade_l);
+            c.fill_rect(7, 11, 2, 6, bark);
+            c.fill_rect(7, 11, 1, 6, bark_hi);
+            c.set(8, 13, bark_dk);
+            c.set(8, 16, bark_dk);
+            c.set(6, 17, bark);
+            c.set(9, 17, bark);
+            c.set(5, 18, bark_dk);
+            c.set(10, 18, bark_dk);
         }
         1 => {
-            // Layered Taiga Pine
-            c.fill_rect(7, 13, 2, 5, trunk);
-            for y in 0..10 {
-                let hw = 1 + y / 2;
-                c.fill_rect(8 - hw, 4 + y, hw * 2, 1, [26, 84, 54, 255]);
+            // Pine: three needle tiers, each with a lit left edge.
+            let needle = [22, 78, 48, 255];
+            let lit = [64, 138, 78, 255];
+            let dark = [12, 48, 34, 255];
+            let bark = [86, 54, 32, 255];
+            for (top, rows, base_w) in [(1, 4, 3), (4, 4, 5), (7, 5, 7)] {
+                for i in 0..rows {
+                    let w = 1 + i.min(base_w);
+                    let x = 8 - w;
+                    c.fill_rect(x, top + i, w * 2, 1, needle);
+                    c.set(x, top + i, lit);
+                    c.set(x + w * 2 - 1, top + i, dark);
+                }
             }
-            c.fill_rect(7, 5, 2, 3, [58, 128, 78, 255]);
+            c.set(8, 1, lit);
+            c.fill_rect(7, 12, 2, 6, bark);
+            c.set(7, 13, [124, 82, 46, 255]);
+            c.set(8, 15, [58, 36, 20, 255]);
+            c.set(6, 18, bark);
+            c.set(9, 18, bark);
         }
         _ => {
-            // Beach/Savanna Palm
-            c.fill_rect(7, 8, 2, 10, [132, 92, 52, 255]);
-            c.fill_rect(3, 6, 10, 2, [64, 158, 58, 255]);
-            c.fill_rect(5, 4, 6, 2, [96, 192, 76, 255]);
+            // Palm: leaning trunk and separate fronds, not a flat green bar.
+            let bark = [146, 96, 52, 255];
+            let bark_hi = [186, 132, 74, 255];
+            let frond = [48, 148, 52, 255];
+            let frond_hi = [112, 196, 78, 255];
+            for y in 8..18 {
+                let lean = (17 - y) / 4;
+                c.set(7 + lean, y, bark_hi);
+                c.set(8 + lean, y, bark);
+            }
+            c.set(6, 17, bark);
+            c.set(9, 17, [96, 62, 34, 255]);
+            // Crown.
+            for (x, y) in [(4, 6), (5, 5), (6, 4), (7, 4), (8, 3), (9, 4), (10, 4), (11, 5), (12, 6)] {
+                c.set(x, y, frond_hi);
+            }
+            for (x, y) in [(3, 7), (4, 7), (5, 6), (11, 6), (12, 7), (13, 7)] {
+                c.set(x, y, frond);
+            }
+            for (x, y) in [(3, 8), (4, 8), (12, 8), (13, 8), (2, 6), (14, 6)] {
+                c.set(x, y, [28, 108, 44, 255]);
+            }
+            c.set(7, 5, [92, 58, 32, 255]);
+            c.set(8, 5, [168, 92, 48, 255]);
         }
     }
     c.apply_outline(outline);
@@ -4659,6 +4720,147 @@ fn make_rocket_sprite(with_flame: bool, outline: [u8; 4]) -> PixelCanvas {
     c
 }
 
+fn in_disc(dx: i32, dy: i32, cx: i32, cy: i32, rx: i32, ry: i32) -> bool {
+    if rx <= 0 || ry <= 0 {
+        return false;
+    }
+    let x = dx - cx;
+    let y = dy - cy;
+    x * x * ry * ry + y * y * rx * rx < rx * rx * ry * ry
+}
+
+/// Unlit surface colour. The solar view shades the disc itself, so a second
+/// light term here used to crush the night side into mud.
+fn planet_albedo(body: usize, dx: i32, dy: i32) -> [u8; 3] {
+    match body {
+        0 => {
+            let d2 = dx * dx + dy * dy;
+            if d2 < 36 {
+                [255, 248, 196]
+            } else if d2 < 196 {
+                if (dx + dy) % 5 == 0 {
+                    [255, 214, 96]
+                } else {
+                    [255, 176, 48]
+                }
+            } else if (dx - 8).abs() + (dy + 4).abs() < 6 {
+                [255, 236, 160]
+            } else {
+                [232, 92, 28]
+            }
+        }
+        1 => {
+            let rock = [150, 144, 136];
+            let craters = [(-7, -2, 4), (6, 5, 3), (1, -8, 2), (-3, 7, 5), (8, -6, 2)];
+            for (cx, cy, rad) in craters {
+                let r2 = (dx - cx) * (dx - cx) + (dy - cy) * (dy - cy);
+                if r2 < rad * rad {
+                    let rim = (rad - 1).max(1);
+                    return if r2 >= rim * rim {
+                        [196, 190, 182]
+                    } else {
+                        [108, 102, 96]
+                    };
+                }
+            }
+            rock
+        }
+        2 => {
+            let band = dy.rem_euclid(6);
+            if band <= 1 {
+                [244, 214, 150]
+            } else if band == 2 {
+                [255, 236, 196]
+            } else if band <= 4 {
+                [214, 164, 86]
+            } else {
+                [186, 132, 64]
+            }
+        }
+        3 => {
+            if dy.abs() > 15 {
+                return [236, 244, 250];
+            }
+            let land = in_disc(dx, dy, -7, 1, 5, 12)
+                || in_disc(dx, dy, -4, -8, 3, 4)
+                || in_disc(dx, dy, 3, 0, 5, 8)
+                || in_disc(dx, dy, 8, -3, 4, 5)
+                || in_disc(dx, dy, 9, 8, 3, 2);
+            let cloud = (dy == -6 && dx > -4 && dx < 8)
+                || (dy == 4 && dx > -10 && dx < 2)
+                || (dy == 9 && dx > 2 && dx < 12);
+            if cloud {
+                [242, 248, 255]
+            } else if land {
+                if dy > 6 {
+                    [168, 176, 86]
+                } else if dx < -2 {
+                    [46, 132, 58]
+                } else {
+                    [62, 150, 64]
+                }
+            } else if dy.abs() > 12 {
+                [28, 92, 168]
+            } else {
+                [24, 86, 176]
+            }
+        }
+        4 => {
+            let mare = in_disc(dx, dy, -3, 2, 8, 6);
+            let craters = [(7, -5, 3), (-8, -6, 2), (2, 8, 3), (8, 6, 2)];
+            for (cx, cy, rad) in craters {
+                let r2 = (dx - cx) * (dx - cx) + (dy - cy) * (dy - cy);
+                if r2 <= rad * rad {
+                    return if r2 + 2 >= rad * rad {
+                        [230, 232, 236]
+                    } else {
+                        [132, 136, 144]
+                    };
+                }
+            }
+            if mare {
+                [146, 150, 160]
+            } else {
+                [206, 208, 214]
+            }
+        }
+        5 => {
+            if dy.abs() > 15 {
+                return [236, 240, 246];
+            }
+            if (dx - 2).abs() <= 1 && dy > -6 && dy < 8 {
+                return [120, 48, 32];
+            }
+            if in_disc(dx, dy, 6, -4, 4, 3) {
+                return [214, 112, 64];
+            }
+            if (dx + dy) % 7 == 0 {
+                [196, 96, 58]
+            } else {
+                [168, 72, 44]
+            }
+        }
+        6 => {
+            if in_disc(dx, dy, 6, 2, 5, 3) {
+                return if dy < 2 { [236, 120, 84] } else { [176, 64, 48] };
+            }
+            match dy.rem_euclid(7) {
+                0 | 1 => [236, 214, 176],
+                2 => [168, 112, 78],
+                3 | 4 => [214, 164, 112],
+                5 => [146, 96, 70],
+                _ => [196, 148, 108],
+            }
+        }
+        _ => match dy.rem_euclid(5) {
+            0 => [244, 226, 176],
+            1 | 2 => [214, 184, 122],
+            3 => [236, 208, 150],
+            _ => [186, 154, 102],
+        },
+    }
+}
+
 fn make_planet_sprite(body_idx: usize) -> PixelCanvas {
     let size = 48_i32;
     let mut c = PixelCanvas::new(size as usize, size as usize);
@@ -4668,117 +4870,11 @@ fn make_planet_sprite(body_idx: usize) -> PixelCanvas {
         for x in 0..size {
             let dx = x - half;
             let dy = y - half;
-            let d2 = dx * dx + dy * dy;
-            if d2 > r * r {
+            if dx * dx + dy * dy > r * r {
                 continue;
             }
-            // Spherical pixel lighting from top-left
-            let light = (0.85 - (dx as f32 * 0.018 + dy as f32 * 0.018)).clamp(0.42, 1.18);
-            let n = (((x * 37 + y * 17) ^ (x * y * 7 + body_idx as i32 * 53)) & 15) as f32 / 15.0;
-            let base: [u8; 3] = match body_idx {
-                0 => {
-                    // Sun: swirling solar plasma!
-                    if n > 0.72 {
-                        [255, 242, 145]
-                    } else if n > 0.3 {
-                        [255, 195, 55]
-                    } else {
-                        [248, 138, 32]
-                    }
-                }
-                1 => {
-                    // Mercury: cratered grey rock
-                    if (dx + 6).pow(2) + (dy - 4).pow(2) < 16 {
-                        [118, 112, 108]
-                    } else {
-                        [164, 156, 148]
-                    }
-                }
-                2 => {
-                    // Venus: swirling golden-amber cloud bands
-                    let band = (y as f32 * 0.45 + n * 1.4).sin() * 0.5 + 0.5;
-                    if band > 0.55 {
-                        [238, 204, 134]
-                    } else {
-                        [204, 158, 86]
-                    }
-                }
-                3 => {
-                    // Earth: blue oceans + green/tan continents + white cloud wisps!
-                    let cont = ((dx as f32 * 0.22 + dy as f32 * 0.14).sin()
-                        + (dy as f32 * 0.28).cos())
-                        * 0.5;
-                    let cloud = ((x as f32 * 0.32 - y as f32 * 0.2).sin() + n) > 1.32;
-                    if dy.abs() > 16 {
-                        [236, 244, 250] // Polar ice
-                    } else if cloud {
-                        [242, 248, 255]
-                    } else if cont > 0.12 {
-                        if n > 0.7 {
-                            [152, 178, 82]
-                        } else {
-                            [54, 146, 62]
-                        }
-                    } else {
-                        [34, 102, 184]
-                    }
-                }
-                4 => {
-                    // Moon: craters & Maria
-                    let mare = (dx + 4).pow(2) + (dy + 3).pow(2) < 60;
-                    let crater = (dx - 6).pow(2) + (dy - 5).pow(2) < 14;
-                    if crater {
-                        [126, 128, 134]
-                    } else if mare {
-                        [154, 158, 166]
-                    } else {
-                        [204, 208, 216]
-                    }
-                }
-                5 => {
-                    // Mars: rusty canyons + polar ice caps + craters
-                    if dy.abs() > 16 {
-                        [238, 240, 245]
-                    } else if (dx - 5).pow(2) + (dy - 4).pow(2) < 18 {
-                        [152, 68, 44]
-                    } else if n > 0.6 {
-                        [216, 108, 66]
-                    } else {
-                        [188, 82, 48]
-                    }
-                }
-                6 => {
-                    // Jupiter: storm bands + Great Red Spot
-                    let spot = (dx - 6).pow(2) + (dy - 5).pow(2) < 16;
-                    if spot {
-                        [214, 92, 64]
-                    } else if (y / 3) % 2 == 0 {
-                        [224, 192, 152]
-                    } else {
-                        [184, 132, 94]
-                    }
-                }
-                _ => {
-                    // Saturn: golden cream bands
-                    if (y / 3) % 2 == 0 {
-                        [232, 212, 162]
-                    } else {
-                        [202, 178, 124]
-                    }
-                }
-            };
-
-            let lit = if body_idx == 0 { 1.0 } else { light };
-            c.set(
-                x,
-                y,
-                [
-                    (base[0] as f32 * lit).clamp(0.0, 255.0) as u8,
-                    (base[1] as f32 * lit).clamp(0.0, 255.0) as u8,
-                    (base[2] as f32 * lit).clamp(0.0, 255.0) as u8,
-                    255,
-                ],
-            );
+            let base = planet_albedo(body_idx, dx, dy);
+            c.set(x, y, [base[0], base[1], base[2], 255]);
         }
     }
     if body_idx != 0 {
@@ -13469,35 +13565,54 @@ fn make_ground_detail_sprite(detail: GroundDetail, _outline: [u8; 4]) -> PixelCa
         }
         GroundDetail::GrassTuftA | GroundDetail::GrassTuftB => {
             let col = if detail == GroundDetail::GrassTuftA {
-                rgba(76, 152, 66)
+                rgba(62, 138, 48)
             } else {
-                rgba(102, 170, 72)
+                rgba(96, 168, 58)
             };
-            for &(x, y, h) in &[(4, 12, 5), (7, 10, 7), (10, 13, 4), (12, 11, 6)] {
+            let hi = shade(col, 1.28);
+            let dk = shade(col, 0.72);
+            // A clump: blades lean, with a lit edge and a dark base.
+            for &(x, y, h, lean) in &[
+                (4, 11, 6, -1),
+                (6, 9, 8, 0),
+                (8, 10, 7, 1),
+                (11, 12, 5, 1),
+                (13, 11, 6, -1),
+            ] {
                 c.fill_rect(x, y, 1, h, col);
-                c.set(x + 1, y + 1, shade(col, 1.16));
+                c.set(x + lean, y, hi);
+                c.set(x, y + h - 1, dk);
             }
+            c.fill_rect(5, 17, 7, 1, dk);
         }
         GroundDetail::GrassDry => {
-            let col = rgba(176, 160, 82);
-            for &(x, y, h) in &[(4, 12, 5), (7, 11, 6), (10, 13, 4), (12, 12, 5)] {
+            let col = rgba(186, 158, 72);
+            let hi = rgba(214, 186, 96);
+            for &(x, y, h) in &[(4, 11, 6), (7, 9, 8), (10, 12, 5), (12, 10, 6)] {
                 c.fill_rect(x, y, 1, h, col);
-                c.set(x - 1, y + 2, shade(col, 0.84));
+                c.set(x + 1, y + 1, hi);
+                c.set(x - 1, y + h - 2, shade(col, 0.75));
             }
+            c.fill_rect(4, 17, 9, 1, rgba(150, 124, 64));
         }
         GroundDetail::GrassLush => {
-            let col = rgba(58, 144, 64);
-            for &(x, y, h) in &[(3, 11, 6), (6, 9, 8), (9, 12, 5), (12, 10, 7)] {
-                c.fill_rect(x, y, 1, h, col);
-                c.set(x + 1, y, shade(col, 1.2));
-                c.set(x - 1, y + 3, shade(col, 0.8));
+            let col = rgba(42, 132, 48);
+            let hi = rgba(118, 196, 72);
+            for &(x, y, h) in &[(3, 10, 7), (6, 8, 9), (9, 11, 6), (12, 9, 8)] {
+                c.fill_rect(x, y, 2, h, col);
+                c.set(x, y, hi);
+                c.set(x + 1, y + 2, shade(col, 0.78));
             }
+            c.fill_rect(4, 17, 8, 1, shade(col, 0.7));
         }
         GroundDetail::RockSmall => {
-            c.fill_rect(5, 13, 6, 3, rgba(128, 126, 122));
-            c.fill_rect(6, 12, 4, 1, rgba(154, 152, 146));
-            c.fill_rect(5, 15, 6, 1, rgba(88, 86, 82));
-            c.set(7, 12, rgba(186, 184, 176));
+            c.fill_rect(4, 13, 8, 4, rgba(112, 108, 102));
+            c.fill_rect(5, 12, 5, 2, rgba(158, 154, 146));
+            c.fill_rect(6, 11, 3, 1, rgba(186, 182, 172));
+            c.fill_rect(4, 16, 8, 1, rgba(72, 68, 64));
+            c.set(5, 13, rgba(210, 206, 196));
+            c.set(10, 14, rgba(86, 82, 78));
+            c.set(7, 15, rgba(96, 92, 88));
         }
         GroundDetail::RockMossy => {
             c.fill_rect(4, 13, 7, 3, rgba(116, 116, 110));
