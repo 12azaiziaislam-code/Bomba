@@ -184,6 +184,11 @@ pub struct BeingExtras {
     pub tribe_members: usize,
     pub nearby_predators: usize,
     pub events: Vec<(f64, &'static str)>,
+    /// Real curiosity signals from this being's neural brain.
+    pub curiosity: f32,
+    pub competence: f32,
+    pub learning_progress: f32,
+    pub goal_switches: u32,
 }
 
 impl BeingExtras {
@@ -207,6 +212,10 @@ impl BeingExtras {
         let tribe = snap
             .tribe_id
             .and_then(|tid| sim.civ.tribes.iter().find(|t| t.id == tid));
+        let brain = sim
+            .beings
+            .index_of_id(snap.id)
+            .and_then(|idx| sim.beings.brains.get(idx));
 
         Self {
             needs: mind.map(|m| m.needs),
@@ -223,6 +232,12 @@ impl BeingExtras {
             tribe_members: tribe.map(|t| t.member_count).unwrap_or(0),
             nearby_predators: count_predators_near(&sim.fauna, snap.x, snap.y, 26.0),
             events,
+            curiosity: brain.map(|b| b.curiosity()).unwrap_or(0.0),
+            competence: brain
+                .map(|b| b.competence.clamp(0.0, 1.0))
+                .unwrap_or(0.0),
+            learning_progress: brain.map(|b| b.learning_progress()).unwrap_or(0.0),
+            goal_switches: mind.map(|m| m.goal_switches).unwrap_or(0),
         }
     }
 }
@@ -1296,6 +1311,38 @@ pub fn draw_being_dossier(
         if let Some(focus) = extras.focus_goal {
             chip_line(ui, &[(focus.name(), theme::CYAN)]);
         }
+        // Real signals from the being's learned world model. Curiosity is the
+        // last intrinsic reward, competence comes from actual outcomes, and
+        // learning progress is the current drop in prediction error.
+        ui.add_space(2.0);
+        meter(
+            ui,
+            "Curiosity",
+            extras.curiosity,
+            theme::VIOLET,
+            &format_percent(extras.curiosity),
+        );
+        meter(
+            ui,
+            "Competence",
+            extras.competence,
+            theme::GREEN,
+            &format_percent(extras.competence),
+        );
+        meter(
+            ui,
+            "Learning progress",
+            extras.learning_progress,
+            theme::CYAN,
+            &format_percent(extras.learning_progress),
+        );
+        theme::stat_row(
+            ui,
+            "Goal switches",
+            &format!("{}", extras.goal_switches),
+            theme::TEXT_DIM,
+        );
+        ui.add_space(2.0);
         for (name, value) in goal_rows(dossier) {
             let focused = extras
                 .focus_goal

@@ -35,6 +35,10 @@ const GOAL_MIN: f32 = 0.35;
 const GOAL_MAX: f32 = 2.60;
 const EVENT_FLOOR: f32 = 0.015;
 const PLACE_FLOOR: f32 = 0.04;
+/// A planned goal is only abandoned when another goal clearly beats it. This
+/// is a real switching cost: without it, near-equal scores would flicker every
+/// tick and no intention could ever be committed to.
+const SWITCH_MARGIN: f32 = 0.10;
 
 /// The learned goal hierarchy. The order is also the default tie-break order:
 /// survival first, exploration last.
@@ -180,6 +184,27 @@ impl Outcome {
             Outcome::Failed => Goal::Survive,
         }
     }
+
+    /// Whether this real outcome counts as a success for the goal it served.
+    /// Kept here so telemetry and goal learning classify events identically.
+    fn is_success(self, strength: f32) -> bool {
+        !matches!(
+            self,
+            Outcome::Failed | Outcome::Starved | Outcome::Injured
+        ) && strength >= 0.0
+    }
+}
+
+/// Bounded, cumulative telemetry derived only from real simulated outcomes.
+/// Counters are monotonic for a run; they never feed back into decisions.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct AutonomyReport {
+    pub outcomes: u64,
+    pub successes: u64,
+    pub failures: u64,
+    pub explorations: u64,
+    pub discoveries: u64,
+    pub goal_switches: u64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -632,6 +657,8 @@ pub struct BeingMind {
     pub conviction: f32,
     pub last_day: f64,
     pub replans: u32,
+    /// Real goal changes over this mind's lifetime. Telemetry only.
+    pub goal_switches: u32,
     pub explore_target: Option<(f32, f32)>,
     pub last_outcome: Option<Outcome>,
     last_intent: Intent,
@@ -683,6 +710,7 @@ impl BeingMind {
             conviction: 0.0,
             last_day: 0.0,
             replans: 0,
+            goal_switches: 0,
             explore_target: None,
             last_outcome: None,
             last_intent: Intent {
@@ -798,6 +826,7 @@ impl BeingMind {
                 0.0
             },
             replans: state.replans,
+            goal_switches: 0,
             explore_target: state.explore_target,
             last_outcome: state.last_outcome,
             last_intent: state.intent.map_or(
@@ -980,6 +1009,19 @@ impl BeingMind {
                 best_score = v;
             }
         }
+        // Commitment: while a plan is active, a challenger must beat the
+        // current goal by more than the switching cost. The cost grows with
+        // the learned weight of the current goal, so goals that have actually
+        // paid off are harder to abandon than untested ones.
+        if !self.plan.is_empty() && best != self.current_goal {
+            let affinity = ((self.goals[self.current_goal.index()] - GOAL_MIN)
+                / (GOAL_MAX - GOAL_MIN))
+                .clamp(0.0, 1.0);
+            let margin = SWITCH_MARGIN + 0.10 * affinity;
+            if best_score < scores[self.current_goal.index()] + margin {
+                best = self.current_goal;
+            }
+        }
         best
     }
 
@@ -1011,6 +1053,9 @@ impl BeingMind {
             } else {
                 situation_goal
             };
+            if goal != self.current_goal {
+                self.goal_switches = self.goal_switches.saturating_add(1);
+            }
             self.current_goal = goal;
             self.build_plan(goal, sit, day);
             self.replan_in = (2.4 - self.ambition * 0.8
@@ -1607,6 +1652,7 @@ impl BeingMind {
 pub struct AutonomySystem {
     ids: Vec<u64>,
     minds: Vec<BeingMind>,
+    counter: AutonomyReport,
 }
 
 impl AutonomySystem {
@@ -1614,6 +1660,7 @@ impl AutonomySystem {
         Self {
             ids: Vec::new(),
             minds: Vec::new(),
+            counter: AutonomyReport::default(),
         }
     }
 
@@ -1784,9 +1831,33 @@ impl AutonomySystem {
     }
 
     pub fn record(&mut self, idx: usize, outcome: Outcome, day: f64, strength: f32) {
+        self.counter.outcomes = self.counter.outcomes.saturating_add(1);
+        if outcome.is_success(strength) {
+            self.counter.successes = self.counter.successes.saturating_add(1);
+        } else {
+            self.counter.failures = self.counter.failures.saturating_add(1);
+        }
+        if outcome == Outcome::Explored {
+            self.counter.explorations = self.counter.explorations.saturating_add(1);
+        }
+        if outcome == Outcome::Discovery {
+            self.counter.discoveries = self.counter.discoveries.saturating_add(1);
+        }
         if let Some(mind) = self.minds.get_mut(idx) {
             mind.record_outcome(outcome, day, strength);
         }
+    }
+
+    /// Cumulative real-outcome telemetry. `goal_switches` is summed from the
+    /// minds because switches happen inside the per-mind plan update.
+    pub fn report(&self) -> AutonomyReport {
+        let mut report = self.counter;
+        report.goal_switches = self
+            .minds
+            .iter()
+            .map(|m| m.goal_switches as u64)
+            .sum();
+        report
     }
 
     /// Remembered affinity toward one specific citizen, 0 when never met.
@@ -2120,6 +2191,80 @@ mod tests {
         .with_school(70.0, 50.0, false);
         assert_eq!(m.choose_goal(&sit), Goal::Learn);
         assert_eq!(m.preferred_role(), CitizenRole::Scholar);
+    }
+
+    #[test]
+    fn goals_switch_on_real_outcomes() {
+        let mut m = mind(Personality::Social);
+        m.goals[Goal::Learn.index()] = 1.55;
+        m.goals[Goal::Explore.index()] = 0.45;
+        let studying = stable_situation()
+            .with_home(12.0, 12.0)
+            .with_school(70.0, 50.0, false);
+        assert_eq!(m.tick(&studying, 0.5, 1.0).goal, Goal::Learn);
+
+        // Many real explorations make the Explore goal pay off. Nothing here
+        // is scripted: the weights move only because the outcomes happened.
+        for day in 0..40 {
+            m.record_outcome(Outcome::Explored, day as f64, 1.0);
+        }
+        assert!(m.goals[Goal::Explore.index()] > m.goals[Goal::Learn.index()]);
+
+        let mut frontier = stable_situation().with_home(12.0, 12.0);
+        frontier.school = None;
+        frontier.frontier = Some((95.0, 95.0));
+        let after = m.tick(&frontier, 4.0, 120.0).goal;
+        assert_eq!(after, Goal::Explore, "learned exploration must win");
+        assert!(m.goal_switches >= 1);
+    }
+
+    #[test]
+    fn commitment_costs_stop_goal_flicker() {
+        let mut m = mind(Personality::Curious);
+        m.current_goal = Goal::Learn;
+        m.goals = [GOAL_MIN; GOAL_COUNT];
+        m.goals[Goal::Learn.index()] = 1.0;
+        m.goals[Goal::Explore.index()] = 1.0;
+        let mut sit = stable_situation().with_home(12.0, 12.0);
+        sit.frontier = Some((95.0, 95.0));
+        let base = m.goal_scores(&sit);
+        assert!(base[Goal::Learn.index()] > 0.0 && base[Goal::Explore.index()] > 0.0);
+        // Make Explore only just better than Learn.
+        m.goals[Goal::Explore.index()] =
+            (base[Goal::Learn.index()] + 0.05) / base[Goal::Explore.index()];
+        assert_eq!(m.choose_goal(&sit), Goal::Explore);
+
+        // An active plan adds a real switching cost: the barely-better
+        // challenger no longer unseats the committed goal.
+        m.plan.push(PlanStep {
+            goal: Goal::Learn,
+            action: Action::Study,
+            target: None,
+            expires: 99.0,
+        });
+        assert_eq!(m.choose_goal(&sit), Goal::Learn);
+    }
+
+    #[test]
+    fn outcome_report_counts_only_real_events() {
+        let mut system = AutonomySystem::new();
+        system.push_being(
+            1,
+            Personality::Curious,
+            CultureStyle::Timberland,
+            42,
+            None,
+        );
+        system.record(0, Outcome::Explored, 1.0, 1.0);
+        system.record(0, Outcome::Discovery, 1.1, 1.0);
+        system.record(0, Outcome::Failed, 1.2, -1.0);
+        let report = system.report();
+        assert_eq!(report.outcomes, 3);
+        assert_eq!(report.successes, 2);
+        assert_eq!(report.failures, 1);
+        assert_eq!(report.explorations, 1);
+        assert_eq!(report.discoveries, 1);
+        assert_eq!(report.goal_switches, 0);
     }
 
     #[test]

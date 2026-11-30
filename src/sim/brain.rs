@@ -582,13 +582,11 @@ impl NeuralBrain {
     }
 
     /// Curiosity-driven exploration shared by both architectures. Unfamiliar
-    /// states probe harder, competence suppresses noise, and a tiny floor
-    /// keeps a mature agent from locking into one action forever.
+    /// states and an uncertain world model probe harder, competence suppresses
+    /// noise, and a tiny floor keeps a mature agent from locking into one
+    /// action forever.
     fn shape_actions(&mut self, out: &mut [f32; NUM_OUTPUTS]) {
-        let competence_scale = 1.0 - 0.65 * self.competence.clamp(0.0, 1.0);
-        let curiosity_scale = 1.0 + 0.8 * self.novelty;
-        let explore =
-            (self.exploration * competence_scale * curiosity_scale).clamp(0.0, 0.30);
+        let explore = self.exploration_amplitude();
         if explore > 1e-4 {
             for value in out.iter_mut() {
                 *value = (*value + self.next_noise() * explore).clamp(-1.0, 1.0);
@@ -597,6 +595,33 @@ impl NeuralBrain {
         // Experience and competence both shrink exploration, but never to 0.
         let decay = 0.00022 + 0.00090 * self.competence.clamp(0.0, 1.0);
         self.exploration = (self.exploration - decay).max(MIN_EXPLORATION);
+    }
+
+    /// How much action noise the brain would add right now. Derived from the
+    /// real novelty input and the world model's own prediction uncertainty,
+    /// then suppressed by competence. Public for telemetry and tests.
+    pub fn exploration_amplitude(&self) -> f32 {
+        let uncertainty = self.world_model.uncertainty();
+        let novelty = self.novelty.clamp(0.0, 1.0).max(0.35 * uncertainty);
+        let competence_scale = 1.0 - 0.65 * self.competence.clamp(0.0, 1.0);
+        let curiosity_scale = 1.0 + 0.8 * novelty;
+        (self.exploration * competence_scale * curiosity_scale).clamp(0.0, 0.30)
+    }
+
+    /// Normalized curiosity from the most recent world-model prediction.
+    pub fn curiosity(&self) -> f32 {
+        (self.world_model.last_reward() / crate::sim::curiosity::MAX_INTRINSIC).clamp(0.0, 1.0)
+    }
+
+    /// Normalized raw learning progress of the forward model.
+    pub fn learning_progress(&self) -> f32 {
+        (self.world_model.progress() * 10.0).clamp(0.0, 1.0)
+    }
+
+    /// World-model uncertainty in `[0, 1]`; exploration and the inspector both
+    /// read this rather than inventing a separate signal.
+    pub fn uncertainty(&self) -> f32 {
+        self.world_model.uncertainty()
     }
 
     /// Deterministic xorshift noise in `[-1, 1]`. Keeping the state inside the
@@ -954,6 +979,54 @@ mod tests {
         }
         assert!(brain.habituation <= 0.85 + 1e-6);
         assert!((brain.habituation - saturated).abs() < 0.2);
+    }
+
+    #[test]
+    fn novelty_raises_exploration_and_competence_suppresses_it() {
+        let mut rng = StdRng::seed_from_u64(17);
+        let mut brain = NeuralBrain::new_minimal(&mut rng);
+        brain.exploration = 0.15;
+        brain.novelty = 0.0;
+        brain.competence = 0.0;
+        let calm = brain.exploration_amplitude();
+
+        brain.novelty = 1.0;
+        let novel = brain.exploration_amplitude();
+        assert!(
+            novel > calm * 1.5,
+            "novelty must raise exploration: calm {calm}, novel {novel}"
+        );
+
+        // Competence is a suppressor: the same novel state probes far less
+        // once the agent has genuinely become good at the world.
+        brain.competence = 1.0;
+        let skilled = brain.exploration_amplitude();
+        assert!(
+            skilled < novel * 0.6,
+            "competence must suppress exploration: novel {novel}, skilled {skilled}"
+        );
+        assert!(skilled >= 0.0 && skilled <= 0.30);
+    }
+
+    #[test]
+    fn curiosity_signal_is_bounded_and_derived_from_the_world_model() {
+        let mut rng = StdRng::seed_from_u64(19);
+        let mut brain = NeuralBrain::new_minimal(&mut rng);
+        assert_eq!(brain.curiosity(), 0.0);
+        assert!(brain.learning_progress() == 0.0);
+        for step in 0..600 {
+            let mut inputs = fixed_inputs(0.4);
+            inputs[3] = ((step as f32) * 0.2).sin() * 0.5 + 0.5;
+            inputs[NUM_INPUTS - 1] = 0.4;
+            let out = brain.forward(&inputs);
+            brain.observe_world(&inputs, &out);
+            let intrinsic = brain.take_intrinsic();
+            assert!(intrinsic.is_finite());
+            assert!((0.0..=crate::sim::curiosity::MAX_INTRINSIC + 1e-6).contains(&intrinsic));
+            assert!((0.0..=1.0).contains(&brain.curiosity()));
+            assert!((0.0..=1.0).contains(&brain.learning_progress()));
+            assert!((0.0..=1.0).contains(&brain.uncertainty()));
+        }
     }
 
     #[test]

@@ -1,6 +1,6 @@
 use crate::sim::aftermath::{DeathPulse, MAX_DEATH_PULSES};
 use crate::sim::autonomy::{
-    Action as AutonomyAction, AutonomySystem, Intent as AutonomyIntent, MindSeed, Outcome,
+    Action as AutonomyAction, AutonomySystem, Goal, Intent as AutonomyIntent, MindSeed, Outcome,
     Situation,
 };
 use crate::sim::beliefs::{
@@ -1220,6 +1220,20 @@ pub struct BeingsWorld {
     pub skipped_think_count: usize,
     pub avg_social_need: f32,
     pub avg_heard_trust: f32,
+    /// Mean normalized curiosity reward carried by living brains.
+    pub avg_curiosity: f32,
+    /// Mean learned competence in `[0, 1]`.
+    pub avg_competence: f32,
+    /// Mean normalized world-model learning progress in `[0, 1]`.
+    pub avg_learning_progress: f32,
+    /// Fraction of living beings whose current goal is Explore.
+    pub exploration_pct: f32,
+    /// Cumulative real outcomes that succeeded / failed.
+    pub goal_successes: u64,
+    pub goal_failures: u64,
+    /// Cumulative real explorations and inventions are recorded separately
+    /// from autonomy reports; inventions stay in `total_inventions`.
+    pub total_explorations: u64,
 }
 
 impl BeingsWorld {
@@ -1373,6 +1387,13 @@ impl BeingsWorld {
             skipped_think_count: 0,
             avg_social_need: 0.35,
             avg_heard_trust: 0.5,
+            avg_curiosity: 0.0,
+            avg_competence: 0.0,
+            avg_learning_progress: 0.0,
+            exploration_pct: 0.0,
+            goal_successes: 0,
+            goal_failures: 0,
+            total_explorations: 0,
         };
         w.spawn_proto_beings(planet, initial_count);
         w.recompute_stats();
@@ -5554,6 +5575,10 @@ impl BeingsWorld {
             self.signaling_ratio = 0.0;
             self.avg_social_need = 0.0;
             self.avg_heard_trust = 0.0;
+            self.avg_curiosity = 0.0;
+            self.avg_competence = 0.0;
+            self.avg_learning_progress = 0.0;
+            self.exploration_pct = 0.0;
             return;
         }
         let mut sum_h = 0usize;
@@ -5563,6 +5588,10 @@ impl BeingsWorld {
         let mut sum_imm = 0.0f32;
         let mut sum_social = 0.0f32;
         let mut sum_trust = 0.0f32;
+        let mut sum_curiosity = 0.0f32;
+        let mut sum_competence = 0.0f32;
+        let mut sum_progress = 0.0f32;
+        let mut exploring = 0usize;
         let mut sig_active = 0usize;
         let mut infected = 0usize;
         let mut max_gen = self.max_generation;
@@ -5578,6 +5607,17 @@ impl BeingsWorld {
             sum_imm += (self.genome[i].immunity_gene + self.recovered_immunity[i] * 0.5).min(1.0);
             sum_social += self.social_need[i];
             sum_trust += self.heard_trust[i];
+            sum_curiosity += self.brains[i].curiosity();
+            sum_competence += self.brains[i].competence.clamp(0.0, 1.0);
+            sum_progress += self.brains[i].learning_progress();
+            if self
+                .autonomy
+                .mind(i)
+                .map(|m| m.current_goal == Goal::Explore)
+                .unwrap_or(false)
+            {
+                exploring += 1;
+            }
             if self.speaking[i] {
                 sig_active += 1;
             }
@@ -5598,6 +5638,14 @@ impl BeingsWorld {
         self.avg_immunity = sum_imm / nf;
         self.avg_social_need = sum_social / nf;
         self.avg_heard_trust = sum_trust / nf;
+        self.avg_curiosity = sum_curiosity / nf;
+        self.avg_competence = sum_competence / nf;
+        self.avg_learning_progress = sum_progress / nf;
+        self.exploration_pct = exploring as f32 / nf;
+        let report = self.autonomy.report();
+        self.goal_successes = report.successes;
+        self.goal_failures = report.failures;
+        self.total_explorations = report.explorations;
         self.infected_count = infected;
         self.signaling_ratio = sig_active as f32 / nf;
     }

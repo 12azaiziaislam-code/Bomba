@@ -39,6 +39,10 @@ const PROGRESS_GAIN: f32 = 6.0;
 const WEIGHT_LIMIT: f32 = 4.0;
 /// Fraction of the slow error that the fast error must undercut.
 const DEAD_BAND: f32 = 0.30;
+/// Below this fast error there is nothing left to learn, so no progress
+/// reward is paid even while a slow tracker is still catching up. This stops
+/// repeated, fully expected outcomes from paying a long tail.
+const MIN_PROGRESS_ERROR: f32 = 0.01;
 
 #[derive(Clone, Debug)]
 pub struct ForwardModel {
@@ -47,6 +51,9 @@ pub struct ForwardModel {
     has_prev: bool,
     err_fast: f32,
     err_slow: f32,
+    /// Reward from the last completed prediction, in `[0, MAX_INTRINSIC]`.
+    /// Telemetry only; the reward itself was already returned by `observe`.
+    last_reward: f32,
     /// Ticks of experience. Curiosity fades as the model matures.
     pub updates: u32,
 }
@@ -71,6 +78,7 @@ impl ForwardModel {
             has_prev: false,
             err_fast: 0.0,
             err_slow: 0.0,
+            last_reward: 0.0,
             updates: 0,
         }
     }
@@ -91,6 +99,30 @@ impl ForwardModel {
     /// Current smoothed prediction error (telemetry and tests).
     pub fn error(&self) -> f32 {
         self.err_fast
+    }
+
+    /// Reward earned for the most recent prediction. Bounded and already
+    /// capped, so UI/telemetry cannot inflate it.
+    pub fn last_reward(&self) -> f32 {
+        self.last_reward
+    }
+
+    /// Raw learning progress: how far the fast error has fallen below the
+    /// slow error. Positive only while the model is genuinely improving.
+    pub fn progress(&self) -> f32 {
+        (self.err_slow - self.err_fast).max(0.0)
+    }
+
+    /// Model uncertainty in `[0, 1]`: high while predictions are still wrong,
+    /// low once the world is understood. Used to drive exploration, so it is
+    /// derived only from real prediction error.
+    pub fn uncertainty(&self) -> f32 {
+        (self.err_fast / (1.0 + self.err_fast)).clamp(0.0, 1.0)
+    }
+
+    /// Confidence in the current model, the complement of uncertainty.
+    pub fn confidence(&self) -> f32 {
+        1.0 - self.uncertainty()
     }
 
     /// Feed the new observation. `act` are the actions chosen *this* tick,
@@ -137,7 +169,11 @@ impl ForwardModel {
             // noise produces on its own, so only a clearly falling error
             // counts as progress. Without it, rectified noise would pay.
             let gap = self.err_slow - self.err_fast;
-            let progress = (gap - DEAD_BAND * self.err_slow).max(0.0);
+            let progress = if self.err_fast > MIN_PROGRESS_ERROR {
+                (gap - DEAD_BAND * self.err_slow).max(0.0)
+            } else {
+                0.0
+            };
             // Fades with experience so mature minds are not endlessly lured.
             let maturity = 1.0 / (1.0 + self.updates as f32 / 4000.0);
             reward = (progress * PROGRESS_GAIN * maturity).clamp(0.0, MAX_INTRINSIC);
@@ -153,6 +189,7 @@ impl ForwardModel {
         }
         self.prev_ctx[CTX - 1] = 1.0;
         self.has_prev = true;
+        self.last_reward = reward;
         reward
     }
 }
@@ -247,5 +284,86 @@ mod tests {
         let child = parent.inherit();
         assert_eq!(child.updates, 0);
         assert!(child.error() == 0.0);
+        assert!(child.last_reward() == 0.0);
+    }
+
+    #[test]
+    fn intrinsic_reward_falls_as_the_model_learns() {
+        // Same learnable world throughout. Early learning should pay much
+        // more than late learning once the mapping is understood.
+        let mut m = ForwardModel::new();
+        let mut s = 21u64;
+        let mut obs0 = 0.0_f32;
+        let (mut early, mut late) = (0.0_f32, 0.0_f32);
+        for t in 0..900 {
+            let a = [lcg(&mut s), 0.0, 0.0];
+            let next = [0.0, 0.7 * a[0], 0.0, 0.0, 0.0];
+            let r = m.observe([obs0, 0.0, 0.0, 0.0, 0.0], a);
+            if t < 80 {
+                early += r;
+            } else if t >= 700 {
+                late += r;
+            }
+            obs0 = next[1];
+        }
+        assert!(early > 0.0, "early learning must be rewarded");
+        assert!(
+            late < early * 0.25,
+            "reward must fall as the model learns: early {early}, late {late}"
+        );
+        assert!(m.error() < 0.05, "model must converge, err {}", m.error());
+        assert!(m.confidence() > 0.9, "confidence should rise with learning");
+    }
+
+    #[test]
+    fn repeated_expected_outcomes_pay_no_reward() {
+        // First learn a real action-dependent regularity, which must pay.
+        let mut m = ForwardModel::new();
+        let mut s = 29u64;
+        let mut obs0 = 0.0_f32;
+        let mut teaching = 0.0;
+        for _ in 0..400 {
+            let a = [lcg(&mut s), 0.0, 0.0];
+            let next = 0.6 * a[0];
+            teaching += m.observe([obs0, 0.0, 0.0, 0.0, 0.0], a);
+            obs0 = next;
+        }
+        assert!(teaching > 0.0, "learning a real regularity must pay");
+
+        // Then live through the same expected outcome again and again. Once
+        // it is fully predicted, intrinsic reward must fall to zero.
+        let obs = [0.45, -0.20, 0.10, 0.30, 0.05];
+        let act = [0.25, -0.10, 0.0];
+        for _ in 0..200 {
+            let _ = m.observe(obs, act);
+        }
+        let mut late = 0.0;
+        for _ in 0..400 {
+            late += m.observe(obs, act);
+        }
+        assert!(
+            late < 1e-4,
+            "repeated expected outcomes still paid {late}; reward is gameable"
+        );
+        assert!(m.progress() < 1e-3);
+    }
+
+    #[test]
+    fn intrinsic_reward_is_deterministic_for_the_same_history() {
+        let run = || {
+            let mut m = ForwardModel::new();
+            let mut s = 33u64;
+            let mut out = Vec::new();
+            for _ in 0..500 {
+                let obs = [lcg(&mut s), lcg(&mut s), lcg(&mut s), lcg(&mut s), lcg(&mut s)];
+                let act = [lcg(&mut s), lcg(&mut s), lcg(&mut s)];
+                out.push(m.observe(obs, act));
+            }
+            out
+        };
+        let a = run();
+        let b = run();
+        assert_eq!(a, b, "same history must yield identical curiosity rewards");
+        assert!(a.iter().all(|r| r.is_finite() && *r <= MAX_INTRINSIC));
     }
 }
