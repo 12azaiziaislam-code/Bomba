@@ -11,9 +11,9 @@ This is a source-level coverage audit, not a pixel-by-pixel art review. The mani
 | Manifest entries | 5938 |
 | Design slots (non-alias frames) | 6721 |
 | Packed art (`exists`) | 5696 entries / 6307 slots |
-| Procedural runtime art (`procedural`) | 156 entries / 328 slots |
-| No dedicated art (`missing`) | 86 entries / 86 slots |
-| Implemented design coverage | 98.72% (minimum 98.00%): PASS |
+| Procedural runtime art (`procedural`) | 239 entries / 411 slots |
+| No dedicated art (`missing`) | 3 entries / 3 slots |
+| Implemented design coverage | 99.96% (minimum 98.00%): PASS |
 | Manifest validation | PASS (0 errors) |
 | Unique ids | 5938 of 5938 (0 duplicates) |
 | Unknown categories / sources | 0 / 0 |
@@ -37,10 +37,10 @@ This is a source-level coverage audit, not a pixel-by-pixel art review. The mani
 | `terrain` | 52 | 52 | 23 | 29 | 0 | 100.00% | ground_detail, draw_terrain_25d, classify_biome | `ground_details`, `terrain_tiles` |
 | `road` | 6 | 96 | 0 | 6 | 0 | 100.00% | map_screen::draw_roads / RoadSurface | `roads_planned` |
 | `bridge` | 24 | 24 | 0 | 24 | 0 | 100.00% | draw_bridge_geometry | `bridges_planned` |
-| `ui` | 65 | 65 | 0 | 0 | 65 | 0.00% | theme::icon_button, ViewMode, InspectorTab, MenuIcon | `ui_icons_planned` |
-| `space` | 61 | 61 | 0 | 43 | 18 | 70.49% | make_planet_sprite, make_mars_terra_sprite, make_rocket_sprite, draw_offworld_surface, planet::redraw_overlay | `celestial`, `offworld_buildings`, `offworld_surfaces`, `rockets` |
+| `ui` | 65 | 65 | 0 | 65 | 0 | 100.00% | icon_atlas::render_icon (65 x 16x16), theme::icon_button, ViewMode, InspectorTab, MenuIcon | `ui_icons_planned` |
+| `space` | 61 | 61 | 0 | 61 | 0 | 100.00% | space_icons::draw_icon (18 x 20x20), make_planet_sprite, make_mars_terra_sprite, make_rocket_sprite, draw_offworld_surface, planet::redraw_overlay | `celestial`, `offworld_buildings`, `offworld_surfaces`, `rockets` |
 | `effect` | 30 | 30 | 0 | 30 | 0 | 100.00% | emote_tex, draw_weather_overlay, draw_disasters, draw_ground_ring | `emotes`, `weather_effects` |
-| **Total** | **5938** | **6721** | **5696** | **156** | **86** | **98.72%** | | |
+| **Total** | **5938** | **6721** | **5696** | **239** | **3** | **99.96%** | | |
 
 ## What exists today
 
@@ -61,6 +61,7 @@ In addition, these are drawn at runtime as individual textures, primitives, shad
 
 - 14 wildlife species x 4 gait frames (plus legacy 2-frame inspector portraits).
 - 8 planets, the Mars terraforming overlay and 2 rockets.
+- 65 UI atlas icons (16x16 individual textures) and 18 space-program icons (20x20 cells packed into a 6x3 atlas).
 - 8 reaction-emote textures, 2 caravan frames and 8 hauler frames (4 transport modes).
 - 6 road surfaces x 16 four-bit autotile masks (geometry generated, not packed).
 - 4 crossing kinds x 3 spans x 2 axes of bridge geometry.
@@ -74,102 +75,13 @@ Imported override ids: `animal/deer`, `building/hearth/hide/timberland/humble`, 
 
 ## Real gaps: designs with no dedicated art
 
-86 manifest entries (86 slots) are reserved but not implemented. 15 have a runtime stand-in; 71 have no stand-in at all. A stand-in is not the missing slot: it is an existing texture or primitive the game uses instead.
+3 manifest entries (3 slots) are reserved but not implemented. 3 have a runtime stand-in; 0 have no stand-in at all. A stand-in is not the missing slot: it is an existing texture or primitive the game uses instead.
 
 ### `hat` - 3 entries / 3 slots
 
 - `hat/stone_and_fire/forager` - `character_expansion[0]`, src/ui/pixel_sprites.rs::humanoid_hat - Stone & Fire roles are deliberately bare-headed: humanoid_hat returns None and the renderer draws hair. Stand-in: `pixel_sprites::humanoid_hair`.
 - `hat/stone_and_fire/builder` - `character_expansion[1]`, src/ui/pixel_sprites.rs::humanoid_hat - Stone & Fire roles are deliberately bare-headed: humanoid_hat returns None and the renderer draws hair. Stand-in: `pixel_sprites::humanoid_hair`.
 - `hat/stone_and_fire/scholar` - `character_expansion[2]`, src/ui/pixel_sprites.rs::humanoid_hat - Stone & Fire roles are deliberately bare-headed: humanoid_hat returns None and the renderer draws hair. Stand-in: `pixel_sprites::humanoid_hair`.
-
-### `ui` - 65 entries / 65 slots
-
-- `ui/view/solar_system` - `ui_icons_planned[0]`, src/ui/mod.rs::ViewMode - No dedicated UI-atlas icon; the UI renders text/vector widgets instead. Stand-in: none.
-- `ui/view/earth_surface` - `ui_icons_planned[1]`, src/ui/mod.rs::ViewMode - No dedicated UI-atlas icon; the UI renders text/vector widgets instead. Stand-in: none.
-- `ui/view/body_surface` - `ui_icons_planned[2]`, src/ui/mod.rs::ViewMode - No dedicated UI-atlas icon; the UI renders text/vector widgets instead. Stand-in: none.
-- `ui/view/tech_tree` - `ui_icons_planned[3]`, src/ui/mod.rs::ViewMode - No dedicated UI-atlas icon; the UI renders text/vector widgets instead. Stand-in: none.
-- `ui/inspector/entity` - `ui_icons_planned[4]`, src/ui/mod.rs::InspectorTab - No dedicated UI-atlas icon; the UI renders text/vector widgets instead. Stand-in: none.
-- `ui/inspector/language` - `ui_icons_planned[5]`, src/ui/mod.rs::InspectorTab - No dedicated UI-atlas icon; the UI renders text/vector widgets instead. Stand-in: none.
-- `ui/inspector/civilization` - `ui_icons_planned[6]`, src/ui/mod.rs::InspectorTab - No dedicated UI-atlas icon; the UI renders text/vector widgets instead. Stand-in: none.
-- `ui/inspector/tech` - `ui_icons_planned[7]`, src/ui/mod.rs::InspectorTab - No dedicated UI-atlas icon; the UI renders text/vector widgets instead. Stand-in: none.
-- `ui/inspector/space` - `ui_icons_planned[8]`, src/ui/mod.rs::InspectorTab - No dedicated UI-atlas icon; the UI renders text/vector widgets instead. Stand-in: none.
-- `ui/inspector/events` - `ui_icons_planned[9]`, src/ui/mod.rs::InspectorTab - No dedicated UI-atlas icon; the UI renders text/vector widgets instead. Stand-in: none.
-- `ui/inspector/chronicle` - `ui_icons_planned[10]`, src/ui/mod.rs::InspectorTab - No dedicated UI-atlas icon; the UI renders text/vector widgets instead. Stand-in: none.
-- `ui/menu/new_world` - `ui_icons_planned[11]`, src/ui/mod.rs::MenuIcon - No dedicated UI-atlas icon; the UI renders text/vector widgets instead. Stand-in: none.
-- `ui/menu/continue` - `ui_icons_planned[12]`, src/ui/mod.rs::MenuIcon - No dedicated UI-atlas icon; the UI renders text/vector widgets instead. Stand-in: none.
-- `ui/menu/save_slots` - `ui_icons_planned[13]`, src/ui/mod.rs::MenuIcon - No dedicated UI-atlas icon; the UI renders text/vector widgets instead. Stand-in: none.
-- `ui/menu/settings` - `ui_icons_planned[14]`, src/ui/mod.rs::MenuIcon - No dedicated UI-atlas icon; the UI renders text/vector widgets instead. Stand-in: none.
-- `ui/menu/exit` - `ui_icons_planned[15]`, src/ui/mod.rs::MenuIcon - No dedicated UI-atlas icon; the UI renders text/vector widgets instead. Stand-in: none.
-- `ui/emote/alert` - `ui_icons_planned[16]`, src/ui/pixel_sprites.rs::ReactionEmote - No dedicated UI-atlas icon; a 10x10 ReactionEmote texture exists outside the UI sheet. Stand-in: `pixel_sprites::emote_tex`.
-- `ui/emote/discovery` - `ui_icons_planned[17]`, src/ui/pixel_sprites.rs::ReactionEmote - No dedicated UI-atlas icon; a 10x10 ReactionEmote texture exists outside the UI sheet. Stand-in: `pixel_sprites::emote_tex`.
-- `ui/emote/love` - `ui_icons_planned[18]`, src/ui/pixel_sprites.rs::ReactionEmote - No dedicated UI-atlas icon; a 10x10 ReactionEmote texture exists outside the UI sheet. Stand-in: `pixel_sprites::emote_tex`.
-- `ui/emote/build` - `ui_icons_planned[19]`, src/ui/pixel_sprites.rs::ReactionEmote - No dedicated UI-atlas icon; a 10x10 ReactionEmote texture exists outside the UI sheet. Stand-in: `pixel_sprites::emote_tex`.
-- `ui/emote/sick` - `ui_icons_planned[20]`, src/ui/pixel_sprites.rs::ReactionEmote - No dedicated UI-atlas icon; a 10x10 ReactionEmote texture exists outside the UI sheet. Stand-in: `pixel_sprites::emote_tex`.
-- `ui/emote/harvest` - `ui_icons_planned[21]`, src/ui/pixel_sprites.rs::ReactionEmote - No dedicated UI-atlas icon; a 10x10 ReactionEmote texture exists outside the UI sheet. Stand-in: `pixel_sprites::emote_tex`.
-- `ui/emote/trade` - `ui_icons_planned[22]`, src/ui/pixel_sprites.rs::ReactionEmote - No dedicated UI-atlas icon; a 10x10 ReactionEmote texture exists outside the UI sheet. Stand-in: `pixel_sprites::emote_tex`.
-- `ui/emote/study` - `ui_icons_planned[23]`, src/ui/pixel_sprites.rs::ReactionEmote - No dedicated UI-atlas icon; a 10x10 ReactionEmote texture exists outside the UI sheet. Stand-in: `pixel_sprites::emote_tex`.
-- `ui/item_class/food` - `ui_icons_planned[24]`, src/sim/economy.rs::ItemClass - No dedicated UI-atlas icon; the UI renders text/vector widgets instead. Stand-in: none.
-- `ui/item_class/raw_material` - `ui_icons_planned[25]`, src/sim/economy.rs::ItemClass - No dedicated UI-atlas icon; the UI renders text/vector widgets instead. Stand-in: none.
-- `ui/item_class/manufactured` - `ui_icons_planned[26]`, src/sim/economy.rs::ItemClass - No dedicated UI-atlas icon; the UI renders text/vector widgets instead. Stand-in: none.
-- `ui/item_class/capital` - `ui_icons_planned[27]`, src/sim/economy.rs::ItemClass - No dedicated UI-atlas icon; the UI renders text/vector widgets instead. Stand-in: none.
-- `ui/goods/food` - `ui_icons_planned[28]`, assets/data/goods.json - No dedicated UI-atlas icon; the UI renders text/vector widgets instead. Stand-in: none.
-- `ui/goods/wood` - `ui_icons_planned[29]`, assets/data/goods.json - No dedicated UI-atlas icon; the UI renders text/vector widgets instead. Stand-in: none.
-- `ui/goods/ore` - `ui_icons_planned[30]`, assets/data/goods.json - No dedicated UI-atlas icon; the UI renders text/vector widgets instead. Stand-in: none.
-- `ui/goods/goods` - `ui_icons_planned[31]`, assets/data/goods.json - No dedicated UI-atlas icon; the UI renders text/vector widgets instead. Stand-in: none.
-- `ui/goods/tools` - `ui_icons_planned[32]`, assets/data/goods.json - No dedicated UI-atlas icon; the UI renders text/vector widgets instead. Stand-in: none.
-- `ui/building/hearth` - `ui_icons_planned[33]`, src/sim/civilization.rs::BuildingKind::key - No dedicated UI-atlas icon; the UI renders text/vector widgets instead. Stand-in: none.
-- `ui/building/hut` - `ui_icons_planned[34]`, src/sim/civilization.rs::BuildingKind::key - No dedicated UI-atlas icon; the UI renders text/vector widgets instead. Stand-in: none.
-- `ui/building/house` - `ui_icons_planned[35]`, src/sim/civilization.rs::BuildingKind::key - No dedicated UI-atlas icon; the UI renders text/vector widgets instead. Stand-in: none.
-- `ui/building/estate` - `ui_icons_planned[36]`, src/sim/civilization.rs::BuildingKind::key - No dedicated UI-atlas icon; the UI renders text/vector widgets instead. Stand-in: none.
-- `ui/building/farm_plot` - `ui_icons_planned[37]`, src/sim/civilization.rs::BuildingKind::key - No dedicated UI-atlas icon; the UI renders text/vector widgets instead. Stand-in: none.
-- `ui/building/barn` - `ui_icons_planned[38]`, src/sim/civilization.rs::BuildingKind::key - No dedicated UI-atlas icon; the UI renders text/vector widgets instead. Stand-in: none.
-- `ui/building/clinic` - `ui_icons_planned[39]`, src/sim/civilization.rs::BuildingKind::key - No dedicated UI-atlas icon; the UI renders text/vector widgets instead. Stand-in: none.
-- `ui/building/academy` - `ui_icons_planned[40]`, src/sim/civilization.rs::BuildingKind::key - No dedicated UI-atlas icon; the UI renders text/vector widgets instead. Stand-in: none.
-- `ui/building/workshop` - `ui_icons_planned[41]`, src/sim/civilization.rs::BuildingKind::key - No dedicated UI-atlas icon; the UI renders text/vector widgets instead. Stand-in: none.
-- `ui/building/lab` - `ui_icons_planned[42]`, src/sim/civilization.rs::BuildingKind::key - No dedicated UI-atlas icon; the UI renders text/vector widgets instead. Stand-in: none.
-- `ui/building/market` - `ui_icons_planned[43]`, src/sim/civilization.rs::BuildingKind::key - No dedicated UI-atlas icon; the UI renders text/vector widgets instead. Stand-in: none.
-- `ui/building/launchpad` - `ui_icons_planned[44]`, src/sim/civilization.rs::BuildingKind::key - No dedicated UI-atlas icon; the UI renders text/vector widgets instead. Stand-in: none.
-- `ui/resource/iron` - `ui_icons_planned[45]`, src/sim/planetary_map.rs::ResourceKind - No dedicated UI-atlas icon; the UI renders text/vector widgets instead. Stand-in: none.
-- `ui/resource/silicates` - `ui_icons_planned[46]`, src/sim/planetary_map.rs::ResourceKind - No dedicated UI-atlas icon; the UI renders text/vector widgets instead. Stand-in: none.
-- `ui/resource/water_ice` - `ui_icons_planned[47]`, src/sim/planetary_map.rs::ResourceKind - No dedicated UI-atlas icon; the UI renders text/vector widgets instead. Stand-in: none.
-- `ui/resource/carbon` - `ui_icons_planned[48]`, src/sim/planetary_map.rs::ResourceKind - No dedicated UI-atlas icon; the UI renders text/vector widgets instead. Stand-in: none.
-- `ui/resource/rare_metals` - `ui_icons_planned[49]`, src/sim/planetary_map.rs::ResourceKind - No dedicated UI-atlas icon; the UI renders text/vector widgets instead. Stand-in: none.
-- `ui/resource/helium3` - `ui_icons_planned[50]`, src/sim/planetary_map.rs::ResourceKind - No dedicated UI-atlas icon; the UI renders text/vector widgets instead. Stand-in: none.
-- `ui/resource/hydrogen` - `ui_icons_planned[51]`, src/sim/planetary_map.rs::ResourceKind - No dedicated UI-atlas icon; the UI renders text/vector widgets instead. Stand-in: none.
-- `ui/resource/sulfur` - `ui_icons_planned[52]`, src/sim/planetary_map.rs::ResourceKind - No dedicated UI-atlas icon; the UI renders text/vector widgets instead. Stand-in: none.
-- `ui/resource/organics` - `ui_icons_planned[53]`, src/sim/planetary_map.rs::ResourceKind - No dedicated UI-atlas icon; the UI renders text/vector widgets instead. Stand-in: none.
-- `ui/resource/uranium` - `ui_icons_planned[54]`, src/sim/planetary_map.rs::ResourceKind - No dedicated UI-atlas icon; the UI renders text/vector widgets instead. Stand-in: none.
-- `ui/hud/play` - `ui_icons_planned[55]`, src/ui/theme.rs::icon_button - No dedicated UI-atlas icon; the UI renders text/vector widgets instead. Stand-in: none.
-- `ui/hud/pause` - `ui_icons_planned[56]`, src/ui/theme.rs::icon_button - No dedicated UI-atlas icon; the UI renders text/vector widgets instead. Stand-in: none.
-- `ui/hud/speed_1` - `ui_icons_planned[57]`, src/ui/theme.rs::icon_button - No dedicated UI-atlas icon; the UI renders text/vector widgets instead. Stand-in: none.
-- `ui/hud/speed_2` - `ui_icons_planned[58]`, src/ui/theme.rs::icon_button - No dedicated UI-atlas icon; the UI renders text/vector widgets instead. Stand-in: none.
-- `ui/hud/speed_3` - `ui_icons_planned[59]`, src/ui/theme.rs::icon_button - No dedicated UI-atlas icon; the UI renders text/vector widgets instead. Stand-in: none.
-- `ui/hud/zoom_in` - `ui_icons_planned[60]`, src/ui/theme.rs::icon_button - No dedicated UI-atlas icon; the UI renders text/vector widgets instead. Stand-in: none.
-- `ui/hud/zoom_out` - `ui_icons_planned[61]`, src/ui/theme.rs::icon_button - No dedicated UI-atlas icon; the UI renders text/vector widgets instead. Stand-in: none.
-- `ui/hud/map` - `ui_icons_planned[62]`, src/ui/theme.rs::icon_button - No dedicated UI-atlas icon; the UI renders text/vector widgets instead. Stand-in: none.
-- `ui/hud/save` - `ui_icons_planned[63]`, src/ui/theme.rs::icon_button - No dedicated UI-atlas icon; the UI renders text/vector widgets instead. Stand-in: none.
-- `ui/hud/load` - `ui_icons_planned[64]`, src/ui/theme.rs::icon_button - No dedicated UI-atlas icon; the UI renders text/vector widgets instead. Stand-in: none.
-
-### `space` - 18 entries / 18 slots
-
-- `space/building/landing_pad` - `offworld_buildings[0]`, src/sim/space.rs::OffworldBldKind - No dedicated offworld building icon; the renderer reuses a finished building frame. Stand-in: `render_world::draw_offworld_surface + building_variant`.
-- `space/building/biodome` - `offworld_buildings[1]`, src/sim/space.rs::OffworldBldKind - No dedicated offworld building icon; the renderer reuses a finished building frame. Stand-in: `render_world::draw_offworld_surface + building_variant`.
-- `space/building/terra_tower` - `offworld_buildings[2]`, src/sim/space.rs::OffworldBldKind - No dedicated offworld building icon; the renderer reuses a finished building frame. Stand-in: `render_world::draw_offworld_surface + building_variant`.
-- `space/building/research_lab` - `offworld_buildings[3]`, src/sim/space.rs::OffworldBldKind - No dedicated offworld building icon; the renderer reuses a finished building frame. Stand-in: `render_world::draw_offworld_surface + building_variant`.
-- `space/colony/surface` - `offworld_buildings[4]`, src/sim/space.rs::ColonyKind - No dedicated offworld icon; the space UI draws text/vector markers. Stand-in: none.
-- `space/colony/aerostat` - `offworld_buildings[5]`, src/sim/space.rs::ColonyKind - No dedicated offworld icon; the space UI draws text/vector markers. Stand-in: none.
-- `space/colony/mining_outpost` - `offworld_buildings[6]`, src/sim/space.rs::ColonyKind - No dedicated offworld icon; the space UI draws text/vector markers. Stand-in: none.
-- `space/mission/moon_outpost` - `offworld_buildings[7]`, src/sim/space.rs::MissionKind - No dedicated offworld icon; the space UI draws text/vector markers. Stand-in: none.
-- `space/mission/mars_colony` - `offworld_buildings[8]`, src/sim/space.rs::MissionKind - No dedicated offworld icon; the space UI draws text/vector markers. Stand-in: none.
-- `space/mission/asteroid_mine` - `offworld_buildings[9]`, src/sim/space.rs::MissionKind - No dedicated offworld icon; the space UI draws text/vector markers. Stand-in: none.
-- `space/mission/gas_giant_station` - `offworld_buildings[10]`, src/sim/space.rs::MissionKind - No dedicated offworld icon; the space UI draws text/vector markers. Stand-in: none.
-- `space/mission/body_outpost` - `offworld_buildings[11]`, src/sim/space.rs::MissionKind - No dedicated offworld icon; the space UI draws text/vector markers. Stand-in: none.
-- `space/mission/supply_run` - `offworld_buildings[12]`, src/sim/space.rs::MissionKind - No dedicated offworld icon; the space UI draws text/vector markers. Stand-in: none.
-- `space/body/star` - `offworld_buildings[13]`, src/sim/solar_system.rs::BodyKind - No dedicated offworld icon; the space UI draws text/vector markers. Stand-in: none.
-- `space/body/terrestrial` - `offworld_buildings[14]`, src/sim/solar_system.rs::BodyKind - No dedicated offworld icon; the space UI draws text/vector markers. Stand-in: none.
-- `space/body/gas_giant` - `offworld_buildings[15]`, src/sim/solar_system.rs::BodyKind - No dedicated offworld icon; the space UI draws text/vector markers. Stand-in: none.
-- `space/body/moon` - `offworld_buildings[16]`, src/sim/solar_system.rs::BodyKind - No dedicated offworld icon; the space UI draws text/vector markers. Stand-in: none.
-- `space/body/asteroid_belt` - `offworld_buildings[17]`, src/sim/solar_system.rs::BodyKind - No dedicated offworld icon; the space UI draws text/vector markers. Stand-in: none.
 
 ## Packed atlas alignment
 
@@ -190,7 +102,7 @@ The `humanoid_parts` and `wildlife` grids match the Rust constants exactly, as d
 
 ## Threshold and reproduction
 
-The enforced threshold is **98.00% implemented design slots**. The current value is **98.72%** (6635 of 6721 slots). The test fails if coverage drops below the threshold, if a manifest id/category/sheet/range is invalid, if summary totals drift, or if the committed report is stale.
+The enforced threshold is **98.00% implemented design slots**. The current value is **99.96%** (6718 of 6721 slots). The test fails if coverage drops below the threshold, if a manifest id/category/sheet/range is invalid, if summary totals drift, or if the committed report is stale.
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File scripts\design_coverage.ps1
@@ -201,7 +113,7 @@ The audit checks: unique ids; known categories and sources; known sheets and cel
 ## Known limitations
 
 - The audit proves a generator and slot budget exist; it does not judge whether a sprite reads well at 8-14 px.
-- `exists` is a packed-sheet claim. Non-alias `atlas_index` values are verified against the packed runtime grids; the 91 `missing` entries remain reserved design slots.
-- The 86 missing entries are honest reservations. The report does not invent art or count the 3 sample importer PNGs as completion.
+- `exists` is a packed-sheet claim. Non-alias `atlas_index` values are verified against the packed runtime grids; the 3 `missing` entries remain reserved design slots.
+- The 3 missing entries are honest reservations. The report does not invent art or count the 3 sample importer PNGs as completion.
 - No production external PNG import has happened; the procedural atlases remain the only shipped sprite source.
 

@@ -41,6 +41,8 @@ SCHEMA_OUT = DESIGN / "atlas_manifest.schema.json"
 
 CATEGORIES = [
     "character",
+    "tool",
+    "hat",
     "animal",
     "building",
     "construction",
@@ -49,13 +51,11 @@ CATEGORIES = [
     "terrain",
     "road",
     "bridge",
-    "tool",
-    "hat",
     "ui",
     "space",
     "effect",
 ]
-STATUSES = ["procedural", "exists", "missing"]
+STATUSES = ["exists", "procedural", "missing"]
 
 # ---------------------------------------------------------------------------
 # Real enum values mirrored from the Rust source.  Keep these in sync with the
@@ -296,6 +296,29 @@ MISSION_KINDS = [
 SURFACE_OVERLAYS = ["terrain", "resources", "hazards", "habitability"]
 BODY_KINDS = ["star", "terrestrial", "gas_giant", "moon", "asteroid_belt"]
 
+# The eighteen authored `src/ui/space_icons.rs::SpaceIcon` cells, in atlas order.
+SPACE_ICON_CELLS = {
+    "space/building/landing_pad": ("LandingPad", 0),
+    "space/building/biodome": ("Biodome", 1),
+    "space/building/terra_tower": ("TerraTower", 2),
+    "space/building/research_lab": ("ResearchLab", 3),
+    "space/colony/surface": ("ColonySurface", 4),
+    "space/colony/aerostat": ("ColonyAerostat", 5),
+    "space/colony/mining_outpost": ("ColonyMining", 6),
+    "space/mission/moon_outpost": ("MissionMoonOutpost", 7),
+    "space/mission/mars_colony": ("MissionMarsColony", 8),
+    "space/mission/asteroid_mine": ("MissionAsteroidMine", 9),
+    "space/mission/gas_giant_station": ("MissionGasGiantStation", 10),
+    "space/mission/body_outpost": ("MissionBodyOutpost", 11),
+    "space/mission/supply_run": ("MissionSupplyRun", 12),
+    "space/body/star": ("BodyStar", 13),
+    "space/body/terrestrial": ("BodyTerrestrial", 14),
+    "space/body/gas_giant": ("BodyGasGiant", 15),
+    "space/body/moon": ("BodyMoon", 16),
+    "space/body/asteroid_belt": ("BodyAsteroidBelt", 17),
+}
+
+
 WEATHER_EPISODES = ["drought", "storm"]
 DISASTER_KINDS = ["volcano", "drought", "blizzard", "meteor"]
 SELECTION_TARGETS = ["citizen", "animal", "building", "ruin"]
@@ -385,14 +408,14 @@ SHEETS = {
         "expected_used": 56,
         "note": "Packed 14 x 4 gait sheet: 14 species x 4 frames; cell = species_index * 4 + frame.",
     },
-    "livestock_planned": {
-        "cell": [18, 16],
-        "cols": 4,
-        "rows": 4,
-        "status": "planned",
-        "texture": "livestock_planned",
-        "expected_used": 10,
-        "note": "Five LivestockKind species x two walk frames; no pixel art yet.",
+    "livestock": {
+        "cell": [20, 16],
+        "cols": 8,
+        "rows": 5,
+        "status": "exists",
+        "texture": "packed_livestock",
+        "expected_used": 40,
+        "note": "Packed 5 livestock kinds x 2 ages x 4 walk frames; cell = kind_index * 8 + age * 4 + frame.",
     },
     "vehicles": {
         "cell": [20, 16],
@@ -852,15 +875,19 @@ def add_animals(m: Manifest) -> None:
             notes=f"Species::{species}; 4-frame walk/flap gait; cell = species_index * 4",
         )
     for i, kind in enumerate(LIVESTOCK):
-        m.planned(
+        m.add(
             entry_id=f"animal/livestock/{kind}",
             category="animal",
-            size=(18, 16),
-            frames=2,
-            sheet="livestock_planned",
-            status="missing",
-            source="src/sim/agriculture.rs::LivestockKind",
-            notes=f"LivestockKind::{kind}; two frames; herd animals are not drawn as sprites yet",
+            size=(20, 16),
+            frames=8,
+            sheet="livestock",
+            atlas_index=i * 8,
+            status="procedural",
+            source="src/ui/livestock_sprites.rs::make_livestock_sprite",
+            notes=(
+                f"LivestockKind::{kind.capitalize()}; adult + young x four walk frames; "
+                "packed_livestock"
+            ),
         )
 
 
@@ -1099,27 +1126,33 @@ def add_roads_and_bridges(m: Manifest) -> None:
 
 def add_ui(m: Manifest) -> None:
     groups = [
-        ("view", VIEW_MODES, "src/ui/mod.rs::ViewMode"),
-        ("inspector", INSPECTOR_TABS, "src/ui/mod.rs::InspectorTab"),
-        ("menu", MENU_ICONS, "src/ui/mod.rs::MenuIcon"),
-        ("emote", EMOTES, "src/ui/pixel_sprites.rs::ReactionEmote"),
-        ("item_class", ITEM_CLASSES, "src/sim/economy.rs::ItemClass"),
-        ("goods", GOODS, "assets/data/goods.json"),
-        ("building", UI_BUILDINGS, "src/sim/civilization.rs::BuildingKind::key"),
-        ("resource", RESOURCES, "src/sim/planetary_map.rs::ResourceKind"),
-        ("hud", HUD_ICONS, "src/ui/theme.rs::icon_button"),
+        ("view", VIEW_MODES),
+        ("inspector", INSPECTOR_TABS),
+        ("menu", MENU_ICONS),
+        ("emote", EMOTES),
+        ("item_class", ITEM_CLASSES),
+        ("goods", GOODS),
+        ("building", UI_BUILDINGS),
+        ("resource", RESOURCES),
+        ("hud", HUD_ICONS),
     ]
-    for group, values, source in groups:
+    for group, values in groups:
         for value in values:
+            icon_id = f"ui/{group}/{value}"
+            atlas_index = m.next_index.get("ui_icons_planned", 0)
+            texture = icon_id.replace("/", "_")
             m.planned(
-                entry_id=f"ui/{group}/{value}",
+                entry_id=icon_id,
                 category="ui",
                 size=(16, 16),
                 frames=1,
                 sheet="ui_icons_planned",
-                status="missing",
-                source=source,
-                notes=f"16x16 pixel icon for {group}/{value}; currently a text glyph or absent",
+                status="procedural",
+                source="src/ui/icon_atlas.rs::render_icon",
+                notes=(
+                    f"icon_atlas {icon_id} (texture ui_icon_{texture}); family={group}; "
+                    f"ui_icons_planned[{atlas_index}]; 16x16 procedural glyph"
+                ),
             )
 
 
@@ -1174,39 +1207,28 @@ def add_space(m: Manifest) -> None:
                     "currently shader-painted, slot reserved for a pixel surface"
                 ),
             )
+    def add_space_icon(entry_id: str, group: str) -> None:
+        enum_name, cell = SPACE_ICON_CELLS[entry_id]
+        m.planned(
+            entry_id=entry_id,
+            category="space",
+            size=(20, 20),
+            frames=1,
+            sheet="offworld_buildings",
+            status="procedural",
+            source="src/ui/space_icons.rs::draw_icon",
+            notes=(
+                f"space_icons {enum_name} id {entry_id}; family={group}; "
+                f"offworld_buildings[{cell}]; 20x20 cell"
+            ),
+        )
+
     for kind in OFFWORLD_BUILDINGS:
-        m.planned(
-            entry_id=f"space/building/{kind}",
-            category="space",
-            size=(32, 32),
-            frames=1,
-            sheet="offworld_buildings",
-            status="missing",
-            source="src/sim/space.rs::OffworldBldKind",
-            notes=f"OffworldBldKind::{kind}; colony structure art not authored",
-        )
+        add_space_icon(f"space/building/{kind}", "building")
     for kind in COLONY_KINDS:
-        m.planned(
-            entry_id=f"space/colony/{kind}",
-            category="space",
-            size=(32, 32),
-            frames=1,
-            sheet="offworld_buildings",
-            status="missing",
-            source="src/sim/space.rs::ColonyKind",
-            notes=f"ColonyKind::{kind}; colony marker/badge art not authored",
-        )
+        add_space_icon(f"space/colony/{kind}", "colony")
     for kind in MISSION_KINDS:
-        m.planned(
-            entry_id=f"space/mission/{kind}",
-            category="space",
-            size=(32, 32),
-            frames=1,
-            sheet="offworld_buildings",
-            status="missing",
-            source="src/sim/space.rs::MissionKind",
-            notes=f"MissionKind::{kind}; mission icon not authored",
-        )
+        add_space_icon(f"space/mission/{kind}", "mission")
     for overlay in SURFACE_OVERLAYS:
         m.planned(
             entry_id=f"space/surface_overlay/{overlay}",
@@ -1219,16 +1241,7 @@ def add_space(m: Manifest) -> None:
             notes=f"SurfaceOverlay::{overlay}; procedural map overlay",
         )
     for kind in BODY_KINDS:
-        m.planned(
-            entry_id=f"space/body/{kind}",
-            category="space",
-            size=(32, 32),
-            frames=1,
-            sheet="offworld_buildings",
-            status="missing",
-            source="src/sim/solar_system.rs::BodyKind",
-            notes=f"BodyKind::{kind}; solar-system map glyph",
-        )
+        add_space_icon(f"space/body/{kind}", "body")
 
 
 def add_effects(m: Manifest) -> None:

@@ -168,6 +168,8 @@
         "category": {
           "enum": [
             "character",
+            "tool",
+            "hat",
             "animal",
             "building",
             "construction",
@@ -176,8 +178,6 @@
             "terrain",
             "road",
             "bridge",
-            "tool",
-            "hat",
             "ui",
             "space",
             "effect"
@@ -212,8 +212,8 @@
         },
         "status": {
           "enum": [
-            "procedural",
             "exists",
+            "procedural",
             "missing"
           ]
         },

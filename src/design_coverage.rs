@@ -49,7 +49,7 @@ pub const REPORT_MD_REL: &str = "docs/DESIGN_COVERAGE.md";
 pub const GENERATED_BY: &str = "src/design_coverage.rs";
 
 /// Minimum share of manifest design slots that must have a packed or
-/// procedural implementation. The current manifest sits at 98.72%; 98.00%
+/// procedural implementation. The current manifest sits at 99.96%; 98.00%
 /// leaves room for one small planned category to land while still failing on a
 /// regression that removes real art.
 pub const COVERAGE_MINIMUM_PERCENT: f64 = 98.0;
@@ -374,6 +374,18 @@ const SOURCES: &[SourceSpec] = &[
         kind: SourceKind::Runtime,
         generator: "pixel_sprites::emote_tex (runtime stand-in, no UI atlas icon)",
     },
+    SourceSpec {
+        source: "src/ui/icon_atlas.rs::render_icon",
+        category: "ui",
+        kind: SourceKind::Runtime,
+        generator: "icon_atlas::render_icon -> IconAtlas (65 x 16x16 individual textures)",
+    },
+    SourceSpec {
+        source: "src/ui/space_icons.rs::draw_icon",
+        category: "space",
+        kind: SourceKind::Runtime,
+        generator: "space_icons::draw_icon -> packed 6x3 space_icons atlas (18 x 20x20 cells)",
+    },
     // Runtime geometry / shader / map generators.
     SourceSpec {
         source: "src/ui/render_world.rs::draw_bridge_geometry",
@@ -597,11 +609,18 @@ const CATEGORY_SPECS: [CategorySpec; 14] = [
     },
     CategorySpec {
         name: "ui",
-        generators: &["theme::icon_button", "ViewMode", "InspectorTab", "MenuIcon"],
+        generators: &[
+            "icon_atlas::render_icon (65 x 16x16)",
+            "theme::icon_button",
+            "ViewMode",
+            "InspectorTab",
+            "MenuIcon",
+        ],
     },
     CategorySpec {
         name: "space",
         generators: &[
+            "space_icons::draw_icon (18 x 20x20)",
             "make_planet_sprite",
             "make_mars_terra_sprite",
             "make_rocket_sprite",
@@ -1519,26 +1538,6 @@ fn gap_reason(entry: &Entry) -> (String, Option<String>) {
                 .to_string(),
             Some("pixel_sprites::humanoid_hair".to_string()),
         ),
-        "ui" if entry.id.starts_with("ui/emote/") => (
-            "No dedicated UI-atlas icon; a 10x10 ReactionEmote texture exists outside the UI sheet."
-                .to_string(),
-            Some("pixel_sprites::emote_tex".to_string()),
-        ),
-        "ui" => (
-            "No dedicated UI-atlas icon; the UI renders text/vector widgets instead."
-                .to_string(),
-            None,
-        ),
-        "space" if entry.id.starts_with("space/building/") => (
-            "No dedicated offworld building icon; the renderer reuses a finished building frame."
-                .to_string(),
-            Some("render_world::draw_offworld_surface + building_variant".to_string()),
-        ),
-        "space" => (
-            "No dedicated offworld icon; the space UI draws text/vector markers."
-                .to_string(),
-            None,
-        ),
         _ => (
             "Reserved slot has no implementation.".to_string(),
             None,
@@ -2214,6 +2213,12 @@ pub fn render_markdown(report: &CoverageReport) -> String {
     .unwrap();
     writeln!(
         out,
+        "- 65 UI atlas icons (16x16 individual textures) and 18 space-program icons \
+         (20x20 cells packed into a 6x3 atlas)."
+    )
+    .unwrap();
+    writeln!(
+        out,
         "- 8 reaction-emote textures, 2 caravan frames and 8 hauler frames (4 transport modes)."
     )
     .unwrap();
@@ -2470,8 +2475,20 @@ pub fn render_markdown(report: &CoverageReport) -> String {
     writeln!(out, "## Known limitations").unwrap();
     writeln!(out).unwrap();
     writeln!(out, "- The audit proves a generator and slot budget exist; it does not judge whether a sprite reads well at 8-14 px.").unwrap();
-    writeln!(out, "- `exists` is a packed-sheet claim. Non-alias `atlas_index` values are verified against the packed runtime grids; the 91 `missing` entries remain reserved design slots.").unwrap();
-    writeln!(out, "- The 86 missing entries are honest reservations. The report does not invent art or count the 3 sample importer PNGs as completion.").unwrap();
+    writeln!(
+        out,
+        "- `exists` is a packed-sheet claim. Non-alias `atlas_index` values are verified against \
+         the packed runtime grids; the {} `missing` entries remain reserved design slots.",
+        totals.missing_entries
+    )
+    .unwrap();
+    writeln!(
+        out,
+        "- The {} missing entries are honest reservations. The report does not invent art or \
+         count the 3 sample importer PNGs as completion.",
+        totals.missing_entries
+    )
+    .unwrap();
     writeln!(out, "- No production external PNG import has happened; the procedural atlases remain the only shipped sprite source.").unwrap();
     writeln!(out).unwrap();
 
@@ -2506,6 +2523,7 @@ mod tests {
     use crate::sim::civilization::BuildingKind;
     use crate::sim::fauna::Species;
     use crate::sim::planet::RoadSurface;
+    use crate::ui::icon_atlas::{ICON_IDS, ICON_PX};
     use crate::ui::pixel_sprites::{
         building_atlas_index, BuildingMaterial, BuildingStage, RemnantSprite, RuinCause,
         ALL_CULTURES, CHAR_OVERLAY_BASE, CONSTRUCTION_CULTURES, CONSTRUCTION_FAMILIES,
@@ -2515,6 +2533,7 @@ mod tests {
         HUMAN_TOOL_FRAMES, REMNANT_BASE, RUIN_CAUSES, RUIN_CULTURE_TONES, RUIN_DECAY_LEVELS,
         SMOKE_BASE,
     };
+    use crate::ui::space_icons::{SpaceIcon, ICON_SIZE as SPACE_ICON_SIZE};
     use std::sync::OnceLock;
 
     fn root() -> &'static Path {
@@ -2866,15 +2885,15 @@ mod tests {
         assert_eq!(
             counts(manifest, "procedural"),
             Counts {
-                entries: 156,
-                slots: 328
+                entries: 239,
+                slots: 411
             }
         );
         assert_eq!(
             counts(manifest, "missing"),
             Counts {
-                entries: 86,
-                slots: 86
+                entries: 3,
+                slots: 3
             }
         );
 
@@ -3108,19 +3127,29 @@ mod tests {
         let audit = audit();
         let report = &audit.report;
         assert_eq!(report.threshold.minimum_percent, 98.0);
-        assert_eq!(report.totals.implemented_slots, 6635);
-        assert_eq!(report.totals.implemented_entries, 5852);
-        assert_eq!(report.threshold.implemented_percent, 98.72);
+        assert_eq!(report.totals.implemented_slots, 6718);
+        assert_eq!(report.totals.implemented_entries, 5935);
+        assert_eq!(report.threshold.implemented_percent, 99.96);
         assert!(
             report.threshold.passed,
             "coverage fell below the 98.00% floor"
         );
-        assert_eq!(report.gaps.len(), 86);
-        assert_eq!(report.totals.missing_with_stand_in, 15);
-        assert_eq!(report.totals.missing_without_stand_in, 71);
+        assert_eq!(report.gaps.len(), 3);
+        assert_eq!(report.totals.missing_with_stand_in, 3);
+        assert_eq!(report.totals.missing_without_stand_in, 0);
 
         let gap_ids: BTreeSet<&str> = report.gaps.iter().map(|gap| gap.id.as_str()).collect();
-        assert_eq!(gap_ids.len(), 86);
+        assert_eq!(gap_ids.len(), 3);
+        assert_eq!(
+            gap_ids,
+            [
+                "hat/stone_and_fire/forager",
+                "hat/stone_and_fire/builder",
+                "hat/stone_and_fire/scholar",
+            ]
+            .into_iter()
+            .collect()
+        );
         for entry in audit
             .manifest
             .entries
@@ -3162,6 +3191,120 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn design_coverage_ui_and_space_icons_map_to_real_atlases() {
+        let audit = audit();
+
+        let ui_entries: Vec<&Entry> = audit
+            .manifest
+            .entries
+            .iter()
+            .filter(|entry| entry.category == "ui")
+            .collect();
+        assert_eq!(ui_entries.len(), ICON_IDS.len());
+        assert_eq!(ui_entries.len(), 65);
+        for (expected_index, (entry, icon_id)) in ui_entries.iter().zip(ICON_IDS.iter()).enumerate()
+        {
+            assert_eq!(
+                entry.id, *icon_id,
+                "UI manifest order must match icon_atlas::ICON_IDS"
+            );
+            assert_eq!(entry.status, "procedural", "{}", entry.id);
+            assert_eq!(
+                entry.source, "src/ui/icon_atlas.rs::render_icon",
+                "{}",
+                entry.id
+            );
+            let spec = source_spec(&entry.source).expect("known UI icon source");
+            assert_eq!(spec.category, "ui");
+            assert_eq!(spec.kind, SourceKind::Runtime);
+            assert_eq!(entry.sheet, "ui_icons_planned");
+            assert_eq!(entry.atlas_index, expected_index);
+            assert_eq!(entry.size, [ICON_PX as u32, ICON_PX as u32]);
+            let family = entry.id.split('/').nth(1).expect("UI icon family");
+            assert!(
+                entry.notes.contains(&format!("family={family}")),
+                "{} notes should name its family",
+                entry.id
+            );
+            assert!(
+                entry.notes.contains(entry.id.as_str()),
+                "{} notes should name the atlas id",
+                entry.id
+            );
+        }
+
+        let space_entries: Vec<&Entry> = audit
+            .manifest
+            .entries
+            .iter()
+            .filter(|entry| {
+                entry.category == "space"
+                    && SpaceIcon::ALL
+                        .iter()
+                        .any(|icon| icon.id() == entry.id.as_str())
+            })
+            .collect();
+        assert_eq!(space_entries.len(), SpaceIcon::ALL.len());
+        assert_eq!(space_entries.len(), 18);
+        for icon in SpaceIcon::ALL {
+            let entry = space_entries
+                .iter()
+                .find(|entry| entry.id == icon.id())
+                .unwrap_or_else(|| panic!("{} missing from the manifest", icon.id()));
+            assert_eq!(entry.status, "procedural", "{}", entry.id);
+            assert_eq!(
+                entry.source, "src/ui/space_icons.rs::draw_icon",
+                "{}",
+                entry.id
+            );
+            let spec = source_spec(&entry.source).expect("known space icon source");
+            assert_eq!(spec.category, "space");
+            assert_eq!(spec.kind, SourceKind::Runtime);
+            assert_eq!(entry.sheet, "offworld_buildings");
+            assert_eq!(entry.atlas_index, icon.index());
+            assert_eq!(entry.size, [SPACE_ICON_SIZE as u32; 2]);
+            assert!(
+                entry.notes.contains(icon.id()),
+                "{} notes should name the real icon id",
+                entry.id
+            );
+            assert!(
+                entry
+                    .notes
+                    .contains(&format!("offworld_buildings[{}]", icon.index())),
+                "{} notes should name its atlas cell",
+                entry.id
+            );
+        }
+
+        assert!(
+            !audit
+                .manifest
+                .entries
+                .iter()
+                .any(|entry| matches!(entry.category.as_str(), "ui" | "space")
+                    && entry.status == "missing"),
+            "UI and space icons are all authored now"
+        );
+
+        let missing_hats: Vec<&str> = audit
+            .manifest
+            .entries
+            .iter()
+            .filter(|entry| entry.category == "hat" && entry.status == "missing")
+            .map(|entry| entry.id.as_str())
+            .collect();
+        assert_eq!(
+            missing_hats,
+            [
+                "hat/stone_and_fire/forager",
+                "hat/stone_and_fire/builder",
+                "hat/stone_and_fire/scholar",
+            ]
+        );
     }
 
     #[test]
