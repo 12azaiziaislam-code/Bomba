@@ -1385,6 +1385,36 @@ fn remnant_frame_index(kind: RemnantSprite) -> usize {
     REMNANT_BASE + kind.index()
 }
 
+/// Deterministic ruin appearance for a world remnant. A remnant only carries a
+/// seed and an age, so the renderer derives the same kind/material/culture/
+/// cause tuple on every frame and reload. Age drives the three authored decay
+/// levels (fresh shell -> collapsed -> foundation + growth); the seed selects
+/// the building/material so neighbouring ruins never look stamped from one
+/// template.
+pub fn ruin_variant_for_seed(
+    seed: u32,
+    age_years: f32,
+) -> (BuildingKind, BuildingMaterial, CultureStyle, u8, RuinCause) {
+    let h = variant_hash((seed as u64) ^ 0xA5A5_5A5A_9E37_79B9);
+    let kind = ALL_BUILDING_KINDS[(h as usize) % ALL_BUILDING_KINDS.len()];
+    let material = BuildingMaterial::ALL[((h >> 8) as usize) % BuildingMaterial::ALL.len()];
+    let culture = ALL_CULTURES[((h >> 16) as usize) % ALL_CULTURES.len()];
+    let cause = RuinCause::ALL[((h >> 24) as usize) % RuinCause::ALL.len()];
+    let age = if age_years.is_finite() {
+        age_years.max(0.0)
+    } else {
+        0.0
+    };
+    let decay = if age < 1.0 {
+        0
+    } else if age < 7.0 {
+        1
+    } else {
+        2
+    };
+    (kind, material, culture, decay, cause)
+}
+
 #[inline]
 fn era_visual_tier(era: TechEra) -> usize {
     match era {
@@ -5821,8 +5851,117 @@ fn make_building_variant(
         BuildingKind::Market => draw_market_building(&mut c, &pal, material, wealth, seed),
     }
     add_finish_details(&mut c, kind, &pal, material, wealth, seed);
+    add_entrance_identity(&mut c, kind, &pal, wealth);
     c.apply_outline(outline);
     c
+}
+
+/// Entrance/sign silhouette pass. Six service buildings get a distinctive
+/// frontage that survives the 28x28 atlas cell and reads at normal map zoom:
+/// porch + plaque for homes, hoist + tool sign for workshops, pennants and
+/// produce for markets, an airlock/porthole for labs, churns and hay for barns,
+/// and a beacon + service walkway for launchpads. All marks stay inside the
+/// 1 px transparent padding ring and never change footprint or reservation.
+fn add_entrance_identity(
+    c: &mut PixelCanvas,
+    kind: BuildingKind,
+    pal: &BuildingPalette,
+    wealth: WealthTier,
+) {
+    let cream = rgba(244, 232, 185);
+    match kind {
+        BuildingKind::House => {
+            // Gabled porch canopy, two posts, door lamp and a house-number
+            // plaque between the windows.
+            c.fill_rect(10, 16, 8, 1, pal.roof_hi);
+            c.fill_rect(9, 17, 10, 1, pal.roof_dark);
+            c.fill_rect(10, 18, 1, 6, pal.wood);
+            c.fill_rect(17, 18, 1, 6, pal.wood);
+            c.fill_rect(8, 19, 1, 2, pal.lit);
+            c.set(8, 18, shade(pal.lit, 0.72));
+            c.fill_rect(12, 14, 4, 2, cream);
+            c.set(13, 15, pal.accent);
+            c.set(15, 15, pal.accent);
+            if wealth >= WealthTier::Comfortable {
+                c.set(10, 25, pal.leaf);
+                c.set(17, 25, pal.leaf);
+            }
+        }
+        BuildingKind::Workshop => {
+            // Hoist beam + hook above the roller door, plus a bolted tool sign.
+            c.fill_rect(6, 12, 2, 1, pal.metal);
+            c.fill_rect(7, 13, 1, 2, pal.metal);
+            c.fill_rect(7, 15, 4, 1, pal.metal);
+            c.set(10, 16, pal.metal);
+            c.set(10, 17, shade(pal.metal, 0.72));
+            c.fill_rect(11, 15, 7, 3, pal.wood_dark);
+            c.fill_rect(12, 16, 5, 1, cream);
+            c.set(13, 16, pal.accent);
+            c.set(15, 16, pal.metal);
+            c.fill_rect(5, 22, 3, 1, pal.wood);
+            c.fill_rect(5, 23, 2, 1, pal.wood_dark);
+        }
+        BuildingKind::Market => {
+            // Pennant string across the frontage plus barrels of produce.
+            for k in 0..5 {
+                let x = 5 + k * 4;
+                let col = if k % 2 == 0 { pal.accent } else { cream };
+                c.set(x, 10, pal.wood_dark);
+                c.set(x + 1, 11, col);
+                c.set(x + 2, 10, col);
+                c.set(x + 3, 11, shade(col, 0.82));
+            }
+            c.fill_rect(5, 9, 17, 1, pal.wood_dark);
+            c.fill_rect(2, 21, 3, 3, pal.wood);
+            c.fill_rect(2, 21, 3, 1, shade(pal.wood, 1.22));
+            c.set(3, 22, pal.crop_a);
+            c.set(3, 20, pal.accent);
+            c.fill_rect(23, 22, 2, 2, pal.wood_dark);
+            c.set(23, 21, pal.crop_b);
+        }
+        BuildingKind::Lab => {
+            // Clean-room airlock: paired cyan door jambs and a porthole sign.
+            c.fill_rect(10, 18, 1, 6, pal.metal);
+            c.fill_rect(17, 18, 1, 6, pal.metal);
+            c.fill_rect(10, 17, 8, 1, shade(pal.metal, 1.16));
+            c.fill_rect(11, 19, 1, 4, pal.glass_hi);
+            c.fill_rect(16, 19, 1, 4, pal.glass_hi);
+            c.fill_circle(14, 15, 2, pal.metal);
+            c.fill_circle(14, 15, 1, pal.glass_hi);
+            c.set(13, 14, rgba(240, 252, 255));
+            c.fill_rect(2, 22, 2, 2, pal.metal);
+            c.set(2, 21, pal.glass_hi);
+        }
+        BuildingKind::Barn => {
+            // Milk churn, hay fork and a spare bale outside the big doors.
+            c.fill_rect(7, 20, 2, 4, pal.metal);
+            c.fill_rect(7, 19, 2, 1, shade(pal.metal, 1.18));
+            c.set(8, 18, pal.metal);
+            c.fill_rect(4, 23, 4, 2, pal.crop_b);
+            c.fill_rect(4, 23, 4, 1, shade(pal.crop_b, 1.16));
+            c.fill_rect(21, 17, 1, 8, pal.wood_dark);
+            c.fill_rect(20, 17, 3, 1, pal.wood);
+            c.set(19, 17, pal.metal);
+            c.set(19, 18, shade(pal.metal, 0.74));
+        }
+        BuildingKind::Launchpad => {
+            // Service walkway, hazard chevrons and a red beacon on the gantry.
+            c.fill_rect(9, 12, 6, 1, pal.metal);
+            c.fill_rect(9, 11, 1, 2, shade(pal.metal, 0.76));
+            c.fill_rect(14, 11, 1, 2, shade(pal.metal, 0.76));
+            for k in 0..3 {
+                let x = 11 + k * 2;
+                c.set(x, 13, pal.trim);
+                c.set(x + 1, 14, shade(pal.trim, 0.74));
+            }
+            c.fill_rect(20, 8, 1, 5, pal.metal);
+            c.set(20, 7, rgba(240, 72, 66));
+            c.set(19, 8, rgba(255, 176, 92));
+            c.fill_rect(2, 20, 2, 2, pal.metal);
+            c.set(2, 19, pal.trim);
+        }
+        _ => {}
+    }
 }
 
 /// Final authoring pass for finished (non-primitive) buildings. It adds the
@@ -6390,9 +6529,104 @@ fn make_construction_stage(
         // Complete is served by the finished building sheet.
         BuildingStage::Complete => {}
     }
+    draw_stage_worker(&mut c, stage, &pal, family, &sc);
+    if stage == BuildingStage::Frame {
+        draw_stage_material_pallet(&mut c, &pal, family, &sc);
+    }
+    // Wealth trim paints last so gold caps and planters always read on top of
+    // the crew and material pallet.
     draw_wealth_trim(&mut c, stage, &profile, &pal, family, wealth, &sc);
     c.apply_outline(outline);
     c
+}
+
+/// One readable worker silhouette per stage: surveyor with a flag on the plot,
+/// digger on the footing, carpenter/mason/roofer as the shell rises. The large
+/// animated crew is a renderer effect; this static figure guarantees the packed
+/// stage sheet itself shows that a site is staffed, not abandoned.
+fn draw_stage_worker(
+    c: &mut PixelCanvas,
+    stage: BuildingStage,
+    pal: &BuildingPalette,
+    family: ConstructionFamily,
+    sc: &StageColors,
+) {
+    let x = 2;
+    let base = 24;
+    let skin = rgba(214, 168, 128);
+    let tunic = match family {
+        ConstructionFamily::Wood => rgba(206, 92, 70),
+        ConstructionFamily::Masonry => rgba(84, 150, 206),
+        ConstructionFamily::Steel => rgba(232, 184, 70),
+    };
+    // Legs, torso, head and hard hat.
+    c.fill_rect(x, base - 2, 1, 2, pal.wood_dark);
+    c.fill_rect(x + 2, base - 2, 1, 2, pal.wood_dark);
+    c.fill_rect(x, base - 6, 3, 4, tunic);
+    c.set(x + 1, base - 7, skin);
+    c.fill_rect(x, base - 8, 3, 1, sc.scaffold);
+    c.set(x + 1, base - 9, sc.scaffold_dark);
+    // Stage tool: survey flag, shovel, hammer or trowel.
+    match stage {
+        BuildingStage::Plot => {
+            c.fill_rect(x + 4, base - 9, 1, 9, pal.wood_dark);
+            c.fill_rect(x + 5, base - 9, 3, 2, pal.accent);
+            c.set(x + 4, base - 6, sc.string);
+        }
+        BuildingStage::Foundation => {
+            c.fill_rect(x + 4, base - 6, 1, 6, pal.wood_dark);
+            c.fill_rect(x + 3, base - 7, 3, 1, pal.metal);
+            c.set(x + 3, base - 8, shade(pal.metal, 1.16));
+        }
+        BuildingStage::Frame => {
+            c.fill_rect(x + 4, base - 7, 1, 4, pal.wood);
+            c.fill_rect(x + 3, base - 8, 3, 1, pal.metal);
+        }
+        BuildingStage::Walls => {
+            c.fill_rect(x + 4, base - 6, 2, 1, pal.metal);
+            c.set(x + 5, base - 7, pal.metal);
+            c.set(x + 3, base - 5, pal.wood_dark);
+        }
+        BuildingStage::Roof => {
+            c.fill_rect(x + 4, base - 9, 1, 5, pal.wood);
+            c.fill_rect(x + 3, base - 8, 3, 1, pal.metal);
+            c.fill_rect(x + 4, base - 4, 1, 2, pal.wood_dark);
+        }
+        BuildingStage::Complete => {}
+    }
+}
+
+/// A family-specific pallet waiting beside the frame: sawn lumber, dressed
+/// blocks or steel sections. Placed inside the bottom-right padding so it
+/// survives the 1 px atlas guard band.
+fn draw_stage_material_pallet(
+    c: &mut PixelCanvas,
+    pal: &BuildingPalette,
+    family: ConstructionFamily,
+    _sc: &StageColors,
+) {
+    match family {
+        ConstructionFamily::Wood => {
+            c.fill_rect(20, 22, 5, 1, pal.wood);
+            c.fill_rect(20, 23, 4, 1, pal.wood_dark);
+            c.fill_rect(21, 21, 3, 1, shade(pal.wood, 1.22));
+            c.set(20, 24, pal.wood_dark);
+        }
+        ConstructionFamily::Masonry => {
+            for row in 0..2 {
+                for k in 0..2 {
+                    c.fill_rect(20 + k * 3 + row, 22 + row * 2, 2, 1, pal.stone);
+                }
+            }
+            c.fill_rect(20, 24, 5, 1, shade(pal.stone, 0.72));
+        }
+        ConstructionFamily::Steel => {
+            c.fill_rect(20, 22, 5, 1, pal.metal);
+            c.fill_rect(20, 23, 5, 1, shade(pal.metal, 0.78));
+            c.fill_rect(21, 21, 4, 1, pal.wall_light);
+            c.set(24, 20, pal.trim);
+        }
+    }
 }
 
 // --- Small shared primitives ------------------------------------------------
@@ -13808,6 +14042,85 @@ mod tests {
         for &overlay in &BuildingOverlay::ALL {
             let idx = BUILDING_OVERLAY_BASE + overlay.index();
             assert!(idx < BUILDING_SHEET_FRAMES);
+        }
+    }
+
+    #[test]
+    fn building_construction_and_ruin_variants_are_deterministic() {
+        // Same inputs must resolve byte-identical art: no hidden RNG, no
+        // frame-to-frame drift, no save/load difference.
+        for &kind in &ALL_BUILDING_KINDS {
+            let a = make_building_variant(
+                kind,
+                BuildingMaterial::Brick,
+                CultureStyle::Verdant,
+                WealthTier::Comfortable,
+                [0; 4],
+            );
+            let b = make_building_variant(
+                kind,
+                BuildingMaterial::Brick,
+                CultureStyle::Verdant,
+                WealthTier::Comfortable,
+                [0; 4],
+            );
+            assert_eq!(a.data, b.data, "{kind:?} building art is not deterministic");
+        }
+        for &kind in &ALL_CONSTRUCTION_KINDS {
+            for stage in [
+                BuildingStage::Plot,
+                BuildingStage::Foundation,
+                BuildingStage::Frame,
+                BuildingStage::Walls,
+                BuildingStage::Roof,
+            ] {
+                let a = make_construction_stage(
+                    stage,
+                    kind,
+                    ConstructionFamily::Masonry,
+                    CultureStyle::Sunstone,
+                    WealthTier::Humble,
+                    [0; 4],
+                );
+                let b = make_construction_stage(
+                    stage,
+                    kind,
+                    ConstructionFamily::Masonry,
+                    CultureStyle::Sunstone,
+                    WealthTier::Humble,
+                    [0; 4],
+                );
+                assert_eq!(
+                    a.data, b.data,
+                    "{kind:?}/{stage:?} construction art is not deterministic"
+                );
+            }
+        }
+        for &kind in &ALL_BUILDING_KINDS {
+            for cause in RuinCause::ALL {
+                for decay in 0..RUIN_DECAY_LEVELS as u8 {
+                    let a = make_ruin(
+                        kind,
+                        BuildingMaterial::Stone,
+                        CultureStyle::Highland,
+                        decay,
+                        cause,
+                        [0; 4],
+                    );
+                    let b = make_ruin(
+                        kind,
+                        BuildingMaterial::Stone,
+                        CultureStyle::Highland,
+                        decay,
+                        cause,
+                        [0; 4],
+                    );
+                    assert_eq!(
+                        a.data, b.data,
+                        "{kind:?}/{cause:?}/d{decay} ruin art is not deterministic"
+                    );
+                }
+            }
         }
     }
 
