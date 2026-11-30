@@ -7485,6 +7485,16 @@ pub fn draw_humanoids(
                     Color32::from_rgba_unmultiplied(255, 255, 255, 255),
                 );
             }
+            crate::ui::pixel_fx::draw_citizen_motion(
+                painter,
+                Pos2::new(body.center().x, body.bottom()),
+                zoom,
+                view.pose,
+                view.frame,
+                beings.culture[i],
+                anim_time,
+                beings.ids[i],
+            );
 
             // Rare reaction emotes. Only the pre-selected 24 (plus the
             // selected citizen) get a badge, it is a compact transparent disc

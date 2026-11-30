@@ -554,16 +554,19 @@ impl PoseView {
     }
 }
 
-/// Travel is a phase that is neither planted nor the two work-shift contacts
-/// the simulation writes while a citizen is standing and working.
+/// Travel is any gait phase that has not settled onto the planted contact.
+///
+/// Standing work writes the phase to exactly `0.05` or `TAU * 0.51`, but a
+/// real walk passes through that same band every stride. Treating the band as
+/// "not travelling" snapped walkers to the idle sprite mid-step. Workers are
+/// chosen by the `working` flag before this test, so the band is not needed.
 fn travelling(phase: f32) -> bool {
     if !phase.is_finite() {
         return false;
     }
     let p = phase.rem_euclid(TAU);
     let planted = p < 0.08 || p > TAU - 0.08;
-    let work_shift = (p - TAU * 0.51).abs() < 0.08;
-    !planted && !work_shift
+    !planted
 }
 
 fn gait(phase: f32) -> u8 {
@@ -708,6 +711,12 @@ pub fn citizen_view(input: &CitizenAnimInput) -> PoseView {
 pub const POSE_BLEND_SECONDS: f32 = 0.14;
 /// Two pose switches closer together than this share one blend window.
 const POSE_SWITCH_EPSILON: f32 = 0.001;
+/// Idle/walk (and child/elder/carry) must persist this long before the sprite
+/// changes. A gait phase that clips the planted band no longer flashes idle.
+const LOCOMOTION_HOLD: f32 = 0.07;
+/// A heading that jitters across a quadrant boundary keeps the old facing
+/// until the new one has been requested this long.
+const FACING_HOLD: f32 = 0.09;
 
 #[derive(Clone, Copy, Debug)]
 struct PoseHold {
@@ -715,6 +724,26 @@ struct PoseHold {
     since: f32,
     ghost: Option<PoseView>,
     last_seen: f32,
+    pending_pose: Option<(CitizenPose, f32)>,
+    pending_facing: Option<(Facing4, f32)>,
+}
+
+fn locomotion_swap(from: CitizenPose, to: CitizenPose) -> bool {
+    let loco = |pose: CitizenPose| {
+        matches!(
+            pose,
+            CitizenPose::Idle
+                | CitizenPose::Walk
+                | CitizenPose::Child
+                | CitizenPose::Elder
+                | CitizenPose::Carry
+        )
+    };
+    from != to && loco(from) && loco(to)
+}
+
+fn held_long_enough(since: f32, now: f32, hold: f32) -> bool {
+    now >= since && now - since >= hold
 }
 
 /// Per-citizen pose memory. Only pose/facing changes start a cross-fade; a
@@ -745,18 +774,54 @@ impl PoseStabilizer {
             since: now,
             ghost: None,
             last_seen: now,
+            pending_pose: None,
+            pending_facing: None,
         });
         state.last_seen = now;
-        let changed = state.view.pose != target.pose || state.view.facing != target.facing;
+
+        let mut shown = target;
+        if target.pose != state.view.pose && locomotion_swap(state.view.pose, target.pose) {
+            let same = matches!(state.pending_pose, Some((pose, _)) if pose == target.pose);
+            if !same {
+                state.pending_pose = Some((target.pose, now));
+            }
+            let ready = state
+                .pending_pose
+                .is_some_and(|(_, since)| held_long_enough(since, now, LOCOMOTION_HOLD));
+            if !ready {
+                shown = state.view;
+            }
+        } else {
+            state.pending_pose = None;
+        }
+
+        if shown.pose == target.pose && target.facing != state.view.facing {
+            let same = matches!(state.pending_facing, Some((facing, _)) if facing == target.facing);
+            if !same {
+                state.pending_facing = Some((target.facing, now));
+            }
+            let ready = state
+                .pending_facing
+                .is_some_and(|(_, since)| held_long_enough(since, now, FACING_HOLD));
+            if !ready {
+                shown.facing = state.view.facing;
+            }
+        } else if shown.pose == target.pose {
+            state.pending_facing = None;
+        }
+
+        let changed = shown.pose != state.view.pose || shown.facing != state.view.facing;
+        if changed && now - state.since > POSE_SWITCH_EPSILON {
+            state.ghost = Some(state.view);
+            state.since = now;
+        }
         if changed {
-            // A rapid second switch restarts the blend from the currently
-            // visible pose rather than stacking ghosts.
-            if now - state.since > POSE_SWITCH_EPSILON {
-                state.ghost = Some(state.view);
-                state.since = now;
+            state.pending_pose = None;
+            if shown.facing == target.facing {
+                state.pending_facing = None;
             }
         }
-        state.view = target;
+        state.view = shown;
         let ghost = state.ghost.and_then(|prev| {
             let t = ((now - state.since) / POSE_BLEND_SECONDS).clamp(0.0, 1.0);
             if t >= 1.0 {
@@ -768,7 +833,7 @@ impl PoseStabilizer {
         if ghost.is_none() {
             state.ghost = None;
         }
-        (target, ghost)
+        (shown, ghost)
     }
 
     /// Drop citizens that have not been resolved recently, matching the
@@ -860,6 +925,9 @@ mod tests {
         carry.carried_mats = 8.0;
         assert_eq!(citizen_pose(&carry).pose, CitizenPose::Carry);
         assert_eq!(citizen_pose(&carry).frame, 0);
+        carry.walk_phase = TAU * 0.51;
+        assert_eq!(citizen_pose(&carry).pose, CitizenPose::Carry);
+        assert_eq!(citizen_pose(&carry).frame, 2);
 
         let mut fight = idle_adult();
         fight.emote = ReactionEmote::Alert;
@@ -984,18 +1052,47 @@ mod tests {
         let idle = PoseView::new(CitizenPose::Idle, 0, Facing4::South, 0);
         let walk = PoseView::new(CitizenPose::Walk, 1, Facing4::South, 0);
         assert_eq!(stab.resolve(1, idle, 0.0), (idle, None));
-        let (view, ghost) = stab.resolve(1, walk, 1.0);
+        assert_eq!(stab.resolve(1, walk, 1.0).0, idle);
+        let committed = 1.0 + LOCOMOTION_HOLD + 0.002;
+        let (view, ghost) = stab.resolve(1, walk, committed);
         assert_eq!(view, walk);
         let (prev, alpha) = ghost.expect("pose change must blend");
         assert_eq!(prev, idle);
         assert!(alpha > 0.0 && alpha <= 1.0);
-        // The blend holds for its short window, then clears.
-        assert_eq!(stab.resolve(1, walk, 1.2), (walk, None));
-        // Same pose with a different gait cell: no ghost.
+        assert_eq!(
+            stab.resolve(1, walk, committed + POSE_BLEND_SECONDS + 0.002),
+            (walk, None)
+        );
         let walk2 = PoseView::new(CitizenPose::Walk, 2, Facing4::South, 0);
-        assert_eq!(stab.resolve(1, walk2, 1.3), (walk2, None));
-        // A later pose change starts a fresh blend.
-        let (_, ghost) = stab.resolve(1, idle, 1.4);
+        assert_eq!(
+            stab.resolve(1, walk2, committed + POSE_BLEND_SECONDS + 0.05),
+            (walk2, None)
+        );
+        assert_eq!(stab.resolve(1, idle, 2.4).0.pose, CitizenPose::Walk);
+        let (_, ghost) = stab.resolve(1, idle, 2.4 + LOCOMOTION_HOLD + 0.002);
+        assert!(ghost.is_some());
+    }
+
+    #[test]
+    fn a_one_frame_idle_dip_does_not_cancel_the_walk() {
+        let mut stab = PoseStabilizer::new();
+        let walk = PoseView::new(CitizenPose::Walk, 2, Facing4::East, 0);
+        let idle = PoseView::new(CitizenPose::Idle, 0, Facing4::East, 1);
+        stab.resolve(4, walk, 0.0);
+        let (shown, ghost) = stab.resolve(4, idle, 0.016);
+        assert_eq!(shown.pose, CitizenPose::Walk);
+        assert!(ghost.is_none());
+        assert_eq!(stab.resolve(4, walk, 0.032).0.pose, CitizenPose::Walk);
+    }
+
+    #[test]
+    fn work_poses_are_not_delayed_by_the_walk_hold() {
+        let mut stab = PoseStabilizer::new();
+        let idle = PoseView::new(CitizenPose::Idle, 0, Facing4::South, 0);
+        let work = PoseView::new(CitizenPose::Build, 2, Facing4::South, 1);
+        stab.resolve(3, idle, 0.0);
+        let (view, ghost) = stab.resolve(3, work, 0.4);
+        assert_eq!(view.pose, CitizenPose::Build);
         assert!(ghost.is_some());
     }
 
@@ -1005,7 +1102,8 @@ mod tests {
         let front = PoseView::new(CitizenPose::Idle, 0, Facing4::South, 0);
         let back = PoseView::new(CitizenPose::Idle, 0, Facing4::North, 0);
         stab.resolve(2, front, 0.0);
-        let (_, ghost) = stab.resolve(2, back, 1.0);
+        assert_eq!(stab.resolve(2, back, 1.0).0.facing, Facing4::South);
+        let (_, ghost) = stab.resolve(2, back, 1.0 + FACING_HOLD + 0.002);
         assert!(ghost.is_some(), "a quarter turn must cross-fade");
     }
 

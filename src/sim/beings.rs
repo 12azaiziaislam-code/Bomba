@@ -4190,9 +4190,10 @@ impl BeingsWorld {
 
             if self.studying_at_school[i] || self.inside_building[i].is_some() {
                 self.walk_phase[i] = settle_gait(self.walk_phase[i], sim_dt);
-            } else if self.working[i] {
+            } else if self.working[i] && dec.speed < 1.15 {
                 // Planted weight shift between the two contact poses. A worker
-                // does not replay the travel cycle while standing at the bench.
+                // who is still walking to the bench keeps the travel cycle;
+                // snapping it here made the work sprite slide across the tiles.
                 let swing = (self.ids[i] as f32 * 0.07 + self.age_days[i] * 0.35).sin();
                 self.walk_phase[i] = if swing >= 0.0 { 0.05 } else { TAU * 0.51 };
             } else if dec.speed < 1.15 {

@@ -781,6 +781,42 @@ fn draw_chicken(c: &mut PixelCanvas, young: bool, frame: usize) {
     }
 }
 
+fn paint_livestock_accent(c: &mut PixelCanvas, kind: LivestockKind, frame: usize) {
+    let f = frame & 3;
+    match kind {
+        LivestockKind::Cattle => {
+            let x = (6 + (f % 3)) as i32;
+            c.set(x, 8, rgba(226, 164, 118));
+            c.set(x + 1, 9, rgba(104, 58, 40));
+        }
+        LivestockKind::Sheep => {
+            let x = (7 + (f % 2)) as i32;
+            c.set(x, 7, rgba(255, 252, 246));
+            c.set(x, 8, rgba(220, 214, 200));
+            c.set(x + 1, 8, rgba(255, 252, 246));
+        }
+        LivestockKind::Goat => {
+            c.set((5 + (f % 2)) as i32, 8, rgba(236, 228, 210));
+            c.set(11, (6 + (f % 2)) as i32, rgba(92, 64, 46));
+        }
+        LivestockKind::Pig => {
+            c.set((8 + (f % 2)) as i32, 9, rgba(236, 168, 160));
+            c.set(7, (8 + (f % 2)) as i32, rgba(186, 102, 98));
+        }
+        LivestockKind::Chicken => {
+            if f % 2 == 1 {
+                c.set(6, 7, rgba(252, 232, 184));
+                c.set(7, 6, rgba(188, 142, 86));
+                c.set(8, 6, rgba(162, 118, 72));
+            } else {
+                c.set(7, 9, rgba(188, 142, 86));
+                c.set(8, 9, rgba(252, 232, 184));
+                c.set(9, 8, rgba(162, 118, 72));
+            }
+        }
+    }
+}
+
 fn make_livestock_sprite(
     kind: LivestockKind,
     age: LivestockAge,
@@ -795,6 +831,7 @@ fn make_livestock_sprite(
         LivestockKind::Pig => draw_pig(&mut c, young, frame),
         LivestockKind::Chicken => draw_chicken(&mut c, young, frame),
     }
+    paint_livestock_accent(&mut c, kind, frame);
     c.apply_outline(LIVESTOCK_OUTLINE);
     c
 }

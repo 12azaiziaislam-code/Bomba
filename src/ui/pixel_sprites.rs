@@ -11158,17 +11158,17 @@ impl WalkPose {
     }
 
     /// Stride and knee lift are the culture's gait. Timberland plants a heavy
-    /// wide step, Sunstone takes a short measured one, Verdant lifts the knee,
-    /// Highland reaches. One foot always stays on the ground so the silhouette
-    /// still reads as a person rather than a hop.
+    /// wide step and now lifts a knee, Sunstone takes a short measured one,
+    /// Verdant lifts the knee high, Highland reaches and lifts. One foot always
+    /// stays on the ground so the silhouette still reads as a person.
     #[inline]
     fn for_frame(frame: usize, cult: CultureStyle) -> Self {
         let (left_arm_dy, right_arm_dy) = Self::arm_swing(frame);
         let (stride, lift) = match cult {
-            CultureStyle::Timberland => (2, 0),
+            CultureStyle::Timberland => (2, 1),
             CultureStyle::Sunstone => (1, 1),
             CultureStyle::Verdant => (1, 2),
-            CultureStyle::Highland => (2, 1),
+            CultureStyle::Highland => (2, 2),
         };
         let (left_leg_dx, right_leg_dx, left_lift, right_lift) = match frame % HUMAN_WALK_FRAMES {
             0 => (-stride, stride, 0, 0),
@@ -11239,6 +11239,89 @@ impl WalkPose {
         } else {
             -inward
         }
+    }
+}
+
+/// Embroidery, beads, hide stitches and fur tufts. The motif is the culture,
+/// the thread colour is that outfit's own trim, and the stitch steps with the
+/// gait cell so a four-frame walk is not the same drawing slid by one pixel.
+fn paint_stride_marks(
+    c: &mut PixelCanvas,
+    frame: usize,
+    tier: usize,
+    cult: CultureStyle,
+    spec: &OutfitSpec,
+) {
+    let f = frame % HUMAN_WALK_FRAMES;
+    let thread = spec.trim;
+    let bead = shade(spec.accent, 1.18);
+    let ink = shade(spec.base, 0.62);
+    let healer = spec.role == CitizenRole::Healer;
+    match cult {
+        CultureStyle::Timberland => {
+            let bright = (6 + (f % 2)) as i32;
+            c.set(bright, 11, thread);
+            c.set(9, (10 + (f % 2)) as i32, bead);
+            if !healer {
+                c.set(bright + 1, 12, ink);
+            }
+        }
+        CultureStyle::Sunstone => {
+            let x = (5 + f.min(3)) as i32;
+            let y = (10 + (f % 3)) as i32;
+            c.set(x, y, bead);
+            c.set(x, (y + 1).min(13), thread);
+            if !healer {
+                c.set(6, 12, ink);
+            }
+        }
+        CultureStyle::Verdant => {
+            let y = (10 + (f % 2)) as i32;
+            c.set(6, y, rgba(92, 152, 76));
+            c.set(7, y, rgba(218, 196, 76));
+            c.set(9, (11 + f / 2) as i32, rgba(120, 168, 84));
+            if !healer {
+                c.set(8, 12, thread);
+            }
+        }
+        CultureStyle::Highland => {
+            let x = (6 + (f % 3)) as i32;
+            c.set(x, 10, rgba(246, 240, 230));
+            c.set(x + 1, 11, rgba(186, 176, 160));
+            if !healer {
+                c.set(8, 12, thread);
+            }
+        }
+    }
+    if !healer {
+        match spec.detail {
+            0 => {
+                c.set(8, (10 + (f % 3)) as i32, thread);
+                c.set(8, 11, ink);
+            }
+            1 => {
+                c.set(6, 12, shade(spec.base, 0.75));
+                c.set(7, 12, thread);
+            }
+            2 => {
+                c.set(7, 10, thread);
+                c.set(7, 12, bead);
+            }
+            _ => {
+                c.set(6, 11, bead);
+                c.set(7, 12, thread);
+                c.set(9, 11, bead);
+            }
+        }
+    } else {
+        c.set(5, (10 + (f % 2)) as i32, thread);
+        c.set(10, 11, bead);
+    }
+    if tier == 0 {
+        c.set((6 + (f % 2)) as i32, 13, rgba(238, 196, 120));
+        c.set(9, 13, rgba(92, 48, 42));
+    } else if tier >= 3 {
+        c.set(9, (10 + (f % 2)) as i32, rgba(214, 228, 238));
     }
 }
 
@@ -11515,6 +11598,7 @@ fn make_humanoid_body_with_pose(
     if let Some(front_pose) = front_pose {
         draw_front_pose_arms(&mut c, front_pose, &spec, sleeve_len, tier, role);
     }
+    paint_stride_marks(&mut c, frame, tier, cult, &spec);
 
     c.apply_outline(outline);
     c
@@ -12202,6 +12286,7 @@ fn make_humanoid_back_body_layer(
         c.set(3, 10, trim);
         c.set(12, 10, trim);
     }
+    paint_stride_marks(&mut c, frame, tier, cult, &spec);
     c.apply_outline(outline);
     c
 }
@@ -12350,6 +12435,7 @@ fn make_humanoid_side_body_layer(
         c.set(6, 11, rgba(238, 230, 206));
         c.set(9, 11, rgba(238, 230, 206));
     }
+    paint_stride_marks(&mut c, frame, tier, cult, &spec);
     c.apply_outline(outline);
     c
 }

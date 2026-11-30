@@ -1,4 +1,5 @@
 pub mod actor_anim;
+pub mod pixel_fx;
 pub mod appearance;
 mod arabic;
 pub mod design_editor;
