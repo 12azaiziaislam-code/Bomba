@@ -1,3 +1,4 @@
+pub mod actor_anim;
 pub mod appearance;
 mod arabic;
 pub mod gpu_panel;

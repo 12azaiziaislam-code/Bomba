@@ -644,6 +644,24 @@ mod tests {
         let mid = c.pose_for(1).expect("pair pose");
         assert!(mid.embrace > 0.5, "mid courtship must embrace");
         assert!(mid.phase > 0.5);
+
+        c.step(HUMAN_COURTSHIP_DAYS * 0.2);
+        assert!(c.track_human(1, 2, 10.0, 10.0, 14.0, 10.0));
+        let kiss = c.pose_for(1).expect("forehead pose");
+        assert!(kiss.kiss > 0.5, "late courtship must reach the forehead touch");
+        assert!(kiss.embrace > 0.5);
+    }
+
+    #[test]
+    fn ending_a_courtship_removes_both_poses() {
+        let mut c = CourtshipSystem::new(3);
+        assert!(c.record_human(7, 8, 4.0, 4.0));
+        assert!(c.pose_for(7).is_some());
+        c.end_human(7, 8);
+        assert!(c.pose_for(7).is_none());
+        assert!(c.pose_for(8).is_none());
+        assert!(!c.is_courting(7));
+        assert!(c.active_bursts().is_empty());
     }
 
     #[test]
