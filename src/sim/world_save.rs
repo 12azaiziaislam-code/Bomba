@@ -1719,6 +1719,7 @@ fn read_beings<R: Read>(
     // discoveries/has_tool rows on the next simulation step.
     b.live_culture = crate::sim::live_culture::LiveCulture::new(sim.seed);
     b.live_tools = crate::sim::live_culture::LiveTools::new();
+    b.schools.reset();
     b.ids.clear();
     b.names.clear();
     b.personality.clear();
@@ -1778,6 +1779,15 @@ fn read_beings<R: Read>(
     b.has_school_target.clear();
     b.studying_at_school.clear();
     b.school_archive_mask.clear();
+    b.school_attendance_days.clear();
+    b.school_absences.clear();
+    b.school_curriculum.clear();
+    b.school_graduated.clear();
+    b.school_dropped_out.clear();
+    b.school_lesson_timer.clear();
+    b.school_teacher_id.clear();
+    b.school_teacher_quality.clear();
+    b.school_teaching_days.clear();
     b.work_id.clear();
     b.work_x.clear();
     b.work_y.clear();
@@ -1904,6 +1914,16 @@ fn read_beings<R: Read>(
         b.has_school_target.push(d.bool()?);
         b.studying_at_school.push(d.bool()?);
         b.school_archive_mask.push(d.u16()?);
+        b.school_attendance_days.push(0.0);
+        b.school_absences.push(0.0);
+        b.school_curriculum
+            .push([0.0; crate::sim::schools::SUBJECT_COUNT]);
+        b.school_graduated.push(false);
+        b.school_dropped_out.push(false);
+        b.school_lesson_timer.push(0.0);
+        b.school_teacher_id.push(None);
+        b.school_teacher_quality.push(0.0);
+        b.school_teaching_days.push(0.0);
         b.work_id.push(None);
         b.work_x.push(0.0);
         b.work_y.push(0.0);
@@ -9410,6 +9430,35 @@ mod tests {
                 understood: 6,
             },
         }
+    }
+
+    #[test]
+    fn school_live_rows_are_in_memory_and_rebuilt_aligned_on_load() {
+        let mut sim = sample_sim();
+        let n = sim.beings.len();
+        sim.beings.school_curriculum[0] = [0.4, 0.3, 0.2, 0.1];
+        sim.beings.school_attendance_days[0] = 42.0;
+        sim.beings.school_graduated[0] = true;
+        sim.beings.school_teacher_quality[0] = 0.7;
+        let mut school = crate::sim::schools::SchoolRecord::new(9, 3, 10.0, 10.0);
+        school.enrolled = 1;
+        school.teachers.push(sim.beings.ids[0]);
+        sim.beings.schools.replace_tribe(3, vec![school], 0.2);
+        assert_eq!(sim.beings.schools.records().len(), 1);
+
+        let path = temp_path("school_rows");
+        save_world(&path, &sim).expect("save school world");
+        let mut loaded = Simulation::new_fresh(sim.seed);
+        let loaded_n = load_world(&path, &mut loaded).expect("load school world");
+        assert_eq!(loaded_n, n);
+        // Live classroom measurements are deliberately not persisted; every
+        // parallel row is rebuilt to the same length for the next civ tick.
+        assert_eq!(loaded.beings.school_curriculum.len(), loaded_n);
+        assert_eq!(loaded.beings.school_attendance_days.len(), loaded_n);
+        assert_eq!(loaded.beings.school_teacher_id.len(), loaded_n);
+        assert_eq!(loaded.beings.schools.records().len(), 0);
+        assert_eq!(loaded.beings.school_curriculum[0], [0.0; 4]);
+        assert!(!loaded.beings.school_graduated[0]);
     }
 
     #[test]

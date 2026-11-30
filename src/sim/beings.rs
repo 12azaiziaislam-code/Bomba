@@ -32,6 +32,7 @@ use crate::sim::live_signal::{
 };
 use crate::sim::planet::{Biome, Planet, GRID_H, GRID_W};
 use crate::sim::proto_language::{ContextVec, ProtoLexicon, SoundSeq, SpeakerProfile};
+use crate::sim::schools::{Curriculum, Schools, SUBJECT_COUNT};
 use crate::sim::social::{act_term, concept_term, SocialPolicy, Utterance, NUM_TERMS};
 use crate::sim::trace::{action_from_outputs, BeingTrace, TraceEntry};
 use crate::ui::pixel_sprites::ReactionEmote;
@@ -637,6 +638,15 @@ macro_rules! being_rows_swap {
         $s.has_school_target.swap($a, $b);
         $s.studying_at_school.swap($a, $b);
         $s.school_archive_mask.swap($a, $b);
+        $s.school_attendance_days.swap($a, $b);
+        $s.school_absences.swap($a, $b);
+        $s.school_curriculum.swap($a, $b);
+        $s.school_graduated.swap($a, $b);
+        $s.school_dropped_out.swap($a, $b);
+        $s.school_lesson_timer.swap($a, $b);
+        $s.school_teacher_id.swap($a, $b);
+        $s.school_teacher_quality.swap($a, $b);
+        $s.school_teaching_days.swap($a, $b);
         $s.discoveries.swap($a, $b);
         $s.build_intent.swap($a, $b);
         $s.has_will.swap($a, $b);
@@ -725,6 +735,15 @@ macro_rules! being_rows_pop {
         let _ = $s.has_school_target.pop();
         let _ = $s.studying_at_school.pop();
         let _ = $s.school_archive_mask.pop();
+        let _ = $s.school_attendance_days.pop();
+        let _ = $s.school_absences.pop();
+        let _ = $s.school_curriculum.pop();
+        let _ = $s.school_graduated.pop();
+        let _ = $s.school_dropped_out.pop();
+        let _ = $s.school_lesson_timer.pop();
+        let _ = $s.school_teacher_id.pop();
+        let _ = $s.school_teacher_quality.pop();
+        let _ = $s.school_teaching_days.pop();
         let _ = $s.discoveries.pop();
         let _ = $s.build_intent.pop();
         let _ = $s.has_will.pop();
@@ -1084,6 +1103,18 @@ pub struct BeingsWorld {
     pub has_school_target: Vec<bool>,
     pub studying_at_school: Vec<bool>,
     pub school_archive_mask: Vec<u16>,
+    /// Live classroom state. In-memory only; rebuilt from persisted citizens.
+    pub school_attendance_days: Vec<f32>,
+    pub school_absences: Vec<f32>,
+    pub school_curriculum: Vec<[f32; SUBJECT_COUNT]>,
+    pub school_graduated: Vec<bool>,
+    pub school_dropped_out: Vec<bool>,
+    pub school_lesson_timer: Vec<f32>,
+    pub school_teacher_id: Vec<Option<u64>>,
+    pub school_teacher_quality: Vec<f32>,
+    pub school_teaching_days: Vec<f32>,
+    /// Roster/capacity/effects for every operational Academy.
+    pub schools: Schools,
     /// Workplaces are physical buildings. A worker walks there during the day
     /// and is visible inside the Workshop, Lab, Farm or Clinic at deep zoom.
     pub work_id: Vec<Option<u32>>,
@@ -1294,6 +1325,16 @@ impl BeingsWorld {
             has_school_target: Vec::with_capacity(2048),
             studying_at_school: Vec::with_capacity(2048),
             school_archive_mask: Vec::with_capacity(2048),
+            school_attendance_days: Vec::with_capacity(2048),
+            school_absences: Vec::with_capacity(2048),
+            school_curriculum: Vec::with_capacity(2048),
+            school_graduated: Vec::with_capacity(2048),
+            school_dropped_out: Vec::with_capacity(2048),
+            school_lesson_timer: Vec::with_capacity(2048),
+            school_teacher_id: Vec::with_capacity(2048),
+            school_teacher_quality: Vec::with_capacity(2048),
+            school_teaching_days: Vec::with_capacity(2048),
+            schools: Schools::new(),
             work_id: Vec::with_capacity(2048),
             work_x: Vec::with_capacity(2048),
             work_y: Vec::with_capacity(2048),
@@ -2105,6 +2146,15 @@ impl BeingsWorld {
         self.has_school_target.push(false);
         self.studying_at_school.push(false);
         self.school_archive_mask.push(0);
+        self.school_attendance_days.push(0.0);
+        self.school_absences.push(0.0);
+        self.school_curriculum.push([0.0; SUBJECT_COUNT]);
+        self.school_graduated.push(false);
+        self.school_dropped_out.push(false);
+        self.school_lesson_timer.push(0.0);
+        self.school_teacher_id.push(None);
+        self.school_teacher_quality.push(0.0);
+        self.school_teaching_days.push(0.0);
         self.work_id.push(None);
         self.work_x.push(px);
         self.work_y.push(py);
@@ -2430,6 +2480,154 @@ impl BeingsWorld {
     /// Mirror the institutional archive union into the live culture layer.
     pub fn sync_cultural_archive(&mut self, mask: u16) {
         self.live_culture.sync_archive_mask(mask);
+    }
+
+    /// One real classroom lesson. The teacher's own live skill is the source;
+    /// only organic discoveries can be copied. Institutional technology is
+    /// never granted here, no matter what the archive contains.
+    pub fn school_lesson_between(
+        &mut self,
+        teacher: usize,
+        learner: usize,
+        quality: f32,
+        books: u32,
+    ) -> Option<TeachOutcome> {
+        if teacher == learner || teacher >= self.ids.len() || learner >= self.ids.len() {
+            return None;
+        }
+        let (trait_index, _, _) = self
+            .live_culture
+            .lesson_for_known(teacher, learner, self.discoveries[learner])?;
+        let quality = if quality.is_finite() {
+            quality.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let books_factor = (books as f32 / 12.0).clamp(0.0, 1.0);
+        let relationship = (0.25 + 0.55 * quality).clamp(0.05, 0.95);
+        let attention = (0.40 + 0.40 * quality + 0.20 * books_factor).clamp(0.05, 1.0);
+        let skill_gap =
+            (self.education_level[teacher] - self.education_level[learner]).clamp(-1.0, 1.0);
+        let outcome = self.live_culture.teach(
+            teacher,
+            learner,
+            trait_index,
+            relationship,
+            attention,
+            skill_gap,
+            LessonKind::Book,
+        )?;
+        self.discoveries[learner] |= TRAITS[trait_index] as u16;
+        self.education_level[learner] = (self.education_level[learner] + 0.006).min(1.0);
+        self.school_teaching_days[teacher] =
+            (self.school_teaching_days[teacher] + 0.20).min(4000.0);
+        Some(outcome)
+    }
+
+    /// Advance one attending student by a classroom day. Returns `true` when
+    /// the student was actually in class. Only attendance produces curriculum,
+    /// literacy, lessons or graduation.
+    pub fn school_attendance_step(
+        &mut self,
+        idx: usize,
+        dt: f32,
+        curriculum: Curriculum,
+        quality: f32,
+        books: u32,
+    ) -> bool {
+        if idx >= self.ids.len() || dt <= 0.0 || !self.school_building_id[idx].is_some() {
+            return false;
+        }
+        let dt = dt.clamp(0.0, 1.5);
+        if dt <= 0.0 {
+            return false;
+        }
+        let quality = if quality.is_finite() {
+            quality.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let books_factor = (books as f32 / 12.0).clamp(0.0, 1.0);
+        let attention =
+            (0.35 + 0.45 * curriculum.weight(crate::sim::schools::Subject::Reading) + 0.20 * books_factor)
+                .clamp(0.05, 1.0);
+        for subject in crate::sim::schools::Subject::ALL {
+            let gain = crate::sim::schools::daily_gain(
+                curriculum.weight(subject),
+                quality,
+                books,
+                attention,
+            ) * dt;
+            let slot = subject.index();
+            self.school_curriculum[idx][slot] =
+                (self.school_curriculum[idx][slot] + gain).clamp(0.0, 1.0);
+        }
+        let reading = self.school_curriculum[idx][crate::sim::schools::Subject::Reading.index()];
+        self.education_level[idx] = (self.education_level[idx]
+            + crate::sim::schools::literacy_gain(reading, quality) * dt)
+            .min(1.0);
+        self.school_attendance_days[idx] =
+            (self.school_attendance_days[idx] + dt).min(80_000.0);
+        self.school_absences[idx] = 0.0;
+
+        if let Some(building_id) = self.school_building_id[idx] {
+            self.schools.note_attendance(building_id, dt);
+        }
+
+        if !self.school_graduated[idx]
+            && crate::sim::schools::ready_to_graduate(&self.school_curriculum[idx])
+        {
+            self.school_graduated[idx] = true;
+            self.total_school_graduations = self.total_school_graduations.saturating_add(1);
+            if let Some(building_id) = self.school_building_id[idx] {
+                self.schools.note_graduation(building_id);
+            }
+        }
+
+        self.school_lesson_timer[idx] -= dt;
+        if self.school_lesson_timer[idx] <= 0.0
+            && reading >= crate::sim::schools::READING_FOR_BOOKS
+        {
+            self.school_lesson_timer[idx] = crate::sim::schools::LESSON_INTERVAL_DAYS;
+            if let Some(teacher_id) = self.school_teacher_id[idx] {
+                if let Some(teacher) = self.ids.iter().position(|id| *id == teacher_id) {
+                    if self.school_lesson_between(teacher, idx, quality, books).is_some() {
+                        if let Some(building_id) = self.school_building_id[idx] {
+                            self.schools.note_lesson(building_id);
+                        }
+                    }
+                }
+            }
+        }
+        true
+    }
+
+    /// Record a missed classroom day. A long absence is a real dropout, not a
+    /// scripted event: the student loses the school assignment and must be
+    /// admitted again later.
+    pub fn school_mark_absent(&mut self, idx: usize, dt: f32) -> bool {
+        if idx >= self.ids.len() || dt <= 0.0 {
+            return false;
+        }
+        if self.school_building_id[idx].is_none() {
+            return false;
+        }
+        let dt = dt.clamp(0.0, 1.5);
+        self.school_absences[idx] = (self.school_absences[idx] + dt).min(10_000.0);
+        if !self.school_dropped_out[idx]
+            && self.school_absences[idx] >= crate::sim::schools::ABSENCE_DROPOUT_DAYS
+        {
+            self.school_dropped_out[idx] = true;
+            self.has_school_target[idx] = false;
+            if let Some(building_id) = self.school_building_id[idx] {
+                self.schools.note_dropout(building_id);
+            }
+            self.school_building_id[idx] = None;
+            self.school_teacher_id[idx] = None;
+            self.school_teacher_quality[idx] = 0.0;
+            return true;
+        }
+        false
     }
 
     /// Best/mean word confidence among living proto-lexicons. This is a real
@@ -3162,7 +3360,6 @@ impl BeingsWorld {
         let has_school = &self.has_school_target;
         let school_xs = &self.school_x;
         let school_ys = &self.school_y;
-        let school_masks = &self.school_archive_mask;
         let has_work = &self.has_work_target;
         let work_xs = &self.work_x;
         let work_ys = &self.work_y;
@@ -4114,62 +4311,37 @@ impl BeingsWorld {
 
             #[cfg(all(test, feature = "perf-sections"))]
             lap_section!(1, section_at);
-            // Real Physical Classroom Study at the Village Academy!
+            // Real Physical Classroom Study at the Village Academy. A student
+            // must be admitted, reach the building and sit through the day.
+            // Curriculum, literacy, lessons and graduation all come from that
+            // attendance; the school archive never grants a technology bit.
             self.studying_at_school[i] = false;
-            if dec.going_to_school && self.has_school_target[i] {
+            let school_plan = self
+                .school_building_id[i]
+                .and_then(|bid| self.schools.record(bid))
+                .map(|record| (record.curriculum, record.teacher_quality, record.books));
+            if self.has_school_target[i] {
                 let sdx = SpatialGrid::wrapped_dx(self.x[i], self.school_x[i]);
                 let sdy = self.school_y[i] - self.y[i];
                 if sdx * sdx + sdy * sdy <= 7.8 * 7.8 {
                     self.studying_at_school[i] = true;
                     self.autonomy
                         .practice_role(i, CitizenRole::Scholar, sim_dt.max(0.02));
-                    self.education_level[i] = (self.education_level[i] + 0.08 * sim_dt).min(1.0);
+                    if let Some((curriculum, quality, books)) = school_plan {
+                        let was_graduated = self.school_graduated[i];
+                        self.school_attendance_step(i, sim_dt, curriculum, quality, books);
+                        reward += 0.01;
+                        if !was_graduated && self.school_graduated[i] {
+                            reward += 0.55;
+                            self.add_bio(i, year, "Graduated from the Academy".to_string());
+                        }
+                    }
                     if self.emote[i] == ReactionEmote::None && self.rng.gen_bool(0.24) {
                         self.emote[i] = ReactionEmote::Study;
                         self.emote_timer[i] = 2.6;
                     }
-                    let missing = self.school_archive_mask[i] & !self.discoveries[i];
-                    // A school cannot teach a subject whose foundational
-                    // knowledge the student has not reached. The book may be
-                    // on the shelf, but the lesson is incomprehensible.
-                    let learnable = Discovery::ALL.iter().fold(0u16, |mask, d| {
-                        let bit = *d as u16;
-                        if (missing & bit) != 0
-                            && (self.discoveries[i] & d.prereq_mask()) == d.prereq_mask()
-                        {
-                            mask | bit
-                        } else {
-                            mask
-                        }
-                    });
-                    if learnable != 0 && self.rng.gen_bool((0.30 * sim_dt as f64).min(0.85)) {
-                        let bit = 1u16 << learnable.trailing_zeros();
-                        self.discoveries[i] |= bit;
-                        self.education_level[i] = (self.education_level[i] + 0.18).min(1.0);
-                        reward += 0.55;
-                        self.autonomy
-                            .record(i, Outcome::Studied, autonomy_day, 1.0);
-                        self.emote[i] = ReactionEmote::Study;
-                        self.emote_timer[i] = 3.4;
-                        if let Some(d) = Discovery::ALL.iter().find(|&&d| (d as u16) == bit) {
-                            self.add_bio(i, year, format!("Studied {} at Academy", d.name()));
-                            // A school copy preserves the skill and improves
-                            // the student's own quality, with the same
-                            // imperfect read fidelity as a book.
-                            if let Some(trait_index) =
-                                crate::sim::live_culture::trait_index(*d)
-                            {
-                                let shelf = self
-                                    .live_culture
-                                    .archive_level(trait_index)
-                                    .max(crate::sim::live_culture::ARCHIVE_LEVEL);
-                                let _ = self.live_culture.learn_from_book(i, trait_index, shelf);
-                            }
-                        }
-                        if (self.school_archive_mask[i] & !self.discoveries[i]) == 0 {
-                            self.total_school_graduations += 1;
-                        }
-                    }
+                } else {
+                    self.school_mark_absent(i, sim_dt.max(0.02));
                 }
             }
 
@@ -6960,6 +7132,129 @@ mod tests {
             !w.single_parent_candidate(0, day, 0.30),
             "ordinary desire never produces a single-parent birth"
         );
+    }
+
+    #[test]
+    fn school_attendance_raises_literacy_and_skill_without_free_tech() {
+        let mut w = flat_world(2);
+        w.age_days[0] = 30.0 * 365.25;
+        w.age_days[1] = 10.0 * 365.25;
+        w.education_level[0] = 0.90;
+        w.education_level[1] = 0.05;
+        w.role[0] = CitizenRole::Scholar;
+        w.live_culture.note_discovery(0, Discovery::Fire, 85.0);
+        w.live_culture.refresh_available();
+        w.school_building_id[1] = Some(7);
+        w.school_teacher_id[1] = Some(w.ids[0]);
+        w.school_teacher_quality[1] = 0.85;
+        // The archive may contain institutional nodes; the classroom must not
+        // copy them as free technology.
+        w.school_archive_mask[1] = u16::MAX;
+        let before_edu = w.education_level[1];
+        let curriculum = crate::sim::schools::Curriculum::for_school(12, true, true, 0.85, 0.5);
+        let before_tech = w.discoveries[1] & !(Discovery::Fire as u16);
+        for _ in 0..600 {
+            w.school_attendance_step(1, 0.5, curriculum, 0.85, 12);
+        }
+        assert!(w.education_level[1] > before_edu + 0.20, "real literacy gain");
+        assert!(
+            w.live_culture
+                .level(1, crate::sim::live_culture::trait_index(Discovery::Fire).unwrap())
+                > 0.0,
+            "a real teacher must transfer real skill"
+        );
+        assert!(w.discoveries[1] & Discovery::Fire as u16 != 0);
+        assert_eq!(
+            w.discoveries[1] & !(Discovery::Fire as u16),
+            before_tech & !(Discovery::Fire as u16),
+            "no institutional technology bit may be granted by school"
+        );
+        assert!(w.school_graduated[1], "attendance eventually graduates");
+        assert!(w.schools.total_graduates >= 1);
+    }
+
+    #[test]
+    fn better_teacher_produces_more_literacy_and_skill() {
+        let run = |quality: f32| {
+            let mut w = flat_world(2);
+            w.age_days[0] = 30.0 * 365.25;
+            w.age_days[1] = 10.0 * 365.25;
+            w.education_level[0] = quality;
+            w.education_level[1] = 0.05;
+            w.role[0] = CitizenRole::Scholar;
+            w.live_culture.note_discovery(0, Discovery::Fire, 40.0 + quality * 50.0);
+            w.live_culture.refresh_available();
+            w.school_building_id[1] = Some(7);
+            w.school_teacher_id[1] = Some(w.ids[0]);
+            w.school_teacher_quality[1] = quality;
+            let curriculum = crate::sim::schools::Curriculum::balanced();
+            for _ in 0..400 {
+                w.school_attendance_step(1, 0.5, curriculum, quality, 0);
+            }
+            (
+                w.education_level[1],
+                w.live_culture
+                    .level(1, crate::sim::live_culture::trait_index(Discovery::Fire).unwrap()),
+            )
+        };
+        let poor = run(0.20);
+        let good = run(0.90);
+        assert!(
+            good.0 > poor.0,
+            "teacher quality must change literacy: {good:?} vs {poor:?}"
+        );
+        assert!(
+            good.1 > poor.1,
+            "teacher quality must change transferred skill: {good:?} vs {poor:?}"
+        );
+    }
+
+    #[test]
+    fn absence_becomes_a_real_dropout_and_is_counted() {
+        let mut w = flat_world(1);
+        w.age_days[0] = 12.0 * 365.25;
+        w.school_building_id[0] = Some(9);
+        w.has_school_target[0] = true;
+        let mut school = crate::sim::schools::SchoolRecord::new(9, 3, 10.0, 10.0);
+        school.capacity = 8;
+        school.enrolled = 1;
+        w.schools.replace_tribe(3, vec![school], 0.1);
+        let mut dropped = false;
+        for _ in 0..40 {
+            dropped |= w.school_mark_absent(0, 1.0);
+        }
+        assert!(dropped);
+        assert!(w.school_dropped_out[0]);
+        assert!(!w.has_school_target[0]);
+        assert_eq!(w.schools.total_dropouts, 1);
+        assert_eq!(
+            w.schools.record(9).unwrap().dropouts,
+            1,
+            "the physical school reports its dropout"
+        );
+    }
+
+    #[test]
+    fn school_attendance_is_deterministic() {
+        let run = || {
+            let mut w = flat_world(2);
+            w.age_days[0] = 30.0 * 365.25;
+            w.age_days[1] = 9.0 * 365.25;
+            w.education_level[0] = 0.70;
+            w.role[0] = CitizenRole::Scholar;
+            w.live_culture.note_discovery(0, Discovery::Agriculture, 70.0);
+            w.live_culture.refresh_available();
+            w.school_building_id[1] = Some(4);
+            w.school_teacher_id[1] = Some(w.ids[0]);
+            w.school_teacher_quality[1] = 0.65;
+            let curriculum =
+                crate::sim::schools::Curriculum::for_school(6, true, false, 0.65, 0.4);
+            for _ in 0..200 {
+                w.school_attendance_step(1, 0.5, curriculum, 0.65, 6);
+            }
+            (w.education_level[1], w.school_curriculum[1])
+        };
+        assert_eq!(run(), run());
     }
 
     #[test]

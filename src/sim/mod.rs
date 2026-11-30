@@ -40,6 +40,7 @@ pub mod proto_language;
 pub mod remnants;
 pub mod rnn_brain;
 pub mod save_slots;
+pub mod schools;
 pub mod social;
 pub mod society;
 pub mod solar_system;
