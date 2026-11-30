@@ -1,4 +1,5 @@
 use crate::sim::beings::{walk_frame_from_phase, BeingsWorld};
+use crate::ui::actor_anim::{citizen_pose, facing4, CitizenAnimInput};
 use crate::sim::civilization::{
     Building, BuildingKind, CitizenRole, CivilizationSystem, CultureStyle, FurnitureKind,
     IndoorActivity, PublicEventKind, Room, TechEra, Tribe,
@@ -4226,6 +4227,19 @@ pub fn animal_walk_frame(prev: u8, moving: bool, phase: f32) -> u8 {
     }
 }
 
+/// Same four cells as `animal_walk_frame`, chosen from the animal's real state.
+/// A hunter that has stopped holds the wide contact (alert). A forager or
+/// herder that has stopped holds the planted frame (graze or rest). Flight
+/// keeps the wing cycle even when the displacement flag is clear.
+pub fn animal_pose_frame(prev: u8, moving: bool, phase: f32, state: FaunaState) -> u8 {
+    match state {
+        FaunaState::Hunting if !moving => 2,
+        FaunaState::Foraging | FaunaState::Herding if !moving => 0,
+        FaunaState::Soaring => animal_walk_frame(prev, true, phase),
+        _ => animal_walk_frame(prev, moving, phase),
+    }
+}
+
 pub fn draw_wildlife(
     painter: &egui::Painter,
     atlas: &SpriteAtlas,
@@ -4311,7 +4325,7 @@ pub fn draw_wildlife(
                 .ctx()
                 .data(|d| d.get_temp::<u8>(gait_id))
                 .unwrap_or(0);
-            let frame = animal_walk_frame(prev, moving, fauna.walk_phase[i]);
+            let frame = animal_pose_frame(prev, moving, fauna.walk_phase[i], fauna.state[i]);
             if frame != prev {
                 painter.ctx().data_mut(|d| d.insert_temp(gait_id, frame));
             }
@@ -5699,13 +5713,28 @@ pub fn draw_humanoids(
             let r = (zoom * 0.45).max(MIN_MARKER_PX);
             painter.circle_filled(body.center(), r, Color32::from_rgb(255, 210, 85));
         } else {
-            let frame = walk_frame_from_phase(beings.walk_phase[i]) as usize;
+            let anim = citizen_pose(&CitizenAnimInput {
+                walk_phase: beings.walk_phase[i],
+                working: beings.working[i],
+                studying: beings.studying_at_school[i],
+                carried_mats: beings.carried_mats[i],
+                role: beings.role[i],
+                age_days: beings.age_days[i],
+                health: beings.health[i],
+                emote: beings.emote[i],
+                courting: pose.is_some(),
+                court_phase: pose.map(|p| p.phase).unwrap_or(0.0),
+                pregnancy: pregnancies.progress_of(beings.ids[i], day),
+            });
+            let frame = anim.frame as usize;
             debug_assert!(frame < HUMAN_WALK_FRAMES);
-            // Courting citizens face their partner even if they are walking
-            // the other way; everybody else uses the real heading.
-            let flip_x = pose
-                .map(|p| p.face < 0.0)
-                .unwrap_or_else(|| beings.angle[i].cos() < 0.0);
+            // Courting citizens face their partner. Everyone else uses a
+            // quadrant of the real heading: west flips the sheet, north
+            // covers the face with the hair so the same layers read as a back.
+            let facing = facing4(beings.angle[i]);
+            let flip_x = pose.map(|p| p.face < 0.0).unwrap_or_else(|| facing.flip_x());
+            let rear = pose.is_none() && facing.rear();
+            let hair = beings.genome[i].hair_color;
             // Legacy composites are single-frame textures, so a full-texture
             // flip is correct for them. Packed layers are sub-rects: each one
             // must flip *inside its own cell* instead of sampling the atlas.
@@ -5738,11 +5767,16 @@ pub fn draw_humanoids(
                     if !layer.kind.visible_at_budget(layer_budget) {
                         continue;
                     }
+                    let tint = if rear && layer.kind == HumanoidLayerKind::Head {
+                        Color32::from_rgb(hair[0], hair[1], hair[2])
+                    } else {
+                        layer.tint
+                    };
                     painter.image(
                         layer.texture.id(),
                         rect,
                         oriented_sheet_uv(layer.uv, flip_x),
-                        layer.tint,
+                        tint,
                     );
                 }
             } else {
@@ -8201,6 +8235,22 @@ mod tests {
             assert!((animal_walk_frame(3, true, phase) as usize) < 4);
         }
         assert_eq!(animal_walk_frame(3, true, f32::NAN), 0);
+    }
+
+    #[test]
+    fn animal_states_hold_alert_graze_and_flight_inside_four_frames() {
+        use std::f32::consts::TAU;
+        assert_eq!(animal_pose_frame(0, false, 0.0, FaunaState::Hunting), 2);
+        assert_eq!(animal_pose_frame(1, false, 1.0, FaunaState::Foraging), 0);
+        assert_eq!(animal_pose_frame(3, false, 0.4, FaunaState::Herding), 0);
+        let fleeing = animal_pose_frame(0, true, TAU * 0.3, FaunaState::Fleeing);
+        assert!(fleeing < 4);
+        let soaring = animal_pose_frame(0, false, TAU * 0.3, FaunaState::Soaring);
+        assert_eq!(soaring, animal_walk_frame(0, true, TAU * 0.3));
+        assert_eq!(
+            animal_pose_frame(0, true, 0.2, FaunaState::Wandering),
+            animal_walk_frame(0, true, 0.2)
+        );
     }
 
     #[test]

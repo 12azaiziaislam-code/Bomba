@@ -105,6 +105,15 @@ impl PregnancyRegistry {
         Self::default()
     }
 
+    /// 0 when this citizen is not the birth parent of a live pregnancy.
+    /// The renderer uses it for the belly and birth pose; it does not spawn a child.
+    pub fn progress_of(&self, id: u64, day: f64) -> f32 {
+        self.rows
+            .get(&id)
+            .map(|p| p.progress(day))
+            .unwrap_or(0.0)
+    }
+
     fn pair_key(a: u64, b: Option<u64>) -> (u64, u64) {
         let b = b.unwrap_or(0);
         if a <= b {
