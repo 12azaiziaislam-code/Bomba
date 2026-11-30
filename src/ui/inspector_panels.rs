@@ -17,6 +17,7 @@ use crate::ui::outfit_variants::OutfitEnvironment;
 use crate::sim::brain::Discovery;
 use crate::sim::dossier::{BeingDossier, FaunaDossier, GOAL_WEIGHT_MAX};
 use crate::sim::fauna::{FaunaSnapshot, FaunaState, FaunaWorld, SpatialGrid};
+use crate::sim::live_signal::{LiveSignalCode, LiveSignalMeaning};
 use crate::sim::trace::{self, BeingTrace, RECENT_TRACE_ENTRIES};
 use crate::sim::Simulation;
 use eframe::egui::{
@@ -969,6 +970,30 @@ pub fn snapshot_layers(
     )
 }
 
+fn signal_production_line(code: &LiveSignalCode) -> String {
+    LiveSignalMeaning::ALL
+        .iter()
+        .map(|meaning| format!("{}→{}", meaning.label(), code.produce(*meaning)))
+        .collect::<Vec<_>>()
+        .join(" · ")
+}
+
+fn signal_interpretation_line(code: &LiveSignalCode) -> String {
+    let mut symbols = Vec::new();
+    for meaning in LiveSignalMeaning::ALL {
+        let symbol = code.produce(meaning);
+        if !symbols.contains(&symbol) {
+            symbols.push(symbol);
+        }
+    }
+    symbols.sort_unstable();
+    symbols
+        .into_iter()
+        .map(|symbol| format!("{symbol}→{}", code.decode(symbol).label()))
+        .collect::<Vec<_>>()
+        .join(" · ")
+}
+
 pub fn draw_being_dossier(
     ui: &mut Ui,
     snap: &BeingSnapshot,
@@ -1191,6 +1216,27 @@ pub fn draw_being_dossier(
                 .collect();
             theme::caption(ui, format!("Latest knowledge: {}", names.join(", ")));
         }
+    });
+
+    // Emergent signal code --------------------------------------------------
+    ui.add_space(4.0);
+    let _ = card(ui, theme::BLUE, "Signal Code", |ui| {
+        theme::stat_row_wide(
+            ui,
+            "Reports",
+            &signal_production_line(&snap.live_signal_code),
+            theme::CYAN,
+        );
+        theme::stat_row_wide(
+            ui,
+            "Reads",
+            &signal_interpretation_line(&snap.live_signal_code),
+            theme::TEXT_DIM,
+        );
+        theme::caption(
+            ui,
+            "Private context→symbol code learned from live conversation; inherited with bounded mutation.",
+        );
     });
 
     // Personality & traits -------------------------------------------------

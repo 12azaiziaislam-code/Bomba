@@ -22,6 +22,10 @@ use crate::sim::injury::{
 use crate::sim::innovation::{Experiment, ExperimentContext, InnovationSystem, Need};
 use crate::sim::gpu;
 use crate::sim::language::{quantize_word, CommContext, LanguageTracker, Lexicon, WordEntryStats};
+use crate::sim::live_signal::{
+    LiveSignalCode, LiveSignalMeaning, LiveSignalReport, LiveSignalTelemetry,
+    LIVE_SIGNAL_LEARNING_RATE,
+};
 use crate::sim::planet::{Biome, Planet, GRID_H, GRID_W};
 use crate::sim::proto_language::{ContextVec, ProtoLexicon, SoundSeq, SpeakerProfile};
 use crate::sim::social::{act_term, concept_term, SocialPolicy, Utterance, NUM_TERMS};
@@ -449,6 +453,8 @@ pub struct BeingSnapshot {
     pub lexicon: Lexicon,
     /// This individual's open-ended invented vocabulary.
     pub proto_lexicon: ProtoLexicon,
+    /// This individual's live production/interpretation signal code.
+    pub live_signal_code: LiveSignalCode,
     /// Most recent invented sound and the situation that produced it.
     pub last_sound: Option<SoundSeq>,
     pub last_sound_context: Option<ContextVec>,
@@ -510,6 +516,8 @@ struct BeingDecision {
     spoken_ctx: CommContext,
     /// Situation vector used to invent/reuse this tick's open sound.
     proto_context: ContextVec,
+    /// Grounded referent reported by the live emergent signal channel.
+    live_context: LiveSignalMeaning,
     heard_word: Option<u8>,
     heard_meaning: f32,
     heard_pos: Option<(f32, f32, CommContext, f32)>,
@@ -558,6 +566,7 @@ macro_rules! being_rows_swap {
         $s.brains.swap($a, $b);
         $s.traces.swap($a, $b);
         $s.lexicons.swap($a, $b);
+        $s.live_signal_codes.swap($a, $b);
         $s.speaking.swap($a, $b);
         $s.spoken_word.swap($a, $b);
         $s.spoken_ctx.swap($a, $b);
@@ -643,6 +652,7 @@ macro_rules! being_rows_pop {
         let _ = $s.brains.pop();
         let _ = $s.traces.pop();
         let _ = $s.lexicons.pop();
+        let _ = $s.live_signal_codes.pop();
         let _ = $s.speaking.pop();
         let _ = $s.spoken_word.pop();
         let _ = $s.spoken_ctx.pop();
@@ -946,6 +956,12 @@ pub struct BeingsWorld {
     /// Per-individual open-ended proto-language. The old `Lexicon` above is
     /// kept for the fixed Concept/SpeechAct diplomacy layer.
     pub proto_lexicons: Vec<ProtoLexicon>,
+    /// Per-citizen emergent referential code used by the live speech path.
+    /// In-memory only: a world save does not store it (the save version is
+    /// unchanged); loaded citizens are re-seeded deterministically from id.
+    pub live_signal_codes: Vec<LiveSignalCode>,
+    /// Live-only signal measurements. Never populated from the standalone lab.
+    pub live_signal: LiveSignalTelemetry,
     pub last_sound: Vec<Option<SoundSeq>>,
     pub last_sound_context: Vec<Option<ContextVec>>,
     pub heard_sound: Vec<Option<SoundSeq>>,
@@ -1162,6 +1178,8 @@ impl BeingsWorld {
             traces: Vec::with_capacity(2048),
             lexicons: Vec::with_capacity(2048),
             proto_lexicons: Vec::with_capacity(2048),
+            live_signal_codes: Vec::with_capacity(2048),
+            live_signal: LiveSignalTelemetry::new(),
             last_sound: Vec::with_capacity(2048),
             last_sound_context: Vec::with_capacity(2048),
             heard_sound: Vec::with_capacity(2048),
@@ -1297,6 +1315,12 @@ impl BeingsWorld {
         self.ids.len()
     }
 
+    /// Live emergent-signal metrics built only from events observed in this
+    /// world. Never sourced from the standalone signaling lab.
+    pub fn live_signal_report(&self) -> LiveSignalReport {
+        self.live_signal.report()
+    }
+
     /// Create a founder brain. Founders are split between the NEAT brain and
     /// the deep recurrent brain; descendants inherit whichever architecture
     /// their parent had.
@@ -1418,6 +1442,9 @@ impl BeingsWorld {
                     b,
                     lex,
                     ProtoLexicon::new(),
+                    LiveSignalCode::newborn(
+                        self.next_id.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0x51A9_1E11_0000_0001,
+                    ),
                     0.0,
                     0,
                     None,
@@ -1794,6 +1821,9 @@ impl BeingsWorld {
             brain,
             lex,
             ProtoLexicon::new(),
+            LiveSignalCode::newborn(
+                self.next_id.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0x51A9_1E11_0000_0001,
+            ),
             0.0,
             0,
             None,
@@ -1832,6 +1862,7 @@ impl BeingsWorld {
         brain: NeuralBrain,
         lexicon: Lexicon,
         proto_lexicon: ProtoLexicon,
+        live_signal: LiveSignalCode,
         recovered_imm: f32,
         discoveries: u16,
         tribe_id: Option<u32>,
@@ -1863,6 +1894,7 @@ impl BeingsWorld {
         self.traces.push(BeingTrace::new());
         self.lexicons.push(lexicon);
         self.proto_lexicons.push(proto_lexicon);
+        self.live_signal_codes.push(live_signal);
         self.last_sound.push(None);
         self.last_sound_context.push(None);
         self.heard_sound.push(None);
@@ -2892,6 +2924,7 @@ impl BeingsWorld {
                         spoken_word: 0,
                         spoken_ctx: CommContext::Gather,
                         proto_context: ContextVec::ZERO,
+                        live_context: LiveSignalMeaning::Place,
                         heard_word: None,
                         heard_meaning: 0.0,
                         heard_pos: None,
@@ -3250,6 +3283,21 @@ impl BeingsWorld {
                 } else {
                     CommContext::Gather
                 };
+                // The live referential channel reports the situation that is
+                // actually salient right now. It is derived from world state,
+                // never from a predefined word list.
+                let live_context = if hazard_here > 0.15
+                    || pred_dist_norm > 0.62
+                    || pred_spotted
+                {
+                    LiveSignalMeaning::Danger
+                } else if local_food > 0.24 || prey_target.is_some() {
+                    LiveSignalMeaning::Food
+                } else if nearby_kin > 0 || nearest_kin_idx.is_some() {
+                    LiveSignalMeaning::Kin
+                } else {
+                    LiveSignalMeaning::Place
+                };
 
                 BeingDecision {
                     angle: new_ang,
@@ -3261,6 +3309,7 @@ impl BeingsWorld {
                     spoken_word: word,
                     spoken_ctx: ctx,
                     proto_context,
+                    live_context,
                     heard_word,
                     heard_meaning,
                     heard_pos,
@@ -3297,12 +3346,23 @@ impl BeingsWorld {
         // situation vector.
         let mut tick_sounds: Vec<Option<SoundSeq>> = vec![None; n];
         let mut tick_sound_contexts: Vec<Option<ContextVec>> = vec![None; n];
+        // The live referential code rides on the same speech act. A citizen
+        // that has something to report emits one bounded symbol from its own
+        // production table; no global vocabulary exists.
+        let mut tick_live_symbols: Vec<Option<usize>> = vec![None; n];
+        let mut tick_live_contexts: Vec<Option<LiveSignalMeaning>> = vec![None; n];
         for i in 0..n {
             if decisions[i].speaking {
                 let ctx = decisions[i].proto_context;
                 let sound = self.proto_lexicons[i].say(ctx, &mut self.rng);
                 tick_sounds[i] = Some(sound);
                 tick_sound_contexts[i] = Some(ctx);
+                let meaning = decisions[i].live_context;
+                let symbol = self.live_signal_codes[i].produce(meaning);
+                tick_live_symbols[i] = Some(symbol);
+                tick_live_contexts[i] = Some(meaning);
+                self.live_signal
+                    .record_production(self.tribe_id[i], symbol, meaning);
             }
         }
         #[cfg(test)]
@@ -3336,6 +3396,10 @@ impl BeingsWorld {
 
         let mut dead = vec![false; n];
         let mut rewarded = vec![0.0f32; n];
+        // Positive listener feedback per speaking citizen, applied to the
+        // sender's production table after the per-being pass.
+        let mut live_feedback = vec![0.0f32; n];
+        let mut live_feedback_count = vec![0u32; n];
         let mut prey_killed = Vec::new();
         let mut newborns: Vec<(
             String,
@@ -3352,6 +3416,7 @@ impl BeingsWorld {
             NeuralBrain,
             Lexicon,
             ProtoLexicon,
+            LiveSignalCode,
             f32,
             u16,
             Option<u32>,
@@ -3456,6 +3521,40 @@ impl BeingsWorld {
                             grounding[i],
                             &mut self.rng,
                         );
+                        // Ground the live symbol against the listener's own
+                        // real situation. The listener updates its private
+                        // interpretation table only when the exchange fitted
+                        // that situation; the speaker gets the same success
+                        // signal and can reinforce its production choice.
+                        if let (Some(symbol), Some(speaker_meaning)) =
+                            (tick_live_symbols[spk], tick_live_contexts[spk])
+                        {
+                            let my_meaning = dec.live_context;
+                            let predicted = self.live_signal_codes[i].decode(symbol);
+                            self.live_signal
+                                .record_decoding(self.tribe_id[i], predicted == speaker_meaning);
+                            self.live_signal_codes[i].observe(
+                                symbol,
+                                my_meaning,
+                                reward,
+                                LIVE_SIGNAL_LEARNING_RATE,
+                            );
+                            if reward > 0.10 {
+                                // A successful exchange also nudges the
+                                // listener's own production toward the form it
+                                // understood, which is how independent codes
+                                // become a shared convention.
+                                self.live_signal_codes[i].align_production(
+                                    my_meaning,
+                                    symbol,
+                                    reward,
+                                    LIVE_SIGNAL_LEARNING_RATE,
+                                );
+                                live_feedback[spk] += reward;
+                                live_feedback_count[spk] =
+                                    live_feedback_count[spk].saturating_add(1);
+                            }
+                        }
                         // Conversation is also where beliefs travel. A close,
                         // trusted speaker is retold faithfully; a distrusted
                         // one is heavily discounted by `trust_of`.
@@ -4541,6 +4640,14 @@ impl BeingsWorld {
                     .offspring_mutated_scaled(&mut self.rng, child_genome.mutation_scale());
                 let child_lex = self.lexicons[i].inherit(&mut self.rng);
                 let child_proto_lex = self.proto_lexicons[i].inherit(&mut self.rng);
+                // Cultural inheritance of the live referential code. The seed
+                // combines the parent and the next row id without consuming
+                // the world RNG, so the existing world trajectory is unchanged.
+                let child_live_signal = self.live_signal_codes[i].inherit_mutated(
+                    self.ids[i]
+                        .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+                        ^ (self.next_id as u64).wrapping_mul(0xD1B5_4A32_D192_ED03),
+                );
                 let child_rec_imm = (self.recovered_immunity[i] * 0.45).clamp(0.0, 0.5);
                 // Children only retain simple domestic skills from parents (must learn advanced tech!)
                 let child_disc = self.discoveries[i]
@@ -4609,6 +4716,7 @@ impl BeingsWorld {
                     child_brain,
                     child_lex,
                     child_proto_lex,
+                    child_live_signal,
                     child_rec_imm,
                     child_disc,
                     self.tribe_id[i],
@@ -4647,6 +4755,24 @@ impl BeingsWorld {
                 }
                 self.health[i] = self.health[i].max(0.0);
                 dead[i] = true;
+            }
+        }
+
+        // Sender reinforcement uses only the listeners' real success signals
+        // collected above. A signal nobody grounded teaches the speaker
+        // nothing, so silence cannot invent a convention on its own.
+        for i in 0..n {
+            if let (Some(symbol), Some(meaning)) = (tick_live_symbols[i], tick_live_contexts[i]) {
+                let count = live_feedback_count[i];
+                if count > 0 {
+                    let reward = (live_feedback[i] / count as f32).clamp(0.0, 1.0);
+                    self.live_signal_codes[i].learn_production(
+                        meaning,
+                        symbol,
+                        reward,
+                        LIVE_SIGNAL_LEARNING_RATE,
+                    );
+                }
             }
         }
 
@@ -4734,6 +4860,7 @@ impl BeingsWorld {
             b,
             lex,
             proto_lex,
+            child_live_signal,
             rec_imm,
             disc,
             tid,
@@ -4747,8 +4874,27 @@ impl BeingsWorld {
         ) in newborns
         {
             let child_id = self.push_being(
-                nm, pers, cult, er, px, py, ang, e, max_e, gen, g, b, lex, proto_lex, rec_imm,
-                disc, tid, hid, bmsg, Some(child_mind),
+                nm,
+                pers,
+                cult,
+                er,
+                px,
+                py,
+                ang,
+                e,
+                max_e,
+                gen,
+                g,
+                b,
+                lex,
+                proto_lex,
+                child_live_signal,
+                rec_imm,
+                disc,
+                tid,
+                hid,
+                bmsg,
+                Some(child_mind),
             );
             let last = self.active_len() - 1;
             self.social_policies[last] = policy;
@@ -5713,6 +5859,7 @@ impl BeingsWorld {
             brain: self.brains[idx].clone(),
             lexicon: self.lexicons[idx].clone(),
             proto_lexicon: self.proto_lexicons[idx].clone(),
+            live_signal_code: self.live_signal_codes[idx].clone(),
             last_sound: self.last_sound[idx],
             last_sound_context: self.last_sound_context[idx],
             heard_sound: self.heard_sound[idx],
@@ -5896,6 +6043,29 @@ mod tests {
         w.active_count = dormant;
         w.remove_dormant_being(dormant);
         assert_eq!(w.traces.len(), w.ids.len());
+    }
+
+    #[test]
+    fn live_signal_codes_stay_parallel_across_swap_and_remove() {
+        let mut w = flat_world(8);
+        let n = w.ids.len();
+        assert_eq!(w.live_signal_codes.len(), n);
+        let a = 1usize;
+        let b = n - 2;
+        let code_a = w.live_signal_codes[a].clone();
+        let id_a = w.ids[a];
+        w.swap_rows(a, b);
+        assert_eq!(w.live_signal_codes.len(), w.ids.len());
+        assert_eq!(w.ids[b], id_a);
+        assert_eq!(w.live_signal_codes[b], code_a);
+        let last_code = w.live_signal_codes[n - 1].clone();
+        w.remove_active_being(0);
+        assert_eq!(w.live_signal_codes.len(), w.ids.len());
+        assert_eq!(w.live_signal_codes[0], last_code);
+        assert!(w
+            .live_signal_codes
+            .iter()
+            .all(|code| code.is_bounded()));
     }
 
     #[test]

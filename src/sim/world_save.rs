@@ -104,6 +104,7 @@ use crate::sim::language::{
 };
 use crate::sim::planet::{BridgeSpan, CrossingKind, GRID_H, GRID_W, MAX_BRIDGE_SPANS};
 use crate::sim::prerequisites::GovernmentTier;
+use crate::sim::live_signal::LiveSignalCode;
 use crate::sim::remnants::{
     Bundle, CorpseMark, Grave, MigrantCohort, PlagueMarker, RemnantCause, RemnantsSystem, Ruin,
     MAX_BUNDLES, MAX_COHORTS, MAX_CORPSES, MAX_GRAVES, MAX_PLAGUE_MARKERS, MAX_RUINS,
@@ -1333,6 +1334,11 @@ fn read_beings<R: Read>(
     b.traces.clear();
     b.lexicons.clear();
     b.proto_lexicons.clear();
+    // Live signaling codes and metrics are in-memory only. A loaded world
+    // re-seeds each citizen deterministically from its id and starts a fresh
+    // observation window; no save-format version change is needed.
+    b.live_signal_codes.clear();
+    b.live_signal.reset();
     b.last_sound.clear();
     b.last_sound_context.clear();
     b.heard_sound.clear();
@@ -1402,6 +1408,9 @@ fn read_beings<R: Read>(
         let id = d.u64()?;
         last_id = last_id.max(id);
         b.ids.push(id);
+        b.live_signal_codes.push(LiveSignalCode::newborn(
+            id.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0x51A9_1E11_0000_0001,
+        ));
         b.names.push(d.str()?);
         b.personality.push(personality_from_u8(d.u8()?)?);
         b.culture.push(culture_from_u8(d.u8()?)?);
