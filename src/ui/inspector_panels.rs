@@ -8,6 +8,7 @@
 //! compact label/value rows, coloured need meters and pixel-font chips, so the
 //! dossier sits naturally beside the Lexicon, Society, Space and Events tabs.
 
+use super::actor_anim::PoseView;
 use super::pixel_sprites::{ReactionEmote, SpriteAtlas};
 use super::render_world::{humanoid_layers, HumanoidLayer};
 use super::theme;
@@ -614,7 +615,17 @@ pub fn portrait_header(ui: &mut Ui, portrait: &Portrait<'_>, anim_time: f32) {
 
     if !portrait.layers.is_empty() {
         for layer in &portrait.layers {
-            painter.image(layer.texture.id(), sprite_rect, layer.uv, layer.tint);
+            // Gesture offsets are author pixels inside a 20 x 24 cell, so they
+            // scale with the portrait rect and keep the feet anchored.
+            let layer_rect = if layer.offset == Vec2::ZERO {
+                sprite_rect
+            } else {
+                sprite_rect.translate(Vec2::new(
+                    layer.offset.x * sprite_rect.width() / 20.0,
+                    layer.offset.y * sprite_rect.height() / 24.0,
+                ))
+            };
+            painter.image(layer.texture.id(), layer_rect, layer.uv, layer.tint);
         }
     } else {
         match portrait.texture {
@@ -943,6 +954,7 @@ fn derived_biography(snap: &BeingSnapshot, extras: &BeingExtras) -> String {
 pub fn snapshot_layers(
     atlas: &SpriteAtlas,
     snap: &BeingSnapshot,
+    view: PoseView,
     env: OutfitEnvironment,
 ) -> Vec<HumanoidLayer> {
     humanoid_layers(
@@ -956,7 +968,7 @@ pub fn snapshot_layers(
         snap.skin_tone,
         snap.hair_color,
         snap.has_tool,
-        snap.walk_frame as usize,
+        view,
         env,
     )
 }
@@ -985,6 +997,7 @@ fn signal_interpretation_line(code: &LiveSignalCode) -> String {
         .join(" · ")
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn draw_being_dossier(
     ui: &mut Ui,
     snap: &BeingSnapshot,
@@ -993,13 +1006,14 @@ pub fn draw_being_dossier(
     atlas: Option<&SpriteAtlas>,
     anim_time: f32,
     outfit_env: OutfitEnvironment,
+    view: PoseView,
     follow: &mut bool,
 ) {
-    // Match the exact outfit the citizen wears on the map: the caller resolves
-    // the same stabilised environment and this uses the same shared layer
-    // builder, so portrait and world sprite cannot diverge.
+    // Match the exact pose, facing and outfit the citizen wears on the map:
+    // the caller resolves the same stabilised environment and this uses the
+    // same shared layer builder, so portrait and world sprite cannot diverge.
     let layers = atlas
-        .map(|a| snapshot_layers(a, snap, outfit_env))
+        .map(|a| snapshot_layers(a, snap, view, outfit_env))
         .unwrap_or_default();
     let frame = snap.walk_frame as usize;
     let texture = if layers.is_empty() {

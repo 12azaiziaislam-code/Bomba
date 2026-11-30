@@ -9,27 +9,27 @@
   },
   "threshold": {
     "minimum_percent": 98.0,
-    "implemented_percent": 99.96,
+    "implemented_percent": 99.97,
     "passed": true
   },
   "totals": {
-    "entries": 5938,
-    "slots": 6721,
+    "entries": 5947,
+    "slots": 9971,
     "alias_entries": 13,
     "categories": 14,
-    "sheets": 20,
-    "exists_entries": 5696,
-    "exists_slots": 6307,
+    "sheets": 21,
+    "exists_entries": 5705,
+    "exists_slots": 9557,
     "procedural_entries": 239,
     "procedural_slots": 411,
-    "implemented_entries": 5935,
-    "implemented_slots": 6718,
+    "implemented_entries": 5944,
+    "implemented_slots": 9968,
     "missing_entries": 3,
     "missing_slots": 3,
     "missing_with_stand_in": 3,
     "missing_without_stand_in": 0,
-    "manifest_packed_cells": 6483,
-    "runtime_packed_frames": 6483,
+    "manifest_packed_cells": 9733,
+    "runtime_packed_frames": 9733,
     "packed_delta": 0,
     "stale_humanoid_entries": 0,
     "stale_humanoid_start_indices": 0,
@@ -54,10 +54,10 @@
   "categories": [
     {
       "category": "character",
-      "entries": 235,
-      "slots": 811,
-      "exists_entries": 235,
-      "exists_slots": 811,
+      "entries": 244,
+      "slots": 4061,
+      "exists_entries": 244,
+      "exists_slots": 4061,
       "procedural_entries": 0,
       "procedural_slots": 0,
       "missing_entries": 0,
@@ -70,10 +70,12 @@
         "humanoid_age",
         "humanoid_garment",
         "humanoid_disaster",
+        "humanoid_back_body / humanoid_side_body / humanoid_front_pose",
         "appearance::agent_appearance"
       ],
       "sheets": [
-        "humanoid_parts"
+        "humanoid_parts",
+        "humanoid_views"
       ]
     },
     {
@@ -510,6 +512,27 @@
       }
     },
     {
+      "name": "humanoid_views",
+      "cell": [
+        20,
+        24
+      ],
+      "cols": 64,
+      "rows": 51,
+      "capacity": 3264,
+      "used": 3250,
+      "free": 14,
+      "status": "exists",
+      "texture": "packed_humanoid_views",
+      "runtime": {
+        "name": "humanoid_views",
+        "cols": 64,
+        "rows": 51,
+        "capacity": 3264,
+        "used": 3250
+      }
+    },
+    {
       "name": "livestock",
       "cell": [
         20,
@@ -724,7 +747,7 @@
       "summary": "packed atlas coordinates match the runtime renderer",
       "details": "humanoid_parts is 64x16 (1024 capacity, 963 used): body 0..767, heads 768..787, hair 788..799, tools 800..927, hats 928..939, age 940..942, garments 943..958, disasters 959..962. wildlife is 14x4 (56 capacity, 56 used), species cell = species_index * 4 + frame. 259 non-alias humanoid-sheet entries (883 design slots) and 14 wildlife entries address valid runtime cells; 0 stale humanoid and 0 stale wildlife entries.",
       "entries_affected": 0,
-      "slots_affected": 6483
+      "slots_affected": 9733
     }
   ],
   "external_imports": {

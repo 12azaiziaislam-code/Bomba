@@ -42,6 +42,7 @@ use crate::sim::Simulation;
 use eframe::egui::{
     self, Color32, ColorImage, Pos2, Rect, RichText, Stroke, TextureHandle, TextureOptions, Vec2,
 };
+use actor_anim::{citizen_view, CitizenAnimInput, PoseStabilizer};
 use glam::{DVec2, Vec3};
 use icon_atlas::IconAtlas;
 use menu::MenuSettings;
@@ -311,6 +312,9 @@ pub struct GenesisApp {
     /// hysteresis + per-being change cooldown). Shared by the world pass and
     /// the inspector portrait so both resolve the same environment.
     outfits: OutfitStabilizer,
+    /// Per-citizen pose memory: cross-fades idle <-> walk, work loops,
+    /// court/kiss and birth/cradle without fading the gait cells themselves.
+    poses: PoseStabilizer,
 
     fps_smooth: f32,
     last_substeps: usize,
@@ -478,6 +482,7 @@ impl GenesisApp {
             anim_time: 0.0,
             stars,
             outfits: OutfitStabilizer::new(),
+            poses: PoseStabilizer::new(),
             fps_smooth: 60.0,
             last_substeps: 0,
             tech_tree: tech_tree::TechTreeState::default(),
@@ -1020,6 +1025,8 @@ impl eframe::App for GenesisApp {
         // Bounded outfit memory: only kicks in on very large, long-lived
         // populations and never touches recently drawn citizens.
         self.outfits.prune(self.sim.elapsed_days);
+        // Pose blends live for 0.14 s; anything unseen for a minute is stale.
+        self.poses.prune(self.anim_time, 60.0);
 
         if self.screen == AppScreen::Menu {
             self.draw_menu(ctx);
@@ -3762,6 +3769,39 @@ impl GenesisApp {
         let outfit_env = self
             .outfits
             .resolve(snap.id, self.sim.elapsed_days, raw_env);
+        // Resolve the exact animation view the world pass will draw for this
+        // citizen, including the authored facing and court/kiss phase.
+        let court_pose = self.sim.courtship.pose_for(snap.id);
+        let walk_phase = if idx < self.sim.beings.len() {
+            self.sim.beings.walk_phase[idx]
+        } else {
+            snap.walk_frame as f32 * std::f32::consts::FRAC_PI_2
+        };
+        let view = citizen_view(&CitizenAnimInput {
+            walk_phase,
+            working: snap.working,
+            studying: snap.studying_at_school,
+            carried_mats: snap.carried_mats,
+            role: snap.role,
+            age_days: snap.age_days,
+            health: snap.health,
+            emote: snap.emote,
+            courting: court_pose.is_some(),
+            court_phase: court_pose.map(|p| p.phase).unwrap_or(0.0),
+            court_face: court_pose.map(|p| p.face).unwrap_or(1.0),
+            pregnancy: self
+                .sim
+                .beings
+                .pregnancies
+                .progress_of(snap.id, self.sim.elapsed_days),
+            angle: if idx < self.sim.beings.len() {
+                self.sim.beings.angle[idx]
+            } else {
+                std::f32::consts::FRAC_PI_2
+            },
+            anim_time: self.anim_time,
+            seed: snap.id,
+        });
         inspector_panels::draw_being_dossier(
             ui,
             snap,
@@ -3770,6 +3810,7 @@ impl GenesisApp {
             self.atlas.as_ref(),
             self.anim_time,
             outfit_env,
+            view,
             &mut follow,
         );
         self.follow_selected_being = follow;
@@ -6601,6 +6642,8 @@ impl GenesisApp {
                 rect,
                 self.earth_zoom,
                 &mut self.outfits,
+                &mut self.poses,
+                self.anim_time,
                 self.sim.elapsed_days,
                 &self.sim.courtship,
                 &self.sim.beings.pregnancies,

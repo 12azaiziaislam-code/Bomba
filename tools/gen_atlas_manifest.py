@@ -354,6 +354,20 @@ SHEETS = {
             "hair 788..800, tools 800..928, hats 928..940, age/garment/disaster 940..963."
         ),
     },
+    "humanoid_views": {
+        "cell": [20, 24],
+        "cols": 64,
+        "rows": 51,
+        "status": "exists",
+        "texture": "packed_humanoid_views",
+        "expected_used": 3250,
+        "note": (
+            "Back bodies 0..768 (192 outfits x 4 walk frames), side bodies 768..1536, "
+            "8 authored front poses x 192 outfits 1536..3072, back heads 3072..3077, "
+            "side heads 3077..3097, back hair 3097..3109, side hair 3109..3121, "
+            "side tools 3121..3249, shared carry crate 3249."
+        ),
+    },
     "building_variants": {
         "cell": [32, 32],
         "cols": 32,
@@ -618,6 +632,27 @@ HUMAN_GARMENT_BASE = HUMAN_AGE_BASE + 3  # 943
 HUMAN_DISASTER_BASE = HUMAN_GARMENT_BASE + 16  # 959
 HUMAN_SHEET_FRAMES = HUMAN_DISASTER_BASE + 4  # 963
 
+# Authored view/pose sheet (separate from the legacy 64 x 16 front walk sheet).
+HUMAN_VIEW_BACK_BASE = 0
+HUMAN_VIEW_BACK_FRAMES = 4 * 4 * 4 * 3 * HUMAN_WALK_FRAMES  # 768
+HUMAN_VIEW_SIDE_BASE = HUMAN_VIEW_BACK_BASE + HUMAN_VIEW_BACK_FRAMES  # 768
+HUMAN_VIEW_SIDE_FRAMES = HUMAN_VIEW_BACK_FRAMES  # 768
+HUMAN_VIEW_POSE_BASE = HUMAN_VIEW_SIDE_BASE + HUMAN_VIEW_SIDE_FRAMES  # 1536
+HUMAN_FRONT_POSES = 8
+HUMAN_VIEW_POSE_FRAMES = 4 * 4 * 4 * 3 * HUMAN_FRONT_POSES  # 1536
+HUMAN_VIEW_BACK_HEAD_BASE = HUMAN_VIEW_POSE_BASE + HUMAN_VIEW_POSE_FRAMES  # 3072
+HUMAN_VIEW_BACK_HEAD_FRAMES = 5
+HUMAN_VIEW_SIDE_HEAD_BASE = HUMAN_VIEW_BACK_HEAD_BASE + HUMAN_VIEW_BACK_HEAD_FRAMES  # 3077
+HUMAN_VIEW_SIDE_HEAD_FRAMES = 20
+HUMAN_VIEW_BACK_HAIR_BASE = HUMAN_VIEW_SIDE_HEAD_BASE + HUMAN_VIEW_SIDE_HEAD_FRAMES  # 3097
+HUMAN_VIEW_BACK_HAIR_FRAMES = 12
+HUMAN_VIEW_SIDE_HAIR_BASE = HUMAN_VIEW_BACK_HAIR_BASE + HUMAN_VIEW_BACK_HAIR_FRAMES  # 3109
+HUMAN_VIEW_SIDE_HAIR_FRAMES = 12
+HUMAN_VIEW_SIDE_TOOL_BASE = HUMAN_VIEW_SIDE_HAIR_BASE + HUMAN_VIEW_SIDE_HAIR_FRAMES  # 3121
+HUMAN_VIEW_SIDE_TOOL_FRAMES = 4 * 4 * 2 * HUMAN_WALK_FRAMES  # 128
+HUMAN_VIEW_CARRY_PROP = HUMAN_VIEW_SIDE_TOOL_BASE + HUMAN_VIEW_SIDE_TOOL_FRAMES  # 3249
+HUMAN_VIEW_USED_FRAMES = HUMAN_VIEW_CARRY_PROP + 1  # 3250
+
 
 def body_frame_index(tier: int, culture: int, role: int, wealth: int) -> int:
     return (((tier * 4 + culture) * 4 + role) * 3 + wealth) * HUMAN_WALK_FRAMES
@@ -736,6 +771,82 @@ def add_characters(m: Manifest) -> None:
             status="exists",
             source="src/ui/pixel_sprites.rs::humanoid_disaster",
             notes=f"DisasterOverlay::{overlay}; Clean deliberately draws no layer",
+        )
+
+
+def add_views(m: Manifest) -> None:
+    """Authored north/side bodies, the front pose set and the view head/hair.
+
+    All nine blocks are disjoint ranges inside `humanoid_views`, so the
+    manifest's overlap validator and the runtime sheet audit agree.
+    """
+    blocks = [
+        (
+            "character/view/back_body",
+            HUMAN_VIEW_BACK_FRAMES,
+            HUMAN_VIEW_BACK_BASE,
+            "192 outfits x 4 back walk frames; authored back panel, not a front tint",
+        ),
+        (
+            "character/view/side_body",
+            HUMAN_VIEW_SIDE_FRAMES,
+            HUMAN_VIEW_SIDE_BASE,
+            "192 outfits x 4 east profile walk frames; west flips inside the cell",
+        ),
+        (
+            "character/view/front_pose",
+            HUMAN_VIEW_POSE_FRAMES,
+            HUMAN_VIEW_POSE_BASE,
+            "8 authored poses x 192 outfits: idle x2, carry x2, work up/down, cradle, slump",
+        ),
+        (
+            "character/view/back_head",
+            HUMAN_VIEW_BACK_HEAD_FRAMES,
+            HUMAN_VIEW_BACK_HEAD_BASE,
+            "5 back skulls; no eyes, nose or mouth",
+        ),
+        (
+            "character/view/side_head",
+            HUMAN_VIEW_SIDE_HEAD_FRAMES,
+            HUMAN_VIEW_SIDE_HEAD_BASE,
+            "5 profile skulls x 4 beard levels; one eye, nose and ear",
+        ),
+        (
+            "character/view/back_hair",
+            HUMAN_VIEW_BACK_HAIR_FRAMES,
+            HUMAN_VIEW_BACK_HAIR_BASE,
+            "12 back hair styles",
+        ),
+        (
+            "character/view/side_hair",
+            HUMAN_VIEW_SIDE_HAIR_FRAMES,
+            HUMAN_VIEW_SIDE_HAIR_BASE,
+            "12 profile hair styles",
+        ),
+        (
+            "character/view/side_tool",
+            HUMAN_VIEW_SIDE_TOOL_FRAMES,
+            HUMAN_VIEW_SIDE_TOOL_BASE,
+            "4 tiers x 4 roles x 2 tool states x 4 frames, drawn in the near profile hand",
+        ),
+        (
+            "character/view/carry_prop",
+            1,
+            HUMAN_VIEW_CARRY_PROP,
+            "shared wooden crate for profile carry poses",
+        ),
+    ]
+    for entry_id, frames, atlas_index, notes in blocks:
+        m.add(
+            entry_id=entry_id,
+            category="character",
+            size=(16, 22),
+            frames=frames,
+            sheet="humanoid_views",
+            atlas_index=atlas_index,
+            status="exists",
+            source="src/ui/pixel_sprites.rs::humanoid_views",
+            notes=notes,
         )
 
 
@@ -1302,6 +1413,7 @@ def add_effects(m: Manifest) -> None:
 def build_manifest() -> Manifest:
     m = Manifest()
     add_characters(m)
+    add_views(m)
     add_tools(m)
     add_hats(m)
     add_animals(m)

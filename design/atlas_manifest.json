@@ -3,15 +3,15 @@
   "generated_by": "tools/gen_atlas_manifest.py",
   "description": "Mechanical design inventory for the 5000+ asset upgrade. One entry per art slot; alias_of entries reuse a shared slot.",
   "summary": {
-    "entry_count": 5938,
-    "slot_count": 6721,
+    "entry_count": 5947,
+    "slot_count": 9971,
     "alias_entry_count": 13,
     "category_count": 14,
-    "sheet_count": 20,
+    "sheet_count": 21,
     "categories": {
       "character": {
-        "entries": 235,
-        "slots": 811
+        "entries": 244,
+        "slots": 4061
       },
       "tool": {
         "entries": 21,
@@ -68,8 +68,8 @@
     },
     "statuses": {
       "exists": {
-        "entries": 5696,
-        "slots": 6307
+        "entries": 5705,
+        "slots": 9557
       },
       "procedural": {
         "entries": 239,
@@ -116,6 +116,10 @@
       "humanoid_parts": {
         "used": 963,
         "capacity": 1024
+      },
+      "humanoid_views": {
+        "used": 3250,
+        "capacity": 3264
       },
       "livestock": {
         "used": 40,
@@ -298,6 +302,21 @@
       "status": "exists",
       "texture": "packed_humanoid_parts",
       "note": "Body/outfit 0..768 (192 outfits x 4 walk frames), heads 768..788, hair 788..800, tools 800..928, hats 928..940, age/garment/disaster 940..963."
+    },
+    {
+      "name": "humanoid_views",
+      "cell": [
+        20,
+        24
+      ],
+      "cols": 64,
+      "rows": 51,
+      "capacity": 3264,
+      "used": 3250,
+      "free": 14,
+      "status": "exists",
+      "texture": "packed_humanoid_views",
+      "note": "Back bodies 0..768 (192 outfits x 4 walk frames), side bodies 768..1536, 8 authored front poses x 192 outfits 1536..3072, back heads 3072..3077, side heads 3077..3097, back hair 3097..3109, side hair 3109..3121, side tools 3121..3249, shared carry crate 3249."
     },
     {
       "name": "livestock",
@@ -3755,6 +3774,132 @@
       "status": "exists",
       "source": "src/ui/pixel_sprites.rs::humanoid_disaster",
       "notes": "DisasterOverlay::snowstorm_gear; Clean deliberately draws no layer"
+    },
+    {
+      "id": "character/view/back_body",
+      "category": "character",
+      "size": [
+        16,
+        22
+      ],
+      "frames": 768,
+      "sheet": "humanoid_views",
+      "atlas_index": 0,
+      "status": "exists",
+      "source": "src/ui/pixel_sprites.rs::humanoid_views",
+      "notes": "192 outfits x 4 back walk frames; authored back panel, not a front tint"
+    },
+    {
+      "id": "character/view/side_body",
+      "category": "character",
+      "size": [
+        16,
+        22
+      ],
+      "frames": 768,
+      "sheet": "humanoid_views",
+      "atlas_index": 768,
+      "status": "exists",
+      "source": "src/ui/pixel_sprites.rs::humanoid_views",
+      "notes": "192 outfits x 4 east profile walk frames; west flips inside the cell"
+    },
+    {
+      "id": "character/view/front_pose",
+      "category": "character",
+      "size": [
+        16,
+        22
+      ],
+      "frames": 1536,
+      "sheet": "humanoid_views",
+      "atlas_index": 1536,
+      "status": "exists",
+      "source": "src/ui/pixel_sprites.rs::humanoid_views",
+      "notes": "8 authored poses x 192 outfits: idle x2, carry x2, work up/down, cradle, slump"
+    },
+    {
+      "id": "character/view/back_head",
+      "category": "character",
+      "size": [
+        16,
+        22
+      ],
+      "frames": 5,
+      "sheet": "humanoid_views",
+      "atlas_index": 3072,
+      "status": "exists",
+      "source": "src/ui/pixel_sprites.rs::humanoid_views",
+      "notes": "5 back skulls; no eyes, nose or mouth"
+    },
+    {
+      "id": "character/view/side_head",
+      "category": "character",
+      "size": [
+        16,
+        22
+      ],
+      "frames": 20,
+      "sheet": "humanoid_views",
+      "atlas_index": 3077,
+      "status": "exists",
+      "source": "src/ui/pixel_sprites.rs::humanoid_views",
+      "notes": "5 profile skulls x 4 beard levels; one eye, nose and ear"
+    },
+    {
+      "id": "character/view/back_hair",
+      "category": "character",
+      "size": [
+        16,
+        22
+      ],
+      "frames": 12,
+      "sheet": "humanoid_views",
+      "atlas_index": 3097,
+      "status": "exists",
+      "source": "src/ui/pixel_sprites.rs::humanoid_views",
+      "notes": "12 back hair styles"
+    },
+    {
+      "id": "character/view/side_hair",
+      "category": "character",
+      "size": [
+        16,
+        22
+      ],
+      "frames": 12,
+      "sheet": "humanoid_views",
+      "atlas_index": 3109,
+      "status": "exists",
+      "source": "src/ui/pixel_sprites.rs::humanoid_views",
+      "notes": "12 profile hair styles"
+    },
+    {
+      "id": "character/view/side_tool",
+      "category": "character",
+      "size": [
+        16,
+        22
+      ],
+      "frames": 128,
+      "sheet": "humanoid_views",
+      "atlas_index": 3121,
+      "status": "exists",
+      "source": "src/ui/pixel_sprites.rs::humanoid_views",
+      "notes": "4 tiers x 4 roles x 2 tool states x 4 frames, drawn in the near profile hand"
+    },
+    {
+      "id": "character/view/carry_prop",
+      "category": "character",
+      "size": [
+        16,
+        22
+      ],
+      "frames": 1,
+      "sheet": "humanoid_views",
+      "atlas_index": 3249,
+      "status": "exists",
+      "source": "src/ui/pixel_sprites.rs::humanoid_views",
+      "notes": "shared wooden crate for profile carry poses"
     },
     {
       "id": "tool/stone_and_fire/forager",

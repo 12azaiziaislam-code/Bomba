@@ -8,25 +8,25 @@ This is a source-level coverage audit, not a pixel-by-pixel art review. The mani
 
 | Check | Result |
 |---|---:|
-| Manifest entries | 5938 |
-| Design slots (non-alias frames) | 6721 |
-| Packed art (`exists`) | 5696 entries / 6307 slots |
+| Manifest entries | 5947 |
+| Design slots (non-alias frames) | 9971 |
+| Packed art (`exists`) | 5705 entries / 9557 slots |
 | Procedural runtime art (`procedural`) | 239 entries / 411 slots |
 | No dedicated art (`missing`) | 3 entries / 3 slots |
-| Implemented design coverage | 99.96% (minimum 98.00%): PASS |
+| Implemented design coverage | 99.97% (minimum 98.00%): PASS |
 | Manifest validation | PASS (0 errors) |
-| Unique ids | 5938 of 5938 (0 duplicates) |
+| Unique ids | 5947 of 5947 (0 duplicates) |
 | Unknown categories / sources | 0 / 0 |
 | Out-of-range / overlapping slots | 0 / 0 |
 | Deterministic category ordering | yes |
-| Runtime packed frames | 6483 (manifest inventories 6483 on those sheets, +0) |
+| Runtime packed frames | 9733 (manifest inventories 9733 on those sheets, +0) |
 | Packed atlas alignment | PASS: 0 stale humanoid and 0 stale wildlife entries; grids match runtime |
 
 ## Coverage by category
 
 | Category | Entries | Slots | Packed | Procedural | Missing | Coverage | Generator(s) | Sheet(s) |
 |---|---:|---:|---:|---:|---:|---:|---|---|
-| `character` | 235 | 811 | 235 | 0 | 0 | 100.00% | humanoid_body, humanoid_head, humanoid_hair, humanoid_age, humanoid_garment, humanoid_disaster, appearance::agent_appearance | `humanoid_parts` |
+| `character` | 244 | 4061 | 244 | 0 | 0 | 100.00% | humanoid_body, humanoid_head, humanoid_hair, humanoid_age, humanoid_garment, humanoid_disaster, humanoid_back_body / humanoid_side_body / humanoid_front_pose, appearance::agent_appearance | `humanoid_parts`, `humanoid_views` |
 | `tool` | 21 | 74 | 16 | 5 | 0 | 100.00% | humanoid_tool, make_caravan_sprite, make_hauler_sprite | `humanoid_parts`, `vehicles` |
 | `hat` | 24 | 11 | 21 | 0 | 3 | 72.73% | humanoid_hat | `character_expansion`, `humanoid_parts` |
 | `animal` | 19 | 96 | 0 | 19 | 0 | 100.00% | wildlife_tex / packed wildlife gait, Species::ALL (14 x 4 frames), livestock_sprites::make_livestock_sprite -> packed_livestock, LivestockKind::ALL (5 x 2 ages x 4 frames) | `livestock`, `wildlife` |
@@ -40,11 +40,11 @@ This is a source-level coverage audit, not a pixel-by-pixel art review. The mani
 | `ui` | 65 | 65 | 0 | 65 | 0 | 100.00% | icon_atlas::render_icon (65 x 16x16), theme::icon_button, ViewMode, InspectorTab, MenuIcon | `ui_icons_planned` |
 | `space` | 61 | 61 | 0 | 61 | 0 | 100.00% | space_icons::draw_icon (18 x 20x20), make_planet_sprite, make_mars_terra_sprite, make_rocket_sprite, draw_offworld_surface, planet::redraw_overlay | `celestial`, `offworld_buildings`, `offworld_surfaces`, `rockets` |
 | `effect` | 30 | 30 | 0 | 30 | 0 | 100.00% | emote_tex, draw_weather_overlay, draw_disasters, draw_ground_ring | `emotes`, `weather_effects` |
-| **Total** | **5938** | **6721** | **5696** | **239** | **3** | **99.96%** | | |
+| **Total** | **5947** | **9971** | **5705** | **239** | **3** | **99.97%** | | |
 
 ## What exists today
 
-The packed renderer is real, not a placeholder: `SpriteAtlas::build` packs seven sheets. The current frame inventory is:
+The packed renderer is real, not a placeholder: `SpriteAtlas::build` packs nine sheets. The current frame inventory is:
 
 | Runtime sheet | Grid | Used / Capacity |
 |---|---:|---:|
@@ -53,6 +53,7 @@ The packed renderer is real, not a placeholder: `SpriteAtlas::build` packs seven
 | `fire` | 8x6 | 48 / 48 |
 | `ground_details` | 16x4 | 23 / 64 |
 | `humanoid_parts` | 64x16 | 963 / 1024 |
+| `humanoid_views` | 64x51 | 3250 / 3264 |
 | `livestock` | 8x5 | 40 / 40 |
 | `remnants` | 32x67 | 2125 / 2144 |
 | `wildlife` | 14x4 | 56 / 56 |
@@ -96,13 +97,14 @@ humanoid_parts is 64x16 (1024 capacity, 963 used): body 0..767, heads 768..787, 
 | Sheet | Manifest grid | Manifest used | Runtime grid | Runtime used |
 |---|---:|---:|---:|---:|
 | `humanoid_parts` | 64x16 (1024 capacity) | 963 | 64x16 (1024 capacity) | 963 |
+| `humanoid_views` | 64x51 (3264 capacity) | 3250 | 64x51 (3264 capacity) | 3250 |
 | `wildlife` | 14x4 (56 capacity) | 56 | 14x4 (56 capacity) | 56 |
 
-The `humanoid_parts` and `wildlife` grids match the Rust constants exactly, as do `building_variants` (32x36), `construction_stages` (48x46), `remnants` (32x67), `fire` (8x6) and `ground_details` (16x4).
+The `humanoid_parts`, `humanoid_views` and `wildlife` grids match the Rust constants exactly, as do `building_variants` (32x36), `construction_stages` (48x46), `remnants` (32x67), `fire` (8x6) and `ground_details` (16x4).
 
 ## Threshold and reproduction
 
-The enforced threshold is **98.00% implemented design slots**. The current value is **99.96%** (6718 of 6721 slots). The test fails if coverage drops below the threshold, if a manifest id/category/sheet/range is invalid, if summary totals drift, or if the committed report is stale.
+The enforced threshold is **98.00% implemented design slots**. The current value is **99.97%** (9968 of 9971 slots). The test fails if coverage drops below the threshold, if a manifest id/category/sheet/range is invalid, if summary totals drift, or if the committed report is stale.
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File scripts\design_coverage.ps1

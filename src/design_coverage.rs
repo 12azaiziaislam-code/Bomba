@@ -34,9 +34,9 @@ use crate::ui::pixel_sprites::{
     FIRE_SHEET_COLS, FIRE_SHEET_FRAMES, FIRE_SHEET_ROWS, HUMAN_AGE_BASE, HUMAN_BODY_FRAMES,
     HUMAN_DISASTER_BASE, HUMAN_DISASTER_FRAMES, HUMAN_GARMENT_BASE, HUMAN_HAIR_BASE,
     HUMAN_HAT_BASE, HUMAN_HEAD_BASE, HUMAN_SHEET_COLS, HUMAN_SHEET_FRAMES, HUMAN_SHEET_ROWS,
-    HUMAN_TOOL_BASE, HUMAN_WALK_FRAMES, REMNANT_FRAMES, REMNANT_SHEET_COLS, REMNANT_SHEET_ROWS,
-    RUIN_FRAMES, WILDLIFE_SHEET_COLS, WILDLIFE_SHEET_FRAMES, WILDLIFE_SHEET_ROWS,
-    WILDLIFE_WALK_FRAMES,
+    HUMAN_TOOL_BASE, HUMAN_VIEW_COLS, HUMAN_VIEW_ROWS, HUMAN_VIEW_USED_FRAMES, HUMAN_WALK_FRAMES,
+    REMNANT_FRAMES, REMNANT_SHEET_COLS, REMNANT_SHEET_ROWS, RUIN_FRAMES, WILDLIFE_SHEET_COLS,
+    WILDLIFE_SHEET_FRAMES, WILDLIFE_SHEET_ROWS, WILDLIFE_WALK_FRAMES,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -77,13 +77,14 @@ pub const ENTRY_CATEGORY_ORDER: [&str; 14] = [
 /// Sheets the current renderer actually packs, for the manifest rows that
 /// describe a packed sheet. Source: the `SpriteAtlas::build` calls and the
 /// budget constants in `src/ui/pixel_sprites.rs`.
-const RUNTIME_SHEET_NAMES: [&str; 8] = [
+const RUNTIME_SHEET_NAMES: [&str; 9] = [
     "building_variants",
     "construction_stages",
     "remnants",
     "fire",
     "ground_details",
     "humanoid_parts",
+    "humanoid_views",
     "wildlife",
     "livestock",
 ];
@@ -96,6 +97,7 @@ const RUNTIME_PACKED_FRAMES: usize = BUILDING_VARIANT_FRAMES
     + FIRE_SHEET_FRAMES
     + GroundDetail::ALL.len()
     + HUMAN_SHEET_FRAMES
+    + HUMAN_VIEW_USED_FRAMES
     + WILDLIFE_SHEET_FRAMES
     + LIVESTOCK_FRAMES;
 
@@ -229,6 +231,12 @@ const SOURCES: &[SourceSpec] = &[
         category: "character",
         kind: SourceKind::Packed,
         generator: "pixel_sprites::humanoid_disaster",
+    },
+    SourceSpec {
+        source: "src/ui/pixel_sprites.rs::humanoid_views",
+        category: "character",
+        kind: SourceKind::Packed,
+        generator: "pixel_sprites::humanoid_back_body / humanoid_side_body / humanoid_front_pose -> packed_humanoid_views",
     },
     SourceSpec {
         source: "src/ui/pixel_sprites.rs::humanoid_tool",
@@ -547,6 +555,7 @@ const CATEGORY_SPECS: [CategorySpec; 14] = [
             "humanoid_age",
             "humanoid_garment",
             "humanoid_disaster",
+            "humanoid_back_body / humanoid_side_body / humanoid_front_pose",
             "appearance::agent_appearance",
         ],
     },
@@ -1241,6 +1250,13 @@ fn runtime_sheets() -> Vec<RuntimeSheet> {
             rows: HUMAN_SHEET_ROWS,
             capacity: HUMAN_SHEET_COLS * HUMAN_SHEET_ROWS,
             used: HUMAN_SHEET_FRAMES,
+        },
+        RuntimeSheet {
+            name: "humanoid_views",
+            cols: HUMAN_VIEW_COLS,
+            rows: HUMAN_VIEW_ROWS,
+            capacity: HUMAN_VIEW_COLS * HUMAN_VIEW_ROWS,
+            used: HUMAN_VIEW_USED_FRAMES,
         },
         RuntimeSheet {
             name: "wildlife",
@@ -2177,7 +2193,7 @@ pub fn render_markdown(report: &CoverageReport) -> String {
     writeln!(out).unwrap();
     writeln!(
         out,
-        "The packed renderer is real, not a placeholder: `SpriteAtlas::build` packs seven sheets. \
+        "The packed renderer is real, not a placeholder: `SpriteAtlas::build` packs nine sheets. \
          The current frame inventory is:"
     )
     .unwrap();
@@ -2348,84 +2364,42 @@ pub fn render_markdown(report: &CoverageReport) -> String {
         writeln!(out, "{}", finding.details).unwrap();
         writeln!(out).unwrap();
     }
-    let humanoid = report
-        .sheets
+    let aligned_rows: Vec<&SheetCoverage> = ["humanoid_parts", "humanoid_views", "wildlife"]
         .iter()
-        .find(|sheet| sheet.name == "humanoid_parts");
-    let wildlife = report.sheets.iter().find(|sheet| sheet.name == "wildlife");
-    if let (Some(humanoid), Some(wildlife)) = (humanoid, wildlife) {
+        .filter_map(|name| report.sheets.iter().find(|sheet| sheet.name == *name))
+        .collect();
+    if aligned_rows.len() == 3 {
         writeln!(
             out,
             "| Sheet | Manifest grid | Manifest used | Runtime grid | Runtime used |"
         )
         .unwrap();
         writeln!(out, "|---|---:|---:|---:|---:|").unwrap();
-        writeln!(
-            out,
-            "| `humanoid_parts` | {}x{} ({} capacity) | {} | {}x{} ({} capacity) | {} |",
-            humanoid.cols,
-            humanoid.rows,
-            humanoid.capacity,
-            humanoid.used,
-            humanoid
-                .runtime
-                .as_ref()
-                .map(|runtime| runtime.cols)
-                .unwrap_or(0),
-            humanoid
-                .runtime
-                .as_ref()
-                .map(|runtime| runtime.rows)
-                .unwrap_or(0),
-            humanoid
-                .runtime
-                .as_ref()
-                .map(|runtime| runtime.capacity)
-                .unwrap_or(0),
-            humanoid
-                .runtime
-                .as_ref()
-                .map(|runtime| runtime.used)
-                .unwrap_or(0)
-        )
-        .unwrap();
-        writeln!(
-            out,
-            "| `wildlife` | {}x{} ({} capacity) | {} | {}x{} ({} capacity) | {} |",
-            wildlife.cols,
-            wildlife.rows,
-            wildlife.capacity,
-            wildlife.used,
-            wildlife
-                .runtime
-                .as_ref()
-                .map(|runtime| runtime.cols)
-                .unwrap_or(0),
-            wildlife
-                .runtime
-                .as_ref()
-                .map(|runtime| runtime.rows)
-                .unwrap_or(0),
-            wildlife
-                .runtime
-                .as_ref()
-                .map(|runtime| runtime.capacity)
-                .unwrap_or(0),
-            wildlife
-                .runtime
-                .as_ref()
-                .map(|runtime| runtime.used)
-                .unwrap_or(0)
-        )
-        .unwrap();
+        for sheet in aligned_rows {
+            let runtime = sheet.runtime.as_ref();
+            writeln!(
+                out,
+                "| `{}` | {}x{} ({} capacity) | {} | {}x{} ({} capacity) | {} |",
+                sheet.name,
+                sheet.cols,
+                sheet.rows,
+                sheet.capacity,
+                sheet.used,
+                runtime.map(|r| r.cols).unwrap_or(0),
+                runtime.map(|r| r.rows).unwrap_or(0),
+                runtime.map(|r| r.capacity).unwrap_or(0),
+                runtime.map(|r| r.used).unwrap_or(0)
+            )
+            .unwrap();
+        }
         writeln!(out).unwrap();
     }
     if totals.humanoid_grid_ok && totals.wildlife_grid_ok {
         writeln!(
             out,
-            "The `humanoid_parts` and `wildlife` grids match the Rust constants exactly, as do \
-             `building_variants` (32x36), `construction_stages` (48x46), `remnants` (32x67), \
-             `fire` (8x6) and `ground_details` (16x4)."
+            "The `humanoid_parts`, `humanoid_views` and `wildlife` grids match the Rust constants \
+             exactly, as do `building_variants` (32x36), `construction_stages` (48x46), `remnants` \
+             (32x67), `fire` (8x6) and `ground_details` (16x4)."
         )
         .unwrap();
     } else {
@@ -2869,17 +2843,17 @@ mod tests {
 
         assert_eq!(report.totals.entries, manifest.entries.len());
         assert_eq!(report.totals.slots, manifest.summary.slot_count);
-        assert_eq!(report.totals.entries, 5938);
-        assert_eq!(report.totals.slots, 6721);
+        assert_eq!(report.totals.entries, 5947);
+        assert_eq!(report.totals.slots, 9971);
         assert_eq!(report.totals.alias_entries, 13);
         assert_eq!(report.totals.categories, 14);
-        assert_eq!(report.totals.sheets, 20);
+        assert_eq!(report.totals.sheets, 21);
 
         assert_eq!(
             counts(manifest, "exists"),
             Counts {
-                entries: 5696,
-                slots: 6307
+                entries: 5705,
+                slots: 9557
             }
         );
         assert_eq!(
@@ -2924,8 +2898,9 @@ mod tests {
         assert_eq!(HUMAN_SHEET_FRAMES, 963);
         assert_eq!(HUMAN_SHEET_COLS * HUMAN_SHEET_ROWS, 1024);
 
-        assert_eq!(report.totals.manifest_packed_cells, 6483);
-        assert_eq!(report.totals.runtime_packed_frames, 6483);
+        assert_eq!(HUMAN_VIEW_USED_FRAMES, 3250);
+        assert_eq!(report.totals.manifest_packed_cells, 9733);
+        assert_eq!(report.totals.runtime_packed_frames, 9733);
         assert_eq!(report.totals.packed_delta, 0);
         assert_eq!(report.totals.stale_humanoid_entries, 0);
         assert_eq!(report.totals.stale_humanoid_start_indices, 0);
@@ -3127,9 +3102,9 @@ mod tests {
         let audit = audit();
         let report = &audit.report;
         assert_eq!(report.threshold.minimum_percent, 98.0);
-        assert_eq!(report.totals.implemented_slots, 6718);
-        assert_eq!(report.totals.implemented_entries, 5935);
-        assert_eq!(report.threshold.implemented_percent, 99.96);
+        assert_eq!(report.totals.implemented_slots, 9968);
+        assert_eq!(report.totals.implemented_entries, 5944);
+        assert_eq!(report.threshold.implemented_percent, 99.97);
         assert!(
             report.threshold.passed,
             "coverage fell below the 98.00% floor"

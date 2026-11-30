@@ -1,5 +1,7 @@
 use crate::sim::beings::{walk_frame_from_phase, BeingsWorld};
-use crate::ui::actor_anim::{citizen_pose, facing4, CitizenAnimInput};
+use crate::ui::actor_anim::{
+    citizen_view, CitizenAnimInput, CitizenPose, Facing4, PoseStabilizer, PoseView,
+};
 use crate::sim::civilization::{
     Building, BuildingKind, CitizenRole, CivilizationSystem, CultureStyle, FurnitureKind,
     IndoorActivity, PublicEventKind, Room, RoomKind, TechEra, Tribe,
@@ -29,9 +31,9 @@ use crate::ui::outfit_variants::{
     ClimateBand, DisasterOverlay, OutfitEnvironment, OutfitStabilizer, Season,
 };
 use crate::ui::pixel_sprites::{
-    ruin_variant_for_seed, variant_hash, BuildingMaterial, BuildingOverlay, BuildingStage,
-    GroundDetail, ReactionEmote, SpriteAtlas, SpriteFrame, WealthTier, HUMAN_HEAD_SHAPES,
-    HUMAN_WALK_FRAMES,
+    ruin_variant_for_seed, variant_hash, BuildingMaterial, BuildingOverlay, BuildingStage, FrontPose,
+    GroundDetail, ReactionEmote, SpriteAtlas, SpriteFrame, WealthTier, HUMAN_CELL_H, HUMAN_CELL_W,
+    HUMAN_HEAD_SHAPES, HUMAN_WALK_FRAMES,
 };
 use crate::ui::space_icons::{SpaceIcon, SpaceIconAtlas};
 use eframe::egui::{self, Color32, Pos2, Rect, Stroke, Vec2};
@@ -556,6 +558,9 @@ pub enum HumanoidLayerKind {
     Head,
     Headwear,
     Tool,
+    /// Embedded gesture prop drawn in front of the body (profile crate,
+    /// cradle bundle). Skipped at the same budget as the tool.
+    Prop,
     Disaster,
 }
 
@@ -569,7 +574,7 @@ impl HumanoidLayerKind {
             | HumanoidLayerKind::Age
             | HumanoidLayerKind::Garment
             | HumanoidLayerKind::Head => true,
-            HumanoidLayerKind::Tool => budget >= 4,
+            HumanoidLayerKind::Tool | HumanoidLayerKind::Prop => budget >= 4,
             HumanoidLayerKind::Headwear | HumanoidLayerKind::Disaster => budget >= 7,
         }
     }
@@ -582,12 +587,61 @@ pub struct HumanoidLayer {
     pub texture: egui::TextureHandle,
     pub uv: Rect,
     pub tint: Color32,
+    /// Whole-cell pixel offset for gesture layers (the dropped head of the
+    /// death pose, the forehead touch of a kiss). Expressed in 16 x 22 author
+    /// pixels so it scales with the sprite rect and never changes its anchor.
+    pub offset: Vec2,
+}
+
+/// Front pose selected for a non-walk, south-facing citizen.
+fn front_pose_for(view: PoseView) -> FrontPose {
+    match view.pose {
+        CitizenPose::Death => FrontPose::Slump,
+        CitizenPose::Birth => FrontPose::Cradle,
+        CitizenPose::Carry => {
+            if view.phase == 0 {
+                FrontPose::CarryA
+            } else {
+                FrontPose::CarryB
+            }
+        }
+        CitizenPose::Work | CitizenPose::Build | CitizenPose::Farm | CitizenPose::Fight => {
+            if view.phase == 0 {
+                FrontPose::WorkUp
+            } else {
+                FrontPose::WorkDown
+            }
+        }
+        CitizenPose::Idle | CitizenPose::Child | CitizenPose::Elder | CitizenPose::Pregnant => {
+            if view.phase == 0 {
+                FrontPose::IdleA
+            } else {
+                FrontPose::IdleB
+            }
+        }
+        // Court is authored in profile (the couple faces each other) and Walk
+        // uses the four-cell gait directly.
+        CitizenPose::Court | CitizenPose::Walk => FrontPose::IdleA,
+    }
+}
+
+/// Whole-cell offset for gesture layers, in author pixels.
+fn head_offset_for(view: PoseView) -> Vec2 {
+    match (view.pose, view.facing) {
+        (CitizenPose::Death, _) => Vec2::new(0.0, 4.0),
+        (CitizenPose::Birth, _) => Vec2::new(0.0, 1.0),
+        (CitizenPose::Court, Facing4::East) => Vec2::new(1.0, 1.0),
+        (CitizenPose::Court, Facing4::West) => Vec2::new(-1.0, 1.0),
+        _ => Vec2::ZERO,
+    }
 }
 
 /// Build the exact layer stack the world renderer uses for a citizen, so an
 /// inspector portrait shows the same individual: era/culture/role/wealth body,
 /// age proportions, climate/season garment, genome head/hair or role hat,
-/// profession tool and disaster residue. `flip_x` is always false (front view).
+/// profession tool and disaster residue. `view` chooses the authored front,
+/// back or side sheet; the inspector passes the same view it would draw in the
+/// world (a court portrait uses the profile so the kiss reads).
 #[allow(clippy::too_many_arguments)]
 pub fn humanoid_layers(
     atlas: &SpriteAtlas,
@@ -600,7 +654,7 @@ pub fn humanoid_layers(
     skin: [u8; 3],
     hair: [u8; 3],
     has_tool: bool,
-    frame: usize,
+    view: PoseView,
     env: OutfitEnvironment,
 ) -> Vec<HumanoidLayer> {
     let seed = variant_hash(id);
@@ -612,23 +666,53 @@ pub fn humanoid_layers(
     let wealth = WealthTier::from_personal_wealth(personal_wealth + role_bonus);
     let outfit = env.select(id, age_days);
     let outfit_frames = atlas.outfit_frames(&outfit);
-    let mut out = Vec::with_capacity(8);
+    let mut out = Vec::with_capacity(9);
+    let frame = view.frame as usize;
 
-    let mut push = |kind: HumanoidLayerKind, frame: SpriteFrame<'_>, tint: Color32| {
+    let mut push = |kind: HumanoidLayerKind,
+                    frame: SpriteFrame<'_>,
+                    tint: Color32,
+                    offset: Vec2| {
         out.push(HumanoidLayer {
             kind,
             texture: frame.texture.clone(),
             uv: frame.uv,
             tint,
+            offset,
         });
     };
 
+    // Body: death collapses regardless of heading; every other pose picks the
+    // authored sheet for the current facing.
+    let body = if view.pose == CitizenPose::Death {
+        atlas.humanoid_front_pose(era, cult, role, wealth, FrontPose::Slump)
+    } else {
+        match view.facing {
+            Facing4::South => {
+                let walking = matches!(view.pose, CitizenPose::Walk)
+                    || (matches!(
+                        view.pose,
+                        CitizenPose::Pregnant | CitizenPose::Child | CitizenPose::Elder
+                    ) && view.frame != 0);
+                if walking {
+                    atlas.humanoid_body(era, cult, role, wealth, frame)
+                } else {
+                    atlas.humanoid_front_pose(era, cult, role, wealth, front_pose_for(view))
+                }
+            }
+            Facing4::North => atlas.humanoid_back_body(era, cult, role, wealth, frame),
+            Facing4::East | Facing4::West => {
+                atlas.humanoid_side_body(era, cult, role, wealth, frame)
+            }
+        }
+    };
+    push(HumanoidLayerKind::Body, body, Color32::WHITE, Vec2::ZERO);
     push(
-        HumanoidLayerKind::Body,
-        atlas.humanoid_body(era, cult, role, wealth, frame),
+        HumanoidLayerKind::Age,
+        outfit_frames.age,
         Color32::WHITE,
+        Vec2::ZERO,
     );
-    push(HumanoidLayerKind::Age, outfit_frames.age, Color32::WHITE);
     push(
         HumanoidLayerKind::Garment,
         outfit_frames.garment,
@@ -638,6 +722,7 @@ pub fn humanoid_layers(
             outfit.garment_tint[2],
             outfit.garment_tint[3],
         ),
+        Vec2::ZERO,
     );
 
     let older = age_days > 170.0;
@@ -653,33 +738,84 @@ pub fn humanoid_layers(
         }
     };
     let head_style = (seed as usize % HUMAN_HEAD_SHAPES) + facial * HUMAN_HEAD_SHAPES;
+    let head = match view.facing {
+        Facing4::South => atlas.humanoid_head(head_style),
+        Facing4::North => atlas.humanoid_back_head(head_style % HUMAN_HEAD_SHAPES),
+        Facing4::East | Facing4::West => atlas.humanoid_side_head(head_style),
+    };
+    let head_offset = head_offset_for(view);
     push(
         HumanoidLayerKind::Head,
-        atlas.humanoid_head(head_style),
+        head,
         Color32::from_rgb(skin[0], skin[1], skin[2]),
+        head_offset,
     );
 
     let hat = atlas.humanoid_hat(era, role, wealth);
     if hat.is_none() {
         let hair_style = ((seed >> 2) as usize) & 7;
         let gray = ((age_days - 170.0) / 110.0).clamp(0.0, 0.78);
+        let hair_frame = match view.facing {
+            Facing4::South => atlas.humanoid_hair(hair_style),
+            Facing4::North => atlas.humanoid_back_hair(hair_style),
+            Facing4::East | Facing4::West => atlas.humanoid_side_hair(hair_style),
+        };
         push(
             HumanoidLayerKind::Headwear,
-            atlas.humanoid_hair(hair_style),
+            hair_frame,
             mix_rgb(hair, [204, 204, 210], gray),
+            head_offset,
         );
     }
     if let Some(hat) = hat {
-        push(HumanoidLayerKind::Headwear, hat, Color32::WHITE);
+        push(
+            HumanoidLayerKind::Headwear,
+            hat,
+            Color32::WHITE,
+            head_offset,
+        );
     }
 
-    push(
-        HumanoidLayerKind::Tool,
-        atlas.humanoid_tool(era, role, has_tool, frame),
-        Color32::WHITE,
+    // The front work/carry/birth poses hold their prop in the body cell. In
+    // profile the near-hand tool is a dedicated cell and a carry crate sits in
+    // front of the torso; from behind the tool stays in the visible hand.
+    let gesture_prop = matches!(
+        view.pose,
+        CitizenPose::Carry
+            | CitizenPose::Work
+            | CitizenPose::Build
+            | CitizenPose::Farm
+            | CitizenPose::Fight
+            | CitizenPose::Birth
+            | CitizenPose::Death
     );
+    let skip_tool = matches!(
+        view.pose,
+        CitizenPose::Carry | CitizenPose::Birth | CitizenPose::Death
+    ) || (gesture_prop && view.facing == Facing4::South);
+    if !skip_tool {
+        let tool = if view.facing.side() {
+            atlas.humanoid_side_tool(era, role, has_tool, frame)
+        } else {
+            atlas.humanoid_tool(era, role, has_tool, frame)
+        };
+        push(HumanoidLayerKind::Tool, tool, Color32::WHITE, Vec2::ZERO);
+    }
+    if view.pose == CitizenPose::Carry && view.facing.side() {
+        push(
+            HumanoidLayerKind::Prop,
+            atlas.humanoid_carry_prop(),
+            Color32::WHITE,
+            Vec2::ZERO,
+        );
+    }
     if let Some(residue) = outfit_frames.disaster {
-        push(HumanoidLayerKind::Disaster, residue, Color32::WHITE);
+        push(
+            HumanoidLayerKind::Disaster,
+            residue,
+            Color32::WHITE,
+            Vec2::ZERO,
+        );
     }
     out
 }
@@ -690,7 +826,7 @@ pub fn being_layers(
     atlas: &SpriteAtlas,
     beings: &BeingsWorld,
     i: usize,
-    frame: usize,
+    view: PoseView,
     env: OutfitEnvironment,
 ) -> Vec<HumanoidLayer> {
     humanoid_layers(
@@ -704,9 +840,22 @@ pub fn being_layers(
         beings.genome[i].skin_tone,
         beings.genome[i].hair_color,
         beings.has_tool[i],
-        frame,
+        view,
         env,
     )
+}
+
+/// Pixel offset of one layer inside its draw rect. The author cell is
+/// 16 x 22; using its size keeps the offset stable at every zoom.
+#[inline]
+fn layer_rect(rect: Rect, offset: Vec2) -> Rect {
+    if offset == Vec2::ZERO {
+        return rect;
+    }
+    rect.translate(Vec2::new(
+        offset.x * rect.width() / HUMAN_CELL_W as f32,
+        offset.y * rect.height() / HUMAN_CELL_H as f32,
+    ))
 }
 
 fn mix_rgb(a: [u8; 3], b: [u8; 3], t: f32) -> Color32 {
@@ -5006,10 +5155,27 @@ pub fn draw_building_interiors(
                 _ => 0,
             };
             let rect = ground_anchored_rect(center, sprite_tiles::CITIZEN, 0.0, zoom * 0.72);
-            for layer in being_layers(atlas, beings, idx, frame, env) {
+            let working = matches!(
+                occ.activity,
+                IndoorActivity::Working
+                    | IndoorActivity::Crafting
+                    | IndoorActivity::Farming
+                    | IndoorActivity::Cooking
+            );
+            let view = PoseView::new(
+                if working {
+                    CitizenPose::Work
+                } else {
+                    CitizenPose::Idle
+                },
+                frame as u8,
+                Facing4::South,
+                (frame as u8 / 2) & 1,
+            );
+            for layer in being_layers(atlas, beings, idx, view, env) {
                 painter.image(
                     layer.texture.id(),
-                    rect,
+                    layer_rect(rect, layer.offset),
                     oriented_sheet_uv(layer.uv, false),
                     layer.tint,
                 );
@@ -6421,6 +6587,8 @@ pub fn draw_humanoids(
     view_rect: Rect,
     zoom: f32,
     outfits: &mut OutfitStabilizer,
+    poses: &mut PoseStabilizer,
+    anim_time: f32,
     day: f64,
     courtship: &CourtshipSystem,
     pregnancies: &PregnancyRegistry,
@@ -6742,7 +6910,7 @@ pub fn draw_humanoids(
             let r = (zoom * 0.45).max(MIN_MARKER_PX);
             painter.circle_filled(body.center(), r, Color32::from_rgb(255, 210, 85));
         } else {
-            let anim = citizen_pose(&CitizenAnimInput {
+            let view = citizen_view(&CitizenAnimInput {
                 walk_phase: beings.walk_phase[i],
                 working: beings.working[i],
                 studying: beings.studying_at_school[i],
@@ -6753,17 +6921,16 @@ pub fn draw_humanoids(
                 emote: beings.emote[i],
                 courting: pose.is_some(),
                 court_phase: pose.map(|p| p.phase).unwrap_or(0.0),
+                court_face: pose.map(|p| p.face).unwrap_or(1.0),
                 pregnancy: pregnancies.progress_of(beings.ids[i], day),
+                angle: beings.angle[i],
+                anim_time,
+                seed: beings.ids[i],
             });
-            let frame = anim.frame as usize;
+            let (view, ghost) = poses.resolve(beings.ids[i], view, anim_time);
+            let frame = view.frame as usize;
             debug_assert!(frame < HUMAN_WALK_FRAMES);
-            // Courting citizens face their partner. Everyone else uses a
-            // quadrant of the real heading: west flips the sheet, north
-            // covers the face with the hair so the same layers read as a back.
-            let facing = facing4(beings.angle[i]);
-            let flip_x = pose.map(|p| p.face < 0.0).unwrap_or_else(|| facing.flip_x());
-            let rear = pose.is_none() && facing.rear();
-            let hair = beings.genome[i].hair_color;
+            let flip_x = view.facing.flip_x();
             // Legacy composites are single-frame textures, so a full-texture
             // flip is correct for them. Packed layers are sub-rects: each one
             // must flip *inside its own cell* instead of sampling the atlas.
@@ -6791,23 +6958,31 @@ pub fn draw_humanoids(
                 // garment, head, headwear, tool, disaster). The inspector
                 // portrait calls the same function with the same inputs, so
                 // the two views cannot diverge.
-                let layers = being_layers(atlas, beings, i, frame, env);
-                for layer in &layers {
-                    if !layer.kind.visible_at_budget(layer_budget) {
-                        continue;
+                let draw_stack = |stack: PoseView, alpha: f32| {
+                    let layers = being_layers(atlas, beings, i, stack, env);
+                    for layer in &layers {
+                        if !layer.kind.visible_at_budget(layer_budget) {
+                            continue;
+                        }
+                        let tint = if alpha < 1.0 {
+                            layer.tint.gamma_multiply(alpha)
+                        } else {
+                            layer.tint
+                        };
+                        painter.image(
+                            layer.texture.id(),
+                            layer_rect(rect, layer.offset),
+                            oriented_sheet_uv(layer.uv, stack.facing.flip_x()),
+                            tint,
+                        );
                     }
-                    let tint = if rear && layer.kind == HumanoidLayerKind::Head {
-                        Color32::from_rgb(hair[0], hair[1], hair[2])
-                    } else {
-                        layer.tint
-                    };
-                    painter.image(
-                        layer.texture.id(),
-                        rect,
-                        oriented_sheet_uv(layer.uv, flip_x),
-                        tint,
-                    );
+                };
+                // A pose or quarter-turn change cross-fades for a fraction of
+                // a second; gait frames inside one pose never ghost.
+                if let Some((previous, alpha)) = ghost {
+                    draw_stack(previous, alpha);
                 }
+                draw_stack(view, 1.0);
             } else {
                 let tex = atlas.humanoid_tex(beings.era[i], beings.culture[i], frame);
                 painter.image(
@@ -9193,12 +9368,18 @@ mod tests {
             season: Season::Winter,
             disaster: DisasterOverlay::FloodMud,
         };
-        let world = being_layers(&atlas, &beings, i, snap.walk_frame as usize, env);
-        let portrait = crate::ui::inspector_panels::snapshot_layers(&atlas, &snap, env);
+        let view = PoseView::new(
+            CitizenPose::Walk,
+            snap.walk_frame,
+            Facing4::South,
+            0,
+        );
+        let world = being_layers(&atlas, &beings, i, view, env);
+        let portrait = crate::ui::inspector_panels::snapshot_layers(&atlas, &snap, view, env);
         assert_same_layers(&portrait, &world);
         // And both stay identical when the call is repeated (no per-frame RNG).
         let portrait_again =
-            crate::ui::inspector_panels::snapshot_layers(&atlas, &snap, env);
+            crate::ui::inspector_panels::snapshot_layers(&atlas, &snap, view, env);
         assert_same_layers(&portrait, &portrait_again);
     }
 
@@ -9217,9 +9398,10 @@ mod tests {
             season: Season::Summer,
             disaster: DisasterOverlay::SootAsh,
         };
-        let a = being_layers(&atlas, &beings, i, 0, env);
+        let view = |frame: u8| PoseView::new(CitizenPose::Walk, frame, Facing4::South, 0);
+        let a = being_layers(&atlas, &beings, i, view(0), env);
         for frame in 1..HUMAN_WALK_FRAMES {
-            let b = being_layers(&atlas, &beings, i, frame, env);
+            let b = being_layers(&atlas, &beings, i, view(frame as u8), env);
             for kind in [
                 HumanoidLayerKind::Garment,
                 HumanoidLayerKind::Head,
@@ -9242,6 +9424,125 @@ mod tests {
                 assert_ne!(la.uv, lb.uv, "{kind:?} did not animate on frame {frame}");
             }
         }
+    }
+
+    #[test]
+    fn every_pose_and_facing_produces_finite_layers_and_an_authored_head() {
+        use crate::sim::planet::Planet;
+        use crate::ui::outfit_variants::{ClimateBand, DisasterOverlay};
+
+        let ctx = egui::Context::default();
+        let atlas = SpriteAtlas::build(&ctx);
+        let planet = Planet::generate(23);
+        let beings = BeingsWorld::new(23, &planet, 8);
+        let i = 0;
+        let env = OutfitEnvironment {
+            climate: ClimateBand::Temperate,
+            season: Season::Spring,
+            disaster: DisasterOverlay::Clean,
+        };
+        let mut head_uvs = [None; 4];
+        for pose in CitizenPose::ALL {
+            for facing in Facing4::ALL {
+                for frame in 0..4u8 {
+                    for phase in 0..2u8 {
+                        let view = PoseView::new(pose, frame, facing, phase);
+                        let layers = being_layers(&atlas, &beings, i, view, env);
+                        assert!(layers.len() >= 4, "{pose:?}/{facing:?} lost layers");
+                        for layer in &layers {
+                            assert!(layer.uv.min.x.is_finite() && layer.uv.min.y.is_finite());
+                            assert!(layer.uv.max.x.is_finite() && layer.uv.max.y.is_finite());
+                            assert!(layer.uv.min.x >= 0.0 && layer.uv.max.x <= 1.0);
+                            assert!(layer.uv.min.y >= 0.0 && layer.uv.max.y <= 1.0);
+                            assert!(layer.offset.x.is_finite() && layer.offset.y.is_finite());
+                            assert!(layer.offset.x.abs() <= 2.0);
+                            assert!(layer.offset.y.abs() <= 5.0);
+                        }
+                        let head = layers
+                            .iter()
+                            .find(|l| l.kind == HumanoidLayerKind::Head)
+                            .expect("head layer");
+                        if matches!(pose, CitizenPose::Idle)
+                            && frame == 0
+                            && phase == 0
+                        {
+                            head_uvs[match facing {
+                                Facing4::East => 0,
+                                Facing4::South => 1,
+                                Facing4::West => 2,
+                                Facing4::North => 3,
+                            }] = Some(head.uv);
+                        }
+                    }
+                }
+            }
+        }
+        // Front, back and both profiles must sample different authored skull
+        // cells: north can no longer be the front face under tinted hair.
+        let [east, south, west, north] = head_uvs;
+        let east = east.expect("east head");
+        let south = south.expect("south head");
+        let west = west.expect("west head");
+        let north = north.expect("north head");
+        assert_ne!(south, north, "north still samples the front skull");
+        assert_ne!(south, east, "east did not move to the profile skull");
+        assert_eq!(east, west, "both profiles share the authored side skull");
+
+        // Gesture props never float: carry/birth/death hide the hand tool and
+        // the profile carry adds the crate prop instead.
+        for (pose, facing) in [
+            (CitizenPose::Carry, Facing4::South),
+            (CitizenPose::Carry, Facing4::East),
+            (CitizenPose::Birth, Facing4::South),
+            (CitizenPose::Death, Facing4::North),
+        ] {
+            let view = PoseView::new(pose, 0, facing, 0);
+            let layers = being_layers(&atlas, &beings, i, view, env);
+            assert!(
+                !layers.iter().any(|l| l.kind == HumanoidLayerKind::Tool),
+                "{pose:?}/{facing:?} kept a floating tool"
+            );
+        }
+        let profile_carry = being_layers(
+            &atlas,
+            &beings,
+            i,
+            PoseView::new(CitizenPose::Carry, 0, Facing4::East, 0),
+            env,
+        );
+        assert!(
+            profile_carry
+                .iter()
+                .any(|l| l.kind == HumanoidLayerKind::Prop),
+            "profile carry lost its crate"
+        );
+
+        // Death drops the head onto the collapsed shoulders; a kiss leans it
+        // toward the partner.
+        let death = being_layers(
+            &atlas,
+            &beings,
+            i,
+            PoseView::new(CitizenPose::Death, 0, Facing4::South, 0),
+            env,
+        );
+        let death_head = death
+            .iter()
+            .find(|l| l.kind == HumanoidLayerKind::Head)
+            .expect("death head");
+        assert!(death_head.offset.y >= 3.0);
+        let kiss = being_layers(
+            &atlas,
+            &beings,
+            i,
+            PoseView::new(CitizenPose::Court, 0, Facing4::East, 1),
+            env,
+        );
+        let kiss_head = kiss
+            .iter()
+            .find(|l| l.kind == HumanoidLayerKind::Head)
+            .expect("kiss head");
+        assert!(kiss_head.offset.x > 0.0 && kiss_head.offset.y > 0.0);
     }
 
     #[test]
