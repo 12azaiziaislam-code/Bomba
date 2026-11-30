@@ -2233,7 +2233,7 @@ impl GenesisApp {
     }
 
     fn draw_menu_backdrop(&self, painter: &egui::Painter, rect: Rect) {
-        let t = self.anim_time;
+        let t = settings_panel::ambient_anim_time(self.menu_cfg.reduce_motion, self.anim_time);
         let horizon = rect.top() + rect.height() * 0.84;
 
         // 1. Dusk gradient, quantized into wide bands so it reads as pixel art
@@ -6895,6 +6895,11 @@ impl GenesisApp {
             egui::StrokeKind::Outside,
         );
 
+        // Reduced motion pins decorative animation to a fixed phase without
+        // touching `anim_time` itself or any simulation state. Core actor
+        // movement (citizens, wildlife) deliberately keeps the live clock.
+        let ambient_time =
+            settings_panel::ambient_anim_time(self.menu_cfg.reduce_motion, self.anim_time);
         if let Some(at) = &self.atlas {
             draw_close_ground(
                 &painter,
@@ -6902,16 +6907,18 @@ impl GenesisApp {
                 map_rect,
                 rect,
                 self.earth_zoom,
-                self.anim_time,
+                ambient_time,
             );
-            draw_water_shimmer(
-                &painter,
-                &self.sim.planet,
-                map_rect,
-                rect,
-                self.earth_zoom,
-                self.anim_time,
-            );
+            if settings_panel::ambient_animation_enabled(self.menu_cfg.reduce_motion) {
+                draw_water_shimmer(
+                    &painter,
+                    &self.sim.planet,
+                    map_rect,
+                    rect,
+                    self.earth_zoom,
+                    ambient_time,
+                );
+            }
             draw_trees(
                 &painter,
                 at,
@@ -6919,7 +6926,7 @@ impl GenesisApp {
                 map_rect,
                 rect,
                 self.earth_zoom,
-                self.anim_time,
+                ambient_time,
             );
             draw_disasters(&painter, &self.sim.hazards, map_rect, self.earth_zoom);
             if self.show_tribes {
@@ -6933,7 +6940,7 @@ impl GenesisApp {
                     map_rect,
                     rect,
                     self.earth_zoom,
-                    self.anim_time,
+                    ambient_time,
                 );
             }
         }
@@ -7007,7 +7014,7 @@ impl GenesisApp {
                 map_rect,
                 rect,
                 self.earth_zoom,
-                self.anim_time,
+                ambient_time,
             );
             draw_public_life(
                 &painter,
@@ -7015,7 +7022,7 @@ impl GenesisApp {
                 map_rect,
                 rect,
                 self.earth_zoom,
-                self.anim_time,
+                ambient_time,
             );
             // Carrion sits on the ground under the living animals, so a
             // scavenger visibly stands over the remains it is stripping.
@@ -7076,7 +7083,7 @@ impl GenesisApp {
                 map_rect,
                 rect,
                 self.earth_zoom,
-                self.anim_time,
+                ambient_time,
             );
             draw_combat_vfx(
                 &painter,
@@ -7101,6 +7108,7 @@ impl GenesisApp {
                 rect,
                 self.earth_zoom,
                 self.anim_time,
+                self.menu_cfg.reduce_motion,
             );
         }
 

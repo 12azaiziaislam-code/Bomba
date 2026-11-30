@@ -14,9 +14,10 @@ pub const MIN_SPEED: f64 = 0.2;
 pub const MAX_SPEED: f64 = 5000.0;
 
 /// Accessible, user-facing display scale. The renderer multiplies the native
-/// pixels-per-point by this factor, so 1.0 keeps the current look.
+/// pixels-per-point (egui's zoom factor) by this factor, so 1.0 keeps the
+/// current look. 1.5 is the documented 150% preset.
 pub const MIN_UI_SCALE: f32 = 0.8;
-pub const MAX_UI_SCALE: f32 = 1.4;
+pub const MAX_UI_SCALE: f32 = 1.5;
 /// Body text size in points. This is the size of the default `Body` text
 /// style; other named styles scale proportionally.
 pub const MIN_FONT_SIZE: f32 = 10.0;

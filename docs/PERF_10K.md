@@ -154,6 +154,29 @@ apply pass with deterministic per-citizen RNG, or moving more civilization
 bookkeeping for dormant citizens onto a coarse cadence. Neither is implemented
 here.
 
+## Repeatable performance gate
+
+`src/sim/perf_gate.rs` turns the 10k path into a regression tripwire. It reuses
+the real `perf_10k` world (seed 42, the slowest documented seed, 300 release
+frames), prints mean/median/p95/max frame time and peak memory, and fails when:
+
+| Check | Budget | Typical measurement |
+| --- | ---: | ---: |
+| Mean simulation step | < 33 ms | ~13.5-16.3 ms |
+| Peak process working set | < 1,024 MB | 244-253 MB |
+| Live population | >= 10,000 | 10,000+ |
+
+The 33 ms and 1 GiB bounds are deliberately generous (roughly 2.4x and 4x
+headroom) so a busy CI host does not produce false failures. This is a
+regression gate, not a 60 FPS guarantee. The test is `#[ignore]`, so normal CI
+stays fast.
+
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts\perf_gate.ps1
+# or directly:
+cargo test --release --bin genesis_sim perf_gate_10k_release -- --ignored --nocapture --test-threads=1
+```
+
 ## How to reproduce
 
 ```powershell
