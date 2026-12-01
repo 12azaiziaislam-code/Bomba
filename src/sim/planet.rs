@@ -364,6 +364,22 @@ pub struct RoadPaintReport {
     pub spent: f32,
 }
 
+/// Longest door connector a settlement will carve in one pass, in tiles.
+///
+/// Access roads are deliberately short: a door either reaches the existing
+/// street network (or the village centre) within this distance, or the site is
+/// left alone and retried when the network grows closer.
+pub const ACCESS_ROAD_MAX_TILES: i32 = 24;
+
+/// Side effects of one door-connector carve.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct AccessRoadReport {
+    /// Path tiles that gained a new road surface (widening is not counted).
+    pub tiles: u32,
+    /// True when a valid one-bend path reached the requested target.
+    pub reached: bool,
+}
+
 impl Biome {
     fn content_def(self) -> &'static crate::sim::defs::BiomeDef {
         crate::sim::defs::content()
@@ -1298,6 +1314,169 @@ impl Planet {
                 self.mark_chunk_dirty_at(tx as f32 + 0.5, ty as f32 + 0.5);
             }
         }
+    }
+
+    /// True when a tile can carry a door connector: dry, river-free and not
+    /// reserved by a building.
+    pub fn access_tile_open(&self, x: i32, y: i32) -> bool {
+        if y < 1 || y >= GRID_H as i32 - 1 {
+            return false;
+        }
+        let idx = y as usize * GRID_W + Self::wrap_x(x);
+        !self.biome[idx].is_water() && !self.river[idx] && self.building_id[idx] == 0
+    }
+
+    /// True when a real road tile (`road >= ROAD_TILE_MIN`) lies within
+    /// `radius` tiles of `(x, y)`, including the tile itself.
+    pub fn road_near(&self, x: i32, y: i32, radius: i32) -> bool {
+        let r = radius.max(0);
+        for dy in -r..=r {
+            let ty = y + dy;
+            if ty < 0 || ty >= GRID_H as i32 {
+                continue;
+            }
+            let row = ty as usize * GRID_W;
+            let span = r - dy.abs();
+            for dx in -span..=span {
+                let tx = Self::wrap_x(x + dx);
+                if self.road[row + tx] >= ROAD_TILE_MIN {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// Carve a short, deterministic road from a door to the nearest street or
+    /// village centre.
+    ///
+    /// Only two one-bend (axis-aligned) routes are considered: x first, then
+    /// y, and the mirrored order. The first route whose every tile is open
+    /// wins, so the connector is cheap, repeatable and never crosses water,
+    /// a river or another building's footprint. The route is bounded by
+    /// [`ACCESS_ROAD_MAX_TILES`]; longer links are left for a later pass.
+    ///
+    /// `busy` links are widened by one deterministic lane because several
+    /// doors feed the same street. Widening still skips water and occupied
+    /// tiles.
+    pub fn paint_access_road(
+        &mut self,
+        from: (i32, i32),
+        to: (i32, i32),
+        surface: RoadSurface,
+        busy: bool,
+    ) -> AccessRoadReport {
+        let mut report = AccessRoadReport::default();
+        let dx = Self::wrapped_dx_i32(from.0, to.0);
+        let dy = to.1 - from.1;
+        if dx.abs() + dy.abs() > ACCESS_ROAD_MAX_TILES {
+            return report;
+        }
+        let Some(path) = self
+            .access_path(from, dx, dy, true)
+            .or_else(|| self.access_path(from, dx, dy, false))
+        else {
+            return report;
+        };
+
+        // A busy street widens across its dominant axis. Offsetting the brush
+        // sideways keeps the visible road a coherent lane rather than a blob.
+        let widen = if dx.abs() >= dy.abs() {
+            (0.0, 0.55)
+        } else {
+            (0.55, 0.0)
+        };
+
+        for &(x, y) in &path {
+            let idx = y.clamp(0, GRID_H as i32 - 1) as usize * GRID_W + Self::wrap_x(x);
+            let before = self.road[idx];
+            if self.stamp_access_tile(x, y, surface) && before < surface.strength() {
+                report.tiles += 1;
+            }
+            // The brush adds the ragged shoulder that makes a path read as a
+            // real road instead of a one-tile thread.
+            self.stamp_road(x as f32 + 0.5, y as f32 + 0.5, surface, 0.5);
+            if busy {
+                self.stamp_road(
+                    x as f32 + 0.5 + widen.0,
+                    y as f32 + 0.5 + widen.1,
+                    surface,
+                    0.5,
+                );
+            }
+        }
+        report.reached = true;
+        report
+    }
+
+    /// Build one deterministic axis-aligned route from `from` to the offset
+    /// `(dx, dy)`. Returns `None` when any tile is wet, river or occupied.
+    fn access_path(
+        &self,
+        from: (i32, i32),
+        dx: i32,
+        dy: i32,
+        horizontal_first: bool,
+    ) -> Option<Vec<(i32, i32)>> {
+        let mut path = Vec::with_capacity((dx.abs() + dy.abs()) as usize + 1);
+        path.push(from);
+        let mut x = from.0;
+        let mut y = from.1;
+        let sx = dx.signum();
+        let sy = dy.signum();
+        if horizontal_first {
+            for _ in 0..dx.abs() {
+                x += sx;
+                path.push((x, y));
+            }
+            for _ in 0..dy.abs() {
+                y += sy;
+                path.push((x, y));
+            }
+        } else {
+            for _ in 0..dy.abs() {
+                y += sy;
+                path.push((x, y));
+            }
+            for _ in 0..dx.abs() {
+                x += sx;
+                path.push((x, y));
+            }
+        }
+        if path.iter().all(|&(x, y)| self.access_tile_open(x, y)) {
+            Some(path)
+        } else {
+            None
+        }
+    }
+
+    /// Stamp one guaranteed connector tile. Unlike the decorative brush this
+    /// writes the full surface strength, so the path can never have a gap.
+    fn stamp_access_tile(&mut self, x: i32, y: i32, surface: RoadSurface) -> bool {
+        if !self.access_tile_open(x, y) {
+            return false;
+        }
+        let tx = Self::wrap_x(x);
+        let ty = Self::clamp_y(y);
+        let idx = ty * GRID_W + tx;
+        if self.road[idx] < surface.strength() {
+            self.road[idx] = surface.strength();
+        }
+        if self.road_surface[idx] < surface as u8 {
+            self.road_surface[idx] = surface as u8;
+        }
+        self.mark_chunk_dirty_at(tx as f32 + 0.5, ty as f32 + 0.5);
+        true
+    }
+
+    /// Shortest signed x offset between two world tiles, respecting the
+    /// wrapped world seam.
+    fn wrapped_dx_i32(from: i32, to: i32) -> i32 {
+        let mut d = (to - from).rem_euclid(GRID_W as i32);
+        if d > GRID_W as i32 / 2 {
+            d -= GRID_W as i32;
+        }
+        d
     }
 
     /// Paint an era-appropriate road between two world points.

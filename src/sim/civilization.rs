@@ -22,7 +22,9 @@ use crate::sim::institutions::{
 use crate::sim::knowledge::{KnowledgeWorld, LIBRARY_WORK_RADIUS, ORAL_TRADITION_MASK};
 use crate::sim::law::{CourtOutcome, CrimeKind, LegalReadout, Punishment};
 use crate::sim::media::MediaSystem;
-use crate::sim::planet::{Biome, Planet, GRID_H, GRID_W, ROAD_TILE_MIN};
+use crate::sim::planet::{
+    Biome, Planet, RoadSurface, ACCESS_ROAD_MAX_TILES, GRID_H, GRID_W, ROAD_TILE_MIN,
+};
 use crate::sim::prerequisites::{
     CivProfile, CivRequirements, CivRequirementsState, GovernmentChange, GovernmentTier, Structure,
 };
@@ -1867,6 +1869,9 @@ pub struct CivilizationSystem {
     /// Year of the last completed step, used by out-of-band actions such as
     /// demolition so their remnants get a sensible timestamp.
     last_year: f64,
+    /// Rotating cursor for the amortised door-connector pass. In-memory only:
+    /// it merely decides which few buildings are examined next.
+    road_access_cursor: usize,
     /// Settlements removed because their last member died or left. Consumed by
     /// `Simulation` for the afterlife chronicle. In-memory only, bounded, and
     /// deliberately outside the save stream.
@@ -1917,6 +1922,7 @@ impl CivilizationSystem {
             event_cooldown_days: 3.0,
             public_rng: StdRng::seed_from_u64(seed ^ 0xF3E5_71A2),
             last_year: 0.0,
+            road_access_cursor: 0,
             recent_extinctions: VecDeque::with_capacity(2),
         }
     }
@@ -4267,6 +4273,10 @@ impl CivilizationSystem {
         for msg in infra_events {
             logs.push(msg);
         }
+        // 2a3. Guarantee that every operational building has a short access
+        // road from its door to the street network. The pass examines only a
+        // few buildings per tick and leaves connected doors untouched.
+        self.connect_building_roads(planet);
         let infra_effects: Vec<(u32, InfraEffects)> = self
             .tribes
             .iter()
@@ -7200,13 +7210,17 @@ impl CivilizationSystem {
                 let mut buildings = Vec::new();
                 let hearth_id = self.next_building_id;
                 self.next_building_id += 1;
-                buildings.push(Building::new(
+                let hearth = Building::new(
                     hearth_id,
                     BuildingKind::Hearth,
                     hearth_rect,
                     Orientation::South,
-                ));
+                );
                 planet.reserve_building_site(hearth_rect, hearth_id);
+                // The village path starts at the hearth door; later doors
+                // connect to this stub or to the roads that grow from it.
+                seed_settlement_access(planet, &hearth);
+                buildings.push(hearth);
 
                 let mut init_disc = 0_u16;
                 for idx in cluster {
@@ -7260,6 +7274,59 @@ impl CivilizationSystem {
                 break;
             }
         }
+    }
+
+    /// Buildings whose door access is examined per tick. A few per tick keeps
+    /// the cost flat even when a mature settlement owns hundreds of structures.
+    const ROAD_ACCESS_PER_TICK: usize = 4;
+
+    /// Amortised door-connector pass.
+    ///
+    /// A rotating window of at most [`Self::ROAD_ACCESS_PER_TICK`] operational
+    /// buildings is examined each tick. A building whose entry already touches
+    /// a road is left untouched; otherwise a short connector is carved to the
+    /// nearest road tile or to the settlement centre, bounded by
+    /// [`ACCESS_ROAD_MAX_TILES`]. `paint_access_road` refuses water, rivers and
+    /// building footprints, so a connector can never cut through a neighbour.
+    fn connect_building_roads(&mut self, planet: &mut Planet) {
+        let mut candidates: Vec<(usize, usize)> = Vec::new();
+        for (ti, t) in self.tribes.iter().enumerate() {
+            for (bi, b) in t.buildings.iter().enumerate() {
+                if b.is_operational() {
+                    candidates.push((ti, bi));
+                }
+            }
+        }
+        if candidates.is_empty() {
+            self.road_access_cursor = 0;
+            return;
+        }
+
+        let total = candidates.len();
+        let start = self.road_access_cursor % total;
+        let examine = Self::ROAD_ACCESS_PER_TICK.min(total);
+        for k in 0..examine {
+            let (ti, bi) = candidates[(start + k) % total];
+            let t = &self.tribes[ti];
+            let b = &t.buildings[bi];
+            let (ex, ey) = b.entry_point();
+            let entry = (ex.floor() as i32, ey.floor() as i32);
+
+            // Already on the network: never repaint an existing street.
+            if planet.road_near(entry.0, entry.1, 1) {
+                continue;
+            }
+
+            let target = nearest_road_tile(planet, entry, ACCESS_ROAD_MAX_TILES)
+                .or_else(|| settlement_access_anchor(planet, t))
+                .filter(|&target| access_distance(entry, target) <= ACCESS_ROAD_MAX_TILES);
+            let Some(target) = target else {
+                continue;
+            };
+            let busy = access_target_is_busy(t, target, b.id);
+            planet.paint_access_road(entry, target, RoadSurface::from_era(t.era), busy);
+        }
+        self.road_access_cursor = (start + examine) % total;
     }
 
     /// Drop tribes whose last member is gone while leaving physical evidence
@@ -7577,6 +7644,102 @@ fn road_tiles_near(planet: &Planet, cx: f32, cy: f32, radius: f32) -> Vec<(i32, 
         }
     }
     out
+}
+
+/// Manhattan tile distance between two world positions, respecting the
+/// wrapped east-west seam.
+fn access_distance(a: (i32, i32), b: (i32, i32)) -> i32 {
+    let mut dx = (b.0 - a.0).rem_euclid(GRID_W as i32);
+    if dx > GRID_W as i32 / 2 {
+        dx -= GRID_W as i32;
+    }
+    dx.abs() + (b.1 - a.1).abs()
+}
+
+/// Nearest real road tile to `from`, scanning no farther than `radius` tiles.
+/// Ring order plus an explicit distance comparison makes ties deterministic.
+fn nearest_road_tile(planet: &Planet, from: (i32, i32), radius: i32) -> Option<(i32, i32)> {
+    let r = radius.clamp(0, ACCESS_ROAD_MAX_TILES);
+    let mut best: Option<((i32, i32), i32)> = None;
+    for dy in -r..=r {
+        let ty = from.1 + dy;
+        if ty < 1 || ty >= GRID_H as i32 - 1 {
+            continue;
+        }
+        let row = ty as usize * GRID_W;
+        let span = r - dy.abs();
+        for dx in -span..=span {
+            if dx == 0 && dy == 0 {
+                continue;
+            }
+            let tx = Planet::wrap_x(from.0 + dx);
+            if planet.road[row + tx] >= ROAD_TILE_MIN {
+                let d = dx.abs() + dy.abs();
+                if best.map(|(_, bd)| d < bd).unwrap_or(true) {
+                    best = Some(((tx as i32, ty), d));
+                }
+            }
+        }
+    }
+    best.map(|(tile, _)| tile)
+}
+
+/// The point a village's paths should eventually reach: the hearth door when
+/// it is open, otherwise the closest free tile to the settlement centre.
+fn settlement_access_anchor(planet: &Planet, t: &Tribe) -> Option<(i32, i32)> {
+    if let Some(hearth) = t.buildings.iter().find(|b| b.kind == BuildingKind::Hearth) {
+        let (ex, ey) = hearth.entry_point();
+        let tile = (ex.floor() as i32, ey.floor() as i32);
+        if planet.access_tile_open(tile.0, tile.1) {
+            return Some(tile);
+        }
+    }
+    let cx = t.center_x.floor() as i32;
+    let cy = t.center_y.floor() as i32;
+    if planet.access_tile_open(cx, cy) {
+        return Some((cx, cy));
+    }
+    for radius in 1..=6 {
+        for (dx, dy) in [(radius, 0), (-radius, 0), (0, radius), (0, -radius)] {
+            let tile = (cx + dx, cy + dy);
+            if planet.access_tile_open(tile.0, tile.1) {
+                return Some(tile);
+            }
+        }
+    }
+    None
+}
+
+/// A landing point shared by several operational doors is busy, so its
+/// connector is widened by one lane.
+fn access_target_is_busy(t: &Tribe, target: (i32, i32), ignore: u32) -> bool {
+    let mut nearby = 0usize;
+    for b in t
+        .buildings
+        .iter()
+        .filter(|b| b.id != ignore && b.is_operational())
+    {
+        let (ex, ey) = b.entry_point();
+        if access_distance((ex.floor() as i32, ey.floor() as i32), target) <= 3 {
+            nearby += 1;
+        }
+    }
+    nearby >= 2
+}
+
+/// Paint the first few tiles of the village path outside a newly founded
+/// hearth. This stub is the root the later door connectors aim for.
+fn seed_settlement_access(planet: &mut Planet, hearth: &Building) {
+    let (ex, ey) = hearth.entry_point();
+    let (ox, oy) = hearth.orientation.outward();
+    let start = (ex.floor() as i32, ey.floor() as i32);
+    let end = (start.0 + ox * 3, start.1 + oy * 3);
+    planet.paint_access_road(
+        start,
+        end,
+        RoadSurface::from_era(TechEra::StoneAndFire),
+        false,
+    );
 }
 
 /// Local attraction between building kinds. Homes gather round the hearth,
@@ -9081,5 +9244,175 @@ mod tests {
         };
         let w = election_vote_weights(&hungry_family);
         assert!(w[0] > w[1] && w[0] > w[2], "hungry family votes {w:?}");
+    }
+
+    fn access_entry_tile(b: &Building) -> (i32, i32) {
+        let (x, y) = b.entry_point();
+        (x.floor() as i32, y.floor() as i32)
+    }
+
+    /// A street with twelve houses fronting it, none of them connected yet.
+    fn street_houses_world() -> (Planet, Tribe, Vec<(i32, i32)>) {
+        let mut planet = Planet::flat_test();
+        for x in 280..=340 {
+            let idx = 200usize * GRID_W + Planet::wrap_x(x);
+            planet.road[idx] = RoadSurface::Trail.strength();
+            planet.road_surface[idx] = RoadSurface::Trail as u8;
+        }
+        let mut buildings = Vec::new();
+        for i in 0..12u32 {
+            let rect = TileRect::new(290 + i as i32 * 4, 196, 2, 2);
+            let b = Building::completed(100 + i, BuildingKind::House, rect, Orientation::South);
+            planet.reserve_building_site(rect, b.id);
+            buildings.push(b);
+        }
+        let entries: Vec<(i32, i32)> = buildings.iter().map(access_entry_tile).collect();
+        let mut tribe = empty_tribe_at(310.0, 199.0, 60.0);
+        tribe.buildings = buildings;
+        (planet, tribe, entries)
+    }
+
+    #[test]
+    fn isolated_house_gets_a_connected_road() {
+        let mut planet = Planet::flat_test();
+        let hearth_rect = TileRect::new(300, 300, 2, 2);
+        let hearth =
+            Building::completed(1, BuildingKind::Hearth, hearth_rect, Orientation::South);
+        planet.reserve_building_site(hearth_rect, hearth.id);
+        let root = access_entry_tile(&hearth);
+        planet.paint_access_road(root, (root.0, root.1 + 3), RoadSurface::Trail, false);
+
+        let house_rect = TileRect::new(312, 300, 2, 2);
+        let house = Building::completed(2, BuildingKind::House, house_rect, Orientation::South);
+        planet.reserve_building_site(house_rect, house.id);
+        let door = access_entry_tile(&house);
+        assert!(!planet.road_near(door.0, door.1, 1), "house starts isolated");
+
+        let mut tribe = empty_tribe_at(hearth_rect.center().0, hearth_rect.center().1, 40.0);
+        tribe.buildings = vec![hearth, house];
+        let mut civ = CivilizationSystem::new(11);
+        civ.tribes.push(tribe);
+
+        civ.connect_building_roads(&mut planet);
+
+        assert!(
+            planet.road_near(door.0, door.1, 1),
+            "an isolated door must gain a road"
+        );
+        let root_idx = root.1 as usize * GRID_W + Planet::wrap_x(root.0);
+        assert!(
+            planet.road[root_idx] >= ROAD_TILE_MIN,
+            "the connector must join the village root"
+        );
+    }
+
+    #[test]
+    fn access_road_path_avoids_water_and_occupied_footprints() {
+        let mut planet = Planet::flat_test();
+        // A lake wall between the door and a diagonal target: the straight
+        // (x-first) route is blocked, so only the one-bend detour works.
+        for y in 95..=105 {
+            planet.biome[y as usize * GRID_W + 205] = Biome::ShallowWater;
+        }
+        let before = planet.road.clone();
+        let report =
+            planet.paint_access_road((200, 100), (210, 106), RoadSurface::Trail, false);
+        assert!(report.reached, "the one-bend detour must be found");
+        let mut changed = 0usize;
+        for idx in 0..planet.road.len() {
+            if planet.road[idx] != before[idx] {
+                changed += 1;
+                assert!(!planet.biome[idx].is_water(), "connector entered water");
+                assert!(!planet.river[idx], "connector entered a river");
+                assert_eq!(planet.building_id[idx], 0, "connector entered a footprint");
+            }
+        }
+        assert!(changed > 0, "a valid connector must paint something");
+
+        // Now block the only dry detour with a real building footprint.
+        planet.occupy_rect(TileRect::new(205, 106, 1, 1), 77);
+        let before = planet.road.clone();
+        let blocked =
+            planet.paint_access_road((200, 100), (210, 106), RoadSurface::Trail, false);
+        assert!(!blocked.reached, "both one-bend routes are blocked");
+        assert_eq!(
+            planet.road, before,
+            "a blocked connector must not leave a partial stub"
+        );
+    }
+
+    #[test]
+    fn already_connected_road_building_is_untouched() {
+        let mut planet = Planet::flat_test();
+        let rect = TileRect::new(400, 300, 2, 2);
+        let house = Building::completed(3, BuildingKind::House, rect, Orientation::South);
+        planet.reserve_building_site(rect, house.id);
+        let door = access_entry_tile(&house);
+        let idx = door.1 as usize * GRID_W + Planet::wrap_x(door.0);
+        planet.road[idx] = RoadSurface::Trail.strength();
+        planet.road_surface[idx] = RoadSurface::Trail as u8;
+
+        let before_road = planet.road.clone();
+        let before_surface = planet.road_surface.clone();
+        let mut tribe = empty_tribe_at(rect.center().0, rect.center().1, 30.0);
+        tribe.buildings = vec![house];
+        let mut civ = CivilizationSystem::new(12);
+        civ.tribes.push(tribe);
+
+        civ.connect_building_roads(&mut planet);
+
+        assert_eq!(
+            planet.road, before_road,
+            "an already-connected door must not be repainted"
+        );
+        assert_eq!(planet.road_surface, before_surface);
+    }
+
+    #[test]
+    fn road_connectors_are_bounded_per_tick() {
+        let (mut planet, tribe, entries) = street_houses_world();
+        let mut civ = CivilizationSystem::new(13);
+        civ.tribes.push(tribe);
+
+        let connected = |planet: &Planet| {
+            entries
+                .iter()
+                .filter(|&&(x, y)| planet.road_near(x, y, 1))
+                .count()
+        };
+        assert_eq!(connected(&planet), 0, "houses start off the street");
+
+        civ.connect_building_roads(&mut planet);
+        let after_one = connected(&planet);
+        assert!(after_one > 0, "at least one door must be connected");
+        assert!(
+            after_one <= CivilizationSystem::ROAD_ACCESS_PER_TICK,
+            "only a few connectors may be carved per tick"
+        );
+
+        for _ in 0..4 {
+            civ.connect_building_roads(&mut planet);
+        }
+        assert_eq!(
+            connected(&planet),
+            entries.len(),
+            "every door must eventually reach the street"
+        );
+    }
+
+    #[test]
+    fn road_connector_output_is_deterministic() {
+        let run = || {
+            let (mut planet, tribe, _) = street_houses_world();
+            let mut civ = CivilizationSystem::new(21);
+            civ.tribes.push(tribe);
+            for _ in 0..5 {
+                civ.connect_building_roads(&mut planet);
+            }
+            (planet.road, planet.road_surface)
+        };
+        let a = run();
+        let b = run();
+        assert_eq!(a, b, "door connector output must be deterministic");
     }
 }
