@@ -20,6 +20,7 @@ use crate::sim::hazards::HazardsSystem;
 use crate::sim::language::CommContext;
 use crate::sim::planet::{
     soil_capacity, Biome, BridgeSpan, CrossingKind, Planet, RoadSurface, GRID_H, GRID_W,
+    ROAD_TILE_MIN,
 };
 use crate::sim::Simulation;
 use crate::sim::space::{OffworldBldKind, SpaceProgram};
@@ -67,6 +68,21 @@ const BUILDING_ROOF_TEXTURE_ZOOM: f32 = 5.6;
 const BUILDING_CHIMNEY_ZOOM: f32 = 6.0;
 const BUILDING_WINDOW_ZOOM: f32 = 7.5;
 const MAX_BUILDING_OVERLAY_DRAWS: usize = 50;
+/// Electric night light starts at the same zoom where individual buildings
+/// stop being settlement glyphs. Below it the power state is not legible.
+const ELECTRIC_LIGHT_MIN_ZOOM: f32 = 2.2;
+/// A trace of dusk light is enough to switch the windows on; the alpha still
+/// scales linearly with the night factor, so daylight is always dark.
+const ELECTRIC_LIGHT_MIN_NIGHT: f32 = 0.06;
+/// At most three facade panes per building are ever lit.
+const MAX_ELECTRIC_WINDOWS: usize = 3;
+/// Hard per-building budget: two rects per window, two for the doorway and
+/// two for the porch pool.
+const MAX_ELECTRIC_LIGHT_DRAWS: usize = 10;
+/// Hard per-frame budget for street pools. Each pool costs at most two rects.
+const MAX_STREET_LIGHT_DRAWS: usize = 192;
+/// Salt for the stable per-building window pattern.
+const ELECTRIC_LIGHT_HASH_SALT: u64 = 0xE1EC_7A1C_0F5D_2026;
 const VOLUME_BUILDING_KINDS: [BuildingKind; 8] = [
     BuildingKind::Hut,
     BuildingKind::House,
@@ -3303,6 +3319,265 @@ fn lerp_pos(a: Pos2, b: Pos2, t: f32) -> Pos2 {
     Pos2::new(a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t)
 }
 
+// --- Electric night lighting -------------------------------------------------
+// Electricity is derived state (`civ.power`). A building only receives these
+// lights when the grid reports it as powered, so pre-electric and brownout
+// settlements keep the current dark night. Geometry is rect-only and bounded:
+// windows, a doorway seam and a small porch pool, all keyed on the stable
+// building seed. No full-screen wash is ever painted over citizens.
+
+/// Which facade panes a powered building may light. Houses and civic buildings
+/// carry three, workshops two; farm plots are fields and carry none.
+fn electric_window_slots(kind: BuildingKind) -> usize {
+    match kind {
+        BuildingKind::FarmPlot => 0,
+        BuildingKind::Hut | BuildingKind::Hearth | BuildingKind::Barn => 1,
+        BuildingKind::Workshop
+        | BuildingKind::Lab
+        | BuildingKind::Market
+        | BuildingKind::Launchpad => 2,
+        BuildingKind::House
+        | BuildingKind::Estate
+        | BuildingKind::Clinic
+        | BuildingKind::Academy => 3,
+    }
+}
+
+/// Light level relative to a home. Homes are the brightest anchor at night;
+/// workshops and barns are visibly dimmer work lighting.
+fn electric_light_intensity(kind: BuildingKind) -> f32 {
+    match kind {
+        BuildingKind::House => 1.0,
+        BuildingKind::Estate => 1.08,
+        BuildingKind::Clinic => 0.92,
+        BuildingKind::Academy => 0.88,
+        BuildingKind::Hearth => 0.82,
+        BuildingKind::Hut => 0.70,
+        BuildingKind::Lab => 0.68,
+        BuildingKind::Market => 0.66,
+        BuildingKind::Workshop => 0.58,
+        BuildingKind::Launchpad => 0.54,
+        BuildingKind::Barn => 0.48,
+        BuildingKind::FarmPlot => 0.0,
+    }
+}
+
+/// Window placement fractions across the visible facade, widest count last.
+fn electric_window_fractions(count: usize) -> &'static [f32] {
+    match count {
+        0 => &[],
+        1 => &[0.5],
+        2 => &[0.30, 0.70],
+        _ => &[0.22, 0.50, 0.78],
+    }
+}
+
+/// One building's electric night plan. Pure and derived so tests can assert
+/// power/day/zoom gates without a GPU or a painter.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct ElectricLightPlan {
+    /// Bitmask of lit facade panes.
+    windows: u8,
+    door: bool,
+    pool: bool,
+}
+
+impl ElectricLightPlan {
+    fn lit_windows(self) -> u32 {
+        self.windows.count_ones()
+    }
+
+    fn is_dark(self) -> bool {
+        self.windows == 0 && !self.door && !self.pool
+    }
+
+    fn draws(self) -> usize {
+        self.lit_windows() as usize * 2
+            + if self.door { 2 } else { 0 }
+            + if self.pool { 2 } else { 0 }
+    }
+}
+
+/// Decide the night lights for one building.
+///
+/// `powered` must come from the derived grid (`civ.power.powered(id)`), never
+/// from an era or a global "electricity researched" flag. The stable seed is
+/// used only for window variation, so the same building keeps the same lit
+/// pattern across frames and saves.
+fn electric_light_plan(
+    powered: bool,
+    night: f32,
+    zoom: f32,
+    seed: u32,
+    kind: BuildingKind,
+) -> ElectricLightPlan {
+    if !powered
+        || kind == BuildingKind::FarmPlot
+        || night <= ELECTRIC_LIGHT_MIN_NIGHT
+        || !night.is_finite()
+        || zoom < ELECTRIC_LIGHT_MIN_ZOOM
+    {
+        return ElectricLightPlan::default();
+    }
+
+    let slots = electric_window_slots(kind).min(MAX_ELECTRIC_WINDOWS);
+    let mut windows = 0u8;
+    for slot in 0..slots {
+        let h = variant_hash(
+            seed as u64
+                ^ ELECTRIC_LIGHT_HASH_SALT
+                ^ (slot as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15),
+        );
+        // One pane in four stays off, keyed only by the building seed. A
+        // powered structure still lights at least one pane below.
+        if h % 4 != 0 {
+            windows |= 1 << slot;
+        }
+    }
+    if windows == 0 {
+        windows = 1;
+    }
+
+    ElectricLightPlan {
+        windows,
+        door: true,
+        pool: true,
+    }
+}
+
+/// Alpha for a warm electric source. Daylight is exactly zero; the whole pass
+/// fades in with the same night factor as the rest of the world grade.
+fn electric_light_alpha(base: f32, intensity: f32, night: f32) -> u8 {
+    let n = night.clamp(0.0, 1.0);
+    (base * intensity.max(0.0) * n)
+        .round()
+        .clamp(0.0, 255.0) as u8
+}
+
+/// Faint cool pool on a powered street. It scales with both real coverage and
+/// the night factor and stays below the ground grade so it never glows by day.
+fn street_pool_alpha(coverage: f32, night: f32) -> u8 {
+    let c = coverage.clamp(0.0, 1.0);
+    let n = night.clamp(0.0, 1.0);
+    (c * n * 26.0).round().clamp(0.0, 26.0) as u8
+}
+
+/// A paved street tile that carries a powered building's service drop.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PoweredStreetLight {
+    x: i32,
+    y: i32,
+    junction: bool,
+}
+
+/// Find the nearest paved street tile around a building footprint.
+///
+/// The scan uses the same reach as the power derivation (`ROAD_REACH_TILES`)
+/// and accepts only paved/asphalt surfaces, so a dirt-age street stays dark
+/// even if a workshop generator exists. It is bounded to the footprint margin
+/// and never scans the planet.
+fn powered_street_light_for(planet: &Planet, b: &Building) -> Option<PoweredStreetLight> {
+    let pad = crate::sim::power_grid::ROAD_REACH_TILES;
+    let rect = b.footprint;
+    let door_x = b.door.0 as f32;
+    let door_y = b.door.1 as f32;
+    let min_surface = RoadSurface::Paved as u8;
+    let mut best: Option<(f32, i32, i32)> = None;
+
+    for iy in (rect.y - pad)..=(rect.bottom() - 1 + pad) {
+        if iy < 0 || iy >= GRID_H as i32 {
+            continue;
+        }
+        for ix in (rect.x - pad)..=(rect.right() - 1 + pad) {
+            let inside =
+                ix >= rect.x && ix < rect.right() && iy >= rect.y && iy < rect.bottom();
+            if inside {
+                continue;
+            }
+            let wx = ix.rem_euclid(GRID_W as i32) as usize;
+            let idx = iy as usize * GRID_W + wx;
+            if planet.road.get(idx).copied().unwrap_or(0) < ROAD_TILE_MIN
+                || planet.road_surface.get(idx).copied().unwrap_or(0) < min_surface
+            {
+                continue;
+            }
+            let dx = wrap_tile_dx(ix as f32 - door_x);
+            let dy = iy as f32 - door_y;
+            let d2 = dx * dx + dy * dy;
+            if best.map(|(bd, _, _)| d2 < bd).unwrap_or(true) {
+                best = Some((d2, ix, iy));
+            }
+        }
+    }
+
+    let (_, x, y) = best?;
+    Some(PoweredStreetLight {
+        x,
+        y,
+        junction: road_tile_is_junction(planet, x, y),
+    })
+}
+
+/// A junction is a road tile with at least one road neighbour on both axes.
+fn road_tile_is_junction(planet: &Planet, x: i32, y: i32) -> bool {
+    let is_road = |x: i32, y: i32| {
+        if y < 0 || y >= GRID_H as i32 {
+            return false;
+        }
+        let wx = x.rem_euclid(GRID_W as i32) as usize;
+        planet
+            .road
+            .get(y as usize * GRID_W + wx)
+            .copied()
+            .unwrap_or(0)
+            >= ROAD_TILE_MIN
+    };
+    let horizontal = is_road(x - 1, y) || is_road(x + 1, y);
+    let vertical = is_road(x, y - 1) || is_road(x, y + 1);
+    horizontal && vertical
+}
+
+/// Paint one softly cool street pool. One rect for a straight service drop,
+/// two for a paved junction; both are crisp and aligned to the road tile.
+fn draw_powered_street_light(
+    painter: &egui::Painter,
+    light: PoweredStreetLight,
+    map_rect: Rect,
+    zoom: f32,
+    alpha: u8,
+) -> usize {
+    if alpha == 0 {
+        return 0;
+    }
+    let center = Pos2::new(
+        map_rect.left() + (light.x as f32 + 0.5) * zoom,
+        map_rect.top() + (light.y as f32 + 0.5) * zoom,
+    );
+    let size = if light.junction {
+        Vec2::splat((zoom * 0.92).max(1.0))
+    } else {
+        Vec2::new((zoom * 0.72).max(1.0), (zoom * 0.34).max(1.0))
+    };
+    painter.rect_filled(
+        Rect::from_center_size(center, size),
+        0.0,
+        Color32::from_rgba_unmultiplied(148, 190, 232, alpha),
+    );
+    if light.junction {
+        painter.rect_filled(
+            Rect::from_center_size(
+                center,
+                Vec2::new((size.x * 0.36).max(1.0), (size.y * 0.36).max(1.0)),
+            ),
+            0.0,
+            Color32::from_rgba_unmultiplied(222, 232, 246, alpha.saturating_add(8)),
+        );
+        2
+    } else {
+        1
+    }
+}
+
 #[inline]
 fn building_has_volume(kind: BuildingKind) -> bool {
     VOLUME_BUILDING_KINDS.contains(&kind)
@@ -3826,6 +4101,178 @@ impl BuildingVolume {
             ),
         )
     }
+}
+
+/// Door rectangle in screen space. The 2.5D volume owns the facade door; a
+/// billboard/close-up building uses the same ground-anchored rectangle as the
+/// legacy top-down door so the electric seam lands on the real entrance.
+fn electric_door_rect(ground: Rect, b: &Building, volume: Option<&BuildingVolume>) -> Rect {
+    if let Some(v) = volume {
+        return v.door_rect(b);
+    }
+    let fw = b.footprint.w.max(1) as f32;
+    let rel = ((b.door.0 - b.footprint.x) as f32 + 0.5) / fw;
+    let center = Pos2::new(
+        ground.left() + rel.clamp(0.28, 0.72) * ground.width(),
+        ground.bottom() - ground.height() * 0.16,
+    );
+    let vertical = matches!(
+        b.orientation,
+        crate::sim::civilization::Orientation::North
+            | crate::sim::civilization::Orientation::South
+    );
+    let size = if vertical {
+        Vec2::new(ground.width() * 0.22, ground.height() * 0.26)
+    } else {
+        Vec2::new(ground.width() * 0.14, ground.height() * 0.22)
+    };
+    Rect::from_center_size(center, size)
+}
+
+/// Warm porch light on the ground at the door. Painted before the building
+/// sprite, so the structure covers its top half and only a crisp pool remains
+/// on the lot. Two nested rects, never a radial overlay.
+fn draw_electric_ground_pool(
+    painter: &egui::Painter,
+    ground: Rect,
+    b: &Building,
+    volume: Option<&BuildingVolume>,
+    plan: ElectricLightPlan,
+    kind: BuildingKind,
+    night: f32,
+) -> usize {
+    if !plan.pool {
+        return 0;
+    }
+    let intensity = electric_light_intensity(kind);
+    let alpha = electric_light_alpha(64.0, intensity, night);
+    if alpha == 0 {
+        return 0;
+    }
+    let door = electric_door_rect(ground, b, volume);
+    let center = Pos2::new(door.center().x, ground.bottom() - ground.height() * 0.035);
+    let outer = Rect::from_center_size(
+        center,
+        Vec2::new(
+            (ground.width() * 0.74).max(1.0),
+            (ground.height() * 0.22).max(1.0),
+        ),
+    );
+    painter.rect_filled(
+        outer,
+        0.0,
+        Color32::from_rgba_unmultiplied(255, 176, 72, alpha),
+    );
+    painter.rect_filled(
+        Rect::from_center_size(
+            center,
+            Vec2::new(
+                (outer.width() * 0.48).max(1.0),
+                (outer.height() * 0.55).max(1.0),
+            ),
+        ),
+        0.0,
+        Color32::from_rgba_unmultiplied(255, 218, 138, alpha.saturating_add(18)),
+    );
+    2
+}
+
+/// Lit windows and glowing doorway. Both reuse the facade geometry already
+/// used by the shell and door passes, so they stay attached at every zoom.
+fn draw_electric_facade_lights(
+    painter: &egui::Painter,
+    ground: Rect,
+    b_rect: Rect,
+    b: &Building,
+    volume: Option<&BuildingVolume>,
+    plan: ElectricLightPlan,
+    kind: BuildingKind,
+    night: f32,
+    zoom: f32,
+) -> usize {
+    if plan.is_dark() {
+        return 0;
+    }
+    let intensity = electric_light_intensity(kind);
+    if intensity <= 0.0 {
+        return 0;
+    }
+    let mut draws = 0usize;
+
+    let slots = electric_window_slots(kind).min(MAX_ELECTRIC_WINDOWS);
+    for (slot, &frac) in electric_window_fractions(slots).iter().enumerate() {
+        if plan.windows & (1 << slot) == 0 {
+            continue;
+        }
+        let win = if let Some(v) = volume {
+            let facade = v.facade();
+            let fh = facade.height();
+            let ww = (v.width() * 0.10).max(1.0);
+            let wh = (fh * 0.24).max(1.0);
+            let cx = v.left + v.width() * frac;
+            let top = v.eave_y + fh * 0.12;
+            Rect::from_min_size(Pos2::new(cx - ww * 0.5, top), Vec2::new(ww, wh))
+        } else {
+            let ww = (b_rect.width() * 0.10).max(1.2);
+            let wh = (b_rect.height() * 0.10).max(1.5);
+            let cx = b_rect.left() + b_rect.width() * frac;
+            let top = b_rect.top() + b_rect.height() * 0.26;
+            Rect::from_min_size(Pos2::new(cx - ww * 0.5, top), Vec2::new(ww, wh))
+        };
+        let alpha = electric_light_alpha(206.0, intensity, night);
+        if alpha == 0 {
+            continue;
+        }
+        painter.rect_filled(
+            win,
+            0.0,
+            Color32::from_rgba_unmultiplied(255, 188, 86, alpha),
+        );
+        painter.rect_filled(
+            Rect::from_center_size(
+                win.center(),
+                Vec2::new(win.width() * 0.44, win.height() * 0.62),
+            ),
+            0.0,
+            Color32::from_rgba_unmultiplied(255, 238, 176, alpha.saturating_add(28)),
+        );
+        draws += 2;
+    }
+
+    if plan.door {
+        let door = electric_door_rect(ground, b, volume);
+        let glow = electric_light_alpha(84.0, intensity, night);
+        if glow > 0 {
+            // A narrow halo plus a warm seam inside the already-painted door.
+            painter.rect_filled(
+                door.expand((zoom * 0.09).clamp(0.8, 2.4)),
+                0.0,
+                Color32::from_rgba_unmultiplied(255, 164, 64, glow),
+            );
+            painter.rect_filled(
+                Rect::from_min_max(
+                    Pos2::new(
+                        door.left() + door.width() * 0.20,
+                        door.top() + door.height() * 0.28,
+                    ),
+                    Pos2::new(
+                        door.right() - door.width() * 0.20,
+                        door.bottom() - door.height() * 0.06,
+                    ),
+                ),
+                0.0,
+                Color32::from_rgba_unmultiplied(
+                    255,
+                    206,
+                    120,
+                    glow.saturating_add(90),
+                ),
+            );
+            draws += 2;
+        }
+    }
+
+    draws
 }
 
 /// Draw-count model used by the tests. Keeping the arithmetic beside the
@@ -4853,6 +5300,7 @@ fn draw_building(
     zoom: f32,
     anim_time: f32,
     faction: Color32,
+    night: f32,
 ) {
     let ground = building_footprint_rect(map_rect, zoom, b);
     let b_rect = building_visual_rect(ground, zoom, b);
@@ -4864,6 +5312,9 @@ fn draw_building(
     let seed = variant_hash(b.id as u64);
     let material = atlas.building_material(b.kind, t.era, wealth);
     let frame = atlas.building_variant(b.kind, t.era, t.culture, wealth);
+    // Derived grid state, never a free era light. A building under construction
+    // is not operational, so the power snapshot already reports it unpowered.
+    let electric = electric_light_plan(civ.power.powered(b.id), night, zoom, seed, b.kind);
 
     // Contact shadow follows the ground footprint, not the sprite centre.
     painter.rect_filled(
@@ -4918,6 +5369,20 @@ fn draw_building(
             0.0,
             Stroke::new(0.8, Color32::from_rgba_unmultiplied(255, 220, 130, 90)),
             egui::StrokeKind::Inside,
+        );
+    }
+
+    // Warm porch pool belongs to the lot, so it is painted before the shell
+    // and only for a finished, powered building. The sprite covers its top.
+    if !under_construction {
+        let _ = draw_electric_ground_pool(
+            painter,
+            ground,
+            b,
+            volume.as_ref(),
+            electric,
+            b.kind,
+            night,
         );
     }
 
@@ -5057,6 +5522,21 @@ fn draw_building(
                 Color32::from_rgb(230, 196, 96),
             );
         }
+
+        // Electric facade pass runs after the dark doors and frontage kits so
+        // the warm panes and doorway seam sit on the finished facade. It is
+        // empty for unpowered, pre-electric, brownout and daylight frames.
+        let _ = draw_electric_facade_lights(
+            painter,
+            ground,
+            b_rect,
+            b,
+            volume.as_ref(),
+            electric,
+            b.kind,
+            night,
+            zoom,
+        );
     }
 
     // Faction banner: the same architecture, visibly owned by a different
@@ -5126,6 +5606,11 @@ fn draw_building(
         building_draw_budget(b.kind, zoom, under_construction).total()
             <= MAX_BUILDING_OVERLAY_DRAWS
     );
+    debug_assert!(electric.draws() <= MAX_ELECTRIC_LIGHT_DRAWS);
+    debug_assert!(
+        building_draw_budget(b.kind, zoom, under_construction).total() + electric.draws()
+            <= MAX_BUILDING_OVERLAY_DRAWS + MAX_ELECTRIC_LIGHT_DRAWS
+    );
 }
 
 pub fn draw_villages_and_buildings(
@@ -5139,6 +5624,7 @@ pub fn draw_villages_and_buildings(
     view_rect: Rect,
     zoom: f32,
     anim_time: f32,
+    night: f32,
 ) {
     // Occupancy is resolved per selected building by
     // `draw_building_interiors`, which only runs for one lot. Do not build an
@@ -5150,6 +5636,11 @@ pub fn draw_villages_and_buildings(
     // order the tribes happen to live in the vector.
     let mut visible_tribes: Vec<(usize, Pos2)> = Vec::new();
     let mut building_draws: Vec<(DepthKey, usize, usize)> = Vec::new();
+    let night = night.clamp(0.0, 1.0);
+    let street_lights = night > ELECTRIC_LIGHT_MIN_NIGHT && zoom >= ELECTRIC_LIGHT_MIN_ZOOM;
+    let mut street_draws = 0usize;
+    let mut street_seen: Vec<u32> = Vec::new();
+    let mut street_pools: Vec<(PoweredStreetLight, u8)> = Vec::new();
 
     for (ti, t) in civ.tribes.iter().enumerate() {
         let tx = map_rect.left() + t.center_x * zoom;
@@ -5204,6 +5695,7 @@ pub fn draw_villages_and_buildings(
         // infrastructure links and citizen wear already produce real paths.
 
         if zoom >= 2.2 {
+            let coverage = civ.power.coverage(t.id);
             for (key, b_idx) in building_depth_keys(planet, &t.buildings) {
                 let b = &t.buildings[b_idx];
                 let ground = building_footprint_rect(map_rect, zoom, b);
@@ -5212,8 +5704,45 @@ pub fn draw_villages_and_buildings(
                     continue;
                 }
                 building_draws.push((key, ti, b_idx));
+
+                // Street ambience is anchored to the real paved service drop
+                // of a powered building. A brownout, pre-electric era or dirt
+                // street therefore gets no free light. Pools paint before the
+                // global building pass, so they tint only the road.
+                if street_lights
+                    && coverage > 0.0
+                    && civ.power.powered(b.id)
+                    && street_draws < MAX_STREET_LIGHT_DRAWS
+                    && street_seen.len() < MAX_STREET_LIGHT_DRAWS
+                {
+                    if let Some(light) = powered_street_light_for(planet, b) {
+                        let street_key = light.y as u32 * GRID_W as u32 + light.x as u32;
+                        if !street_seen.contains(&street_key) {
+                            street_seen.push(street_key);
+                            let alpha = street_pool_alpha(coverage, night);
+                            let center = Pos2::new(
+                                map_rect.left() + (light.x as f32 + 0.5) * zoom,
+                                map_rect.top() + (light.y as f32 + 0.5) * zoom,
+                            );
+                            let cost = if light.junction { 2 } else { 1 };
+                            if alpha > 0
+                                && view_rect.expand(32.0).contains(center)
+                                && street_draws + cost <= MAX_STREET_LIGHT_DRAWS
+                            {
+                                street_draws += cost;
+                                street_pools.push((light, alpha));
+                            }
+                        }
+                    }
+                }
             }
         }
+    }
+
+    // Street pools are above every territory tint but still below every
+    // building and citizen, so the light stays on the pavement.
+    for (light, alpha) in street_pools {
+        let _ = draw_powered_street_light(painter, light, map_rect, zoom, alpha);
     }
 
     building_draws.sort_by(|a, b| a.0.cmp(&b.0));
@@ -5232,6 +5761,7 @@ pub fn draw_villages_and_buildings(
             zoom,
             anim_time,
             faction,
+            night,
         );
         // Depth repair: terrain walls and trees in front of this structure were
         // drawn by earlier passes, so re-paint them over its silhouette. Later
@@ -10335,6 +10865,7 @@ fn nudge(x: f32, y: f32, seed: u32, salt: u32, tiles: f32) -> (f32, f32) {
 mod tests {
     use super::*;
     use crate::sim::civilization::TileRect;
+    use crate::sim::power_grid::{BuildingPower, PowerGrid, TribePower};
     use crate::ui::pixel_sprites::SpriteFrame;
 
     #[test]
@@ -11592,6 +12123,196 @@ mod tests {
             }
             prev = r;
         }
+    }
+
+    #[test]
+    fn electric_light_is_gated_by_power_night_zoom_and_kind() {
+        let seed = variant_hash(11);
+        let dark = ElectricLightPlan::default();
+        assert_eq!(
+            electric_light_plan(false, 1.0, 20.0, seed, BuildingKind::House),
+            dark,
+            "unpowered buildings never get free light"
+        );
+        assert_eq!(
+            electric_light_plan(true, 0.0, 20.0, seed, BuildingKind::House),
+            dark,
+            "powered windows stay dark in daylight"
+        );
+        assert_eq!(
+            electric_light_plan(
+                true,
+                1.0,
+                ELECTRIC_LIGHT_MIN_ZOOM - 0.1,
+                seed,
+                BuildingKind::House
+            ),
+            dark,
+            "far-zoom settlement glyphs do not draw windows"
+        );
+        assert_eq!(
+            electric_light_plan(true, 1.0, 20.0, seed, BuildingKind::FarmPlot),
+            dark,
+            "an open field has no facade to light"
+        );
+
+        let night = electric_light_plan(true, 1.0, 20.0, seed, BuildingKind::House);
+        assert!(night.lit_windows() >= 1, "a powered house lights a pane");
+        assert!(night.door && night.pool, "door and porch stay associated");
+        assert_eq!(night.draws(), night.lit_windows() as usize * 2 + 4);
+    }
+
+    #[test]
+    fn electric_lights_follow_the_derived_power_api() {
+        let seed = variant_hash(7);
+        let grid = PowerGrid::default();
+        assert!(!grid.powered(7), "an empty grid powers nothing");
+
+        let mut power = TribePower::default();
+        power.buildings.push(BuildingPower {
+            building_id: 7,
+            kind: BuildingKind::House,
+            demand: 0.0,
+            generation: 0.0,
+            connected: false,
+            powered: false,
+            served: 0.0,
+        });
+        assert!(!power.electrified);
+        assert!(!power.powered(7));
+        assert_eq!(
+            electric_light_plan(power.powered(7), 1.0, 20.0, seed, BuildingKind::House),
+            ElectricLightPlan::default(),
+            "before electricity every house stays dark"
+        );
+
+        power.electrified = true;
+        power.buildings[0].demand = 1.0;
+        power.buildings[0].served = 1.0;
+        power.buildings[0].connected = true;
+        power.buildings[0].powered = true;
+        assert!(power.powered(7));
+        let lit = electric_light_plan(power.powered(7), 1.0, 20.0, seed, BuildingKind::House);
+        assert!(lit.lit_windows() >= 1, "the same house lights once powered");
+        assert!(lit.door && lit.pool);
+    }
+
+    #[test]
+    fn electric_window_pattern_is_deterministic_and_varied() {
+        use std::collections::HashSet;
+        let mut masks = HashSet::new();
+        for seed in 0..128u32 {
+            let a = electric_light_plan(true, 1.0, 20.0, seed, BuildingKind::House);
+            let b = electric_light_plan(true, 1.0, 20.0, seed, BuildingKind::House);
+            assert_eq!(a, b, "the same building must keep its lit pattern");
+            masks.insert(a.windows);
+        }
+        assert!(masks.len() > 1, "every house must not share one pattern");
+        let slots = electric_window_slots(BuildingKind::House) as u32;
+        assert!(
+            masks.iter().any(|m| m.count_ones() < slots),
+            "deterministic variation must leave some windows off"
+        );
+        assert!(
+            electric_light_intensity(BuildingKind::House)
+                > electric_light_intensity(BuildingKind::Workshop),
+            "homes read brighter than workshops"
+        );
+        assert!(
+            electric_window_slots(BuildingKind::House)
+                > electric_window_slots(BuildingKind::Workshop),
+            "homes expose more lit panes than workshops"
+        );
+    }
+
+    #[test]
+    fn electric_light_draws_are_bounded_and_cheap() {
+        for kind in [
+            BuildingKind::Hearth,
+            BuildingKind::Hut,
+            BuildingKind::House,
+            BuildingKind::Estate,
+            BuildingKind::FarmPlot,
+            BuildingKind::Clinic,
+            BuildingKind::Academy,
+            BuildingKind::Workshop,
+            BuildingKind::Lab,
+            BuildingKind::Launchpad,
+            BuildingKind::Market,
+            BuildingKind::Barn,
+        ] {
+            for seed in 0..64u32 {
+                let plan = electric_light_plan(true, 1.0, 20.0, seed, kind);
+                assert!(
+                    plan.draws() <= MAX_ELECTRIC_LIGHT_DRAWS,
+                    "{kind:?} seed {seed} spends {} draws",
+                    plan.draws()
+                );
+                assert!(
+                    plan.draws() <= MAX_ELECTRIC_WINDOWS * 2 + 4,
+                    "window cap and door/pool budget stay in sync"
+                );
+            }
+        }
+
+        // A whole town is replanned every frame; the pure decision must stay
+        // trivial. 50k buildings is far beyond a visible settlement.
+        let start = std::time::Instant::now();
+        let mut draws = 0usize;
+        for seed in 0..50_000u32 {
+            draws += electric_light_plan(true, 1.0, 20.0, seed, BuildingKind::House).draws();
+        }
+        assert!(draws > 0);
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(2),
+            "electric light planning took {:?}",
+            start.elapsed()
+        );
+    }
+
+    #[test]
+    fn street_ambience_needs_a_paved_service_drop_and_stays_bounded() {
+        let mut planet = Planet::flat_test();
+        let b = Building::completed(
+            1,
+            BuildingKind::House,
+            TileRect::new(10, 10, 2, 2),
+            crate::sim::civilization::Orientation::South,
+        );
+        assert!(
+            powered_street_light_for(&planet, &b).is_none(),
+            "no road means no street light"
+        );
+
+        let idx = 12 * GRID_W + 11;
+        planet.road[idx] = RoadSurface::Dirt.strength();
+        planet.road_surface[idx] = RoadSurface::Dirt as u8;
+        assert!(
+            powered_street_light_for(&planet, &b).is_none(),
+            "a dirt service street stays dark"
+        );
+
+        planet.road[idx] = RoadSurface::Paved.strength();
+        planet.road_surface[idx] = RoadSurface::Paved as u8;
+        let light = powered_street_light_for(&planet, &b).expect("paved service drop");
+        assert_eq!((light.x, light.y), (11, 12));
+        assert!(!light.junction);
+
+        // A crossing street turns the same drop into a junction pool.
+        let vertical = 13 * GRID_W + 11;
+        planet.road[vertical] = RoadSurface::Paved.strength();
+        planet.road_surface[vertical] = RoadSurface::Paved as u8;
+        let horizontal = 12 * GRID_W + 10;
+        planet.road[horizontal] = RoadSurface::Paved.strength();
+        planet.road_surface[horizontal] = RoadSurface::Paved as u8;
+        let light = powered_street_light_for(&planet, &b).expect("junction drop");
+        assert!(light.junction);
+
+        assert_eq!(street_pool_alpha(0.0, 1.0), 0, "no coverage, no pool");
+        assert_eq!(street_pool_alpha(1.0, 0.0), 0, "no night, no pool");
+        assert!(street_pool_alpha(1.0, 1.0) > street_pool_alpha(0.5, 1.0));
+        assert!(street_pool_alpha(9.0, 9.0) <= 26);
+        assert!(MAX_STREET_LIGHT_DRAWS > 0);
     }
 
     #[test]
