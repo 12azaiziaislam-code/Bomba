@@ -41,6 +41,7 @@ pub mod power_grid;
 pub mod prerequisites;
 pub mod proto_language;
 pub mod remnants;
+pub mod road_art;
 pub mod rnn_brain;
 pub mod save_slots;
 pub mod schools;
