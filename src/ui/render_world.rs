@@ -2452,7 +2452,90 @@ fn draw_indoor_furniture(
                 light,
             );
         }
-        Table | Desk | Counter | Workbench | Stage => {
+        Counter => {
+            // A market stall: counter body, cloth skirt, striped awning and
+            // produce on top. The old plain tan block read as a missing sprite.
+            let top = Rect::from_center_size(
+                Pos2::new(center.x, center.y + size.y * 0.02),
+                Vec2::new(size.x, size.y * 0.46),
+            );
+            painter.rect_filled(top, 1.0, base);
+            painter.rect_stroke(
+                top,
+                1.0,
+                Stroke::new(1.0, dark),
+                egui::StrokeKind::Inside,
+            );
+            let front = Rect::from_min_size(
+                Pos2::new(rect.left(), top.bottom()),
+                Vec2::new(rect.width(), (size.y * 0.34).max(1.2)),
+            );
+            painter.rect_filled(front, 0.0, shade_color(base, 0.84));
+            painter.line_segment(
+                [front.left_top(), front.right_top()],
+                Stroke::new(1.0, light),
+            );
+            let awning_h = (size.y * 0.34).max(1.4);
+            let awning = Rect::from_min_size(
+                Pos2::new(rect.left(), rect.top() - size.y * 0.66),
+                Vec2::new(rect.width(), awning_h),
+            );
+            let stripe = (awning.width() / 4.0).max(1.0);
+            for k in 0..4 {
+                let col = if k % 2 == 0 {
+                    Color32::from_rgb(192, 84, 62)
+                } else {
+                    Color32::from_rgb(240, 226, 194)
+                };
+                painter.rect_filled(
+                    Rect::from_min_size(
+                        Pos2::new(awning.left() + k as f32 * stripe, awning.top()),
+                        Vec2::new(stripe + 0.4, awning.height()),
+                    ),
+                    0.0,
+                    col,
+                );
+            }
+            painter.rect_stroke(
+                awning,
+                0.0,
+                Stroke::new(1.0, shade_color(base, 0.60)),
+                egui::StrokeKind::Inside,
+            );
+            // Scalloped hem.
+            for k in 0..4 {
+                let x = awning.left() + (k as f32 + 0.5) * stripe;
+                painter.add(egui::Shape::convex_polygon(
+                    vec![
+                        Pos2::new(x - stripe * 0.42, awning.bottom()),
+                        Pos2::new(x + stripe * 0.42, awning.bottom()),
+                        Pos2::new(x, awning.bottom() + awning_h * 0.34),
+                    ],
+                    if k % 2 == 0 {
+                        Color32::from_rgb(192, 84, 62)
+                    } else {
+                        Color32::from_rgb(240, 226, 194)
+                    },
+                    Stroke::NONE,
+                ));
+            }
+            // Produce: a few readable goods on the counter.
+            for (k, col) in [
+                (0usize, Color32::from_rgb(92, 178, 86)),
+                (1, Color32::from_rgb(232, 156, 62)),
+                (2, Color32::from_rgb(196, 74, 62)),
+            ] {
+                painter.circle_filled(
+                    Pos2::new(
+                        top.left() + top.width() * (0.20 + 0.28 * k as f32),
+                        top.center().y,
+                    ),
+                    (size.y * 0.11).max(1.0),
+                    col,
+                );
+            }
+        }
+        Table | Desk | Workbench | Stage => {
             let top = Rect::from_center_size(
                 Pos2::new(center.x, center.y - size.y * 0.12),
                 Vec2::new(size.x, size.y * 0.66),
@@ -2569,16 +2652,38 @@ fn draw_indoor_furniture(
             }
         }
         Crate => {
-            painter.rect_filled(rect, 1.0, base);
+            // Slatted wooden box with corner battens. The giant diagonal X
+            // read as a "missing texture" placeholder.
+            painter.rect_filled(rect, 1.0, shade_color(base, 0.88));
             painter.rect_stroke(
                 rect,
                 1.0,
-                Stroke::new((size.x * 0.08).max(1.0), dark),
+                Stroke::new((size.x * 0.07).max(1.0), dark),
                 egui::StrokeKind::Inside,
             );
-            let s = Stroke::new((size.x * 0.05).max(1.0), dark);
-            painter.line_segment([rect.left_top(), rect.right_bottom()], s);
-            painter.line_segment([rect.left_bottom(), rect.right_top()], s);
+            let plank = Stroke::new((size.y * 0.09).max(1.0), shade_color(base, 1.10));
+            for k in 1..4 {
+                let y = rect.top() + rect.height() * k as f32 / 4.0;
+                painter.line_segment(
+                    [Pos2::new(rect.left() + 1.0, y), Pos2::new(rect.right() - 1.0, y)],
+                    plank,
+                );
+            }
+            let batten = Stroke::new((size.x * 0.06).max(1.0), dark);
+            for x in [rect.left() + 1.5, rect.right() - 1.5] {
+                painter.line_segment(
+                    [Pos2::new(x, rect.top() + 1.0), Pos2::new(x, rect.bottom() - 1.0)],
+                    batten,
+                );
+            }
+            painter.rect_filled(
+                Rect::from_min_size(
+                    rect.min + Vec2::new(1.0, 1.0),
+                    Vec2::new(rect.width() - 2.0, (size.y * 0.14).max(1.0)),
+                ),
+                0.0,
+                light,
+            );
         }
         Blackboard => {
             let board = Rect::from_center_size(
@@ -5559,7 +5664,7 @@ pub fn draw_building_interiors(
     painter.text(
         ground.left_top() + Vec2::new(3.0, -11.0),
         egui::Align2::LEFT_BOTTOM,
-        format!("{:?} Â· {} inside", b.kind, occupants.len()),
+        format!("{:?} - {} inside", b.kind, occupants.len()),
         egui::FontId::proportional(11.0),
         Color32::from_rgb(238, 224, 198),
     );
