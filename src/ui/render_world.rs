@@ -5559,11 +5559,10 @@ pub fn draw_public_life(
         let pulse = (anim_time * 2.2 + event.id as f32 * 0.9).sin() * 0.5 + 0.5;
         // Pulse radius lives in world tiles, like every other map feature, so
         // it shrinks/grows with the settlement instead of ignoring the camera.
-        let radius_tiles = (sprite_tiles::EVENT_RADIUS_MIN + event.attendees as f32 * 0.06).clamp(
-            sprite_tiles::EVENT_RADIUS_MIN,
-            sprite_tiles::EVENT_RADIUS_MAX,
-        );
-        let radius = radius_tiles * zoom;
+        // A public event is a small marker, not a map-sized magic circle. The
+        // old radius grew with attendance and the filled disc covered several
+        // tiles, which read as a spell/duel overlay.
+        let radius = ((zoom * 0.42).clamp(2.5, 7.0) * (0.92 + pulse * 0.08)).max(2.5);
         let col = match event.kind {
             PublicEventKind::Birth => Color32::from_rgb(255, 190, 210),
             PublicEventKind::Celebration => Color32::from_rgb(255, 212, 105),
@@ -5573,15 +5572,15 @@ pub fn draw_public_life(
         };
         painter.circle_filled(
             pos,
-            radius * (0.82 + pulse * 0.18),
-            Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), 28),
+            radius * 0.55,
+            Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), 46),
         );
         painter.circle_stroke(
             pos,
             radius,
             Stroke::new(
-                (zoom * 0.10).clamp(0.8, 2.2),
-                Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), 180),
+                1.1,
+                Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), 120),
             ),
         );
         if zoom >= 3.0 {
@@ -7130,11 +7129,14 @@ fn draw_selected_vision(
     }
     let origin = Pos2::new(body.center().x, body.top() + body.height() * 0.34);
     let base = beings.angle[i];
-    let max_tiles = beings.genome[i].sensor_range.clamp(4.0, 14.0);
+    // The sense range can be 14 tiles, which at close zoom produced 400 px
+    // "laser" lines across the field. Clamp the *visualisation* to a short
+    // local glance; the simulation still senses the full range.
+    let max_tiles = beings.genome[i].sensor_range.clamp(3.0, 6.0);
     let step = 0.35_f32;
     let steps = (max_tiles / step).ceil() as usize;
     let clipped = painter.with_clip_rect(view_rect);
-    for ray in 0..5 {
+    for ray in 0..3 {
         let angle = base + (ray as f32 - 2.0) * 0.26;
         let dx = angle.cos();
         let dy = angle.sin();
@@ -7172,13 +7174,13 @@ fn draw_selected_vision(
             [origin, end],
             Stroke::new(
                 1.0,
-                Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 165),
+                Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 95),
             ),
         );
         clipped.circle_filled(
             end,
-            (zoom * 0.055).clamp(1.4, 3.0),
-            Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 220),
+            (zoom * 0.05).clamp(1.2, 2.6),
+            Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 150),
         );
     }
 }
@@ -7731,14 +7733,9 @@ pub fn draw_humanoids(
                 ring,
                 Stroke::new(2.0, Color32::WHITE),
             ));
-            if show_signals_and_vision {
-                let sr_px = beings.genome[i].sensor_range * zoom;
-                painter.circle_stroke(
-                    pos,
-                    sr_px,
-                    Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 230, 120, 70)),
-                );
-            }
+            // The selected citizen's full sensor radius used to be drawn as a
+            // multi-tile circle around the sprite, which looked like an aura
+            // or a duelling ring. The rays below already show what it senses.
         }
     }
     AGENT_SCRATCH.with(|s| *s.borrow_mut() = order);
