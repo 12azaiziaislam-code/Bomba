@@ -369,7 +369,8 @@ Villages trade through caravans and markets, hold food/wood/ore/goods stocks, an
 for construction. Fields have crops, growth stages, soil nutrients, moisture and pests; herds
 produce milk, meat, wool, eggs and hides; barns store grain that can spoil. Roads, water, sewer,
 power and telecom networks are physical graphs: a broken or unmaintained link reduces service
-immediately rather than acting as a global unlock.
+immediately rather than acting as a global unlock. Streets, frontage, era paving and the derived
+power grid are described in detail in [CITIES.md](CITIES.md).
 
 ### Knowledge, media and espionage
 

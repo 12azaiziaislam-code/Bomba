@@ -76,6 +76,8 @@ mod perf_gate;
 mod perf_probe;
 #[cfg(test)]
 mod scenario_checks;
+#[cfg(test)]
+mod city_plan;
 
 use beings::BeingsWorld;
 use civilization::CivilizationSystem;

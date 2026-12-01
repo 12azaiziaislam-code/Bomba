@@ -8308,6 +8308,26 @@ fn hue_rgb(hue: f32) -> [u8; 3] {
     [(r * 240.0) as u8, (g * 240.0) as u8, (b * 240.0) as u8]
 }
 
+/// Test-only access to the real placement pipeline.
+///
+/// The integration-style city tests live in [`crate::sim::city_plan`] and must
+/// exercise the same `find_build_spot` path gameplay uses (street plots,
+/// setbacks, spacing and road protection). Keeping the wrapper here avoids
+/// widening the production API just for tests.
+#[cfg(test)]
+pub(crate) mod city_harness {
+    use super::*;
+
+    pub(crate) fn find_build_spot(
+        planet: &Planet,
+        tribe: &Tribe,
+        kind: BuildingKind,
+        rng: &mut StdRng,
+    ) -> Option<(TileRect, Orientation)> {
+        super::find_build_spot(planet, tribe, kind, rng)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
