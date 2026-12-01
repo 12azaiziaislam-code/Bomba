@@ -57,6 +57,11 @@ pub enum MapOverlay {
 /// scuffed ground and must not be painted.
 pub const ROAD_TILE_MIN: u8 = 24;
 
+/// Bounded paving budget: how many road tiles one settlement may repave in a
+/// single tick. Paving a large town therefore takes several ticks instead of
+/// one unbounded sweep, and the cost never scales with territory area.
+pub const SETTLEMENT_PAVING_PER_TICK: usize = 64;
+
 /// Warm ambient lift applied to shadowed ground at night. Applying the same
 /// multiplier to every channel made dusk a cold blue-green wash; lifting red
 /// most and blue least keeps the night readable and neutral-warm while still
@@ -106,15 +111,55 @@ impl RoadSurface {
         }
     }
 
-    /// Surface a tribe of `era` naturally builds for ordinary roads.
-    pub fn from_era(era: crate::sim::tech::TechEra) -> Self {
+    /// Surface a settlement rebuilds its streets to once it reaches `era`.
+    ///
+    /// This is the single era gate for paving: newly built roads
+    /// ([`Self::from_era`]) and existing settlement streets
+    /// ([`Planet::upgrade_settlement_road_surfaces`]) both read it, so the map
+    /// never shows a paved link beside a dirt main street in the same town.
+    ///
+    /// * Stone & Fire: bare footpaths only (`Trail`);
+    /// * Agriculture: cleared dirt lanes (`Dirt`);
+    /// * Medicine: wheeled cart ruts (`Cart`);
+    /// * Metallurgy: first masonry/cobble (`Paved`); this is the same gate
+    ///   that promotes a dirt road link to a paved one;
+    /// * Writing & Schools: still cobbled (`Paved`);
+    /// * Engineering: industrial asphalt (`Asphalt`);
+    /// * Computing / Aerospace: keep asphalt, never downgraded.
+    pub fn settlement_target(era: crate::sim::tech::TechEra) -> Self {
         use crate::sim::tech::TechEra;
         match era {
             TechEra::StoneAndFire => RoadSurface::Trail,
             TechEra::Agriculture => RoadSurface::Dirt,
-            TechEra::Medicine | TechEra::Metallurgy => RoadSurface::Cart,
-            TechEra::WritingAndSchools | TechEra::Engineering => RoadSurface::Paved,
-            TechEra::Computing | TechEra::Aerospace => RoadSurface::Asphalt,
+            TechEra::Medicine => RoadSurface::Cart,
+            TechEra::Metallurgy | TechEra::WritingAndSchools => RoadSurface::Paved,
+            TechEra::Engineering | TechEra::Computing | TechEra::Aerospace => RoadSurface::Asphalt,
+        }
+    }
+
+    /// Surface a tribe of `era` naturally builds for ordinary roads.
+    pub fn from_era(era: crate::sim::tech::TechEra) -> Self {
+        Self::settlement_target(era)
+    }
+
+    /// One bounded paving step toward `target`.
+    ///
+    /// Primitive surfaces climb one class at a time, so a footpath becomes a
+    /// dirt lane, then a cart track, then cobble instead of jumping straight
+    /// to stone. A surface already at or above the target is returned
+    /// unchanged: paving never downgrades a better road, and a rail bed is
+    /// never stripped by an ordinary street pass.
+    pub fn upgraded_toward(self, target: RoadSurface) -> Self {
+        if self >= target {
+            return self;
+        }
+        match self {
+            RoadSurface::Trail => RoadSurface::Dirt,
+            RoadSurface::Dirt => RoadSurface::Cart,
+            RoadSurface::Cart => RoadSurface::Paved,
+            RoadSurface::Paved => RoadSurface::Asphalt,
+            // Railway sorts above every paved class; a street pass leaves it.
+            RoadSurface::Asphalt | RoadSurface::Railway => self,
         }
     }
 
@@ -1480,6 +1525,75 @@ impl Planet {
             }
         }
         report
+    }
+
+    /// Upgrade existing settlement roads one class toward `target`.
+    ///
+    /// Only tiles that are already roads (`road >= ROAD_TILE_MIN`) are
+    /// touched: this pass paves the village, it never cuts new streets. Water,
+    /// rivers and building footprints are skipped, so a house is never paved
+    /// over. At most `max_upgrades` tiles are rewritten per call, scanned in
+    /// fixed row-major order, which keeps the work per tick bounded and makes
+    /// repeated ticks idempotent once the disc has reached `target`.
+    ///
+    /// The pass is a pure function of (tile state, target): it uses no RNG and
+    /// is limited to a disc around the calling settlement, so it is
+    /// deterministic across save/load and never paves another tribe's roads
+    /// outside this settlement's own ground.
+    pub fn upgrade_settlement_road_surfaces(
+        &mut self,
+        cx: f32,
+        cy: f32,
+        radius: f32,
+        target: RoadSurface,
+        max_upgrades: usize,
+    ) -> u32 {
+        if matches!(target, RoadSurface::Trail) || max_upgrades == 0 || radius <= 0.0 {
+            return 0;
+        }
+        let r = radius.ceil().clamp(0.0, 96.0) as i32;
+        let cxi = cx.floor() as i32;
+        let cyi = cy.floor() as i32;
+        let mut upgraded = 0u32;
+        for dy in -r..=r {
+            let ty = cyi + dy;
+            if ty < 1 || ty >= GRID_H as i32 - 1 {
+                continue;
+            }
+            let row = ty as usize * GRID_W;
+            for dx in -r..=r {
+                if dx * dx + dy * dy > r * r {
+                    continue;
+                }
+                let tx = Self::wrap_x(cxi + dx);
+                let idx = row + tx;
+                if self.road[idx] < ROAD_TILE_MIN
+                    || self.building_id[idx] != 0
+                    || self.biome[idx].is_water()
+                    || self.river[idx]
+                {
+                    continue;
+                }
+                let current = RoadSurface::from_u8(self.road_surface[idx]);
+                let next = current.upgraded_toward(target);
+                if next == current {
+                    continue;
+                }
+                self.road_surface[idx] = next as u8;
+                // Keep the wear byte consistent with the new class so the
+                // pavement keeps its strength and stays above the visible-road
+                // threshold after a trail is upgraded to stone.
+                if self.road[idx] < next.strength() {
+                    self.road[idx] = next.strength();
+                }
+                self.mark_chunk_dirty_at(tx as f32 + 0.5, ty as f32 + 0.5);
+                upgraded += 1;
+                if upgraded as usize >= max_upgrades {
+                    return upgraded;
+                }
+            }
+        }
+        upgraded
     }
 
     #[inline]
@@ -4090,6 +4204,285 @@ mod road_art_tests {
         assert!(
             stone_like > 200,
             "paved road lacks stone texture (stone_like={stone_like}, region_road={region_road})"
+        );
+    }
+}
+
+#[cfg(test)]
+mod road_era_tests {
+    use super::*;
+    use crate::sim::tech::TechEra;
+
+    /// A real main-street tile near the settlement centre. The painted road
+    /// meanders, so tests must not assume the exact centre tile is paved.
+    fn main_street_tile(planet: &Planet, cx: i32, cy: i32) -> usize {
+        let mut best = None;
+        for y in cy - 6..=cy + 6 {
+            for x in cx - 6..=cx + 6 {
+                let idx = y as usize * GRID_W + x as usize;
+                if planet.road[idx] >= ROAD_TILE_MIN && planet.building_id[idx] == 0 {
+                    best = Some(idx);
+                }
+            }
+        }
+        best.expect("no road tile near the settlement centre")
+    }
+
+    /// The paving gates are a deliberate, documented ladder: footpath at
+    /// Stone & Fire, dirt at Agriculture, cart ruts at Medicine, masonry at
+    /// Metallurgy and asphalt once engineering is industrial. New roads use
+    /// the same gate, so a settlement never mixes eras by accident.
+    #[test]
+    fn settlement_target_follows_era_thresholds() {
+        assert_eq!(
+            RoadSurface::settlement_target(TechEra::StoneAndFire),
+            RoadSurface::Trail
+        );
+        assert_eq!(
+            RoadSurface::settlement_target(TechEra::Agriculture),
+            RoadSurface::Dirt
+        );
+        assert_eq!(
+            RoadSurface::settlement_target(TechEra::Medicine),
+            RoadSurface::Cart
+        );
+        assert_eq!(
+            RoadSurface::settlement_target(TechEra::Metallurgy),
+            RoadSurface::Paved
+        );
+        assert_eq!(
+            RoadSurface::settlement_target(TechEra::WritingAndSchools),
+            RoadSurface::Paved
+        );
+        assert_eq!(
+            RoadSurface::settlement_target(TechEra::Engineering),
+            RoadSurface::Asphalt
+        );
+        assert_eq!(
+            RoadSurface::settlement_target(TechEra::Computing),
+            RoadSurface::Asphalt
+        );
+        assert_eq!(
+            RoadSurface::settlement_target(TechEra::Aerospace),
+            RoadSurface::Asphalt
+        );
+        // Road building reads the same ladder.
+        for era in [
+            TechEra::StoneAndFire,
+            TechEra::Agriculture,
+            TechEra::Medicine,
+            TechEra::Metallurgy,
+            TechEra::WritingAndSchools,
+            TechEra::Engineering,
+            TechEra::Computing,
+            TechEra::Aerospace,
+        ] {
+            assert_eq!(
+                RoadSurface::from_era(era),
+                RoadSurface::settlement_target(era)
+            );
+        }
+    }
+
+    /// Every step climbs exactly one class and no target can ever downgrade a
+    /// road, including a rail bed and a lower-era neighbour's target.
+    #[test]
+    fn paving_steps_up_one_class_and_never_downgrades() {
+        assert_eq!(
+            RoadSurface::Trail.upgraded_toward(RoadSurface::Paved),
+            RoadSurface::Dirt
+        );
+        assert_eq!(
+            RoadSurface::Dirt.upgraded_toward(RoadSurface::Paved),
+            RoadSurface::Cart
+        );
+        assert_eq!(
+            RoadSurface::Cart.upgraded_toward(RoadSurface::Paved),
+            RoadSurface::Paved
+        );
+        assert_eq!(
+            RoadSurface::Paved.upgraded_toward(RoadSurface::Asphalt),
+            RoadSurface::Asphalt
+        );
+        for current in RoadSurface::ALL {
+            // Settlements never target a rail bed; rails have their own path.
+            for target in RoadSurface::ALL
+                .into_iter()
+                .filter(|t| *t != RoadSurface::Railway)
+            {
+                let next = current.upgraded_toward(target);
+                if current >= target {
+                    assert_eq!(next, current, "{current:?} moved toward {target:?}");
+                } else {
+                    assert!(next > current, "{current:?} stalled toward {target:?}");
+                    assert!(next <= target, "{current:?} overshot {target:?}");
+                }
+            }
+        }
+        // A rail bed outranks every paved class and is left alone.
+        assert_eq!(
+            RoadSurface::Railway.upgraded_toward(RoadSurface::Asphalt),
+            RoadSurface::Railway
+        );
+    }
+
+    /// Two identical settlements produce identical pavement, and once a
+    /// district has reached its target a repeated tick rewrites nothing.
+    #[test]
+    fn settlement_paving_is_deterministic_and_idempotent() {
+        let mut a = Planet::flat_test();
+        let mut b = Planet::flat_test();
+        for planet in [&mut a, &mut b] {
+            planet.paint_road(95.0, 320.0, 145.0, 320.0, RoadSurface::Trail);
+        }
+        let first = a.upgrade_settlement_road_surfaces(
+            120.0,
+            320.0,
+            30.0,
+            RoadSurface::Paved,
+            SETTLEMENT_PAVING_PER_TICK,
+        );
+        let same = b.upgrade_settlement_road_surfaces(
+            120.0,
+            320.0,
+            30.0,
+            RoadSurface::Paved,
+            SETTLEMENT_PAVING_PER_TICK,
+        );
+        assert!(first > 0, "no road tile was paved");
+        assert_eq!(first, same, "same state produced a different tile count");
+        assert_eq!(a.road_surface, b.road_surface, "paving is not deterministic");
+
+        // Run to convergence, then assert the tick is a no-op.
+        for _ in 0..16 {
+            a.upgrade_settlement_road_surfaces(
+                120.0,
+                320.0,
+                30.0,
+                RoadSurface::Paved,
+                SETTLEMENT_PAVING_PER_TICK,
+            );
+        }
+        let converged = a.upgrade_settlement_road_surfaces(
+            120.0,
+            320.0,
+            30.0,
+            RoadSurface::Paved,
+            SETTLEMENT_PAVING_PER_TICK,
+        );
+        assert_eq!(converged, 0, "converged settlement still rewrote tiles");
+    }
+
+    /// A synthetic settlement's main street walks the whole ladder as the
+    /// tribe advances, stops at cobble in Metallurgy, and leaves roads outside
+    /// its own disc untouched.
+    #[test]
+    fn synthetic_settlement_main_road_reaches_paved() {
+        let mut planet = Planet::flat_test();
+        planet.paint_road(100.0, 320.0, 140.0, 320.0, RoadSurface::Trail);
+        let centre = main_street_tile(&planet, 120, 320);
+        assert_eq!(planet.road_surface[centre], RoadSurface::Trail as u8);
+
+        // A road far outside this settlement must keep its primitive surface.
+        let far = planet.idx_at(700.0, 320.0);
+        planet.road[far] = RoadSurface::Trail.strength();
+        planet.road_surface[far] = RoadSurface::Trail as u8;
+
+        let pave = |planet: &mut Planet, era: TechEra| {
+            for _ in 0..4 {
+                planet.upgrade_settlement_road_surfaces(
+                    120.0,
+                    320.0,
+                    30.0,
+                    RoadSurface::settlement_target(era),
+                    SETTLEMENT_PAVING_PER_TICK * 4,
+                );
+            }
+        };
+
+        pave(&mut planet, TechEra::Agriculture);
+        assert_eq!(
+            planet.road_surface[centre],
+            RoadSurface::Dirt as u8,
+            "Agriculture should clear the footpath to dirt"
+        );
+
+        pave(&mut planet, TechEra::Medicine);
+        assert_eq!(
+            planet.road_surface[centre],
+            RoadSurface::Cart as u8,
+            "Medicine should rut the lane into a cart track"
+        );
+
+        pave(&mut planet, TechEra::Metallurgy);
+        assert_eq!(
+            planet.road_surface[centre],
+            RoadSurface::Paved as u8,
+            "Metallurgy should pave the main street in stone"
+        );
+        assert!(
+            planet.road[centre] >= RoadSurface::Paved.strength(),
+            "paved street kept primitive wear ({})",
+            planet.road[centre]
+        );
+
+        // An older neighbour's pass cannot strip the stone.
+        planet.upgrade_settlement_road_surfaces(
+            120.0,
+            320.0,
+            30.0,
+            RoadSurface::Dirt,
+            SETTLEMENT_PAVING_PER_TICK,
+        );
+        assert_eq!(planet.road_surface[centre], RoadSurface::Paved as u8);
+
+        // Asphalt arrives with the industrial era.
+        pave(&mut planet, TechEra::Engineering);
+        assert_eq!(
+            planet.road_surface[centre],
+            RoadSurface::Asphalt as u8,
+            "Engineering should surface the main street in asphalt"
+        );
+
+        assert_eq!(
+            planet.road_surface[far], RoadSurface::Trail as u8,
+            "a road outside the settlement disc was upgraded"
+        );
+    }
+
+    /// The pass never paves water, rivers or a building footprint.
+    #[test]
+    fn settlement_paving_skips_water_and_buildings() {
+        let mut planet = Planet::flat_test();
+        planet.paint_road(95.0, 320.0, 145.0, 320.0, RoadSurface::Trail);
+        let centre = planet.idx_at(120.0, 320.0);
+        planet.road[centre] = RoadSurface::Trail.strength();
+        planet.biome[centre] = Biome::ShallowWater;
+        let river = planet.idx_at(121.0, 321.0);
+        planet.road[river] = RoadSurface::Trail.strength();
+        planet.river[river] = true;
+        let house = planet.idx_at(119.0, 320.0);
+        planet.road[house] = RoadSurface::Trail.strength();
+        planet.building_id[house] = 7;
+
+        for _ in 0..4 {
+            planet.upgrade_settlement_road_surfaces(
+                120.0,
+                320.0,
+                30.0,
+                RoadSurface::Paved,
+                SETTLEMENT_PAVING_PER_TICK * 4,
+            );
+        }
+        assert_eq!(
+            planet.road_surface[centre],
+            RoadSurface::Trail as u8,
+            "paving wrote onto water"
+        );
+        assert_eq!(
+            planet.road_surface[house],
+            RoadSurface::Trail as u8,
+            "paving wrote onto a building footprint"
         );
     }
 }

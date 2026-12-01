@@ -12487,6 +12487,41 @@ mod tests {
         let _ = std::fs::remove_file(&path);
     }
 
+    /// A v7 file predates the road-surface layer. Loading it must derive a
+    /// conservative surface from road wear rather than failing or flattening
+    /// every road to a footpath.
+    #[test]
+    fn v7_save_derives_road_surfaces_from_wear() {
+        use crate::sim::planet::RoadSurface;
+
+        let path = temp_path("legacy_v7_roads");
+        let mut sim = sample_sim();
+        let paved = sim.planet.idx_at(120.0, 220.0);
+        sim.planet.road[paved] = 200;
+        let cart = sim.planet.idx_at(124.0, 220.0);
+        sim.planet.road[cart] = 120;
+        let dirt = sim.planet.idx_at(128.0, 220.0);
+        sim.planet.road[dirt] = 60;
+        let trail = sim.planet.idx_at(132.0, 220.0);
+        sim.planet.road[trail] = 12;
+        write_world(&path, &sim, 7).expect("save v7 world");
+
+        let mut loaded = Simulation::new_fresh(sim.seed);
+        load_world(&path, &mut loaded).expect("load v7 world");
+        assert_eq!(loaded.planet.road[paved], 200);
+        assert_eq!(
+            loaded.planet.road_surface[paved],
+            RoadSurface::Paved as u8
+        );
+        assert_eq!(loaded.planet.road_surface[cart], RoadSurface::Cart as u8);
+        assert_eq!(loaded.planet.road_surface[dirt], RoadSurface::Dirt as u8);
+        assert_eq!(
+            loaded.planet.road_surface[trail],
+            RoadSurface::Trail as u8
+        );
+        let _ = std::fs::remove_file(&path);
+    }
+
     #[test]
     fn v2_files_load_and_migrate_new_systems() {
         let path = temp_path("legacy_v2");
