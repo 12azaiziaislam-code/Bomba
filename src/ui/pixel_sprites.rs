@@ -6136,7 +6136,8 @@ fn draw_barn(c: &mut PixelCanvas, x: i32, y: i32, w: i32, h: i32, pal: &Building
     // Big braced doors with pale trim.
     c.fill_rect(x + 2, y + 8, w - 4, h - 8, pal.wood_dark);
     c.fill_rect(x + 3, y + 9, w - 6, h - 10, pal.wood);
-    let trim = mix(pal.wall_light, rgba(250, 246, 232), 0.45);
+    // Dark timber bracing, not a bright white X painted over the door.
+    let trim = mix(pal.wood, pal.wall_light, 0.24);
     c.fill_rect(x + 3, y + 9, w - 6, 1, trim);
     for k in 0..(w - 7).max(1) {
         c.set(x + 3 + k, y + 9 + k.min(h - 11), trim);
@@ -10314,12 +10315,20 @@ fn draw_farm_archetype(
     seed: u32,
 ) {
     // Shared crop bed. Architecture is layered on top, but a strip of rows
-    // always stays visible so every farm variant reads as worked land.
-    c.fill_rect(3, 4, 22, 21, shade(pal.soil, 0.78));
-    c.fill_rect(4, 5, 20, 19, pal.soil);
+    // always stays visible so every farm variant reads as worked land. The
+    // bed is inset and its corners are cut, so it reads as soil in a field
+    // rather than a solid wooden crate filling the whole cell.
+    c.fill_rect(4, 5, 20, 19, shade(pal.soil, 0.78));
+    c.fill_rect(5, 6, 18, 17, pal.soil);
+    for (x, y) in [(4, 5), (23, 5), (4, 23), (23, 23)] {
+        c.set(x, y, [0, 0, 0, 0]);
+    }
     for row in 0..6 {
-        let y = 6 + row * 3;
-        c.fill_rect(5, y + 1, 18, 1, shade(pal.soil, 0.62));
+        let y = 7 + row * 3;
+        // Alternate rows are a little shorter and offset: real furrows are
+        // not a stack of identical full-width slats.
+        let inset = (row % 2) as i32;
+        c.fill_rect(6 + inset, y + 1, 16 - inset * 2, 1, shade(pal.soil, 0.58));
         let crop = match (wealth, row % 3) {
             (WealthTier::Humble, _) => pal.crop_b,
             (WealthTier::Comfortable, 0) | (WealthTier::Comfortable, 2) => pal.crop_a,
@@ -10328,8 +10337,8 @@ fn draw_farm_archetype(
             (WealthTier::Wealthy, 1) => pal.crop_b,
             (WealthTier::Wealthy, _) => pal.crop_a,
         };
-        c.fill_rect(5, y, 18, 2, crop);
-        for gx in (5..22).step_by(3) {
+        c.fill_rect(6 + inset, y, 15 - inset * 2, 2, crop);
+        for gx in (6 + inset..20 - inset).step_by(3) {
             c.set(gx, y, shade(crop, 1.18));
             if wealth >= WealthTier::Comfortable && (gx + row) % 5 == 0 {
                 c.set(gx + 1, y + 1, pal.trim);
@@ -10339,13 +10348,17 @@ fn draw_farm_archetype(
 
     match arch {
         FarmArchetype::OpenField => {
-            // Fence, scarecrow and a windpump.
-            for x in (3..26).step_by(4) {
-                c.fill_rect(x, 3, 1, 4, pal.wood_dark);
-                c.fill_rect(x, 23, 1, 3, pal.wood_dark);
+            // Low split-rail fence with a clear front entrance. The old tall
+            // dark posts read as black castle crenellations around a crate.
+            for x in (4..25).step_by(5) {
+                c.fill_rect(x, 4, 1, 3, pal.wood);
+                if x < 10 || x > 13 {
+                    c.fill_rect(x, 22, 1, 2, pal.wood);
+                }
             }
-            c.fill_rect(3, 4, 22, 1, pal.wood);
-            c.fill_rect(3, 24, 22, 1, pal.wood);
+            c.fill_rect(4, 5, 21, 1, shade(pal.wood, 1.12));
+            c.fill_rect(4, 23, 6, 1, shade(pal.wood, 1.12));
+            c.fill_rect(14, 23, 11, 1, shade(pal.wood, 1.12));
             c.fill_rect(8, 8, 1, 6, pal.wood_dark);
             c.fill_rect(6, 9, 6, 1, pal.wood);
             c.set(6, 8, pal.wood_dark);

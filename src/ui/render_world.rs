@@ -4023,8 +4023,22 @@ fn draw_volume_banner(
         ],
         Stroke::new(1.0, rgb_color(volume.style.door)),
     );
-    painter.rect_filled(banner, 0.0, faction);
-    2
+    // Pennant, not a floating cyan bar: a triangle tied to the pole.
+    painter.add(egui::Shape::convex_polygon(
+        vec![
+            Pos2::new(banner.left(), banner.top()),
+            Pos2::new(banner.right(), banner.top() + banner.height() * 0.22),
+            Pos2::new(banner.left(), banner.bottom()),
+        ],
+        faction,
+        Stroke::NONE,
+    ));
+    painter.circle_filled(
+        Pos2::new(pole_x, banner.top() - 1.5),
+        1.1,
+        Color32::from_rgb(214, 190, 120),
+    );
+    3
 }
 
 fn draw_chimney_smoke(
@@ -4348,9 +4362,16 @@ fn draw_flat_facade_identity(
             );
             painter.rect_filled(door, 0.0, Color32::from_rgb(62, 40, 24));
             draws += 1;
-            painter.line_segment([door.left_top(), door.right_bottom()], Stroke::new(1.0, Color32::from_rgb(238, 232, 214)));
+            // Wooden braces, not a bright white X that read as a marker.
+            painter.line_segment(
+                [door.left_top(), door.right_bottom()],
+                Stroke::new(1.0, Color32::from_rgb(122, 86, 52)),
+            );
             draws += 1;
-            painter.line_segment([door.left_bottom(), door.right_top()], Stroke::new(1.0, Color32::from_rgb(238, 232, 214)));
+            painter.line_segment(
+                [door.left_bottom(), door.right_top()],
+                Stroke::new(1.0, Color32::from_rgb(122, 86, 52)),
+            );
             draws += 1;
             let hay = Rect::from_min_size(
                 Pos2::new(door.left() - w * 0.13, door.bottom() - h * 0.08),
@@ -4944,14 +4965,17 @@ fn draw_building(
                     Color32::from_rgb(74, 62, 48),
                 ),
             );
-            painter.rect_filled(
-                Rect::from_min_size(
+            let flag_w = b_rect.width() * 0.22;
+            let flag_h = b_rect.height() * 0.10;
+            painter.add(egui::Shape::convex_polygon(
+                vec![
                     pole + Vec2::new(0.0, 1.0),
-                    Vec2::new(b_rect.width() * 0.22, b_rect.height() * 0.10),
-                ),
-                0.0,
+                    pole + Vec2::new(flag_w, 1.0 + flag_h * 0.22),
+                    pole + Vec2::new(0.0, 1.0 + flag_h),
+                ],
                 faction,
-            );
+                Stroke::NONE,
+            ));
         }
     }
 
