@@ -1,3 +1,4 @@
+use crate::sim::road_art::{self, EdgeTexel, RoadPlacement, StreetCross};
 use rayon::prelude::*;
 use std::f32::consts::{PI, TAU};
 
@@ -2076,12 +2077,149 @@ impl Planet {
         ]
     }
 
+    /// Number of same-class road tiles on the straight cross-section at
+    /// `(x, y)`, up to [`road_art::MAX_CROSS_SCAN`] to each side.
+    ///
+    /// Only the same pavement class counts, so a dirt lane joining a cobbled
+    /// avenue does not widen the avenue's cross-section. The scan is hard
+    /// bounded: a plaza or a very wide road cannot turn this into an O(width)
+    /// render.
+    fn road_span_across(
+        &self,
+        x: usize,
+        y: usize,
+        vertical: bool,
+        surface: RoadSurface,
+    ) -> (usize, usize) {
+        let mut lo = 0usize;
+        while lo < road_art::MAX_CROSS_SCAN {
+            let d = lo as i32 + 1;
+            let (nx, ny) = if vertical {
+                (Self::wrap_x(x as i32 - d), y)
+            } else {
+                (x, Self::clamp_y(y as i32 - d))
+            };
+            let idx = ny * GRID_W + nx;
+            if self.road[idx] >= ROAD_TILE_MIN
+                && RoadSurface::from_u8(self.road_surface[idx]) == surface
+            {
+                lo += 1;
+            } else {
+                break;
+            }
+        }
+        let mut hi = 0usize;
+        while hi < road_art::MAX_CROSS_SCAN {
+            let d = hi as i32 + 1;
+            let (nx, ny) = if vertical {
+                (Self::wrap_x(x as i32 + d), y)
+            } else {
+                (x, Self::clamp_y(y as i32 + d))
+            };
+            let idx = ny * GRID_W + nx;
+            if self.road[idx] >= ROAD_TILE_MIN
+                && RoadSurface::from_u8(self.road_surface[idx]) == surface
+            {
+                hi += 1;
+            } else {
+                break;
+            }
+        }
+        (lo, hi)
+    }
+
+    /// Cross-section of the street through a road tile, or `None` on a turn,
+    /// cap or isolated dab where there is no through traffic.
+    fn street_cross_at(
+        &self,
+        x: usize,
+        y: usize,
+        art: crate::sim::terrain_autotile::RoadTile,
+        surface: RoadSurface,
+    ) -> Option<StreetCross> {
+        use crate::sim::terrain_autotile::{SIDE_E, SIDE_N, SIDE_S, SIDE_W};
+        let up = art.connects(SIDE_N);
+        let down = art.connects(SIDE_S);
+        let left = art.connects(SIDE_W);
+        let right = art.connects(SIDE_E);
+        let v_through = up && down;
+        let h_through = left && right;
+        if !v_through && !h_through {
+            return None;
+        }
+        let vspan = if v_through {
+            Some(self.road_span_across(x, y, true, surface))
+        } else {
+            None
+        };
+        let hspan = if h_through {
+            Some(self.road_span_across(x, y, false, surface))
+        } else {
+            None
+        };
+        let (vertical, (lo, hi)) = match (vspan, hspan) {
+            (Some(v), Some(h)) => {
+                if v.0 + v.1 >= h.0 + h.1 {
+                    (true, v)
+                } else {
+                    (false, h)
+                }
+            }
+            (Some(v), None) => (true, v),
+            (None, Some(h)) => (false, h),
+            (None, None) => return None,
+        };
+        let width = (lo + hi + 1) as f32;
+        let first = if vertical {
+            x as f32 - lo as f32
+        } else {
+            y as f32 - lo as f32
+        };
+        Some(StreetCross {
+            first,
+            width,
+            vertical,
+            // The current tile is the low/high edge when the scan stops
+            // immediately, i.e. no same-class road lies farther out.
+            edge_lo: lo == 0,
+            edge_hi: hi == 0,
+        })
+    }
+
+    /// Count paved tiles among eight compass probes at `radius`. Used to tell
+    /// an open central square from a wide straight avenue without storing a
+    /// plaza flag: 16 bounded lookups per paved tile.
+    fn road_ring_coverage(&self, x: usize, y: usize, radius: i32) -> u8 {
+        const RING: [(i32, i32); 8] = [
+            (1, 0),
+            (-1, 0),
+            (0, 1),
+            (0, -1),
+            (1, 1),
+            (1, -1),
+            (-1, 1),
+            (-1, -1),
+        ];
+        let mut paved = 0u8;
+        for (dx, dy) in RING {
+            let nx = Self::wrap_x(x as i32 + dx * radius);
+            let ny = Self::clamp_y(y as i32 + dy * radius);
+            if self.road[ny * GRID_W + nx] >= ROAD_TILE_MIN {
+                paved += 1;
+            }
+        }
+        paved
+    }
+
     /// One sub-pixel of road surface. `terrain` is the already-shaded biome
     /// colour underneath, so the road is composited into the terrain instead
     /// of replacing it with a flat brown stripe.
     ///
-    /// The result is a deterministic function of the tile, sub-pixel and road
-    /// class: no RNG state is touched, so re-rendering the texture is stable.
+    /// The result is a deterministic function of the tile, sub-pixel, road
+    /// class and street cross-section: no RNG state is touched, so re-rendering
+    /// the texture is stable. Stone/slab/asphalt patterns are evaluated in
+    /// world texel space, which keeps seams continuous across tiles instead of
+    /// drawing one little square per tile.
     fn road_pixel(
         &self,
         idx: usize,
@@ -2091,15 +2229,19 @@ impl Planet {
         sy: usize,
         terrain: [u8; 3],
         art: crate::sim::terrain_autotile::RoadTile,
+        cross: Option<StreetCross>,
+        place: RoadPlacement,
     ) -> [u8; 3] {
         let val = self.road[idx];
         let surface = RoadSurface::from_u8(self.road_surface[idx]);
         let firm = ((val.saturating_sub(ROAD_TILE_MIN)) as f32 / 200.0).clamp(0.0, 1.0);
         let seed = 0x51A7_9E37 ^ (surface as u64).wrapping_mul(0xBF58_476D);
+        let tex_x = (x * 2 + sx) as i32;
+        let tex_y = (y * 2 + sy) as i32;
 
         // Two independent deterministic hashes: one for material speckle, one
         // for grass fringe / pebbles.
-        let h = hash3(x as i32 * 2 + sx as i32, y as i32 * 2 + sy as i32, surface as i32, seed);
+        let h = hash3(tex_x, tex_y, surface as i32, seed);
         let h2 = hash3(x as i32, y as i32, surface as i32 * 3 + 1, seed ^ 0xA53);
 
         // Derived road autotile, sampled once per tile by the caller so the
@@ -2125,10 +2267,9 @@ impl Planet {
         let corner_fill = art.has_corner(corner);
         let corner_round = art.has_outer(corner);
 
-        // Base material palettes: (body, lit grain, shadow grain).
-        let (body, lit, shadow): ([u8; 3], [u8; 3], [u8; 3]) = surface.palette();
-
-        let mut rgb = body;
+        let pal = road_art::palette(surface);
+        let edge_role = road_edge_role(surface, cross, up, down, left, right, sx, sy);
+        let mut rgb = pal.body;
         let mut mix = match surface {
             RoadSurface::Trail => 0.68 + 0.18 * h,
             RoadSurface::Dirt => 0.84 + 0.10 * h,
@@ -2152,13 +2293,26 @@ impl Planet {
         }
 
         // Ragged edge: blend harder into the terrain and let grass tufts
-        // survive at the verge so the path does not end on a ruler line.
+        // survive at the verge so the path does not end on a ruler line. A
+        // kerb texel keeps most of its opacity so the stone edge still reads.
         if !interior {
             mix *= 0.94 - 0.10 * h;
             if h2 < 0.20 {
-                mix *= 0.62;
+                mix *= if edge_role == EdgeTexel::Kerb {
+                    0.82
+                } else {
+                    0.62
+                };
             }
         }
+        if edge_role == EdgeTexel::Kerb {
+            mix = mix.max(0.80);
+        }
+
+        // Lateral position inside the real street. Ruts and worn bands follow
+        // the pavement's actual width instead of one fixed tile column.
+        let lane_t = cross.map(|c| c.t(if c.vertical { x } else { y }, sx, sy));
+        let centre = lane_t.map(|t| (1.0 - (2.0 * t - 1.0).abs()).clamp(0.0, 1.0));
 
         match surface {
             RoadSurface::Trail => {
@@ -2167,9 +2321,9 @@ impl Planet {
                     rgb = terrain;
                     mix *= 0.60;
                 } else if h < 0.20 {
-                    rgb = shadow;
+                    rgb = pal.shadow;
                 } else if h > 0.93 {
-                    rgb = lit;
+                    rgb = pal.lit;
                 }
                 if !interior && h2 > 0.80 {
                     // Grass fringe blends one sub-pixel into the biome green.
@@ -2183,85 +2337,164 @@ impl Planet {
                 }
                 // Scattered pebbles / hoof grit.
                 if h2 > 0.92 {
-                    rgb = lit;
+                    rgb = pal.lit;
                 }
-                // A worn, darker centre line where feet fall.
-                if interior && ((vert && sx == 0) || (horiz && sy == 0)) {
-                    rgb = shadow;
+                // A worn, darker footfall line down the middle.
+                if let Some(c) = centre {
+                    if c > 0.55 {
+                        rgb = road_art::blend(rgb, pal.shadow, (c - 0.55) * 0.55);
+                    }
+                } else if interior && ((vert && sx == 0) || (horiz && sy == 0)) {
+                    rgb = pal.shadow;
                 }
             }
             RoadSurface::Dirt => {
                 if h > 0.94 {
-                    rgb = lit;
+                    rgb = pal.lit;
                 } else if h < 0.07 {
-                    rgb = shadow;
+                    rgb = pal.shadow;
                 }
-                // A faint worn centre line where feet and hooves fall.
-                if interior && ((vert && sx == 0) || (horiz && sy == 0)) {
-                    rgb = shadow;
+                if let (Some(t), Some(c), Some(span)) = (lane_t, centre, cross) {
+                    // Compacted, lighter crown between two soft wheel ruts.
+                    if c > 0.58 {
+                        rgb = road_art::blend(rgb, pal.worn, (c - 0.58) * 0.28);
+                    }
+                    if span.width >= 2.4 {
+                        let rut = (t - 0.30).abs() < 0.10 || (t - 0.70).abs() < 0.10;
+                        if rut {
+                            rgb = road_art::blend(rgb, pal.shadow, 0.38);
+                        }
+                    }
+                } else if interior && ((vert && sx == 0) || (horiz && sy == 0)) {
+                    rgb = road_art::blend(rgb, pal.shadow, 0.32);
+                }
+                if h2 > 0.95 {
+                    rgb = pal.lit;
                 }
             }
             RoadSurface::Cart => {
-                // Two darker wheel ruts with a lighter crown between them.
-                if vert && !horiz {
-                    if sx == 0 {
-                        rgb = shadow;
-                    } else {
-                        rgb = lit;
-                    }
-                } else if horiz && !vert {
-                    if sy == 0 {
-                        rgb = shadow;
-                    } else {
-                        rgb = lit;
-                    }
-                } else {
-                    rgb = if ((sx + sy) & 1) == 0 { lit } else { shadow };
+                if h > 0.94 {
+                    rgb = pal.lit;
+                } else if h < 0.06 {
+                    rgb = pal.shadow;
                 }
-                if h > 0.95 {
-                    rgb = lit;
-                } else if h < 0.05 {
-                    rgb = shadow;
+                if let (Some(t), Some(c), Some(span)) = (lane_t, centre, cross) {
+                    // Two deep wheel ruts with a lighter crown between them.
+                    if c > 0.55 {
+                        rgb = road_art::blend(rgb, pal.worn, (c - 0.55) * 0.40);
+                    }
+                    if span.width >= 2.2 {
+                        let rut = (t - 0.28).abs() < 0.11 || (t - 0.72).abs() < 0.11;
+                        if rut {
+                            rgb = road_art::blend(rgb, pal.shadow, 0.58);
+                        } else if (t - 0.28).abs() < 0.20 || (t - 0.72).abs() < 0.20 {
+                            rgb = road_art::blend(rgb, pal.shadow, 0.22);
+                        }
+                    }
+                    if t < 0.07 || t > 0.93 {
+                        rgb = road_art::blend(rgb, pal.shadow, 0.30);
+                    }
+                } else if vert && !horiz {
+                    rgb = if sx == 0 { pal.shadow } else { pal.lit };
+                } else if horiz && !vert {
+                    rgb = if sy == 0 { pal.shadow } else { pal.lit };
+                } else if interior {
+                    rgb = if ((sx + sy) & 1) == 0 {
+                        pal.lit
+                    } else {
+                        pal.shadow
+                    };
                 }
             }
             RoadSurface::Paved => {
-                // Cobble checker with a lit top/left bevel and dark seams.
-                rgb = if ((sx + sy) & 1) == 0 { lit } else { shadow };
-                if sy == 0 {
-                    rgb = [rgb[0].saturating_add(8), rgb[1].saturating_add(8), rgb[2].saturating_add(8)];
+                // Streets are irregular cobbles; the central square receives
+                // warm dressed slabs with continuous seams. Junctions use a
+                // cooler, harder sett so a crossroads reads as a joint.
+                if place == RoadPlacement::Plaza {
+                    let s = road_art::slab_texel(tex_x, tex_y);
+                    rgb = if s.seam {
+                        pal.mortar
+                    } else {
+                        stone_face(pal.plaza, pal.kerb, pal.shadow, s.tone, s.bevel)
+                    };
+                } else {
+                    let s = road_art::cobble_texel(tex_x, tex_y);
+                    let body = if place == RoadPlacement::Junction {
+                        pal.junction
+                    } else {
+                        pal.body
+                    };
+                    rgb = if !s.stone {
+                        pal.mortar
+                    } else {
+                        stone_face(body, pal.lit, pal.shadow, s.tone, s.bevel)
+                    };
                 }
-                if h > 0.88 {
-                    rgb = lit;
-                } else if h < 0.08 {
-                    rgb = shadow;
+                if let Some(c) = centre {
+                    if place == RoadPlacement::Street && c > 0.52 {
+                        rgb = road_art::blend(rgb, pal.worn, (c - 0.52) * 0.50);
+                    } else if place == RoadPlacement::Plaza && c > 0.62 {
+                        rgb = road_art::blend(rgb, pal.worn, (c - 0.62) * 0.25);
+                    }
+                }
+                // A little stone dust catches the light in the mortar-adjacent
+                // faces; sparse enough to stay pavement, not gravel.
+                if h > 0.975 {
+                    rgb = road_art::blend(rgb, pal.lit, 0.35);
                 }
             }
             RoadSurface::Asphalt => {
-                rgb = if h < 0.05 {
-                    lit
-                } else if h > 0.96 {
-                    shadow
-                } else {
-                    body
+                let base = match place {
+                    RoadPlacement::Plaza => pal.plaza,
+                    RoadPlacement::Junction => pal.junction,
+                    RoadPlacement::Street => pal.body,
                 };
-                // Worn wheel bands are lighter than the fresh centre.
-                if (vert && !horiz && sx == 1) || (horiz && !vert && sy == 1) {
-                    rgb = lit;
+                let a = road_art::asphalt_texel(tex_x, tex_y);
+                rgb = road_art::blend(base, pal.lit, (a.patch - 0.5).max(0.0) * 0.12);
+                rgb = road_art::blend(rgb, pal.shadow, (0.5 - a.patch).max(0.0) * 0.14);
+                if a.speck > 0.94 {
+                    rgb = road_art::blend(rgb, pal.lit, 0.55);
+                } else if a.speck < 0.045 {
+                    rgb = road_art::blend(rgb, pal.shadow, 0.50);
                 }
-                // Sparse centre-line dashes.
-                let dash = if vert && !horiz {
-                    y % 7 == 0 && sx == 0
-                } else if horiz && !vert {
-                    x % 9 == 0 && sy == 0
-                } else {
-                    false
-                };
-                if dash {
-                    rgb = [214, 198, 128];
+                if place == RoadPlacement::Plaza {
+                    // Concrete apron of the central square: big seams and a
+                    // light bevel over the aggregate.
+                    let s = road_art::slab_texel(tex_x, tex_y);
+                    if s.seam {
+                        rgb = pal.mortar;
+                    } else if s.bevel > 0 {
+                        rgb = road_art::blend(rgb, pal.kerb, 0.28);
+                    } else if s.bevel < 0 {
+                        rgb = road_art::blend(rgb, pal.shadow, 0.20);
+                    }
+                }
+                if let (Some(t), Some(c), Some(span)) = (lane_t, centre, cross) {
+                    if place == RoadPlacement::Street {
+                        // Lighter worn centre and polished wheel bands.
+                        if c > 0.55 {
+                            rgb = road_art::blend(rgb, pal.worn, (c - 0.55) * 0.55);
+                        }
+                        let wheel =
+                            (t - 0.27).abs() < 0.09 || (t - 0.73).abs() < 0.09;
+                        if wheel {
+                            rgb = road_art::blend(rgb, pal.worn, 0.30);
+                        }
+                        let along = if span.vertical { y } else { x };
+                        if span.width >= 4.5
+                            && along % 8 == 0
+                            && (t - 0.5).abs() < 0.055
+                            && interior
+                        {
+                            rgb = [214, 198, 128];
+                        }
+                    } else if place == RoadPlacement::Plaza && c > 0.64 {
+                        rgb = road_art::blend(rgb, pal.worn, (c - 0.64) * 0.25);
+                    }
                 }
             }
             RoadSurface::Railway => {
-                rgb = if h < 0.08 { shadow } else { body };
+                rgb = if h < 0.08 { pal.shadow } else { pal.body };
                 if h > 0.90 {
                     rgb = [168, 150, 116]; // sleeper
                 }
@@ -2274,6 +2507,23 @@ impl Planet {
             }
         }
 
+        // Kerb and gutter on stone/asphalt surfaces. The edge course follows
+        // the real pavement width, so the light stone lip traces the ragged
+        // street (and the plaza rim) rather than a tile-square boundary.
+        match edge_role {
+            EdgeTexel::Kerb => {
+                rgb = pal.kerb;
+                // South/east kerbs sit in half shade, matching the terrain lip.
+                if (sy == 1 && !down) || (sx == 1 && !right) {
+                    rgb = road_art::blend(rgb, pal.gutter, 0.18);
+                }
+            }
+            EdgeTexel::Gutter => {
+                rgb = road_art::blend(rgb, pal.gutter, 0.72);
+            }
+            EdgeTexel::None => {}
+        }
+
         // A subtle 2.5D lip: the south verge falls into shadow while the
         // north verge catches light. This keeps roads reading as a raised
         // worn surface instead of a flat decal.
@@ -2281,16 +2531,22 @@ impl Planet {
             let south_edge = !down && (up || left || right);
             let north_edge = !up && (down || left || right);
             if south_edge && sy == 1 {
+                let t = if edge_role == EdgeTexel::Kerb {
+                    0.16
+                } else {
+                    0.30
+                };
                 rgb = [
-                    lerp_u8(rgb[0], 0, 0.30),
-                    lerp_u8(rgb[1], 0, 0.30),
-                    lerp_u8(rgb[2], 0, 0.26),
+                    lerp_u8(rgb[0], 0, t),
+                    lerp_u8(rgb[1], 0, t),
+                    lerp_u8(rgb[2], 0, t * 0.9),
                 ];
             } else if north_edge && sy == 0 {
+                let lift = if edge_role == EdgeTexel::Kerb { 6 } else { 10 };
                 rgb = [
-                    rgb[0].saturating_add(10),
-                    rgb[1].saturating_add(9),
-                    rgb[2].saturating_add(7),
+                    rgb[0].saturating_add(lift),
+                    rgb[1].saturating_add(lift.saturating_sub(1)),
+                    rgb[2].saturating_add(lift.saturating_sub(3)),
                 ];
             }
         }
@@ -2552,6 +2808,25 @@ impl Planet {
                     } else {
                         crate::sim::terrain_autotile::RoadTile::ISOLATED
                     };
+                    // One bounded cross-section lookup and (for stone/asphalt)
+                    // two 8-probe ring counts per tile, not per texel. This is
+                    // what lets ruts, worn bands and kerbs follow the real
+                    // street width while keeping the draw count at one quad.
+                    let (road_cross, road_place) = if is_road && overlay == MapOverlay::Biome {
+                        let surface = RoadSurface::from_u8(self.road_surface[idx]);
+                        let cross = self.street_cross_at(x, y, road_art, surface);
+                        let place = if matches!(surface, RoadSurface::Paved | RoadSurface::Asphalt)
+                        {
+                            let inner = self.road_ring_coverage(x, y, 3);
+                            let outer = self.road_ring_coverage(x, y, 4);
+                            road_art::placement(road_art.connections, inner, outer)
+                        } else {
+                            RoadPlacement::Street
+                        };
+                        (cross, place)
+                    } else {
+                        (None, RoadPlacement::Street)
+                    };
 
                     // Paint 2x2 sub-tile pixel art for sharp zoomed-in terrain detail!
                     for sy in 0..2_usize {
@@ -2649,7 +2924,9 @@ impl Planet {
                                         }
                                     }
                                 } else if is_road {
-                                    rgb = self.road_pixel(idx, x, y, sx, sy, rgb, road_art);
+                                    rgb = self.road_pixel(
+                                        idx, x, y, sx, sy, rgb, road_art, road_cross, road_place,
+                                    );
                                 } else if is_river {
                                     if is_ford {
                                         if sh < 9 {
@@ -4304,6 +4581,61 @@ pub(crate) fn classify_biome(elev: f32, moist: f32, temp: f32) -> Biome {
         Biome::Grassland
     } else {
         Biome::Forest
+    }
+}
+
+/// Shade a stone face from its quantised tone and lit/shadow bevel. Kept
+/// separate from the per-surface pattern so palms, cobbles and slabs share one
+/// light direction.
+#[inline]
+fn stone_face(
+    body: [u8; 3],
+    lit: [u8; 3],
+    shadow: [u8; 3],
+    tone: f32,
+    bevel: i8,
+) -> [u8; 3] {
+    let mut c = if tone >= 0.0 {
+        road_art::blend(body, lit, tone * 0.72)
+    } else {
+        road_art::blend(body, shadow, -tone * 0.72)
+    };
+    if bevel > 0 {
+        c = road_art::blend(c, lit, 0.45);
+    } else if bevel < 0 {
+        c = road_art::blend(c, shadow, 0.40);
+    }
+    c
+}
+
+/// Kerb/gutter role of a paved or asphalt texel. A street cross-section is
+/// preferred because it knows the real width; on bends and caps the missing
+/// autotile sides are capped instead.
+fn road_edge_role(
+    surface: RoadSurface,
+    cross: Option<StreetCross>,
+    up: bool,
+    down: bool,
+    left: bool,
+    right: bool,
+    sx: usize,
+    sy: usize,
+) -> EdgeTexel {
+    if !road_art::has_kerb(surface) {
+        return EdgeTexel::None;
+    }
+    if let Some(c) = cross {
+        return road_art::edge_texel(c.edge_lo, c.edge_hi, c.vertical, sx, sy, c.width);
+    }
+    // No through cross-section (bend, cap or isolated dab). Cap the actual
+    // missing sides so a dead end still ends on stone, not on a cut square.
+    if !(up || down || left || right) {
+        return EdgeTexel::None;
+    }
+    if (!left && sx == 0) || (!right && sx == 1) || (!up && sy == 0) || (!down && sy == 1) {
+        EdgeTexel::Kerb
+    } else {
+        EdgeTexel::None
     }
 }
 
