@@ -5780,29 +5780,75 @@ pub fn draw_infiltration_agents(
             SpyState::Exfiltrating => Color32::from_rgb(150, 235, 210),
             SpyState::Detected => Color32::from_rgb(255, 90, 90),
         };
-        // Marker radius in tiles; only the 1 px raster guard is fixed.
-        let r = (zoom * sprite_tiles::SPY_MARKER).max(MIN_MARKER_PX);
+        // A covert agent is a small hooded figure, not a purple "no entry"
+        // disc with a slash. Height follows the camera like every other actor.
+        let h = (zoom * 1.10).clamp(6.0, 52.0);
+        let bob = (anim_time * 4.0 + agent.id as f32).sin() * h * 0.015;
+        let base = pos + Vec2::new(0.0, bob);
+        let cx = base.x;
+        let feet = base.y + h * 0.16;
+        let shoulder = base.y - h * 0.70;
+        let half = h * 0.21;
+
         painter.circle_filled(
-            pos,
-            r * (0.9 + pulse * 0.2),
-            Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), 115),
+            Pos2::new(cx, feet - h * 0.02),
+            half * 0.9,
+            Color32::from_black_alpha(38),
         );
-        painter.circle_stroke(pos, r + 1.0, Stroke::new(1.4, col));
+        for side in [-1.0f32, 1.0] {
+            painter.rect_filled(
+                Rect::from_min_size(
+                    Pos2::new(cx + side * half * 0.42 - half * 0.14, feet - h * 0.30),
+                    Vec2::new(half * 0.28, h * 0.30),
+                ),
+                0.0,
+                Color32::from_rgb(34, 30, 40),
+            );
+        }
+        painter.add(egui::Shape::convex_polygon(
+            vec![
+                Pos2::new(cx - half * 0.72, feet - h * 0.26),
+                Pos2::new(cx + half * 0.72, feet - h * 0.26),
+                Pos2::new(cx + half, shoulder),
+                Pos2::new(cx - half, shoulder),
+            ],
+            Color32::from_rgb(46, 41, 56),
+            Stroke::NONE,
+        ));
+        let head = Pos2::new(cx, shoulder - h * 0.10);
+        painter.circle_filled(head, h * 0.16, Color32::from_rgb(58, 52, 72));
+        painter.circle_filled(head, h * 0.115, Color32::from_rgb(206, 176, 146));
+        painter.rect_filled(
+            Rect::from_center_size(
+                Pos2::new(head.x, head.y - h * 0.035),
+                Vec2::new(h * 0.19, h * 0.075),
+            ),
+            0.0,
+            Color32::from_rgb(58, 52, 72),
+        );
         painter.line_segment(
-            [pos + Vec2::new(-r, -r), pos + Vec2::new(r, r)],
-            Stroke::new(1.0, Color32::from_rgba_unmultiplied(20, 12, 26, 160)),
+            [
+                Pos2::new(cx - half * 0.55, shoulder + h * 0.26),
+                Pos2::new(cx + half * 0.55, shoulder + h * 0.18),
+            ],
+            Stroke::new((h * 0.055).max(1.0), col),
         );
+        let gem = Pos2::new(cx + half * 0.55, shoulder + h * 0.02);
+        painter.circle_filled(gem, (h * 0.045).max(0.9), col);
         if zoom >= 5.0 {
             painter.text(
-                pos - Vec2::new(0.0, r + 3.0),
+                Pos2::new(cx, base.y - h * 0.92),
                 egui::Align2::CENTER_BOTTOM,
-                format!("ðŸ•µ {}", agent.name),
+                format!("SPY {}", agent.name),
                 egui::FontId::proportional(9.0),
                 col,
             );
         }
         if zoom >= 7.0 {
-            let bar = Rect::from_min_size(pos + Vec2::new(-r, r + 3.0), Vec2::new(r * 2.0, 2.0));
+            let bar = Rect::from_min_size(
+                Pos2::new(cx - half, feet + 2.0),
+                Vec2::new(half * 2.0, 2.0),
+            );
             painter.rect_filled(bar, 0.0, Color32::from_rgb(30, 24, 32));
             painter.rect_filled(
                 Rect::from_min_size(
@@ -5813,6 +5859,7 @@ pub fn draw_infiltration_agents(
                 Color32::from_rgb(240, 110, 130),
             );
         }
+        let _ = pulse;
     }
 }
 
