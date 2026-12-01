@@ -6719,167 +6719,24 @@ fn draw_courtship_pair(
     zoom: f32,
     _anim_time: f32,
 ) {
+    // Deliberately minimal. The real citizens are already posed by
+    // `draw_humanoids`; a second ring, glow, arms, bond line, sparks and a
+    // column of hearts made the pair look like translucent ghosts. One small
+    // heart over two visible people is enough to read as courtship.
     let progress = pair.progress();
-    // Phase the dance from simulated time, not wall-clock frames: the pair's
-    // progress is derived from in-game days, and the seed keeps it replayable.
+    if progress < 0.10 {
+        return;
+    }
     let in_game_time = progress * pair.duration;
     let pulse = heart_pulse(in_game_time, pair.seed);
-    let lean = dance_lean(in_game_time, pair.seed);
-    let orbit = dance_orbit(progress, in_game_time, pair.seed);
-    let tint = courtship_tint(pair.kind);
-    let ring_r = 0.62 * zoom;
-    let ry = ring_r * 0.42;
-
-    // Soft presence ring so the couple reads as a focal point, but a small
-    // one: the old halo became a screen-filling pink cloud at high zoom.
-    let glow_alpha = 12.0 + progress * 14.0;
-    draw_soft_glow(
+    let pos = Pos2::new(center.x, center.y - 0.92 * zoom);
+    draw_heart(
         painter,
-        center,
-        ring_r * 0.68,
-        Color32::from_rgba_unmultiplied(255, 214, 224, glow_alpha as u8),
+        pos,
+        (0.075 + 0.020 * pulse) * zoom,
+        heart_colour((185.0 * (1.0 - progress * 0.30)) as u8),
     );
-    draw_ground_ring(
-        painter,
-        center,
-        ring_r,
-        ry,
-        Stroke::new(
-            (zoom * 0.055).clamp(0.7, 2.4),
-            Color32::from_rgba_unmultiplied(tint.r(), tint.g(), tint.b(), 120),
-        ),
-    );
-
-    // The couple itself is drawn by `draw_humanoids` from the live being rows
-    // (that pass bypasses crowd culling for these ids). Here we only add a
-    // bond line between their real positions, so nobody teleports or flickers
-    // between frames.
-    let a = Pos2::new(
-        center.x + wrap_tile_dx(pair.ax - pair.x) * zoom,
-        center.y + (pair.ay - pair.y) * zoom,
-    );
-    let b = Pos2::new(
-        center.x + wrap_tile_dx(pair.bx - pair.x) * zoom,
-        center.y + (pair.by - pair.y) * zoom,
-    );
-    // If the partner is genuinely far away, do not draw a screen-long bond:
-    // keep the marker over the mother and wait for the pair to reunite.
-    let separated_tiles = (a - b).length() / zoom.max(0.001);
-    let near_enough = separated_tiles <= 6.0;
-    // Feet bond fades as the couple comes together; the real contact is the
-    // hand/arm pose below, not a permanent line on the ground.
-    let embrace = ((progress - 0.38) / 0.30).clamp(0.0, 1.0) * if near_enough { 1.0 } else { 0.0 };
-    let kiss = ((progress - 0.68) / 0.20).clamp(0.0, 1.0) * if near_enough { 1.0 } else { 0.0 };
-    if near_enough && (a - b).length() > 1.0 {
-        painter.add(egui::Shape::line_segment(
-            [a, b],
-            Stroke::new(
-                (zoom * 0.035).clamp(0.5, 1.6),
-                Color32::from_rgba_unmultiplied(
-                    tint.r(),
-                    tint.g(),
-                    tint.b(),
-                    (55.0 * (1.0 - embrace)) as u8,
-                ),
-            ),
-        ));
-    }
-
-    // Arms meet between the two bodies. This is the missing motion that made
-    // the old overlay read as two strangers under floating hearts.
-    if embrace > 0.02 {
-        let skin = Color32::from_rgba_unmultiplied(
-            232,
-            190,
-            162,
-            (215.0 * embrace) as u8,
-        );
-        let shoulder = |p: Pos2| Pos2::new(p.x, p.y - 0.72 * zoom);
-        let hands = Pos2::new(center.x, center.y - 0.68 * zoom);
-        let arm_w = (zoom * 0.065).clamp(0.8, 2.8);
-        painter.line_segment([shoulder(a), hands], Stroke::new(arm_w, skin));
-        painter.line_segment([shoulder(b), hands], Stroke::new(arm_w, skin));
-        painter.circle_filled(hands, (zoom * 0.055).clamp(0.8, 2.2), skin);
-    }
-
-    // Forehead touch. A warm glow and one heart replace the old stacked icons.
-    if kiss > 0.04 {
-        let brow = Pos2::new(center.x, center.y - 1.02 * zoom);
-        draw_soft_glow(
-            painter,
-            brow,
-            (0.22 + 0.08 * pulse) * zoom,
-            Color32::from_rgba_unmultiplied(255, 150, 180, (90.0 * kiss) as u8),
-        );
-        painter.circle_filled(
-            Pos2::new(brow.x - 0.10 * zoom, brow.y),
-            (zoom * 0.055).clamp(0.8, 2.4),
-            Color32::from_rgba_unmultiplied(255, 204, 190, (220.0 * kiss) as u8),
-        );
-        painter.circle_filled(
-            Pos2::new(brow.x + 0.10 * zoom, brow.y),
-            (zoom * 0.055).clamp(0.8, 2.4),
-            Color32::from_rgba_unmultiplied(255, 204, 190, (220.0 * kiss) as u8),
-        );
-    }
-
-    // Hearts only after the approach, and fewer as the couple settles. The
-    // older loop drew three hearts from tick zero, which is why it looked
-    // pasted on rather than caused by the interaction.
-    let heart_count = if progress < 0.16 {
-        0
-    } else if progress < 0.72 {
-        2
-    } else {
-        1
-    };
-    for k in 0..heart_count {
-        let cycle = (in_game_time * 0.34
-            + k as f32 / heart_count.max(1) as f32
-            + seed_unit(pair.seed, 31 + k))
-            % 1.0;
-        let fade = (1.0 - cycle).clamp(0.0, 1.0);
-        let alpha = (fade * fade * 220.0) as u8;
-        let rise = cycle * 1.05 * zoom;
-        let sway = (in_game_time * 1.4 + k as f32 * 2.1 + seed_unit(pair.seed, 41) * 6.28).sin()
-            * 0.10
-            * zoom;
-        let pos = Pos2::new(
-            center.x + sway + lean * 0.05 * zoom,
-            center.y - 0.88 * zoom - rise,
-        );
-        draw_heart(
-            painter,
-            pos,
-            (0.10 + 0.035 * pulse) * zoom,
-            heart_colour(alpha),
-        );
-    }
-
-    // Sparkles around the dance.
-    for k in 0..4u32 {
-        let a = orbit * 0.6 + k as f32 * std::f32::consts::TAU / 4.0 + 0.7;
-        let twinkle = ((in_game_time * 3.1 + k as f32 * 1.9 + seed_unit(pair.seed, 51) * 6.28)
-            .sin()
-            * 0.5
-            + 0.5)
-            .powi(2);
-        if twinkle < 0.12 {
-            continue;
-        }
-        let pos = Pos2::new(
-            center.x + a.cos() * ring_r * 1.25,
-            center.y + a.sin() * ry * 1.9 - 0.35 * zoom,
-        );
-        draw_sparkle(
-            painter,
-            pos,
-            (0.07 + 0.10 * twinkle) * zoom,
-            Color32::from_rgba_unmultiplied(255, 246, 196, (225.0 * twinkle) as u8),
-        );
-    }
 }
-
 /// A newborn that actually looks born: a rocking cradle for humans, a straw
 /// nest for animals, with a swaddled body and closed eyes. The old birth flash
 /// drew a tiny standing adult, which read as a second person appearing out of
@@ -7009,78 +6866,16 @@ fn draw_birth_flash_full(
     burst: &BirthFlash,
     center: Pos2,
     zoom: f32,
-    anim_time: f32,
+    _anim_time: f32,
 ) {
     let p = burst.progress();
     let fade = (1.0 - p).clamp(0.0, 1.0);
-    let tint = courtship_tint(burst.kind);
-    let r = (0.28 + p * 1.95) * zoom;
-
-    draw_soft_glow(
-        painter,
-        center,
-        (0.38 + p * 0.52) * zoom,
-        Color32::from_rgba_unmultiplied(255, 236, 200, (55.0 * fade) as u8),
-    );
-    // Expanding bright rings.
-    draw_ground_ring(
-        painter,
-        center,
-        r,
-        r * 0.45,
-        Stroke::new(
-            (zoom * 0.08).clamp(0.8, 3.2),
-            Color32::from_rgba_unmultiplied(255, 250, 224, (215.0 * fade) as u8),
-        ),
-    );
-    draw_ground_ring(
-        painter,
-        center,
-        r * 0.66,
-        r * 0.30,
-        Stroke::new(
-            (zoom * 0.05).clamp(0.6, 2.0),
-            Color32::from_rgba_unmultiplied(tint.r(), tint.g(), tint.b(), (150.0 * fade) as u8),
-        ),
-    );
-
-    // Hearts thrown outward from the birth.
-    for k in 0..6u32 {
-        let a = k as f32 * std::f32::consts::TAU / 6.0 + seed_unit(burst.seed, 71) * 6.28;
-        let d = (0.18 + p * 1.35) * zoom;
-        let pos = Pos2::new(
-            center.x + a.cos() * d,
-            center.y + a.sin() * d * 0.55 - p * 0.45 * zoom,
-        );
-        draw_heart(
-            painter,
-            pos,
-            (0.10 + 0.10 * fade) * zoom,
-            heart_colour((225.0 * fade) as u8),
-        );
+    if fade <= 0.01 {
+        return;
     }
-    // A few sparkles, deterministic twinkle from anim_time + seed.
-    for k in 0..5u32 {
-        let a = k as f32 * std::f32::consts::TAU / 5.0 + 0.9 + seed_unit(burst.seed, 81) * 6.28;
-        let twinkle = ((anim_time * 6.0 + k as f32 * 1.7 + seed_unit(burst.seed, 91) * 6.28).sin()
-            * 0.5
-            + 0.5)
-            .powi(2);
-        let d = (0.35 + p * 1.05) * zoom;
-        let pos = Pos2::new(
-            center.x + a.cos() * d,
-            center.y + a.sin() * d * 0.55 - 0.55 * zoom,
-        );
-        draw_sparkle(
-            painter,
-            pos,
-            (0.07 + 0.08 * twinkle) * zoom,
-            Color32::from_rgba_unmultiplied(255, 246, 202, (220.0 * fade * twinkle) as u8),
-        );
-    }
-
-    // A real newborn resting in a cradle/nest. It rocks and fades with the
-    // flash; the animal's own sprite then scales/fades in beside it.
+    // A small cradle/nest is the whole effect. The old expanding rings,
+    // glow, six hearts and sparkles read as another ghost being born on top
+    // of the parents.
     draw_newborn_rest(
         painter,
         Pos2::new(center.x, center.y + 0.02 * zoom),
@@ -7090,8 +6885,13 @@ fn draw_birth_flash_full(
         zoom,
         fade,
     );
+    draw_heart(
+        painter,
+        Pos2::new(center.x, center.y - 0.62 * zoom),
+        (0.065 + 0.015 * (1.0 - fade)) * zoom,
+        heart_colour((160.0 * fade) as u8),
+    );
 }
-
 fn draw_birth_flash_marker(
     painter: &egui::Painter,
     burst: &BirthFlash,
@@ -7099,52 +6899,26 @@ fn draw_birth_flash_marker(
     zoom: f32,
 ) {
     let p = burst.progress();
-    let fade = 1.0 - p;
-    let tint = courtship_tint(burst.kind);
-    let r = ((0.35 + p * 1.1) * zoom).max(2.2);
-    draw_soft_glow(
-        painter,
-        center,
-        r,
-        Color32::from_rgba_unmultiplied(tint.r(), tint.g(), tint.b(), (110.0 * fade) as u8),
-    );
-    painter.circle_stroke(
-        center,
-        r,
-        Stroke::new(1.4, Color32::from_rgba_unmultiplied(255, 250, 230, (200.0 * fade) as u8)),
-    );
-    // A visible nest/baby at marker LOD. The old marker was only a ring and a
-    // heart, so low-zoom births looked like they happened in mid-air.
+    let fade = (1.0 - p).clamp(0.0, 1.0);
+    if fade <= 0.01 {
+        return;
+    }
     let nest = ground_ellipse_points(
         center,
-        (zoom * 0.30).max(2.0),
-        (zoom * 0.12).max(1.0),
+        (zoom * 0.26).max(2.0),
+        (zoom * 0.10).max(1.0),
     );
     painter.add(egui::Shape::convex_polygon(
         nest,
-        Color32::from_rgba_unmultiplied(154, 118, 64, (190.0 * fade) as u8),
+        Color32::from_rgba_unmultiplied(154, 118, 64, (185.0 * fade) as u8),
         Stroke::NONE,
     ));
     painter.circle_filled(
-        Pos2::new(center.x, center.y - (zoom * 0.04).max(0.6)),
-        (zoom * 0.09).max(1.0),
-        Color32::from_rgba_unmultiplied(
-            tint.r(),
-            tint.g(),
-            tint.b(),
-            (230.0 * fade) as u8,
-        ),
-    );
-    draw_heart(
-        painter,
-        Pos2::new(center.x, center.y - (zoom * 0.7).max(3.0)),
-        (zoom * 0.45).max(2.4),
-        heart_colour((230.0 * fade) as u8),
+        Pos2::new(center.x, center.y - zoom * 0.05),
+        (zoom * 0.10).max(1.1),
+        Color32::from_rgba_unmultiplied(242, 204, 176, (225.0 * fade) as u8),
     );
 }
-
-/// Paint the courtship and birth sequence on the Earth surface. Called once per
-/// frame near the humanoid/wildlife passes; reads simulation state only.
 pub fn draw_courtship(
     painter: &egui::Painter,
     courtship: &CourtshipSystem,
