@@ -7613,6 +7613,189 @@ fn rect_clears_existing(a: &TileRect, b: &TileRect, gap: f32) -> bool {
     dx >= min_dx || dy >= min_dy
 }
 
+/// Frontage order used when probing a street plot. Keeping a fixed order makes
+/// the search reproducible; the per-road hash only rotates where it starts.
+const STREET_FRONTAGES: [Orientation; 4] = [
+    Orientation::North,
+    Orientation::South,
+    Orientation::East,
+    Orientation::West,
+];
+
+/// How many road tiles one placement attempt may inspect. Road lists can hold
+/// thousands of tiles; a bounded nearest-first prefix keeps the search cheap
+/// while still reaching plots deeper into a large town.
+const STREET_ROAD_BUDGET: usize = 256;
+
+/// Small front yards. Homes and workshops sit one or two tiles off the kerb;
+/// farms and barns keep a wider margin for carts, stock and drying crops.
+fn street_setbacks(kind: BuildingKind) -> &'static [i32] {
+    match kind {
+        BuildingKind::FarmPlot | BuildingKind::Barn => &[2, 3],
+        k if k.is_home() => &[1, 2],
+        _ => &[1, 2, 3],
+    }
+}
+
+/// One whole-tile gap between plots: houses never share a wall with a
+/// neighbour, and the gap doubles as the yard the front door opens onto.
+const STREET_PLOT_GAP: f32 = 1.0;
+
+/// Build a square footprint whose door edge sits `setback` tiles from a road
+/// tile on the requested side. Returns `None` when the plot leaves the map.
+fn street_plot_rect(
+    road_x: i32,
+    road_y: i32,
+    size: f32,
+    orientation: Orientation,
+    setback: i32,
+) -> Option<TileRect> {
+    let w = size.ceil().max(1.0) as i32;
+    let h = w;
+    let (x, y) = match orientation {
+        // The building is below the road; door on its north edge.
+        Orientation::North => (road_x - w / 2, road_y + setback),
+        // The building is above the road; door on its south edge.
+        Orientation::South => (road_x - w / 2, road_y - setback - h + 1),
+        // The building is east of the road; door on its west edge.
+        Orientation::West => (road_x + setback, road_y - h / 2),
+        // The building is west of the road; door on its east edge.
+        Orientation::East => (road_x - setback - w + 1, road_y - h / 2),
+    };
+    let rect = TileRect::new(x, y, w as u32, h as u32);
+    if rect.x < 1
+        || rect.y < 1
+        || rect.right() >= GRID_W as i32 - 1
+        || rect.bottom() >= GRID_H as i32 - 1
+    {
+        return None;
+    }
+    Some(rect)
+}
+
+/// Chebyshev distance in tiles from a street tile to the nearest footprint
+/// tile. Zero means the street tile is inside (or touching) the footprint.
+fn tile_rect_gap(x: i32, y: i32, rect: &TileRect) -> i32 {
+    let dx = if x < rect.x {
+        rect.x - x
+    } else if x >= rect.right() {
+        x - (rect.right() - 1)
+    } else {
+        0
+    };
+    let dy = if y < rect.y {
+        rect.y - y
+    } else if y >= rect.bottom() {
+        y - (rect.bottom() - 1)
+    } else {
+        0
+    };
+    dx.max(dy)
+}
+
+/// Nearest street tile to a footprint, measured from the footprint edge so a
+/// long building still faces the kerb it actually fronts.
+fn nearest_street_tile(planet: &Planet, rect: &TileRect) -> Option<(i32, i32)> {
+    let reach = rect.w.max(rect.h) as i32 / 2 + 8;
+    let (cx, cy) = rect.center();
+    let cx = cx.floor() as i32;
+    let cy = cy.floor() as i32;
+    let mut best: Option<(i32, i32, i32, i32)> = None; // gap, dist2, dy, dx
+    for dy in -reach..=reach {
+        let ty = cy + dy;
+        if ty < 0 || ty >= GRID_H as i32 {
+            continue;
+        }
+        for dx in -reach..=reach {
+            let tx = Planet::wrap_x(cx + dx);
+            if planet.road[ty as usize * GRID_W + tx] < ROAD_TILE_MIN {
+                continue;
+            }
+            let gap = tile_rect_gap(tx as i32, ty, rect);
+            let dist2 = dx * dx + dy * dy;
+            let better = match best {
+                None => true,
+                Some((bg, bd, bdy, bdx)) => {
+                    gap < bg
+                        || (gap == bg
+                            && (dist2 < bd
+                                || (dist2 == bd && (dy < bdy || (dy == bdy && dx < bdx)))))
+                }
+            };
+            if better {
+                best = Some((gap, dist2, dy, dx));
+            }
+        }
+    }
+    best.map(|(_, _, dy, dx)| (Planet::wrap_x(cx + dx) as i32, cy + dy))
+}
+
+/// Turn a road tile into an ordered set of street-facing plots. For every road
+/// tile (nearest the settlement first) we probe its four frontages at the
+/// kind's small setbacks, rotating the first frontage with a stable hash so a
+/// street alternates sides instead of becoming a single wall.
+fn try_street_plot(
+    planet: &Planet,
+    tribe: &Tribe,
+    kind: BuildingKind,
+    roads: &[(i32, i32)],
+) -> Option<(TileRect, Orientation)> {
+    let seed = (tribe.id as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+        ^ (kind as u64).wrapping_mul(0xD1B5_4A32_D192_ED03);
+    let mut ranked: Vec<(f32, i32, i32)> = roads
+        .iter()
+        .map(|&(rx, ry)| {
+            let dx = SpatialGrid::wrapped_dx(tribe.center_x, rx as f32 + 0.5);
+            let dy = tribe.center_y - (ry as f32 + 0.5);
+            let jitter = placement_hash(seed ^ 0x51EE_7A11_0000_0001, rx, ry) * 5.0;
+            ((dx * dx + dy * dy).sqrt() + jitter, rx, ry)
+        })
+        .collect();
+    ranked.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2)));
+    ranked.truncate(STREET_ROAD_BUDGET);
+
+    let setbacks = street_setbacks(kind);
+    let size = kind.footprint_tiles();
+    for &(_, rx, ry) in &ranked {
+        let rotation = (placement_hash(seed ^ 0x51EE_7A11_0000_0002, rx, ry) * 4.0) as usize;
+        // Start at a hash-chosen setback so the kerb is slightly ragged
+        // instead of every front door standing on the same line.
+        let setback_shift =
+            (placement_hash(seed ^ 0x51EE_7A11_0000_0003, rx, ry) * setbacks.len() as f32) as usize;
+        for step in 0..STREET_FRONTAGES.len() {
+            let frontage = STREET_FRONTAGES[(step + rotation) % STREET_FRONTAGES.len()];
+            for si in 0..setbacks.len() {
+                let setback = setbacks[(si + setback_shift) % setbacks.len()];
+                let Some(rect) = street_plot_rect(rx, ry, size, frontage, setback) else {
+                    continue;
+                };
+                if !planet.rect_is_buildable(rect) {
+                    continue;
+                }
+                // A plot fronts the street; it never paves over it.
+                if planet.road_within_rect(rect, 0) {
+                    continue;
+                }
+                if !tribe
+                    .buildings
+                    .iter()
+                    .all(|b| rect_clears_existing(&rect, &b.footprint, STREET_PLOT_GAP))
+                {
+                    continue;
+                }
+                // The seeding tile chose the plot; the door still faces the
+                // nearest actual street tile, which may be a neighbour along
+                // the same road.
+                let orientation = nearest_street_tile(planet, &rect)
+                    .map(|(sx, sy)| facing_orientation(rect, sx as f32 + 0.5, sy as f32 + 0.5))
+                    .unwrap_or(frontage);
+                return Some((rect, orientation));
+            }
+        }
+    }
+    None
+}
+
 /// One organic placement attempt. Returns a reserved-looking rectangle and
 /// the orientation whose door faces the chosen anchor.
 fn try_organic_site(
@@ -7774,10 +7957,10 @@ fn try_organic_site(
     Some((rect, facing_orientation(rect, face_x, face_y)))
 }
 
-/// Choose a build site. Road frontage and related-building anchors are tried
-/// first; a relaxed pass shrinks the clearance and an emergency pass uses the
-/// organic radius field only, so a dense village never dead-locks and never
-/// falls back to a geometric ring.
+/// Choose a build site. When the settlement has streets, every new building
+/// takes a street-facing plot with a small yard; if no plot is free the
+/// settlement waits instead of growing an isolated house in a field. Only a
+/// settlement with no nearby street falls back to the organic radius field.
 fn find_build_spot(
     planet: &Planet,
     tribe: &Tribe,
@@ -7786,6 +7969,9 @@ fn find_build_spot(
 ) -> Option<(TileRect, Orientation)> {
     let scan = (tribe.territory_radius * 0.92).clamp(16.0, 72.0);
     let roads = road_tiles_near(planet, tribe.center_x, tribe.center_y, scan);
+    if !roads.is_empty() {
+        return try_street_plot(planet, tribe, kind, &roads);
+    }
     for clearance in [1.0_f32, 0.25] {
         for _ in 0..80 {
             if let Some(site) = try_organic_site(planet, tribe, kind, rng, &roads, clearance) {
@@ -8272,6 +8458,26 @@ mod tests {
         dx < (a.w + b.w) as f32 * 0.5 && dy < (a.h + b.h) as f32 * 0.5
     }
 
+    /// Free tiles between two axis-aligned footprints (0 when they touch or
+    /// overlap).
+    fn footprint_tile_gap(a: &TileRect, b: &TileRect) -> i32 {
+        let gap_x = if a.right() <= b.x {
+            b.x - a.right()
+        } else if b.right() <= a.x {
+            a.x - b.right()
+        } else {
+            0
+        };
+        let gap_y = if a.bottom() <= b.y {
+            b.y - a.bottom()
+        } else if b.bottom() <= a.y {
+            a.y - b.bottom()
+        } else {
+            0
+        };
+        gap_x.max(gap_y)
+    }
+
     /// Place `count` buildings through the real placement path, reserving each
     /// footprint exactly as the simulation does.
     fn place_many(planet: &mut Planet, tribe: &mut Tribe, seed: u64, count: usize) {
@@ -8416,6 +8622,115 @@ mod tests {
             "average distance to the nearest road is {:.2} tiles, too far",
             total / n
         );
+    }
+
+    /// Flat test world with one long dirt street through the settlement.
+    fn street_scenario() -> (Planet, Tribe) {
+        let mut planet = Planet::flat_test();
+        planet.paint_road(300.0, 320.0, 540.0, 320.0, RoadSurface::Dirt);
+        let tribe = empty_tribe_at(420.0, 320.0, 74.0);
+        (planet, tribe)
+    }
+
+    #[test]
+    fn street_building_placement_faces_nearest_road() {
+        let (mut planet, mut tribe) = street_scenario();
+        place_many(&mut planet, &mut tribe, 0x5712_EE70, 24);
+        assert_eq!(tribe.buildings.len(), 24);
+
+        for b in &tribe.buildings {
+            let (sx, sy) =
+                nearest_street_tile(&planet, &b.footprint).expect("a street plot has a street");
+            let expected = facing_orientation(b.footprint, sx as f32 + 0.5, sy as f32 + 0.5);
+            assert_eq!(
+                b.orientation, expected,
+                "building {} door does not face the nearest street tile ({sx}, {sy})",
+                b.id
+            );
+            assert_eq!(b.door, b.footprint.edge_tile(b.orientation));
+            let gap = tile_rect_gap(sx, sy, &b.footprint);
+            assert!(
+                (1..=3).contains(&gap),
+                "building {} sits {gap} tiles from the street, expected a 1-3 tile frontage",
+                b.id
+            );
+        }
+    }
+
+    #[test]
+    fn street_building_placement_keeps_roads_clear() {
+        let (mut planet, mut tribe) = street_scenario();
+        place_many(&mut planet, &mut tribe, 0x5712_EE71, 24);
+
+        for b in &tribe.buildings {
+            assert!(
+                !planet.road_within_rect(b.footprint, 0),
+                "building {} covers a street tile",
+                b.id
+            );
+            for oy in 0..b.footprint.h as i32 {
+                for ox in 0..b.footprint.w as i32 {
+                    let x = Planet::wrap_x(b.footprint.x + ox);
+                    let y = Planet::clamp_y(b.footprint.y + oy);
+                    assert!(
+                        planet.road[y * GRID_W + x] < ROAD_TILE_MIN,
+                        "building {} footprint includes road tile ({x}, {y})",
+                        b.id
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn street_building_placement_keeps_yard_gaps() {
+        let (mut planet, mut tribe) = street_scenario();
+        place_many(&mut planet, &mut tribe, 0x5712_EE72, 24);
+
+        for (i, a) in tribe.buildings.iter().enumerate() {
+            for b in tribe.buildings.iter().skip(i + 1) {
+                let gap = footprint_tile_gap(&a.footprint, &b.footprint);
+                assert!(
+                    gap >= 1,
+                    "buildings {} and {} touch: only {gap} free tile(s) between footprints",
+                    a.id,
+                    b.id
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn street_building_placement_is_deterministic() {
+        let (mut p1, mut t1) = street_scenario();
+        place_many(&mut p1, &mut t1, 0x5712_EE73, 18);
+        let (mut p2, mut t2) = street_scenario();
+        place_many(&mut p2, &mut t2, 0x5712_EE73, 18);
+
+        let signature = |t: &Tribe| {
+            t.buildings
+                .iter()
+                .map(|b| (b.kind, b.footprint.x, b.footprint.y, b.orientation))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(signature(&t1), signature(&t2));
+        assert_eq!(p1.building_id, p2.building_id);
+    }
+
+    #[test]
+    fn building_placement_without_roads_still_grows() {
+        let mut planet = Planet::flat_test();
+        let mut tribe = empty_tribe_at(420.0, 320.0, 74.0);
+        place_many(&mut planet, &mut tribe, 0x5712_EE74, 16);
+        assert_eq!(
+            tribe.buildings.len(),
+            16,
+            "a settlement without streets must keep using the organic fallback"
+        );
+        for b in &tribe.buildings {
+            assert_eq!(b.door, b.footprint.edge_tile(b.orientation));
+            assert!(b.footprint.contains(b.door.0, b.door.1));
+        }
     }
 
     #[test]
