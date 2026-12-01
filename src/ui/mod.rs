@@ -5770,6 +5770,27 @@ impl GenesisApp {
                     if t.has_launchpad { " [Launchpad]" } else { "" }
                 ));
 
+                // Read-only district summary derived from real building
+                // positions. A tribe without a hearth has no plan and shows
+                // nothing rather than inventing districts.
+                let districts = crate::sim::zoning::district_summary(&self.sim.planet, t);
+                if !districts.is_empty() {
+                    ui.small("Districts (buildings | quality):");
+                    for row in districts {
+                        ui.small(format!(
+                            "  {} — {} | {:.0}%{}",
+                            row.name,
+                            row.buildings,
+                            row.quality * 100.0,
+                            if row.buildings == row.operational {
+                                String::new()
+                            } else {
+                                format!(" ({} operational)", row.operational)
+                            }
+                        ));
+                    }
+                }
+
                 let school_effects = self.sim.beings.schools.effects(t.id);
                 let school_records: Vec<_> = self.sim.beings.schools.records_for(t.id).collect();
                 if school_effects.has_school() || !school_records.is_empty() {

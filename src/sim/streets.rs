@@ -123,6 +123,7 @@ fn clear_run(
     dy: f32,
     max_len: f32,
     surface: RoadSurface,
+    ignore_buildings: bool,
 ) -> f32 {
     let (px, py) = (-dy, dx);
     let half = (surface.width_tiles() * 0.5).max(1.0);
@@ -132,9 +133,16 @@ fn clear_run(
     while d + step <= max_len {
         let nx = x + dx * (d + step);
         let ny = y + dy * (d + step);
-        if !planet.street_ground_ok_at(nx, ny, max_slope)
-            || !planet.street_ground_ok_at(nx + px * half, ny + py * half, max_slope)
-            || !planet.street_ground_ok_at(nx - px * half, ny - py * half, max_slope)
+        let ok = |x: f32, y: f32| {
+            if ignore_buildings {
+                planet.street_ground_ok_terrain_at(x, y, max_slope)
+            } else {
+                planet.street_ground_ok_at(x, y, max_slope)
+            }
+        };
+        if !ok(nx, ny)
+            || !ok(nx + px * half, ny + py * half)
+            || !ok(nx - px * half, ny - py * half)
         {
             break;
         }
@@ -146,14 +154,74 @@ fn clear_run(
 /// Build the deterministic street plan for one settlement. Pure: no planet
 /// mutation, so it is cheap to call for tests, previews or a dry run.
 pub fn plan_settlement_streets(planet: &Planet, cx: f32, cy: f32, era: TechEra) -> StreetPlan {
+    plan_settlement_streets_impl(planet, cx, cy, era, false)
+}
+
+/// Plan the same street skeleton while ignoring building reservations.
+///
+/// The painted streets must skip houses, but a derived district plan must not
+/// move as those houses fill the lots. The terrain-only frame keeps the avenue
+/// axis, plaza and block spacing stable for the whole life of the settlement.
+pub fn plan_settlement_streets_terrain(
+    planet: &Planet,
+    cx: f32,
+    cy: f32,
+    era: TechEra,
+) -> StreetPlan {
+    plan_settlement_streets_impl(planet, cx, cy, era, true)
+}
+
+fn plan_settlement_streets_impl(
+    planet: &Planet,
+    cx: f32,
+    cy: f32,
+    era: TechEra,
+    ignore_buildings: bool,
+) -> StreetPlan {
     let seed = street_seed(cx, cy);
     let surface = RoadSurface::from_era(era);
     let (ax, ay) = (1.0_f32, 0.0_f32);
     let (sx, sy) = (0.0_f32, 1.0_f32);
-    let east = clear_run(planet, cx, cy, ax, ay, MAX_AVENUE_HALF, surface);
-    let west = clear_run(planet, cx, cy, -ax, -ay, MAX_AVENUE_HALF, surface);
-    let south = clear_run(planet, cx, cy, sx, sy, MAX_AVENUE_HALF, surface);
-    let north = clear_run(planet, cx, cy, -sx, -sy, MAX_AVENUE_HALF, surface);
+    let east = clear_run(
+        planet,
+        cx,
+        cy,
+        ax,
+        ay,
+        MAX_AVENUE_HALF,
+        surface,
+        ignore_buildings,
+    );
+    let west = clear_run(
+        planet,
+        cx,
+        cy,
+        -ax,
+        -ay,
+        MAX_AVENUE_HALF,
+        surface,
+        ignore_buildings,
+    );
+    let south = clear_run(
+        planet,
+        cx,
+        cy,
+        sx,
+        sy,
+        MAX_AVENUE_HALF,
+        surface,
+        ignore_buildings,
+    );
+    let north = clear_run(
+        planet,
+        cx,
+        cy,
+        -sx,
+        -sy,
+        MAX_AVENUE_HALF,
+        surface,
+        ignore_buildings,
+    );
 
     let ew_score = (east + west).min(MAX_AVENUE_HALF * 2.0);
     let ns_score = (south + north).min(MAX_AVENUE_HALF * 2.0);
@@ -209,8 +277,26 @@ pub fn plan_settlement_streets(planet: &Planet, cx: f32, cy: f32, era: TechEra) 
                     * hash3(block as i32, sign as i32, 11, seed);
             let target_half = 4.0 + hash3(block as i32, sign as i32, 13, seed) * 7.0;
             let p = avenue_point(axis, cx, cy, sign * distance, seed);
-            let run_a = clear_run(planet, p.0, p.1, pdx, pdy, target_half, surface);
-            let run_b = clear_run(planet, p.0, p.1, -pdx, -pdy, target_half, surface);
+            let run_a = clear_run(
+                planet,
+                p.0,
+                p.1,
+                pdx,
+                pdy,
+                target_half,
+                surface,
+                ignore_buildings,
+            );
+            let run_b = clear_run(
+                planet,
+                p.0,
+                p.1,
+                -pdx,
+                -pdy,
+                target_half,
+                surface,
+                ignore_buildings,
+            );
             if run_a + run_b >= 4.0 {
                 let bow = (hash3(block as i32, sign as i32, 17, seed) - 0.5) * 1.2;
                 let start = (p.0 - pdx * run_b, p.1 - pdy * run_b);
@@ -237,8 +323,26 @@ pub fn plan_settlement_streets(planet: &Planet, cx: f32, cy: f32, era: TechEra) 
                 let origin = avenue_point(axis, cx, cy, 0.0, seed);
                 let ox = origin.0 + pdx * side * lateral;
                 let oy = origin.1 + pdy * side * lateral;
-                let forward = clear_run(planet, ox, oy, adx, ady, MAX_LANE_HALF, surface);
-                let backward = clear_run(planet, ox, oy, -adx, -ady, MAX_LANE_HALF, surface);
+                let forward = clear_run(
+                    planet,
+                    ox,
+                    oy,
+                    adx,
+                    ady,
+                    MAX_LANE_HALF,
+                    surface,
+                    ignore_buildings,
+                );
+                let backward = clear_run(
+                    planet,
+                    ox,
+                    oy,
+                    -adx,
+                    -ady,
+                    MAX_LANE_HALF,
+                    surface,
+                    ignore_buildings,
+                );
                 if forward + backward < 5.0 {
                     continue;
                 }
@@ -275,7 +379,10 @@ pub fn plan_settlement_streets(planet: &Planet, cx: f32, cy: f32, era: TechEra) 
 /// Idempotent: repainting only raises wear and pavement class, never lowers
 /// them, so calling this after a load or at an era upgrade is safe.
 pub fn paint_settlement_streets(planet: &mut Planet, cx: f32, cy: f32, era: TechEra) -> StreetPlan {
-    let plan = plan_settlement_streets(planet, cx, cy, era);
+    // Paint from the terrain-only frame. An already-reserved hearth (or a
+    // later house) must not truncate one side of the avenue or re-route the
+    // skeleton; the brush below still skips every reserved tile.
+    let plan = plan_settlement_streets_terrain(planet, cx, cy, era);
     let surface = plan.surface;
     let width = surface.width_tiles();
 

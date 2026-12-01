@@ -61,6 +61,7 @@ pub mod underground;
 pub mod weather;
 pub mod world_map;
 pub mod world_save;
+pub mod zoning;
 
 #[cfg(test)]
 mod balance_checks;

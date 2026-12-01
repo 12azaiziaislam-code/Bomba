@@ -1781,12 +1781,21 @@ impl Planet {
     /// never climbs a cliff or cuts a house in half even when terrain noise
     /// pushes the planned line sideways.
     pub fn street_ground_ok_at(&self, x: f32, y: f32, max_slope: f32) -> bool {
+        self.street_ground_ok_terrain_at(x, y, max_slope)
+            && self.building_id[self.idx_at(x, y)] == 0
+    }
+
+    /// The same terrain test as [`Self::street_ground_ok_at`] but ignoring
+    /// building reservations. Derived layout layers (settlement districts) use
+    /// this so the avenue axis and zone bands do not shift as houses fill the
+    /// street lots over the life of a village.
+    pub fn street_ground_ok_terrain_at(&self, x: f32, y: f32, max_slope: f32) -> bool {
         if y < 6.0 || y > (GRID_H as f32 - 7.0) {
             return false;
         }
         let idx = self.idx_at(x, y);
         let biome = self.biome[idx];
-        if biome.is_water() || self.river[idx] || self.building_id[idx] != 0 {
+        if biome.is_water() || self.river[idx] {
             return false;
         }
         if matches!(biome, Biome::Mountain | Biome::SnowPeak) {
