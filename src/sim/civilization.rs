@@ -7979,6 +7979,12 @@ fn try_street_plot(
 
     let setbacks = street_setbacks(kind);
     let size = kind.footprint_tiles();
+    // With a district plan, score the *plot centre* (not only the road tile):
+    // a house set back toward the plaza can otherwise land in the civic core,
+    // and a workshop can front an industrial lane while its body sits in the
+    // civic ring. Keep the best-zoned valid plot, returning immediately on a
+    // strong match so the search stays cheap.
+    let mut best: Option<(f32, (TileRect, Orientation))> = None;
     for &(_, rx, ry) in &ranked {
         let rotation = (placement_hash(seed ^ 0x51EE_7A11_0000_0002, rx, ry) * 4.0) as usize;
         // Start at a hash-chosen setback so the kerb is slightly ragged
@@ -8012,11 +8018,26 @@ fn try_street_plot(
                 let orientation = nearest_street_tile(planet, &rect)
                     .map(|(sx, sy)| facing_orientation(rect, sx as f32 + 0.5, sy as f32 + 0.5))
                     .unwrap_or(frontage);
-                return Some((rect, orientation));
+                let Some(plan) = zone else {
+                    return Some((rect, orientation));
+                };
+                let (px, py) = rect.center();
+                let preference =
+                    zoning::site_preference(planet, plan, kind, px, py);
+                if preference >= 0.95 {
+                    return Some((rect, orientation));
+                }
+                if best
+                    .as_ref()
+                    .map(|(score, _)| preference > *score + 1e-3)
+                    .unwrap_or(true)
+                {
+                    best = Some((preference, (rect, orientation)));
+                }
             }
         }
     }
-    None
+    best.map(|(_, site)| site)
 }
 
 /// One organic placement attempt. Returns a reserved-looking rectangle and
