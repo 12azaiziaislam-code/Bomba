@@ -262,6 +262,45 @@ impl ContextVec {
         }
     }
 
+    /// Plain-language meaning for the inspector: what the speaker was living
+    /// through when it used or invented this word. This is a translation aid
+    /// only; the simulation never stores these strings.
+    pub fn describe(self) -> String {
+        let (axis, value) = self.dominant_axis();
+        if value.abs() < 120 {
+            return "everyday mood".to_string();
+        }
+        let high = value > 0;
+        let text = match axis {
+            0 => {
+                if high { "restless energy" } else { "tired / low energy" }
+            }
+            1 => {
+                if high { "full belly" } else { "hungry" }
+            }
+            2 => {
+                if high { "predator nearby" } else { "feels safe" }
+            }
+            3 => {
+                if high { "wants company" } else { "lonely" }
+            }
+            4 => {
+                if high { "in danger" } else { "safe ground" }
+            }
+            5 => {
+                if high { "kin nearby" } else { "alone" }
+            }
+            6 => {
+                if high { "thinking about tools" } else { "no tools yet" }
+            }
+            7 => {
+                if high { "sick" } else { "healthy" }
+            }
+            _ => "everyday mood",
+        };
+        text.to_string()
+    }
+
     pub fn distance(self, other: Self) -> f32 {
         let sum: f32 = self
             .v
@@ -818,6 +857,22 @@ mod tests {
             closeness: 0.9,
             child: false,
         }
+    }
+
+    #[test]
+    fn context_describe_is_plain_language() {
+        assert_eq!(
+            ContextVec::new([0, -800, 0, 0, 0, 0, 0, 0]).describe(),
+            "hungry"
+        );
+        assert_eq!(
+            ContextVec::new([0, 900, 0, 0, 0, 0, 0, 0]).describe(),
+            "full belly"
+        );
+        assert_eq!(
+            ContextVec::new([0, 0, 0, 0, 0, 0, 0, 0]).describe(),
+            "everyday mood"
+        );
     }
 
     #[test]

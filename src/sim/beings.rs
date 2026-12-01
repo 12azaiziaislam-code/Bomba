@@ -1007,6 +1007,21 @@ where
     moved
 }
 
+/// One line recently spoken in the world. Kept in memory only (never saved)
+/// for the language inspector: the exact invented sound, the situation that
+/// produced it and how many nearby citizens heard it.
+#[derive(Clone, Debug)]
+pub struct SpokenLine {
+    pub speaker_id: u64,
+    pub speaker: String,
+    pub sound: String,
+    pub meaning: String,
+    pub year: f64,
+    pub listeners: u16,
+}
+
+pub const MAX_RECENT_SPEECH: usize = 48;
+
 pub struct BeingsWorld {
     pub ids: Vec<u64>,
     pub names: Vec<String>,
@@ -1030,6 +1045,9 @@ pub struct BeingsWorld {
     /// Per-individual open-ended proto-language. The old `Lexicon` above is
     /// kept for the fixed Concept/SpeechAct diplomacy layer.
     pub proto_lexicons: Vec<ProtoLexicon>,
+    /// Bounded recent spoken lines for the language inspector. Transient: not
+    /// part of the save file.
+    pub recent_speech: VecDeque<SpokenLine>,
     /// Per-citizen emergent referential code used by the live speech path.
     /// In-memory only: a world save does not store it (the save version is
     /// unchanged); loaded citizens are re-seeded deterministically from id.
@@ -1274,6 +1292,38 @@ pub struct BeingsWorld {
 }
 
 impl BeingsWorld {
+    /// Append one spoken line to the inspector log, de-duplicating an
+    /// immediate repeat and keeping the ring bounded.
+    pub fn note_speech(
+        &mut self,
+        speaker_id: u64,
+        speaker: String,
+        sound: String,
+        meaning: String,
+        year: f64,
+        listeners: u16,
+    ) {
+        let duplicate = self
+            .recent_speech
+            .back()
+            .map(|line| line.speaker_id == speaker_id && line.sound == sound)
+            .unwrap_or(false);
+        if duplicate {
+            return;
+        }
+        self.recent_speech.push_back(SpokenLine {
+            speaker_id,
+            speaker,
+            sound,
+            meaning,
+            year,
+            listeners,
+        });
+        while self.recent_speech.len() > MAX_RECENT_SPEECH {
+            self.recent_speech.pop_front();
+        }
+    }
+
     pub fn new(seed: u64, planet: &Planet, initial_count: usize) -> Self {
         let mut w = Self {
             ids: Vec::with_capacity(2048),
@@ -1330,6 +1380,7 @@ impl BeingsWorld {
             death_cause: Vec::with_capacity(2048),
             death_counts: DeathCounts::default(),
             recent_deaths: VecDeque::with_capacity(32),
+            recent_speech: VecDeque::with_capacity(MAX_RECENT_SPEECH),
             pending_remnant_deaths: Vec::with_capacity(64),
             death_pulses: VecDeque::with_capacity(MAX_DEATH_PULSES),
             carried_mats: Vec::with_capacity(2048),
@@ -4103,6 +4154,26 @@ impl BeingsWorld {
             if let Some(sound) = tick_sounds[i] {
                 self.last_sound[i] = Some(sound);
                 self.last_sound_context[i] = tick_sound_contexts[i];
+                // Keep a short, human-readable dialogue log for the inspector.
+                // Only the exact invented form and the speaker's lived
+                // situation are recorded; nothing here feeds back into the sim.
+                let listeners = decisions
+                    .iter()
+                    .filter(|d| d.heard_speaker_idx == Some(i))
+                    .count()
+                    .min(u16::MAX as usize) as u16;
+                let speaker = self.names[i].clone();
+                let meaning = tick_sound_contexts[i]
+                    .unwrap_or(ContextVec::ZERO)
+                    .describe();
+                self.note_speech(
+                    self.ids[i],
+                    speaker,
+                    sound.text(),
+                    meaning,
+                    year,
+                    listeners,
+                );
             }
 
             // Ground the heard sound against this listener's own situation.
@@ -6933,6 +7004,34 @@ mod tests {
     pub(super) fn flat_world(beings: usize) -> BeingsWorld {
         let planet = Planet::flat_test();
         BeingsWorld::new(0x51AD_1234, &planet, beings)
+    }
+
+    #[test]
+    fn recent_speech_log_is_bounded_and_deduplicated() {
+        let mut world = flat_world(3);
+        world.note_speech(1, "Aria".into(), "ka".into(), "hungry".into(), 1.0, 2);
+        // Same speaker immediately repeating the same form is one line.
+        world.note_speech(1, "Aria".into(), "ka".into(), "hungry".into(), 1.0, 2);
+        assert_eq!(world.recent_speech.len(), 1);
+        assert_eq!(world.recent_speech[0].sound, "ka");
+        assert_eq!(world.recent_speech[0].meaning, "hungry");
+
+        for i in 0..(MAX_RECENT_SPEECH + 10) {
+            world.note_speech(
+                1,
+                "Aria".into(),
+                format!("s{i}"),
+                "food".into(),
+                2.0,
+                0,
+            );
+        }
+        assert_eq!(world.recent_speech.len(), MAX_RECENT_SPEECH);
+        let expected_last = format!("s{}", MAX_RECENT_SPEECH + 9);
+        assert_eq!(
+            world.recent_speech.back().map(|l| l.sound.as_str()),
+            Some(expected_last.as_str())
+        );
     }
 
     fn trace_marker(tick: u64) -> TraceEntry {

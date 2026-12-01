@@ -5449,6 +5449,84 @@ impl GenesisApp {
             invented_total, learned_total, silent_lexicons
         ));
         ui.small("Each citizen invents sound sequences from its own energy, food, predator, social, hazard, kin, tech and sickness state. Nearby listeners ground heard sounds against their own situation.");
+
+        // ---- Plain-language view -----------------------------------------
+        // Aggregate the sounds that citizens actually invented, with the
+        // situation that produced them. This is the part a player can read;
+        // the statistical metrics remain below.
+        ui.separator();
+        theme::content_heading(ui, "Words you can hear");
+        let active = beings.active_len();
+        let mut words: std::collections::HashMap<String, (String, u32, u32, f32)> =
+            std::collections::HashMap::new();
+        for lex in beings.proto_lexicons.iter().take(active) {
+            for entry in &lex.entries {
+                let key = entry.sound.text();
+                let row = words
+                    .entry(key)
+                    .or_insert_with(|| (entry.context.describe(), 0, 0, 0.0));
+                row.1 += 1; // speakers that hold this sound
+                row.2 = row.2.saturating_add(entry.uses);
+                row.3 = row.3.max(entry.confidence);
+            }
+        }
+        let mut list: Vec<_> = words.into_iter().collect();
+        list.sort_by(|a, b| {
+            let sa = a.1 .2 as f32 * (0.30 + a.1 .3);
+            let sb = b.1 .2 as f32 * (0.30 + b.1 .3);
+            sb.total_cmp(&sa).then_with(|| a.0.cmp(&b.0))
+        });
+        list.truncate(10);
+        if list.is_empty() {
+            theme::caption(
+                ui,
+                "No words yet. Let citizens meet and live through a few needs; each one coins sounds for its own situation.",
+            );
+        } else {
+            egui::Grid::new("proto_words_grid")
+                .num_columns(4)
+                .spacing([8.0, 3.0])
+                .striped(true)
+                .show(ui, |ui| {
+                    ui.strong("Word");
+                    ui.strong("They use it for");
+                    ui.strong("Citizens");
+                    ui.strong("Uses");
+                    ui.end_row();
+                    for (sound, (meaning, speakers, uses, confidence)) in &list {
+                        ui.monospace(sound);
+                        ui.label(meaning);
+                        ui.monospace(format!("{}", speakers));
+                        ui.monospace(format!("{} ({:.0}%)", uses, confidence * 100.0));
+                        ui.end_row();
+                    }
+                });
+            theme::caption(
+                ui,
+                "Each row is a sound citizens invented. The meaning is the situation they most often used it in; Uses counts real utterances.",
+            );
+        }
+
+        ui.separator();
+        theme::content_heading(ui, "Recent conversations");
+        if beings.recent_speech.is_empty() {
+            theme::caption(
+                ui,
+                "No conversation yet. Raise the speed so citizens meet and speak; lines appear here as they happen.",
+            );
+        } else {
+            for line in beings.recent_speech.iter().rev().take(8) {
+                ui.label(format!("{}: \u{201c}{}\u{201d}", line.speaker, line.sound));
+                theme::caption(
+                    ui,
+                    &format!(
+                        "meaning: {}  \u{00b7}  {} listener(s)  \u{00b7}  year {:.0}",
+                        line.meaning, line.listeners, line.year
+                    ),
+                );
+            }
+        }
+
         ui.separator();
         theme::content_heading(ui, "Legacy Diplomacy Tracker (16 Syllables)");
         ui.label(format!(
