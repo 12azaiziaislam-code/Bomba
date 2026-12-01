@@ -23,6 +23,7 @@ use crate::sim::planet::{
 };
 use crate::sim::Simulation;
 use crate::sim::space::{OffworldBldKind, SpaceProgram};
+use crate::sim::street_lamps::{lamp_lit, LAMP_NIGHT_MIN};
 use crate::sim::terrain_25d::{
     column_exposes_wall, plan_columns, sample_column, DepthKey, SunLight, TerrainColumn,
     TerrainLod, TileView, WallDir, WorldKind,
@@ -82,6 +83,16 @@ const VOLUME_BUILDING_KINDS: [BuildingKind; 8] = [
 /// legacy single-texture composite keeps the draw-call count flat: one quad
 /// instead of four at mid zoom, where the extra layers are sub-pixel anyway.
 const LAYERED_HUMANOID_MIN_ZOOM: f32 = 8.0;
+
+// --- Street lamp pass -------------------------------------------------------
+// Lamps are small props, not terrain. Below this zoom their posts would be
+// sub-pixel noise, so the whole pass is skipped. The draw cap is global across
+// settlements; the simulation already caps lamps per settlement.
+pub const STREET_LAMP_MIN_ZOOM: f32 = 2.5;
+pub const STREET_LAMP_MAX_DRAWS: usize = 96;
+/// Largest ground-pool radius in screen points, so a very close camera cannot
+/// turn one lamp into a screen-wide wash.
+pub const STREET_LAMP_GLOW_MAX_PX: f32 = 120.0;
 
 // --- Unified depth compositing ---------------------------------------------
 //
@@ -474,6 +485,9 @@ pub mod sprite_tiles {
     pub const LIVESTOCK_YOUNG: Vec2 = Vec2::new(0.95, 0.80);
     /// Pack animal plus cart, a little wider than a citizen.
     pub const CARAVAN: Vec2 = Vec2::new(1.65, 1.05);
+    /// Street-lamp cell: a slim post with a hooded glass head, taller than a
+    /// citizen but much narrower so it reads as street furniture.
+    pub const STREET_LAMP: Vec2 = Vec2::new(0.80, 1.35);
     /// Rocket body during a liftoff; the exhaust trail hangs below the base.
     pub const ROCKET: Vec2 = Vec2::new(1.10, 1.65);
     /// Offworld colonist in a suit.
@@ -5126,6 +5140,92 @@ fn draw_building(
         building_draw_budget(b.kind, zoom, under_construction).total()
             <= MAX_BUILDING_OVERLAY_DRAWS
     );
+}
+
+/// Screen-space ground-pool radius for one lit lamp.
+///
+/// Zero in daylight (and for non-finite inputs), so the halo is strictly a
+/// night effect. The radius follows zoom but is capped, which keeps a single
+/// lamp from becoming a screen-wide glow at deep zoom.
+pub fn street_lamp_glow_radius(zoom: f32, night: f32) -> f32 {
+    if !night.is_finite() || night < LAMP_NIGHT_MIN || !zoom.is_finite() || zoom <= 0.0 {
+        return 0.0;
+    }
+    let weight = ((night - LAMP_NIGHT_MIN) / (1.0 - LAMP_NIGHT_MIN)).clamp(0.0, 1.0);
+    (zoom * (0.75 + 0.55 * weight)).clamp(0.0, STREET_LAMP_GLOW_MAX_PX)
+}
+
+/// Powered street lamps and their warm night pools.
+///
+/// The simulation caps lamps per settlement (`MAX_SETTLEMENT_LAMPS`) and this
+/// pass adds a global draw cap plus frustum culling. Halos are painted in a
+/// first loop and posts in a second, so the light never washes over a later
+/// lamp's sprite. Everything here is drawn before buildings and citizens, so
+/// the pools read as ground light and can never cover a person.
+pub fn draw_street_lamps(
+    painter: &egui::Painter,
+    atlas: &SpriteAtlas,
+    civ: &CivilizationSystem,
+    map_rect: Rect,
+    view_rect: Rect,
+    zoom: f32,
+    night: f32,
+) {
+    if !night.is_finite() || zoom < STREET_LAMP_MIN_ZOOM || civ.street_lamps.is_empty() {
+        return;
+    }
+    let night = night.clamp(0.0, 1.0);
+    let glow = street_lamp_glow_radius(zoom, night);
+
+    let mut visible: Vec<(&crate::sim::street_lamps::StreetLamp, Pos2, Rect, bool)> =
+        Vec::with_capacity(STREET_LAMP_MAX_DRAWS.min(civ.street_lamps.len()));
+    for lamp in &civ.street_lamps {
+        if visible.len() >= STREET_LAMP_MAX_DRAWS {
+            break;
+        }
+        let ground = ground_point(map_rect, Pos2::new(lamp.x, lamp.y), zoom);
+        let rect = ground_anchored_rect(ground, sprite_tiles::STREET_LAMP, 0.0, zoom);
+        if !view_rect.expand(glow + 8.0).intersects(rect) {
+            continue;
+        }
+        visible.push((lamp, ground, rect, lamp_lit(lamp, night)));
+    }
+
+    // Ground pools and a tiny head halo, all under the posts.
+    if glow > 0.0 {
+        for (_, ground, rect, lit) in &visible {
+            if !*lit {
+                continue;
+            }
+            let pool = Color32::from_rgba_unmultiplied(255, 190, 96, (34.0 * night) as u8);
+            let core = Color32::from_rgba_unmultiplied(255, 214, 138, (48.0 * night) as u8);
+            painter.add(egui::Shape::ellipse_filled(
+                *ground,
+                Vec2::new(glow, glow * 0.55),
+                pool,
+            ));
+            painter.add(egui::Shape::ellipse_filled(
+                *ground,
+                Vec2::new(glow * 0.55, glow * 0.30),
+                core,
+            ));
+            let head = Pos2::new(
+                rect.left() + rect.width() * (8.0 / 12.0),
+                rect.top() + rect.height() * (3.5 / 20.0),
+            );
+            painter.circle_filled(
+                head,
+                glow * 0.34,
+                Color32::from_rgba_unmultiplied(255, 212, 132, (30.0 * night) as u8),
+            );
+        }
+    }
+
+    for (_, ground, rect, lit) in visible {
+        contact_shadow(painter, ground, Vec2::new(0.38, 0.20), zoom, 26);
+        let frame = atlas.street_lamp_frame(lit);
+        painter.image(frame.texture.id(), rect, frame.uv, Color32::WHITE);
+    }
 }
 
 pub fn draw_villages_and_buildings(
@@ -10521,6 +10621,28 @@ mod tests {
         }
         // The public hook clamps writes so a bad caller cannot blow up glow.
         assert!((0.0..=1.0).contains(&fire_night_factor()));
+    }
+
+    #[test]
+    fn street_lamp_glow_is_night_only_and_bounded() {
+        assert_eq!(street_lamp_glow_radius(20.0, 0.0), 0.0);
+        assert_eq!(street_lamp_glow_radius(20.0, LAMP_NIGHT_MIN * 0.5), 0.0);
+        assert!(street_lamp_glow_radius(20.0, 1.0) > street_lamp_glow_radius(20.0, 0.3));
+        for zoom in [0.5, 1.0, 2.5, 20.0, 400.0] {
+            for night in [0.0, 0.15, 0.5, 1.0] {
+                let r = street_lamp_glow_radius(zoom, night);
+                assert!(r.is_finite() && (0.0..=STREET_LAMP_GLOW_MAX_PX).contains(&r));
+            }
+        }
+        // A very close camera cannot turn one lamp into a screen-wide wash.
+        assert_eq!(
+            street_lamp_glow_radius(10_000.0, 1.0),
+            STREET_LAMP_GLOW_MAX_PX
+        );
+        assert_eq!(street_lamp_glow_radius(f32::NAN, 1.0), 0.0);
+        assert_eq!(street_lamp_glow_radius(10.0, f32::NAN), 0.0);
+        // The global pass cap is a hard, documented bound.
+        assert!(STREET_LAMP_MAX_DRAWS >= 24 && STREET_LAMP_MAX_DRAWS <= 128);
     }
 
     #[test]

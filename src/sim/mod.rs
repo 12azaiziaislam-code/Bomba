@@ -50,6 +50,7 @@ pub mod society;
 pub mod solar_system;
 pub mod space;
 pub mod space_events;
+pub mod street_lamps;
 pub mod streets;
 pub mod tech;
 pub mod trace;

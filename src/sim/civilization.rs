@@ -29,6 +29,7 @@ use crate::sim::power_grid::PowerGrid;
 use crate::sim::prerequisites::{
     CivProfile, CivRequirements, CivRequirementsState, GovernmentChange, GovernmentTier, Structure,
 };
+use crate::sim::street_lamps::{self, StreetLamp};
 use crate::sim::remnants::{RemnantCause, RemnantsSystem};
 use crate::sim::schools::{classroom_capacity, teacher_quality, Curriculum, SchoolRecord};
 use crate::sim::social::{
@@ -1845,6 +1846,9 @@ pub struct CivilizationSystem {
     /// per building and coverage through streets/adjacency. Rebuilt every tick
     /// from authoritative state and deliberately not part of the save stream.
     pub power: PowerGrid,
+    /// Derived powered street lamps. Rebuilt from the road field and `power`
+    /// after every electricity refresh; never saved and never authoritative.
+    pub street_lamps: Vec<StreetLamp>,
     /// Emergent, need-driven transport inventions (travois, wheel, cart...).
     pub transport: TransportSystem,
     /// Persistent crop fields, soils, herds, breeds and barn storage.
@@ -1912,6 +1916,7 @@ impl CivilizationSystem {
             economy: Economy::new(seed),
             infrastructure: InfrastructureSystem::new(seed ^ 0x1F7A_5EED),
             power: PowerGrid::default(),
+            street_lamps: Vec::new(),
             transport: TransportSystem::new(seed),
             agri: Agriculture::new(seed ^ 0xA6C1_2026),
             institutions: Institutions::new(seed),
@@ -4293,6 +4298,14 @@ impl CivilizationSystem {
         // Nothing is stored: the snapshot is rebuilt from authoritative state
         // every tick and recomputed after a load.
         self.power = PowerGrid::derive_all(planet, &self.tribes);
+        // Street lamps depend on both the pavement and the derived coverage,
+        // so they are refreshed in the same pass. This is cheap, bounded per
+        // settlement and stays out of the save stream.
+        self.street_lamps = self
+            .tribes
+            .iter()
+            .flat_map(|t| street_lamps::settlement_lamps(planet, t, &self.power))
+            .collect();
         let power_coverages: Vec<(u32, f32)> = self
             .tribes
             .iter()
