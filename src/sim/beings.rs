@@ -6321,12 +6321,33 @@ impl BeingsWorld {
                 courtship.end_human(a, b);
                 continue;
             };
+            // The animation lives on the outdoor surface. If either partner is
+            // inside a home or another building, the sprites are hidden by the
+            // cutaway rules; drawing a ring between two hidden people produced
+            // the "courtship with a ghost" frames. End the presentation (the
+            // real pregnancy is unaffected).
+            if self.inside_home[ia]
+                || self.inside_home[ib]
+                || self.inside_building_id(ia).is_some()
+                || self.inside_building_id(ib).is_some()
+            {
+                courtship.end_human(a, b);
+                continue;
+            }
             // Walk the couple toward each other, bounded per tick and never
             // into water. Partners inside a home are already together.
             if ia != ib && !self.inside_home[ia] && !self.inside_home[ib] {
                 let dx = SpatialGrid::wrapped_dx(self.x[ia], self.x[ib]);
                 let dy = self.y[ib] - self.y[ia];
                 let d = (dx * dx + dy * dy).sqrt();
+                // A recorded courtship is a close embrace, not a map-wide
+                // tether. If the pair is separated by terrain, water or a
+                // building detour, stop animating rather than draw hearts over
+                // the empty midpoint for several days.
+                if d > 12.0 {
+                    courtship.end_human(a, b);
+                    continue;
+                }
                 if d > 1.0 && d < 28.0 {
                     let pull = ((d - 1.0) * 0.06).clamp(0.0, 0.10);
                     let ux = dx / d;

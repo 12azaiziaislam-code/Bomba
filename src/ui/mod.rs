@@ -1180,11 +1180,14 @@ impl GenesisApp {
         );
         let img =
             ColorImage::from_rgba_unmultiplied([TEX_W, TEX_H], &self.earth_lit);
+        // Linear sampling for the terrain only: the baked map is two texels
+        // per tile, so NEAREST magnified one flat tile colour into a visible
+        // square grid at close zoom. Sprites, fonts and UI icons stay NEAREST.
         match &mut self.earth_texture {
-            Some(tex) => tex.set(img, TextureOptions::NEAREST),
+            Some(tex) => tex.set(img, TextureOptions::LINEAR),
             None => {
                 self.earth_texture =
-                    Some(ctx.load_texture("earth_surface", img, TextureOptions::NEAREST));
+                    Some(ctx.load_texture("earth_surface", img, TextureOptions::LINEAR));
             }
         }
     }
@@ -2438,10 +2441,10 @@ impl GenesisApp {
             let rgba = self.sim.planet.render_rgba(0.6, 0.0, MapOverlay::Biome);
             let img = ColorImage::from_rgba_unmultiplied([TEX_W, TEX_H], &rgba);
             match &mut self.earth_texture {
-                Some(tex) => tex.set(img, TextureOptions::NEAREST),
+                Some(tex) => tex.set(img, TextureOptions::LINEAR),
                 None => {
                     self.earth_texture =
-                        Some(ctx.load_texture("earth_surface", img, TextureOptions::NEAREST));
+                        Some(ctx.load_texture("earth_surface", img, TextureOptions::LINEAR));
                 }
             }
         }
@@ -7259,6 +7262,11 @@ impl GenesisApp {
                 self.earth_zoom,
                 self.anim_time,
             );
+            // Ids actually painted this frame. Courtship hearts/rings only
+            // draw when both members are in these lists, so a hidden partner
+            // can never leave a ghost couple on screen.
+            let mut drawn_people: Vec<u64> = Vec::with_capacity(256);
+            let mut drawn_animals: Vec<u64> = Vec::with_capacity(256);
             draw_wildlife(
                 &painter,
                 at,
@@ -7269,6 +7277,7 @@ impl GenesisApp {
                 self.earth_zoom,
                 self.anim_time,
                 &mut self.wildlife_poses,
+                &mut drawn_animals,
             );
             draw_caravans(&painter, at, &self.sim.civ, map_rect, rect, self.earth_zoom);
             draw_infiltration_agents(
@@ -7301,10 +7310,14 @@ impl GenesisApp {
                 self.sim.elapsed_days,
                 &self.sim.courtship,
                 &self.sim.beings.pregnancies,
+                &mut drawn_people,
             );
             draw_courtship(
                 &painter,
                 &self.sim.courtship,
+                &self.sim.planet,
+                &drawn_people,
+                &drawn_animals,
                 map_rect,
                 rect,
                 self.earth_zoom,

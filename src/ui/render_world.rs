@@ -1685,7 +1685,9 @@ fn bridge_screen_geometry_shifted(
     let perp = Vec2::new(-dir.y, dir.x);
 
     let width_tiles = match span.kind {
-        CrossingKind::Ford => span.surface_kind().width_tiles().max(1.4),
+        // A ford is a shallow path, not a bridge deck: keep it narrow so it
+        // never becomes a wide glass-coloured panel lying over the water.
+        CrossingKind::Ford => span.surface_kind().width_tiles().clamp(0.9, 1.5),
         _ => span.surface_kind().width_tiles().max(1.8),
     };
     let half_width = (width_tiles * 0.5 * zoom).max(0.65);
@@ -1828,10 +1830,12 @@ fn draw_bridge_geometry(
         // A translucent wet band plus exposed stepping stones. The terrain
         // texture already tints the tiles pale; this makes the passage legible
         // at close zoom without pretending it is a deck.
+        // Very low alpha: the water texture remains visible through the
+        // crossing. The old 86-alpha fill read as a sheet of pale glass.
         painter.add(egui::Shape::convex_polygon(
             g.deck.to_vec(),
-            Color32::from_rgba_unmultiplied(126, 186, 208, 86),
-            Stroke::new(edge_w * 0.5, Color32::from_rgba_unmultiplied(96, 150, 176, 120)),
+            Color32::from_rgba_unmultiplied(126, 186, 208, 34),
+            Stroke::new(edge_w * 0.5, Color32::from_rgba_unmultiplied(96, 150, 176, 60)),
         ));
         let stone = (zoom * 0.20).clamp(0.8, 3.6);
         for p in &g.piers {
@@ -2208,41 +2212,22 @@ pub fn draw_terrain_25d(
     stats.skipped = plan.skipped;
     stats.stride = plan.stride;
     let tile_px = zoom.max(0.0001);
-    // Sampled columns stand for a whole `stride` block. Painting only one tile
-    // per sample left the rest of the block untinted, which read as a bright
-    // checkboard grid over the terrain at Region/Settlement zoom.
-    let cell_px = tile_px * plan.stride.max(1) as f32;
     // Extruded walls are only coherent per tile; at a coarse stride they would
     // appear as isolated floating blocks instead of a continuous cliff line.
     let draw_walls = lod.draws_side_walls() && tile_px >= 4.0 && plan.stride == 1;
 
-    for &(tx, ty) in &plan.tiles {
-        let col = sample_column(planet, tx, ty, sun);
-        let x0 = map_rect.left() + tx as f32 * tile_px;
-        let y0 = map_rect.top() + ty as f32 * tile_px;
-        let cell = Rect::from_min_size(Pos2::new(x0, y0), Vec2::splat(cell_px));
-
-        // Top surface: translucent black/white relief tint. The texture keeps
-        // its pixel-art detail; the tint only communicates slope lighting and
-        // is capped so ground relief never out-contrasts buildings/citizens.
-        let delta = (col.top_light - 1.0).clamp(-0.6, 0.6);
-        if delta.abs() > 0.012 {
-            let alpha = (delta.abs() * 62.0).clamp(2.0, 32.0) as u8;
-            let tint = if delta >= 0.0 {
-                Color32::from_rgba_unmultiplied(255, 250, 232, alpha)
-            } else {
-                Color32::from_rgba_unmultiplied(4, 8, 16, alpha)
-            };
-            painter.rect_filled(cell, 0.0, tint);
-            stats.columns += 1;
-        }
-
-        if draw_walls {
+    // No per-tile translucent relief quads. A solid tint per sampled tile is
+    // exactly a checkerboard of tile-sized windows on the ground (worse at
+    // deep zoom, where one tile fills many screen pixels). The base texture
+    // already carries the terrain colour; walls carry the physical relief.
+    if draw_walls {
+        for &(tx, ty) in &plan.tiles {
+            let col = sample_column(planet, tx, ty, sun);
             stats.walls += paint_column_walls(painter, planet, &col, map_rect, tile_px);
         }
     }
 
-    stats.columns = stats.columns.max(plan.tiles.len());
+    stats.columns = plan.tiles.len();
     stats
 }
 
@@ -5941,6 +5926,7 @@ pub fn draw_wildlife(
     zoom: f32,
     anim_time: f32,
     poses: &mut WildlifePoseStabilizer,
+    drawn: &mut Vec<u64>,
 ) {
     let lod = AgentLod::from_zoom(zoom);
     // Creatures switch to full sprites a little earlier than humanoids; the
@@ -6003,6 +5989,7 @@ pub fn draw_wildlife(
             painter.circle_stroke(pos, 5.0, Stroke::new(1.5, Color32::WHITE));
             continue;
         }
+        drawn.push(fauna.ids[i]);
         // Juveniles read as visibly smaller without a second sprite set. The
         // growth window is the species' real mature age, so a young hare is
         // adult-sized long before a young bear. A newborn also fades in over
@@ -6041,7 +6028,10 @@ pub fn draw_wildlife(
                 seed: fauna.ids[i],
             };
             let desired = wildlife_desired_pose(&input);
-            let (pose, ghost) = poses.resolve(fauna.ids[i], desired, anim_time);
+            // The pose stabilizer still snaps/blends the pose, but the old
+            // translucent "previous pose" duplicate is not painted: at 8-24 px
+            // it read as a second, ghost animal behind the real one.
+            let (pose, _ghost) = poses.resolve(fauna.ids[i], desired, anim_time);
             let frame = wildlife_pose_frame(&input, pose);
             let sprite = wildlife_sprite(atlas, sp, pose, frame);
             // Facing comes from the simulation's smoothed heading with
@@ -6061,22 +6051,6 @@ pub fn draw_wildlife(
             let shadow_r = (draw_tiles.x * zoom * 0.36).max(MIN_MARKER_PX);
             painter.circle_filled(pos, shadow_r, Color32::from_black_alpha(22));
             contact_shadow(painter, pos, draw_tiles, zoom, 52);
-            if let Some((ghost_pose, alpha)) = ghost {
-                let ghost_frame = wildlife_pose_frame(&input, ghost_pose);
-                let ghost_sprite = wildlife_sprite(atlas, sp, ghost_pose, ghost_frame);
-                let ghost_uv = oriented_sheet_uv(ghost_sprite.uv, fauna.facing[i] < 0);
-                painter.image(
-                    ghost_sprite.texture.id(),
-                    rect,
-                    ghost_uv,
-                    Color32::from_rgba_unmultiplied(
-                        255,
-                        255,
-                        255,
-                        (birth_alpha as f32 * alpha * 0.8) as u8,
-                    ),
-                );
-            }
             painter.image(
                 sprite.texture.id(),
                 rect.expand(zoom * 0.04),
@@ -7174,6 +7148,9 @@ fn draw_birth_flash_marker(
 pub fn draw_courtship(
     painter: &egui::Painter,
     courtship: &CourtshipSystem,
+    planet: &Planet,
+    drawn_people: &[u64],
+    drawn_animals: &[u64],
     map_rect: Rect,
     view_rect: Rect,
     zoom: f32,
@@ -7193,6 +7170,26 @@ pub fn draw_courtship(
     if stride != usize::MAX {
         for (idx, pair) in courtship.active().iter().enumerate() {
             if idx % stride != 0 {
+                continue;
+            }
+            // Both members must have been painted this frame. A pair whose
+            // partner is indoors, dormant, culled by the LOD budget or just
+            // outside the viewport has no visible second person, so a ring or
+            // hearts there would read as mating with a ghost.
+            let both_visible = if pair.kind.is_human() {
+                drawn_people.contains(&pair.a_id) && drawn_people.contains(&pair.b_id)
+            } else {
+                drawn_animals.contains(&pair.a_id) && drawn_animals.contains(&pair.b_id)
+            };
+            if !both_visible {
+                continue;
+            }
+            let a = ground_point(map_rect, Pos2::new(pair.ax, pair.ay), zoom);
+            let b = ground_point(map_rect, Pos2::new(pair.bx, pair.by), zoom);
+            if !view_rect.expand(48.0).contains(a) || !view_rect.expand(48.0).contains(b) {
+                continue;
+            }
+            if (a - b).length() / zoom.max(0.001) > 8.0 {
                 continue;
             }
             let center = ground_point(map_rect, Pos2::new(pair.x, pair.y), zoom);
@@ -7219,6 +7216,12 @@ pub fn draw_courtship(
         }
         let center = ground_point(map_rect, Pos2::new(burst.x, burst.y), zoom);
         if !view_rect.expand(64.0).contains(center) {
+            continue;
+        }
+        // Births inside a home/building are hidden by the cutaway rules; a
+        // flash painted on the roof or on empty ground looked like a ghost
+        // birth. The family is still visible when the cutaway is open.
+        if planet.building_id[planet.idx_at(burst.x, burst.y)] != 0 {
             continue;
         }
         if lod == CourtshipLod::Full {
@@ -7425,6 +7428,7 @@ pub fn draw_humanoids(
     day: f64,
     courtship: &CourtshipSystem,
     pregnancies: &PregnancyRegistry,
+    drawn: &mut Vec<u64>,
 ) {
     let lod = AgentLod::from_zoom(zoom);
     let sprite_mode = lod == AgentLod::Sprites;
@@ -7586,6 +7590,18 @@ pub fn draw_humanoids(
         if !pair.kind.is_human() {
             continue;
         }
+        // Only pose a couple whose *both* sprites are on screen and close
+        // together. A partner hidden indoors or outside the viewport must not
+        // leave the visible one leaning into empty ground.
+        let a = Pos2::new(map_rect.left() + pair.ax * zoom, map_rect.top() + pair.ay * zoom);
+        let b = Pos2::new(map_rect.left() + pair.bx * zoom, map_rect.top() + pair.by * zoom);
+        if !point_in_view(a, view_rect, 40.0) || !point_in_view(b, view_rect, 40.0) {
+            continue;
+        }
+        let sep_tiles = (a - b).length() / zoom.max(0.001);
+        if sep_tiles > 8.0 {
+            continue;
+        }
         if let Some(pose) = courtship.pose_for_pair(pair, pair.a_id) {
             courtship_poses.insert(pair.a_id, pose);
         }
@@ -7640,6 +7656,10 @@ pub fn draw_humanoids(
         if !is_selected && !courting && occluders.hides(pos, key, map_rect, zoom) {
             continue;
         }
+        // Record the ids that really got painted this frame. Courtship markers
+        // use this list so a ring can never outlive a partner hidden by the
+        // LOD subsample, a building or the viewport edge.
+        drawn.push(beings.ids[i]);
         // Feet/base on the citizen's ground point; all overlays use the body
         // rect so heads and labels follow the sprite at every zoom.
         let body = ground_anchored_rect(pos, sprite_tiles::CITIZEN, 0.0, zoom);
@@ -7760,7 +7780,11 @@ pub fn draw_humanoids(
                 anim_time,
                 seed: beings.ids[i],
             });
-            let (view, ghost) = poses.resolve(beings.ids[i], view, anim_time);
+            // Pose changes snap instead of cross-fading: the translucent
+            // "previous pose" copy looked like a ghost citizen standing behind
+            // the real one, especially during courtship, and it doubled every
+            // body layer at deep zoom.
+            let (view, _ghost) = poses.resolve(beings.ids[i], view, anim_time);
             let frame = view.frame as usize;
             debug_assert!(frame < HUMAN_WALK_FRAMES);
             let flip_x = view.facing.flip_x();
@@ -7810,11 +7834,6 @@ pub fn draw_humanoids(
                         );
                     }
                 };
-                // A pose or quarter-turn change cross-fades for a fraction of
-                // a second; gait frames inside one pose never ghost.
-                if let Some((previous, alpha)) = ghost {
-                    draw_stack(previous, alpha);
-                }
                 draw_stack(view, 1.0);
             } else {
                 let tex = atlas.humanoid_tex(beings.era[i], beings.culture[i], frame);

@@ -1945,12 +1945,15 @@ impl Planet {
                                         c[1] = lerp_u8(c[1], 236, frost);
                                         c[2] = lerp_u8(c[2], 244, frost);
                                     } else {
-                                        // Amplify the precomputed relief a
-                                        // little so slopes stay readable under
-                                        // the seasonal/lush tint.
+                                        // Keep the baked relief subtle. At
+                                        // 1.45x the per-tile hillshade turned
+                                        // smooth slopes into a checkerboard of
+                                        // strong light/dark rectangles once a
+                                        // tile covered dozens of screen pixels.
+                                        // The 2.5D walls carry the real relief.
                                         let relief =
-                                            1.0 + (self.hillshade[idx] - 1.0) * 1.45;
-                                        let shade = (0.76 + 0.28 * lush) * relief;
+                                            1.0 + (self.hillshade[idx] - 1.0) * 0.32;
+                                        let shade = (0.80 + 0.24 * lush) * relief;
                                         c[0] = (c[0] as f32 * shade + grain * 0.6).clamp(0.0, 255.0)
                                             as u8;
                                         c[1] = (c[1] as f32 * shade + grain * 0.85)
