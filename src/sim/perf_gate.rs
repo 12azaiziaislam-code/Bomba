@@ -6,7 +6,7 @@
 //! through `scripts/perf_gate.ps1` or:
 //!
 //! ```powershell
-//! cargo test --release --bin genesis_sim perf_gate_10k_release -- --ignored --nocapture --test-threads=1
+//! cargo test --release --bin genesis_sim_gpu perf_gate_10k_release -- --ignored --nocapture --test-threads=1
 //! ```
 //!
 //! Thresholds are deliberately generous against the documented measurement of

@@ -8,9 +8,9 @@
 //! Run them from the repository root:
 //!
 //! ```text
-//! cargo test --release --bin genesis_sim pixel_sprites::tests -- --nocapture
-//! cargo test --release --bin genesis_sim every_outfit_silhouette_is_nonempty_padded_and_not_a_white_box
-//! cargo test --release --bin genesis_sim outfit_catalog_has_100_distinct_outfits_and_deterministic_selection
+//! cargo test --release --bin genesis_sim_gpu pixel_sprites::tests -- --nocapture
+//! cargo test --release --bin genesis_sim_gpu every_outfit_silhouette_is_nonempty_padded_and_not_a_white_box
+//! cargo test --release --bin genesis_sim_gpu outfit_catalog_has_100_distinct_outfits_and_deterministic_selection
 //! ```
 //!
 //! What they prove, in order:

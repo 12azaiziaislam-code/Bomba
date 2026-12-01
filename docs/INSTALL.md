@@ -29,9 +29,9 @@ anything from the network, and neither package requires a separate runtime insta
 1. Verify the download against `SHA256SUMS.txt` (see [Verifying downloads](#verifying-downloads)).
 2. Extract the whole zip to a folder you can write to, for example
    `C:\Games\Genesis2D`. Do not run the executable from inside the zip preview.
-3. Keep the extracted layout together. `genesis_sim.exe` looks for `assets\data` next to itself,
+3. Keep the extracted layout together. `genesis_sim_gpu.exe` looks for `assets\data` next to itself,
    and the modding workflow expects that folder to remain writable.
-4. Run `genesis_sim.exe`.
+4. Run `genesis_sim_gpu.exe`.
 
 No installer, registry entry, service or administrator permission is used. To remove the portable
 copy, close the game and delete the extracted folder. Save files live outside that folder (see
@@ -117,7 +117,7 @@ an uninstall or reinstall. To remove everything, delete that folder manually aft
 
 Close the game, delete the extracted folder, and optionally delete `%APPDATA%\Genesis2D`.
 
-If a file is locked, make sure no `genesis_sim.exe` process is still running in Task Manager.
+If a file is locked, make sure no `genesis_sim_gpu.exe` process is still running in Task Manager.
 
 ## Verifying downloads
 
@@ -167,7 +167,7 @@ The script:
 
 1. Reads the version from `[package]` in `Cargo.toml`.
 2. Runs `cargo build --release` unless `-SkipBuild` is given, honouring `CARGO_TARGET_DIR`.
-3. Stages `genesis_sim.exe`, `LICENSE`, `README.md`, `assets\` and selected `docs\` files into
+3. Stages `genesis_sim_gpu.exe`, `LICENSE`, `README.md`, `assets\` and selected `docs\` files into
    `dist\stage\Genesis2D-<version>-win64`.
 4. Creates `dist\Genesis2D-<version>-win64.zip` with that folder as the archive root.
 5. Looks for `ISCC.exe` in the standard Inno Setup 6 locations (and on `PATH`). If found, it

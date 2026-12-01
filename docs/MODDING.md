@@ -160,7 +160,7 @@ same runtime path.
 
 ### Editing an installed build
 
-Place the seven JSON files in an `assets/data` directory beside `genesis_sim.exe`, or point
+Place the seven JSON files in an `assets/data` directory beside `genesis_sim_gpu.exe`, or point
 `GENESIS_DATA_DIR` at them, then restart. If the build is using its embedded pack, rebuild once
 (`cargo build --release`) to bake the new files into the executable.
 

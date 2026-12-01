@@ -117,7 +117,7 @@ From the repository root:
 git apply --check patch.diff
 git apply patch.diff
 cargo check --release
-cargo test --release --bin genesis_sim pixel_sprites::tests
+cargo test --release --bin genesis_sim_gpu pixel_sprites::tests
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts/pixel_lab.ps1 -Family characters
 ```
 

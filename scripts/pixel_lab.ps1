@@ -75,10 +75,10 @@ try {
         $env:TEMP = $scratch
         try {
             if (-not $SkipBuild) {
-                Write-Host "[pixel_lab] cargo test --release --bin genesis_sim dump_art_preview_ppm -- --ignored --nocapture"
+                Write-Host "[pixel_lab] cargo test --release --bin genesis_sim_gpu dump_art_preview_ppm -- --ignored --nocapture"
                 Push-Location $repo
                 try {
-                    & cargo test --release --bin genesis_sim dump_art_preview_ppm -- --ignored --nocapture
+                    & cargo test --release --bin genesis_sim_gpu dump_art_preview_ppm -- --ignored --nocapture
                     if ($LASTEXITCODE -ne 0) { throw "cargo test failed with exit code $LASTEXITCODE" }
                 }
                 finally { Pop-Location }

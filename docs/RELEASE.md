@@ -59,7 +59,7 @@ The zip has one top-level folder:
 
 ```text
 Genesis2D-<version>-win64/
-  genesis_sim.exe
+  genesis_sim_gpu.exe
   README.md
   LICENSE
   assets/    # data pack, fonts and AI overrides
@@ -73,7 +73,7 @@ The embedded fonts still work if `assets/` is removed.
 Useful options:
 
 ```powershell
-# Package an existing target\release\genesis_sim.exe without rebuilding
+# Package an existing target\release\genesis_sim_gpu.exe without rebuilding
 powershell -ExecutionPolicy Bypass -File scripts/release_package.ps1 -SkipBuild
 
 # Write somewhere other than dist/

@@ -37,9 +37,9 @@ if (Get-Command sccache -ErrorAction SilentlyContinue) {
 }
 
 Write-Host "CARGO_TARGET_DIR=$env:CARGO_TARGET_DIR" -ForegroundColor DarkGray
-Write-Host "cargo test --release --bin genesis_sim perf_gate_10k_release -- --ignored --nocapture --test-threads=1" -ForegroundColor Cyan
+Write-Host "cargo test --release --bin genesis_sim_gpu perf_gate_10k_release -- --ignored --nocapture --test-threads=1" -ForegroundColor Cyan
 
-& cargo test --release --quiet --bin genesis_sim perf_gate_10k_release -- --ignored --nocapture --test-threads=1
+& cargo test --release --quiet --bin genesis_sim_gpu perf_gate_10k_release -- --ignored --nocapture --test-threads=1
 $code = $LASTEXITCODE
 if ($code -ne 0) {
     Write-Host "Performance gate FAILED with exit code $code" -ForegroundColor Red

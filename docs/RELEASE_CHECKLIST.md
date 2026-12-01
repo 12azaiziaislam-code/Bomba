@@ -97,7 +97,7 @@ evidence are in [`CURRENT_GAPS.md`](CURRENT_GAPS.md).
       v12 benchmark; use the v15 command from `docs/SAVE_BENCH.md`:
 
   ```powershell
-  cargo test --release --bin genesis_sim save_bench_v15_2500_roundtrip_reports_cost -- --ignored --nocapture --test-threads=1
+  cargo test --release --bin genesis_sim_gpu save_bench_v15_2500_roundtrip_reports_cost -- --ignored --nocapture --test-threads=1
   ```
 
 - [ ] Record size and save/load timings on the release machine. Do not copy the old v12 table into
@@ -148,7 +148,7 @@ evidence are in [`CURRENT_GAPS.md`](CURRENT_GAPS.md).
   powershell -ExecutionPolicy Bypass -File scripts\build-fast.ps1
   ```
 
-- [ ] Confirm `target\release\genesis_sim.exe` exists and its timestamp matches the build.
+- [ ] Confirm `target\release\genesis_sim_gpu.exe` exists and its timestamp matches the build.
 - [ ] Launch the binary with no debugger attached and check the startup log for the renderer and GPU
       route. Expected default: wgpu/DX12 with GPU compute active, or an explicit CPU fallback.
 - [ ] Menu smoke test: world preview, `Enter` new world, `S` settings, `L` archive, `D` design
@@ -172,7 +172,7 @@ evidence are in [`CURRENT_GAPS.md`](CURRENT_GAPS.md).
 
 - [ ] Assemble a clean package directory containing at least:
 
-  - `genesis_sim.exe`;
+  - `genesis_sim_gpu.exe`;
   - `assets\data\` (the seven JSON files);
   - `assets\fonts\` and the licence texts;
   - `LICENSE`;

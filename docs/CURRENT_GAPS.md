@@ -14,8 +14,8 @@ with `CARGO_TARGET_DIR` pointed at a separate build directory.
 | `cargo check --release` | **PASS.** Finished the release profile in 53.29 s with warnings only (no errors). |
 | `cargo test --release release -- --test-threads=1` | **PASS.** 1 passed, 0 failed, 1 ignored (`perf_gate_10k_release` is ignored by design), 1,246 filtered out in the main binary. Other test binaries matched 0 tests. |
 | `cargo test --release save_ -- --test-threads=1` | **PASS.** 24 passed, 0 failed, 2 ignored (the v12/v15 benchmarks), 13.10 s in the main binary. Covers save slots, corruption rejection, packed planet layers, and v10-v16 migration paths. |
-| `cargo build --release` | **PASS.** Finished in 6 m 26 s. `genesis_sim.exe` (18,850,304 bytes) contains the `1.0.0` version strings used by the menu/footer. No Windows `VersionInfo` resource is embedded (the crate has no `build.rs`). |
-| Executable smoke test | **PASS.** `genesis_sim.exe --content-report` in a clean directory exited 0 and loaded the embedded pack (goods=5, recipes=5, buildings=12, tech=14, crops=5, animals=7, biomes=11). |
+| `cargo build --release` | **PASS.** Finished in 6 m 26 s. `genesis_sim_gpu.exe` (18,850,304 bytes) contains the `1.0.0` version strings used by the menu/footer. No Windows `VersionInfo` resource is embedded (the crate has no `build.rs`). |
+| Executable smoke test | **PASS.** `genesis_sim_gpu.exe --content-report` in a clean directory exited 0 and loaded the embedded pack (goods=5, recipes=5, buildings=12, tech=14, crops=5, animals=7, biomes=11). |
 | Relative Markdown link check | **PASS.** 30 Markdown files, 48 relative links, 0 missing. |
 | Full single-threaded release suite | **Not run during this documentation pass.** CI and the Release workflow run `cargo test --release --locked -- --test-threads=1`. |
 | Art goldens and design-coverage script | **Not re-run during this documentation pass.** The committed report is `docs/DESIGN_COVERAGE.md`. |

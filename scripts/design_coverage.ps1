@@ -30,8 +30,8 @@ if ($TargetDir -ne '') {
 }
 
 $env:GENESIS_WRITE_DESIGN_COVERAGE = '1'
-Write-Host 'cargo test --release --bin genesis_sim design_coverage -- --test-threads=1 --nocapture' -ForegroundColor Cyan
-& cargo test --release --bin genesis_sim design_coverage -- --test-threads=1 --nocapture
+Write-Host 'cargo test --release --bin genesis_sim_gpu design_coverage -- --test-threads=1 --nocapture' -ForegroundColor Cyan
+& cargo test --release --bin genesis_sim_gpu design_coverage -- --test-threads=1 --nocapture
 $code = $LASTEXITCODE
 Remove-Item Env:GENESIS_WRITE_DESIGN_COVERAGE -ErrorAction SilentlyContinue
 

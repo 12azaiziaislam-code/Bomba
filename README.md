@@ -157,13 +157,16 @@ scheme live in [`docs/images/README.md`](docs/images/README.md). In short: `main
 ### Commands
 
 ```powershell
-# From the repository root
-cargo build --release
-cargo run --release
+# From the repository root — one game artifact, no duplicated exe
+cargo build --release --bin genesis_sim_gpu
+cargo run --release --bin genesis_sim_gpu
 ```
 
-The executable is written to `target\release\genesis_sim.exe`. The first build downloads and
-compiles dependencies, including wgpu, so it takes noticeably longer than subsequent builds.
+The executable is written to `target\release\genesis_sim_gpu.exe`. A plain
+`cargo build --release` also builds the developer tools (`lab_experiment`, `mind_transfer`,
+`export_ai_assets`); run `scripts\clean_release.ps1` to keep only the game executable in the
+release folder. The first build downloads and compiles dependencies, including wgpu, so it takes
+noticeably longer than subsequent builds.
 
 Release packaging for Windows (portable zip and an optional Inno Setup installer) is documented in
 [`docs/INSTALL.md`](docs/INSTALL.md) and automated by `scripts/package_windows.ps1`.

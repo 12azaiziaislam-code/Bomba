@@ -26,14 +26,21 @@ if (-not $env:CARGO_TARGET_DIR) {
 $env:CARGO_BUILD_JOBS = "$Jobs"
 
 Write-Host "Building release (GPU default) with $Jobs jobs..." -ForegroundColor Cyan
-cargo build --release -j $Jobs
+cargo build --release --bin genesis_sim_gpu -j $Jobs
 if ($LASTEXITCODE -ne 0) { throw "build failed" }
 
-$exe = Join-Path $env:CARGO_TARGET_DIR 'release\genesis_sim.exe'
-$dst = Join-Path $root 'target\release\genesis_sim.exe'
+$exe = Join-Path $env:CARGO_TARGET_DIR 'release\genesis_sim_gpu.exe'
+$dst = Join-Path $root 'target\release\genesis_sim_gpu.exe'
 if (Test-Path $exe) {
-    Get-Process genesis_sim -ErrorAction SilentlyContinue | Stop-Process -Force
+    Get-Process genesis_sim_gpu -ErrorAction SilentlyContinue | Stop-Process -Force
     Start-Sleep -Milliseconds 500
     Copy-Item $exe $dst -Force
     Get-Item $dst | Select-Object LastWriteTime, Length | Format-List
+}
+
+# Keep target\release focused on the shipped game binary. Developer tools are
+# rebuilt on demand and are not part of the release folder.
+$clean = Join-Path $root 'scripts\clean_release.ps1'
+if (Test-Path $clean) {
+    & $clean -TargetDir (Join-Path $root 'target') -Quiet
 }

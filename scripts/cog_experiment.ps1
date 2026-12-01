@@ -38,8 +38,8 @@ if ($TargetDir -ne "") {
 }
 
 $env:GENESIS_COG_PRESET = $Config
-Write-Host "cargo test --release --bin genesis_sim -- --ignored --nocapture cog_exp::tests::run_preset" -ForegroundColor Cyan
-cargo test --release --quiet --bin genesis_sim -- --ignored --nocapture cog_exp::tests::run_preset
+Write-Host "cargo test --release --bin genesis_sim_gpu -- --ignored --nocapture cog_exp::tests::run_preset" -ForegroundColor Cyan
+cargo test --release --quiet --bin genesis_sim_gpu -- --ignored --nocapture cog_exp::tests::run_preset
 if ($LASTEXITCODE -ne 0) {
     throw "cognitive experiment '$Config' failed with exit code $LASTEXITCODE"
 }

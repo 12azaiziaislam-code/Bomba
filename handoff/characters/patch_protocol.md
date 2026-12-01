@@ -105,13 +105,13 @@ Exact commands and the final result line. Minimum:
 
 ```text
 cargo check --release
-cargo test --release --bin genesis_sim packed_sheet_budgets_fit
-cargo test --release --bin genesis_sim legacy_humanoid_frames_are_readable_and_budget_holds
-cargo test --release --bin genesis_sim portrait_sprites_are_centred_padded_and_fill_their_cells
-cargo test --release --bin genesis_sim outfit_catalog_has_100_distinct_outfits_and_deterministic_selection
-cargo test --release --bin genesis_sim every_outfit_silhouette_is_nonempty_padded_and_not_a_white_box
-cargo test --release --bin genesis_sim packed_sheet_cells_never_bleed_into_neighbours
-cargo test --release --bin genesis_sim pixel_sprites::tests
+cargo test --release --bin genesis_sim_gpu packed_sheet_budgets_fit
+cargo test --release --bin genesis_sim_gpu legacy_humanoid_frames_are_readable_and_budget_holds
+cargo test --release --bin genesis_sim_gpu portrait_sprites_are_centred_padded_and_fill_their_cells
+cargo test --release --bin genesis_sim_gpu outfit_catalog_has_100_distinct_outfits_and_deterministic_selection
+cargo test --release --bin genesis_sim_gpu every_outfit_silhouette_is_nonempty_padded_and_not_a_white_box
+cargo test --release --bin genesis_sim_gpu packed_sheet_cells_never_bleed_into_neighbours
+cargo test --release --bin genesis_sim_gpu pixel_sprites::tests
 ```
 
 If a test could not run, say so and why. "Should pass" is not a result.

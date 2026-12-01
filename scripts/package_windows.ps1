@@ -139,7 +139,7 @@ if ($env:CARGO_TARGET_DIR) {
 } else {
     $targetRoot = Join-Path $repo 'target'
 }
-$exePath = Join-Path (Join-Path $targetRoot 'release') 'genesis_sim.exe'
+$exePath = Join-Path (Join-Path $targetRoot 'release') 'genesis_sim_gpu.exe'
 
 Write-Host "Genesis 2D packaging" -ForegroundColor Cyan
 Write-Host "  version: $version"
@@ -156,15 +156,15 @@ if ($SkipBuild) {
     if ($null -eq (Get-Command cargo -ErrorAction SilentlyContinue)) {
         throw "cargo was not found on PATH. Install Rust (https://rustup.rs/) or use -SkipBuild with an existing release executable."
     }
-    Write-Host "Running cargo build --release ..." -ForegroundColor Cyan
-    & cargo build --release
+    Write-Host "Running cargo build --release --bin genesis_sim_gpu ..." -ForegroundColor Cyan
+    & cargo build --release --bin genesis_sim_gpu
     if ($LASTEXITCODE -ne 0) {
         throw "cargo build --release failed with exit code $LASTEXITCODE."
     }
 }
 
 if (-not (Test-Path -LiteralPath $exePath)) {
-    throw "Release executable not found: $exePath. Build it first with: cargo build --release"
+    throw "Release executable not found: $exePath. Build it first with: cargo build --release --bin genesis_sim_gpu"
 }
 $exeInfo = Get-Item -LiteralPath $exePath
 if ($exeInfo.Length -le 0) {
@@ -228,7 +228,7 @@ try {
     try {
         $entryNames = @($zip.Entries | ForEach-Object { $_.FullName.Replace('\', '/') })
         $requiredEntries = @(
-            "Genesis2D-$version-win64/genesis_sim.exe",
+            "Genesis2D-$version-win64/genesis_sim_gpu.exe",
             "Genesis2D-$version-win64/LICENSE",
             "Genesis2D-$version-win64/assets/data/goods.json",
             "Genesis2D-$version-win64/docs/INSTALL.md"

@@ -97,7 +97,7 @@ Both packages contain the same executable and data. The game has no external run
    (`Genesis2D-1.0.0-win64.zip.sha256` from CI, or `SHA256SUMS.txt` from
    `scripts/package_windows.ps1`).
 2. Extract the whole zip to a writable folder, for example `C:\Games\Genesis2D`.
-3. Run `genesis_sim.exe`. Keep `assets\data` next to the executable so the content pack loads.
+3. Run `genesis_sim_gpu.exe`. Keep `assets\data` next to the executable so the content pack loads.
 
 No installer, registry entry or administrator permission is used. To remove the portable copy,
 delete the extracted folder. Saves live in `%APPDATA%\Genesis2D` and are not deleted with it.
@@ -124,7 +124,7 @@ cargo build --release
 cargo run --release
 ```
 
-The executable is written to `target\release\genesis_sim.exe`. Requirements are Windows 10/11,
+The executable is written to `target\release\genesis_sim_gpu.exe`. Requirements are Windows 10/11,
 Rust stable with the MSVC toolchain, Visual Studio Build Tools with the C++ workload, and a
 DirectX 12-capable GPU (OpenGL fallback is available with `GENESIS_RENDERER=glow`). Building on
 Linux is supported by CI; macOS uses the same `eframe` stack but is not covered by CI.

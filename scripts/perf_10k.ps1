@@ -41,8 +41,8 @@ if (Get-Command sccache -ErrorAction SilentlyContinue) {
     & cmd.exe /c "sccache --start-server >nul 2>nul"
 }
 
-Write-Host "cargo test --release --bin genesis_sim $Filter -- --ignored --nocapture --test-threads=1" -ForegroundColor Cyan
-& cargo test --release --quiet --bin genesis_sim $Filter -- --ignored --nocapture --test-threads=1
+Write-Host "cargo test --release --bin genesis_sim_gpu $Filter -- --ignored --nocapture --test-threads=1" -ForegroundColor Cyan
+& cargo test --release --quiet --bin genesis_sim_gpu $Filter -- --ignored --nocapture --test-threads=1
 if ($LASTEXITCODE -ne 0) {
     throw "10,000-citizen benchmark failed with exit code $LASTEXITCODE"
 }

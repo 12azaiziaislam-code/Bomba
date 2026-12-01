@@ -59,7 +59,7 @@ $targetDir = $env:CARGO_TARGET_DIR
 if ([string]::IsNullOrWhiteSpace($targetDir)) {
     $targetDir = Join-Path $root 'target'
 }
-$exe = Join-Path (Join-Path $targetDir 'release') 'genesis_sim.exe'
+$exe = Join-Path (Join-Path $targetDir 'release') 'genesis_sim_gpu.exe'
 
 if (-not $SkipBuild) {
     if (-not (Get-Command cargo -ErrorAction SilentlyContinue)) {
@@ -67,8 +67,8 @@ if (-not $SkipBuild) {
     }
     if (-not $env:CARGO_BUILD_JOBS) { $env:CARGO_BUILD_JOBS = "$Jobs" }
 
-    Write-Host "[release_package] cargo build --release --locked (CARGO_TARGET_DIR=$targetDir)" -ForegroundColor Cyan
-    & cargo build --release --locked
+    Write-Host "[release_package] cargo build --release --locked --bin genesis_sim_gpu (CARGO_TARGET_DIR=$targetDir)" -ForegroundColor Cyan
+    & cargo build --release --locked --bin genesis_sim_gpu
     if ($LASTEXITCODE -ne 0) { Fail "cargo build failed with exit code $LASTEXITCODE" }
 }
 
@@ -100,7 +100,7 @@ New-Item -ItemType Directory -Force $appDir | Out-Null
 
 try {
     Write-Host "[release_package] staging $packageName" -ForegroundColor Cyan
-    Copy-Item $exe (Join-Path $appDir 'genesis_sim.exe') -Force
+    Copy-Item $exe (Join-Path $appDir 'genesis_sim_gpu.exe') -Force
     Copy-Item (Join-Path $root 'README.md') $appDir -Force
     Copy-Item (Join-Path $root 'LICENSE') $appDir -Force
 
@@ -126,7 +126,7 @@ try {
 
     # Verify the archive actually contains what a user needs to run it.
     $required = @(
-        "$packageName/genesis_sim.exe",
+        "$packageName/genesis_sim_gpu.exe",
         "$packageName/README.md",
         "$packageName/LICENSE",
         "$packageName/assets/data/goods.json",

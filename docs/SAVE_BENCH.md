@@ -45,7 +45,7 @@ if a future wave needs a smaller checkpoint rather than a faster load.
 Run it with:
 
 ```powershell
-cargo test --release --bin genesis_sim save_bench_v15_2500_roundtrip_reports_cost -- --ignored --nocapture --test-threads=1
+cargo test --release --bin genesis_sim_gpu save_bench_v15_2500_roundtrip_reports_cost -- --ignored --nocapture --test-threads=1
 ```
 
 ## v12 baseline (historical)
@@ -121,7 +121,7 @@ Benchmark (ignored; ~1 minute):
 ```powershell
 powershell -ExecutionPolicy Bypass -File scripts\save_bench.ps1
 # or directly:
-cargo test --release --bin genesis_sim save_bench_v12_roundtrip_reports_cost -- --ignored --nocapture --test-threads=1
+cargo test --release --bin genesis_sim_gpu save_bench_v12_roundtrip_reports_cost -- --ignored --nocapture --test-threads=1
 ```
 
 Fast integrity checks (part of the normal suite, ~11 s in release):

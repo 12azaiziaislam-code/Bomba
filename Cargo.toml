@@ -3,6 +3,26 @@ name = "genesis_sim"
 version = "1.0.0"
 edition = "2021"
 description = "2D Miniature Solar System, Emergent Neural Evolution & Civilization Simulator"
+# One explicit game binary: `cargo build --release` writes exactly
+# target/release/genesis_sim_gpu.exe instead of an auto-discovered
+# genesis_sim_gpu.exe plus a hand-made GPU copy.
+autobins = false
+
+[[bin]]
+name = "genesis_sim_gpu"
+path = "src/main.rs"
+
+[[bin]]
+name = "lab_experiment"
+path = "src/bin/lab_experiment.rs"
+
+[[bin]]
+name = "mind_transfer"
+path = "src/bin/mind_transfer.rs"
+
+[[bin]]
+name = "export_ai_assets"
+path = "src/bin/export_ai_assets.rs"
 
 [features]
 # GPU is the default: the UI renders through wgpu and GPU compute is enabled

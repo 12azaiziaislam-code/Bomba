@@ -67,7 +67,7 @@ SolidCompression=yes
 WizardStyle=modern
 
 UninstallDisplayName={#MyAppName} {#MyAppVersion}
-UninstallDisplayIcon={app}\genesis_sim.exe
+UninstallDisplayIcon={app}\genesis_sim_gpu.exe
 
 [Languages]
 ; English only, by design.
@@ -78,16 +78,16 @@ Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{
 
 [Files]
 ; The staging directory already has the final layout:
-;   genesis_sim.exe, LICENSE, README.md, assets\, docs\
+;   genesis_sim_gpu.exe, LICENSE, README.md, assets\, docs\
 Source: "{#StageDir}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
 
 [Icons]
-Name: "{group}\{#MyAppName}"; Filename: "{app}\genesis_sim.exe"; WorkingDir: "{app}"
+Name: "{group}\{#MyAppName}"; Filename: "{app}\genesis_sim_gpu.exe"; WorkingDir: "{app}"
 Name: "{group}\{cm:UninstallProgram,{#MyAppName}}"; Filename: "{uninstallexe}"
-Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\genesis_sim.exe"; WorkingDir: "{app}"; Tasks: desktopicon
+Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\genesis_sim_gpu.exe"; WorkingDir: "{app}"; Tasks: desktopicon
 
 [Run]
-Filename: "{app}\genesis_sim.exe"; Description: "{cm:LaunchProgram,{#MyAppName}}"; WorkingDir: "{app}"; Flags: nowait postinstall skipifsilent
+Filename: "{app}\genesis_sim_gpu.exe"; Description: "{cm:LaunchProgram,{#MyAppName}}"; WorkingDir: "{app}"; Flags: nowait postinstall skipifsilent
 
 [UninstallDelete]
 ; Installed files and shortcuts are tracked and removed by Inno Setup itself.
