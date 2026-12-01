@@ -14,7 +14,9 @@
 //! destroying or neglecting a link immediately reduces service.
 
 use crate::sim::civilization::{BuildingKind, TechEra, Tribe};
-use crate::sim::planet::{CrossingPolicy, Planet, GRID_H, GRID_W};
+use crate::sim::planet::{
+    CrossingPolicy, Planet, RoadSurface, GRID_H, GRID_W, SETTLEMENT_PAVING_PER_TICK,
+};
 use crate::sim::tech::TechId;
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BinaryHeap, HashMap, VecDeque};
@@ -1285,14 +1287,9 @@ impl InfrastructureSystem {
         for (kind, ax, ay, bx, by) in completed {
             self.stats.links_built += 1;
             if kind.network() == NetworkKind::Road {
-                use crate::sim::planet::RoadSurface;
                 let surface = match kind {
                     LinkKind::Rail => Some(RoadSurface::Railway),
-                    LinkKind::PavedRoad => Some(if t.era >= TechEra::Computing {
-                        RoadSurface::Asphalt
-                    } else {
-                        RoadSurface::Paved
-                    }),
+                    LinkKind::PavedRoad => Some(RoadSurface::settlement_target(t.era)),
                     LinkKind::DirtRoad => Some(RoadSurface::from_era(t.era)),
                     _ => None,
                 };
@@ -1420,15 +1417,19 @@ impl InfrastructureSystem {
         spent
     }
 
-    /// Era upgrade: dirt roads become paved once metallurgy is known.
-    fn upgrade_links(&mut self, t: &mut Tribe, dt_days: f32) {
+    /// Era upgrade: dirt roads become paved once metallurgy is known, and the
+    /// map is repainted with the era's pavement so the upgrade is visible,
+    /// not just a faster link in the transport graph.
+    fn upgrade_links(&mut self, planet: &mut Planet, t: &mut Tribe, dt_days: f32) {
         if t.era < TechEra::Metallurgy || dt_days <= 0.0 {
             return;
         }
         let tid = t.id;
+        let surface = RoadSurface::settlement_target(t.era);
         let mut budget = (t.materials * 0.08).max(0.0);
         let start = budget;
         let mut upgrades = 0u32;
+        let mut repaint: Vec<(f32, f32, f32, f32)> = Vec::new();
         for link in self.links.iter_mut() {
             if upgrades >= 2 || budget <= 0.0 {
                 break;
@@ -1448,6 +1449,17 @@ impl InfrastructureSystem {
             link.kind = LinkKind::PavedRoad;
             link.capacity = LinkKind::PavedRoad.base_capacity();
             upgrades += 1;
+            if let (Some(a), Some(b)) = (
+                self.nodes.iter().find(|n| n.id == link.a),
+                self.nodes.iter().find(|n| n.id == link.b),
+            ) {
+                repaint.push((a.x, a.y, b.x, b.y));
+            }
+        }
+        // Repaint after the loop: the same endpoint-seeded path is stamped, so
+        // the widened paved surface covers the old dirt track exactly.
+        for (ax, ay, bx, by) in repaint {
+            planet.paint_road(ax, ay, bx, by, surface);
         }
         let spent = start - budget;
         t.materials = (t.materials - spent).max(0.0);
@@ -1458,6 +1470,35 @@ impl InfrastructureSystem {
                 t.name, upgrades
             ));
         }
+    }
+
+    /// Era-driven settlement paving.
+    ///
+    /// Existing footpaths and lanes inside the settlement disc are rebuilt one
+    /// class at a time toward the surface this era can produce. The pass is
+    /// bounded by `SETTLEMENT_PAVING_PER_TICK`, costs no treasury material
+    /// (municipal labour is already abstracted in road wear) and is limited to
+    /// this settlement's ground, so neighbouring tribes' roads are untouched.
+    fn pave_settlement_streets(
+        &self,
+        planet: &mut Planet,
+        cx: f32,
+        cy: f32,
+        territory_radius: f32,
+        era: TechEra,
+    ) {
+        let target = RoadSurface::settlement_target(era);
+        if target <= RoadSurface::Trail {
+            return;
+        }
+        let radius = (territory_radius * 0.85).clamp(10.0, 56.0);
+        planet.upgrade_settlement_road_surfaces(
+            cx,
+            cy,
+            radius,
+            target,
+            SETTLEMENT_PAVING_PER_TICK,
+        );
     }
 
     fn refresh_fleet(&mut self, t: &Tribe) {
@@ -2073,7 +2114,14 @@ impl InfrastructureSystem {
         for t in tribes.iter_mut() {
             self.advance_construction(planet, t, dt_days, &mut events);
             self.wear_and_maintain(t, dt_days, &mut events);
-            self.upgrade_links(t, dt_days);
+            self.upgrade_links(planet, t, dt_days);
+            self.pave_settlement_streets(
+                planet,
+                t.center_x,
+                t.center_y,
+                t.territory_radius,
+                t.era,
+            );
             self.refresh_fleet(t);
             self.recompute_tribe(t.id);
         }
@@ -2274,6 +2322,54 @@ mod tests {
         assert!(materials < 100.0);
         sys.recompute_tribe(1);
         assert!(sys.coverage_for(1).road > 0.99);
+    }
+
+    /// Settlement paving is wired to the era gate: a trail inside the disc
+    /// becomes cobble at Metallurgy, a road outside the disc is left alone,
+    /// and a Stone & Fire settlement keeps its footpaths.
+    #[test]
+    fn era_road_paving_reaches_stone_inside_the_settlement() {
+        let mut planet = Planet::flat_test();
+        planet.paint_road(100.0, 300.0, 140.0, 300.0, RoadSurface::Trail);
+        // The painted street meanders, so pick a real road tile near the
+        // settlement centre rather than assuming the exact centre is paved.
+        let mut inside = 0;
+        for y in 294..=306 {
+            for x in 114..=126 {
+                let idx = y * GRID_W + x;
+                if planet.road[idx] >= crate::sim::planet::ROAD_TILE_MIN {
+                    inside = idx;
+                }
+            }
+        }
+        assert!(inside != 0, "painted settlement street not found");
+        let outside = planet.idx_at(400.0, 300.0);
+        planet.road[outside] = RoadSurface::Trail.strength();
+        planet.road_surface[outside] = RoadSurface::Trail as u8;
+
+        let sys = InfrastructureSystem::new(9);
+        for _ in 0..8 {
+            sys.pave_settlement_streets(&mut planet, 120.0, 300.0, 40.0, TechEra::Metallurgy);
+        }
+        assert_eq!(planet.road_surface[inside], RoadSurface::Paved as u8);
+        assert_eq!(planet.road_surface[outside], RoadSurface::Trail as u8);
+
+        let mut early = Planet::flat_test();
+        early.paint_road(200.0, 300.0, 240.0, 300.0, RoadSurface::Trail);
+        let mut path = 0;
+        for y in 294..=306 {
+            for x in 214..=226 {
+                let idx = y * GRID_W + x;
+                if early.road[idx] >= crate::sim::planet::ROAD_TILE_MIN {
+                    path = idx;
+                }
+            }
+        }
+        assert!(path != 0, "painted early street not found");
+        for _ in 0..4 {
+            sys.pave_settlement_streets(&mut early, 220.0, 300.0, 40.0, TechEra::StoneAndFire);
+        }
+        assert_eq!(early.road_surface[path], RoadSurface::Trail as u8);
     }
 
     #[test]
