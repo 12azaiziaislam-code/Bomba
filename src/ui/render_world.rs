@@ -3673,7 +3673,9 @@ impl BuildingVolume {
         let rel = ((b.door.0 - b.footprint.x) as f32 + 0.5) / fw;
         let width = (self.width() / fw * 0.65).min(self.width() * 0.22);
         let height = (self.facade().height() * 0.58).min(self.rect.height() * 0.24);
-        let anchor = self.left + rel.clamp(0.0, 1.0) * self.width();
+        // Keep the door on the visible facade, never hugging an outer corner
+        // (the simulation entrance can sit on the hidden east/west side).
+        let anchor = self.left + rel.clamp(0.28, 0.72) * self.width();
         let cx = anchor.clamp(self.left + width * 0.6, self.right - width * 0.6);
         let bottom = self.base_y - self.rect.height() * 0.012;
         Rect::from_min_max(
@@ -4913,15 +4915,20 @@ fn draw_building(
 
         if volume.is_none() && !matches!(
             b.kind,
-            BuildingKind::Hearth | BuildingKind::FarmPlot | BuildingKind::Launchpad
+            BuildingKind::Hearth
+                | BuildingKind::FarmPlot
+                | BuildingKind::Barn
+                | BuildingKind::Launchpad
         ) {
             // Legacy top-down door, kept for the close-up cutaway and far-out
-            // icon zooms. The medium-zoom volume path above projects it onto
-            // the facade instead.
+            // icon zooms. Barns already paint their big braced door in the
+            // sprite, so drawing this second door at the simulation entrance
+            // tile put a duplicate slab on the right edge. Keep the remaining
+            // kinds' door away from the outer wall too.
             let fw = b.footprint.w.max(1) as f32;
             let door_rel_x = ((b.door.0 - b.footprint.x) as f32 + 0.5) / fw;
             let door_center = Pos2::new(
-                ground.left() + door_rel_x.clamp(0.0, 1.0) * ground.width(),
+                ground.left() + door_rel_x.clamp(0.28, 0.72) * ground.width(),
                 ground.bottom() - ground.height() * 0.16,
             );
             let vertical_door = matches!(
