@@ -49,6 +49,7 @@ pub mod society;
 pub mod solar_system;
 pub mod space;
 pub mod space_events;
+pub mod streets;
 pub mod tech;
 pub mod trace;
 pub mod transport_tech;
@@ -281,6 +282,19 @@ impl Simulation {
         // Saved era bytes and raw discovery masks are caches. Re-derive the
         // authoritative era from real technology and operational institutions.
         sim.civ.recompute_derived_state();
+        // Street plans are derived, not saved: the seed comes from the centre,
+        // so re-planning after load reproduces the same skeleton. Repainting
+        // only raises pavement class and wear, which keeps routes saved by an
+        // older build intact while filling in blocks a newer plan expects.
+        let street_centres: Vec<(f32, f32, tech::TechEra)> = sim
+            .civ
+            .tribes
+            .iter()
+            .map(|t| (t.center_x, t.center_y, t.era))
+            .collect();
+        for (cx, cy, era) in street_centres {
+            streets::paint_settlement_streets(&mut sim.planet, cx, cy, era);
+        }
         Ok(sim)
     }
 

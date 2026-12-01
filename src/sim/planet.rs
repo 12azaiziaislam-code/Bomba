@@ -1482,6 +1482,162 @@ impl Planet {
         report
     }
 
+    /// Ground a planned street may be laid on: dry land, not a river, not a
+    /// mountain or snow peak, not reserved by a building, and not steeper than
+    /// the pavement class can follow. Settlement streets use this so a lane
+    /// never climbs a cliff or cuts a house in half even when terrain noise
+    /// pushes the planned line sideways.
+    pub fn street_ground_ok_at(&self, x: f32, y: f32, max_slope: f32) -> bool {
+        if y < 6.0 || y > (GRID_H as f32 - 7.0) {
+            return false;
+        }
+        let idx = self.idx_at(x, y);
+        let biome = self.biome[idx];
+        if biome.is_water() || self.river[idx] || self.building_id[idx] != 0 {
+            return false;
+        }
+        if matches!(biome, Biome::Mountain | Biome::SnowPeak) {
+            return false;
+        }
+        self.local_steepness(idx) <= max_slope
+    }
+
+    /// Stamp one settlement street brush at a world point.
+    ///
+    /// The brush is deliberately simpler than [`Self::stamp_road`]: the
+    /// organic wander already lives in the planned polyline, so this only
+    /// needs to fill a disc, break up its fringe and refuse bad ground.
+    fn stamp_street_brush(
+        &mut self,
+        cx: f32,
+        cy: f32,
+        surface: RoadSurface,
+        radius: f32,
+        seed: u64,
+    ) {
+        let reach = (radius + 0.45).ceil() as i32;
+        let core = (radius - 0.55).max(0.0);
+        let base_x = cx.floor() as i32;
+        let base_y = cy.floor() as i32;
+        for oy in -reach..=reach {
+            let ty = Self::clamp_y(base_y + oy);
+            for ox in -reach..=reach {
+                let tx = Self::wrap_x(base_x + ox);
+                let ddx = (tx as f32 + 0.5) - cx;
+                let ddy = (ty as f32 + 0.5) - cy;
+                let d = (ddx * ddx + ddy * ddy).sqrt();
+                if d > radius + 0.45 {
+                    continue;
+                }
+                let idx = ty * GRID_W + tx;
+                if !self.street_ground_ok_at(tx as f32 + 0.5, ty as f32 + 0.5, surface.max_slope()) {
+                    continue;
+                }
+                let edge = ((d - core) / (radius - core + 0.001)).clamp(0.0, 1.0);
+                if edge > 0.0 && hash3(tx as i32, ty as i32, 41, seed) > 1.0 - edge * 0.32 {
+                    continue;
+                }
+                let gain = (surface.strength() as f32 * (1.0 - 0.30 * edge)).round() as u8;
+                if self.road[idx] < gain {
+                    self.road[idx] = gain;
+                }
+                if self.road_surface[idx] < surface as u8 {
+                    self.road_surface[idx] = surface as u8;
+                }
+                self.mark_chunk_dirty_at(tx as f32 + 0.5, ty as f32 + 0.5);
+            }
+        }
+    }
+
+    /// Paint an explicitly planned street polyline at a fixed full width.
+    ///
+    /// Settlement plans ([`crate::sim::streets`]) own the geometry: an avenue,
+    /// cross streets, outer lanes and a central plaza. This brush only fills
+    /// the line, so it is safe to call repeatedly (repainting after a load or
+    /// after an era upgrade is idempotent) and it never lowers an existing
+    /// pavement class. Water, rivers, mountains, cliffs and reserved building
+    /// footprints are skipped tile by tile.
+    pub fn paint_street_path(
+        &mut self,
+        pts: &[(f32, f32)],
+        surface: RoadSurface,
+        width_tiles: f32,
+    ) {
+        if pts.len() < 2 {
+            return;
+        }
+        let width = width_tiles.max(1.0);
+        let radius = width * 0.5;
+        let seed = 0x51A7_9E37_u64
+            ^ (surface as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+            ^ (pts.len() as u64).rotate_left(13);
+        for pair in pts.windows(2) {
+            let (x0, y0) = pair[0];
+            let (x1, y1) = pair[1];
+            let mut dx = (x1 - x0).rem_euclid(GRID_W as f32);
+            if dx > GRID_W as f32 * 0.5 {
+                dx -= GRID_W as f32;
+            }
+            let dy = y1 - y0;
+            let len = (dx * dx + dy * dy).sqrt();
+            let steps = ((len * 1.1).ceil() as i32).clamp(1, 512);
+            for i in 0..=steps {
+                let t = i as f32 / steps as f32;
+                self.stamp_street_brush(x0 + dx * t, y0 + dy * t, surface, radius, seed);
+            }
+        }
+    }
+
+    /// Open a settlement plaza: a ragged paved disc that reads as a central
+    /// square. Buildings keep their tiles, so a plaza grows around the hearth
+    /// rather than erasing it.
+    pub fn paint_street_plaza(
+        &mut self,
+        cx: f32,
+        cy: f32,
+        radius: f32,
+        surface: RoadSurface,
+    ) {
+        let r = radius.clamp(1.0, 8.0);
+        let seed = 0x0F0F_F0F0_u64 ^ (surface as u64).wrapping_mul(0x9E37_79B9);
+        let reach = (r + 1.0).ceil() as i32;
+        let base_x = cx.floor() as i32;
+        let base_y = cy.floor() as i32;
+        for oy in -reach..=reach {
+            let ty = Self::clamp_y(base_y + oy);
+            for ox in -reach..=reach {
+                let tx = Self::wrap_x(base_x + ox);
+                let ddx = (tx as f32 + 0.5) - cx;
+                let ddy = (ty as f32 + 0.5) - cy;
+                let d = (ddx * ddx + ddy * ddy).sqrt();
+                if d > r {
+                    continue;
+                }
+                // The rim is scalloped, not a perfect circle.
+                let rim = 1.0 - (hash3(tx as i32, ty as i32, 53, seed) - 0.5) * 0.22;
+                if d > r * rim {
+                    continue;
+                }
+                let idx = ty * GRID_W + tx;
+                if !self.street_ground_ok_at(
+                    tx as f32 + 0.5,
+                    ty as f32 + 0.5,
+                    surface.max_slope(),
+                ) {
+                    continue;
+                }
+                let gain = surface.strength();
+                if self.road[idx] < gain {
+                    self.road[idx] = gain;
+                }
+                if self.road_surface[idx] < surface as u8 {
+                    self.road_surface[idx] = surface as u8;
+                }
+                self.mark_chunk_dirty_at(tx as f32 + 0.5, ty as f32 + 0.5);
+            }
+        }
+    }
+
     #[inline]
     fn road_water_at_idx(&self, idx: usize) -> bool {
         self.biome[idx].is_water() || self.river[idx]

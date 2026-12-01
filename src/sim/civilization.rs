@@ -2374,6 +2374,10 @@ impl CivilizationSystem {
             }
             if t.era > prev_era {
                 logs.push(format!("{} reached Era {}!", t.name, t.era.name()));
+                // Repave the settlement: the plan keeps its geometry (the seed
+                // comes from the centre), but the avenue and its cross streets
+                // widen and take the new era's surface material.
+                crate::sim::streets::paint_settlement_streets(planet, t.center_x, t.center_y, t.era);
             } else if t.era < prev_era {
                 logs.push(format!(
                     "⚠ Dark Age in {} (lost institutions or technology!)",
@@ -7207,6 +7211,10 @@ impl CivilizationSystem {
                     Orientation::South,
                 ));
                 planet.reserve_building_site(hearth_rect, hearth_id);
+                // Lay the settlement's street skeleton immediately, so the
+                // first houses front a real avenue instead of open ground.
+                // The hearth footprint is already reserved and is skipped.
+                crate::sim::streets::paint_settlement_streets(planet, hx, hy, TechEra::StoneAndFire);
 
                 let mut init_disc = 0_u16;
                 for idx in cluster {
