@@ -7247,6 +7247,7 @@ impl GenesisApp {
                     rect,
                     self.earth_zoom,
                     ambient_time,
+                    night,
                 );
             }
         }
