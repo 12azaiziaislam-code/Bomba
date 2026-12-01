@@ -58,9 +58,9 @@ use rand::Rng;
 use render_world::{
     context_color, draw_building_interiors, draw_caravans, draw_carcasses, draw_combat_vfx,
     draw_courtship, draw_disasters, draw_earth_liftoffs, draw_humanoids, draw_infiltration_agents,
-    draw_close_ground, draw_offworld_surface, draw_public_life, draw_terrain_25d, draw_trees,
-    draw_water_shimmer,
-    draw_villages_and_buildings, draw_weather_ground_overlay, draw_weather_overlay, draw_wildlife,
+    draw_close_ground, draw_offworld_surface, draw_public_life, draw_street_lamps,
+    draw_terrain_25d, draw_trees, draw_water_shimmer, draw_villages_and_buildings,
+    draw_weather_ground_overlay, draw_weather_overlay, draw_wildlife,
 };
 
 const UV_NORMAL: Rect = Rect::from_min_max(Pos2::new(0.0, 0.0), Pos2::new(1.0, 1.0));
@@ -7246,6 +7246,19 @@ impl GenesisApp {
                     ambient_time,
                 );
             }
+            // Powered street lamps sit on the ground under trees, buildings
+            // and citizens. The pass is a no-op outside paved powered towns,
+            // in daylight it shows dark posts, and at night it adds small warm
+            // pools only where the settlement really has coverage.
+            draw_street_lamps(
+                &painter,
+                at,
+                &self.sim.civ,
+                map_rect,
+                rect,
+                self.earth_zoom,
+                night,
+            );
             draw_trees(
                 &painter,
                 at,

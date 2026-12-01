@@ -1333,6 +1333,20 @@ pub const DETAIL_SHEET_COLS: usize = 16;
 pub const DETAIL_SHEET_ROWS: usize = 4;
 pub const DETAIL_SHEET_FRAMES: usize = DETAIL_SHEET_COLS * DETAIL_SHEET_ROWS;
 
+// --- Street lamp sheet ------------------------------------------------------
+// Two authored 12 x 20 cells: an unlit dark post and the same post with warm
+// glass. The sheet is 24 x 20 px, the smallest possible packed atlas that can
+// hold both variants. A street lamp is a derived prop, so this budget does not
+// touch the building, humanoid, fire or remnant grids.
+pub const LAMP_CELL_W: usize = 12;
+pub const LAMP_CELL_H: usize = 20;
+pub const LAMP_SHEET_COLS: usize = 2;
+pub const LAMP_SHEET_ROWS: usize = 1;
+pub const LAMP_SHEET_FRAMES: usize = LAMP_SHEET_COLS * LAMP_SHEET_ROWS;
+/// Frame 0 is the dark, unlit lamp; frame 1 is the warm, powered lamp.
+pub const LAMP_UNLIT_FRAME: usize = 0;
+pub const LAMP_LIT_FRAME: usize = 1;
+
 // --- Combustion sheet -------------------------------------------------------
 // One dedicated 8 x 6 grid of 24 x 32 cells (48 cells) carries every fire,
 // smoke and burn-scar frame. The grid is uniform because the atlas samples UVs
@@ -2074,6 +2088,10 @@ pub struct SpriteAtlas {
     /// ember beds and burnt-ground overlays (see the budget comment above).
     pub fire: SpriteSheet,
 
+    /// Two street-lamp cells: dark unlit post and warm lit post. Kept out of
+    /// the ground-detail and fire sheets so both keep their exact budgets.
+    pub street_lamps: SpriteSheet,
+
     /// Ruins (kind x material x tone x cause x decay) plus standalone remnants
     /// (graves, bundles, tipped cart, plague warnings) in one 32 x 32 sheet.
     pub remnants: SpriteSheet,
@@ -2119,6 +2137,7 @@ impl SpriteAtlas {
             HUMAN_OUTFIT_TAIL_FRAMES <= crate::ui::outfit_variants::OUTFIT_ATLAS_FRAME_BUDGET
         );
         debug_assert!(GroundDetail::ALL.len() <= DETAIL_SHEET_FRAMES);
+        debug_assert_eq!(LAMP_SHEET_FRAMES, 2);
         debug_assert_eq!(RUIN_FRAMES, 2112);
         debug_assert!(REMNANT_BASE + REMNANT_FRAMES <= REMNANT_SHEET_FRAMES);
 
@@ -2256,6 +2275,7 @@ impl SpriteAtlas {
         let humanoid_views = build_humanoid_view_sheet(ctx, creature_outline);
         let ground_details = build_ground_detail_sheet(ctx, outline);
         let fire = build_fire_sheet(ctx);
+        let street_lamps = build_street_lamp_sheet(ctx, outline);
 
         let remnants = build_remnant_sheet(ctx, outline);
         let livestock = LivestockAtlas::build(ctx);
@@ -2279,6 +2299,7 @@ impl SpriteAtlas {
             humanoid_views,
             ground_details,
             fire,
+            street_lamps,
             remnants,
             livestock,
         }
@@ -2665,6 +2686,12 @@ impl SpriteAtlas {
     /// Glowing coal bed left behind by a burnt-out flame.
     pub fn ember_bed_frame(&self, frame: usize) -> SpriteFrame<'_> {
         self.fire.frame(EMBER_BED_BASE + frame % EMBER_BED_FRAMES)
+    }
+
+    /// Street-lamp cell: the dark post when unlit, warm glass when powered.
+    pub fn street_lamp_frame(&self, lit: bool) -> SpriteFrame<'_> {
+        self.street_lamps
+            .frame(if lit { LAMP_LIT_FRAME } else { LAMP_UNLIT_FRAME })
     }
 
     /// Burnt-ground overlay for a `Planet::char` byte. Returns `None` at zero
@@ -5585,6 +5612,86 @@ fn build_wildlife_sheet(ctx: &egui::Context, outline: [u8; 4]) -> SpriteSheet {
         WILDLIFE_SHEET_COLS,
         WILDLIFE_SHEET_ROWS,
     )
+}
+
+/// Two-cell street-lamp sheet: unlit post then lit post. The tiny grid keeps
+/// the lamp art independent of every other packed budget.
+fn build_street_lamp_sheet(ctx: &egui::Context, outline: [u8; 4]) -> SpriteSheet {
+    let width = LAMP_SHEET_COLS * LAMP_CELL_W;
+    let height = LAMP_SHEET_ROWS * LAMP_CELL_H;
+    let mut data = vec![0_u8; width * height * 4];
+    for (frame, lit) in [(LAMP_UNLIT_FRAME, false), (LAMP_LIT_FRAME, true)] {
+        let canvas = make_street_lamp_sprite(lit, outline);
+        blit_cell(
+            &mut data,
+            width,
+            height,
+            frame,
+            LAMP_CELL_W,
+            LAMP_CELL_H,
+            &canvas,
+        );
+    }
+    let texture = ctx.load_texture(
+        "packed_street_lamps",
+        ColorImage::from_rgba_unmultiplied([width, height], &data),
+        TextureOptions::NEAREST,
+    );
+    SpriteSheet::new(
+        texture,
+        LAMP_CELL_W,
+        LAMP_CELL_H,
+        LAMP_SHEET_COLS,
+        LAMP_SHEET_ROWS,
+    )
+}
+
+/// Authored lamp post: a narrow iron post on a small foot, a short arm and a
+/// hooded glass lamp. The only difference between variants is the glass colour,
+/// so the silhouette stays stable while the light state reads at a glance.
+fn make_street_lamp_sprite(lit: bool, outline: [u8; 4]) -> PixelCanvas {
+    let mut canvas = PixelCanvas::new(LAMP_CELL_W, LAMP_CELL_H);
+    let iron = rgba(52, 49, 56);
+    let iron_hi = rgba(86, 82, 92);
+    let iron_dark = rgba(30, 29, 34);
+    let stone = rgba(64, 61, 64);
+    let hood = rgba(42, 40, 46);
+    let glass_unlit = rgba(92, 76, 50);
+    let glass_unlit_hi = rgba(132, 106, 62);
+    let glass_lit = rgba(255, 205, 112);
+    let glass_hot = rgba(255, 246, 202);
+
+    // Stone foot, wide enough to read at 1x zoom.
+    canvas.fill_rect(3, 16, 6, 2, stone);
+    canvas.set(3, 17, iron_dark);
+    canvas.set(8, 17, iron_dark);
+
+    // Post with a single lit edge, then the dark base of the shaft.
+    canvas.fill_rect(5, 6, 2, 10, iron);
+    for y in 6..=15 {
+        canvas.set(5, y, iron_hi);
+    }
+    for y in 10..=15 {
+        canvas.set(6, y, iron_dark);
+    }
+
+    // Short arm reaching to the lamp head.
+    canvas.hline(6, 8, 6, iron);
+    canvas.set(8, 5, iron_dark);
+
+    // Hood, glass and lower rim.
+    canvas.hline(7, 9, 2, hood);
+    canvas.fill_rect(7, 3, 3, 2, if lit { glass_lit } else { glass_unlit });
+    if lit {
+        canvas.set(8, 3, glass_hot);
+        canvas.set(7, 4, glass_hot);
+    } else {
+        canvas.set(8, 4, glass_unlit_hi);
+    }
+    canvas.hline(7, 9, 5, hood);
+
+    canvas.apply_outline(outline);
+    canvas
 }
 
 fn build_ground_detail_sheet(ctx: &egui::Context, outline: [u8; 4]) -> SpriteSheet {
@@ -15248,6 +15355,13 @@ mod tests {
             14,
             "view sheet lost its documented spare cells"
         );
+        // Street lamps: two authored cells, both inside the tiny dedicated
+        // sheet. This must stay a fixed, non-growing budget.
+        assert_eq!(LAMP_SHEET_FRAMES, 2);
+        assert_eq!(LAMP_SHEET_FRAMES, LAMP_SHEET_COLS * LAMP_SHEET_ROWS);
+        assert_eq!(LAMP_UNLIT_FRAME, 0);
+        assert_eq!(LAMP_LIT_FRAME, 1);
+        assert!(LAMP_LIT_FRAME < LAMP_SHEET_FRAMES);
         // Every front-pose cell index is distinct and inside the pose block.
         let mut pose_cells = std::collections::HashSet::new();
         for tier in 0..4 {
@@ -15284,6 +15398,89 @@ mod tests {
             }
         }
         assert_eq!(pose_cells.len(), HUMAN_VIEW_POSE_FRAMES);
+    }
+
+    /// Both lamp cells are valid, padded, deterministic and visibly different:
+    /// the lit frame must carry warm bright glass while the unlit one stays a
+    /// dark post.
+    #[test]
+    fn street_lamp_frames_are_valid_deterministic_and_distinct() {
+        let outline = [18, 16, 22, 255];
+        let unlit = make_street_lamp_sprite(false, outline);
+        let lit = make_street_lamp_sprite(true, outline);
+        assert_eq!((unlit.w, unlit.h), (LAMP_CELL_W, LAMP_CELL_H));
+        assert_eq!((lit.w, lit.h), (LAMP_CELL_W, LAMP_CELL_H));
+
+        for canvas in [&unlit, &lit] {
+            let (x0, y0, x1, y1) = canvas.content_bounds().expect("lamp content");
+            assert!(x0 >= 1 && y0 >= 1, "lamp lost its top/left margin");
+            assert!(
+                x1 + 1 < canvas.w && y1 + 1 < canvas.h,
+                "lamp touches the cell edge"
+            );
+            assert!(
+                y1 == LAMP_CELL_H - 2,
+                "lamp must share the ground line at row {} (got {y1})",
+                LAMP_CELL_H - 2
+            );
+            assert!(
+                canvas.opaque_count() >= 20,
+                "lamp silhouette is nearly empty"
+            );
+        }
+
+        // Same frame renders identically every time.
+        assert_eq!(
+            make_street_lamp_sprite(false, outline).data,
+            unlit.data,
+            "unlit lamp frame is not deterministic"
+        );
+        assert_eq!(
+            make_street_lamp_sprite(true, outline).data,
+            lit.data,
+            "lit lamp frame is not deterministic"
+        );
+        assert_ne!(unlit.data, lit.data, "lit and unlit frames are identical");
+
+        let mut lit_hot = 0usize;
+        let mut unlit_hot = 0usize;
+        for i in (0..lit.data.len()).step_by(4) {
+            if lit.data[i + 3] == 0 {
+                continue;
+            }
+            if lit.data[i] > 220 && lit.data[i + 1] > 180 && lit.data[i + 2] > 90 {
+                lit_hot += 1;
+            }
+            if unlit.data[i] > 220 && unlit.data[i + 1] > 180 && unlit.data[i + 2] > 90 {
+                unlit_hot += 1;
+            }
+        }
+        assert!(lit_hot >= 3, "lit lamp has no bright warm glass");
+        assert_eq!(unlit_hot, 0, "unlit lamp must not glow");
+        assert!(lit_hot > unlit_hot);
+
+        // Both packed cells resolve to distinct, inset UV rectangles.
+        let uv_unlit = packed_frame_uv(
+            LAMP_SHEET_COLS,
+            LAMP_SHEET_ROWS,
+            LAMP_CELL_W,
+            LAMP_CELL_H,
+            LAMP_UNLIT_FRAME,
+        );
+        let uv_lit = packed_frame_uv(
+            LAMP_SHEET_COLS,
+            LAMP_SHEET_ROWS,
+            LAMP_CELL_W,
+            LAMP_CELL_H,
+            LAMP_LIT_FRAME,
+        );
+        assert_ne!(uv_unlit, uv_lit);
+        for uv in [uv_unlit, uv_lit] {
+            assert!(
+                uv.min.x >= 0.0 && uv.min.y >= 0.0 && uv.max.x <= 1.0 && uv.max.y <= 1.0,
+                "lamp UV escaped the atlas"
+            );
+        }
     }
 
     #[test]

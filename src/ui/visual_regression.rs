@@ -416,6 +416,23 @@ fn render_ruins() -> ContactSheet {
     sheet
 }
 
+/// Unlit and lit street-lamp cells. This pins the two-variant atlas so a glass
+/// recolour or a post silhouette change cannot pass unnoticed.
+fn render_street_lamps() -> ContactSheet {
+    const SCALE: usize = 6;
+    const COLS: usize = LAMP_SHEET_COLS;
+    const ROWS: usize = LAMP_SHEET_ROWS;
+    const CELL_W: usize = LAMP_CELL_W * SCALE;
+    const CELL_H: usize = LAMP_CELL_H * SCALE;
+    let outline = [18, 16, 22, 255];
+    let mut sheet = ContactSheet::new("street_lamps", COLS, ROWS, CELL_W, CELL_H, SHEET_BG);
+    for (frame, lit) in [(LAMP_UNLIT_FRAME, false), (LAMP_LIT_FRAME, true)] {
+        let canvas = make_street_lamp_sprite(lit, outline);
+        sheet.blit(frame % COLS, frame / COLS, &canvas, [255; 3], SCALE);
+    }
+    sheet
+}
+
 fn render_terrain() -> ContactSheet {
     const SCALE: usize = 4;
     const COLS: usize = 13;
@@ -448,6 +465,7 @@ fn all_sheets() -> Vec<ContactSheet> {
         render_fire(),
         render_ruins(),
         render_terrain(),
+        render_street_lamps(),
     ]
 }
 
