@@ -42,6 +42,7 @@ use crate::sim::society::{
 use crate::sim::tech::{ResearchTargetError, TechContext, TechId, TechState};
 use crate::sim::transport_tech::{HaulStage, TransportSystem, TribeSurroundings};
 use crate::sim::underground::{self, OreKind, UndergroundWorld, SUPPORT_WOOD_COST};
+use crate::sim::zoning::{self, DistrictPlan, ZONE_PULL_TILES};
 use crate::ui::pixel_sprites::ReactionEmote;
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
@@ -7938,6 +7939,7 @@ fn try_street_plot(
     tribe: &Tribe,
     kind: BuildingKind,
     roads: &[(i32, i32)],
+    zone: Option<&DistrictPlan>,
 ) -> Option<(TileRect, Orientation)> {
     let seed = (tribe.id as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
         ^ (kind as u64).wrapping_mul(0xD1B5_4A32_D192_ED03);
@@ -7947,7 +7949,16 @@ fn try_street_plot(
             let dx = SpatialGrid::wrapped_dx(tribe.center_x, rx as f32 + 0.5);
             let dy = tribe.center_y - (ry as f32 + 0.5);
             let jitter = placement_hash(seed ^ 0x51EE_7A11_0000_0001, rx, ry) * 5.0;
-            ((dx * dx + dy * dy).sqrt() + jitter, rx, ry)
+            // The district pull is worth up to ZONE_PULL_TILES of detour. A
+            // missing plan contributes a constant, which leaves the old
+            // nearest-road ordering untouched.
+            let preference = zone
+                .map(|plan| {
+                    zoning::site_preference(planet, plan, kind, rx as f32 + 0.5, ry as f32 + 0.5)
+                })
+                .unwrap_or(0.0);
+            let pull = (1.0 - preference) * ZONE_PULL_TILES;
+            ((dx * dx + dy * dy).sqrt() + jitter + pull, rx, ry)
         })
         .collect();
     ranked.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2)));
@@ -8160,7 +8171,12 @@ fn try_organic_site(
 /// takes a street-facing plot with a small yard; if no plot is free the
 /// settlement waits instead of growing an isolated house in a field. Only a
 /// settlement with no nearby street falls back to the organic radius field.
-fn find_build_spot(
+///
+/// When the tribe has a hearth the site search also follows the derived
+/// district plan. Street plots in a preferred district are worth a bounded
+/// detour; the organic fallback samples several candidate sites and keeps the
+/// best-zoned one instead of taking the first valid patch of ground.
+pub(crate) fn find_build_spot(
     planet: &Planet,
     tribe: &Tribe,
     kind: BuildingKind,
@@ -8168,9 +8184,46 @@ fn find_build_spot(
 ) -> Option<(TileRect, Orientation)> {
     let scan = (tribe.territory_radius * 0.92).clamp(16.0, 72.0);
     let roads = road_tiles_near(planet, tribe.center_x, tribe.center_y, scan);
+    let zone = zoning::plan_districts(planet, tribe);
     if !roads.is_empty() {
-        return try_street_plot(planet, tribe, kind, &roads);
+        return try_street_plot(planet, tribe, kind, &roads, zone.as_ref());
     }
+
+    if let Some(plan) = zone.as_ref() {
+        let mut best: Option<(f32, (TileRect, Orientation))> = None;
+        let consider = |site: (TileRect, Orientation), best: &mut Option<(f32, (TileRect, Orientation))>| {
+            let (x, y) = site.0.center();
+            let preference = zoning::site_preference(planet, plan, kind, x, y);
+            if best
+                .as_ref()
+                .map(|(score, _)| preference > *score + 1e-4)
+                .unwrap_or(true)
+            {
+                *best = Some((preference, site));
+            }
+            preference
+        };
+        for clearance in [1.0_f32, 0.25] {
+            for _ in 0..80 {
+                if let Some(site) = try_organic_site(planet, tribe, kind, rng, &roads, clearance) {
+                    if consider(site, &mut best) >= 0.8 {
+                        return Some(site);
+                    }
+                }
+            }
+        }
+        // Last resort for a very packed village: keep the organic radius field
+        // but allow footprints to touch (they still may not overlap).
+        for _ in 0..96 {
+            if let Some(site) = try_organic_site(planet, tribe, kind, rng, &[], 0.0) {
+                if consider(site, &mut best) >= 0.8 {
+                    return Some(site);
+                }
+            }
+        }
+        return best.map(|(_, site)| site);
+    }
+
     for clearance in [1.0_f32, 0.25] {
         for _ in 0..80 {
             if let Some(site) = try_organic_site(planet, tribe, kind, rng, &roads, clearance) {

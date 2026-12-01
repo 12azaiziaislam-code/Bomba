@@ -213,6 +213,8 @@ status. Selecting one shows:
 - completed institutional technologies, the current research target, progress and missing
   requirements;
 - building counts (farms, barns, clinics, academies, workshops, markets, labs, launchpad);
+- a derived district summary (Civic, Residential, Market, Industry, Farm) with the real building
+  count and mean quality of each district;
 - agriculture: fields, mean soil quality, harvests and livestock head count;
 - media stack, trust, censorship, dominant medium and public mood;
 - libraries, volumes, shelves, books, readability and knowledge-loss counters;
@@ -280,6 +282,13 @@ Humanoids gather into groups. Once a group reaches **eight or more members**, it
 village with a name, colour and culture style derived from the local biome. Villages build homes,
 farms, clinics, workshops and the rest of their infrastructure autonomously, subject to material
 delivery, terrain, technology and prerequisite gates.
+
+Each settlement derives a district plan from its hearth, avenue axis, terrain and era. Civic
+institutions gather around the plaza, markets line the central avenue, homes take the quiet
+residential streets, workshops and labs sit in an outer downwind industrial wedge, and farms prefer
+fertile, flat outskirts away from industry. New buildings score sites against that plan, while
+existing buildings are never moved. The plan is recalculated from the world and is not stored in a
+save.
 
 Culture styles are **Timberland**, **Sunstone**, **Verdant** and **Highland**. They influence
 appearance and some preferences; they are not fixed factions.
