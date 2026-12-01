@@ -15,6 +15,7 @@
 
 use crate::sim::civilization::{BuildingKind, TechEra, Tribe};
 use crate::sim::planet::{CrossingPolicy, Planet, GRID_H, GRID_W};
+use crate::sim::tech::TechId;
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BinaryHeap, HashMap, VecDeque};
 
@@ -656,9 +657,10 @@ pub struct InfrastructureSystem {
     next_node_id: u32,
     next_link_id: u32,
     intertribe_cooldown: f32,
-    /// Last observed (completed building count, era) per tribe. Avoids
-    /// rebuilding the node/link star every tick when nothing changed.
-    synced: BTreeMap<u32, (usize, TechEra)>,
+    /// Last observed (completed building count, era, completed tech mask) per
+    /// tribe. Avoids rebuilding the node/link star every tick when nothing
+    /// changed while still reacting when Electricity is researched.
+    synced: BTreeMap<u32, (usize, TechEra, u64)>,
     seed: u64,
 }
 
@@ -942,18 +944,31 @@ impl InfrastructureSystem {
             }
         }
 
-        if t.era >= TechEra::Metallurgy && self.find_kind(t.id, NodeKind::PowerPlant).is_none() {
-            let (ox, oy) = NodeKind::PowerPlant.source_offset();
-            if let Some(n) = self.add_node(
-                t.id,
-                NodeKind::PowerPlant,
-                t.center_x + ox,
-                t.center_y + oy,
-                None,
-            ) {
+        // A power plant is not a free era bonus: it exists only after the
+        // Electricity technology and only while real workshops run generators.
+        let workshop_generators = t.operational_buildings(BuildingKind::Workshop) as f32;
+        let power_supply = if t.tech.is_complete(TechId::Electricity) {
+            workshop_generators * 6.0
+        } else {
+            0.0
+        };
+        if power_supply > 0.0 {
+            if let Some(n) = self.find_kind(t.id, NodeKind::PowerPlant) {
                 if let Some(node) = self.nodes.iter_mut().find(|x| x.id == n) {
-                    node.supply[NetworkKind::Power.index()] =
-                        6.0 + t.era as usize as f32 * 3.0;
+                    node.supply[NetworkKind::Power.index()] = power_supply;
+                }
+            } else {
+                let (ox, oy) = NodeKind::PowerPlant.source_offset();
+                if let Some(n) = self.add_node(
+                    t.id,
+                    NodeKind::PowerPlant,
+                    t.center_x + ox,
+                    t.center_y + oy,
+                    None,
+                ) {
+                    if let Some(node) = self.nodes.iter_mut().find(|x| x.id == n) {
+                        node.supply[NetworkKind::Power.index()] = power_supply;
+                    }
                 }
             }
         }
@@ -1739,6 +1754,33 @@ impl InfrastructureSystem {
                 l.tribe_id == tribe_id && !l.active && l.is_complete()
             })
             .count() as u32;
+        self.effects.insert(
+            tribe_id,
+            Self::effects_from(coverage, road_quality, failures),
+        );
+    }
+
+    /// Replace the flow-derived power coverage with the settlement power
+    /// model's result and refresh the multipliers that depend on it. The
+    /// physical graph still supplies water, roads and telecom; electricity is
+    /// authoritative in `power_grid`.
+    pub fn set_power_coverage(&mut self, tribe_id: u32, power: f32) {
+        let Some(existing) = self.effects.get(&tribe_id).copied() else {
+            return;
+        };
+        let mut coverage = self.compute_coverage(tribe_id);
+        coverage.power = power.clamp(0.0, 1.0);
+        self.effects.insert(
+            tribe_id,
+            Self::effects_from(coverage, existing.road_quality, existing.maintenance_failures),
+        );
+    }
+
+    fn effects_from(
+        coverage: ServiceCoverage,
+        road_quality: f32,
+        failures: u32,
+    ) -> InfraEffects {
         let trade_multiplier = (1.0
             + road_quality * 0.15
             + coverage.road * 0.10
@@ -1767,26 +1809,23 @@ impl InfrastructureSystem {
             .clamp(1.0, 2.0);
         let transport_cost = (1.0 - road_quality * 0.12 - coverage.rail * 0.20)
             .clamp(0.55, 1.0);
-        self.effects.insert(
-            tribe_id,
-            InfraEffects {
-                water_coverage: coverage.water,
-                sewer_coverage: coverage.sewer,
-                power_coverage: coverage.power,
-                telecom_coverage: coverage.telecom,
-                road_coverage: coverage.road,
-                rail_coverage: coverage.rail,
-                port_coverage: coverage.port,
-                road_quality,
-                trade_multiplier,
-                health_multiplier,
-                construction_multiplier,
-                conflict_mobility,
-                transport_speed,
-                transport_cost,
-                maintenance_failures: failures,
-            },
-        );
+        InfraEffects {
+            water_coverage: coverage.water,
+            sewer_coverage: coverage.sewer,
+            power_coverage: coverage.power,
+            telecom_coverage: coverage.telecom,
+            road_coverage: coverage.road,
+            rail_coverage: coverage.rail,
+            port_coverage: coverage.port,
+            road_quality,
+            trade_multiplier,
+            health_multiplier,
+            construction_multiplier,
+            conflict_mobility,
+            transport_speed,
+            transport_cost,
+            maintenance_failures: failures,
+        }
     }
 
     /// Recompute flows, connectivity and coverage for one tribe.
@@ -2023,6 +2062,7 @@ impl InfrastructureSystem {
                     .filter(|b| b.construction_left <= 0.0 && b.condition > 0.05)
                     .count(),
                 t.era,
+                t.tech.completed_mask(),
             );
             if self.synced.get(&t.id).copied() != Some(sig) {
                 self.sync_tribe(planet, t, year);
