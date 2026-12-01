@@ -4393,9 +4393,11 @@ impl BeingsWorld {
                 } else {
                     InteriorActivity::Working
                 };
-                if self.inside_home[i] {
-                    self.energy[i] = (self.energy[i] + 2.4 * sim_dt).min(self.max_energy[i]);
-                }
+                // Resting at home only halves the drain (see `home_discount`);
+                // it does not create energy from nothing. Free overnight
+                // regeneration was why citizens could sit for a year without
+                // eating and never starve.
+                self.inside_home[i] = self.home_id[i] == self.inside_building[i];
                 self.walk_phase[i] = settle_gait(self.walk_phase[i], sim_dt);
             } else {
                 let (sin_a, cos_a) = dec.angle.sin_cos();
@@ -5059,7 +5061,16 @@ impl BeingsWorld {
                     }
                 }
             }
-            if dec.eat_hunt > -0.15 {
+            // Eat carried food first. This is energy stored by earlier
+            // grazing, hunting or trade, not free regeneration.
+            if self.energy[i] < self.max_energy[i] * 0.88 && self.food_inv[i] > 0.30 {
+                let bite = self.food_inv[i].min(0.55);
+                self.food_inv[i] = (self.food_inv[i] - bite).max(0.0);
+                self.energy[i] = (self.energy[i] + bite * 34.0).min(self.max_energy[i]);
+            }
+            // Grazing is an active choice (or an emergency), not a passive
+            // faucet that runs while the citizen socialises by the fire.
+            if dec.eat_hunt > 0.05 || self.energy[i] < self.max_energy[i] * 0.30 {
                 if dec.eat_hunt > 0.35
                     && self.energy[i] < self.max_energy[i] * 0.82
                     && fauna.herbivore_count > 160
@@ -5108,7 +5119,16 @@ impl BeingsWorld {
                         }
                     }
                 } else if self.energy[i] < self.max_energy[i] * 0.94 {
-                    let eaten = planet.graze_at(self.x[i], self.y[i], 0.17 * sim_dt);
+                    // Only real forage ground feeds: not a roof, a road or a
+                    // packed hearth yard. The old 0.17 rate also let one tile
+                    // out-produce the whole daily drain.
+                    let gidx = planet.idx_at(self.x[i], self.y[i]);
+                    let graze_ok = planet.building_id[gidx] == 0 && planet.road[gidx] < 20;
+                    let eaten = if graze_ok {
+                        planet.graze_at(self.x[i], self.y[i], 0.07 * sim_dt)
+                    } else {
+                        0.0
+                    };
                     if eaten > 0.001 {
                         self.energy[i] = (self.energy[i] + eaten * 98.0).min(self.max_energy[i]);
                         self.food_inv[i] = (self.food_inv[i] + eaten * 3.5).min(14.0);
