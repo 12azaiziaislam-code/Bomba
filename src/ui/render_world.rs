@@ -8228,15 +8228,21 @@ fn draw_char(painter: &egui::Painter, center: Pos2, idx: u32, amount: f32, zoom:
     if amount <= 0.02 {
         return;
     }
-    painter.rect_filled(
-        Rect::from_center_size(center, Vec2::splat(zoom * 0.98)),
-        0.0,
-        Color32::from_rgba_unmultiplied(26, 22, 20, (amount * 168.0) as u8),
+    // Soft overlapping char blobs, never a tile-sized opaque square: a solid
+    // rectangle per burning tile was the dark checkerboard under the flames.
+    let h = variant_hash(FIRE_HASH_SALT ^ idx as u64);
+    let ox = ((h & 0xFF) as f32 / 255.0 - 0.5) * zoom * 0.24;
+    let oy = (((h >> 8) & 0xFF) as f32 / 255.0 - 0.5) * zoom * 0.24;
+    let c = center + Vec2::new(ox, oy);
+    painter.circle_filled(
+        c,
+        zoom * 0.62,
+        Color32::from_rgba_unmultiplied(30, 25, 22, (amount * 92.0) as u8),
     );
-    painter.rect_filled(
-        Rect::from_center_size(center, Vec2::splat(zoom * 0.60)),
-        0.0,
-        Color32::from_rgba_unmultiplied(11, 9, 8, (amount * 96.0) as u8),
+    painter.circle_filled(
+        c + Vec2::new(ox * 0.4, oy * 0.4),
+        zoom * 0.38,
+        Color32::from_rgba_unmultiplied(14, 12, 10, (amount * 78.0) as u8),
     );
     let h = variant_hash(FIRE_HASH_SALT ^ idx as u64);
     let specks = 1 + (h % 3) as usize;
@@ -8309,6 +8315,13 @@ pub fn draw_fire_overlay(
         if !cull.contains(center) {
             continue;
         }
+        // Break the one-flame-per-tile lattice: a deterministic sub-tile
+        // offset makes neighbouring fires overlap like a real front instead of
+        // standing in a perfect grid.
+        let jh = variant_hash(FIRE_HASH_SALT ^ idx as u64 ^ 0x9E37_79B9);
+        let jx = ((jh & 0xFF) as f32 / 255.0 - 0.5) * zoom * 0.34;
+        let jy = (((jh >> 8) & 0xFF) as f32 / 255.0 - 0.5) * zoom * 0.18;
+        let center = center + Vec2::new(jx, jy);
         let cap = planet.biome[idx].carrying_capacity().max(0.05);
         let fuel = (planet.biomass[idx] / cap).clamp(0.0, 1.0);
         tiles.push((raw, flame_params(raw, fire, fuel, wind_x, anim_time), center));
@@ -8541,22 +8554,15 @@ pub fn draw_fire_overlay(
                     center.x + drift,
                     center.y + zoom * 0.1 - zoom * 0.55 - rise,
                 );
-                let radius = zoom * (0.16 + 0.42 * ph) * (0.8 + 0.4 * r0);
-                let alpha = ((1.0 - ph).powf(1.2) * (30.0 + 40.0 * params.intensity)) as u8;
+                let radius = zoom * (0.10 + 0.26 * ph) * (0.8 + 0.4 * r0);
+                let alpha =
+                    ((1.0 - ph).powf(1.6) * (14.0 + 18.0 * params.intensity)) as u8;
+                // One small, dark, fading puff. The old pair of large pale
+                // circles read as translucent bubbles floating over the fire.
                 painter.circle_filled(
                     p,
                     radius,
-                    mix_alpha([60, 54, 50], [178, 184, 190], ph, alpha),
-                );
-                painter.circle_filled(
-                    p,
-                    radius * 0.62,
-                    mix_alpha(
-                        [48, 43, 40],
-                        [168, 174, 180],
-                        ph,
-                        alpha.saturating_add(16),
-                    ),
+                    mix_alpha([58, 52, 48], [150, 150, 148], ph, alpha),
                 );
                 smoke_drawn += 1;
             }
