@@ -37,6 +37,7 @@ pub mod openended;
 pub mod persistence;
 pub mod planet;
 pub mod planetary_map;
+pub mod power_grid;
 pub mod prerequisites;
 pub mod proto_language;
 pub mod remnants;
@@ -281,6 +282,10 @@ impl Simulation {
         // Saved era bytes and raw discovery masks are caches. Re-derive the
         // authoritative era from real technology and operational institutions.
         sim.civ.recompute_derived_state();
+        // Electricity is derived, never saved: rebuild it from the restored
+        // buildings, tech and road tiles so the first post-load frame matches
+        // the frame before saving.
+        sim.civ.power = power_grid::PowerGrid::derive_all(&sim.planet, &sim.civ.tribes);
         Ok(sim)
     }
 

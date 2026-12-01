@@ -23,6 +23,7 @@ use crate::sim::knowledge::{KnowledgeWorld, LIBRARY_WORK_RADIUS, ORAL_TRADITION_
 use crate::sim::law::{CourtOutcome, CrimeKind, LegalReadout, Punishment};
 use crate::sim::media::MediaSystem;
 use crate::sim::planet::{Biome, Planet, GRID_H, GRID_W, ROAD_TILE_MIN};
+use crate::sim::power_grid::PowerGrid;
 use crate::sim::prerequisites::{
     CivProfile, CivRequirements, CivRequirementsState, GovernmentChange, GovernmentTier, Structure,
 };
@@ -1838,6 +1839,10 @@ pub struct CivilizationSystem {
     pub economy: Economy,
     /// Roads, utilities, vehicles and physical transport networks.
     pub infrastructure: InfrastructureSystem,
+    /// Derived settlement electricity: generation from real workshops, demand
+    /// per building and coverage through streets/adjacency. Rebuilt every tick
+    /// from authoritative state and deliberately not part of the save stream.
+    pub power: PowerGrid,
     /// Emergent, need-driven transport inventions (travois, wheel, cart...).
     pub transport: TransportSystem,
     /// Persistent crop fields, soils, herds, breeds and barn storage.
@@ -1901,6 +1906,7 @@ impl CivilizationSystem {
             knowledge: KnowledgeWorld::new(),
             economy: Economy::new(seed),
             infrastructure: InfrastructureSystem::new(seed ^ 0x1F7A_5EED),
+            power: PowerGrid::default(),
             transport: TransportSystem::new(seed),
             agri: Agriculture::new(seed ^ 0xA6C1_2026),
             institutions: Institutions::new(seed),
@@ -4267,6 +4273,21 @@ impl CivilizationSystem {
         for msg in infra_events {
             logs.push(msg);
         }
+        // 2a3. Derived settlement electricity. Generation comes from real
+        // operational workshops, load from every completed building and
+        // distribution from the planet's road tiles plus building adjacency.
+        // Nothing is stored: the snapshot is rebuilt from authoritative state
+        // every tick and recomputed after a load.
+        self.power = PowerGrid::derive_all(planet, &self.tribes);
+        let power_coverages: Vec<(u32, f32)> = self
+            .tribes
+            .iter()
+            .map(|t| (t.id, self.power.coverage(t.id)))
+            .collect();
+        for (tribe_id, coverage) in &power_coverages {
+            self.infrastructure
+                .set_power_coverage(*tribe_id, *coverage);
+        }
         let infra_effects: Vec<(u32, InfraEffects)> = self
             .tribes
             .iter()
@@ -4276,7 +4297,9 @@ impl CivilizationSystem {
             if let Some((_, fx)) = infra_effects.iter().find(|(id, _)| *id == input.tribe_id) {
                 input.road_quality = fx.road_quality;
                 input.water_coverage = fx.water_coverage;
-                input.power_coverage = fx.power_coverage;
+                // Electricity is a derived settlement property, not a free
+                // infrastructure bonus.
+                input.power_coverage = self.power.coverage(input.tribe_id);
                 input.telecom_coverage = fx.telecom_coverage;
                 input.trade_multiplier = fx.trade_multiplier;
                 input.transport_cost = fx.transport_cost;
