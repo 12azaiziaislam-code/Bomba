@@ -40,7 +40,6 @@ pub struct BodyArt {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum BodyPlan {
-    Sun,
     Terran,
     Lava,
     Ice,
@@ -90,12 +89,6 @@ impl SpaceArt {
 
     fn art_for_plan(&self, plan: BodyPlan) -> Option<BodyArt> {
         match plan {
-            BodyPlan::Sun => Some(BodyArt {
-                texture: self.lava.id(),
-                uv: full_uv(),
-                // Lava cracks become solar granulation under a warm tint.
-                tint: Color32::from_rgb(255, 222, 146),
-            }),
             BodyPlan::Terran => Some(BodyArt {
                 texture: self.terran.id(),
                 uv: full_uv(),
@@ -202,7 +195,9 @@ fn body_plan(
 ) -> BodyPlan {
     use crate::sim::solar_system::BodyKind;
     if kind == BodyKind::Star {
-        return BodyPlan::Sun;
+        // The upload has no Sun sheet; keep the existing yellow photosphere
+        // and animated corona rather than painting lava onto the star.
+        return BodyPlan::Fallback;
     }
     let frame = moon_frame(body_idx, anim_time);
     match name {
@@ -344,7 +339,10 @@ mod tests {
 
     #[test]
     fn real_bodies_map_to_the_uploaded_art() {
-        assert_eq!(body_plan(0, "Sun", BodyKind::Star, 0.0), BodyPlan::Sun);
+        assert_eq!(
+            body_plan(0, "Sun", BodyKind::Star, 0.0),
+            BodyPlan::Fallback
+        );
         assert_eq!(body_plan(3, "Earth", BodyKind::Terrestrial, 0.0), BodyPlan::Terran);
         assert_eq!(
             body_plan(4, "Moon", BodyKind::Moon, 0.0),
