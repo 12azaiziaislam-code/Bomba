@@ -219,6 +219,167 @@ fn sim_audio_counters(sim: &Simulation) -> SimAudioCounters {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Language inspector view models
+// ---------------------------------------------------------------------------
+
+/// One invented sound under a meaning, with the evidence the inspector shows.
+#[derive(Clone, Debug, PartialEq)]
+struct LexiconWord {
+    sound: String,
+    speakers: u32,
+    uses: u32,
+    confidence: f32,
+}
+
+/// Every sound the active citizens use for one situation. `total_uses` counts
+/// all of them, including words hidden by the per-meaning display cap, so the
+/// group order stays honest when only the top three forms are drawn.
+#[derive(Clone, Debug, PartialEq)]
+struct MeaningGroup {
+    meaning: String,
+    total_uses: u64,
+    words: Vec<LexiconWord>,
+}
+
+#[derive(Default)]
+struct WordTally {
+    speakers: u32,
+    uses: u32,
+    confidence: f32,
+}
+
+/// Group private lexicons by the situation a sound was used in. The meaning is
+/// the context, not the form, so the same sound can legitimately appear under
+/// two meanings. Groups are ordered by real uses; each keeps its best-attested
+/// `max_words_per_meaning` forms.
+fn group_lexicon_by_meaning(
+    lexicons: &[crate::sim::proto_language::ProtoLexicon],
+    max_words_per_meaning: usize,
+) -> Vec<MeaningGroup> {
+    use std::collections::{HashMap, HashSet};
+
+    if max_words_per_meaning == 0 {
+        return Vec::new();
+    }
+
+    // (meaning, sound) -> evidence. Count each citizen once per pair even if
+    // its lexicon contains the same association twice.
+    let mut tallies: HashMap<(String, String), WordTally> = HashMap::new();
+    for lex in lexicons {
+        let mut seen: HashSet<(String, String)> = HashSet::new();
+        for entry in &lex.entries {
+            let key = (entry.context.describe(), entry.sound.text());
+            let tally = tallies.entry(key.clone()).or_default();
+            if seen.insert(key) {
+                tally.speakers = tally.speakers.saturating_add(1);
+            }
+            tally.uses = tally.uses.saturating_add(entry.uses);
+            tally.confidence = tally.confidence.max(entry.confidence);
+        }
+    }
+
+    let mut by_meaning: HashMap<String, Vec<LexiconWord>> = HashMap::new();
+    for ((meaning, sound), tally) in tallies {
+        by_meaning.entry(meaning).or_default().push(LexiconWord {
+            sound,
+            speakers: tally.speakers,
+            uses: tally.uses,
+            confidence: tally.confidence,
+        });
+    }
+
+    let mut groups: Vec<MeaningGroup> = by_meaning
+        .into_iter()
+        .map(|(meaning, mut words)| {
+            let total_uses = words.iter().map(|word| u64::from(word.uses)).sum();
+            words.sort_by(|a, b| {
+                b.uses
+                    .cmp(&a.uses)
+                    .then_with(|| b.speakers.cmp(&a.speakers))
+                    .then_with(|| b.confidence.total_cmp(&a.confidence))
+                    .then_with(|| a.sound.cmp(&b.sound))
+            });
+            words.truncate(max_words_per_meaning);
+            MeaningGroup {
+                meaning,
+                total_uses,
+                words,
+            }
+        })
+        .collect();
+    groups.sort_by(|a, b| {
+        b.total_uses
+            .cmp(&a.total_uses)
+            .then_with(|| a.meaning.cmp(&b.meaning))
+    });
+    groups
+}
+
+/// Two-line view model for one recent utterance. `sentence` is a
+/// forward-compatible slot: today the simulation stores only the invented
+/// sound, so the inspector passes `None`; a later dialogue merge can pass the
+/// sentence without changing the meaning/listener lines.
+#[derive(Clone, Debug, PartialEq)]
+struct ConversationRow {
+    headline: String,
+    sentence: Option<String>,
+    detail: String,
+}
+
+fn conversation_row(
+    speaker: &str,
+    sound: &str,
+    meaning: &str,
+    listeners: u16,
+    year: f64,
+    sentence: Option<&str>,
+) -> ConversationRow {
+    let sentence = sentence
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .map(str::to_owned);
+    let listener_word = if listeners == 1 {
+        "listener"
+    } else {
+        "listeners"
+    };
+    ConversationRow {
+        headline: format!("{}: \"{}\"", speaker.trim(), sound.trim()),
+        sentence,
+        detail: format!(
+            "meaning: {} | heard by {} {} | year {:.1}",
+            meaning.trim(),
+            listeners,
+            listener_word,
+            year
+        ),
+    }
+}
+
+/// Newest first, capped so the simple view stays short. Empty input gives an
+/// empty list and the caller draws its own empty-state caption.
+fn recent_conversation_rows(
+    lines: &std::collections::VecDeque<crate::sim::beings::SpokenLine>,
+    max_rows: usize,
+) -> Vec<ConversationRow> {
+    lines
+        .iter()
+        .rev()
+        .take(max_rows)
+        .map(|line| {
+            conversation_row(
+                &line.speaker,
+                &line.sound,
+                &line.meaning,
+                line.listeners,
+                line.year,
+                None,
+            )
+        })
+        .collect()
+}
+
 pub struct GenesisApp {
     screen: AppScreen,
     menu_cfg: MenuSettings,
@@ -5399,9 +5560,9 @@ impl GenesisApp {
             .iter()
             .filter(|lex| lex.is_empty())
             .count();
-        theme::content_heading(ui, "Invented Proto-Language (open sounds)");
+        theme::content_heading(ui, "How Citizens Speak");
         ui.label(format!(
-            "Citizens {}  |  Spoken sounds {}  |  Associations {}",
+            "Citizens {}  |  Citizens with a sound {}  |  Associations {}",
             beings.len(),
             speakers_with_sound,
             held_total
@@ -5413,59 +5574,65 @@ impl GenesisApp {
         ui.small("Each citizen invents sound sequences from its own energy, food, predator, social, hazard, kin, tech and sickness state. Nearby listeners ground heard sounds against their own situation.");
 
         // ---- Plain-language view -----------------------------------------
-        // Aggregate the sounds that citizens actually invented, with the
-        // situation that produced them. This is the part a player can read;
-        // the statistical metrics remain below.
+        // Group the sounds active citizens actually invented by the situation
+        // that produced them. This is the part a player can read; the
+        // statistical metrics stay collapsed below.
         ui.separator();
         theme::content_heading(ui, "Words you can hear");
-        let active = beings.active_len();
-        let mut words: std::collections::HashMap<String, (String, u32, u32, f32)> =
-            std::collections::HashMap::new();
-        for lex in beings.proto_lexicons.iter().take(active) {
-            for entry in &lex.entries {
-                let key = entry.sound.text();
-                let row = words
-                    .entry(key)
-                    .or_insert_with(|| (entry.context.describe(), 0, 0, 0.0));
-                row.1 += 1; // speakers that hold this sound
-                row.2 = row.2.saturating_add(entry.uses);
-                row.3 = row.3.max(entry.confidence);
-            }
-        }
-        let mut list: Vec<_> = words.into_iter().collect();
-        list.sort_by(|a, b| {
-            let sa = a.1 .2 as f32 * (0.30 + a.1 .3);
-            let sb = b.1 .2 as f32 * (0.30 + b.1 .3);
-            sb.total_cmp(&sa).then_with(|| a.0.cmp(&b.0))
-        });
-        list.truncate(10);
-        if list.is_empty() {
+        theme::caption(
+            ui,
+            "Sounds are invented by citizens; the meaning is the situation they used them in.",
+        );
+        let active = beings.active_len().min(beings.proto_lexicons.len());
+        let groups = group_lexicon_by_meaning(&beings.proto_lexicons[..active], 3);
+        if groups.is_empty() {
             theme::caption(
                 ui,
                 "No words yet. Let citizens meet and live through a few needs; each one coins sounds for its own situation.",
             );
         } else {
-            egui::Grid::new("proto_words_grid")
-                .num_columns(4)
-                .spacing([8.0, 3.0])
-                .striped(true)
-                .show(ui, |ui| {
-                    ui.strong("Word");
-                    ui.strong("They use it for");
-                    ui.strong("Citizens");
-                    ui.strong("Uses");
-                    ui.end_row();
-                    for (sound, (meaning, speakers, uses, confidence)) in &list {
-                        ui.monospace(sound);
-                        ui.label(meaning);
-                        ui.monospace(format!("{}", speakers));
-                        ui.monospace(format!("{} ({:.0}%)", uses, confidence * 100.0));
-                        ui.end_row();
-                    }
+            for group in &groups {
+                ui.add_space(5.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    ui.label(RichText::new(&group.meaning).strong().color(theme::CYAN));
+                    ui.label(
+                        RichText::new(format!("{} uses", group.total_uses))
+                            .size(theme::FONT_CAPTION)
+                            .color(theme::TEXT_FAINT),
+                    );
                 });
+                for word in &group.words {
+                    let speaker_word = if word.speakers == 1 {
+                        "speaker"
+                    } else {
+                        "speakers"
+                    };
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        ui.label(RichText::new(&word.sound).monospace().color(theme::TEXT));
+                        ui.label(
+                            RichText::new(format!("{} {}", word.speakers, speaker_word))
+                                .size(theme::FONT_CAPTION)
+                                .color(theme::TEXT_DIM),
+                        );
+                        ui.label(
+                            RichText::new(format!("{} uses", word.uses))
+                                .size(theme::FONT_CAPTION)
+                                .color(theme::TEXT_DIM),
+                        );
+                        ui.label(
+                            RichText::new(format!("{:.0}% confidence", word.confidence * 100.0))
+                                .size(theme::FONT_CAPTION)
+                                .color(theme::GREEN),
+                        );
+                    });
+                }
+            }
+            ui.add_space(4.0);
             theme::caption(
                 ui,
-                "Each row is a sound citizens invented. The meaning is the situation they most often used it in; Uses counts real utterances.",
+                "Up to three best-attested forms per meaning. Uses counts real utterances; confidence is how strongly hearing the sound in that situation supported the meaning.",
             );
         }
 
@@ -5473,7 +5640,7 @@ impl GenesisApp {
         theme::content_heading(ui, "Recent conversations");
         theme::caption(
             ui,
-            "Multi-word lines are ordered by the speaker's learned grammar; the plain translation follows the role sequence.",
+            "Newest first. Multi-word lines follow the speaker's learned grammar; the plain translation and real decoders are shown under each line.",
         );
         if beings.recent_speech.is_empty() {
             theme::caption(
@@ -5539,87 +5706,102 @@ impl GenesisApp {
         }
 
         ui.separator();
-        theme::content_heading(ui, "Legacy Diplomacy Tracker (16 Syllables)");
-        ui.label(format!(
-            "Total Utterances: {}",
-            self.sim.beings.language_tracker.total_utterances
-        ));
-        ui.label(format!(
-            "Global Consensus: {:.1}% ({} established words)",
-            self.sim.beings.language_tracker.consensus_score * 100.0,
-            self.sim.beings.language_tracker.established_words
-        ));
-        ui.separator();
-        theme::content_heading(ui, "Emergent Grammar");
-        let metrics = self.sim.beings.language_tracker.grammar_metrics();
-        if metrics.grammars == 0 {
-            theme::caption(
-                ui,
-                "No grammar observed yet. Role order and case marking appear once citizens talk in sequences.",
-            );
-        } else {
-            ui.label(format!(
-                "Grammaticality {:.0}%  |  Parse accuracy {:.0}%  |  Word-order consensus {:.0}%  |  Compositionality {:.0}%",
-                metrics.grammaticality * 100.0,
-                metrics.parse_accuracy * 100.0,
-                metrics.word_order_consensus * 100.0,
-                metrics.compositionality * 100.0,
-            ));
-            ui.small(format!(
-                "Last parse: confidence {:.0}% | grammaticality {:.0}% | ambiguity {:.0}% | role accuracy {:.0}%",
-                self.sim.beings.language_tracker.last_parse_confidence * 100.0,
-                self.sim.beings.language_tracker.last_parse_grammaticality * 100.0,
-                self.sim.beings.language_tracker.last_parse_ambiguity * 100.0,
-                self.sim.beings.language_tracker.last_parse_accuracy * 100.0,
-            ));
-            for g in self
-                .sim
-                .beings
-                .language_tracker
-                .grammars
-                .tribes
-                .iter()
-                .filter(|g| g.observations > 0 || g.parse_trials > 0)
-                .take(4)
-            {
-                ui.small(format!(
-                    "Tribe {}  words {}  roles {}  confidence {:.0}%  parse {:.0}%",
-                    g.tribe_id,
-                    g.word_order().name(),
-                    g.role_order().name(),
-                    g.confidence() * 100.0,
-                    g.parse_accuracy() * 100.0,
-                ));
-            }
-        }
-        ui.separator();
+        egui::CollapsingHeader::new("Advanced statistics")
+            .default_open(false)
+            .show(ui, |ui| {
+                theme::caption(
+                    ui,
+                    "Legacy diplomacy tracker, emergent grammar and the old dictionary. These are diagnostic numbers; the words above do not depend on them.",
+                );
 
-        ui.collapsing("Legacy 16-syllable tracker", |ui| {
-            ui.small(format!(
-                "Utterances {} | Consensus {:.1}% | Established {}",
-                self.sim.beings.language_tracker.total_utterances,
-                self.sim.beings.language_tracker.consensus_score * 100.0,
-                self.sim.beings.language_tracker.established_words
-            ));
-            egui::Grid::new("dict_grid")
-                .num_columns(4)
-                .spacing([8.0, 3.0])
-                .striped(true)
-                .show(ui, |ui| {
-                    ui.strong("Word");
-                    ui.strong("Meaning");
-                    ui.strong("Purity");
-                    ui.strong("Uses");
-                    ui.end_row();
-                    for entry in self.sim.beings.dictionary.iter().take(8) {
-                        ui.monospace(entry.syllable);
-                        ui.colored_label(context_color(entry.dominant), entry.dominant.name());
-                        ui.monospace(format!("{:.0}%", entry.purity * 100.0));
-                        ui.monospace(format!("{}", entry.total_uses));
-                        ui.end_row();
+                theme::subheading(ui, "Legacy diplomacy tracker (16 syllables)", theme::TEXT_DIM);
+                theme::stat_row(
+                    ui,
+                    "Total utterances",
+                    &format!("{}", self.sim.beings.language_tracker.total_utterances),
+                    theme::TEXT,
+                );
+                theme::stat_row(
+                    ui,
+                    "Global consensus",
+                    &format!(
+                        "{:.1}% ({} established words)",
+                        self.sim.beings.language_tracker.consensus_score * 100.0,
+                        self.sim.beings.language_tracker.established_words
+                    ),
+                    theme::GOLD,
+                );
+
+                theme::subheading(ui, "Emergent grammar", theme::TEXT_DIM);
+                let metrics = self.sim.beings.language_tracker.grammar_metrics();
+                if metrics.grammars == 0 {
+                    theme::caption(
+                        ui,
+                        "No grammar observed yet. Role order and case marking appear once citizens talk in sequences.",
+                    );
+                } else {
+                    ui.label(format!(
+                        "Grammaticality {:.0}%  |  Parse accuracy {:.0}%  |  Word-order consensus {:.0}%  |  Compositionality {:.0}%",
+                        metrics.grammaticality * 100.0,
+                        metrics.parse_accuracy * 100.0,
+                        metrics.word_order_consensus * 100.0,
+                        metrics.compositionality * 100.0,
+                    ));
+                    ui.small(format!(
+                        "Last parse: confidence {:.0}% | grammaticality {:.0}% | ambiguity {:.0}% | role accuracy {:.0}%",
+                        self.sim.beings.language_tracker.last_parse_confidence * 100.0,
+                        self.sim.beings.language_tracker.last_parse_grammaticality * 100.0,
+                        self.sim.beings.language_tracker.last_parse_ambiguity * 100.0,
+                        self.sim.beings.language_tracker.last_parse_accuracy * 100.0,
+                    ));
+                    for g in self
+                        .sim
+                        .beings
+                        .language_tracker
+                        .grammars
+                        .tribes
+                        .iter()
+                        .filter(|g| g.observations > 0 || g.parse_trials > 0)
+                        .take(4)
+                    {
+                        ui.small(format!(
+                            "Tribe {}  words {}  roles {}  confidence {:.0}%  parse {:.0}%",
+                            g.tribe_id,
+                            g.word_order().name(),
+                            g.role_order().name(),
+                            g.confidence() * 100.0,
+                            g.parse_accuracy() * 100.0,
+                        ));
                     }
-                });
-        });
+                }
+
+                theme::subheading(ui, "Old dictionary", theme::TEXT_DIM);
+                if self.sim.beings.dictionary.is_empty() {
+                    theme::caption(ui, "No legacy dictionary entries yet.");
+                } else {
+                    egui::Grid::new("dict_grid")
+                        .num_columns(4)
+                        .spacing([8.0, 3.0])
+                        .striped(true)
+                        .show(ui, |ui| {
+                            ui.strong("Word");
+                            ui.strong("Meaning");
+                            ui.strong("Purity");
+                            ui.strong("Uses");
+                            ui.end_row();
+                            for entry in self.sim.beings.dictionary.iter().take(8) {
+                                ui.monospace(entry.syllable);
+                                ui.colored_label(
+                                    context_color(entry.dominant),
+                                    entry.dominant.name(),
+                                );
+                                ui.monospace(format!("{:.0}%", entry.purity * 100.0));
+                                ui.monospace(format!("{}", entry.total_uses));
+                                ui.end_row();
+                            }
+                        });
+                }
+            });
     }
 
     fn draw_civilization_tab(&mut self, ui: &mut egui::Ui) {
@@ -9404,5 +9586,172 @@ mod tests {
             assert!(c.a() <= 30, "dusk grade alpha {} is a wash", c.a());
             assert!(c.r() >= c.b(), "dusk grade must not be a cold cast");
         }
+    }
+
+    // ---- Language inspector view-model tests -----------------------------
+
+    const HUNGRY_CTX: [i16; 8] = [0, -800, 0, 0, 0, 0, 0, 0];
+    const FULL_CTX: [i16; 8] = [0, 900, 0, 0, 0, 0, 0, 0];
+    const DANGER_CTX: [i16; 8] = [0, 0, 0, 0, 900, 0, 0, 0];
+
+    fn test_lex_entry(
+        word: u16,
+        context: [i16; 8],
+        uses: u32,
+        confidence: f32,
+    ) -> crate::sim::proto_language::LexEntry {
+        crate::sim::proto_language::LexEntry {
+            sound: crate::sim::proto_language::SoundSeq::from_word(word),
+            context: crate::sim::proto_language::ContextVec::new(context),
+            strength: 0.5,
+            uses,
+            confidence,
+        }
+    }
+
+    fn test_lexicon(
+        entries: Vec<crate::sim::proto_language::LexEntry>,
+    ) -> crate::sim::proto_language::ProtoLexicon {
+        let mut lexicon = crate::sim::proto_language::ProtoLexicon::new();
+        lexicon.entries = entries;
+        lexicon
+    }
+
+    #[test]
+    fn language_meaning_groups_are_ordered_by_real_uses() {
+        let first = test_lexicon(vec![
+            test_lex_entry(0x11, HUNGRY_CTX, 5, 0.4),
+            test_lex_entry(0x12, DANGER_CTX, 2, 0.5),
+        ]);
+        let second = test_lexicon(vec![
+            test_lex_entry(0x11, HUNGRY_CTX, 3, 0.7),
+            test_lex_entry(0x13, FULL_CTX, 9, 0.6),
+        ]);
+        let groups = group_lexicon_by_meaning(&[first, second], 3);
+
+        let names: Vec<&str> = groups.iter().map(|group| group.meaning.as_str()).collect();
+        assert_eq!(names, vec!["full belly", "hungry", "in danger"]);
+
+        let hungry = &groups[1];
+        assert_eq!(hungry.total_uses, 8);
+        assert_eq!(hungry.words.len(), 1);
+        assert_eq!(hungry.words[0].speakers, 2);
+        assert_eq!(hungry.words[0].uses, 8);
+        assert!((hungry.words[0].confidence - 0.7).abs() < 1e-6);
+    }
+
+    #[test]
+    fn language_meaning_groups_sort_words_and_truncate_to_three() {
+        let lexicon = test_lexicon(vec![
+            test_lex_entry(0x11, HUNGRY_CTX, 4, 0.4),
+            test_lex_entry(0x12, HUNGRY_CTX, 1, 0.9),
+            test_lex_entry(0x13, HUNGRY_CTX, 3, 0.5),
+            test_lex_entry(0x14, HUNGRY_CTX, 2, 0.8),
+        ]);
+        let groups = group_lexicon_by_meaning(&[lexicon], 3);
+
+        assert_eq!(groups.len(), 1);
+        let group = &groups[0];
+        // The header total keeps all four words even though one is hidden.
+        assert_eq!(group.total_uses, 10);
+        let uses: Vec<u32> = group.words.iter().map(|word| word.uses).collect();
+        assert_eq!(uses, vec![4, 3, 2]);
+        assert_eq!(group.words.len(), 3);
+    }
+
+    #[test]
+    fn language_speakers_count_citizens_not_duplicate_entries() {
+        let lexicon = test_lexicon(vec![
+            test_lex_entry(0x11, HUNGRY_CTX, 2, 0.2),
+            test_lex_entry(0x11, HUNGRY_CTX, 3, 0.8),
+        ]);
+        let groups = group_lexicon_by_meaning(&[lexicon], 3);
+
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].total_uses, 5);
+        assert_eq!(groups[0].words.len(), 1);
+        assert_eq!(groups[0].words[0].speakers, 1);
+        assert_eq!(groups[0].words[0].uses, 5);
+        assert!((groups[0].words[0].confidence - 0.8).abs() < 1e-6);
+    }
+
+    #[test]
+    fn language_empty_lexicons_have_no_meaning_groups() {
+        assert!(group_lexicon_by_meaning(&[], 3).is_empty());
+        assert!(
+            group_lexicon_by_meaning(&[crate::sim::proto_language::ProtoLexicon::new()], 3)
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn language_recent_conversations_are_newest_first_and_truncated() {
+        use crate::sim::beings::SpokenLine;
+        use std::collections::VecDeque;
+
+        let mut lines = VecDeque::new();
+        lines.push_back(SpokenLine {
+            speaker_id: 1,
+            speaker: "Ana".into(),
+            sound: "ka".into(),
+            meaning: "hungry".into(),
+            year: 1.0,
+            listeners: 0,
+            listener_names: Vec::new(),
+            reply: None,
+            sentence: None,
+        });
+        lines.push_back(SpokenLine {
+            speaker_id: 2,
+            speaker: "Bo".into(),
+            sound: "te".into(),
+            meaning: "safe ground".into(),
+            year: 2.0,
+            listeners: 1,
+            listener_names: Vec::new(),
+            reply: None,
+            sentence: None,
+        });
+        lines.push_back(SpokenLine {
+            speaker_id: 3,
+            speaker: "Cy".into(),
+            sound: "mo".into(),
+            meaning: "in danger".into(),
+            year: 3.0,
+            listeners: 3,
+            listener_names: Vec::new(),
+            reply: None,
+            sentence: None,
+        });
+
+        let rows = recent_conversation_rows(&lines, 2);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].headline, "Cy: \"mo\"");
+        assert_eq!(rows[1].headline, "Bo: \"te\"");
+        assert!(rows[0].detail.contains("heard by 3 listeners"));
+        assert!(rows[1].detail.contains("heard by 1 listener"));
+        assert!(rows[1].detail.contains("year 2.0"));
+        assert!(rows.iter().all(|row| row.detail.is_ascii()));
+
+        let empty = std::collections::VecDeque::new();
+        assert!(recent_conversation_rows(&empty, 8).is_empty());
+    }
+
+    #[test]
+    fn language_conversation_row_degrades_without_sentence() {
+        let row = conversation_row("Ana", "ka", "hungry", 1, 4.5, None);
+        assert_eq!(row.headline, "Ana: \"ka\"");
+        assert!(row.sentence.is_none());
+        assert!(!row.detail.contains("says:"));
+        assert!(row.detail.contains("meaning: hungry"));
+        assert!(row.detail.contains("1 listener"));
+        assert!(row.detail.contains("year 4.5"));
+
+        let with_sentence =
+            conversation_row("Bo", "te", "safe ground", 0, 5.0, Some("  all is well  "));
+        assert_eq!(with_sentence.sentence.as_deref(), Some("all is well"));
+
+        let blank = conversation_row("Cy", "mo", "in danger", 2, 6.0, Some("   "));
+        assert!(blank.sentence.is_none());
     }
 }
