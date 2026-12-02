@@ -40,6 +40,41 @@ const PLACE_FLOOR: f32 = 0.04;
 /// tick and no intention could ever be committed to.
 const SWITCH_MARGIN: f32 = 0.10;
 
+/// The simulation packs local solar time into `day_phase`, where `0.0` is the
+/// middle of the day and `0.5` is midnight (see the renderer's night factor).
+/// Adults with a real workplace keep a daytime shift: late morning through
+/// early afternoon. Outside this window they are free for family, study,
+/// errands and rest.
+pub const WORK_START_PHASE: f32 = 0.78;
+pub const WORK_END_PHASE: f32 = 0.22;
+
+/// Whether the settlement's ordinary work shift is open at `day_phase`.
+/// Deterministic and bounded; no clock or RNG is consulted.
+pub fn work_window_open(day_phase: f32) -> bool {
+    if !day_phase.is_finite() {
+        return false;
+    }
+    let p = day_phase.rem_euclid(1.0);
+    p >= WORK_START_PHASE || p <= WORK_END_PHASE
+}
+
+/// Fraction of a simulated day left before the current work shift ends.
+/// Zero when the shift is already closed. Used to make a work plan expire at
+/// dusk instead of holding a citizen at the workshop all night.
+pub fn work_window_remaining(day_phase: f32) -> f32 {
+    if !day_phase.is_finite() {
+        return 0.0;
+    }
+    let p = day_phase.rem_euclid(1.0);
+    if p <= WORK_END_PHASE {
+        (WORK_END_PHASE - p).max(0.0)
+    } else if p >= WORK_START_PHASE {
+        ((1.0 - p) + WORK_END_PHASE).max(0.0)
+    } else {
+        0.0
+    }
+}
+
 /// The learned goal hierarchy. The order is also the default tie-break order:
 /// survival first, exploration last.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -512,6 +547,10 @@ pub struct Situation {
     pub home: Option<(f32, f32)>,
     pub school: Option<(f32, f32)>,
     pub work: Option<(f32, f32)>,
+    /// True while the being's own work shift is open. The body layer fills
+    /// this from `day_phase`; direct unit situations can leave it false so a
+    /// learned plan still decides what happens outside a real settlement day.
+    pub work_window: bool,
     pub leader: Option<(f32, f32)>,
     pub school_gap: bool,
     pub trade_available: bool,
@@ -547,6 +586,7 @@ impl Default for Situation {
             home: None,
             school: None,
             work: None,
+            work_window: false,
             leader: None,
             school_gap: false,
             trade_available: false,
@@ -574,6 +614,14 @@ impl Situation {
     pub fn with_work(mut self, x: f32, y: f32) -> Self {
         self.work = Some((x, y));
         self.trade_available = true;
+        self
+    }
+
+    /// Explicitly mark the current situation as inside the settlement's work
+    /// shift. The body layer derives this from `day_phase`; tests can set it
+    /// without having to model a whole settlement clock.
+    pub fn with_work_window(mut self, open: bool) -> Self {
+        self.work_window = open;
         self
     }
 }
@@ -943,6 +991,14 @@ impl BeingMind {
             + wealth_gap * 1.25
             + if sit.work.is_some() { 0.25 } else { 0.0 }
             + if sit.trade_available { 0.22 } else { 0.0 }
+            // During the shift, a real workplace is a duty, not one option
+            // among equals. This raises the chance the plan itself is a work
+            // plan; the action layer below still guarantees the shift.
+            + if sit.work.is_some() && sit.work_window {
+                0.55
+            } else {
+                0.0
+            }
             + p_industrious * 0.55;
         s[Goal::Status.index()] = 0.12
             + self.ambition * 1.45
@@ -1084,7 +1140,20 @@ impl BeingMind {
             target: None,
             expires: day + 1.0,
         });
-        let action = self.arbitrate(step.action, sit);
+        let planned = self.arbitrate(step.action, sit);
+        // The work shift is a duty, not a preference. It beats studying,
+        // socialising and errands while the workplace is open, but never
+        // overrides an emergency rest or an active construction plan.
+        let action = if sit.work.is_some()
+            && sit.work_window
+            && sit.energy_frac > 0.22
+            && sit.danger < 0.60
+            && !matches!(planned, Action::Work | Action::Build)
+        {
+            Action::Work
+        } else {
+            planned
+        };
         let target = self.target_for(action, step.target, sit);
         let intent = Intent {
             goal: self.current_goal,
@@ -1375,7 +1444,13 @@ impl BeingMind {
                 .or(step_target)
                 .or(sit.frontier)
                 .or_else(|| self.memory.place(PlaceKind::Frontier)),
-            Action::Socialize | Action::SeekStatus => sit
+            // An explicit social target is the settlement coordinator's slot.
+            // Falling back to kin keeps a lone citizen's old behaviour intact.
+            Action::Socialize => step_target
+                .or(sit.kin_target)
+                .or_else(|| self.memory.strongest_person().map(|p| (p.x, p.y)))
+                .or(sit.leader),
+            Action::SeekStatus => sit
                 .kin_target
                 .or_else(|| self.memory.strongest_person().map(|p| (p.x, p.y)))
                 .or(sit.leader)
@@ -1401,13 +1476,28 @@ impl BeingMind {
                 });
             }
         };
+        // A real job during a real shift is the first duty of the day. The
+        // step expires at dusk, so the rest of the plan becomes family time,
+        // errands or rest instead of holding the citizen at a workbench.
+        let work_first = sit.work.is_some()
+            && sit.work_window
+            && sit.energy_frac > 0.24
+            && sit.danger < 0.50;
+        if work_first {
+            let left = work_window_remaining(sit.day_phase) as f64;
+            add(&mut self.plan, Action::Work, sit.work, left);
+        }
+        // Social life is for free time or for a genuinely lonely person after
+        // duties. The settlement layer still caps and places the gathering.
+        let social_allowed = !work_first || sit.social_need > 0.72;
+
         match goal {
             Goal::Survive => {
                 if sit.danger > 0.30 && sit.home.is_some() {
                     add(&mut self.plan, Action::Rest, sit.home, 2.5);
                 }
                 add(&mut self.plan, Action::Forage, None, 2.0);
-                if sit.work.is_some() {
+                if sit.work.is_some() && !work_first {
                     add(&mut self.plan, Action::Work, sit.work, 1.5);
                 }
                 if sit.home.is_some() {
@@ -1423,7 +1513,9 @@ impl BeingMind {
                     let days = if sit.school_gap { 5.0 } else { 3.5 };
                     add(&mut self.plan, Action::Study, Some(school), days);
                 }
-                add(&mut self.plan, Action::Socialize, None, 1.5);
+                if social_allowed {
+                    add(&mut self.plan, Action::Socialize, None, 1.5);
+                }
                 add(&mut self.plan, Action::Forage, None, 2.5);
             }
             Goal::Family => {
@@ -1431,13 +1523,15 @@ impl BeingMind {
                     add(&mut self.plan, Action::Rest, sit.home, 4.0);
                 }
                 // Prefer a real partner/child/parent over an abstract crowd.
-                add(&mut self.plan, Action::Socialize, sit.kin_target, 3.0);
-                if sit.work.is_some() {
+                if social_allowed {
+                    add(&mut self.plan, Action::Socialize, sit.kin_target, 3.0);
+                }
+                if sit.work.is_some() && !work_first {
                     add(&mut self.plan, Action::Work, sit.work, 2.0);
                 }
             }
             Goal::Wealth => {
-                if sit.work.is_some() {
+                if sit.work.is_some() && !work_first {
                     add(&mut self.plan, Action::Work, sit.work, 4.5);
                 }
                 add(&mut self.plan, Action::Forage, None, 2.5);
@@ -1445,10 +1539,12 @@ impl BeingMind {
             }
             Goal::Status => {
                 add(&mut self.plan, Action::SeekStatus, sit.leader, 2.0);
-                if sit.work.is_some() {
+                if sit.work.is_some() && !work_first {
                     add(&mut self.plan, Action::Work, sit.work, 2.5);
                 }
-                add(&mut self.plan, Action::Socialize, None, 2.0);
+                if social_allowed {
+                    add(&mut self.plan, Action::Socialize, None, 2.0);
+                }
                 add(&mut self.plan, Action::Forage, None, 2.0);
             }
             Goal::Explore => {
@@ -1791,6 +1887,15 @@ impl AutonomySystem {
     /// their mind refreshes less often.
     pub fn cached_intent(&self, idx: usize) -> Option<Intent> {
         self.minds.get(idx).map(|m| m.last_intent)
+    }
+
+    /// Replace the cached intention with the settlement-level decision. This
+    /// keeps LOD reuse, save files and inspector views consistent with what
+    /// the body will actually do; no new saved field is introduced.
+    pub fn set_cached_intent(&mut self, idx: usize, intent: Intent) {
+        if let Some(mind) = self.minds.get_mut(idx) {
+            mind.last_intent = intent;
+        }
     }
 
     /// Plan every due mind in parallel.
@@ -2460,6 +2565,56 @@ mod tests {
         let intent = worker.tick(&sit, 0.5, 1.0);
         assert_eq!(intent.goal, Goal::Wealth);
         assert_eq!(intent.action, Action::Work);
+    }
+
+    #[test]
+    fn daily_routine_work_shift_beats_socialize() {
+        assert!(work_window_open(0.0));
+        assert!(work_window_open(0.90));
+        assert!(!work_window_open(0.50));
+        assert!(!work_window_open(f32::NAN));
+        assert!((work_window_remaining(0.90) - 0.32).abs() < 1e-5);
+        assert_eq!(work_window_remaining(0.50), 0.0);
+
+        let mut m = mind(Personality::Social);
+        m.goals = [1.0; GOAL_COUNT];
+        m.goals[Goal::Family.index()] = 2.4;
+        m.needs.belonging = 0.95;
+        let sit = Situation {
+            social_need: 0.95,
+            day_phase: 0.10,
+            ..stable_situation()
+        }
+        .with_home(15.0, 15.0)
+        .with_work(40.0, 20.0)
+        .with_work_window(true);
+        let intent = m.tick(&sit, 0.5, 1.0);
+        assert_eq!(
+            intent.action,
+            Action::Work,
+            "a real shift must outrank an urgent wish to socialise"
+        );
+        assert_eq!(intent.target, Some((40.0, 20.0)));
+    }
+
+    #[test]
+    fn daily_routine_free_time_can_still_socialize() {
+        let mut m = mind(Personality::Social);
+        m.goals = [0.35; GOAL_COUNT];
+        m.goals[Goal::Learn.index()] = 2.6;
+        let mut sit = Situation {
+            social_need: 0.95,
+            day_phase: 0.50,
+            ..stable_situation()
+        };
+        sit.kin_target = Some((15.0, 15.0));
+        let intent = m.tick(&sit, 0.5, 1.0);
+        assert_eq!(
+            intent.action,
+            Action::Socialize,
+            "free time must remain available for social life"
+        );
+        assert_eq!(intent.target, Some((15.0, 15.0)));
     }
 
     #[test]
