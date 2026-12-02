@@ -921,24 +921,73 @@ fn tree_on_tile(planet: &Planet, tx: usize, ty: usize) -> Option<(Pos2, usize)> 
     {
         return None;
     }
-    let h = ((tx as u64).wrapping_mul(73856093) ^ (ty as u64).wrapping_mul(19349663)) & 63;
-    let (threshold, kind) = match b {
-        Biome::Forest => (14, if h % 5 == 0 { 4 } else { 0 }),
-        Biome::Taiga => (14, if h % 4 == 0 { 3 } else { 1 }),
-        Biome::Savanna => (3, 2),
-        Biome::Grassland => (1, if h % 4 == 0 { 7 } else { 0 }),
-        Biome::Desert => (1, if h % 2 == 0 { 5 } else { 6 }),
-        Biome::Tundra => (2, 3),
+
+    // Two octaves of grove density keep forests in clusters and clearings.
+    // The old single XOR hash produced diagonal tree rows across the map.
+    let macro_a = spatial_hash(tx / 7, ty / 7, 0xA11CE) & 0xFF;
+    let macro_b = spatial_hash(tx / 19, ty / 19, 0xBEEF) & 0xFF;
+    let cluster = (macro_a as f32 * 0.65 + macro_b as f32 * 0.35) / 255.0;
+    let base = match b {
+        Biome::Forest => 0.24,
+        Biome::Taiga => 0.24,
+        Biome::Grassland => 0.025,
+        Biome::Savanna => 0.030,
+        Biome::Desert => 0.012,
+        Biome::Tundra => 0.020,
         _ => return None,
     };
-    if h > threshold {
+    let density = (base * (0.42 + 1.20 * cluster)).clamp(0.0, 0.52);
+    let roll = spatial_hash(tx, ty, 0xC0FFEE) % 1000;
+    if (roll as f32 / 1000.0) >= density {
         return None;
     }
-    let ox = ((h % 3) as f32 - 1.0) * 0.28 + 0.5;
-    let oy = (((h / 3) % 3) as f32 - 1.0) * 0.28 + 0.5;
+
+    let kind_hash = spatial_hash(tx, ty, 0xF00D) % 100;
+    let kind = match b {
+        Biome::Forest => {
+            if kind_hash < 35 {
+                4
+            } else {
+                0
+            }
+        }
+        Biome::Taiga => {
+            if kind_hash < 24 {
+                3
+            } else {
+                1
+            }
+        }
+        Biome::Grassland => {
+            if kind_hash < 12 {
+                7
+            } else {
+                0
+            }
+        }
+        Biome::Savanna => {
+            if kind_hash < 45 {
+                2
+            } else {
+                0
+            }
+        }
+        Biome::Desert => {
+            if kind_hash < 50 {
+                5
+            } else {
+                6
+            }
+        }
+        Biome::Tundra => 3,
+        _ => return None,
+    };
+
+    let off = spatial_hash(tx, ty, 0xBADF00D);
+    let ox = (((off & 0xFF) as f32 / 255.0) - 0.5) * 0.54 + 0.5;
+    let oy = ((((off >> 8) & 0xFF) as f32 / 255.0) - 0.5) * 0.54 + 0.5;
     // Trunk base in tile space: the sprite grows up from this point.
-    let trunk = Pos2::new(tx as f32 + ox, ty as f32 + oy);
-    Some((trunk, kind))
+    Some((Pos2::new(tx as f32 + ox, ty as f32 + oy), kind))
 }
 
 /// Shared depth key for a tree: contact line is the trunk base, elevation the
@@ -1458,8 +1507,22 @@ fn dense_detail_tint() -> Color32 {
 }
 
 #[inline]
+fn spatial_hash(tx: usize, ty: usize, salt: u64) -> u64 {
+    let mut x = (tx as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+        ^ (ty as u64).wrapping_mul(0xC2B2_AE3D_27D4_EB4F)
+        ^ salt;
+    x ^= x >> 30;
+    x = x.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    x ^= x >> 27;
+    x = x.wrapping_mul(0x94D0_49BB_1331_11EB);
+    x ^ (x >> 31)
+}
+
+/// Stable per-tile hash with good low-bit mixing. The old XOR of two
+/// multipliers produced visible diagonal bands in the ground-detail and tree
+/// passes; this splitmix-style mix does not.
 fn detail_hash(tx: usize, ty: usize) -> u64 {
-    (tx as u64).wrapping_mul(83492791) ^ (ty as u64).wrapping_mul(2971215073)
+    spatial_hash(tx, ty, 0xD37A_5EED)
 }
 
 /// Deterministic number of ground-detail sprites for one tile. Sparse mode

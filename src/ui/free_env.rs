@@ -209,13 +209,13 @@ pub fn tree_prop(kind: usize) -> Option<FreeProp> {
 
 pub fn tree_max_tiles(kind: usize) -> Vec2 {
     match kind {
-        1 => Vec2::new(1.90, 3.05),
-        2 => Vec2::new(1.35, 2.75),
-        3 => Vec2::new(1.50, 2.90),
-        4 => Vec2::new(1.35, 2.90),
+        1 => Vec2::new(2.15, 3.45),
+        2 => Vec2::new(1.15, 2.35),
+        3 => Vec2::new(1.70, 3.25),
+        4 => Vec2::new(1.55, 3.20),
         5 => Vec2::new(0.80, 2.40),
         6 => Vec2::new(0.75, 2.30),
-        7 => Vec2::new(1.35, 2.90),
+        7 => Vec2::new(1.55, 3.20),
         _ => Vec2::new(1.45, 1.80),
     }
 }
