@@ -1,7 +1,7 @@
 use crate::sim::aftermath::{DeathPulse, MAX_DEATH_PULSES};
 use crate::sim::autonomy::{
-    Action as AutonomyAction, AutonomySystem, Goal, Intent as AutonomyIntent, MindSeed, Outcome,
-    Situation,
+    work_window_open, Action as AutonomyAction, AutonomySystem, Goal, Intent as AutonomyIntent,
+    MindSeed, Outcome, Situation,
 };
 use crate::sim::beliefs::{
     BeliefSource, BeliefSystem, CLINIC_EFFICACY, DISEASE_AIR, DISEASE_ANIMAL, DISEASE_NEIGHBOUR,
@@ -42,7 +42,7 @@ use crate::ui::pixel_sprites::ReactionEmote;
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
 use rayon::prelude::*;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::f32::consts::TAU;
 use std::time::Instant;
 
@@ -102,6 +102,61 @@ fn crowd_offset(id: u64, salt: u64, base: f32, span: f32) -> (f32, f32) {
     let a = ((h & 0xFFFF) as f32 / 65535.0) * TAU;
     let r = base + (((h >> 16) & 0xFF) as f32 / 255.0) * span;
     (a.cos() * r, a.sin() * r)
+}
+
+/// At most this many citizens in one settlement may socialise at the same
+/// time. A settlement keeps its duties and public life instead of turning its
+/// whole adult population into one crowd around the hearth.
+pub const SOCIAL_GATHERING_CAP: usize = 12;
+/// Children and enrolled students gather in smaller groups.
+pub const CHILD_SOCIAL_GATHERING_CAP: usize = 5;
+/// Golden angle. Successive social slot ranks rotate by this much, so a group
+/// never lands on evenly spaced compass points.
+pub const SOCIAL_SLOT_GOLDEN_ANGLE: f32 = 2.399_963_2;
+pub const SOCIAL_SLOT_MIN_RADIUS: f32 = 1.5;
+pub const SOCIAL_SLOT_MAX_RADIUS: f32 = 3.5;
+/// Venues closer than this are treated as the same public place.
+const SOCIAL_VENUE_SPACING: f32 = 6.0;
+
+fn unit_hash(mut z: u64) -> f32 {
+    (splitmix64(z ^ 0xD1B5_4A32_D192_ED03) >> 40) as f32 / (1u32 << 24) as f32
+}
+
+fn social_distance2(ax: f32, ay: f32, bx: f32, by: f32) -> f32 {
+    let dx = SpatialGrid::wrapped_dx(ax, bx);
+    let dy = ay - by;
+    dx * dx + dy * dy
+}
+
+/// Deterministic social slot around a venue. `rank` is the attendee's index
+/// inside that venue's group. The golden-angle rotation is jittered by the
+/// citizen id/day hash, and the radius varies in 1.5..3.5 tiles, producing a
+/// loose cluster instead of a geometric ring.
+pub fn social_slot_offset(id: u64, day: u64, venue_key: u64, rank: usize) -> (f32, f32) {
+    let h = splitmix64(
+        id ^ day.wrapping_mul(0x9E37_79B9_7F4A_7C15)
+            ^ venue_key.rotate_left(29)
+            ^ (rank as u64).wrapping_mul(0xD6E8_FEB8_6659_FD93),
+    );
+    let jitter = (unit_hash(h) - 0.5) * 0.42;
+    let angle = rank as f32 * SOCIAL_SLOT_GOLDEN_ANGLE + jitter;
+    let radius = SOCIAL_SLOT_MIN_RADIUS
+        + unit_hash(h.rotate_left(23)) * (SOCIAL_SLOT_MAX_RADIUS - SOCIAL_SLOT_MIN_RADIUS);
+    (angle.cos() * radius, angle.sin() * radius)
+}
+
+/// Absolute world target for one attendee's social slot.
+pub fn social_slot_target(
+    venue: (f32, f32),
+    id: u64,
+    day: u64,
+    venue_key: u64,
+    rank: usize,
+) -> (f32, f32) {
+    let (ox, oy) = social_slot_offset(id, day, venue_key, rank);
+    let x = (venue.0 + ox).rem_euclid(GRID_W as f32);
+    let y = (venue.1 + oy).clamp(10.0, (GRID_H - 11) as f32);
+    (x, y)
 }
 
 const FIRST_NAMES: [&str; 32] = [
@@ -3257,6 +3312,7 @@ impl BeingsWorld {
                     home,
                     school,
                     work,
+                    work_window: work_window_open(day_phase),
                     leader: None,
                     school_gap,
                     trade_available: work.is_some(),
@@ -3268,7 +3324,263 @@ impl BeingsWorld {
                 })
             })
             .collect();
-        self.autonomy.plan_minds(&situations, dt_days, day)
+        let mut intents = self.autonomy.plan_minds(&situations, dt_days, day);
+        self.shape_social_life(&mut intents, day, day_phase);
+        intents
+    }
+
+    /// Children and enrolled students socialise in smaller groups near home
+    /// or school, never around the settlement's central fire.
+    fn is_social_child(&self, i: usize) -> bool {
+        let age_years = self.age_days[i] / 365.25;
+        age_years < 18.0 || (self.has_school_target[i] && self.work_id[i].is_none())
+    }
+
+    /// Deterministic attendance priority. Loneliness is the main term; the
+    /// id/day hash breaks ties differently every day, so the same dozen
+    /// citizens do not monopolise the gathering forever.
+    fn social_priority(&self, i: usize, day_key: u64) -> f32 {
+        let jitter = unit_hash(self.ids[i] ^ day_key.wrapping_mul(0xA24B_AED4_963E_E407));
+        self.social_need[i].clamp(0.0, 1.0) * 0.85 + jitter * 0.15
+    }
+
+    /// The settlement's public centre. Homes cluster around the hearth, so
+    /// their mean is a stable, save-free stand-in for the fire/plaza.
+    fn settlement_social_core(&self, members: &[usize]) -> (f32, f32) {
+        let mut sx = 0.0_f32;
+        let mut sy = 0.0_f32;
+        let mut count = 0usize;
+        for &i in members {
+            if self.home_id[i].is_some() {
+                sx += self.home_x[i];
+                sy += self.home_y[i];
+                count += 1;
+            }
+        }
+        if count == 0 {
+            for &i in members {
+                sx += self.x[i];
+                sy += self.y[i];
+                count += 1;
+            }
+        }
+        if count == 0 {
+            (0.0, 0.0)
+        } else {
+            (sx / count as f32, sy / count as f32)
+        }
+    }
+
+    /// The busiest real workplace away from the central hearth serves as the
+    /// market/plaza venue. It is derived from existing `work_id` assignments,
+    /// not from a new building registry or save field.
+    fn settlement_social_market(
+        &self,
+        members: &[usize],
+        core: (f32, f32),
+    ) -> Option<(f32, f32)> {
+        let mut counts: BTreeMap<(u32, u32), (usize, f32, f32)> = BTreeMap::new();
+        for &i in members {
+            if self.work_id[i].is_none() {
+                continue;
+            }
+            let (wx, wy) = (self.work_x[i], self.work_y[i]);
+            if !wx.is_finite() || !wy.is_finite() {
+                continue;
+            }
+            if social_distance2(wx, wy, core.0, core.1)
+                < SOCIAL_VENUE_SPACING * SOCIAL_VENUE_SPACING
+            {
+                continue;
+            }
+            let row = counts.entry((wx.to_bits(), wy.to_bits())).or_insert((0, wx, wy));
+            row.0 += 1;
+        }
+        let mut rows: Vec<(usize, f32, f32)> = counts.into_values().collect();
+        rows.sort_by(|a, b| {
+            b.0.cmp(&a.0)
+                .then_with(|| a.1.total_cmp(&b.1))
+                .then_with(|| a.2.total_cmp(&b.2))
+        });
+        rows.first().map(|&(_, x, y)| (x, y))
+    }
+
+    /// A denied social plan falls back to a real duty instead of lingering at
+    /// the venue as a visible extra body.
+    fn denied_social_intent(
+        &self,
+        i: usize,
+        day_phase: f32,
+        mut intent: AutonomyIntent,
+    ) -> AutonomyIntent {
+        if self.work_id[i].is_some() && work_window_open(day_phase) {
+            intent.action = AutonomyAction::Work;
+            intent.target = Some((self.work_x[i], self.work_y[i]));
+        } else if self.has_school_target[i] && work_window_open(day_phase) {
+            intent.action = AutonomyAction::Study;
+            intent.target = Some((self.school_x[i], self.school_y[i]));
+        } else if self.home_id[i].is_some() {
+            intent.action = AutonomyAction::Rest;
+            intent.target = Some((self.home_x[i], self.home_y[i]));
+        } else {
+            intent.action = AutonomyAction::Forage;
+            intent.target = None;
+        }
+        intent
+    }
+
+    /// Cap and place social life after the individual plans are built.
+    ///
+    /// This is deliberately a settlement-level pass: autonomy can decide that
+    /// one person wants company, but only the settlement knows how many people
+    /// are already out and where the public places are. No state is stored,
+    /// so the whole policy is derived from ids, day, needs, homes and jobs.
+    fn shape_social_life(&mut self, intents: &mut [AutonomyIntent], day: f64, day_phase: f32) {
+        let n = intents.len().min(self.ids.len());
+        if n == 0 {
+            return;
+        }
+        let social_total = intents[..n]
+            .iter()
+            .filter(|intent| intent.action == AutonomyAction::Socialize)
+            .count();
+        // A lone citizen keeps exactly the plan autonomy produced. There is no
+        // crowd to cap and no reason to move their chosen meeting place.
+        if social_total <= 1 {
+            return;
+        }
+
+        let day_key = if day.is_finite() && day >= 0.0 {
+            day.floor() as u64
+        } else {
+            0
+        };
+        let mut members_by_tribe: BTreeMap<Option<u32>, Vec<usize>> = BTreeMap::new();
+        let mut candidates_by_tribe: BTreeMap<Option<u32>, Vec<usize>> = BTreeMap::new();
+        for i in 0..n {
+            members_by_tribe
+                .entry(self.tribe_id[i])
+                .or_default()
+                .push(i);
+            if intents[i].action == AutonomyAction::Socialize {
+                candidates_by_tribe
+                    .entry(self.tribe_id[i])
+                    .or_default()
+                    .push(i);
+            }
+        }
+
+        for (tribe, mut candidates) in candidates_by_tribe {
+            // A lone socialiser in a settlement keeps the meeting place its
+            // own mind chose; there is no crowd to redistribute.
+            if candidates.len() <= 1 {
+                continue;
+            }
+            let all_members = members_by_tribe
+                .get(&tribe)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            candidates.sort_by(|&a, &b| {
+                self.social_priority(b, day_key)
+                    .total_cmp(&self.social_priority(a, day_key))
+                    .then_with(|| self.ids[a].cmp(&self.ids[b]))
+            });
+
+            let mut children = Vec::new();
+            let mut adults = Vec::new();
+            let mut denied = Vec::new();
+            for &i in &candidates {
+                if self.is_social_child(i) {
+                    if children.len() < CHILD_SOCIAL_GATHERING_CAP {
+                        children.push(i);
+                    } else {
+                        denied.push(i);
+                    }
+                } else {
+                    adults.push(i);
+                }
+            }
+            let adult_room = SOCIAL_GATHERING_CAP.saturating_sub(children.len());
+            let mut selected_adults = Vec::with_capacity(adults.len().min(adult_room));
+            for (pos, &i) in adults.iter().enumerate() {
+                if pos < adult_room {
+                    selected_adults.push(i);
+                } else {
+                    denied.push(i);
+                }
+            }
+
+            let core = self.settlement_social_core(all_members);
+            let market = self.settlement_social_market(all_members, core);
+            let core_key = 0x4845_4152_5448_0001_u64;
+            let market_key = 0x4D41_524B_4554_0002_u64;
+            let tribe_key = tribe.unwrap_or(0) as u64;
+            let venue_shift = (splitmix64(day_key ^ tribe_key.rotate_left(19)) % 8) as usize;
+
+            let mut choices: Vec<u8> = vec![0];
+            if market.is_some() {
+                choices.push(1);
+            }
+            if selected_adults.iter().any(|&i| self.home_id[i].is_some()) {
+                choices.push(2);
+            }
+            let mut slot_ranks: BTreeMap<u64, usize> = BTreeMap::new();
+            for (rank, &i) in selected_adults.iter().enumerate() {
+                let choice = choices[(rank + venue_shift) % choices.len()];
+                let (venue, key) = match choice {
+                    1 => (market.unwrap_or(core), market_key),
+                    2 if self.home_id[i].is_some() => (
+                        (self.home_x[i], self.home_y[i]),
+                        0x484F_4D45_0000_0000_u64
+                            ^ self.home_id[i].map(u64::from).unwrap_or(0),
+                    ),
+                    _ => (core, core_key),
+                };
+                let slot_rank = slot_ranks.entry(key).or_insert(0);
+                intents[i].target = Some(social_slot_target(
+                    venue,
+                    self.ids[i],
+                    day_key,
+                    key,
+                    *slot_rank,
+                ));
+                *slot_rank += 1;
+                self.autonomy.set_cached_intent(i, intents[i]);
+            }
+
+            for &i in &children {
+                let (venue, key) = if self.has_school_target[i] {
+                    (
+                        (self.school_x[i], self.school_y[i]),
+                        0x5343_484F_4F4C_0000_u64
+                            ^ self.school_building_id[i].map(u64::from).unwrap_or(0),
+                    )
+                } else if self.home_id[i].is_some() {
+                    (
+                        (self.home_x[i], self.home_y[i]),
+                        0x484F_4D45_0000_0000_u64
+                            ^ self.home_id[i].map(u64::from).unwrap_or(0),
+                    )
+                } else {
+                    (core, core_key)
+                };
+                let slot_rank = slot_ranks.entry(key).or_insert(0);
+                intents[i].target = Some(social_slot_target(
+                    venue,
+                    self.ids[i],
+                    day_key,
+                    key,
+                    *slot_rank,
+                ));
+                *slot_rank += 1;
+                self.autonomy.set_cached_intent(i, intents[i]);
+            }
+
+            for &i in &denied {
+                intents[i] = self.denied_social_intent(i, day_phase, intents[i]);
+                self.autonomy.set_cached_intent(i, intents[i]);
+            }
+        }
     }
 
     pub fn step(
@@ -7790,5 +8102,200 @@ mod personal_space_tests {
 
         // Population pressure still wins, so novelty cannot explode the world.
         assert!(w.conception_candidate(0, day, 3, 0, desire).is_none());
+    }
+
+    fn social_intent(target: (f32, f32)) -> AutonomyIntent {
+        AutonomyIntent {
+            goal: Goal::Family,
+            action: AutonomyAction::Socialize,
+            target: Some(target),
+            urgency: 0.7,
+            aspiration: crate::sim::autonomy::Aspiration::Steward,
+        }
+    }
+
+    fn social_test_world(count: usize) -> BeingsWorld {
+        let mut w = flat_world(count);
+        for i in 0..w.ids.len() {
+            w.tribe_id[i] = Some(1);
+            w.age_days[i] = 30.0 * 365.25;
+            w.social_need[i] = ((i as f32 + 1.0) / count as f32).clamp(0.0, 1.0);
+            // Three home clusters around the hearth.
+            w.home_id[i] = Some(i as u32 + 1);
+            w.home_x[i] = 100.0 + (i % 4) as f32 * 10.0;
+            w.home_y[i] = 100.0 + (i / 4) as f32 * 2.0;
+            w.x[i] = w.home_x[i];
+            w.y[i] = w.home_y[i];
+            if i % 2 == 0 {
+                w.work_id[i] = Some(900 + i as u32);
+                w.work_x[i] = 160.0;
+                w.work_y[i] = 100.0;
+                w.has_work_target[i] = true;
+            }
+        }
+        w
+    }
+
+    #[test]
+    fn routine_social_gathering_is_capped_deterministic_and_spread() {
+        let mut w = social_test_world(40);
+        let base: Vec<AutonomyIntent> = (0..w.ids.len())
+            .map(|_| social_intent((115.0, 100.0)))
+            .collect();
+
+        let mut first = base.clone();
+        w.shape_social_life(&mut first, 12.0, 0.50);
+        let social: Vec<usize> = (0..first.len())
+            .filter(|&i| first[i].action == AutonomyAction::Socialize)
+            .collect();
+        assert!(
+            social.len() <= SOCIAL_GATHERING_CAP,
+            "{} citizens tried to gather at once",
+            social.len()
+        );
+        assert_eq!(social.len(), SOCIAL_GATHERING_CAP);
+
+        // The selected citizens have distinct, explicit social targets.
+        for (a, &i) in social.iter().enumerate() {
+            let (xi, yi) = first[i].target.expect("attendee needs a slot");
+            for &j in &social[a + 1..] {
+                let (xj, yj) = first[j].target.expect("attendee needs a slot");
+                let d2 = social_distance2(xi, yi, xj, yj);
+                assert!(d2 > 0.30 * 0.30, "two attendees share one social slot");
+            }
+        }
+
+        // Venues are spread across the hearth, the workplace/market and homes
+        // rather than all being the same point.
+        let xs: Vec<f32> = social
+            .iter()
+            .map(|&i| first[i].target.unwrap().0)
+            .collect();
+        let min_x = xs.iter().copied().fold(f32::INFINITY, f32::min);
+        let max_x = xs.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        assert!(
+            max_x - min_x > 15.0,
+            "all social venues collapsed onto one hearth point"
+        );
+
+        // Re-running the same tick must produce exactly the same choices.
+        let mut second = base;
+        w.shape_social_life(&mut second, 12.0, 0.50);
+        assert_eq!(
+            first.iter().map(|i| (i.action, i.target)).collect::<Vec<_>>(),
+            second
+                .iter()
+                .map(|i| (i.action, i.target))
+                .collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn routine_social_slots_form_a_loose_cluster_not_a_ring() {
+        let venue = (120.0, 120.0);
+        let mut radii = Vec::new();
+        let mut angles = Vec::new();
+        for rank in 0..10 {
+            let (x, y) = social_slot_target(venue, 77, 9, 0xABCD_EF01, rank);
+            let dx = x - venue.0;
+            let dy = y - venue.1;
+            let r = (dx * dx + dy * dy).sqrt();
+            assert!(
+                (SOCIAL_SLOT_MIN_RADIUS - 0.01..=SOCIAL_SLOT_MAX_RADIUS + 0.01).contains(&r),
+                "slot radius {r} escaped the loose-cluster band"
+            );
+            radii.push(r);
+            angles.push(dy.atan2(dx).rem_euclid(TAU));
+        }
+        let min_r = radii.iter().copied().fold(f32::INFINITY, f32::min);
+        let max_r = radii.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        assert!(
+            max_r - min_r > 0.6,
+            "all social slots sit on one circle ({min_r}..{max_r})"
+        );
+        angles.sort_by(f32::total_cmp);
+        let mut gaps: Vec<f32> = angles.windows(2).map(|w| w[1] - w[0]).collect();
+        gaps.push(TAU - angles[angles.len() - 1] + angles[0]);
+        let min_gap = gaps.iter().copied().fold(f32::INFINITY, f32::min);
+        let max_gap = gaps.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        assert!(
+            max_gap - min_gap > 0.20,
+            "social slots are evenly spaced like a geometric ring"
+        );
+    }
+
+    #[test]
+    fn routine_children_gather_in_small_groups_near_school_or_home() {
+        let mut w = flat_world(20);
+        for i in 0..w.ids.len() {
+            w.tribe_id[i] = Some(3);
+            w.age_days[i] = 8.0 * 365.25;
+            w.social_need[i] = 0.9;
+            w.has_school_target[i] = true;
+            w.school_building_id[i] = Some(7);
+            w.school_x[i] = 200.0;
+            w.school_y[i] = 100.0;
+            w.home_id[i] = Some(i as u32 + 1);
+            w.home_x[i] = 180.0 + i as f32;
+            w.home_y[i] = 120.0;
+        }
+        let mut intents: Vec<AutonomyIntent> = (0..w.ids.len())
+            .map(|_| social_intent((200.0, 100.0)))
+            .collect();
+        w.shape_social_life(&mut intents, 4.0, 0.50);
+        let social: Vec<usize> = (0..intents.len())
+            .filter(|&i| intents[i].action == AutonomyAction::Socialize)
+            .collect();
+        assert!(social.len() <= CHILD_SOCIAL_GATHERING_CAP);
+        for &i in &social {
+            let (x, y) = intents[i].target.expect("child social slot");
+            let d = social_distance2(x, y, 200.0, 100.0).sqrt();
+            assert!(d < 4.2, "child wandered away from school/home: {d}");
+        }
+    }
+
+    #[test]
+    fn routine_lone_citizen_keeps_its_social_plan() {
+        let mut w = flat_world(1);
+        w.tribe_id[0] = Some(1);
+        w.age_days[0] = 30.0 * 365.25;
+        let mut intents = vec![social_intent((42.0, 42.0))];
+        w.shape_social_life(&mut intents, 2.0, 0.50);
+        assert_eq!(intents[0].action, AutonomyAction::Socialize);
+        assert_eq!(intents[0].target, Some((42.0, 42.0)));
+    }
+
+    #[test]
+    fn routine_workers_are_at_work_during_the_work_window() {
+        let planet = Planet::flat_test();
+        let hazards = HazardsSystem::new(0x51AD_2222);
+        let mut w = BeingsWorld::new(0x51AD_2222, &planet, 24);
+        for i in 0..w.ids.len() {
+            w.tribe_id[i] = Some(5);
+            w.age_days[i] = 30.0 * 365.25;
+            w.home_id[i] = Some(i as u32 + 1);
+            w.home_x[i] = 110.0;
+            w.home_y[i] = 110.0;
+            w.work_id[i] = Some(77);
+            w.work_x[i] = 160.0;
+            w.work_y[i] = 100.0;
+            w.has_work_target[i] = true;
+            w.social_need[i] = 1.0;
+            w.energy[i] = w.max_energy[i];
+            w.x[i] = 110.0;
+            w.y[i] = 110.0;
+        }
+        let kin = vec![KinProximity::default(); w.ids.len()];
+        let intents = w.compute_autonomy_intents(&planet, &hazards, 0.10, 0.1, 30.0, &kin);
+        assert_eq!(intents.len(), w.ids.len());
+        for (i, intent) in intents.iter().enumerate() {
+            assert_eq!(
+                intent.action,
+                AutonomyAction::Work,
+                "worker {i} skipped the shift for {:?}",
+                intent.action
+            );
+            assert_eq!(intent.target, Some((160.0, 100.0)));
+        }
     }
 }
