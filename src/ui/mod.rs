@@ -10,6 +10,7 @@ mod interior_view;
 mod modern_city;
 mod space_art;
 mod free_env;
+mod ground_art;
 pub mod lab_dashboard;
 pub mod lab_view;
 pub mod lab_world_view;
@@ -7527,6 +7528,16 @@ impl GenesisApp {
 
         if let Some(tex) = &self.earth_texture {
             painter.image(tex.id(), map_rect, UV_NORMAL, Color32::WHITE);
+            // Authored 32x32 ground tiles sit directly on the baked terrain
+            // and under the 2.5D relief, weather grade, roads and close details.
+            ground_art::draw_ground_tiles(
+                &painter,
+                &self.sim.planet,
+                map_rect,
+                rect,
+                self.earth_zoom,
+                0.0,
+            );
         }
         // Night factor drives both the 2.5D sun intensity and the warm ground
         // grade below. The baked texture already carries the (softened) night

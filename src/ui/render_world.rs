@@ -1124,6 +1124,13 @@ pub fn draw_close_ground(
             }
             let biome = planet.biome[idx];
             let h = detail_hash(tx, ty);
+            // The authored ground tiles now carry the fine texture. Painting
+            // two blades on every single tile made the map read as a carpet of
+            // black/brown specks at settlement zoom, so keep only a light
+            // scatter of animated close detail.
+            if !biome.is_water() && h % 10 != 0 {
+                continue;
+            }
             let x0 = map_rect.left() + tx as f32 * zoom;
             let y0 = map_rect.top() + ty as f32 * zoom;
             if biome.is_water() {
@@ -1778,6 +1785,11 @@ fn draw_ground_details(
             let b = planet.biome[idx];
             let h = detail_hash(tx, ty);
             let mut count = ground_detail_count(tx, ty, dense);
+            if dense {
+                // The 32x32 biome tiles are the ground texture now; a dense
+                // 1-3 sprite carpet on top of them is redundant noise.
+                count = usize::from(h % 7 == 0);
+            }
             if dense && b == Biome::Desert {
                 // A rock every tile turns the desert into a gravel car park.
                 // Keep one deliberate detail every third tile instead.

@@ -147,6 +147,17 @@ appear. The change is a renderer skin: footprints, occupancy, power and saves
 are unchanged. The SOCIETY tab also shows the city sheet as a design reference
 for modern tribes.
 
+### Authored ground tiles
+
+At settlement/close zoom the baked terrain (2 x 2 texels per tile) is covered
+by the authored 32 x 32 biome tiles from the bulk terrain pack
+(`assets/ground/biome_atlas.png`, derived from
+`assets/ai/bulk/terrain/biome/`). One batched mesh draws the clean grass,
+forest, savanna, desert, tundra and mountain interiors; roads, shorelines,
+buildings, rivers and weather stay on top of it. The old per-tile grass-blade
+carpet was reduced to a light scatter so the ground reads as texture rather than
+noise.
+
 ### FreeEnvironment nature
 
 The uploaded `FreeEnvironment/FreePack.png` is used as a real biome atlas. Its
