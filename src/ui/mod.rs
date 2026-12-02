@@ -5517,13 +5517,44 @@ impl GenesisApp {
         } else {
             for line in beings.recent_speech.iter().rev().take(8) {
                 ui.label(format!("{}: \u{201c}{}\u{201d}", line.speaker, line.sound));
+                let heard = if line.listener_names.is_empty() {
+                    format!("{} listener(s)", line.listeners)
+                } else {
+                    format!(
+                        "{} listener(s): {}",
+                        line.listeners,
+                        line.listener_names.join(", ")
+                    )
+                };
                 theme::caption(
                     ui,
                     &format!(
-                        "meaning: {}  \u{00b7}  {} listener(s)  \u{00b7}  year {:.0}",
-                        line.meaning, line.listeners, line.year
+                        "meaning: {}  \u{00b7}  decoded by {}  \u{00b7}  year {:.0}",
+                        line.meaning, heard, line.year
                     ),
                 );
+                if let Some(reply) = &line.reply {
+                    ui.label(format!(
+                        "    \u{21b3} {} replies: \u{201c}{}\u{201d}",
+                        reply.listener, reply.sound
+                    ));
+                    let reply_heard = if reply.listener_names.is_empty() {
+                        format!("{} listener(s)", reply.listeners)
+                    } else {
+                        format!(
+                            "{} listener(s): {}",
+                            reply.listeners,
+                            reply.listener_names.join(", ")
+                        )
+                    };
+                    theme::caption(
+                        ui,
+                        &format!(
+                            "      meaning: {}  \u{00b7}  decoded by {}  \u{00b7}  year {:.0}",
+                            reply.meaning, reply_heard, reply.year
+                        ),
+                    );
+                }
             }
         }
 
