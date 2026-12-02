@@ -5471,6 +5471,10 @@ impl GenesisApp {
 
         ui.separator();
         theme::content_heading(ui, "Recent conversations");
+        theme::caption(
+            ui,
+            "Multi-word lines are ordered by the speaker's learned grammar; the plain translation follows the role sequence.",
+        );
         if beings.recent_speech.is_empty() {
             theme::caption(
                 ui,
@@ -5488,13 +5492,27 @@ impl GenesisApp {
                         line.listener_names.join(", ")
                     )
                 };
-                theme::caption(
-                    ui,
-                    &format!(
-                        "meaning: {}  \u{00b7}  decoded by {}  \u{00b7}  year {:.0}",
-                        line.meaning, heard, line.year
-                    ),
-                );
+                if let Some(sentence) = &line.sentence {
+                    theme::caption(
+                        ui,
+                        &format!(
+                            "roles: {}  \u{00b7}  order {}  \u{00b7}  year {:.0}",
+                            sentence.roles_text(),
+                            sentence.order.name(),
+                            line.year
+                        ),
+                    );
+                    theme::caption(ui, &format!("translation: {}", sentence.translation));
+                    theme::caption(ui, &format!("decoded by {}", heard));
+                } else {
+                    theme::caption(
+                        ui,
+                        &format!(
+                            "meaning: {}  \u{00b7}  decoded by {}  \u{00b7}  year {:.0}",
+                            line.meaning, heard, line.year
+                        ),
+                    );
+                }
                 if let Some(reply) = &line.reply {
                     ui.label(format!(
                         "    \u{21b3} {} replies: \u{201c}{}\u{201d}",

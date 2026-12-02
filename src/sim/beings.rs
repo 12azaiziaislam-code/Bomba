@@ -38,6 +38,7 @@ use crate::sim::proto_language::{
     ContextVec, LivedState, ProtoLexicon, SoundSeq, SpeakerProfile,
 };
 use crate::sim::schools::{Curriculum, Schools, SUBJECT_COUNT};
+use crate::sim::sentence::{compose_sentence, SentenceSituation, SpokenSentence};
 use crate::sim::social::{act_term, concept_term, SocialPolicy, Utterance, NUM_TERMS};
 use crate::sim::trace::{action_from_outputs, BeingTrace, TraceEntry};
 use crate::ui::pixel_sprites::ReactionEmote;
@@ -1069,8 +1070,9 @@ where
 }
 
 /// One line recently spoken in the world. Kept in memory only (never saved)
-/// for the language inspector: the exact invented sound, the situation that
-/// produced it and how many nearby citizens actually decoded it.
+/// for the language inspector: the spoken surface (a single sound or a full
+/// sentence), the situation that produced it, how many nearby citizens
+/// actually decoded it, and an optional listener reply.
 #[derive(Clone, Debug, PartialEq)]
 pub struct SpokenLine {
     pub speaker_id: u64,
@@ -1084,6 +1086,10 @@ pub struct SpokenLine {
     pub listener_names: Vec<String>,
     /// The listener's own answer on the next tick, if it chose to reply.
     pub reply: Option<SpokenReply>,
+    /// Grammar-ordered multi-word utterance spoken on this line, when the
+    /// speaker's tribe had a learned grammar and enough real forms. In-memory
+    /// only: the save version is unchanged.
+    pub sentence: Option<SpokenSentence>,
 }
 
 /// A turn-taking answer attached to the line that prompted it. The sound is
@@ -1416,7 +1422,7 @@ impl BeingsWorld {
         year: f64,
         listeners: u16,
     ) {
-        self.note_speech_with_listeners(
+        self.note_spoken_line(
             speaker_id,
             speaker,
             sound,
@@ -1424,6 +1430,7 @@ impl BeingsWorld {
             year,
             listeners,
             Vec::new(),
+            None,
         );
     }
 
@@ -1440,12 +1447,92 @@ impl BeingsWorld {
         listeners: u16,
         listener_names: Vec<String>,
     ) {
+        self.note_spoken_line(
+            speaker_id,
+            speaker,
+            sound,
+            meaning,
+            year,
+            listeners,
+            listener_names,
+            None,
+        );
+    }
+
+    /// Append one spoken line that may also carry a grammar-ordered sentence.
+    /// The ring and the immediate-repeat rule are identical to `note_speech`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn note_speech_with_sentence(
+        &mut self,
+        speaker_id: u64,
+        speaker: String,
+        sound: String,
+        meaning: String,
+        year: f64,
+        listeners: u16,
+        sentence: Option<SpokenSentence>,
+    ) {
+        self.note_spoken_line(
+            speaker_id,
+            speaker,
+            sound,
+            meaning,
+            year,
+            listeners,
+            Vec::new(),
+            sentence,
+        );
+    }
+
+    /// Full live path: real decoder names and a grammar-ordered sentence on
+    /// the same line.
+    #[allow(clippy::too_many_arguments)]
+    pub fn note_speech_with_listeners_and_sentence(
+        &mut self,
+        speaker_id: u64,
+        speaker: String,
+        sound: String,
+        meaning: String,
+        year: f64,
+        listeners: u16,
+        listener_names: Vec<String>,
+        sentence: Option<SpokenSentence>,
+    ) {
+        self.note_spoken_line(
+            speaker_id,
+            speaker,
+            sound,
+            meaning,
+            year,
+            listeners,
+            listener_names,
+            sentence,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn note_spoken_line(
+        &mut self,
+        speaker_id: u64,
+        speaker: String,
+        sound: String,
+        meaning: String,
+        year: f64,
+        listeners: u16,
+        listener_names: Vec<String>,
+        sentence: Option<SpokenSentence>,
+    ) {
         let mut names = listener_names;
         names.truncate(MAX_LISTENER_NAMES);
+        let sentence_sounds = sentence.as_ref().map(|s| s.sounds_text());
         let duplicate = self
             .recent_speech
             .back()
-            .map(|line| line.speaker_id == speaker_id && line.sound == sound)
+            .map(|line| {
+                line.speaker_id == speaker_id
+                    && line.sound == sound
+                    && line.sentence.as_ref().map(|s| s.sounds_text()) == sentence_sounds
+            })
             .unwrap_or(false);
         if duplicate {
             // A citizen repeating the same form is one conversation entry.
@@ -1477,6 +1564,7 @@ impl BeingsWorld {
             listeners,
             listener_names: names,
             reply: None,
+            sentence,
         });
         while self.recent_speech.len() > MAX_RECENT_SPEECH {
             self.recent_speech.pop_front();
@@ -4539,6 +4627,9 @@ impl BeingsWorld {
         // this tick and the word it used last tick. Listeners parse these with
         // their community grammar; nothing here imposes an order.
         let mut tick_utterances: Vec<Option<([u16; 2], [SemRole; 2])>> = vec![None; n];
+        // Grammar-ordered sentences composed from real known forms. One per
+        // speaking citizen at most; in-memory only.
+        let mut tick_sentences: Vec<Option<SpokenSentence>> = vec![None; n];
         // The live referential code rides on the same speech act. A citizen
         // that has something to report emits one bounded symbol from its own
         // production table; no global vocabulary exists.
@@ -4560,6 +4651,50 @@ impl BeingsWorld {
                     [previous_word, decisions[i].spoken_word as u16],
                     [previous_role, current_role],
                 ));
+                // A tribe with a learned grammar can express the roles that
+                // are actually grounded in this situation. Composition uses
+                // only forms already present in the speaker's lexicon; it
+                // never invents a word at display time.
+                if let Some(tribe_id) = self.tribe_id[i] {
+                    if let Some(grammar) = self.language_tracker.grammar(tribe_id) {
+                        let v = decisions[i].proto_context.v;
+                        let situation = SentenceSituation {
+                            // A nearby kin member is a real actor/topic. The
+                            // kin axis is the speaker's own grounded sense of
+                            // company.
+                            agent: decisions[i].nearest_kin_idx.is_some() || v[5] > 120,
+                            // An event is salient when danger, sickness, a
+                            // hunt, a fight, fatigue, hunger or isolation is
+                            // actually present.
+                            action: matches!(
+                                decisions[i].spoken_ctx,
+                                CommContext::Predator
+                                    | CommContext::Disease
+                                    | CommContext::Disaster
+                            ) || decisions[i].prey_target.is_some()
+                                || decisions[i].hazard_here > 0.10
+                                || decisions[i].fight_flee > 0.55
+                                || v[0] > 500
+                                || v[1] < -500
+                                || v[3] > 500
+                                || v[5] < -500
+                                || v[7] > 300,
+                            // A food or tool referent is present.
+                            object: decisions[i].spoken_ctx == CommContext::Food
+                                || decisions[i].prey_target.is_some()
+                                || v[1] > 120
+                                || v[6] > 120,
+                            // The parser keeps a place slot, but this producer
+                            // only emits the three grounded roles above.
+                            place: false,
+                        };
+                        let sentence =
+                            compose_sentence(&self.proto_lexicons[i], grammar, situation);
+                        if sentence.len() >= 2 {
+                            tick_sentences[i] = Some(sentence);
+                        }
+                    }
+                }
                 let meaning = decisions[i].live_context;
                 let symbol = self.live_signal_codes[i].produce(meaning);
                 tick_live_symbols[i] = Some(symbol);
@@ -4850,30 +4985,65 @@ impl BeingsWorld {
                                     live_feedback_count[spk].saturating_add(1);
                             }
                         }
-                        // Parse the speaker's two-word surface form with this
-                        // listener's community grammar. The grounded roles and
-                        // the agreement reward decide whether the convention is
+                        // Parse the speaker's utterance with this listener's
+                        // community grammar. A multi-word sentence is parsed in
+                        // full; the old two-word surface form remains the
+                        // fallback when no sentence was composed. The grounded
+                        // agreement reward decides whether the convention is
                         // reinforced, so grammar is learned from comprehension.
                         if (i & 3) == 0 {
-                            if let Some((utterance, roles)) = tick_utterances[spk] {
-                                let language = crate::sim::social::TribeLanguage {
-                                    words: self.social_words[i],
-                                    changes: 0,
-                                    speakers: 0,
-                                    understood: 0,
-                                };
-                                let tribe_id = self.tribe_id[i];
-                                let child = self.age_days[i] < 10.0;
-                                if let Some(tribe_id) = tribe_id {
-                                    self.language_tracker.observe_grammar(
-                                        tribe_id,
-                                        &language,
-                                        &utterance,
-                                        &roles,
-                                        reward.max(0.0),
-                                        profile.attention(),
-                                        child,
-                                    );
+                            let language = crate::sim::social::TribeLanguage {
+                                words: self.social_words[i],
+                                changes: 0,
+                                speakers: 0,
+                                understood: 0,
+                            };
+                            let tribe_id = self.tribe_id[i];
+                            let child = self.age_days[i] < 10.0;
+                            if let Some(tribe_id) = tribe_id {
+                                // Grounded exchanges teach; a sequence heard
+                                // while the listener's own situation does not
+                                // agree is still parsed, but it must not
+                                // strengthen the community's forms.
+                                let grounded = reward > 0.05;
+                                if let Some(sentence) = &tick_sentences[spk] {
+                                    let words: Vec<u16> =
+                                        sentence.words.iter().map(|w| w.word).collect();
+                                    let roles: Vec<SemRole> =
+                                        sentence.words.iter().map(|w| w.role).collect();
+                                    if grounded {
+                                        self.language_tracker.observe_grammar(
+                                            tribe_id,
+                                            &language,
+                                            &words,
+                                            &roles,
+                                            reward,
+                                            profile.attention(),
+                                            child,
+                                        );
+                                    } else {
+                                        let _ = self.language_tracker.parse_utterance(
+                                            tribe_id, &words, &roles,
+                                        );
+                                    }
+                                } else if let Some((utterance, roles)) = tick_utterances[spk] {
+                                    if grounded {
+                                        self.language_tracker.observe_grammar(
+                                            tribe_id,
+                                            &language,
+                                            &utterance,
+                                            &roles,
+                                            reward,
+                                            profile.attention(),
+                                            child,
+                                        );
+                                    } else {
+                                        let _ = self.language_tracker.parse_utterance(
+                                            tribe_id,
+                                            &utterance,
+                                            &roles,
+                                        );
+                                    }
                                 }
                             }
                         }
@@ -6242,17 +6412,27 @@ impl BeingsWorld {
                     );
                 }
             } else {
-                let meaning = tick_sound_contexts[i]
-                    .unwrap_or(ContextVec::ZERO)
-                    .describe();
-                self.note_speech_with_listeners(
+                let sentence = tick_sentences[i].clone();
+                let (sound_text, meaning) = match &sentence {
+                    Some(sentence) => {
+                        (sentence.sounds_text(), sentence.translation.clone())
+                    }
+                    None => (
+                        sound.text(),
+                        tick_sound_contexts[i]
+                            .unwrap_or(ContextVec::ZERO)
+                            .describe(),
+                    ),
+                };
+                self.note_speech_with_listeners_and_sentence(
                     self.ids[i],
                     self.names[i].clone(),
-                    sound.text(),
+                    sound_text,
                     meaning,
                     year,
                     listeners,
                     listener_names,
+                    sentence,
                 );
             }
         }
@@ -7913,6 +8093,56 @@ mod tests {
         let b = run();
         assert_eq!(a.0, b.0, "same seed produced a different dialogue log");
         assert_eq!(a.1, b.1, "same seed produced a different reply queue");
+    }
+
+    #[test]
+    fn spoken_line_can_carry_a_grammar_ordered_sentence() {
+        let mut world = flat_world(2);
+        let sentence = SpokenSentence {
+            words: vec![
+                crate::sim::sentence::SentenceWord {
+                    role: SemRole::Action,
+                    word: 0x60,
+                    sound: SoundSeq::from_phones(&[6, 0]).expect("form"),
+                    gloss: "predator nearby".into(),
+                },
+                crate::sim::sentence::SentenceWord {
+                    role: SemRole::Object,
+                    word: 0x70,
+                    sound: SoundSeq::from_phones(&[7, 0]).expect("form"),
+                    gloss: "full belly".into(),
+                },
+            ],
+            order: crate::sim::language::RoleOrder::default(),
+            translation: "action: predator nearby \u{00b7} object: full belly".into(),
+            confidence: 0.7,
+        };
+        let sound = sentence.sounds_text();
+        world.note_speech_with_sentence(
+            1,
+            "Aria".into(),
+            sound.clone(),
+            sentence.translation.clone(),
+            1.0,
+            2,
+            Some(sentence.clone()),
+        );
+        let line = world.recent_speech.back().expect("line");
+        assert_eq!(line.sound, sound);
+        assert_eq!(line.sentence.as_ref(), Some(&sentence));
+        assert_eq!(line.sentence.as_ref().map(|s| s.roles_text()), Some("action object".into()));
+
+        // An immediate repeat of the same sentence is still one line.
+        world.note_speech_with_sentence(
+            1,
+            "Aria".into(),
+            sound,
+            sentence.translation.clone(),
+            1.0,
+            2,
+            Some(sentence),
+        );
+        assert_eq!(world.recent_speech.len(), 1);
     }
 
     fn trace_marker(tick: u64) -> TraceEntry {
