@@ -8,6 +8,7 @@ pub mod icon_atlas;
 mod inspector_panels;
 mod interior_view;
 mod modern_city;
+mod space_art;
 pub mod lab_dashboard;
 pub mod lab_view;
 pub mod lab_world_view;
@@ -2052,6 +2053,75 @@ impl eframe::App for GenesisApp {
                             if let Some(idx) = self.selected_body_idx {
                                 if let Some(body) = self.sim.solar.bodies.get(idx) {
                                     theme::content_heading(ui, body.name);
+                                    // Authored body portrait; moons animate from
+                                    // the 60-frame lunar atlas just like the map.
+                                    if body.kind != BodyKind::AsteroidBelt {
+                                        let (preview, _) = ui.allocate_exact_size(
+                                            Vec2::splat(86.0),
+                                            egui::Sense::hover(),
+                                        );
+                                        ui.painter().circle_filled(
+                                            preview.center(),
+                                            38.0,
+                                            Color32::from_rgba_unmultiplied(12, 20, 38, 180),
+                                        );
+                                        if body.has_rings {
+                                            draw_ring_arc(
+                                                ui.painter(),
+                                                preview.center(),
+                                                42.0,
+                                                0.38,
+                                                2.0,
+                                                Color32::from_rgba_unmultiplied(232, 214, 168, 150),
+                                                false,
+                                            );
+                                        }
+                                        let art = space_art::SpaceArt::get(ui.ctx());
+                                        if let Some(authored) = art.body_art(
+                                            idx,
+                                            body.name,
+                                            body.kind,
+                                            self.anim_time,
+                                        ) {
+                                            solar_shaded_disc(
+                                                ui.painter(),
+                                                Some(authored.texture),
+                                                authored.uv,
+                                                preview.center(),
+                                                34.0,
+                                                Vec2::ZERO,
+                                                body.color,
+                                                authored.tint,
+                                            );
+                                        } else {
+                                            let fallback = self
+                                                .atlas
+                                                .as_ref()
+                                                .and_then(|a| a.planets.get(idx))
+                                                .map(|t| t.id());
+                                            solar_shaded_disc(
+                                                ui.painter(),
+                                                fallback,
+                                                UV_NORMAL,
+                                                preview.center(),
+                                                30.0,
+                                                Vec2::ZERO,
+                                                body.color,
+                                                Color32::WHITE,
+                                            );
+                                        }
+                                        if body.has_rings {
+                                            draw_ring_arc(
+                                                ui.painter(),
+                                                preview.center(),
+                                                42.0,
+                                                0.38,
+                                                2.2,
+                                                Color32::from_rgba_unmultiplied(244, 228, 184, 190),
+                                                true,
+                                            );
+                                        }
+                                    }
                                     ui.label(format!("Class: {:?}", body.kind));
                                     ui.label(format!("Orbit Radius: {:.2} units", body.orbit_radius));
                                     ui.label(format!("Orbital Period: {:.1} days", body.orbital_period_days));
@@ -6830,6 +6900,7 @@ impl GenesisApp {
         let zoom = self.solar_zoom;
 
         let painter = ui.painter_at(rect);
+        let space_art = space_art::SpaceArt::get(painter.ctx());
 
         // Deep-space backdrop with a faint galactic band.
         painter.rect_filled(rect, 0.0, Color32::from_rgb(3, 5, 11));
@@ -6873,7 +6944,41 @@ impl GenesisApp {
                     Color32::from_rgba_unmultiplied(c[0], c[1], c[2], a),
                 );
             }
+            // Sparse pixel dust breaks up the smooth clouds and keeps the
+            // backdrop in the same pixel-art language as the planets.
+            let radius = nr * rect.width().min(rect.height() * 1.6) * breathe;
+            for k in 0..24u32 {
+                let h = k
+                    .wrapping_mul(0x9E37_79B9)
+                    .wrapping_add((n as u32 + 1).wrapping_mul(0x85EB_CA6B));
+                let fx = (h & 0xFFFF) as f32 / 65535.0 - 0.5;
+                let fy = ((h >> 16) & 0xFFFF) as f32 / 65535.0 - 0.5;
+                let p = Pos2::new(
+                    cx + fx * radius * 1.25,
+                    cy + fy * radius * 0.75,
+                );
+                let size = 1.0 + (h & 1) as f32;
+                let alpha = 10 + ((h >> 4) & 0x0F) as u8;
+                painter.rect_filled(
+                    Rect::from_center_size(p, Vec2::splat(size)),
+                    0.0,
+                    Color32::from_rgba_unmultiplied(c[0], c[1], c[2], alpha),
+                );
+            }
         }
+
+        // The uploaded black-hole concept sits in the far background, behind
+        // every orbit and body. It is scenery, not a simulated object.
+        space_art.draw_black_hole(
+            &painter,
+            rect,
+            Vec2::new(
+                (self.solar_center.x * zoom) as f32,
+                (self.solar_center.y * zoom) as f32,
+            ),
+            zoom as f32,
+            self.anim_time,
+        );
 
         // Stars: temperature colours, depth layers that drift with the camera
         // (parallax) and diffraction spikes on the brightest ones.
@@ -6996,20 +7101,7 @@ impl GenesisApp {
             let pos = DVec2::new(ast.angle.cos(), ast.angle.sin()) * ast.orbit_radius;
             let sp = world_to_screen(pos);
             if rect.expand(4.0).contains(sp) {
-                let s = ast.size.max(1.1);
-                let rock = Color32::from_rgba_unmultiplied(168, 156, 140, 210);
-                let shade = Color32::from_rgba_unmultiplied(96, 88, 78, 200);
-                painter.rect_filled(Rect::from_center_size(sp, Vec2::splat(s)), 0.0, rock);
-                painter.rect_filled(
-                    Rect::from_center_size(sp + Vec2::new(s * 0.7, -s * 0.35), Vec2::splat(s * 0.7)),
-                    0.0,
-                    shade,
-                );
-                painter.rect_filled(
-                    Rect::from_center_size(sp + Vec2::new(-s * 0.55, s * 0.45), Vec2::new(s * 0.8, s * 0.55)),
-                    0.0,
-                    rock,
-                );
+                space_art.draw_asteroid(&painter, sp, ast.size, ast.angle);
             }
         }
 
@@ -7097,21 +7189,33 @@ impl GenesisApp {
                 );
             }
 
-            // The solar system has more bodies (moons, asteroid belt) than the
-            // atlas has planet textures. Indexing directly panicked when the
-            // player opened the Solar view; fall back to a shaded colour disc.
-            let tex = atlas
-                .and_then(|at| at.planets.get(i))
-                .map(|t| t.id());
-            solar_shaded_disc(
-                &painter,
-                tex,
-                sp,
-                radius_px,
-                sun_dir,
-                body.color,
-                Color32::WHITE,
-            );
+            // Authored assets replace the generated discs where the upload has
+            // a world: Earth, rocky worlds, volcanic Io, icy Europa and the
+            // animated Moon. Venus and the gas giants keep their procedural
+            // banded art because the upload has no sheet for them.
+            if body.kind != BodyKind::AsteroidBelt {
+                let authored = space_art.body_art(i, body.name, body.kind, self.anim_time);
+                let (tex, uv, tint) = match authored {
+                    Some(art) => (Some(art.texture), art.uv, art.tint),
+                    None => (
+                        atlas
+                            .and_then(|at| at.planets.get(i))
+                            .map(|t| t.id()),
+                        UV_NORMAL,
+                        Color32::WHITE,
+                    ),
+                };
+                solar_shaded_disc(
+                    &painter,
+                    tex,
+                    uv,
+                    sp,
+                    radius_px,
+                    sun_dir,
+                    body.color,
+                    tint,
+                );
+            }
 
             if body.has_rings {
                 let tilt = body.axial_tilt_deg.to_radians();
@@ -7272,7 +7376,7 @@ impl GenesisApp {
         }
 
         // --- Gas-giant moons -------------------------------------------------
-        for sat in &self.sim.solar.satellites {
+        for (sat_idx, sat) in self.sim.solar.satellites.iter().enumerate() {
             let sp = world_to_screen(sat.pos);
             if !rect.expand(20.0).contains(sp) {
                 continue;
@@ -7286,7 +7390,17 @@ impl GenesisApp {
                     Vec2::new(-1.0, 0.0)
                 }
             };
-            solar_shaded_disc(&painter, None, sp, r, sun_dir, sat.color, Color32::WHITE);
+            let frame = ((self.anim_time.max(0.0) * 4.0) as usize + sat_idx * 13) % 60;
+            solar_shaded_disc(
+                &painter,
+                Some(space_art.moon_texture()),
+                space_art::moon_uv(frame),
+                sp,
+                r,
+                sun_dir,
+                sat.color,
+                Color32::from_rgb(sat.color[0], sat.color[1], sat.color[2]),
+            );
             if zoom > 520.0 {
                 label_candidates.push((
                     5,
@@ -7953,6 +8067,7 @@ fn draw_ring_arc(
 fn solar_shaded_disc(
     painter: &egui::Painter,
     texture: Option<egui::TextureId>,
+    uv: Rect,
     center: Pos2,
     radius: f32,
     sun_dir: Vec2,
@@ -8000,7 +8115,7 @@ fn solar_shaded_disc(
         mesh.texture_id = tex;
     }
     let center_uv = if texture.is_some() {
-        Pos2::new(0.5, 0.5)
+        uv.center()
     } else {
         egui::epaint::WHITE_UV
     };
@@ -8016,14 +8131,17 @@ fn solar_shaded_disc(
         let (s, c) = a.sin_cos();
         let n = Vec3::new(c, s, 0.72).normalize();
         let pos = center + Vec2::new(c, s) * radius;
-        let uv = if texture.is_some() {
-            Pos2::new(0.5 + c * 0.5, 0.5 + s * 0.5)
+        let tex_uv = if texture.is_some() {
+            Pos2::new(
+                uv.left() + uv.width() * (0.5 + c * 0.5),
+                uv.top() + uv.height() * (0.5 + s * 0.5),
+            )
         } else {
             egui::epaint::WHITE_UV
         };
         mesh.vertices.push(egui::epaint::Vertex {
             pos,
-            uv,
+            uv: tex_uv,
             color: shade(n),
         });
     }
