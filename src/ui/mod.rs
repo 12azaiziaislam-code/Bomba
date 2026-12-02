@@ -5573,6 +5573,70 @@ impl GenesisApp {
         ));
         ui.small("Each citizen invents sound sequences from its own energy, food, predator, social, hazard, kin, tech and sickness state. Nearby listeners ground heard sounds against their own situation.");
 
+        // ---- Vocabulary spread -------------------------------------------
+        // Read-only metrics over the real active lexicons. The pass is bounded
+        // and samples evenly on very large populations, so it is safe to run
+        // while the world keeps simulating.
+        ui.separator();
+        theme::content_heading(ui, "Vocabulary spread");
+        let active = beings.active_len().min(beings.proto_lexicons.len());
+        let spread = crate::sim::proto_language::VocabularySpread::analyze(
+            &beings.proto_lexicons[..active],
+        );
+        let convergence_text = spread
+            .convergence
+            .map(|share| format!("{:.0}% of uses", share * 100.0))
+            .unwrap_or_else(|| "no uses yet".to_string());
+        egui::Grid::new("vocabulary_spread_grid")
+            .num_columns(2)
+            .spacing([10.0, 2.0])
+            .show(ui, |ui| {
+                let label = |ui: &mut egui::Ui, text: &str| {
+                    ui.add(egui::Label::new(RichText::new(text).color(theme::TEXT_FAINT)));
+                };
+                label(ui, "Shared words");
+                ui.monospace(format!("{}", spread.shared_words));
+                ui.end_row();
+                label(ui, "Dialects");
+                ui.monospace(format!("{}", spread.dialect_meanings));
+                ui.end_row();
+                label(ui, "Convergence");
+                ui.monospace(&convergence_text);
+                ui.end_row();
+                label(ui, "Private words");
+                ui.monospace(format!("{}", spread.private_words));
+                ui.end_row();
+            });
+        theme::caption(
+            ui,
+            "Shared = held by 3+ citizens; private = held by 1. Dialects = meanings with more than one sound form. Convergence = share of recorded utterances on each meaning's most-used form.",
+        );
+        if spread.unclustered_entries > 0 {
+            theme::caption(
+                ui,
+                &format!(
+                    "{} entries fell outside the meaning cap; they still count as words, not as dialect or convergence evidence.",
+                    spread.unclustered_entries
+                ),
+            );
+        }
+        theme::caption(
+            ui,
+            &format!(
+                "Mean word confidence {:.2} across {} entries{}.",
+                spread.mean_confidence,
+                spread.entries,
+                if spread.citizens_sampled < spread.citizens_total {
+                    format!(
+                        " from {} of {} citizens (bounded sample)",
+                        spread.citizens_sampled, spread.citizens_total
+                    )
+                } else {
+                    String::new()
+                }
+            ),
+        );
+
         // ---- Plain-language view -----------------------------------------
         // Group the sounds active citizens actually invented by the situation
         // that produced them. This is the part a player can read; the
