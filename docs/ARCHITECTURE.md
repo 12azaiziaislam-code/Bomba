@@ -205,7 +205,7 @@ Genesis 2D uses several independent LOD systems.
 | `0.75 .. 3.0` | Region | Regional terrain and villages |
 | `3.0 .. 12.0` | Settlement | Buildings, simplified agents |
 | `12.0 .. 48.0` | Person | Full agent sprites |
-| `>= 48.0` | Interior | Building cutaways with rooms and occupants |
+| `>= 48.0` | Close-up | Finished exterior shell; interior opens in the inspector |
 
 `WorldMap` materialises only chunks intersecting the camera. The resident set is capped at
 `MAX_ACTIVE_CHUNKS = 64`; every chunk value is a pure function of `(seed, level, chunk, cell)`, so

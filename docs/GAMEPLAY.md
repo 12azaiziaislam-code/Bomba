@@ -88,7 +88,7 @@ The left panel is the world dashboard and sandbox console. It includes:
 - history charts for population, biomass and other telemetry;
 - weather and hazard logs;
 - **Rain Storm**, **Drought**, **Volcano**, **Meteor**, **Blizzard** and **Outbreak** buttons;
-- **Smartest Citizen**, **Zoom Village** and **Deep Zoom Interior** camera shortcuts;
+- **Smartest Citizen**, **Zoom Village** and **Open Interior** camera shortcuts;
 - a live LOD line showing the current zoom tier, resident/available chunks and estimated memory;
 - **+100 Humans** and **+600 Wildlife** spawn controls;
 - population-ceiling sliders for humans and wildlife;
@@ -125,13 +125,13 @@ camera to Earth or reset the orbital view.
 
 The Earth view streams terrain and draws villages, buildings, citizens, animals, speech/vision
 markers and 2.5D relief. At low zoom, individual agents collapse into settlement markers. Zooming
-in moves through **Planet**, **Region**, **Settlement**, **Person** and **Interior** tiers:
+in moves through **Planet**, **Region**, **Settlement**, **Person** and **Close-up** tiers:
 
 - **Planet**: the whole home region, terrain and aggregate settlement markers.
 - **Region**: terrain, roads, rivers, villages and building clusters.
 - **Settlement**: individual buildings, fields, herds and simplified citizens.
 - **Person**: full pixel-art sprites, outfits, speech and vision cues.
-- **Interior**: building cutaways with rooms, furniture and occupants.
+- **Close-up**: the finished exterior shell. Click a building to open its live, furnished interior in the inspector panel; the map itself never cuts the roof away.
 
 The left rail's LOD line reports the active tier and how many of the 64 chunk slots are resident.
 
@@ -183,10 +183,10 @@ role, goals, relationships, biography and, where relevant, neural and language d
 Signs** card is the live source of the tutorial's food/water reading: it shows carried food, hunger,
 health, safety and morale. An animal dossier covers species, diet, age, energy, state, nearby
 threats/prey and its ecological role. A building dossier covers kind, construction progress,
-delivered materials, stockpile, rooms, interior occupants and whether it is operational.
+delivered materials, stockpile, rooms, a live furnished interior plan and whether it is operational.
 
-At interior zoom, a selected building is drawn as a cutaway: rooms, furniture and the citizens
-currently inside are visible.
+Click a building to open its live interior plan in the inspector: rooms, furniture and the citizens
+currently inside are visible, with their real activity. The map keeps the exterior closed.
 
 ### LEXICON
 

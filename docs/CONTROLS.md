@@ -77,7 +77,7 @@ open the Earth view at that location.
 | --- | --- |
 | **Smartest Citizen** | Centres and zooms on the highest-skill living citizen. |
 | **Zoom Village** | Centres on the first (leading) village in the tribe list and selects it. |
-| **Deep Zoom Interior** | Targets the selected building, then the selected citizen, then the leading village at interior zoom. |
+| **Open Interior** | Targets the selected building, then the selected citizen, then the leading village at close range and opens the inspector's live interior view. |
 
 The minimap in the left rail is clickable and draggable: clicking or dragging inside it moves the
 Earth camera to that position. The caption reads **CLICK TO JUMP**.
@@ -85,9 +85,10 @@ Earth camera to that position. The caption reads **CLICK TO JUMP**.
 ### Zoom thresholds
 
 The Earth view uses five presentation tiers: **Planet** (below 0.75 px/tile), **Region**
-(0.75-3.0), **Settlement** (3.0-12.0), **Person** (12.0-48.0) and **Interior** (48.0 and above).
+(0.75-3.0), **Settlement** (3.0-12.0), **Person** (12.0-48.0) and **Close-up** (48.0 and above).
 Zooming the Earth view below 0.55 px/tile switches back to the orbital view. Zooming the orbital
-view deeply into Earth switches to the Earth surface.
+view deeply into Earth switches to the Earth surface. A close-up never shows a building interior;
+click a building to open its furnished plan in the inspector.
 
 ## Top bar
 
@@ -162,7 +163,7 @@ The right panel is the **SCIENTIFIC INSPECTOR**. It has eight tabs:
 | `CHRONICLE` | Narrative history and chronicle entries. |
 | `SYSTEMS` | Economy, institutions/law, conflict/diplomacy, health, media and espionage system screens. |
 
-At interior zoom a selected building is drawn as a cutaway with rooms, furniture and occupants.
+Clicking a building opens its live interior plan in the inspector: authoritative rooms, furniture and the citizens currently inside, with movement and covert agents shown. The map keeps the finished exterior shell at every zoom.
 Clicking the map with nothing selected leaves the tile readout visible below the dossier.
 
 ## Space and colony actions

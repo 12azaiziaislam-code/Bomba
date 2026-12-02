@@ -72,7 +72,7 @@ Camera presentation tiers (`ZoomTier`) are based on pixels per world unit:
 | `0.75 .. 3.0` | Region | Terrain and village clusters |
 | `3.0 .. 12.0` | Settlement | Buildings and simplified agents |
 | `12.0 .. 48.0` | Person | Full sprites |
-| `>= 48.0` | Interior | Building cutaways |
+| `>= 48.0` | Close-up | Finished exterior shell |
 
 ### 2. Agent cognition and population LOD
 
