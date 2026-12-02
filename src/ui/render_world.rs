@@ -5358,11 +5358,24 @@ fn draw_building(
         1.0
     };
 
+    // The modern-city facades are tied to the tribe's real era and population
+    // and only replace completed, standing buildings. Farms, barns and the
+    // launchpad keep their specialised silhouettes.
+    let modern_skin = crate::ui::modern_city::skin_for_completed(
+        b.kind,
+        t.era,
+        t.member_count,
+        under_construction,
+        b.condition,
+    );
+
     // Medium and close zoom keep the finished 2.5D shell. The interior lives
     // in the inspector now, so the map never lifts a roof behind the player.
-    let volume = if building_has_volume(b.kind)
-        && zoom >= BUILDING_VOLUME_MIN_ZOOM
-    {
+    // A modern facade already carries its own 2.5D mass, so the procedural
+    // shell is suppressed for that one building.
+    let volume = if modern_skin.is_some() {
+        None
+    } else if building_has_volume(b.kind) && zoom >= BUILDING_VOLUME_MIN_ZOOM {
         if material.is_primitive() {
             // Tents, lean-tos and round huts are their own volume: a
             // rectangular wall box with a framed gable would be more advanced
@@ -5440,10 +5453,23 @@ fn draw_building(
             anim_time,
         );
     } else {
-        painter.image(frame.texture.id(), b_rect, frame.uv, Color32::WHITE);
+        if let Some(skin) = modern_skin {
+            let _ = crate::ui::modern_city::draw_building_skin(
+                painter,
+                skin,
+                b_rect,
+                ground,
+                b.id,
+                night,
+                civ.power.powered(b.id),
+                zoom,
+            );
+        } else {
+            painter.image(frame.texture.id(), b_rect, frame.uv, Color32::WHITE);
 
-        if let Some(v) = volume.as_ref() {
-            draw_building_volume_shell(painter, v, b.kind, zoom, seed, true);
+            if let Some(v) = volume.as_ref() {
+                draw_building_volume_shell(painter, v, b.kind, zoom, seed, true);
+            }
         }
 
         if zoom >= 3.4 {
@@ -5491,13 +5517,16 @@ fn draw_building(
 
         // Distinct entrance/sign silhouette for the six service buildings.
         // A facade kit is used when the 2.5D volume is present; barn and
-        // launchpad are top-down kinds and always use the footprint kit.
-        if let Some(identity) = facade_identity(b.kind) {
-            if zoom >= 3.4 {
-                if let Some(v) = volume.as_ref() {
-                    draw_volume_facade_identity(painter, v, b, identity);
-                } else {
-                    draw_flat_facade_identity(painter, identity, b_rect, ground);
+        // launchpad are top-down kinds and always use the footprint kit. The
+        // modern facades carry their own entrances, so this old kit is skipped.
+        if modern_skin.is_none() {
+            if let Some(identity) = facade_identity(b.kind) {
+                if zoom >= 3.4 {
+                    if let Some(v) = volume.as_ref() {
+                        draw_volume_facade_identity(painter, v, b, identity);
+                    } else {
+                        draw_flat_facade_identity(painter, identity, b_rect, ground);
+                    }
                 }
             }
         }
@@ -5511,18 +5540,24 @@ fn draw_building(
 
         // Electric facade pass runs after the dark doors and frontage kits so
         // the warm panes and doorway seam sit on the finished facade. It is
-        // empty for unpowered, pre-electric, brownout and daylight frames.
-        let _ = draw_electric_facade_lights(
-            painter,
-            ground,
-            b_rect,
-            b,
-            volume.as_ref(),
-            electric,
-            b.kind,
-            night,
-            zoom,
-        );
+        // empty for unpowered, pre-electric, brownout and daylight frames. A
+        // modern park has no facade, so its lights stay on the ground.
+        if !matches!(
+            modern_skin,
+            Some(crate::ui::modern_city::ModernSkin::Park)
+        ) {
+            let _ = draw_electric_facade_lights(
+                painter,
+                ground,
+                b_rect,
+                b,
+                volume.as_ref(),
+                electric,
+                b.kind,
+                night,
+                zoom,
+            );
+        }
     }
 
     // Faction banner: the same architecture, visibly owned by a different

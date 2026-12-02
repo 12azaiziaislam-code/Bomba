@@ -135,6 +135,13 @@ in moves through **Planet**, **Region**, **Settlement**, **Person** and **Close-
 
 The left rail's LOD line reports the active tier and how many of the 64 chunk slots are resident.
 
+Once a tribe reaches the Engineering era with at least 20 citizens, its
+completed urban buildings begin using modern facades from the uploaded
+`galletcity` city sheet; at Computing/Aerospace with 50+ citizens, glass towers
+appear. The change is a renderer skin: footprints, occupancy, power and saves
+are unchanged. The SOCIETY tab also shows the city sheet as a design reference
+for modern tribes.
+
 ### Off-world surfaces
 
 A landable planet or moon opens a separate surface map with its own camera and visible resource and

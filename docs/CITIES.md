@@ -271,3 +271,27 @@ replace those lower-level checks.
   derived/recomputed; the save stream stores road wear and surface bytes but not
   a street-plan structure. If a future planner changes its seed or rules, an old
   save will be re-planned on load rather than preserving the old geometry.
+
+## 9. Modern-era city fabric
+
+File: `src/ui/modern_city.rs`; reference asset:
+`assets/galletcity/galletcity.png`.
+
+Once a settlement has real urban density, the old roof-and-wall sprites give
+way to modern facades extracted from the uploaded `galletcity` city sheet:
+
+- **Engineering era, 20+ citizens** - brick mid-rises, concrete offices,
+  factories and retail frontage; the central hearth becomes a landscaped civic
+  park.
+- **Computing/Aerospace era, 50+ citizens** - glass towers, offices, factories,
+  retail and the same civic park.
+
+Only completed, standing buildings receive a modern skin. Construction sites
+and ruined buildings keep their construction/ruin art. Farms, barns and the
+launchpad keep their specialised silhouettes. The selection, footprint,
+occupants, power and save state are unchanged; the modern art is a renderer
+skin driven by `tribe.era` and `tribe.member_count`.
+
+The SOCIETY tab also shows the authored city sheet as a **Modern city fabric**
+reference card for modern tribes. It is labelled as the design source, not as
+live simulation data.

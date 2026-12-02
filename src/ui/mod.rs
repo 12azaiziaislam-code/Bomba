@@ -7,6 +7,7 @@ pub mod gpu_panel;
 pub mod icon_atlas;
 mod inspector_panels;
 mod interior_view;
+mod modern_city;
 pub mod lab_dashboard;
 pub mod lab_view;
 pub mod lab_world_view;
@@ -5971,6 +5972,7 @@ impl GenesisApp {
                     &format!("{} homes | {} tools", homes, t.tools_crafted),
                     theme::TEXT_DIM,
                 );
+                modern_city::draw_city_card(ui, t.era, t.member_count);
 
                 let known_names: Vec<&str> = TechId::ALL
                     .iter()
