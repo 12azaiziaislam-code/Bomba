@@ -5,6 +5,9 @@
 //! them to their own private contexts. The old Concept/SpeechAct layer is a
 //! UI translation aid only and is deliberately not used by this module.
 
+use std::cmp::Ordering;
+use std::collections::HashMap;
+
 use rand::Rng;
 use rayon::prelude::*;
 
@@ -17,6 +20,20 @@ pub const PHONEMES: [&str; 12] = ["a", "e", "i", "o", "u", "k", "t", "m", "n", "
 pub const VOWEL_COUNT: usize = 5;
 pub const CONTEXT_DIM: usize = 8;
 pub const MAX_ENTRIES: usize = 96;
+
+/// Vocabulary-spread analysis is an observer, never a simulation input. To
+/// keep the inspector responsive on a large active population it samples at
+/// most this many citizens, evenly spread across the supplied slice.
+pub const SPREAD_MAX_CITIZENS: usize = 512;
+/// Hard cap on real lexicon entries inspected by one analysis pass. Entries
+/// beyond the per-citizen share are simply not part of that frame's readout.
+pub const SPREAD_MAX_ENTRIES: usize = 12_000;
+/// Hard cap on distinct meaning clusters. If the cap is reached, later
+/// contexts that match no cluster still count as held words, but they are not
+/// forced into a wrong meaning for convergence.
+pub const SPREAD_MAX_MEANINGS: usize = 256;
+/// A form held by this many distinct citizens or more is a shared word.
+pub const SPREAD_SHARED_SPEAKERS: usize = 3;
 
 /// A known context this close to what a creature is experiencing counts as
 /// "the same meaning" for variant competition. Also the per-query gate used by
@@ -670,6 +687,348 @@ impl ProtoLexicon {
     }
 }
 
+/// One real sound form held by one or more citizens.
+///
+/// Forms are deduplicated by exact identity (`SoundSeq::text`). Near-identical
+/// forms deliberately stay separate: they are dialect variants, not duplicates.
+#[derive(Clone, Debug, PartialEq)]
+pub struct WordSpread {
+    pub sound: SoundSeq,
+    /// Distinct citizens whose lexicons contain this exact form.
+    pub speakers: usize,
+    /// Sum of the real `LexEntry::uses` counters for this form.
+    pub uses: u32,
+    /// Mean stated confidence across the matching entries.
+    pub mean_confidence: f32,
+}
+
+/// A cluster of entries whose stored contexts are within
+/// [`SAME_MEANING_RADIUS`] of the cluster's first context.
+#[derive(Clone, Debug, PartialEq)]
+pub struct MeaningSpread {
+    /// The first real context that founded this cluster.
+    pub context: ContextVec,
+    /// Distinct citizens holding at least one entry in this meaning.
+    pub speakers: usize,
+    /// Sum of the real `LexEntry::uses` counters in this meaning.
+    pub uses: u32,
+    /// Mean stated confidence across the matching entries.
+    pub mean_confidence: f32,
+    /// Distinct forms, sorted by uses (descending), then speakers, then form.
+    /// The first element is the leading form.
+    pub variants: Vec<WordSpread>,
+}
+
+impl MeaningSpread {
+    /// The leading variant, or `None` for an empty cluster.
+    pub fn top_form(&self) -> Option<&WordSpread> {
+        self.variants.first()
+    }
+
+    /// Share of this meaning's recorded uses that went to the leading form.
+    /// `None` when the meaning has never been used.
+    pub fn top_form_share(&self) -> Option<f32> {
+        let top = self.variants.first()?;
+        if self.uses == 0 {
+            return None;
+        }
+        Some(top.uses as f32 / self.uses as f32)
+    }
+
+    /// Alternative forms beside the leading form.
+    pub fn dialect_variants(&self) -> usize {
+        self.variants.len().saturating_sub(1)
+    }
+}
+
+/// Read-only vocabulary-spread metrics over a bounded sample of the supplied
+/// lexicons. No global vocabulary is created and the simulation is untouched.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct VocabularySpread {
+    /// Citizens offered to [`VocabularySpread::analyze`].
+    pub citizens_total: usize,
+    /// Citizens actually sampled; equal to `citizens_total` below the cap.
+    pub citizens_sampled: usize,
+    /// Real lexicon entries inspected.
+    pub entries: usize,
+    /// Entries that had no free meaning cluster after the cap was reached.
+    pub unclustered_entries: usize,
+    /// Meaning clusters, sorted by uses (descending), then speakers, then context.
+    pub meanings: Vec<MeaningSpread>,
+    /// All exact forms held across the sample, sorted by uses then speakers.
+    pub words: Vec<WordSpread>,
+    /// Forms held by exactly one citizen.
+    pub private_words: usize,
+    /// Forms held by [`SPREAD_SHARED_SPEAKERS`] or more citizens.
+    pub shared_words: usize,
+    /// Meanings with more than one distinct form.
+    pub dialect_meanings: usize,
+    /// Extra forms beside the leading form, summed over all meanings.
+    pub dialect_variants: usize,
+    /// Shares of recorded uses on each meaning's leading form, pooled over
+    /// all meanings. `None` until some analysed word has been used.
+    pub convergence: Option<f32>,
+    /// Uses-weighted mean confidence of the leading forms. `None` without uses.
+    pub top_form_confidence: Option<f32>,
+    /// Mean stated confidence of every analysed entry.
+    pub mean_confidence: f32,
+}
+
+impl VocabularySpread {
+    /// Measure how far invented forms have spread. The pass is bounded by
+    /// [`SPREAD_MAX_CITIZENS`], [`SPREAD_MAX_ENTRIES`] and
+    /// [`SPREAD_MAX_MEANINGS`], so it is safe to call from the inspector on a
+    /// population of thousands. Citizen sampling uses a deterministic stride,
+    /// and all output vectors have a deterministic total order.
+    pub fn analyze(lexicons: &[ProtoLexicon]) -> Self {
+        let mut out = Self {
+            citizens_total: lexicons.len(),
+            ..Self::default()
+        };
+        if lexicons.is_empty() {
+            return out;
+        }
+
+        out.citizens_sampled = lexicons.len().min(SPREAD_MAX_CITIZENS);
+        let entry_share = (SPREAD_MAX_ENTRIES / out.citizens_sampled.max(1)).max(1);
+
+        let mut words: Vec<WordAccum> = Vec::new();
+        let mut word_index: HashMap<String, usize> = HashMap::new();
+        let mut meanings: Vec<MeaningAccum> = Vec::new();
+        let mut confidence_sum = 0.0f64;
+
+        for k in 0..out.citizens_sampled {
+            // Even stride over the active slice: both ends of a large
+            // population are represented, and the result is deterministic.
+            let citizen = if out.citizens_sampled == lexicons.len() {
+                k
+            } else {
+                k * lexicons.len() / out.citizens_sampled
+            };
+            for entry in lexicons[citizen].entries.iter().take(entry_share) {
+                out.entries += 1;
+                let confidence = if entry.confidence.is_finite() {
+                    entry.confidence.clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                confidence_sum += confidence as f64;
+
+                let sound = entry.sound;
+                let key = sound.text();
+                let word_idx = match word_index.get(&key) {
+                    Some(&idx) => idx,
+                    None => {
+                        words.push(WordAccum::new(sound));
+                        let idx = words.len() - 1;
+                        word_index.insert(key, idx);
+                        idx
+                    }
+                };
+                words[word_idx].observe(citizen, entry.uses, confidence);
+
+                // Meaning groups are anchored on a real observed context. A
+                // strict `<` keeps the lowest cluster index on ties.
+                let mut best: Option<(usize, f32)> = None;
+                for (idx, group) in meanings.iter().enumerate() {
+                    let distance = group.context.distance(entry.context);
+                    if distance < SAME_MEANING_RADIUS
+                        && best.map(|(_, best_d)| distance < best_d).unwrap_or(true)
+                    {
+                        best = Some((idx, distance));
+                    }
+                }
+                let group_idx = if let Some((idx, _)) = best {
+                    idx
+                } else if meanings.len() < SPREAD_MAX_MEANINGS {
+                    meanings.push(MeaningAccum::new(entry.context));
+                    meanings.len() - 1
+                } else {
+                    out.unclustered_entries += 1;
+                    continue;
+                };
+                meanings[group_idx].observe(citizen, sound, entry.uses, confidence);
+            }
+        }
+
+        out.mean_confidence = if out.entries == 0 {
+            0.0
+        } else {
+            (confidence_sum / out.entries as f64) as f32
+        };
+
+        words.sort_by(word_order);
+        out.words = words.into_iter().map(WordAccum::finish).collect();
+        out.private_words = out.words.iter().filter(|w| w.speakers == 1).count();
+        out.shared_words = out
+            .words
+            .iter()
+            .filter(|w| w.speakers >= SPREAD_SHARED_SPEAKERS)
+            .count();
+
+        meanings.sort_by(|a, b| {
+            b.uses
+                .cmp(&a.uses)
+                .then_with(|| b.speakers.cmp(&a.speakers))
+                .then_with(|| a.context.v.cmp(&b.context.v))
+        });
+        out.meanings = meanings.into_iter().map(MeaningAccum::finish).collect();
+        out.dialect_meanings = out
+            .meanings
+            .iter()
+            .filter(|meaning| meaning.variants.len() > 1)
+            .count();
+        out.dialect_variants = out
+            .meanings
+            .iter()
+            .map(MeaningSpread::dialect_variants)
+            .sum();
+
+        let mut total_uses = 0u64;
+        let mut top_uses = 0u64;
+        let mut confidence_weight = 0u64;
+        let mut confidence_total = 0.0f64;
+        for meaning in &out.meanings {
+            total_uses += meaning.uses as u64;
+            if let Some(top) = meaning.variants.first() {
+                top_uses += top.uses as u64;
+                let weight = top.uses as u64;
+                if weight > 0 {
+                    confidence_weight += weight;
+                    confidence_total += top.mean_confidence as f64 * weight as f64;
+                }
+            }
+        }
+        out.convergence = if total_uses == 0 {
+            None
+        } else {
+            Some(top_uses as f32 / total_uses as f32)
+        };
+        out.top_form_confidence = if confidence_weight == 0 {
+            None
+        } else {
+            Some((confidence_total / confidence_weight as f64) as f32)
+        };
+        out
+    }
+}
+
+struct WordAccum {
+    sound: SoundSeq,
+    last_speaker: Option<usize>,
+    speakers: usize,
+    uses: u32,
+    confidence_sum: f64,
+    entries: u32,
+}
+
+impl WordAccum {
+    fn new(sound: SoundSeq) -> Self {
+        Self {
+            sound,
+            last_speaker: None,
+            speakers: 0,
+            uses: 0,
+            confidence_sum: 0.0,
+            entries: 0,
+        }
+    }
+
+    fn observe(&mut self, citizen: usize, uses: u32, confidence: f32) {
+        if self.last_speaker != Some(citizen) {
+            self.last_speaker = Some(citizen);
+            self.speakers += 1;
+        }
+        self.uses = self.uses.saturating_add(uses);
+        self.confidence_sum += confidence as f64;
+        self.entries = self.entries.saturating_add(1);
+    }
+
+    fn finish(self) -> WordSpread {
+        WordSpread {
+            sound: self.sound,
+            speakers: self.speakers,
+            uses: self.uses,
+            mean_confidence: if self.entries == 0 {
+                0.0
+            } else {
+                (self.confidence_sum / self.entries as f64) as f32
+            },
+        }
+    }
+}
+
+fn word_order(a: &WordAccum, b: &WordAccum) -> Ordering {
+    b.uses
+        .cmp(&a.uses)
+        .then_with(|| b.speakers.cmp(&a.speakers))
+        .then_with(|| a.sound.len.cmp(&b.sound.len))
+        .then_with(|| a.sound.phones.cmp(&b.sound.phones))
+}
+
+struct MeaningAccum {
+    context: ContextVec,
+    last_speaker: Option<usize>,
+    speakers: usize,
+    uses: u32,
+    confidence_sum: f64,
+    entries: u32,
+    variants: Vec<WordAccum>,
+    variant_index: HashMap<String, usize>,
+}
+
+impl MeaningAccum {
+    fn new(context: ContextVec) -> Self {
+        Self {
+            context,
+            last_speaker: None,
+            speakers: 0,
+            uses: 0,
+            confidence_sum: 0.0,
+            entries: 0,
+            variants: Vec::new(),
+            variant_index: HashMap::new(),
+        }
+    }
+
+    fn observe(&mut self, citizen: usize, sound: SoundSeq, uses: u32, confidence: f32) {
+        if self.last_speaker != Some(citizen) {
+            self.last_speaker = Some(citizen);
+            self.speakers += 1;
+        }
+        self.uses = self.uses.saturating_add(uses);
+        self.confidence_sum += confidence as f64;
+        self.entries = self.entries.saturating_add(1);
+
+        let key = sound.text();
+        let variant_idx = match self.variant_index.get(&key) {
+            Some(&idx) => idx,
+            None => {
+                self.variants.push(WordAccum::new(sound));
+                let idx = self.variants.len() - 1;
+                self.variant_index.insert(key, idx);
+                idx
+            }
+        };
+        self.variants[variant_idx].observe(citizen, uses, confidence);
+    }
+
+    fn finish(mut self) -> MeaningSpread {
+        self.variants.sort_by(word_order);
+        MeaningSpread {
+            context: self.context,
+            speakers: self.speakers,
+            uses: self.uses,
+            mean_confidence: if self.entries == 0 {
+                0.0
+            } else {
+                (self.confidence_sum / self.entries as f64) as f32
+            },
+            variants: self.variants.into_iter().map(WordAccum::finish).collect(),
+        }
+    }
+}
+
 /// Batched per-tick grounding pass.
 ///
 /// `sounds[i]`/`queries[i]` describe listener `i` (both `None` when the being
@@ -1021,5 +1380,228 @@ mod tests {
         lex.decay_grounding(5.0);
         assert!(lex.len() <= MAX_ENTRIES);
         assert!(lex.entries.iter().all(|e| e.confidence.is_finite()));
+    }
+
+    fn form(phones: &[u8]) -> SoundSeq {
+        SoundSeq::from_phones(phones).expect("test form stays inside the inventory")
+    }
+
+    fn test_lexicon(entries: &[(SoundSeq, ContextVec, u32, f32)]) -> ProtoLexicon {
+        let mut lex = ProtoLexicon::new();
+        for &(sound, context, uses, confidence) in entries {
+            lex.entries.push(LexEntry {
+                sound,
+                context,
+                strength: 0.5,
+                uses,
+                confidence,
+            });
+        }
+        lex
+    }
+
+    #[test]
+    fn vocabulary_spread_counts_known_sharing() {
+        let ka = form(&[5, 0]);
+        let ta = form(&[6, 0]);
+        let ma = form(&[7, 0]);
+        let na = form(&[8, 0]);
+        let a = ContextVec::new([600, 400, -300, 200, 0, 0, 0, 0]);
+        let b = ContextVec::new([-700, -500, 600, 100, 0, 0, 0, 0]);
+        let c = ContextVec::new([0, 0, 0, 0, 800, -800, 300, 0]);
+        let lexicons = vec![
+            test_lexicon(&[
+                (ka, a, 2, 0.6),
+                (ta, a, 1, 0.4),
+                (ma, b, 2, 0.5),
+                (na, c, 1, 0.3),
+            ]),
+            test_lexicon(&[(ka, a, 3, 0.7), (ma, b, 2, 0.6)]),
+            test_lexicon(&[(ka, a, 4, 0.8), (ka, a, 1, 0.9)]),
+        ];
+
+        let spread = VocabularySpread::analyze(&lexicons);
+        assert_eq!(spread.citizens_total, 3);
+        assert_eq!(spread.citizens_sampled, 3);
+        assert_eq!(spread.entries, 8);
+        assert_eq!(spread.words.len(), 4);
+        assert_eq!(spread.private_words, 2);
+        assert_eq!(spread.shared_words, 1);
+        assert_eq!(spread.meanings.len(), 3);
+        assert_eq!(spread.dialect_meanings, 1);
+        assert_eq!(spread.dialect_variants, 1);
+        assert!((spread.mean_confidence - 0.6).abs() < 1e-5);
+
+        let convergence = spread.convergence.expect("recorded uses exist");
+        assert!((convergence - 15.0 / 16.0).abs() < 1e-5);
+
+        let meaning_a = spread
+            .meanings
+            .iter()
+            .find(|meaning| meaning.context == a)
+            .expect("the shared meaning cluster exists");
+        assert_eq!(meaning_a.speakers, 3);
+        assert_eq!(meaning_a.uses, 11);
+        assert_eq!(meaning_a.variants.len(), 2);
+        assert_eq!(meaning_a.top_form().map(|word| word.sound), Some(ka));
+        assert!((meaning_a.top_form_share().unwrap() - 10.0 / 11.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn vocabulary_spread_counts_a_speaker_once_per_form() {
+        let ka = form(&[5, 0]);
+        let a = ContextVec::new([400, 0, 0, 0, 0, 0, 0, 0]);
+        let b = ContextVec::new([-400, 0, 0, 0, 0, 0, 0, 0]);
+        let lexicons = vec![
+            test_lexicon(&[(ka, a, 2, 0.5), (ka, b, 1, 0.5)]),
+            test_lexicon(&[(ka, a, 3, 0.5)]),
+        ];
+
+        let spread = VocabularySpread::analyze(&lexicons);
+        assert_eq!(spread.words.len(), 1);
+        assert_eq!(spread.words[0].sound, ka);
+        assert_eq!(spread.words[0].speakers, 2);
+        assert_eq!(spread.words[0].uses, 6);
+        assert_eq!(spread.meanings.len(), 2);
+        assert_eq!(spread.meanings[0].speakers, 2);
+    }
+
+    #[test]
+    fn vocabulary_spread_private_and_shared_boundaries() {
+        let one = form(&[5, 0]);
+        let two = form(&[6, 0]);
+        let three = form(&[7, 0]);
+        let ctx = ContextVec::new([250, -100, 300, 0, 0, 0, 0, 0]);
+        let lexicons = vec![
+            test_lexicon(&[(one, ctx, 3, 0.5), (two, ctx, 2, 0.5), (three, ctx, 1, 0.5)]),
+            test_lexicon(&[(two, ctx, 1, 0.5), (three, ctx, 1, 0.5)]),
+            test_lexicon(&[(three, ctx, 1, 0.5)]),
+        ];
+
+        let spread = VocabularySpread::analyze(&lexicons);
+        assert_eq!(spread.words.len(), 3);
+        assert_eq!(spread.private_words, 1);
+        assert_eq!(spread.shared_words, 1);
+        // The two-speaker form is neither private nor shared.
+        assert_eq!(spread.private_words + spread.shared_words, 2);
+        let two_speakers = spread.words.iter().find(|word| word.sound == two).unwrap();
+        assert_eq!(two_speakers.speakers, 2);
+    }
+
+    #[test]
+    fn vocabulary_spread_reports_dialects_and_convergence() {
+        let x = form(&[5, 0]);
+        let y = form(&[6, 0]);
+        let w = form(&[7, 0]);
+        let z = form(&[8, 0]);
+        let a = ContextVec::new([800, 100, 0, 0, 0, 0, 0, 0]);
+        let b = ContextVec::new([-800, 0, 0, 0, 0, 0, 0, 0]);
+        let lexicons = vec![
+            test_lexicon(&[(x, a, 5, 0.8), (z, b, 1, 0.6)]),
+            test_lexicon(&[(y, a, 3, 0.5)]),
+            test_lexicon(&[(w, a, 2, 0.4)]),
+        ];
+
+        let spread = VocabularySpread::analyze(&lexicons);
+        assert_eq!(spread.meanings.len(), 2);
+        let dialect = spread
+            .meanings
+            .iter()
+            .find(|meaning| meaning.context == a)
+            .unwrap();
+        assert_eq!(dialect.variants.len(), 3);
+        assert_eq!(dialect.dialect_variants(), 2);
+        assert_eq!(dialect.speakers, 3);
+        assert_eq!(spread.dialect_meanings, 1);
+        assert_eq!(spread.dialect_variants, 2);
+        assert!((dialect.top_form_share().unwrap() - 0.5).abs() < 1e-5);
+        assert!((spread.convergence.unwrap() - 6.0 / 11.0).abs() < 1e-5);
+        assert!((spread.mean_confidence - 0.575).abs() < 1e-5);
+        assert!((spread.top_form_confidence.unwrap() - 0.766_666_7).abs() < 1e-5);
+    }
+
+    #[test]
+    fn vocabulary_spread_is_deterministic_and_ordered() {
+        let ka = form(&[5, 0]);
+        let ta = form(&[6, 0]);
+        let sa = form(&[9, 0]);
+        let ma = form(&[7, 0]);
+        let a = ContextVec::new([500, 0, 0, 0, 0, 0, 0, 0]);
+        let b = ContextVec::new([-900, 0, 0, 0, 0, 0, 0, 0]);
+        let lexicons = vec![
+            test_lexicon(&[(ta, a, 2, 0.5), (sa, a, 2, 0.5), (ma, b, 4, 0.5)]),
+            test_lexicon(&[(ka, a, 4, 0.5)]),
+        ];
+
+        let first = VocabularySpread::analyze(&lexicons);
+        let second = VocabularySpread::analyze(&lexicons);
+        assert_eq!(first, second);
+
+        let word_texts: Vec<String> = first.words.iter().map(|word| word.sound.text()).collect();
+        let words: Vec<&str> = word_texts.iter().map(String::as_str).collect();
+        // Uses descending, then speakers, then form. `ka` and `ma` both have
+        // four uses; `ka` has two speakers, so it leads.
+        assert_eq!(words, vec!["ka", "ma", "ta", "sa"]);
+        assert_eq!(first.meanings[0].context, a);
+        assert_eq!(first.meanings[0].top_form().unwrap().sound, ka);
+    }
+
+    #[test]
+    fn vocabulary_spread_empty_world_is_safe() {
+        let empty = VocabularySpread::analyze(&[]);
+        assert_eq!(empty.citizens_total, 0);
+        assert_eq!(empty.citizens_sampled, 0);
+        assert_eq!(empty.entries, 0);
+        assert!(empty.words.is_empty());
+        assert!(empty.meanings.is_empty());
+        assert_eq!(empty.private_words, 0);
+        assert_eq!(empty.shared_words, 0);
+        assert!(empty.convergence.is_none());
+        assert!(empty.top_form_confidence.is_none());
+        assert_eq!(empty.mean_confidence, 0.0);
+
+        let mut silent = ProtoLexicon::new();
+        silent.invented = 10_000;
+        silent.learned = 10_000;
+        let spread = VocabularySpread::analyze(&[silent]);
+        assert_eq!(spread.citizens_sampled, 1);
+        assert_eq!(spread.entries, 0);
+        assert!(spread.words.is_empty());
+    }
+
+    #[test]
+    fn vocabulary_spread_is_bounded_on_ten_thousand_lexicons() {
+        use std::time::{Duration, Instant};
+        let ctx = ContextVec::new([300, -200, 100, 0, 0, 0, 0, 0]);
+        let mut template = ProtoLexicon::new();
+        for i in 0..MAX_ENTRIES {
+            let sound = form(&[
+                (i % PHONEMES.len()) as u8,
+                ((i / PHONEMES.len()) % PHONEMES.len()) as u8,
+            ]);
+            template.entries.push(LexEntry {
+                sound,
+                context: ctx,
+                strength: 0.5,
+                uses: (i as u32) % 7,
+                confidence: 0.25 + (i % 5) as f32 * 0.1,
+            });
+        }
+        let lexicons: Vec<ProtoLexicon> = (0..10_000).map(|_| template.clone()).collect();
+
+        let started = Instant::now();
+        let spread = VocabularySpread::analyze(&lexicons);
+        let elapsed = started.elapsed();
+
+        assert_eq!(spread.citizens_total, 10_000);
+        assert_eq!(spread.citizens_sampled, SPREAD_MAX_CITIZENS);
+        assert!(spread.entries <= SPREAD_MAX_ENTRIES);
+        assert!(spread.meanings.len() <= SPREAD_MAX_MEANINGS);
+        assert!(spread.words.len() <= spread.entries);
+        assert!(spread.mean_confidence.is_finite());
+        assert!(
+            elapsed < Duration::from_secs(5),
+            "bounded analysis took {elapsed:?}"
+        );
     }
 }
