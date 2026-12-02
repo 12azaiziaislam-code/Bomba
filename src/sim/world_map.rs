@@ -350,7 +350,7 @@ impl ZoomTier {
             Self::Region => "Region",
             Self::Settlement => "Settlement",
             Self::Person => "Person",
-            Self::Interior => "Interior",
+            Self::Interior => "Close-up",
         }
     }
 

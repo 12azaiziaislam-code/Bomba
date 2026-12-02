@@ -6,6 +6,7 @@ pub mod design_editor;
 pub mod gpu_panel;
 pub mod icon_atlas;
 mod inspector_panels;
+mod interior_view;
 pub mod lab_dashboard;
 pub mod lab_view;
 pub mod lab_world_view;
@@ -1051,9 +1052,10 @@ impl GenesisApp {
         self.follow_earth = false;
     }
 
-    /// Deep zoom target: selected building, then selected being, then the
-    /// leading village. The camera tier API drives which chunk LOD streams.
-    fn focus_deep_interior(&mut self) {
+    /// Camera target for the inspector interior view: selected building, then
+    /// selected being, then the leading village. The panel does the interior
+    /// reveal; the camera only frames the lot at close range.
+    fn focus_interior_panel(&mut self) {
         let mut target: Option<(f32, f32)> = None;
         if let Some(bid) = self.selected_building_id {
             'outer: for t in &self.sim.civ.tribes {
@@ -1080,8 +1082,9 @@ impl GenesisApp {
         if let Some((x, y)) = target {
             self.view_mode = ViewMode::EarthSurface;
             self.earth_center = Vec2::new(x, y);
-            self.earth_zoom = ZoomTier::Interior.zoom().max(MAX_DEEP_ZOOM * 0.25);
+            self.earth_zoom = 18.0;
             self.follow_selected_being = false;
+            self.inspector_tab = InspectorTab::Entity;
             self.tex_dirty_timer = 1.0;
         }
     }
@@ -4108,49 +4111,8 @@ impl GenesisApp {
 
         if let Some(interior) = self.sim.civ.interior(b.id) {
             ui.separator();
-            ui.label(format!(
-                "Interior: {} rooms · {} furniture pieces",
-                interior.rooms.len(),
-                interior.furniture.len()
-            ));
             let occupants = self.sim.civ.interior_occupants(b.id, &self.sim.beings);
-            if occupants.is_empty() {
-                ui.small("Nobody is indoors here right now.");
-            } else {
-                ui.label(format!("Inside now ({}):", occupants.len()));
-                for occ in occupants.iter().take(14) {
-                    let role = occ.role.name();
-                    if occ.covert {
-                        ui.colored_label(
-                            Color32::from_rgb(210, 130, 255),
-                            format!(
-                                "🕵 {} — {} in {} ({})",
-                                occ.name,
-                                occ.activity.name(),
-                                occ.room_kind.name(),
-                                role
-                            ),
-                        );
-                    } else {
-                        ui.small(format!(
-                            "{} — {} in {} ({})",
-                            occ.name,
-                            occ.activity.name(),
-                            occ.room_kind.name(),
-                            role
-                        ));
-                    }
-                }
-            }
-            for room in interior.rooms.iter().take(6) {
-                let furniture = interior.furniture_in(room.id).count();
-                ui.small(format!(
-                    "  · {} — {} seats, {} furniture",
-                    room.kind.name(),
-                    room.kind.capacity(),
-                    furniture
-                ));
-            }
+            interior_view::draw_live_interior(ui, b, interior, &occupants, self.anim_time);
         }
 
         let watchers: Vec<_> = self.sim.civ.espionage.agents_at_building(b.id).collect();
@@ -4173,7 +4135,7 @@ impl GenesisApp {
             }
         }
         ui.separator();
-        ui.small("Click a citizen or animal to inspect it. Deep zoom draws the cutaway with rooms, furniture and occupants.");
+        ui.small("Click a house or other building to open its furnished interior in this panel. The map keeps the exterior closed.");
     }
 
     fn draw_being_inspector(&mut self, ui: &mut egui::Ui, snap: &BeingSnapshot) {
@@ -5072,10 +5034,10 @@ impl GenesisApp {
                                     self.inspector_tab = InspectorTab::Civilization;
                                 }
                             }
-                            if theme::action_button(ui, "Deep Zoom Interior", theme::VIOLET)
+                            if theme::action_button(ui, "Open Interior", theme::VIOLET)
                                 .clicked()
                             {
-                                self.focus_deep_interior();
+                                self.focus_interior_panel();
                             }
                             if theme::action_button(ui, "Chronicle", theme::AMBER).clicked() {
                                 self.inspector_tab = InspectorTab::Chronicle;
@@ -5406,7 +5368,7 @@ impl GenesisApp {
                     inspector_panels::card(ui, theme::BLUE, "How to Inspect", |ui| {
                         theme::caption(
                             ui,
-                            "Click a citizen, animal, building or village for a full dossier with portrait.",
+                            "Click a house or other building to open its live furnished interior in this panel, with the people moving inside.",
                         );
                         theme::caption(
                             ui,
@@ -7352,6 +7314,9 @@ impl GenesisApp {
                 &self.sim.civ,
                 &self.sim.beings,
                 self.selected_building_id,
+                // The interior is shown in the inspector, never as a cutaway
+                // painted over the selected house on the map.
+                false,
                 map_rect,
                 rect,
                 self.earth_zoom,
@@ -7498,18 +7463,10 @@ impl GenesisApp {
             Color32::WHITE,
         );
         if tier == ZoomTier::Interior {
-            let layout = self
-                .sim
-                .world_map
-                .interior_at(self.sim.world_map.camera().focus);
             painter.text(
                 rect.left_bottom() + Vec2::new(8.0, -40.0),
                 egui::Align2::LEFT_BOTTOM,
-                format!(
-                    "interior layout: {} rooms · {} entrances",
-                    layout.rooms.len(),
-                    layout.entrances
-                ),
+                "select a building to open its interior in the inspector",
                 egui::FontId::monospace(11.0),
                 Color32::from_rgb(255, 220, 150),
             );

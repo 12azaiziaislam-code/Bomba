@@ -5841,10 +5841,23 @@ impl CivilizationSystem {
         }
 
         // The player is an observer: covert occupants are visible as such even
-        // though their target settlement has not detected them yet.
+        // though their target settlement has not detected them yet. Only an
+        // agent who has actually reached the target and is observing or
+        // stealing is inside; travelling and exfiltrating agents stay outside.
         for (order, agent) in self
             .espionage
             .agents_at_building(building_id)
+            .filter(|agent| {
+                matches!(
+                    agent.state,
+                    crate::sim::espionage::SpyState::Observing
+                        | crate::sim::espionage::SpyState::Stealing
+                ) && {
+                    let dx = SpatialGrid::wrapped_dx(agent.x, building.x);
+                    let dy = agent.y - building.y;
+                    dx * dx + dy * dy <= near_r2
+                }
+            })
             .take(capacity.saturating_sub(occupants.len()))
             .enumerate()
         {
@@ -9187,6 +9200,47 @@ mod tests {
             student.room_kind,
             RoomKind::Classroom | RoomKind::Scriptorium | RoomKind::Study
         ));
+
+        // A travelling agent is not inside the house yet. Once it reaches the
+        // target and observes, the same agent appears as a covert occupant.
+        use crate::sim::espionage::{MissionKind, SpyAgent, SpyState};
+        civ.espionage.agents.push(SpyAgent {
+            id: 1,
+            being_id: 999,
+            name: "Vale".to_string(),
+            origin_tribe: 2,
+            target_tribe: 1,
+            target_building_id: 10,
+            state: SpyState::Traveling,
+            mission: MissionKind::Observe,
+            skill: 0.80,
+            cover: 0.70,
+            suspicion: 0.0,
+            exposure: 0.0,
+            days_active: 1.0,
+            action_cooldown: 0.0,
+            x: 112.0,
+            y: 118.0,
+            stolen_discoveries: 0,
+            books_stolen: 0,
+            intel_reports: 0,
+            extraction_attempts: 0,
+            last_note: String::new(),
+        });
+        let travelling = civ.interior_occupants(10, &beings);
+        assert!(
+            !travelling.iter().any(|o| o.being_id == 999),
+            "a travelling spy must stay outside the interior"
+        );
+
+        civ.espionage.agents[0].state = SpyState::Observing;
+        let observing = civ.interior_occupants(10, &beings);
+        let spy = observing
+            .iter()
+            .find(|o| o.being_id == 999)
+            .expect("an observing spy must be inside the target");
+        assert!(spy.covert);
+        assert_eq!(spy.activity, IndoorActivity::Observing);
     }
 
     #[test]

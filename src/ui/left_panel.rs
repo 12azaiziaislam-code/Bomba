@@ -473,8 +473,8 @@ fn camera(ui: &mut egui::Ui, app: &mut GenesisApp) {
             app.follow_selected_being = false;
         }, app);
     }
-    wide_button(ui, "Deep Zoom Interior", theme::VIOLET, |app| {
-        app.focus_deep_interior();
+    wide_button(ui, "Open Interior", theme::VIOLET, |app| {
+        app.focus_interior_panel();
     }, app);
 
     // Live multi-scale LOD readout.

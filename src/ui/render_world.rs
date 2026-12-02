@@ -1718,7 +1718,10 @@ fn bridge_screen_geometry_shifted(
         // A ford is a shallow path, not a bridge deck: keep it narrow so it
         // never becomes a wide glass-coloured panel lying over the water.
         CrossingKind::Ford => span.surface_kind().width_tiles().clamp(0.9, 1.5),
-        _ => span.surface_kind().width_tiles().max(1.8),
+        // A paved avenue is 3.2 tiles and asphalt 4.2; projecting that full
+        // width onto a short crossing produced a huge floating slab. A bridge
+        // deck is narrower than its approach road.
+        _ => span.surface_kind().width_tiles().clamp(1.8, 2.4),
     };
     let half_width = (width_tiles * 0.5 * zoom).max(0.65);
     let deck = [
@@ -1801,6 +1804,10 @@ pub fn draw_bridges(
     }
     let map_w_px = GRID_W as f32 * zoom;
     let view = view_rect.expand(8.0);
+    // Several road passes can record the same crossing at slightly different
+    // angles; painting them all stacked two huge decks on one river. Draw one
+    // deck per nearby midpoint.
+    let mut drawn_mid: Vec<Pos2> = Vec::new();
     for span in &planet.bridges {
         if !span.kind.is_crossing() {
             continue;
@@ -1823,6 +1830,11 @@ pub fn draw_bridges(
             if !view.intersects(bounds) {
                 continue;
             }
+            let mid = Pos2::new((g.a.x + g.b.x) * 0.5, (g.a.y + g.b.y) * 0.5);
+            if drawn_mid.iter().any(|p| p.distance(mid) < zoom * 4.0) {
+                continue;
+            }
+            drawn_mid.push(mid);
             draw_bridge_geometry(painter, span, &g, zoom);
         }
     }
@@ -1906,11 +1918,12 @@ fn draw_bridge_geometry(
         ),
     };
 
-    // Water shadow under the deck gives the structure a little volume.
-    let shadow = g.deck.map(|p| p + Vec2::new(zoom * 0.10, zoom * 0.18));
+    // A small contact shadow, not a second grey deck. The old 48-alpha polygon
+    // offset far enough to read as another floating slab beside the bridge.
+    let shadow = g.deck.map(|p| p + Vec2::new(zoom * 0.035, zoom * 0.07));
     painter.add(egui::Shape::convex_polygon(
         shadow.to_vec(),
-        Color32::from_black_alpha(48),
+        Color32::from_black_alpha(22),
         Stroke::NONE,
     ));
 
@@ -4335,10 +4348,7 @@ fn building_draw_budget(
     zoom: f32,
     under_construction: bool,
 ) -> BuildingDrawBudget {
-    if !building_has_volume(kind)
-        || zoom < BUILDING_VOLUME_MIN_ZOOM
-        || (!under_construction && zoom >= BUILDING_CUTAWAY_ZOOM)
-    {
+    if !building_has_volume(kind) || zoom < BUILDING_VOLUME_MIN_ZOOM {
         return BuildingDrawBudget::default();
     }
     let shell = volume_shell_draw_count(kind, zoom, !under_construction);
@@ -5349,12 +5359,10 @@ fn draw_building(
         1.0
     };
 
-    // Medium zoom gets a real volume. The cutaway keeps priority for finished
-    // buildings at close range, but unfinished sites still use the volume so
-    // scaffolding can wrap the emerging shell.
+    // Medium and close zoom keep the finished 2.5D shell. The interior lives
+    // in the inspector now, so the map never lifts a roof behind the player.
     let volume = if building_has_volume(b.kind)
         && zoom >= BUILDING_VOLUME_MIN_ZOOM
-        && (under_construction || zoom < BUILDING_CUTAWAY_ZOOM)
     {
         if material.is_primitive() {
             // Tents, lean-tos and round huts are their own volume: a
@@ -6026,6 +6034,7 @@ pub fn draw_building_interiors(
     civ: &CivilizationSystem,
     beings: &BeingsWorld,
     selected_building_id: Option<u32>,
+    open_cutaway: bool,
     map_rect: Rect,
     view_rect: Rect,
     zoom: f32,
@@ -6066,7 +6075,7 @@ pub fn draw_building_interiors(
         egui::StrokeKind::Inside,
     );
 
-    if !cutaway_is_open(Some(selected_id), b, zoom) {
+    if !open_cutaway || !cutaway_is_open(Some(selected_id), b, zoom) {
         return;
     }
     let Some(interior) = civ.interior(b.id) else {
@@ -12464,7 +12473,9 @@ mod tests {
                                     && !under_construction
                                     && zoom >= BUILDING_CUTAWAY_ZOOM
                                 {
-                                    assert_eq!(budget.total(), 0);
+                                    // Deep zoom keeps the finished shell now;
+                                    // the interior is a panel view.
+                                    assert!(budget.total() > 0);
                                 }
                             }
                         }
