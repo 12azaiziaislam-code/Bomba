@@ -76,7 +76,7 @@ pub fn draw_ground_tiles(
     zoom: f32,
     night: f32,
 ) {
-    if !zoom.is_finite() || zoom < 10.0 {
+    if !zoom.is_finite() || zoom < 4.5 {
         return;
     }
     let min_tx = (((view_rect.left() - map_rect.left()) / zoom).floor() as i32 - 1)
