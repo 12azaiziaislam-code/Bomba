@@ -3,6 +3,7 @@
 *.exe
 .DS_Store
 Thumbs.db
+__MACOSX/
 /artifacts/
 /dist/
 
