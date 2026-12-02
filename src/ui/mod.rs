@@ -7200,34 +7200,16 @@ impl GenesisApp {
             }
 
             // Far half of the rings sits behind the disc. The near half is
-            // drawn after the planet so the ring crosses in front.
+            // drawn after the planet so the ring crosses in front. Multiple
+            // thin bands with a Cassini-like gap read better than one thick
+            // cream ring.
             if body.has_rings {
-                let tilt = body.axial_tilt_deg.to_radians();
-                let squash = (0.34 + 0.12 * tilt.sin().abs()).clamp(0.2, 0.6);
-                draw_ring_arc(
-                    &painter,
-                    sp,
-                    radius_px * 2.15,
-                    squash,
-                    (radius_px * 0.18).max(1.8),
-                    Color32::from_rgba_unmultiplied(232, 214, 168, 170),
-                    false,
-                );
-                draw_ring_arc(
-                    &painter,
-                    sp,
-                    radius_px * 1.72,
-                    squash,
-                    (radius_px * 0.07).max(1.0),
-                    Color32::from_rgba_unmultiplied(120, 98, 72, 160),
-                    false,
-                );
+                draw_planet_rings(&painter, sp, radius_px, body.axial_tilt_deg, false);
             }
 
-            // Authored assets replace the generated discs where the upload has
-            // a world: Earth, rocky worlds, volcanic Io, icy Europa and the
-            // animated Moon. Venus and the gas giants keep their procedural
-            // banded art because the upload has no sheet for them.
+            // Authored assets and generated banded worlds supply every body:
+            // each has a 24-frame spherical rotation sheet. The old procedural
+            // planet textures are now only a fallback for unknown bodies.
             if body.kind != BodyKind::AsteroidBelt {
                 let authored = space_art.body_art(i, body.name, body.kind, self.anim_time);
                 let (tex, uv, tint) = match authored {
@@ -7253,26 +7235,7 @@ impl GenesisApp {
             }
 
             if body.has_rings {
-                let tilt = body.axial_tilt_deg.to_radians();
-                let squash = (0.34 + 0.12 * tilt.sin().abs()).clamp(0.2, 0.6);
-                draw_ring_arc(
-                    &painter,
-                    sp,
-                    radius_px * 2.15,
-                    squash,
-                    (radius_px * 0.18).max(1.8),
-                    Color32::from_rgba_unmultiplied(236, 220, 176, 200),
-                    true,
-                );
-                draw_ring_arc(
-                    &painter,
-                    sp,
-                    radius_px * 1.72,
-                    squash,
-                    (radius_px * 0.07).max(1.0),
-                    Color32::from_rgba_unmultiplied(96, 78, 58, 180),
-                    true,
-                );
+                draw_planet_rings(&painter, sp, radius_px, body.axial_tilt_deg, true);
             }
 
             // Atmospheric rim light on the sunlit side for bodies that have one.
@@ -7310,24 +7273,6 @@ impl GenesisApp {
                         Color32::from_rgba_unmultiplied(255, 255, 255, a),
                     );
                 }
-            }
-
-            // Axial tilt hint: a subtle spin-axis line when the body is large.
-            if radius_px > 7.0 && body.kind != BodyKind::Star {
-                let (ax, ay) = body.axis_hint();
-                let half = radius_px * 1.28;
-                painter.line_segment(
-                    [
-                        sp + Vec2::new(-ax, -ay) * half,
-                        sp + Vec2::new(ax, ay) * half * 0.55,
-                    ],
-                    Stroke::new(1.0, Color32::from_rgba_unmultiplied(220, 235, 255, 70)),
-                );
-                painter.circle_filled(
-                    sp + Vec2::new(-ax, -ay) * half,
-                    1.4,
-                    Color32::from_rgba_unmultiplied(220, 235, 255, 110),
-                );
             }
 
             // Hover / focus ring.
@@ -8097,6 +8042,38 @@ fn draw_ring_arc(
         pts.push(center + Vec2::new(a.cos() * radius_x, a.sin() * radius_x * squash));
     }
     painter.add(egui::Shape::line(pts, Stroke::new(width, color)));
+}
+
+/// A banded ring system with a Cassini-like gap. The back half is drawn before
+/// the disc and the front half after it.
+fn draw_planet_rings(
+    painter: &egui::Painter,
+    center: Pos2,
+    radius: f32,
+    tilt_deg: f32,
+    front: bool,
+) {
+    let tilt = tilt_deg.to_radians();
+    let squash = (0.33 + 0.13 * tilt.sin().abs()).clamp(0.22, 0.58);
+    let dark = if front { 86u8 } else { 56u8 };
+    let bands = [
+        (2.34_f32, 0.052, [198, 180, 142, dark + 44]),
+        (2.18, 0.035, [236, 220, 176, dark + 86]),
+        (1.92, 0.075, [232, 214, 168, dark + 72]),
+        (1.78, 0.028, [160, 140, 102, dark + 30]),
+        (1.62, 0.040, [204, 184, 142, dark + 48]),
+    ];
+    for (scale, width_frac, c) in bands {
+        draw_ring_arc(
+            painter,
+            center,
+            radius * scale,
+            squash,
+            (radius * width_frac).max(0.8),
+            Color32::from_rgba_unmultiplied(c[0], c[1], c[2], c[3]),
+            front,
+        );
+    }
 }
 
 fn solar_shaded_disc(

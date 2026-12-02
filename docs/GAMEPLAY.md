@@ -118,10 +118,10 @@ See [`CONTROLS.md`](CONTROLS.md) for the full, source-verified control reference
 The solar view draws the star, planets, moons, rings and orbit paths. Zooming in reveals moon
 orbits and finer body detail. Earth, Mercury, Mars, Io, Europa and the rocky moons use the
 uploaded `Planets` pixel-art worlds; the 60-frame `Moon` rotation drives the animated moons.
-The Sun keeps its procedural yellow photosphere and animated corona; Io uses the authored lava
-surface, asteroids are real cratered rocks, and the uploaded black-hole concept sits in the far
-background as scenery. Venus and the gas giants keep their procedural banded art because the
-upload has no sheet for them. Click a body to open its dossier: class, orbit radius and period,
+Every planet now has a 24-frame spherical rotation sheet, including authored banded Venus,
+Jupiter and Saturn. The old axial-tilt line that cut across the disc was removed, and Saturn's
+rings use multiple thin bands with a Cassini-like gap. Asteroids are real cratered rocks, and the
+uploaded black-hole concept sits in the far background as scenery. Click a body to open its dossier: class, orbit radius and period,
 gravity, mean temperature, atmosphere, habitability, mass, radius and semi-major axis. For Earth and
 any surveyed body, the dossier offers a button to enter its surface. The right panel can lock the
 camera to Earth or reset the orbital view.
