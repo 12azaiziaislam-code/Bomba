@@ -9,6 +9,7 @@ mod inspector_panels;
 mod interior_view;
 mod modern_city;
 mod space_art;
+mod free_env;
 pub mod lab_dashboard;
 pub mod lab_view;
 pub mod lab_world_view;
@@ -4339,6 +4340,40 @@ impl GenesisApp {
                     ui.small("No volumes yet. Scholars write here once knowledge exists.");
                 }
             }
+        }
+
+        if matches!(
+            b.kind,
+            crate::sim::civilization::BuildingKind::Market
+                | crate::sim::civilization::BuildingKind::FarmPlot
+                | crate::sim::civilization::BuildingKind::Barn
+        ) {
+            ui.separator();
+            ui.label("Harvest produce");
+            let art = free_env::FreeEnvArt::get(ui.ctx());
+            ui.horizontal_wrapped(|ui| {
+                for prop in free_env::produce_props() {
+                    let (cell, response) = ui.allocate_exact_size(
+                        Vec2::splat(22.0),
+                        egui::Sense::hover(),
+                    );
+                    let sprite = art.sprite(prop);
+                    let aspect = sprite.source.x / sprite.source.y.max(1.0);
+                    let size = if aspect > 1.0 {
+                        Vec2::new(20.0, 20.0 / aspect)
+                    } else {
+                        Vec2::new(20.0 * aspect, 20.0)
+                    };
+                    ui.painter().image(
+                        sprite.texture,
+                        Rect::from_center_size(cell.center(), size),
+                        sprite.uv,
+                        Color32::WHITE,
+                    );
+                    response.on_hover_text(prop.name());
+                }
+            });
+            ui.small("Produce art from the uploaded FreeEnvironment pack. It is decoration; the settlement's real food stock remains authoritative.");
         }
 
         if let Some(interior) = self.sim.civ.interior(b.id) {

@@ -147,6 +147,21 @@ appear. The change is a renderer skin: footprints, occupancy, power and saves
 are unchanged. The SOCIETY tab also shows the city sheet as a design reference
 for modern tribes.
 
+### FreeEnvironment nature
+
+The uploaded `FreeEnvironment/FreePack.png` is used as a real biome atlas. Its
+pines, snow pines, teal/green pines and dead trees are depth-sorted trees in
+taiga, forest, grassland, savanna and tundra; cacti populate deserts. Agave,
+desert grass, flowering cactus, grey rocks, ice rocks and three coral colours
+are deterministic ground/water props. Tree canopies sway with the existing wind
+pass. Markets, farms and barns show the authored apple, carrot, grape, corn and
+tomato art in their inspector card.
+
+The shipped `FreePack.png` contains only this environment atlas: it has no
+animal or path frames. Wildlife therefore stays on the simulation's existing
+animated species art, and trails/roads stay on the terrain-derived road system
+instead of pasting a static path image over the map.
+
 ### Off-world surfaces
 
 A landable planet or moon opens a separate surface map with its own camera and visible resource and

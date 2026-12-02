@@ -32,6 +32,7 @@ use crate::sim::terrain_25d::{
 use crate::sim::terrain_autotile::WallTrim;
 use crate::sim::weather::WeatherSystem;
 use crate::ui::livestock_sprites::{plan_livestock, LivestockAge, LivestockSite};
+use crate::ui::free_env::{self, FreeEnvArt, FreeProp};
 use crate::ui::outfit_variants::{
     ClimateBand, DisasterOverlay, OutfitEnvironment, OutfitStabilizer, Season,
 };
@@ -906,14 +907,30 @@ fn mix_rgb(a: [u8; 3], b: [u8; 3], t: f32) -> Color32 {
 fn tree_on_tile(planet: &Planet, tx: usize, ty: usize) -> Option<(Pos2, usize)> {
     let idx = ty * GRID_W + tx;
     let b = planet.biome[idx];
-    if !matches!(b, Biome::Forest | Biome::Taiga | Biome::Savanna)
-        || planet.river[idx]
+    if !matches!(
+        b,
+        Biome::Forest
+            | Biome::Taiga
+            | Biome::Savanna
+            | Biome::Grassland
+            | Biome::Desert
+            | Biome::Tundra
+    ) || planet.river[idx]
         || planet.road[idx] >= 25
+        || planet.building_id[idx] != 0
     {
         return None;
     }
     let h = ((tx as u64).wrapping_mul(73856093) ^ (ty as u64).wrapping_mul(19349663)) & 63;
-    let threshold = if b == Biome::Savanna { 3 } else { 14 };
+    let (threshold, kind) = match b {
+        Biome::Forest => (14, if h % 5 == 0 { 4 } else { 0 }),
+        Biome::Taiga => (14, if h % 4 == 0 { 3 } else { 1 }),
+        Biome::Savanna => (3, 2),
+        Biome::Grassland => (1, if h % 4 == 0 { 7 } else { 0 }),
+        Biome::Desert => (1, if h % 2 == 0 { 5 } else { 6 }),
+        Biome::Tundra => (2, 3),
+        _ => return None,
+    };
     if h > threshold {
         return None;
     }
@@ -921,12 +938,7 @@ fn tree_on_tile(planet: &Planet, tx: usize, ty: usize) -> Option<(Pos2, usize)> 
     let oy = (((h / 3) % 3) as f32 - 1.0) * 0.28 + 0.5;
     // Trunk base in tile space: the sprite grows up from this point.
     let trunk = Pos2::new(tx as f32 + ox, ty as f32 + oy);
-    let tree_kind = match b {
-        Biome::Taiga => 1,
-        Biome::Savanna => 2,
-        _ => 0,
-    };
-    Some((trunk, tree_kind))
+    Some((trunk, kind))
 }
 
 /// Shared depth key for a tree: contact line is the trunk base, elevation the
@@ -944,32 +956,40 @@ fn tree_depth_key(planet: &Planet, tx: usize, ty: usize, trunk: Pos2) -> DepthKe
 fn paint_tree(
     painter: &egui::Painter,
     atlas: &SpriteAtlas,
+    free: &FreeEnvArt,
     map_rect: Rect,
     zoom: f32,
     trunk: Pos2,
     kind: usize,
     anim_time: f32,
-) {
-    contact_shadow(
-        painter,
-        ground_point(map_rect, trunk, zoom),
-        sprite_tiles::TREE,
-        zoom,
-        46,
-    );
-    // Wind moves the crown. Palms lean further, pines barely, oaks in between.
-    // The shadow stays on the trunk so the tree does not skate across the tile.
+) -> Rect {
+    let prop = free_env::tree_prop(kind);
+    let size = free_env::tree_max_tiles(kind);
+    let ground = ground_point(map_rect, trunk, zoom);
+    contact_shadow(painter, ground, size, zoom, 46);
+    // Wind moves the crown. Palms lean further, pines barely, cacti least.
     let sway_amp = match kind {
+        0 => 0.028,
         1 => 0.012,
-        2 => 0.045,
-        _ => 0.028,
+        2 => 0.018,
+        3 => 0.010,
+        4 | 7 => 0.016,
+        5 | 6 => 0.005,
+        _ => 0.014,
     };
     let phase = trunk.x * 0.37 + trunk.y * 0.21;
     let sway = (anim_time * 1.35 + phase).sin() * sway_amp * zoom;
-    let mut rect = tile_sprite_rect(map_rect, trunk, sprite_tiles::TREE, zoom);
-    rect.min.x += sway;
-    rect.max.x += sway;
-    painter.image(atlas.trees[kind].id(), rect, UV_NORMAL, Color32::WHITE);
+    if let Some(prop) = prop {
+        // Authored trees carry their own trunk and canopy. The shadow stays
+        // anchored to the trunk even while the crown sways.
+        free.draw_prop(painter, prop, ground, size, zoom, sway)
+    } else {
+        let mut rect = tile_sprite_rect(map_rect, trunk, size, zoom);
+        rect.min.x += sway;
+        rect.max.x += sway;
+        painter.image(atlas.trees[0].id(), rect, UV_NORMAL, Color32::WHITE);
+        rect
+    }
 }
 
 /// Moving glints on open water. Each tile keeps its own phase so a lake does
@@ -1271,6 +1291,7 @@ pub fn draw_trees(
     if zoom < 4.5 {
         return;
     }
+    let free = FreeEnvArt::get(painter.ctx());
     let min_tx = (((view_rect.left() - map_rect.left()) / zoom).floor() as i32 - 2)
         .clamp(0, GRID_W as i32 - 1) as usize;
     let max_tx = (((view_rect.right() - map_rect.left()) / zoom).ceil() as i32 + 2)
@@ -1282,6 +1303,9 @@ pub fn draw_trees(
 
     draw_ground_details(
         painter, atlas, planet, map_rect, zoom, min_tx, max_tx, min_ty, max_ty, anim_time,
+    );
+    draw_free_env_props(
+        painter, &free, planet, map_rect, zoom, min_tx, max_tx, min_ty, max_ty, anim_time,
     );
 
     // Trees share the unified depth key with walls, buildings and agents, so
@@ -1300,10 +1324,18 @@ pub fn draw_trees(
         trees.sort_by(|a, b| a.0.cmp(&b.0));
 
         for &(key, trunk, kind) in trees.iter() {
-            paint_tree(painter, atlas, map_rect, zoom, trunk, kind, anim_time);
+            let rect = paint_tree(
+                painter,
+                atlas,
+                &free,
+                map_rect,
+                zoom,
+                trunk,
+                kind,
+                anim_time,
+            );
             // A terrain wall between this tree and the camera must cover its
             // trunk. The repair pass is bounded to the tree's own screen rect.
-            let rect = tile_sprite_rect(map_rect, trunk, sprite_tiles::TREE, zoom);
             repaint_world_in_front(
                 painter,
                 atlas,
@@ -1378,6 +1410,11 @@ fn repaint_world_in_front(
     }
     let clipped = painter.with_clip_rect(clip);
     let sun = frame_sun();
+    let free = if vegetation {
+        Some(FreeEnvArt::get(painter.ctx()))
+    } else {
+        None
+    };
     for ty in tiles.min_y..tiles.max_y {
         for tx in tiles.min_x..tiles.max_x {
             // Cheap sun-independent exposure test first: most tiles have no
@@ -1397,7 +1434,9 @@ fn repaint_world_in_front(
                     let key = tree_depth_key(planet, tx, ty, trunk);
                     if key > behind {
                         let wind = TREE_WIND.with(|slot| slot.get());
-                        paint_tree(&clipped, atlas, map_rect, zoom, trunk, kind, wind);
+                        if let Some(free) = free.as_ref() {
+                            paint_tree(&clipped, atlas, free, map_rect, zoom, trunk, kind, wind);
+                        }
                     }
                 }
             }
@@ -1539,6 +1578,100 @@ fn sparse_detail_kind(planet: &Planet, idx: usize, b: Biome, h: u64) -> Option<G
         }
         _ => GroundDetail::GrassTuftA,
     })
+}
+
+/// Authored FreeEnvironment biome props: desert agave/grass/flower, ocean
+/// corals, mountain/tundra rocks. It deliberately samples only a small
+/// fraction of visible tiles so the world gains landmarks without becoming a
+/// carpet of sprites. Trees and cacti are depth-sorted by the tree pass.
+#[allow(clippy::too_many_arguments)]
+fn draw_free_env_props(
+    painter: &egui::Painter,
+    free: &FreeEnvArt,
+    planet: &Planet,
+    map_rect: Rect,
+    zoom: f32,
+    min_tx: usize,
+    max_tx: usize,
+    min_ty: usize,
+    max_ty: usize,
+    anim_time: f32,
+) {
+    if zoom < 6.0 {
+        return;
+    }
+    for ty in min_ty..=max_ty {
+        for tx in min_tx..=max_tx {
+            let idx = ty * GRID_W + tx;
+            if planet.building_id[idx] != 0 || planet.road[idx] >= 20 {
+                continue;
+            }
+            let b = planet.biome[idx];
+            if planet.river[idx] {
+                continue;
+            }
+            let h = detail_hash(tx, ty);
+            let pick = h % 31;
+            let (prop, height, sway) = match b {
+                Biome::Desert => match pick {
+                    0 | 1 | 2 => (FreeProp::DesertGrass, 0.62, true),
+                    3 | 4 => (FreeProp::Agave, 0.70, true),
+                    5 => (FreeProp::CactusFlower, 0.60, true),
+                    _ => continue,
+                },
+                Biome::ShallowWater => {
+                    if pick > 1 {
+                        continue;
+                    }
+                    let coral = match h % 3 {
+                        0 => FreeProp::CoralRed,
+                        1 => FreeProp::CoralOrange,
+                        _ => FreeProp::CoralPurple,
+                    };
+                    (coral, 0.52, true)
+                }
+                Biome::Tundra | Biome::SnowPeak => {
+                    if pick != 0 {
+                        continue;
+                    }
+                    (FreeProp::IceRock, 1.05, false)
+                }
+                Biome::Mountain => {
+                    if pick != 0 {
+                        continue;
+                    }
+                    (FreeProp::Rock, 1.05, false)
+                }
+                Biome::Grassland | Biome::Forest => {
+                    if pick != 0 {
+                        continue;
+                    }
+                    (FreeProp::DesertGrass, 0.48, true)
+                }
+                _ => continue,
+            };
+            let ox = (((h >> 5) % 5) as f32 - 2.0) * 0.10;
+            let oy = (((h >> 10) % 5) as f32 - 2.0) * 0.08;
+            let ground = ground_point(
+                map_rect,
+                Pos2::new(tx as f32 + 0.5 + ox, ty as f32 + 0.76 + oy),
+                zoom,
+            );
+            let sway_px = if sway {
+                (anim_time * 1.6 + tx as f32 * 0.29 + ty as f32 * 0.17).sin() * 0.025 * zoom
+            } else {
+                0.0
+            };
+            free.draw_prop(
+                painter,
+                prop,
+                ground,
+                Vec2::new(1.1, height),
+                zoom,
+                sway_px,
+            );
+        }
+    }
 }
 
 /// Sparse, cheap ground cover. It samples the real biome/moisture/temperature
