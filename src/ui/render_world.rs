@@ -5497,45 +5497,12 @@ fn draw_building(
             }
         }
 
-        if volume.is_none() && !matches!(
-            b.kind,
-            BuildingKind::Hearth
-                | BuildingKind::FarmPlot
-                | BuildingKind::Barn
-                | BuildingKind::Launchpad
-        ) {
-            // Legacy top-down door, kept for the close-up cutaway and far-out
-            // icon zooms. Barns already paint their big braced door in the
-            // sprite, so drawing this second door at the simulation entrance
-            // tile put a duplicate slab on the right edge. Keep the remaining
-            // kinds' door away from the outer wall too.
-            let fw = b.footprint.w.max(1) as f32;
-            let door_rel_x = ((b.door.0 - b.footprint.x) as f32 + 0.5) / fw;
-            let door_center = Pos2::new(
-                ground.left() + door_rel_x.clamp(0.28, 0.72) * ground.width(),
-                ground.bottom() - ground.height() * 0.16,
-            );
-            let vertical_door = matches!(
-                b.orientation,
-                crate::sim::civilization::Orientation::North
-                    | crate::sim::civilization::Orientation::South
-            );
-            let door_sz = if vertical_door {
-                Vec2::new(ground.width() * 0.22, ground.height() * 0.26)
-            } else {
-                Vec2::new(ground.width() * 0.14, ground.height() * 0.22)
-            };
-            let door = Rect::from_center_size(door_center, door_sz);
-            painter.rect_filled(door, 0.0, Color32::from_rgb(52, 32, 18));
-            painter.rect_filled(
-                Rect::from_center_size(
-                    door.center() + Vec2::new(door.width() * 0.28, 0.0),
-                    Vec2::splat(door.width() * 0.16),
-                ),
-                0.0,
-                Color32::from_rgb(230, 196, 96),
-            );
-        }
+        // Doors belong to the finished sprite/volume. The old "legacy top-down
+        // door" was drawn at the reserved ground rectangle while the visible
+        // facade (and its own painted door) sat higher, so it appeared as a
+        // brown box hanging off the lower-right corner of every house. It is
+        // deliberately gone; the sprite door, volume door and electric facade
+        // lights are the single source of truth.
 
         // Electric facade pass runs after the dark doors and frontage kits so
         // the warm panes and doorway seam sit on the finished facade. It is
