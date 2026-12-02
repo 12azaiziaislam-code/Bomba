@@ -1070,18 +1070,68 @@ where
 
 /// One line recently spoken in the world. Kept in memory only (never saved)
 /// for the language inspector: the exact invented sound, the situation that
-/// produced it and how many nearby citizens heard it.
-#[derive(Clone, Debug)]
+/// produced it and how many nearby citizens actually decoded it.
+#[derive(Clone, Debug, PartialEq)]
 pub struct SpokenLine {
     pub speaker_id: u64,
     pub speaker: String,
     pub sound: String,
     pub meaning: String,
     pub year: f64,
+    /// Real decoders counted in the hearing pass, not a pre-hearing guess.
     pub listeners: u16,
+    /// Up to [`MAX_LISTENER_NAMES`] of those decoders, in row order.
+    pub listener_names: Vec<String>,
+    /// The listener's own answer on the next tick, if it chose to reply.
+    pub reply: Option<SpokenReply>,
+}
+
+/// A turn-taking answer attached to the line that prompted it. The sound is
+/// the listener's own production from its own lexicon and situation; it is
+/// never copied from the speaker.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SpokenReply {
+    pub listener_id: u64,
+    pub listener: String,
+    pub sound: String,
+    pub meaning: String,
+    pub year: f64,
+    /// Real decoders of the reply sound in the following hearing pass.
+    pub listeners: u16,
+    pub listener_names: Vec<String>,
+}
+
+/// A reply promised for the next tick. Stable citizen ids keep the target
+/// valid across row swaps and LOD parking; nothing here is persisted.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PendingReply {
+    pub speaker_id: u64,
+    pub listener_id: u64,
+    pub parent_sound: SoundSeq,
+    pub due_tick: u64,
 }
 
 pub const MAX_RECENT_SPEECH: usize = 48;
+/// The dialogue log shows at most this many names per line.
+pub const MAX_LISTENER_NAMES: usize = 4;
+/// A bounded turn-taking queue. A full queue drops new replies, never grows.
+pub const MAX_PENDING_REPLIES: usize = 64;
+/// Minimum grounding reward before a listener is willing to answer.
+const REPLY_MIN_REWARD: f32 = 0.10;
+/// Minimum social need before a listener spends a turn replying.
+const REPLY_MIN_SOCIAL_NEED: f32 = 0.12;
+/// A queued reply older than this many ticks is stale and discarded.
+const REPLY_MAX_AGE_TICKS: u64 = 4;
+
+/// One reply actually produced this tick, kept only long enough to attach it
+/// to the parent dialogue entry after every listener has grounded its sound.
+#[derive(Clone, Copy, Debug)]
+struct ReplyEmission {
+    parent_speaker_id: u64,
+    parent_sound: SoundSeq,
+    reply_sound: SoundSeq,
+    reply_context: ContextVec,
+}
 
 pub struct BeingsWorld {
     pub ids: Vec<u64>,
@@ -1109,6 +1159,9 @@ pub struct BeingsWorld {
     /// Bounded recent spoken lines for the language inspector. Transient: not
     /// part of the save file.
     pub recent_speech: VecDeque<SpokenLine>,
+    /// Bounded turn-taking queue for replies owed on the next tick. Also
+    /// transient; stable ids are used so it never depends on row order.
+    pub pending_replies: VecDeque<PendingReply>,
     /// Per-citizen emergent referential code used by the live speech path.
     /// In-memory only: a world save does not store it (the save version is
     /// unchanged); loaded citizens are re-seeded deterministically from id.
@@ -1353,8 +1406,7 @@ pub struct BeingsWorld {
 }
 
 impl BeingsWorld {
-    /// Append one spoken line to the inspector log, de-duplicating an
-    /// immediate repeat and keeping the ring bounded.
+    /// Backward-compatible log append without named decoders.
     pub fn note_speech(
         &mut self,
         speaker_id: u64,
@@ -1364,12 +1416,56 @@ impl BeingsWorld {
         year: f64,
         listeners: u16,
     ) {
+        self.note_speech_with_listeners(
+            speaker_id,
+            speaker,
+            sound,
+            meaning,
+            year,
+            listeners,
+            Vec::new(),
+        );
+    }
+
+    /// Append one spoken line with the real decoder names collected by the
+    /// hearing pass, de-duplicating an immediate repeat and keeping the ring
+    /// bounded. Names are capped at [`MAX_LISTENER_NAMES`].
+    pub fn note_speech_with_listeners(
+        &mut self,
+        speaker_id: u64,
+        speaker: String,
+        sound: String,
+        meaning: String,
+        year: f64,
+        listeners: u16,
+        listener_names: Vec<String>,
+    ) {
+        let mut names = listener_names;
+        names.truncate(MAX_LISTENER_NAMES);
         let duplicate = self
             .recent_speech
             .back()
             .map(|line| line.speaker_id == speaker_id && line.sound == sound)
             .unwrap_or(false);
         if duplicate {
+            // A citizen repeating the same form is one conversation entry.
+            // Keep the strongest observed audience instead of appending a
+            // wall of identical lines.
+            if let Some(line) = self.recent_speech.back_mut() {
+                line.listeners = line.listeners.max(listeners);
+                line.year = year;
+                if line.meaning.is_empty() {
+                    line.meaning = meaning;
+                }
+                for name in names {
+                    if line.listener_names.len() >= MAX_LISTENER_NAMES {
+                        break;
+                    }
+                    if !line.listener_names.contains(&name) {
+                        line.listener_names.push(name);
+                    }
+                }
+            }
             return;
         }
         self.recent_speech.push_back(SpokenLine {
@@ -1379,10 +1475,98 @@ impl BeingsWorld {
             meaning,
             year,
             listeners,
+            listener_names: names,
+            reply: None,
         });
         while self.recent_speech.len() > MAX_RECENT_SPEECH {
             self.recent_speech.pop_front();
         }
+    }
+
+    /// Attach a listener's own answer to the most recent line from `speaker_id`
+    /// that used `sound`. Returns false when that line has already left the
+    /// bounded log, so the caller can keep the reply as its own line instead.
+    pub fn note_reply(
+        &mut self,
+        speaker_id: u64,
+        sound: SoundSeq,
+        reply: SpokenReply,
+    ) -> bool {
+        let text = sound.text();
+        for line in self.recent_speech.iter_mut().rev() {
+            if line.speaker_id == speaker_id && line.sound == text {
+                line.reply = Some(reply);
+                return true;
+            }
+        }
+        false
+    }
+
+    /// True when the line this sound belongs to has already been answered.
+    /// Used to stop a repeated "tkmk" from collecting a fresh reply every tick.
+    fn line_already_answered(&self, speaker_id: u64, sound: SoundSeq) -> bool {
+        let text = sound.text();
+        self.recent_speech
+            .iter()
+            .rev()
+            .any(|line| line.speaker_id == speaker_id && line.sound == text && line.reply.is_some())
+    }
+
+    /// Queue a reply for the next tick. The queue is bounded and de-duplicated
+    /// by parent utterance, so several listeners grounding the same sound in
+    /// one tick produce one turn, not a chorus.
+    fn enqueue_reply(
+        &mut self,
+        speaker_id: u64,
+        listener_id: u64,
+        parent_sound: SoundSeq,
+    ) -> bool {
+        if self.pending_replies.len() >= MAX_PENDING_REPLIES {
+            return false;
+        }
+        if self
+            .pending_replies
+            .iter()
+            .any(|p| p.speaker_id == speaker_id && p.parent_sound.same_form(parent_sound))
+        {
+            return false;
+        }
+        // One owed turn per listener keeps turn-taking orderly even if several
+        // neighbours addressed this citizen in the same tick.
+        if self
+            .pending_replies
+            .iter()
+            .any(|p| p.listener_id == listener_id)
+        {
+            return false;
+        }
+        self.pending_replies.push_back(PendingReply {
+            speaker_id,
+            listener_id,
+            parent_sound,
+            due_tick: self.step_count.saturating_add(1),
+        });
+        true
+    }
+
+    /// Drain replies that are due now. Stale entries are dropped without
+    /// blocking the queue; because entries are appended in due-tick order, a
+    /// future front ends the drain.
+    fn take_due_replies(&mut self) -> Vec<PendingReply> {
+        let now = self.step_count;
+        let mut due = Vec::new();
+        while let Some(front) = self.pending_replies.front() {
+            if front.due_tick > now {
+                break;
+            }
+            let Some(reply) = self.pending_replies.pop_front() else {
+                break;
+            };
+            if now.saturating_sub(reply.due_tick) <= REPLY_MAX_AGE_TICKS {
+                due.push(reply);
+            }
+        }
+        due
     }
 
     pub fn new(seed: u64, planet: &Planet, initial_count: usize) -> Self {
@@ -1442,6 +1626,7 @@ impl BeingsWorld {
             death_counts: DeathCounts::default(),
             recent_deaths: VecDeque::with_capacity(32),
             recent_speech: VecDeque::with_capacity(MAX_RECENT_SPEECH),
+            pending_replies: VecDeque::with_capacity(MAX_PENDING_REPLIES),
             pending_remnant_deaths: Vec::with_capacity(64),
             death_pulses: VecDeque::with_capacity(MAX_DEATH_PULSES),
             carried_mats: Vec::with_capacity(2048),
@@ -4386,6 +4571,46 @@ impl BeingsWorld {
         #[cfg(test)]
         crate::sim::perf_probe::lap("beings.speech", &mut phase);
 
+        // Turn-taking: drain replies owed for this tick. Each answer is
+        // produced from the listener's own current situation and lexicon; it
+        // deliberately does not copy the prompting sound. A listener that is
+        // already speaking this tick uses its own independently produced sound
+        // as the answer, so no citizen ever emits two sounds in one tick.
+        let mut reply_emissions: Vec<Option<ReplyEmission>> = vec![None; n];
+        for pending in self.take_due_replies() {
+            let Some(&listener) = idx_of.get(&pending.listener_id) else {
+                continue;
+            };
+            if listener >= n || self.ids[listener] != pending.listener_id {
+                continue;
+            }
+            let (reply_sound, reply_context) = if let Some(sound) = tick_sounds[listener] {
+                (
+                    sound,
+                    tick_sound_contexts[listener].unwrap_or(decisions[listener].proto_context),
+                )
+            } else {
+                let context = decisions[listener].proto_context;
+                let sound = self.proto_lexicons[listener].say(context, &mut self.rng);
+                tick_sounds[listener] = Some(sound);
+                tick_sound_contexts[listener] = Some(context);
+                (sound, context)
+            };
+            reply_emissions[listener] = Some(ReplyEmission {
+                parent_speaker_id: pending.speaker_id,
+                parent_sound: pending.parent_sound,
+                reply_sound,
+                reply_context,
+            });
+        }
+        // A reply is speech for the next hearing pass even when the brain did
+        // not independently choose to speak this tick.
+        for i in 0..n {
+            if reply_emissions[i].is_some() {
+                self.speaking[i] = true;
+            }
+        }
+
         // Batched grounding prepass. Every listener that will hear a speaker
         // this tick is resolved in one batch: the optional GPU accelerator runs
         // it when enabled and the batch is large enough, otherwise the identical
@@ -4418,6 +4643,12 @@ impl BeingsWorld {
         // sender's production table after the per-being pass.
         let mut live_feedback = vec![0.0f32; n];
         let mut live_feedback_count = vec![0u32; n];
+        // Honest audience telemetry: filled only when a listener's
+        // `hear_from_prepared` call actually grounds the sound with a positive
+        // reward. This is the number shown in the dialogue log.
+        let mut decoded_counts = vec![0u16; n];
+        let mut decoded_names: Vec<[u32; MAX_LISTENER_NAMES]> =
+            vec![[u32::MAX; MAX_LISTENER_NAMES]; n];
         let mut prey_killed = Vec::new();
         let mut newborns: Vec<(
             String,
@@ -4462,7 +4693,7 @@ impl BeingsWorld {
             let mut section_at = Instant::now();
             let dec = &decisions[i];
             self.angle[i] = dec.angle;
-            self.speaking[i] = dec.speaking;
+            self.speaking[i] = dec.speaking || reply_emissions[i].is_some();
             self.spoken_word[i] = dec.spoken_word;
             self.spoken_ctx[i] = dec.spoken_ctx;
             self.heard_word[i] = dec.heard_word;
@@ -4499,26 +4730,9 @@ impl BeingsWorld {
             if let Some(sound) = tick_sounds[i] {
                 self.last_sound[i] = Some(sound);
                 self.last_sound_context[i] = tick_sound_contexts[i];
-                // Keep a short, human-readable dialogue log for the inspector.
-                // Only the exact invented form and the speaker's lived
-                // situation are recorded; nothing here feeds back into the sim.
-                let listeners = decisions
-                    .iter()
-                    .filter(|d| d.heard_speaker_idx == Some(i))
-                    .count()
-                    .min(u16::MAX as usize) as u16;
-                let speaker = self.names[i].clone();
-                let meaning = tick_sound_contexts[i]
-                    .unwrap_or(ContextVec::ZERO)
-                    .describe();
-                self.note_speech(
-                    self.ids[i],
-                    speaker,
-                    sound.text(),
-                    meaning,
-                    year,
-                    listeners,
-                );
+                // Dialogue lines are appended after every listener has been
+                // processed, so their counts come from real grounding results
+                // rather than the pre-hearing proximity decision.
             }
 
             // Ground the heard sound against this listener's own situation.
@@ -4559,7 +4773,7 @@ impl BeingsWorld {
                             child: self.age_days[i] < 10.0,
                         };
                         let learned_before = self.proto_lexicons[i].learned;
-                        self.proto_lexicons[i].hear_from_prepared(
+                        let attention = self.proto_lexicons[i].hear_from_prepared(
                             sound,
                             my_ctx,
                             reward,
@@ -4567,6 +4781,41 @@ impl BeingsWorld {
                             grounding[i],
                             &mut self.rng,
                         );
+                        // A decoder is only counted after its lexicon was
+                        // actually updated for a positive, attended outcome. A
+                        // nearby citizen that could not ground the sound is not
+                        // a listener, which is why the old pre-hearing count
+                        // overstated every line.
+                        if attention > 0.0 && reward > 0.0 {
+                            let slot = decoded_counts[spk] as usize;
+                            decoded_counts[spk] = decoded_counts[spk].saturating_add(1);
+                            if slot < MAX_LISTENER_NAMES {
+                                decoded_names[spk][slot] = i as u32;
+                            }
+                            // Turn-taking: a listener with a social need and a
+                            // positive grounding gets the next turn. The answer
+                            // is produced next tick from its own context, never
+                            // copied from the speaker.
+                            let socially_attentive = self.social_need[i]
+                                >= REPLY_MIN_SOCIAL_NEED
+                                || self.personality[i] == Personality::Social
+                                || profile.attention() >= 0.30;
+                            let already_answering = reply_emissions.iter().flatten().any(|r| {
+                                r.parent_speaker_id == self.ids[spk]
+                                    && r.parent_sound.same_form(sound)
+                            });
+                            if reward >= REPLY_MIN_REWARD
+                                && socially_attentive
+                                && !already_answering
+                                && !self.line_already_answered(self.ids[spk], sound)
+                            {
+                                self.enqueue_reply(
+                                    self.ids[spk],
+                                    self.ids[i],
+                                    sound,
+                                );
+                            }
+                        }
                         // Ground the live symbol against the listener's own
                         // real situation. The listener updates its private
                         // interpretation table only when the exchange fitted
@@ -4658,7 +4907,10 @@ impl BeingsWorld {
 
             // A slow social hunger: isolation raises it, conversation and
             // companionship lower it. It feeds directly into the brain.
-            let social_delta = if dec.speaking || dec.heard_word.is_some() || heard_sound.is_some()
+            let social_delta = if dec.speaking
+                || reply_emissions[i].is_some()
+                || dec.heard_word.is_some()
+                || heard_sound.is_some()
             {
                 -0.30 * sim_dt
             } else if dec.nearest_kin_idx.is_some() {
@@ -5948,6 +6200,61 @@ impl BeingsWorld {
             }
             #[cfg(all(test, feature = "perf-sections"))]
             lap_section!(9, section_at);
+        }
+
+        // Dialogue log. This runs only after every listener has grounded (or
+        // failed to ground) this tick's sounds, so the audience is real. A
+        // reply is attached to the line that prompted it; if that line has
+        // already left the bounded log, the answer is kept as its own line.
+        for i in 0..n {
+            let Some(sound) = tick_sounds[i] else {
+                continue;
+            };
+            let listener_names: Vec<String> = decoded_names[i]
+                .iter()
+                .filter(|&&idx| idx != u32::MAX && (idx as usize) < n)
+                .map(|&idx| self.names[idx as usize].clone())
+                .collect();
+            let listeners = decoded_counts[i];
+            if let Some(emission) = reply_emissions[i] {
+                let reply = SpokenReply {
+                    listener_id: self.ids[i],
+                    listener: self.names[i].clone(),
+                    sound: emission.reply_sound.text(),
+                    meaning: emission.reply_context.describe(),
+                    year,
+                    listeners,
+                    listener_names: listener_names.clone(),
+                };
+                if !self.note_reply(
+                    emission.parent_speaker_id,
+                    emission.parent_sound,
+                    reply,
+                ) {
+                    self.note_speech_with_listeners(
+                        self.ids[i],
+                        self.names[i].clone(),
+                        emission.reply_sound.text(),
+                        emission.reply_context.describe(),
+                        year,
+                        listeners,
+                        listener_names,
+                    );
+                }
+            } else {
+                let meaning = tick_sound_contexts[i]
+                    .unwrap_or(ContextVec::ZERO)
+                    .describe();
+                self.note_speech_with_listeners(
+                    self.ids[i],
+                    self.names[i].clone(),
+                    sound.text(),
+                    meaning,
+                    year,
+                    listeners,
+                    listener_names,
+                );
+            }
         }
 
         // Sender reinforcement uses only the listeners' real success signals
@@ -7368,9 +7675,25 @@ mod tests {
     #[test]
     fn recent_speech_log_is_bounded_and_deduplicated() {
         let mut world = flat_world(3);
-        world.note_speech(1, "Aria".into(), "ka".into(), "hungry".into(), 1.0, 2);
+        world.note_speech_with_listeners(
+            1,
+            "Aria".into(),
+            "ka".into(),
+            "hungry".into(),
+            1.0,
+            2,
+            vec!["Boro".into()],
+        );
         // Same speaker immediately repeating the same form is one line.
-        world.note_speech(1, "Aria".into(), "ka".into(), "hungry".into(), 1.0, 2);
+        world.note_speech_with_listeners(
+            1,
+            "Aria".into(),
+            "ka".into(),
+            "hungry".into(),
+            1.0,
+            2,
+            vec!["Boro".into()],
+        );
         assert_eq!(world.recent_speech.len(), 1);
         assert_eq!(world.recent_speech[0].sound, "ka");
         assert_eq!(world.recent_speech[0].meaning, "hungry");
@@ -7391,6 +7714,205 @@ mod tests {
             world.recent_speech.back().map(|l| l.sound.as_str()),
             Some(expected_last.as_str())
         );
+    }
+
+    /// A tiny deterministic harness around the real `BeingsWorld::step` path.
+    /// Citizens are kept next to each other so the hearing and turn-taking
+    /// loops run, not just the log helper.
+    struct DialogueRig {
+        world: BeingsWorld,
+        planet: Planet,
+        fauna: FaunaWorld,
+        hazards: HazardsSystem,
+        cohorts: CohortSystem,
+        courtship: CourtshipSystem,
+        tick: u64,
+    }
+
+    impl DialogueRig {
+        fn new(seed: u64, beings: usize) -> Self {
+            let planet = Planet::flat_test();
+            let mut world = BeingsWorld::new(seed, &planet, beings);
+            world.cohort_lod_enabled = false;
+            world.cognition_focus = (100.0, 100.0, 1_000_000.0);
+            let fauna = FaunaWorld::new(seed, &planet, 0, 0);
+            Self {
+                world,
+                planet,
+                fauna,
+                hazards: HazardsSystem::new(seed),
+                cohorts: CohortSystem::new(),
+                courtship: CourtshipSystem::new(seed),
+                tick: 0,
+            }
+        }
+
+        fn step(&mut self) {
+            self.tick = self.tick.saturating_add(1);
+            let n = self.world.active_len();
+            for i in 0..n {
+                // Keep the band together and socially motivated. The brain
+                // still decides whether to speak; nothing here injects a
+                // sound or a listener count.
+                self.world.x[i] = 100.0 + i as f32 * 1.4;
+                self.world.y[i] = 100.0;
+                self.world.social_need[i] = 0.80;
+                self.world.affection[i] = 0.60;
+                self.world.genome[i].sensor_range = 48.0;
+            }
+            self.world.cohort_lod_enabled = false;
+            self.world.cognition_focus = (100.0, 100.0, 1_000_000.0);
+            let day = self.tick as f64 * 0.25;
+            let max = self.world.len().max(4);
+            self.world.step(
+                &mut self.planet,
+                &mut self.fauna,
+                &mut self.hazards,
+                0.25,
+                day / 365.25,
+                0.4,
+                max,
+                &mut self.cohorts,
+                &mut self.courtship,
+            );
+        }
+
+        /// Give one citizen a deterministic strong connection from the bias
+        /// input to the SpeakGate output. This only forces the *decision* to
+        /// speak; the sound, hearing and listener count still go through the
+        /// real proto-language path.
+        fn force_speech(&mut self, idx: usize) {
+            let brain = &mut self.world.brains[idx];
+            brain.recurrent = None;
+            let speak_node = brain
+                .nodes
+                .iter()
+                .enumerate()
+                .filter(|(_, node)| node.kind == crate::sim::brain::NodeKind::Output)
+                .nth(7)
+                .map(|(i, _)| i as u16)
+                .expect("SpeakGate output node");
+            brain.connections.push(crate::sim::brain::ConnectionGene {
+                from: 0,
+                to: speak_node,
+                weight: 4.0,
+                enabled: true,
+            });
+            brain.rebuild_eval_order();
+        }
+    }
+
+    #[test]
+    fn nearby_pair_produce_dialogue_with_real_listener_and_reply() {
+        let mut rig = DialogueRig::new(0x51AD_1234, 2);
+        let mut exchange = None;
+        for _ in 0..160 {
+            rig.step();
+            if let Some(line) = rig
+                .world
+                .recent_speech
+                .iter()
+                .find(|line| line.listeners > 0 && line.reply.is_some())
+            {
+                exchange = Some(line.clone());
+                break;
+            }
+        }
+        let line = exchange.expect("two nearby citizens never produced a grounded dialogue entry");
+        assert!(
+            line.listeners >= 1,
+            "a line with a reply must have at least one real decoder"
+        );
+        assert!(
+            !line.listener_names.is_empty(),
+            "a real listener must also be named on the line"
+        );
+        assert!(line.listener_names.len() <= MAX_LISTENER_NAMES);
+        let reply = line.reply.as_ref().expect("reply disappeared");
+        assert_ne!(
+            reply.listener_id, line.speaker_id,
+            "a citizen cannot reply to itself"
+        );
+        assert!(!reply.sound.is_empty());
+
+        // The bounded log must never contain two adjacent identical
+        // speaker+sound rows, even while a citizen repeats one word.
+        let lines: Vec<_> = rig.world.recent_speech.iter().collect();
+        for pair in lines.windows(2) {
+            assert!(
+                !(pair[0].speaker_id == pair[1].speaker_id && pair[0].sound == pair[1].sound),
+                "consecutive duplicate line survived: {} {}",
+                pair[0].sound,
+                pair[1].sound
+            );
+        }
+    }
+
+    #[test]
+    fn isolated_speaker_reports_zero_listeners_in_language_log() {
+        let mut rig = DialogueRig::new(0x51AD_1235, 1);
+        rig.force_speech(0);
+        for _ in 0..24 {
+            rig.step();
+            if !rig.world.recent_speech.is_empty() {
+                break;
+            }
+        }
+        assert!(
+            !rig.world.recent_speech.is_empty(),
+            "lone citizen never spoke, so the zero-listener claim is untested"
+        );
+        for line in &rig.world.recent_speech {
+            assert_eq!(line.listeners, 0, "isolated speaker gained listeners");
+            assert!(line.listener_names.is_empty());
+            assert!(line.reply.is_none(), "isolated speaker received a reply");
+        }
+    }
+
+    #[test]
+    fn dialogue_log_and_reply_queue_are_bounded() {
+        let mut world = flat_world(2);
+        let sound = SoundSeq::from_phones(&[5, 0, 1]).expect("valid test sound");
+        for i in 0..(MAX_PENDING_REPLIES as u64 + 17) {
+            world.enqueue_reply(10_000 + i, 20_000 + i, sound);
+        }
+        assert_eq!(world.pending_replies.len(), MAX_PENDING_REPLIES);
+        assert_eq!(
+            world.pending_replies.front().map(|p| p.speaker_id),
+            Some(10_000)
+        );
+        // A full queue must reject new turns instead of growing.
+        assert!(!world.enqueue_reply(99_999, 88_888, sound));
+
+        for i in 0..(MAX_RECENT_SPEECH + 25) {
+            world.note_speech(
+                1,
+                "Aria".into(),
+                format!("w{i}"),
+                "food".into(),
+                3.0,
+                0,
+            );
+        }
+        assert_eq!(world.recent_speech.len(), MAX_RECENT_SPEECH);
+    }
+
+    #[test]
+    fn dialogue_is_deterministic_for_same_seed() {
+        fn run() -> (VecDeque<SpokenLine>, Vec<PendingReply>) {
+            let mut rig = DialogueRig::new(0x51AD_2234, 2);
+            for _ in 0..48 {
+                rig.step();
+            }
+            (
+                rig.world.recent_speech.clone(),
+                rig.world.pending_replies.iter().cloned().collect(),
+            )
+        }
+        let a = run();
+        let b = run();
+        assert_eq!(a.0, b.0, "same seed produced a different dialogue log");
+        assert_eq!(a.1, b.1, "same seed produced a different reply queue");
     }
 
     fn trace_marker(tick: u64) -> TraceEntry {
