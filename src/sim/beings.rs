@@ -34,7 +34,9 @@ use crate::sim::live_signal::{
 };
 use crate::sim::openended::{LiveObservation, LiveOpenEnded, LiveOpenEndedMetrics};
 use crate::sim::planet::{Biome, Planet, GRID_H, GRID_W};
-use crate::sim::proto_language::{ContextVec, ProtoLexicon, SoundSeq, SpeakerProfile};
+use crate::sim::proto_language::{
+    ContextVec, LivedState, ProtoLexicon, SoundSeq, SpeakerProfile,
+};
 use crate::sim::schools::{Curriculum, Schools, SUBJECT_COUNT};
 use crate::sim::social::{act_term, concept_term, SocialPolicy, Utterance, NUM_TERMS};
 use crate::sim::trace::{action_from_outputs, BeingTrace, TraceEntry};
@@ -55,6 +57,10 @@ pub const CITIZEN_PERSONAL_SPACE: f32 = 0.72;
 /// at least this many citizens fully simulated. They are existing dormant
 /// rows, not new people; the bound keeps the LOD cost fixed.
 pub const MIN_ACTIVE_FOCUS: usize = 16;
+
+/// Domain separator for deterministic topic jitter. It is hashed with the
+/// citizen's stable id and the tick; it never consumes the world RNG.
+const PROTO_TOPIC_SEED: u64 = 0x51AD_7A11_C0DE_0001;
 
 /// Per-section timings reported by the 2,500-citizen benchmark. They are
 /// accumulated per citizen and added to the phase probe once per frame.
@@ -3769,6 +3775,8 @@ impl BeingsWorld {
         let social_needs = &self.social_need;
         let heard_trusts = &self.heard_trust;
         let has_tools = &self.has_tool;
+        let roles = &self.role;
+        let inside_homes = &self.inside_home;
         let wealths = &self.wealth;
         let autonomy_ints = &autonomy_intents;
         let kin_prox = &kin_proximity;
@@ -4045,17 +4053,6 @@ impl BeingsWorld {
                 let hazard_here = hazards_ref.hazard_at(qx, qy);
                 let perceived_hazard = hazard_here.max(belief_danger[i] * 0.85).clamp(0.0, 1.0);
                 let tech_norm = (discoveries[i].count_ones() as f32) / 14.0;
-                let proto_context = proto_context_from_state(
-                    (energies[i] / max_energies[i]).clamp(0.0, 1.0),
-                    local_food,
-                    mem_strength,
-                    pred_dist_norm,
-                    social_needs[i],
-                    perceived_hazard,
-                    nearby_kin,
-                    tech_norm,
-                    sickness,
-                );
 
                 let (home_dist, home_dir) = if home_ids[i].is_some() {
                     let hdx = SpatialGrid::wrapped_dx(qx, hxs[i]);
@@ -4070,6 +4067,42 @@ impl BeingsWorld {
                 } else {
                     (1.0, 0.0)
                 };
+                let home_focus = if home_ids[i].is_some() {
+                    if inside_homes[i] {
+                        1.0
+                    } else {
+                        (1.0 - home_dist).clamp(0.0, 1.0)
+                    }
+                } else {
+                    0.0
+                };
+                // Select what this citizen is actually living through before
+                // it speaks. The topic anchors one real need/activity, and all
+                // other axes keep their real values below that anchor. This is
+                // what stops a peaceful map's near-zero hazard from turning
+                // every invented word into "safe ground".
+                let lived = LivedState {
+                    id: ids[i],
+                    tick,
+                    energy: (energies[i] / max_energies[i]).clamp(0.0, 1.0),
+                    food: (local_food * 0.70 + mem_strength * 0.30).clamp(0.0, 1.0),
+                    predator: pred_dist_norm,
+                    social_need: social_needs[i],
+                    hazard: perceived_hazard,
+                    kin: (nearby_kin as f32 / 8.0).clamp(0.0, 1.0),
+                    tech: tech_norm,
+                    sickness,
+                    health: healths[i],
+                    has_tool: has_tools[i],
+                    work: work_focus(roles[i], autonomy_ints[i].action),
+                    rest: if autonomy_ints[i].action == AutonomyAction::Rest {
+                        1.0
+                    } else {
+                        0.0
+                    },
+                    home: home_focus,
+                };
+                let proto_context = lived.context(PROTO_TOPIC_SEED);
                 let season = (year * std::f64::consts::TAU).sin() as f32;
                 let heard_trust_v = heard_trusts[i].clamp(0.0, 1.0);
                 let novelty = (1.0 - mem_strength).clamp(0.0, 1.0);
@@ -7211,33 +7244,27 @@ impl BeingsWorld {
     }
 }
 
-/// Map a creature's real situation to the fixed eight-axis context vector
-/// consumed by `ProtoLexicon::say` / `hear`.
-#[allow(clippy::too_many_arguments)]
-fn proto_context_from_state(
-    energy_frac: f32,
-    local_food: f32,
-    remembered_food: f32,
-    predator_signal: f32,
-    social_need: f32,
-    hazard: f32,
-    nearby_kin: usize,
-    tech_norm: f32,
-    sickness: f32,
-) -> ContextVec {
-    let signed = |x: f32| (x.clamp(-1.0, 1.0) * 1000.0) as i16;
-    let food = (local_food * 0.70 + remembered_food * 0.30).clamp(0.0, 1.0);
-    let kin = (nearby_kin as f32 / 8.0).clamp(0.0, 1.0);
-    ContextVec::new([
-        signed(energy_frac * 2.0 - 1.0),
-        signed(food * 2.0 - 1.0),
-        signed(predator_signal * 2.0 - 1.0),
-        signed(social_need * 2.0 - 1.0),
-        signed(hazard * 2.0 - 1.0),
-        signed(kin * 2.0 - 1.0),
-        signed(tech_norm * 2.0 - 1.0),
-        signed(sickness * 2.0 - 1.0),
-    ])
+/// How strongly a citizen's role and current plan point at work, study or
+/// building. This is a real activity signal used to choose the work topic, not
+/// a statement that the citizen already owns advanced tools.
+fn work_focus(role: CitizenRole, action: AutonomyAction) -> f32 {
+    let role_base: f32 = match role {
+        CitizenRole::Forager => 0.18,
+        CitizenRole::Builder => 0.55,
+        CitizenRole::Scholar => 0.60,
+        CitizenRole::Healer => 0.45,
+    };
+    let action_base: f32 = match action {
+        AutonomyAction::Work => 0.55,
+        AutonomyAction::Study => 0.50,
+        AutonomyAction::Build => 0.55,
+        AutonomyAction::Forage => 0.12,
+        AutonomyAction::Explore => 0.08,
+        AutonomyAction::Socialize => 0.0,
+        AutonomyAction::Rest => 0.0,
+        AutonomyAction::SeekStatus => 0.05,
+    };
+    (role_base + action_base).clamp(0.0, 1.0)
 }
 
 #[inline]
