@@ -50,10 +50,9 @@ const UV_NORMAL: Rect = Rect::from_min_max(Pos2::new(0.0, 0.0), Pos2::new(1.0, 1
 const UV_FLIP_X: Rect = Rect::from_min_max(Pos2::new(1.0, 0.0), Pos2::new(0.0, 1.0));
 
 const BUILDING_VOLUME_MIN_ZOOM: f32 = 4.5;
-/// Deep-zoom entrance to the `ZoomTier::Interior` range. At and above this the
-/// finished 2.5D shell gives way to a plan-view cutaway, and only the selected
-/// building may open (see `draw_building_interiors`). Keeping both transitions
-/// on one constant guarantees the shell is gone before the interior is shown.
+/// Legacy cutaway threshold. The live app passes `open_cutaway = false` to
+/// `draw_building_interiors`; the inspector owns the interior plan and the map
+/// keeps the finished 2.5D shell closed at every zoom.
 const BUILDING_CUTAWAY_ZOOM: f32 = 48.0;
 /// Interior wall thickness in world tiles. Everything in the cutaway is
 /// expressed in tiles so the plan grows exactly with the camera.
@@ -5483,10 +5482,8 @@ fn draw_building(
             }
         }
 
-        // Finished interiors are drawn by `draw_building_interiors` after the
-        // whole building pass. That function knows the selection and opens a
-        // cutaway for that one lot only, so this per-building path must never
-        // reveal every roof in the settlement.
+        // The inspector panel draws the furnished interior. This per-building
+        // path must never reveal a roof on the map, selected or not.
 
         if let Some(v) = volume.as_ref() {
             draw_volume_door(painter, v, b);
@@ -6040,10 +6037,9 @@ pub fn draw_building_interiors(
     zoom: f32,
     anim_time: f32,
 ) {
-    // Interiors are an inspection/espionage feature: exactly one building -
-    // the one the player selected - may open. Never turn the whole settlement
-    // into cutaways. The selection outline itself is world-space and visible
-    // at any zoom.
+    // The live app passes `open_cutaway = false`: the building inspector owns
+    // interior presentation, so this pass only paints the selection outline.
+    // The bounded cutaway code remains available for tests and future modes.
     let Some(selected_id) = selected_building_id else {
         return;
     };

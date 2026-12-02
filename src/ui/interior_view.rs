@@ -378,11 +378,18 @@ pub fn draw_live_interior(
     }
 
     let atlas = Atlases::get(ui.ctx());
-    let width = ui.available_width().clamp(150.0, 330.0) - 2.0;
+    let available = ui.available_width().clamp(150.0, 330.0) - 2.0;
     let footprint = building.footprint;
-    let aspect = (footprint.w.max(1) as f32 / footprint.h.max(1) as f32)
-        .clamp(1.05, 1.55);
-    let height = (width / aspect).clamp(132.0, 250.0);
+    let aspect = (footprint.w.max(1) as f32 / footprint.h.max(1) as f32).clamp(1.05, 1.55);
+    // Preserve the footprint's aspect instead of stretching a square house
+    // into a wide panel. The height cap keeps the dossier readable at 768 px.
+    let mut width = available;
+    let mut height = width / aspect;
+    if height > 250.0 {
+        height = 250.0;
+        width = (height * aspect).min(available);
+    }
+    height = height.max(132.0);
     let (rect, _) = ui.allocate_exact_size(Vec2::new(width, height), Sense::hover());
 
     let painter = ui.painter().clone();
@@ -804,32 +811,90 @@ fn paint_door_and_windows(
     let wall = (outer.width() * 0.016).clamp(4.0, 6.0);
     let floor = outer.shrink(wall);
 
-    // The simulation stores the entrance on the footprint edge. Map its x
-    // position onto the south wall so the plan and the door on the map agree.
+    // The simulation stores the entrance on the footprint edge. Map its
+    // position onto the matching wall so the plan and the door on the map agree.
     let fw = building.footprint.w.max(1) as f32;
-    let door_norm = ((building.door.0 - building.footprint.x) as f32 + 0.5) / fw;
-    let door_x = outer.left() + outer.width() * door_norm.clamp(0.12, 0.88);
-    let door_w = (outer.width() * 0.11).clamp(9.0, 18.0);
-    let door = Rect::from_min_size(
-        Pos2::new(door_x - door_w * 0.5, floor.bottom() - 0.5),
-        Vec2::new(door_w, wall + 1.0),
-    );
+    let fh = building.footprint.h.max(1) as f32;
+    let door_nx = ((building.door.0 - building.footprint.x) as f32 + 0.5) / fw;
+    let door_ny = ((building.door.1 - building.footprint.y) as f32 + 0.5) / fh;
+    let door_span = (outer.width().min(outer.height()) * 0.12).clamp(9.0, 18.0);
+    let wall_band = wall + 1.0;
+    let (door, vertical) = match building.orientation {
+        crate::sim::civilization::Orientation::North => (
+            Rect::from_min_size(
+                Pos2::new(
+                    outer.left() + outer.width() * door_nx.clamp(0.12, 0.88)
+                        - door_span * 0.5,
+                    outer.top() - 0.5,
+                ),
+                Vec2::new(door_span, wall_band),
+            ),
+            false,
+        ),
+        crate::sim::civilization::Orientation::South => (
+            Rect::from_min_size(
+                Pos2::new(
+                    outer.left() + outer.width() * door_nx.clamp(0.12, 0.88)
+                        - door_span * 0.5,
+                    floor.bottom() - 0.5,
+                ),
+                Vec2::new(door_span, wall_band),
+            ),
+            false,
+        ),
+        crate::sim::civilization::Orientation::West => (
+            Rect::from_min_size(
+                Pos2::new(
+                    outer.left() - 0.5,
+                    outer.top() + outer.height() * door_ny.clamp(0.12, 0.88)
+                        - door_span * 0.5,
+                ),
+                Vec2::new(wall_band, door_span),
+            ),
+            true,
+        ),
+        crate::sim::civilization::Orientation::East => (
+            Rect::from_min_size(
+                Pos2::new(
+                    floor.right() - 0.5,
+                    outer.top() + outer.height() * door_ny.clamp(0.12, 0.88)
+                        - door_span * 0.5,
+                ),
+                Vec2::new(wall_band, door_span),
+            ),
+            true,
+        ),
+    };
     painter.rect_filled(door, 0.0, Color32::from_rgb(35, 23, 14));
-    painter.rect_filled(
+    let threshold = if vertical {
+        Rect::from_min_size(
+            Pos2::new(door.left(), door.top() + 1.0),
+            Vec2::new(1.5, door.height() - 2.0),
+        )
+    } else {
         Rect::from_min_size(
             Pos2::new(door.left() + 1.0, door.top()),
             Vec2::new(door.width() - 2.0, 1.5),
-        ),
-        0.0,
-        wall_light,
-    );
-    painter.line_segment(
-        [
-            Pos2::new(door.left() + door.width() * 0.5, door.top() + 1.0),
-            Pos2::new(door.left() + door.width() * 0.5, door.bottom()),
-        ],
-        Stroke::new(1.0, Color32::from_rgba_unmultiplied(210, 166, 96, 100)),
-    );
+        )
+    };
+    painter.rect_filled(threshold, 0.0, wall_light);
+    if vertical {
+        painter.line_segment(
+            [
+                Pos2::new(door.left() + 1.0, door.top() + door.height() * 0.5),
+                Pos2::new(door.right(), door.top() + door.height() * 0.5),
+            ],
+            Stroke::new(1.0, Color32::from_rgba_unmultiplied(210, 166, 96, 100)),
+        );
+    } else {
+        painter.line_segment(
+            [
+                Pos2::new(door.left() + door.width() * 0.5, door.top() + 1.0),
+                Pos2::new(door.left() + door.width() * 0.5, door.bottom()),
+            ],
+            Stroke::new(1.0, Color32::from_rgba_unmultiplied(210, 166, 96, 100)),
+        );
+    }
 
     // Two narrow daylight slots in the back wall.
     for t in [0.30_f32, 0.68] {
@@ -1248,12 +1313,12 @@ fn wander(activity: IndoorActivity) -> (f32, f32) {
         | IndoorActivity::Studying
         | IndoorActivity::Reading
         | IndoorActivity::Shopping
-        | IndoorActivity::Socializing
         | IndoorActivity::Farming
-        | IndoorActivity::LaunchPrep => (0.035, 0.030),
-        IndoorActivity::Cooking => (0.050, 0.035),
-        IndoorActivity::Researching => (0.045, 0.035),
-        IndoorActivity::Observing | IndoorActivity::Stealing => (0.060, 0.045),
+        | IndoorActivity::LaunchPrep => (0.055, 0.042),
+        IndoorActivity::Socializing => (0.085, 0.060),
+        IndoorActivity::Cooking => (0.080, 0.052),
+        IndoorActivity::Researching => (0.060, 0.042),
+        IndoorActivity::Observing | IndoorActivity::Stealing => (0.100, 0.070),
     }
 }
 

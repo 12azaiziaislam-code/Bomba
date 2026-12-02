@@ -214,7 +214,7 @@ To profile a suspected bottleneck:
 2. Lower the human and wildlife population ceilings.
 3. Disable 2.5D relief, day/night and speech/vision.
 4. Switch from `25000x` to `1000x` or lower and compare `Step` times.
-5. Check whether the camera is at Interior zoom, where more building and agent detail is drawn.
+5. Check whether the camera is at close-up zoom, where more building and agent detail is drawn.
 6. Run the release binary; debug builds are much slower even with `opt-level = 2`.
 
 ## Known bounded-work caveats
