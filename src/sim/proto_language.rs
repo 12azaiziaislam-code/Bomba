@@ -249,17 +249,11 @@ impl ContextVec {
         (best, self.v[best])
     }
 
+    /// Compact inspector label. The natural-language phrase is deliberately
+    /// shared with [`ContextVec::describe`], so the lexicon panel and the
+    /// conversation log name the same lived meaning the same way.
     pub fn summary(self) -> String {
-        let (axis, value) = self.dominant_axis();
-        if value.abs() < 120 {
-            "neutral".to_string()
-        } else {
-            format!(
-                "{} {}",
-                CONTEXT_AXES[axis],
-                if value > 0 { "high" } else { "low" }
-            )
-        }
+        self.describe()
     }
 
     /// Plain-language meaning for the inspector: what the speaker was living
@@ -273,28 +267,61 @@ impl ContextVec {
         let high = value > 0;
         let text = match axis {
             0 => {
-                if high { "restless energy" } else { "tired / low energy" }
+                if high {
+                    "restless energy"
+                } else {
+                    "tired / low energy"
+                }
             }
             1 => {
-                if high { "full belly" } else { "hungry" }
+                if high {
+                    "full belly"
+                } else {
+                    "hungry"
+                }
             }
             2 => {
-                if high { "predator nearby" } else { "feels safe" }
+                if high {
+                    "predator nearby"
+                } else {
+                    "feels safe"
+                }
             }
             3 => {
-                if high { "wants company" } else { "lonely" }
+                // High social need means unmet company, not satisfaction.
+                if high {
+                    "lonely, wants company"
+                } else {
+                    "content and not lonely"
+                }
             }
             4 => {
-                if high { "in danger" } else { "safe ground" }
+                if high {
+                    "in danger"
+                } else {
+                    "safe ground"
+                }
             }
             5 => {
-                if high { "kin nearby" } else { "alone" }
+                if high {
+                    "kin nearby"
+                } else {
+                    "alone"
+                }
             }
             6 => {
-                if high { "thinking about tools" } else { "no tools yet" }
+                if high {
+                    "tools at hand"
+                } else {
+                    "no tools yet"
+                }
             }
             7 => {
-                if high { "sick" } else { "healthy" }
+                if high {
+                    "sick"
+                } else {
+                    "healthy"
+                }
             }
             _ => "everyday mood",
         };
@@ -321,6 +348,343 @@ impl ContextVec {
         }
         Self { v }
     }
+}
+
+/// What a citizen is most likely to talk about right now. A topic is a
+/// communicative focus chosen from real state, role and current action; it is
+/// not a stored concept and never replaces the context vector the simulation
+/// actually binds sounds to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Topic {
+    Hunger,
+    Social,
+    Work,
+    Danger,
+    Health,
+    Rest,
+    Home,
+}
+
+impl Topic {
+    pub const ALL: [Topic; 7] = [
+        Topic::Hunger,
+        Topic::Social,
+        Topic::Work,
+        Topic::Danger,
+        Topic::Health,
+        Topic::Rest,
+        Topic::Home,
+    ];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Topic::Hunger => "hunger",
+            Topic::Social => "social",
+            Topic::Work => "work",
+            Topic::Danger => "danger",
+            Topic::Health => "health",
+            Topic::Rest => "rest",
+            Topic::Home => "home",
+        }
+    }
+
+    fn index(self) -> usize {
+        match self {
+            Topic::Hunger => 0,
+            Topic::Social => 1,
+            Topic::Work => 2,
+            Topic::Danger => 3,
+            Topic::Health => 4,
+            Topic::Rest => 5,
+            Topic::Home => 6,
+        }
+    }
+}
+
+/// Weakest real topic urgency that is worth constructing a focused context
+/// for. Below this the citizen is simply comfortable, and the ordinary lived
+/// context is used instead of inventing a need that is not there.
+const TOPIC_MIN_STRENGTH: f32 = 0.18;
+/// Jitter is only large enough to break near-ties between equally real needs.
+const TOPIC_JITTER: f32 = 0.20;
+const TOPIC_ANCHOR_MIN: i16 = 300;
+const TOPIC_ANCHOR_MAX: i16 = 940;
+/// Other axes stay below the selected axis so the spoken meaning is readable,
+/// while still carrying real values where they exist.
+const TOPIC_OTHER_RATIO: f32 = 0.72;
+/// Absence of danger is a weak signal, not a maximal "safe" claim.
+const HAZARD_REAL_CAP: i16 = 620;
+/// A safe-home word must not overclaim a perfectly hazard-free world.
+const HOME_ANCHOR_MAX: i16 = 620;
+
+/// Normalized real state used to choose one communicative topic and build its
+/// context vector. `work`, `rest` and `home` are activity strengths derived
+/// from the citizen's role and current action, not constants.
+#[derive(Clone, Copy, Debug)]
+pub struct LivedState {
+    pub id: u64,
+    pub tick: u64,
+    /// 0..1 personal energy.
+    pub energy: f32,
+    /// 0..1 available or remembered food.
+    pub food: f32,
+    /// 0..1 predator proximity signal; 0 means no predator in range.
+    pub predator: f32,
+    /// 0..1 unmet social need; high means wants company.
+    pub social_need: f32,
+    /// 0..1 perceived hazard at the current position.
+    pub hazard: f32,
+    /// 0..1 kin presence around the citizen.
+    pub kin: f32,
+    /// 0..1 technical knowledge / discovered tools.
+    pub tech: f32,
+    /// 0..1 sickness or injury burden.
+    pub sickness: f32,
+    /// 0..1 physical health; low values add to the sickness burden.
+    pub health: f32,
+    pub has_tool: bool,
+    /// 0..1 strength of the current work/study/build activity.
+    pub work: f32,
+    /// 0..1 strength of the current rest activity.
+    pub rest: f32,
+    /// 0..1 closeness to home.
+    pub home: f32,
+}
+
+impl Default for LivedState {
+    fn default() -> Self {
+        Self {
+            id: 0,
+            tick: 0,
+            energy: 0.8,
+            food: 0.6,
+            predator: 0.0,
+            social_need: 0.2,
+            hazard: 0.0,
+            kin: 0.0,
+            tech: 0.0,
+            sickness: 0.0,
+            health: 1.0,
+            has_tool: false,
+            work: 0.0,
+            rest: 0.0,
+            home: 0.0,
+        }
+    }
+}
+
+impl LivedState {
+    #[inline]
+    fn unit(value: f32) -> f32 {
+        if value.is_finite() {
+            value.clamp(0.0, 1.0)
+        } else {
+            0.0
+        }
+    }
+
+    #[inline]
+    fn signed(value: f32) -> i16 {
+        (value.clamp(-1.0, 1.0) * 1000.0) as i16
+    }
+
+    #[inline]
+    fn illness(self) -> f32 {
+        Self::unit(self.sickness.max(1.0 - Self::unit(self.health)))
+    }
+
+    /// Urgency of every topic, in [`Topic::ALL`] order. Only real state feeds
+    /// these scores; a peaceful map therefore gives danger a near-zero score
+    /// instead of letting an absent hazard dominate.
+    pub fn scores(self) -> [f32; 7] {
+        let energy = Self::unit(self.energy);
+        let food = Self::unit(self.food);
+        let predator = Self::unit(self.predator);
+        let social = Self::unit(self.social_need);
+        let hazard = Self::unit(self.hazard);
+        let kin = Self::unit(self.kin);
+        let tech = Self::unit(self.tech);
+        let illness = self.illness();
+        let work = Self::unit(self.work);
+        let rest = Self::unit(self.rest);
+        let home = Self::unit(self.home);
+        [
+            (0.85 * (1.0 - energy) + 0.35 * (1.0 - food)).clamp(0.0, 1.0),
+            (0.90 * social + 0.18 * (1.0 - kin)).clamp(0.0, 1.0),
+            (0.85 * work + 0.20 * tech + if self.has_tool { 0.10 } else { 0.0 })
+                .clamp(0.0, 1.0),
+            (1.05 * hazard + 0.95 * predator).clamp(0.0, 1.0),
+            (1.05 * illness).clamp(0.0, 1.0),
+            (0.90 * (1.0 - energy) + 0.60 * rest).clamp(0.0, 1.0),
+            (0.30 * home + 0.12 * rest).clamp(0.0, 1.0),
+        ]
+    }
+
+    /// Deterministic topic choice. `seed` and the citizen's stable id spread
+    /// near-ties so a crowd does not all repeat the same meaning, while a
+    /// genuinely urgent need still wins over the jitter.
+    pub fn select_topic(self, seed: u64) -> Topic {
+        let scores = self.scores();
+        let mut best = Topic::Hunger;
+        let mut best_score = f32::NEG_INFINITY;
+        for (i, topic) in Topic::ALL.iter().copied().enumerate() {
+            if scores[i] <= 0.0 {
+                continue;
+            }
+            let jitter = topic_jitter(seed, self.id, self.tick, i) * TOPIC_JITTER;
+            let score = scores[i] + jitter;
+            if score > best_score {
+                best_score = score;
+                best = topic;
+            }
+        }
+        best
+    }
+
+    /// Context vector for the strongest lived topic, or the unfocused lived
+    /// context when no need is strong enough to talk about.
+    pub fn context(self, seed: u64) -> ContextVec {
+        let topic = self.select_topic(seed);
+        let strength = self.scores()[topic.index()];
+        if strength < TOPIC_MIN_STRENGTH {
+            return self.real_context();
+        }
+        self.context_for_score(topic, strength)
+    }
+
+    /// Context vector for an explicitly chosen topic. Public so tests and
+    /// inspection tools can compare topics without depending on jitter.
+    pub fn context_for(self, topic: Topic) -> ContextVec {
+        let strength = self.scores()[topic.index()];
+        if strength < TOPIC_MIN_STRENGTH {
+            return self.real_context();
+        }
+        self.context_for_score(topic, strength)
+    }
+
+    /// Unfocused context: every axis is real, but an absent hazard or predator
+    /// is capped so a peaceful map cannot swamp the other axes.
+    pub fn real_context(self) -> ContextVec {
+        let energy = Self::unit(self.energy);
+        let food = Self::unit(self.food);
+        let predator = Self::unit(self.predator);
+        let social = Self::unit(self.social_need);
+        let hazard = Self::unit(self.hazard);
+        let kin = Self::unit(self.kin);
+        let tech = Self::unit(self.tech);
+        let illness = self.illness();
+        let mut v = [
+            Self::signed(energy * 2.0 - 1.0),
+            Self::signed(food * 2.0 - 1.0),
+            // Absence of a threat, tool or illness is neutral, not a maximal
+            // low value. Only a focused topic may claim the low pole.
+            Self::signed(predator),
+            Self::signed(social * 2.0 - 1.0),
+            Self::signed(hazard),
+            Self::signed(kin * 2.0 - 1.0),
+            Self::signed(tech),
+            Self::signed(illness),
+        ];
+        v[2] = v[2].clamp(0, HAZARD_REAL_CAP);
+        v[4] = v[4].clamp(0, HAZARD_REAL_CAP);
+        ContextVec::new(v)
+    }
+
+    fn context_for_score(self, topic: Topic, strength: f32) -> ContextVec {
+        let energy = Self::unit(self.energy);
+        let food = Self::unit(self.food);
+        let predator = Self::unit(self.predator);
+        let social = Self::unit(self.social_need);
+        let hazard = Self::unit(self.hazard);
+        let kin = Self::unit(self.kin);
+        let tech = Self::unit(self.tech);
+        let illness = self.illness();
+        let mut v = [
+            Self::signed(energy * 2.0 - 1.0),
+            Self::signed(food * 2.0 - 1.0),
+            Self::signed(predator),
+            Self::signed(social * 2.0 - 1.0),
+            Self::signed(hazard),
+            Self::signed(kin * 2.0 - 1.0),
+            Self::signed(tech),
+            Self::signed(illness),
+        ];
+        v[2] = v[2].clamp(0, HAZARD_REAL_CAP);
+        v[4] = v[4].clamp(0, HAZARD_REAL_CAP);
+
+        let strength = if strength.is_finite() {
+            strength.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let anchor = TOPIC_ANCHOR_MIN
+            + ((TOPIC_ANCHOR_MAX - TOPIC_ANCHOR_MIN) as f32 * strength) as i16;
+        let other_cap = (anchor as f32 * TOPIC_OTHER_RATIO) as i16;
+        for value in &mut v {
+            *value = (*value).clamp(-other_cap, other_cap);
+        }
+
+        match topic {
+            Topic::Hunger => v[1] = -anchor,
+            Topic::Social => {
+                // Social attention is either unmet company or kin who are
+                // actually present. Use whichever real signal is stronger.
+                if kin >= 0.5 && social < kin * 0.75 {
+                    v[5] = anchor;
+                    v[3] = v[3].min(other_cap);
+                } else {
+                    v[3] = anchor;
+                    v[5] = v[5].min(other_cap);
+                }
+            }
+            Topic::Work => {
+                // A tool-user talks about tools; a worker without tools talks
+                // about that absence. Both are real poles of the same axis.
+                let has_real_tools = tech >= 0.35 || self.has_tool;
+                v[6] = if has_real_tools { anchor } else { -anchor };
+            }
+            Topic::Danger => {
+                // Carry the real threat that caused the topic: a predator is
+                // not forced through a near-zero hazard axis.
+                if predator > hazard && predator > 0.0 {
+                    v[2] = anchor;
+                    v[4] = v[4].min(other_cap);
+                } else {
+                    v[4] = anchor;
+                    v[2] = v[2].min(other_cap);
+                }
+            }
+            Topic::Health => v[7] = anchor,
+            Topic::Rest => v[0] = -anchor,
+            Topic::Home => {
+                let safe = anchor.min(HOME_ANCHOR_MAX);
+                let cap = (safe as f32 * TOPIC_OTHER_RATIO) as i16;
+                for (i, value) in v.iter_mut().enumerate() {
+                    *value = (*value).clamp(-cap, cap);
+                    if i == 4 {
+                        *value = -safe;
+                    }
+                }
+            }
+        }
+        ContextVec::new(v)
+    }
+}
+
+/// Deterministic -0.5..0.5 jitter. SplitMix64 keeps it stable across platforms
+/// and costs no RNG stream, so adding a topic never changes the world's random
+/// sequence or save format.
+fn topic_jitter(seed: u64, id: u64, tick: u64, index: usize) -> f32 {
+    let mut x = seed
+        ^ id.wrapping_mul(0x9E37_79B9_7F4A_7C15)
+        ^ tick.wrapping_mul(0xBF58_476D_1CE4_E5B9)
+        ^ (index as u64).wrapping_mul(0x94D0_49BB_1331_11EB);
+    x ^= x >> 30;
+    x = x.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    x ^= x >> 27;
+    x = x.wrapping_mul(0x94D0_49BB_1331_11EB);
+    x ^= x >> 31;
+    ((x >> 40) as f32 / ((1u64 << 24) as f32)) - 0.5
 }
 
 #[derive(Clone, Debug)]
@@ -873,6 +1237,260 @@ mod tests {
             ContextVec::new([0, 0, 0, 0, 0, 0, 0, 0]).describe(),
             "everyday mood"
         );
+    }
+
+    #[test]
+    fn context_describe_names_both_poles() {
+        let cases: [([i16; CONTEXT_DIM], &str); 14] = [
+            ([0, 0, 900, 0, 0, 0, 0, 0], "predator nearby"),
+            ([0, 0, -900, 0, 0, 0, 0, 0], "feels safe"),
+            ([0, 0, 0, 900, 0, 0, 0, 0], "wants company"),
+            ([0, 0, 0, -900, 0, 0, 0, 0], "not lonely"),
+            ([0, 0, 0, 0, 900, 0, 0, 0], "in danger"),
+            ([0, 0, 0, 0, -900, 0, 0, 0], "safe ground"),
+            ([0, 0, 0, 0, 0, 900, 0, 0], "kin nearby"),
+            ([0, 0, 0, 0, 0, -900, 0, 0], "alone"),
+            ([0, 0, 0, 0, 0, 0, 900, 0], "tools"),
+            ([0, 0, 0, 0, 0, 0, -900, 0], "no tools"),
+            ([0, 0, 0, 0, 0, 0, 0, 900], "sick"),
+            ([0, 0, 0, 0, 0, 0, 0, -900], "healthy"),
+            ([-900, 0, 0, 0, 0, 0, 0, 0], "tired"),
+            ([900, 0, 0, 0, 0, 0, 0, 0], "restless"),
+        ];
+        for (v, phrase) in cases {
+            let text = ContextVec::new(v).describe();
+            assert!(
+                text.contains(phrase),
+                "expected {phrase:?} in {text:?} for {v:?}"
+            );
+        }
+    }
+
+    fn lived_state(topic: Topic) -> LivedState {
+        let calm = LivedState {
+            id: 9,
+            tick: 11,
+            energy: 0.90,
+            food: 0.90,
+            social_need: 0.0,
+            kin: 1.0,
+            ..LivedState::default()
+        };
+        match topic {
+            Topic::Hunger => LivedState {
+                energy: 0.10,
+                food: 0.10,
+                ..calm
+            },
+            Topic::Social => LivedState {
+                social_need: 0.95,
+                kin: 0.0,
+                ..calm
+            },
+            Topic::Work => LivedState {
+                work: 0.95,
+                tech: 0.70,
+                has_tool: true,
+                ..calm
+            },
+            Topic::Danger => LivedState {
+                hazard: 0.90,
+                predator: 0.20,
+                ..calm
+            },
+            Topic::Health => LivedState {
+                sickness: 0.95,
+                health: 0.30,
+                ..calm
+            },
+            Topic::Rest => LivedState {
+                energy: 0.15,
+                food: 0.90,
+                rest: 1.0,
+                ..calm
+            },
+            Topic::Home => LivedState { home: 1.0, ..calm },
+        }
+    }
+
+    #[test]
+    fn lived_topics_follow_strong_real_needs() {
+        for topic in Topic::ALL {
+            assert_eq!(
+                lived_state(topic).select_topic(7),
+                topic,
+                "{} should win its own scenario",
+                topic.name()
+            );
+        }
+    }
+
+    #[test]
+    fn social_topic_can_name_present_kin() {
+        let state = LivedState {
+            social_need: 0.40,
+            kin: 1.0,
+            ..LivedState::default()
+        };
+        let text = state.context_for(Topic::Social).describe();
+        assert!(text.contains("kin nearby"), "expected kin focus, got {text:?}");
+    }
+
+    #[test]
+    fn lived_topics_produce_distinct_english_meanings() {
+        let meanings: Vec<String> = Topic::ALL
+            .iter()
+            .map(|&topic| lived_state(topic).context(13).describe())
+            .collect();
+        for phrase in [
+            "hungry",
+            "wants company",
+            "tools at hand",
+            "in danger",
+            "sick",
+            "tired",
+            "safe ground",
+        ] {
+            assert!(
+                meanings.iter().any(|meaning| meaning.contains(phrase)),
+                "missing {phrase:?} in {meanings:?}"
+            );
+        }
+        let unique: std::collections::BTreeSet<&String> = meanings.iter().collect();
+        assert!(
+            unique.len() >= 5,
+            "topics collapsed onto too few meanings: {meanings:?}"
+        );
+    }
+
+    #[test]
+    fn near_zero_hazard_cannot_swamp_a_peaceful_map() {
+        let peaceful = LivedState {
+            id: 4,
+            tick: 9,
+            energy: 0.82,
+            food: 0.68,
+            social_need: 0.52,
+            kin: 0.15,
+            hazard: 0.0,
+            predator: 0.0,
+            tech: 0.15,
+            ..LivedState::default()
+        };
+        for seed in 0..128 {
+            let ctx = peaceful.context(seed);
+            assert!(
+                ctx.v[4].abs() <= HAZARD_REAL_CAP,
+                "hazard escaped its peaceful clamp: {:?}",
+                ctx.v
+            );
+            assert_ne!(
+                ctx.dominant_axis().0,
+                4,
+                "zero hazard dominated a lived topic: {} {:?}",
+                ctx.describe(),
+                ctx.v
+            );
+            assert_ne!(
+                ctx.describe(),
+                "safe ground",
+                "a peaceful map must not always talk about safety: {:?}",
+                ctx.v
+            );
+        }
+        let raw = peaceful.real_context();
+        assert!(raw.v[4] <= HAZARD_REAL_CAP);
+        assert_ne!(raw.dominant_axis().0, 4);
+    }
+
+    #[test]
+    fn topic_selection_is_deterministic_and_bounded() {
+        let near_tie = LivedState {
+            id: 3,
+            tick: 5,
+            energy: 0.55,
+            food: 0.55,
+            social_need: 0.55,
+            kin: 0.30,
+            hazard: 0.15,
+            predator: 0.0,
+            tech: 0.10,
+            sickness: 0.0,
+            health: 1.0,
+            has_tool: false,
+            work: 0.30,
+            rest: 0.0,
+            home: 0.40,
+        };
+        for seed in [0, 1, 42, 7_777] {
+            assert_eq!(near_tie.select_topic(seed), near_tie.select_topic(seed));
+            assert_eq!(near_tie.context(seed), near_tie.context(seed));
+        }
+
+        let by_id: std::collections::BTreeSet<Topic> = (0..128)
+            .map(|id| LivedState { id, ..near_tie }.select_topic(1))
+            .collect();
+        assert!(
+            by_id.len() > 1,
+            "id jitter should break a near-tie: {by_id:?}"
+        );
+        let by_seed: std::collections::BTreeSet<Topic> = (0..128)
+            .map(|seed| near_tie.select_topic(seed))
+            .collect();
+        assert!(
+            by_seed.len() > 1,
+            "seed jitter should break a near-tie: {by_seed:?}"
+        );
+
+        for topic in Topic::ALL {
+            let state = lived_state(topic);
+            for seed in 0..32 {
+                let ctx = state.context(seed);
+                assert!(
+                    ctx.v.iter().all(|value| (-1000..=1000).contains(value)),
+                    "{} escaped the context bounds: {:?}",
+                    topic.name(),
+                    ctx.v
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_population_lexicon_covers_several_lived_meanings() {
+        let mut rng = StdRng::seed_from_u64(404);
+        let mut top_meanings = std::collections::BTreeSet::new();
+        for topic in Topic::ALL {
+            let mut lex = ProtoLexicon::new();
+            for tick in 0..12u64 {
+                let state = LivedState {
+                    id: topic as u64 + 1,
+                    tick,
+                    ..lived_state(topic)
+                };
+                let _ = lex.say(state.context(0x51AD), &mut rng);
+            }
+            let strongest = lex
+                .entries
+                .iter()
+                .max_by(|a, b| {
+                    a.uses
+                        .cmp(&b.uses)
+                        .then_with(|| a.strength.total_cmp(&b.strength))
+                })
+                .expect("topic should invent a sound");
+            top_meanings.insert(strongest.context.describe());
+        }
+        assert!(
+            top_meanings.len() >= 5,
+            "a lived population collapsed onto one meaning: {top_meanings:?}"
+        );
+        for phrase in ["hungry", "wants company", "tools", "danger", "sick"] {
+            assert!(
+                top_meanings.iter().any(|meaning| meaning.contains(phrase)),
+                "missing {phrase:?} in the aggregated lexicon: {top_meanings:?}"
+            );
+        }
     }
 
     #[test]
