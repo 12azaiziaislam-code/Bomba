@@ -45,6 +45,7 @@ pub mod road_art;
 pub mod rnn_brain;
 pub mod save_slots;
 pub mod schools;
+pub mod sentence;
 pub mod ships;
 pub mod social;
 pub mod society;

@@ -146,6 +146,19 @@ impl SoundSeq {
         self.len == other.len && self.phones[..self.len as usize] == other.phones[..other.len as usize]
     }
 
+    /// Analytic two-syllable word used by the grammar layer. The form itself
+    /// is unchanged; this is only the view the parser indexes (its first two
+    /// phonemes). One-phone forms repeat their only phoneme.
+    pub fn analytic_word(self) -> u16 {
+        let first = self.phones[0] as u16;
+        let second = if self.len > 1 {
+            self.phones[1] as u16
+        } else {
+            first
+        };
+        (first << 4) | second
+    }
+
     pub fn similarity(self, other: Self) -> u8 {
         let n = self.len.min(other.len) as usize;
         let same = (0..n)
@@ -368,6 +381,16 @@ impl ProtoLexicon {
 
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
+    }
+
+    /// Forms strong enough that the creature can use them in production.
+    /// This mirrors the strength gate in [`ProtoLexicon::say`], so a composed
+    /// utterance can never contain a form the speaker does not hold.
+    pub fn known_forms(&self) -> impl Iterator<Item = (usize, &LexEntry)> {
+        self.entries
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| e.strength > 0.15)
     }
 
     /// Cultural transmission to a child: most of the parent's private sounds
